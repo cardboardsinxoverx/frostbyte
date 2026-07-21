@@ -72,6 +72,7 @@ dependencies:
   - fuzzywuzzy
   - python-levenshtein
   - pint
+  - setuptools <81        # keep pkg_resources (tropycal 1.4's version shim imports it; setuptools>=81 dropped it)
 
   # --- external CLI tools the app shells out to (land on PATH, Linux + Windows) ---
   - imagemagick          # `convert` — SVG emblem rasterizing (~10 scripts)
@@ -86,7 +87,6 @@ dependencies:
       - ecmwf-opendata==0.3.30
       - cdsapi==0.7.7
       - airportsdata==20260315
-      - meteostat
       - unlzw3==0.2.3
       # --- vendored / editable: uncomment for the real build (paths/URLs resolve then) ---
       # - ./SHARPpy
