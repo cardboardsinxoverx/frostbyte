@@ -42,7 +42,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
                           pyqtSignal)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
-                         QTextCursor)
+                         QTextCursor, QIcon)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
@@ -73,6 +73,22 @@ from sector_map import (SatSectorMapDialog, RadarMapDialog, StationMapDialog,
 # ============================================================================
 _THEME_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "frostbyte_theme.json")
+
+# Multi-resolution app icon (window title bar + taskbar). Generated under
+# icons/app/ from the FrostByte emblem; resolved via __file__ so it works in
+# both the dev tree and the packaged app.
+_APP_ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "icons", "app")
+
+
+def _app_icon():
+    """Return the FrostByte QIcon with every generated size (empty if absent)."""
+    ic = QIcon()
+    for _s in (16, 24, 32, 48, 64, 128, 256, 512):
+        _p = os.path.join(_APP_ICON_DIR, f"frostbyte_{_s}.png")
+        if os.path.exists(_p):
+            ic.addFile(_p, QSize(_s, _s))
+    return ic
 
 _BRAND_FALLBACK = {
     "bg": "#14161C", "surface": "#1C1F28", "surface_high": "#242835",
@@ -5424,7 +5440,18 @@ if __name__ == "__main__":
         threading.Thread(target=prune_cache_once_per_boot, daemon=True).start()
     except Exception as _e:
         print(f"cache prune skipped: {_e}")
+    # Windows: bind taskbar grouping to our own AppUserModelID so the taskbar
+    # shows the FrostByte icon rather than the launcher's default one.
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "FrostByte.WeatherLauncher")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(_app_icon())
     win = WeatherLauncherApp()
+    win.setWindowIcon(_app_icon())
     win.show()
     sys.exit(app.exec())
