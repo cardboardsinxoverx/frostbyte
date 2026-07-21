@@ -1,0 +1,93 @@
+# FrostByte runtime environment (conda-forge).
+# Reproduces the working .venv-1 (Python 3.12.3) for `constructor`.
+# Compiled / C-backed packages come from conda-forge; a small pure-Python
+# tail + PyQt6 + the vendored packages come from pip.
+#
+# First goal: confirm this SOLVES on conda-forge. Once it does, we tighten it
+# into a fully-pinned lock (conda-lock) for the actual installer build.
+name: frostbyte
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+
+  # --- core scientific stack ---
+  - numpy=2.4.*
+  - scipy=1.17.*
+  - pandas=3.0.*          # very new — confirm conda-forge has it + tropycal/metpy compat
+  - xarray
+  - dask
+
+  # --- plotting & imagery ---
+  # matplotlib-base (not matplotlib): avoids pulling qt5 as a GUI backend dep,
+  # which would clash with the pip PyQt6 below. PyQt6 still drives qtagg fine.
+  - matplotlib-base=3.11.*
+  - cartopy=0.25.*
+  - cmocean
+  - pillow
+  - cairosvg              # SVG->raster; can later replace the `convert` shell-outs
+  - descartes
+  - imageio
+  - imageio-ffmpeg
+  - scikit-image
+
+  # --- geospatial ---
+  - shapely=2.1.*
+  - pyproj=3.7.*
+  - pyogrio
+  - geopandas
+  - rasterio=1.5.*
+  - pyshp
+
+  # --- meteorology & data access ---
+  - metpy=1.7.*
+  - siphon
+  - netcdf4
+  - h5netcdf
+  - h5py
+  - cfgrib
+  - eccodes
+  - python-eccodes
+  - pdbufr
+  - herbie-data
+  - erddapy
+  - tropycal
+
+  # --- astronomy / space weather ---
+  - astropy
+  - astroquery
+  - ephem
+  - astral
+
+  # --- utilities ---
+  - requests
+  - aiohttp
+  - beautifulsoup4
+  - s3fs
+  - fsspec
+  - psutil
+  - pytz
+  - timezonefinder
+  - geopy
+  - fuzzywuzzy
+  - python-levenshtein
+  - pint
+
+  # --- external CLI tools the app shells out to (land on PATH, Linux + Windows) ---
+  - imagemagick          # `convert` — SVG emblem rasterizing (~10 scripts)
+  - curl                 # tropical fetches: curl -k ... (~9 sites)
+  - ffmpeg               # animation encode (already shutil.which-guarded)
+
+  # --- pip: PyQt6 (self-contained Qt6 wheels) + pure-Python tail + vendored ---
+  - pip
+  - pip:
+      - PyQt6==6.11.0
+      - eumdac==3.1.1
+      - ecmwf-opendata==0.3.30
+      - cdsapi==0.7.7
+      - airportsdata==20260315
+      - meteostat
+      - unlzw3==0.2.3
+      # --- vendored / editable: uncomment for the real build (paths/URLs resolve then) ---
+      # - ./SHARPpy
+      # - git+https://github.com/Unidata/python-awips.git@25935de9947ce827b19d9dd6e8845eb75454f681
