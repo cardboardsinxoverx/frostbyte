@@ -1,0 +1,691 @@
+"""
+fbyt.py -- FBYT, the FrostByte house tropical cyclone aid (ATCF tech id: FBYT)
+================================================================================
+
+A simple but honest dynamical-statistical TC aid in the classic operational mold,
+built to be spliced into the FrostByte a-deck exactly like the HAFS / GFS-tracker /
+COAMPS-TC merges. One import in tropical_wpac.py, ATCF lines out, and it becomes a
+first-class citizen of the registry, spaghetti map, and intensity chart.
+
+TRACK  -- beta-advection model (BAM lineage: Marks 1992; steering-depth idea per
+          Velden & Leslie 1991; beta drift per Holland 1983 / Fiorino & Elsberry 1989).
+          The storm is advected by the GFS deep-layer-mean wind, annulus-averaged
+          (3-7 deg) around the center so the storm's OWN vortex doesn't steer itself,
+          with the steering depth chosen by current intensity (weak storms ride the
+          low-level flow; deep storms feel the whole troposphere), plus an empirical
+          poleward-and-westward beta-drift vector.
+
+INTENSITY -- LGEM-style relaxation ODE (DeMaria 2009), relaxing V toward a target
+          built from an empirical maximum potential intensity (DeMaria & Kaplan 1994
+          form, locally re-fit; see FBYT_MODEL_NOTES.md) of the local sea-surface
+          temperature, discounted for 850-200 hPa shear and mid-level dryness, with
+          a crude ocean-cooling feedback for slow/intense storms, and Kaplan &
+          DeMaria (1995) exponential decay over land. The UPWARD relaxation rate is
+          organization-gated (SPINUP_*) so a weak invest cannot spin up at an organized
+          storm's rate, and the MPI ceiling is basin-tuned (hot WPac / cooler AL-EP-CP).
+
+DATA   -- one GFS 0.25-deg OpenDAP dataset from NOMADS supplies EVERYTHING:
+          steering winds (ugrdprs/vgrdprs), shear, 600-hPa RH (rhprs), SST proxy
+          (tmpsfc over ocean = the GFS SST analysis), and the land mask (landsfc).
+          xarray does the server-side subsetting, so the download is a few MB.
+
+The physics core is pure numpy and takes an injectable `Environment`, so the whole
+model is testable offline with synthetic fields (see demo_fbyt.py).
+
+Contract mirrors coamps_tc-style fetchers: `fetch_fbyt_atcf(storm_id, init)` returns
+raw ATCF text or '' and NEVER raises. All tuning knobs live in the CONSTANTS block.
+"""
+
+import math
+import time
+import numpy as np
+from datetime import datetime, timedelta, timezone
+
+# ============================== CONSTANTS / KNOBS ==============================
+TECH_ID = 'FBYT'
+FCST_HOURS = 120          # integrate to tau 120 (ATCF emitted 6-hourly)
+DT_H = 1.0                # integrator step (h)
+
+# --- steering ---
+STEER_LEVELS = (850, 700, 500, 300, 250, 200)           # hPa
+# Velden & Leslie-inspired intensity-dependent steering depth: column weights per class.
+STEER_WEIGHTS = {                                       # sums to 1.0 each
+    'weak':   (0.36, 0.30, 0.24, 0.10, 0.00, 0.00),     # vmax <  50 kt : shallow layer
+    'mid':    (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),     # 50-90 kt      : medium layer
+    'deep':   (0.20, 0.21, 0.24, 0.15, 0.10, 0.10),     # vmax >  90 kt : deep layer
+}
+ANNULUS_NM = (180.0, 420.0)    # steering annulus 3-7 deg -- outside the core, inside the env
+ANNULUS_AZ, ANNULUS_R = 24, 4  # sampling: 24 azimuths x 4 radii
+
+# --- beta drift ---
+BETA_DRIFT_KT = 4.3            # classic NW-ward drift, ~2.2 m/s
+BETA_DRIFT_DIR = 315.0         # toward (deg)
+# latitude scaling ~ sqrt(cos(lat)/cos(20)) : drift weakens toward the subtropics
+
+# --- intensity ---
+# Empirical MPI of SST, DeMaria & Kaplan (1994) functional form V = A + B*exp(C*(T-30)).
+# TWO basin-tuned fits. The WPac monsoon warm pool genuinely supports super-typhoon MPI,
+# but porting that hot curve to the Atlantic/EPac let a warm-Gulf invest relax toward a
+# ~178 kt (30.5C) ceiling it could never reach -- AL91 2026 ballooned a 20-kt invest toward
+# Cat 2 while every other aid held it <35 kt. AL/EP/CP now use the cooler fit (drops the
+# 30.5C ceiling 178 -> ~159 kt); mpi_coeffs_for_basin() picks per storm_id.
+MPI_A, MPI_B, MPI_C = -37.5, 202.5, 0.1256          # WPac (hot):     V(26/28/30)=85/120/165 kt
+MPI_ATL_A, MPI_ATL_B, MPI_ATL_C = 1.5, 146.5, 0.15  # AL/EP/CP (cool): V(26/28/30)=82/110/148 kt
+MPI_MIN_KT, MPI_MAX_KT = 25.0, 185.0
+SHEAR_PENALTY_KT_PER_KT = 1.1  # (retired) old LINEAR target loss per kt of 850-200 shear
+# Shear now brakes the target MULTIPLICATIVELY and NONLINEARLY, and a weak/forming vortex is
+# far more shear-vulnerable than a mature one. The old `- 1.1*shr` term barely dented a warm-SST
+# MPI (~150 kt), so FBYT ballooned marginal systems (97W: 25 -> 104 kt / 940 hPa while GFS/ECMWF
+# dissipated it). Calibrated (validated vs Bavi WP092026, a real 25->155 kt RI): a sustained
+# low-shear column (<=6 kt) keeps the factor ~0.9-1.0 so genuine RI is preserved, while a
+# 15-21 kt column (97W's medium range) drops it to ~0.35-0.5 and the storm weakens.
+SHEAR_KNEE_KT      = 4.0       # shear below this does ~nothing
+SHEAR_SCALE_KT     = 20.0      # nonlinear e-folding-ish scale
+SHEAR_EXP          = 1.5       # >1 => concave: moderate/high shear bites progressively harder
+SHEAR_FACTOR_FLOOR = 0.12      # never zero the ceiling out entirely
+RH_REF = 50.0                  # rh factor = clip(0.6 + 0.008*RH, 0.70, 1.04); 1.0 at RH=50
+# --- dry-air-aware (FBY2) knobs: OFF by default so baseline FBYT is byte-identical ------
+# The moisture predictor blends the annulus mean with the driest/upshear quadrant, so an
+# asymmetric dry-air intrusion (which the azimuthal mean washes out) actually suppresses
+# the target intensity. DRY_WEIGHT is how much the driest side counts vs the mean.
+DRY_WEIGHT = 0.70              # rh_eff = (1-w)*annulus_mean + w*upshear_quadrant
+DRY_VENT_PENALTY = 0.6         # extra target-intensity multiplier hit when upshear is very dry
+KAPPA_UP_PER_DAY = 0.55        # relaxation rate toward target when strengthening
+KAPPA_DOWN_PER_DAY = 0.90      # ... and when weakening (storms die faster than they build)
+# --- spin-up organization gate (the RI-on-a-weak-invest fix) --------------------------
+# The bare relaxation ODE front-loads intensification when V is farthest below target --
+# i.e. FASTEST exactly when the storm is a broad, un-organized invest that physically
+# CANNOT spin up that fast (AL91 2026: +20 kt in the first 6 h, +66 kt/24h from 20 kt while
+# SHIPS/LGEM/consensus held it <35). Real spin-up is slow-then-accelerating. Scale kappa_UP
+# by an organization proxy (current V): a marginal invest gets a fraction of the rate,
+# ramping to full once it crosses into a real vortex -- so genuine RI of an ALREADY-
+# organized system (Bavi WP092026, 25->155 kt) is preserved while a 20-kt seedling can no
+# longer rocket toward MPI. Applies in every basin; independent of the shear brake (which
+# does nothing here -- AL91's column was low-shear, so _shear_factor==1.0).
+SPINUP_V0_KT = 22.0            # at/below: strongly damped spin-up (broad invest)
+SPINUP_V1_KT = 50.0            # at/above: organized vortex -> full relaxation rate
+SPINUP_FLOOR = 0.25            # floor on the up-rate fraction at invest strength
+COOL_MAX_C = 2.5               # cap on the storm-induced SST cooling feedback
+LAND_ALPHA_PER_H = 0.095       # Kaplan-DeMaria (1995) inland decay rate
+LAND_VB_KT = 26.7              # ... background decay floor
+LAND_R_FACTOR = 0.90           # ... instantaneous reduction applied at landfall
+V_FLOOR_KT = 15.0
+
+_ATCF_BASIN_LETTER = {'WP': 'w', 'EP': 'e', 'CP': 'c', 'AL': 'l', 'SH': 's', 'IO': 'b'}
+
+
+# ================================ ENVIRONMENT ==================================
+class Environment:
+    """Regular-grid forecast environment. All fields share (time_h, lat, lon) axes:
+       u,v: dict level -> (nt, ny, nx) m/s;  rh600: (nt, ny, nx) %;
+       sst_c: (ny, nx) degC (NaN over land ok); land: (ny, nx) bool."""
+
+    def __init__(self, times_h, lats, lons, u, v, rh600, sst_c, land):
+        self.t = np.asarray(times_h, float)
+        self.lat = np.asarray(lats, float)
+        self.lon = np.asarray(lons, float)
+        self.u, self.v, self.rh600 = u, v, rh600
+        self.sst_c, self.land = np.asarray(sst_c, float), np.asarray(land, bool)
+
+    # -- bilinear in space, linear in time (VECTORIZED: la/lo may be arrays) -------------
+    def _sp(self, fld2d, la, lo):
+        la = np.asarray(la, float); lo = np.asarray(lo, float)
+        # Longitude-frame guard: callers integrate in the b-deck's convention -- NEGATIVE
+        # deg-E in the EPac/ATL (and for WPac dateline-crossers parsed from "...W"), while
+        # every GRIB axis here is 0-360. Un-normalized, a western-hemisphere query lands
+        # BEFORE the whole axis, searchsorted clips it to column 0, and the storm is
+        # steered/fed by the box's WEST EDGE 27.5 deg away (ELIDA EP052026: trade
+        # easterlies at 149W -> the entire FBYT suite ran due west while every real model
+        # recurved north). Map each query to its +-360 image nearest the axis midpoint:
+        # in-frame queries are untouched, cross-frame ones land inside the axis.
+        lo = lo + 360.0 * np.round((0.5 * (self.lon[0] + self.lon[-1]) - lo) / 360.0)
+        i = np.clip(np.searchsorted(self.lat, la) - 1, 0, len(self.lat) - 2)
+        j = np.clip(np.searchsorted(self.lon, lo) - 1, 0, len(self.lon) - 2)
+        fy = np.clip((la - self.lat[i]) / np.maximum(self.lat[i + 1] - self.lat[i], 1e-9), 0, 1)
+        fx = np.clip((lo - self.lon[j]) / np.maximum(self.lon[j + 1] - self.lon[j], 1e-9), 0, 1)
+        q = (fld2d[i, j] * (1 - fy) * (1 - fx) + fld2d[i + 1, j] * fy * (1 - fx)
+             + fld2d[i, j + 1] * (1 - fy) * fx + fld2d[i + 1, j + 1] * fy * fx)
+        return q if q.ndim else float(q)
+
+    def sample(self, fld3d, t_h, la, lo):
+        k = int(np.clip(np.searchsorted(self.t, t_h) - 1, 0, len(self.t) - 2))
+        ft = float(np.clip((t_h - self.t[k]) / max(self.t[k + 1] - self.t[k], 1e-9), 0, 1))
+        q = (1 - ft) * self._sp(fld3d[k], la, lo) + ft * self._sp(fld3d[k + 1], la, lo)
+        return q
+
+    def _ring_pts(self, la, lo, r0_nm, r1_nm, naz, nr):
+        r = np.linspace(r0_nm, r1_nm, nr)[:, None]
+        az = np.linspace(0, 2 * math.pi, naz, endpoint=False)[None, :]
+        dla = (r / 60.0) * np.cos(az)
+        dlo = (r / 60.0) * np.sin(az) / max(0.2, math.cos(math.radians(la)))
+        return (la + dla).ravel(), (lo + dlo).ravel()
+
+    def annulus_mean(self, fld3d, t_h, la, lo, r0_nm, r1_nm, naz=ANNULUS_AZ, nr=ANNULUS_R):
+        las, los = self._ring_pts(la, lo, r0_nm, r1_nm, naz, nr)
+        return float(np.nanmean(self.sample(fld3d, t_h, las, los)))
+
+    def disk_mean_static(self, fld2d, la, lo, r_nm, naz=12, nr=3):
+        las, los = self._ring_pts(la, lo, r_nm / nr, r_nm, naz, nr)
+        vals = np.concatenate([[self._sp(fld2d, la, lo)], np.atleast_1d(self._sp(fld2d, las, los))])
+        return float(np.nanmean(vals))
+
+    def is_land(self, la, lo):
+        return self._sp(self.land.astype(float), la, lo) >= 0.5
+
+    # -- loader: NOMADS GRIB FILTER (OpenDAP was retired by SCN 25-81, eff. 2026-02-23) ----
+    # One small subsetted GRIB2 per forecast hour via filter_gfs_0p25.pl: UGRD/VGRD on the
+    # steering levels, RH (600 mb comes along with the shared level list), surface TMP (the
+    # GFS SST analysis over ocean) and LAND, all clipped to a box around the storm. Frames
+    # every 12 h (the classic BAM cadence) keep it to 11 polite requests; Environment.sample
+    # interpolates linearly between frames. Decoded with cfgrib (already in the FrostByte venv).
+    GRIB_STEP_H = 12
+    _FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
+
+    @classmethod
+    def from_gfs(cls, center_lat, center_lon, half_deg=27.5, max_lookback_cycles=4,
+                 storm_id=None):
+        import requests, tempfile, os
+        levs = sorted(set(STEER_LEVELS) | {600, 700})
+        lev_q = "".join(f"&lev_{l}_mb=on" for l in levs) + "&lev_surface=on"
+        var_q = "&var_UGRD=on&var_VGRD=on&var_RH=on&var_TMP=on&var_LAND=on"
+        lo0 = max(0.0, (center_lon % 360.0) - half_deg)
+        lo1 = min(359.75, (center_lon % 360.0) + half_deg)
+        la0, la1 = max(-85.0, center_lat - half_deg), min(85.0, center_lat + half_deg)
+        box_q = f"&subregion=&leftlon={lo0:.2f}&rightlon={lo1:.2f}&toplat={la1:.2f}&bottomlat={la0:.2f}"
+        hdrs = {'User-Agent': 'FrostByte-FBYT/1.0'}
+
+        class _Throttled(Exception):
+            """NOMADS grib-filter is refusing us (403/429/5xx or an HTML error page) --
+            this is NOT missing data. Distinct from 'not posted' so we stop walking
+            cycles and hammering the block, and log the truth instead of 'not posted'."""
+
+        def _one(cyc, fhr):
+            q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
+                 f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{fhr:03d}{var_q}{lev_q}{box_q}")
+            # allow_redirects=False is CRITICAL: when NOMADS rate-limits a heavy request it
+            # answers 302 -> a ~700 B HTML holding page. requests would FOLLOW that silently and
+            # _one would then see a short/HTML body and mislabel the frame 'not posted' -- the
+            # 'can't find the GFS that was there 2 s ago' bug. A lighter/later request returns
+            # the real GRIB, so a 302 means "back off and retry", not "missing".
+            r = requests.get(cls._FILTER + q, headers=hdrs, timeout=45, allow_redirects=False)
+            # Throttle / redirect / server-side / HTML error page -> the endpoint is refusing us,
+            # the data is (almost certainly) there. Raise so the caller backs off and retries.
+            if 300 <= r.status_code < 400:
+                raise _Throttled(f"HTTP {r.status_code} redirect (rate-limit holding page)")
+            if r.status_code in (403, 429) or r.status_code >= 500:
+                raise _Throttled(f"HTTP {r.status_code}")
+            if r.status_code == 200 and r.content[:1] == b'<':
+                raise _Throttled("HTTP 200 HTML error page")
+            # Genuinely absent / malformed subset -> not posted.
+            if r.status_code != 200 or len(r.content) < 5000:
+                return None
+            tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+            tf.write(r.content); tf.close()
+            try:
+                import xarray as xr
+                _kw = dict(engine='cfgrib')
+                dsp = xr.open_dataset(tf.name, **_kw, backend_kwargs=dict(
+                    indexpath='', filter_by_keys={'typeOfLevel': 'isobaricInhPa'}))
+                dss = xr.open_dataset(tf.name, **_kw, backend_kwargs=dict(
+                    indexpath='', filter_by_keys={'typeOfLevel': 'surface'}))
+                out = {'lat': dsp['latitude'].values, 'lon': dsp['longitude'].values,
+                       'u': {int(l): dsp['u'].sel(isobaricInhPa=l).values for l in STEER_LEVELS},
+                       'v': {int(l): dsp['v'].sel(isobaricInhPa=l).values for l in STEER_LEVELS},
+                       'rh600': dsp['r'].sel(isobaricInhPa=600).values,
+                       'rh700': dsp['r'].sel(isobaricInhPa=700).values,
+                       'rh500': dsp['r'].sel(isobaricInhPa=500).values,
+                       'rh300': dsp['r'].sel(isobaricInhPa=300).values,
+                       'tsfc': dss['t'].values, 'lsm': dss['lsm'].values}
+                dsp.close(); dss.close()
+                return out
+            finally:
+                try: os.unlink(tf.name)
+                except Exception: pass
+
+        def _one_resilient(cyc, fhr, tries=5):
+            """NOMADS grib-filter is flaky under load: a heavy multi-level subregion request
+            (10 levels x 5 vars) often comes back truncated/short (-> _one returns None) or
+            429 EVEN WHEN THE DATA IS THERE -- FBYT-ens pulls the same cycle's f000 seconds
+            later. Retry with backoff before believing a frame is missing; only bail on a
+            PERSISTENT throttle. This is the fix for 'can't find the GFS that was there 2s ago'."""
+            thr = None
+            for k in range(tries):
+                try:
+                    fr = _one(cyc, fhr)
+                    if fr is not None:
+                        return fr
+                except _Throttled as e:
+                    thr = e
+                except requests.exceptions.RequestException as e:
+                    thr = _Throttled(f"{type(e).__name__}")   # timeout/conn reset -> transient
+                if k < tries - 1:
+                    time.sleep(2.0 + 2.0 * k)                  # 2,4,6,8s backoff spans NOMADS window
+            if thr is not None:
+                raise thr            # persistent throttle/timeout -> caller bails the run
+            return None              # genuinely absent after retries -> walk to an older cycle
+
+        now = datetime.now(timezone.utc)
+        cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
+        cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
+        for _back in range(max_lookback_cycles):
+            try:
+                print(f"[DEBUG] FBYT: probing GFS {cyc:%Y%m%d/%Hz} via grib filter "
+                      f"(f{FCST_HOURS:03d} first)...")
+                if _one_resilient(cyc, FCST_HOURS, tries=3) is None:   # cheap completeness probe
+                    raise RuntimeError(f"f{FCST_HOURS:03d} not posted")
+                fhrs = list(range(0, FCST_HOURS + 1, cls.GRIB_STEP_H))
+                frames = []
+                for fh in fhrs:
+                    fr = _one_resilient(cyc, fh)
+                    if fr is None:
+                        raise RuntimeError(f"f{fh:03d} fetch failed")
+                    frames.append(fr)
+                    time.sleep(1.5)                          # pace per NOMADS scripting guidance
+                lat_g, lon_g = frames[0]['lat'], frames[0]['lon']
+                flip = bool(len(lat_g) > 1 and lat_g[0] > lat_g[-1])   # GRIB lats run N->S
+                def _fx(a): return a[::-1] if flip else a
+                u = {l: np.stack([_fx(f['u'][l]) for f in frames]) for l in STEER_LEVELS}
+                v = {l: np.stack([_fx(f['v'][l]) for f in frames]) for l in STEER_LEVELS}
+                rh600 = np.stack([_fx(f['rh600']) for f in frames])
+                try:
+                    rh700 = np.stack([_fx(f['rh700']) for f in frames])
+                except Exception:
+                    rh700 = None
+                try:
+                    rh500 = np.stack([_fx(f['rh500']) for f in frames])
+                    rh300 = np.stack([_fx(f['rh300']) for f in frames])
+                except Exception:
+                    rh500 = rh300 = None
+                land = _fx(frames[0]['lsm']) >= 0.5
+                sst = np.where(land, np.nan, _fx(frames[0]['tsfc']) - 273.15)
+                env = cls(np.asarray(fhrs, float), _fx(lat_g), lon_g, u, v, rh600, sst, land)
+                if rh700 is not None:
+                    env.rh700 = rh700   # 2nd moisture level for the FBY2 dry-air check
+                if rh500 is not None:
+                    env.rh500 = rh500   # vertical probe: where does the WV dry slot live?
+                    env.rh300 = rh300
+                env.cycle = cyc
+                print(f"[DEBUG] FBYT: GFS {cyc:%Y%m%d/%Hz} loaded via grib filter -- "
+                      f"{len(fhrs)} frames, {len(env.lat)}x{len(env.lon)} grid.")
+                # --- Optional: sharpen the dry-air field with HAFS-A storm-nest RH -------
+                # GFS 0.25deg RH smooths away dry intrusions WV imagery shows; HAFS-A's
+                # ~2km nest resolves them. Overwrites env.rh600/rh700 where the nest covers,
+                # keeps GFS elsewhere. Track/steering unchanged (GFS-driven); only moisture
+                # sharpens. Set env.hafs_moisture=False (or delete the import) to disable.
+                if storm_id and getattr(cls, 'USE_HAFS_MOISTURE', True):
+                    try:
+                        from hafs_moisture import apply_hafs_rh
+                        _dtg = getattr(env, 'cycle', None)
+                        _dtg = f"{_dtg:%Y%m%d%H}" if _dtg is not None else None
+                        apply_hafs_rh(env, storm_id, _dtg, fhrs)
+                    except ImportError:
+                        pass  # module not present -> silently keep GFS RH
+                    except Exception as _hm:
+                        print(f"[DEBUG] HAFS-moisture hook failed ({type(_hm).__name__}); "
+                              f"FBY2 keeps GFS RH.")
+                return env
+            except _Throttled as e:
+                # NOMADS is blocking us, not missing data. Walking older cycles just
+                # hammers the block (they're all "unavailable" for the same reason).
+                # Bail cleanly -- it self-heals once the rate-limit window clears.
+                print(f"[DEBUG] FBYT: GFS grib filter is throttling us ({e}); "
+                      f"NOT a missing cycle. Skipping FBYT this run (self-heals next run).")
+                return None
+            except Exception as e:
+                print(f"[DEBUG] FBYT: cycle {cyc:%Y%m%d/%Hz} unusable ({e}); trying older.")
+                cyc -= timedelta(hours=6)
+        print(f"[DEBUG] FBYT: no complete GFS cycle after {max_lookback_cycles} cycles x retries "
+              "(newest cycle's long f-hrs not posted yet AND older cycles' frames kept failing "
+              "-- likely NOMADS load; self-heals next run).")
+        return None
+
+    # Back-compat alias (the OpenDAP loader this replaced; see SCN 25-81).
+    from_gfs_opendap = from_gfs
+
+
+# ================================== PHYSICS ====================================
+def _steering_kt(env, t_h, la, lo, vmax_kt):
+    cls_ = 'weak' if vmax_kt < 50 else ('mid' if vmax_kt <= 90 else 'deep')
+    w = STEER_WEIGHTS[cls_]
+    us = vs = 0.0
+    for wi, lev in zip(w, STEER_LEVELS):
+        if wi <= 0:
+            continue
+        us += wi * env.annulus_mean(env.u[lev], t_h, la, lo, *ANNULUS_NM)
+        vs += wi * env.annulus_mean(env.v[lev], t_h, la, lo, *ANNULUS_NM)
+    return us * 1.94384, vs * 1.94384          # m/s -> kt
+
+
+def _beta_drift_kt(la):
+    s = math.sqrt(max(math.cos(math.radians(la)), 0.30) / math.cos(math.radians(20.0)))
+    th = math.radians(BETA_DRIFT_DIR)
+    return BETA_DRIFT_KT * s * math.sin(th), BETA_DRIFT_KT * s * math.cos(th)   # (u,v) kt
+
+
+def _advect(la, lo, u_kt, v_kt, dt_h):
+    dla = v_kt * dt_h / 60.0
+    dlo = u_kt * dt_h / 60.0 / max(0.2, math.cos(math.radians(la)))
+    return la + dla, lo + dlo
+
+
+def _shear_kt(env, t_h, la, lo):
+    du = (env.annulus_mean(env.u[200], t_h, la, lo, 0.0, 270.0)
+          - env.annulus_mean(env.u[850], t_h, la, lo, 0.0, 270.0))
+    dv = (env.annulus_mean(env.v[200], t_h, la, lo, 0.0, 270.0)
+          - env.annulus_mean(env.v[850], t_h, la, lo, 0.0, 270.0))
+    return math.hypot(du, dv) * 1.94384
+
+
+def _shear_vec_kt(env, t_h, la, lo):
+    """Deep-layer shear VECTOR (u,v) in kt -- direction matters for the dry-air upgrade:
+    dry air ventilates a TC most effectively when it enters from the upshear side."""
+    du = (env.annulus_mean(env.u[200], t_h, la, lo, 0.0, 270.0)
+          - env.annulus_mean(env.u[850], t_h, la, lo, 0.0, 270.0))
+    dv = (env.annulus_mean(env.v[200], t_h, la, lo, 0.0, 270.0)
+          - env.annulus_mean(env.v[850], t_h, la, lo, 0.0, 270.0))
+    return du * 1.94384, dv * 1.94384
+
+
+def _rh_quadrant_min(env, fld3d, t_h, la, lo, r0_nm, r1_nm, upshear_uv=None):
+    """RH sampled in four 90-deg sectors of the mid-level annulus, returning
+    (annulus_mean, driest_quadrant, upshear_quadrant). The annulus mean is what the
+    baseline FBYT uses; the driest/upshear values are what an asymmetric dry-air
+    intrusion actually looks like -- a value the azimuthal mean structurally hides.
+    upshear_uv is the shear vector (u,v); the upshear direction is OPPOSITE it (where
+    the storm's own convection can't replenish moisture)."""
+    coslat = max(0.2, math.cos(math.radians(la)))
+    r_mid = 0.5 * (r0_nm + r1_nm)
+    # centre azimuth of each quadrant (math convention: 0=E, 90=N)
+    quad_means = []
+    for q_center in (45, 135, 225, 315):
+        azs = np.deg2rad(np.linspace(q_center - 45, q_center + 45, 7))
+        rs = np.linspace(r0_nm, r1_nm, 3)[:, None]
+        dla = (rs / 60.0) * np.sin(azs)[None, :]
+        dlo = (rs / 60.0) * np.cos(azs)[None, :] / coslat
+        vals = env.sample(fld3d, t_h, (la + dla).ravel(), (lo + dlo).ravel())
+        with np.errstate(invalid='ignore'):
+            _qm = np.nanmean(vals) if np.any(np.isfinite(vals)) else np.nan
+        quad_means.append((q_center, float(_qm)))
+    ann_mean = float(np.nanmean([m for _, m in quad_means]))
+    driest = min(m for _, m in quad_means)
+    upshear = None
+    if upshear_uv is not None:
+        su, sv = upshear_uv
+        if math.hypot(su, sv) > 1e-6:
+            up_az = math.degrees(math.atan2(-sv, -su)) % 360.0   # opposite the shear vector
+            upshear = min(quad_means, key=lambda qm: abs(((qm[0] - up_az + 180) % 360) - 180))[1]
+    return ann_mean, driest, (upshear if upshear is not None else driest)
+
+
+def mpi_coeffs_for_basin(storm_id):
+    """(A,B,C) for the SST->MPI curve. Atlantic / E+C Pacific get the cooler fit; WPac
+    (and IO/SH, which also host very intense TCs over huge warm pools) keep the hot one.
+    Unknown/blank storm_id -> hot default (byte-identical to pre-basin-tuning behavior)."""
+    return (MPI_ATL_A, MPI_ATL_B, MPI_ATL_C) \
+        if (storm_id or '')[:2].upper() in ('AL', 'EP', 'CP') \
+        else (MPI_A, MPI_B, MPI_C)
+
+
+def _mpi_kt(sst_c, coeffs=None):
+    A, B, C = coeffs if coeffs is not None else (MPI_A, MPI_B, MPI_C)
+    if not np.isfinite(sst_c):
+        return MPI_MIN_KT
+    return float(np.clip(A + B * math.exp(C * (sst_c - 30.0)), MPI_MIN_KT, MPI_MAX_KT))
+
+
+def _spinup_gain(v_kt):
+    """Organization gate on the UPWARD relaxation rate, in [SPINUP_FLOOR, 1]. Linear in V
+    from the floor at invest strength (SPINUP_V0_KT) to 1.0 once the storm is a coherent
+    vortex (SPINUP_V1_KT). Turns the front-loaded relaxation into a realistic slow-then-
+    accelerating spin-up so a weak invest can't relax toward MPI at an organized storm's
+    rate. (Weakening is unaffected -- this only scales the strengthening branch.)"""
+    f = (v_kt - SPINUP_V0_KT) / max(SPINUP_V1_KT - SPINUP_V0_KT, 1e-6)
+    return float(np.clip(SPINUP_FLOOR + (1.0 - SPINUP_FLOOR) * f, SPINUP_FLOOR, 1.0))
+
+
+def _shear_factor(shr_kt, v_kt):
+    """Multiplicative shear brake on the target intensity, in [SHEAR_FACTOR_FLOOR, 1].
+    Nonlinear in shear and scaled by storm strength: a weak/forming vortex loses far more of
+    its ceiling per kt of shear than a mature one (strength multiplier ~1.5x at 25 kt, ~0.9x
+    at 120 kt). Replaces the old weak linear `- 1.1*shr` penalty."""
+    mult = float(np.clip(1.7 - 0.007 * v_kt, 0.85, 1.7))       # V=25->1.53, V=120->0.86
+    se = max(shr_kt * mult - SHEAR_KNEE_KT, 0.0)
+    return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, SHEAR_FACTOR_FLOOR, 1.0))
+
+
+def _fmt_lon(lo):
+    """Hemisphere-aware lon for DEBUG lines ('121.6W', not '-121.6E')."""
+    e = lo % 360.0
+    return f"{e:.1f}E" if e <= 180.0 else f"{360.0 - e:.1f}W"
+
+
+def _ah_mslp(v_kt):
+    """Inverse Atkinson-Holliday: the same wind-pressure relationship the rest of
+    tropical_wpac.py leans on, so FBYT's MSLP is consistent with the house blend."""
+    return max(870.0, 1010.0 - (max(v_kt, 1.0) / 6.7) ** (1.0 / 0.644))
+
+
+def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
+    """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp').
+    Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
+    dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
+    upshear/driest quadrant instead of only the annulus mean, so asymmetric dry-air
+    intrusion (invisible to the azimuthal mean) can suppress intensity.
+    mpi_coeffs=(A,B,C) selects the SST->MPI curve (see mpi_coeffs_for_basin); None keeps
+    the WPac-hot default. The UPWARD relaxation rate is always organization-gated
+    (SPINUP_*), so this no longer balloons a weak invest toward MPI."""
+    la, lo = float(init['lat']), float(init['lon'])
+    V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
+    was_land = env.is_land(la, lo)
+    out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))]}
+    t = 0.0
+    while t < FCST_HOURS - 1e-6:
+        # --- track: Heun / RK2 with steering + beta drift ------------------------
+        u1, v1 = _steering_kt(env, t, la, lo, V)
+        bu, bv = _beta_drift_kt(la)
+        la_p, lo_p = _advect(la, lo, u1 + bu, v1 + bv, DT_H)
+        u2, v2 = _steering_kt(env, t + DT_H, la_p, lo_p, V)
+        um, vm = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
+        la_n, lo_n = _advect(la, lo, um, vm, DT_H)
+        trans_kt = math.hypot(um, vm)
+
+        # --- intensity ------------------------------------------------------------
+        on_land = env.is_land(la_n, lo_n)
+        if on_land:
+            if not was_land:
+                V *= LAND_R_FACTOR                                  # landfall knockdown
+            V = LAND_VB_KT + (V - LAND_VB_KT) * math.exp(-LAND_ALPHA_PER_H * DT_H)
+        else:
+            sst = env.disk_mean_static(env.sst_c, la_n, lo_n, 60.0)
+            cool = min(COOL_MAX_C, 0.55 * (V / 100.0) ** 2
+                       * float(np.clip(6.0 / max(trans_kt, 3.0), 0.5, 2.2)))
+            vpot = _mpi_kt((sst if np.isfinite(sst) else 26.0) - cool, mpi_coeffs)
+            shr = _shear_kt(env, t + DT_H, la_n, lo_n)
+            if dry_air_aware:
+                # FBY2: sample RH by quadrant and weight the UPSHEAR (driest reachable)
+                # side, which the annulus mean structurally hides. An asymmetric dry
+                # notch -- exactly Bavi's NW intrusion -- now pulls the target down.
+                _suv = _shear_vec_kt(env, t + DT_H, la_n, lo_n)
+                # Sample a TIGHTER ring (60-300 nm: where an intrusion actually reaches the
+                # core) and the DRIER of 600/700 mb -- dry slots often sit at 700 mb (exactly
+                # where the FrostByte RH map shows Bavi's notch) while 600 mb stays moist.
+                _ann, _dry, _up = _rh_quadrant_min(env, env.rh600, t + DT_H, la_n, lo_n,
+                                                   60.0, 300.0, upshear_uv=_suv)
+                _rh7 = getattr(env, 'rh700', None)
+                if _rh7 is not None:
+                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, t + DT_H, la_n, lo_n,
+                                                     60.0, 300.0, upshear_uv=_suv)
+                    if np.isfinite(_u7) and (not np.isfinite(_up) or _u7 < _up):
+                        _ann, _dry, _up = _a7, _d7, _u7
+                rh = (1.0 - DRY_WEIGHT) * (_ann if np.isfinite(_ann) else RH_REF) \
+                    + DRY_WEIGHT * (_up if np.isfinite(_up) else RH_REF)
+                rhf = float(np.clip(0.6 + 0.008 * rh, 0.70, 1.04))
+                # hard ventilation brake: a very dry upshear quadrant (<35%) caps the
+                # target further -- the WISHE feedback can't run when dry air floods the
+                # inflow. Scales smoothly so it only bites on genuine intrusions.
+                if np.isfinite(_up) and _up < 52.0:
+                    rhf *= float(np.clip(DRY_VENT_PENALTY + (1 - DRY_VENT_PENALTY) * (_up / 52.0),
+                                         DRY_VENT_PENALTY, 1.0))
+            else:
+                rh = env.annulus_mean(env.rh600, t + DT_H, la_n, lo_n, 120.0, 420.0)
+                rhf = float(np.clip(0.6 + 0.008 * (rh if np.isfinite(rh) else RH_REF), 0.70, 1.04))
+            # Target = MPI, discounted for moisture (rhf, capped at 1.0 so dry air can only
+            # LOWER it -- never a super-MPI bonus) and braked nonlinearly for shear, harder on
+            # weak storms. This is what keeps a sheared marginal invest from relaxing toward a
+            # warm-SST MPI it can never reach.
+            v_tgt = max(vpot * min(rhf, 1.0) * _shear_factor(shr, V), V_FLOOR_KT)
+            if v_tgt > V:
+                kappa = KAPPA_UP_PER_DAY * _spinup_gain(V)   # organization-gated spin-up
+            else:
+                kappa = KAPPA_DOWN_PER_DAY
+            if dry_air_aware and np.isfinite(_up) and _up < 52.0 and v_tgt < V:
+                # Dry air in the upshear inflow doesn't just lower the ceiling, it speeds
+                # the collapse toward it (ventilation flushes the warm core). Boost the
+                # weakening rate up to ~1.8x as the upshear quadrant dries below 52%.
+                kappa *= float(np.clip(1.0 + 0.8 * (52.0 - _up) / 52.0, 1.0, 1.8))
+            V += (v_tgt - V) * (1.0 - math.exp(-kappa * DT_H / 24.0))
+        V = max(V, V_FLOOR_KT)
+        was_land = on_land
+        la, lo, t = la_n, lo_n, t + DT_H
+
+        if abs(t / 6.0 - round(t / 6.0)) < 1e-6:
+            out['fhr'].append(int(round(t)))
+            out['lat'].append(la); out['lon'].append(lo)
+            out['vmax'].append(int(round(V))); out['mslp'].append(int(round(_ah_mslp(V))))
+    if verbose:
+        print(f"[DEBUG] FBYT: integrated {len(out['fhr'])} taus; "
+              f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt.")
+    return out
+
+
+# ================================ ATCF OUTPUT ==================================
+def to_atcf(storm_id, dtg, rec, tech=TECH_ID):
+    m = __import__('re').match(r'([A-Za-z]{2})(\d{2})(\d{4})', storm_id or '')
+    if not m:
+        return ''
+    basin2, num = m.group(1).upper(), m.group(2)
+    lines = []
+    for k in range(len(rec['fhr'])):
+        la, lo = rec['lat'][k], rec['lon'][k]
+        lat_s = f"{abs(la) * 10:.0f}{'N' if la >= 0 else 'S'}"
+        lon_e = lo % 360.0
+        lon_s = f"{lon_e * 10:.0f}E" if lon_e <= 180 else f"{(360 - lon_e) * 10:.0f}W"
+        lines.append(f"{basin2}, {num}, {dtg}, 03, {tech:>4s}, {rec['fhr'][k]:3d}, "
+                     f"{lat_s}, {lon_s}, {rec['vmax'][k]:3d}, {rec['mslp'][k]:4d}, XX")
+    return "\n".join(lines)
+
+
+def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
+    """Splice-ready entry point. init={'dtg','lat','lon','vmax',['mslp']}. '' on ANY failure.
+    Emits the baseline FBYT and, when include_fby2, the dry-air-aware FBY2 -- both from ONE
+    GFS environment load (they read identical fields, so the second run is nearly free)."""
+    t0 = time.monotonic()
+    try:
+        if not init or not all(np.isfinite([init.get('lat', np.nan), init.get('lon', np.nan)])):
+            print("[DEBUG] FBYT: no usable initial fix; skipping.")
+            return ''
+        env = Environment.from_gfs(float(init['lat']), float(init['lon']), storm_id=storm_id)
+        # Use a successfully-built env regardless of wall-clock: from_gfs is self-bounded by its
+        # own retry/lookback caps, and under NOMADS throttling the backoff retries can legitimately
+        # push a GOOD build to ~70-90s. Discarding it for being slow was throwing away the very
+        # data the retries just fought to get. Only bail when the build genuinely failed.
+        if env is None:
+            return ''
+        dtg = str(init.get('dtg') or f"{datetime.now(timezone.utc):%Y%m%d%H}")
+        _mpi = mpi_coeffs_for_basin(storm_id)   # cooler ceiling for AL/EP/CP; hot for WPac
+        rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi)
+        parts = [to_atcf(storm_id, dtg, rec, tech='FBYT')]
+        if include_fby2:
+            try:
+                _suv0 = _shear_vec_kt(env, 0.0, float(init['lat']), float(init['lon']))
+                _a0, _d0, _u0 = _rh_quadrant_min(env, env.rh600, 0.0, float(init['lat']),
+                                                 float(init['lon']), 60.0, 300.0, upshear_uv=_suv0)
+                _msg = f"600mb ann {_a0:.0f}%/up {_u0:.0f}%"
+                _rh7 = getattr(env, 'rh700', None)
+                if _rh7 is not None:
+                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, 0.0, float(init['lat']),
+                                                     float(init['lon']), 60.0, 300.0, upshear_uv=_suv0)
+                    _msg += f"; 700mb ann {_a7:.0f}%/up {_u7:.0f}%"
+                print(f"[DEBUG] FBY2 t0 moisture (60-300nm ring): {_msg} "
+                      f"(vent brake fires <45% upshear; rhf caps at RH>=55).")
+                las, los = env._ring_pts(float(init['lat']), float(init['lon']),
+                                         60.0, 300.0, 48, 6)
+                for _lvl in (700, 600, 500, 300):
+                    _fld = getattr(env, f'rh{_lvl}', None)
+                    if _fld is None:
+                        continue
+                    _raw = env.sample(_fld, 0.0, las, los)
+                    print(f"[DEBUG] ring raw min/p10/mean {_lvl}mb: "
+                          f"{np.nanmin(_raw):.0f}/{np.nanpercentile(_raw, 10):.0f}/"
+                          f"{np.nanmean(_raw):.0f}%")
+                _su, _sv = _suv0
+                print(f"[DEBUG] upshear az = "
+                      f"{math.degrees(math.atan2(-_sv, -_su)) % 360:.0f}deg "
+                      f"(0=E,90=N); Bavi slot is ~N/NE")
+                # upshear-quadrant distribution (sizes the sampler fix)
+                _upaz = math.degrees(math.atan2(-_sv, -_su)) % 360.0
+                _qc = min((45, 135, 225, 315),
+                          key=lambda c: abs(((c - _upaz + 180) % 360) - 180))
+                _cl = max(0.2, math.cos(math.radians(float(init['lat']))))
+                _qaz = np.deg2rad(np.linspace(_qc - 45, _qc + 45, 15))
+                _qrs = np.linspace(60.0, 300.0, 5)[:, None]
+                _qdla = (_qrs / 60.0) * np.sin(_qaz)[None, :]
+                _qdlo = (_qrs / 60.0) * np.cos(_qaz)[None, :] / _cl
+                for _lvl in (700, 600):
+                    _qf = getattr(env, f'rh{_lvl}', None)
+                    if _qf is None:
+                        continue
+                    _q = env.sample(_qf, 0.0, (float(init['lat']) + _qdla).ravel(),
+                                    (float(init['lon']) + _qdlo).ravel())
+                    _q = _q[np.isfinite(_q)]
+                    if _q.size:
+                        print(f"[DEBUG] upshear-quad {_lvl}mb (ctr {_qc}deg): "
+                              f"min {np.nanmin(_q):.0f}/p10 {np.nanpercentile(_q, 10):.0f}/"
+                              f"p25 {np.nanpercentile(_q, 25):.0f}/mean {np.nanmean(_q):.0f}%; "
+                              f"{100.0 * np.mean(_q < 50.0):.0f}% of pts <50%")
+                # WHERE could the brake fire? Only over water (land taus bypass the
+                # dry-air branch entirely), and only meaningfully while the storm's alive.
+                _scan = []
+                for _k in range(len(rec['fhr'])):
+                    _th = float(rec['fhr'][_k])
+                    _la, _lo = rec['lat'][_k], rec['lon'][_k]
+                    if env.is_land(_la, _lo):
+                        continue                      # land branch skips the brake
+                    _sv = _shear_vec_kt(env, _th, _la, _lo)
+                    _, _, _uu = _rh_quadrant_min(env, env.rh600, _th, _la, _lo,
+                                                 60.0, 300.0, upshear_uv=_sv)
+                    _r7 = getattr(env, 'rh700', None)
+                    if _r7 is not None:
+                        _, _, _u7 = _rh_quadrant_min(env, _r7, _th, _la, _lo,
+                                                     60.0, 300.0, upshear_uv=_sv)
+                        if np.isfinite(_u7) and (not np.isfinite(_uu) or _u7 < _uu):
+                            _uu = _u7
+                    _scan.append((int(_th), _uu, int(rec['vmax'][_k])))
+                _fire = [(t, u, v) for (t, u, v) in _scan
+                         if np.isfinite(u) and u < 52.0]
+                _live = [x for x in _fire if x[2] > 40]
+                if not _fire:
+                    print("[DEBUG] brake: upshear never <52% over water on track "
+                          "-> FBY2==FBYT is correct (dry air only inland/too late)")
+                else:
+                    _t, _u, _v = _fire[0]
+                    _verdict = ("REAL BUG (should diverge)" if _live
+                                else "brake only fires once storm already <40kt "
+                                     "-> FBY2==FBYT expected")
+                    print(f"[DEBUG] brake fires (over water) at {len(_fire)} taus "
+                          f"(first f{_t}: up {_u:.0f}%, V {_v}kt); while V>40kt: "
+                          f"{len(_live)} taus -> {_verdict}")
+            except Exception:
+                pass
+            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi)
+            parts.append(to_atcf(storm_id, dtg, rec2, tech='FBY2'))
+            print(f"[DEBUG] FBYT: FBYT end {rec['vmax'][-1]}kt, "
+                  f"FBY2 end {rec2['vmax'][-1]}kt "
+                  f"(peak {max(rec['vmax'])} vs {max(rec2['vmax'])}kt).")
+        txt = "\n".join(p for p in parts if p)
+        print(f"[DEBUG] FBYT: emitted {len(txt.splitlines())} ATCF lines "
+              f"(cycle {getattr(env, 'cycle', None)}, {time.monotonic() - t0:.1f}s).")
+        return txt
+    except Exception as e:
+        print(f"[DEBUG] FBYT failed ({type(e).__name__}: {e}); continuing without it.")
+        return ''

@@ -1,0 +1,202 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <defs>
+    <!-- Glossy frostbyte rim / banner -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d3f1ff"/>
+      <stop offset="12%" stop-color="#83d8f7"/>
+      <stop offset="42%" stop-color="#2f9fdd"/>
+      <stop offset="72%" stop-color="#1c79bd"/>
+      <stop offset="100%" stop-color="#0e5290"/>
+    </linearGradient>
+
+    <!-- Cool dark navy field -->
+    <radialGradient id="bgGrad" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#173f68"/>
+      <stop offset="58%" stop-color="#0b2342"/>
+      <stop offset="100%" stop-color="#051324"/>
+    </radialGradient>
+
+    <!-- Feather: cyan tip -> frosted gold base -->
+    <linearGradient id="featherGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c9f3ff"/>
+      <stop offset="50%" stop-color="#e9f7ef"/>
+      <stop offset="100%" stop-color="#f3e2a3"/>
+    </linearGradient>
+
+    <!-- Glassy blue orb -->
+    <radialGradient id="orbGrad" cx="38%" cy="32%" r="74%">
+      <stop offset="0%" stop-color="#eafaff"/>
+      <stop offset="16%" stop-color="#bdeeff"/>
+      <stop offset="45%" stop-color="#4db4ec"/>
+      <stop offset="76%" stop-color="#1574c0"/>
+      <stop offset="100%" stop-color="#06366a"/>
+    </radialGradient>
+
+    <!-- Metallic silver-blue arrow -->
+    <linearGradient id="arrowGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6f9cbb"/>
+      <stop offset="35%" stop-color="#eaf6ff"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#cfe6f4"/>
+      <stop offset="100%" stop-color="#5b86a8"/>
+    </linearGradient>
+
+    <!-- Cool white-blue clouds -->
+    <linearGradient id="cloudGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#eaf6fd"/>
+      <stop offset="100%" stop-color="#c3dcec"/>
+    </linearGradient>
+
+    <!-- Top glass sheen -->
+    <linearGradient id="sheenGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="42%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="62%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="glowGrad" cx="50%" cy="50%" r="50%">
+      <stop offset="70%" stop-color="#0a3a66" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#0a3a66" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3"/>
+    </filter>
+    <filter id="softer" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <filter id="dropdark" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#04203c" flood-opacity="0.55"/>
+    </filter>
+
+    <clipPath id="inner"><circle cx="256" cy="256" r="226"/></clipPath>
+
+    <!-- One sunburst ray, apex at emblem center -->
+    <polygon id="ray" points="256,232 250.5,44 261.5,44"/>
+    <!-- One wing feather, base at hub (0,0), tip toward -x -->
+    <path id="feather" d="M0,-9 C -45,-10 -90,-8 -118,-2 C -126,-1 -126,1 -118,2 C -90,8 -45,10 0,9 Z"/>
+
+    <!-- Left wing assembly (mirrored for the right) -->
+    <g id="leftwing">
+      <g transform="translate(212,224)" fill="url(#featherGrad)" stroke="#1f5f8c" stroke-width="1" stroke-linejoin="round" stroke-opacity="0.55">
+        <!-- coverts (short, behind) -->
+        <use href="#feather" transform="rotate(-20) scale(0.50)"/>
+        <use href="#feather" transform="rotate(-8) scale(0.52)"/>
+        <use href="#feather" transform="rotate(4) scale(0.50)"/>
+        <use href="#feather" transform="rotate(16) scale(0.46)"/>
+        <!-- main flight feathers (bottom drawn first) -->
+        <use href="#feather" transform="rotate(33) scale(0.74)"/>
+        <use href="#feather" transform="rotate(20) scale(0.88)"/>
+        <use href="#feather" transform="rotate(8) scale(0.99)"/>
+        <use href="#feather" transform="rotate(-4) scale(1.06)"/>
+        <use href="#feather" transform="rotate(-16) scale(1.00)"/>
+        <use href="#feather" transform="rotate(-29) scale(0.86)"/>
+      </g>
+    </g>
+  </defs>
+
+  <!-- soft outer glow -->
+  <circle cx="256" cy="262" r="252" fill="url(#glowGrad)" filter="url(#softer)"/>
+
+  <!-- rim -->
+  <circle cx="256" cy="256" r="250" fill="#072a4c"/>
+  <circle cx="256" cy="256" r="248" fill="url(#rimGrad)"/>
+  <circle cx="256" cy="256" r="248" fill="none" stroke="#d8f4ff" stroke-width="1.5" stroke-opacity="0.8"/>
+  <circle cx="256" cy="256" r="227" fill="none" stroke="#06365f" stroke-width="3"/>
+
+  <!-- field + everything clipped to inner disc -->
+  <circle cx="256" cy="256" r="226" fill="url(#bgGrad)"/>
+  <g clip-path="url(#inner)">
+
+    <!-- sunburst rays -->
+    <g>
+      <g fill="#93e6ff" opacity="0.30">
+        <use href="#ray" transform="rotate(0 256 232)"/>
+        <use href="#ray" transform="rotate(30 256 232)"/>
+        <use href="#ray" transform="rotate(60 256 232)"/>
+        <use href="#ray" transform="rotate(90 256 232)"/>
+        <use href="#ray" transform="rotate(120 256 232)"/>
+        <use href="#ray" transform="rotate(150 256 232)"/>
+        <use href="#ray" transform="rotate(180 256 232)"/>
+        <use href="#ray" transform="rotate(210 256 232)"/>
+        <use href="#ray" transform="rotate(240 256 232)"/>
+        <use href="#ray" transform="rotate(270 256 232)"/>
+        <use href="#ray" transform="rotate(300 256 232)"/>
+        <use href="#ray" transform="rotate(330 256 232)"/>
+      </g>
+      <g fill="#3f9fd0" opacity="0.18">
+        <use href="#ray" transform="rotate(15 256 232)"/>
+        <use href="#ray" transform="rotate(45 256 232)"/>
+        <use href="#ray" transform="rotate(75 256 232)"/>
+        <use href="#ray" transform="rotate(105 256 232)"/>
+        <use href="#ray" transform="rotate(135 256 232)"/>
+        <use href="#ray" transform="rotate(165 256 232)"/>
+        <use href="#ray" transform="rotate(195 256 232)"/>
+        <use href="#ray" transform="rotate(225 256 232)"/>
+        <use href="#ray" transform="rotate(255 256 232)"/>
+        <use href="#ray" transform="rotate(285 256 232)"/>
+        <use href="#ray" transform="rotate(315 256 232)"/>
+        <use href="#ray" transform="rotate(345 256 232)"/>
+      </g>
+    </g>
+
+    <!-- METEOROLOGICAL ARROW (behind orb) -->
+    <g filter="url(#dropdark)">
+      <!-- tail fletching -->
+      <path d="M256,150 L242,170 L256,164 L270,170 Z" fill="url(#arrowGrad)" stroke="#3c6c90" stroke-width="1"/>
+      <!-- shaft -->
+      <rect x="251.5" y="160" width="9" height="150" rx="3" fill="url(#arrowGrad)" stroke="#3c6c90" stroke-width="1"/>
+      <!-- head -->
+      <path d="M256,330 L238,300 L251.5,300 L251.5,288 L260.5,288 L260.5,300 L274,300 Z" fill="url(#arrowGrad)" stroke="#3c6c90" stroke-width="1"/>
+    </g>
+
+    <!-- WINGS -->
+    <g filter="url(#dropdark)">
+      <use href="#leftwing"/>
+      <use href="#leftwing" transform="translate(512,0) scale(-1,1)"/>
+    </g>
+
+    <!-- ORB -->
+    <g>
+      <circle cx="256" cy="230" r="46" fill="#06294d"/>
+      <circle cx="256" cy="230" r="44" fill="url(#orbGrad)"/>
+      <!-- bottom rim light -->
+      <path d="M218,248 A44,44 0 0 0 294,248" fill="none" stroke="#bfeaff" stroke-width="3" stroke-opacity="0.45" stroke-linecap="round"/>
+      <!-- specular highlights -->
+      <ellipse cx="241" cy="212" rx="15" ry="9" fill="#ffffff" opacity="0.85" filter="url(#soft)"/>
+      <circle cx="236" cy="208" r="4" fill="#ffffff" opacity="0.95"/>
+      <circle cx="256" cy="230" r="44" fill="none" stroke="#9fd8f5" stroke-width="1.2" stroke-opacity="0.6"/>
+    </g>
+
+    <!-- CLOUD BANK -->
+    <g filter="url(#dropdark)">
+      <!-- back puff (depth) -->
+      <path d="M158,348 C150,330 162,314 180,318 C188,300 214,300 224,314 C234,300 262,300 272,316 C282,300 308,302 314,320 C332,314 350,328 342,348 Z"
+            fill="#cfe6f3" opacity="0.7"/>
+      <!-- main cloud -->
+      <path d="M150,352 C140,330 152,310 172,312 C178,292 206,288 218,304 C228,286 256,286 266,304 C276,286 304,288 312,308 C330,300 356,308 350,330 C366,332 368,350 352,352 Z"
+            fill="url(#cloudGrad)" stroke="#a9c8de" stroke-width="1" stroke-opacity="0.7"/>
+      <!-- highlight bumps -->
+      <path d="M180,316 C188,300 212,298 222,312" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.8"/>
+      <path d="M268,308 C278,292 302,294 310,312" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.75"/>
+    </g>
+
+    <!-- top glass sheen -->
+    <ellipse cx="256" cy="150" rx="220" ry="150" fill="url(#sheenGrad)"/>
+  </g>
+
+  <!-- inner bevel highlight -->
+  <circle cx="256" cy="256" r="224" fill="none" stroke="#7fd4f4" stroke-width="1.4" stroke-opacity="0.35"/>
+
+  <!-- FROSTBYTE label plate (mini frostbyte badge) -->
+  <g filter="url(#dropdark)">
+    <rect x="104" y="392" width="304" height="52" rx="15" fill="#07365f"/>
+    <rect x="106" y="394" width="300" height="48" rx="13" fill="url(#rimGrad)"/>
+    <rect x="106" y="394" width="300" height="48" rx="13" fill="none" stroke="#d8f4ff" stroke-width="1.5" stroke-opacity="0.85"/>
+    <rect x="112" y="398" width="288" height="20" rx="9" fill="#ffffff" opacity="0.22"/>
+    <text x="256" y="426" text-anchor="middle"
+          font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="34"
+          letter-spacing="3" fill="#ffffff" stroke="#0c3a63" stroke-width="2.5" paint-order="stroke">FROSTBYTE</text>
+  </g>
+</svg>

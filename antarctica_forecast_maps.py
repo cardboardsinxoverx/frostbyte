@@ -1,0 +1,251 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+FROSTBYTE — Antarctica Forecast Charts
+======================================
+A thin companion to ``antarctica_weather_maps.py`` that drives the multi-model
+forecast suite in ``forecast_maps.py`` over the Antarctic domains, instead of
+writing a second 1400-line adapter.
+
+HOW IT WORKS (the layering)
+---------------------------
+``forecast_maps.py`` is already region-driven: every product reads ``wm.EXTENT``
+at call time and subsets whatever global model it fetched to that box. So all we
+do is:
+
+  1. ``ant._apply_region_patches(domain)`` — set the Antarctic ``wm.EXTENT`` (and
+     ``ant.ANT_EXTENT`` for the station filter), plus the Southern-Hemisphere
+     physics (cyclonic-positive vorticity, the -v trough/ridge scan) and the
+     research-station overlay. This also repoints a couple of data fetchers...
+
+  2. ``fm._apply_model_patches()`` — ...which this immediately OVERRIDES, handing
+     ALL forecast data back to ``forecast_maps`` at the correct forecast hour
+     (its ``thickness`` product self-manages ``fetch_precip_rate``, so nothing
+     from step 1 leaks a stale hour). The Antarctic extent, SH physics, and
+     stations from step 1 survive untouched.
+
+  3. Redirect ``wm.OUTPUT_DIR`` to ``output/antarctica/<domain>/`` so fm's
+     region-agnostic ``fcst_<model>_*`` filenames can't collide with the CONUS
+     forecast PNGs (or with each other across domains).
+
+GLOBAL MODELS ONLY
+------------------
+Only ``gfs`` (default) and ``ecmwf`` are offered: NAM / HRRR / NAM-3km / RAP are
+CONUS-gridded and have no Antarctic data. The convective / CONUS-radar products
+(refc, simsat, simwv, cprecip, smoke, haboob) are hrrr/nam3k-gated and are
+skipped by ``all``; you can still request them individually (they'll no-op).
+
+SAME ANTARCTIC CAVEATS AS THE ANALYSIS ADAPTER
+----------------------------------------------
+  * PlateCarree (Tier 1): sectors stretch east-west toward the pole.
+  * Interior MSLP is a sub-ice-sheet reduction artifact.
+  * Titles route through ``fm._title`` (wrapped here to read the domain name);
+    the one exception is fm's own surface ``mslp`` header, which still says
+    "CONUS" — for a properly-titled Antarctic surface forecast use the analysis
+    adapter's forecast-hour mode instead:
+        python antarctica_weather_maps.py mslp --domain AP --fhr 24
+
+USAGE
+-----
+    python antarctica_forecast_maps.py mslp --domain AP --fhr 24
+    python antarctica_forecast_maps.py wind300 --domain RS --fhr 48
+    python antarctica_forecast_maps.py slpprecip --domain WD --fhr 0-72/6 --animate
+    python antarctica_forecast_maps.py pwat --domain WD --model ecmwf --fhr 24
+    python antarctica_forecast_maps.py all --domain AP --fhr 24
+"""
+
+import os
+import sys
+import shutil
+import logging
+import argparse
+from datetime import datetime, timedelta, timezone
+
+import weather_maps as wm
+import forecast_maps as fm
+import antarctica_weather_maps as ant
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# Global-coverage models only (polar data). fm's other keys are CONUS grids.
+GLOBAL_MODELS = ('gfs', 'ecmwf')
+
+# CONUS-radar / convective-only products (hrrr/nam3k-gated) — no Antarctic data.
+# Skipped by `all`; still reachable individually so the CLI never lies about
+# what exists, they just fall through fm's own model gating.
+POLAR_DEAD = {'refc', 'simsat', 'simwv', 'smoke', 'smokecol', 'cprecip', 'haboob'}
+
+OUTPUT_BASE = os.path.join(os.getcwd(), 'output', 'antarctica')
+
+
+def _antarctic_title(product):
+    """Replacement for fm._title so on-map titles read the Antarctic domain
+    instead of the hardcoded 'CONUS'. Covers every product that routes through
+    fm._title (all but fm's own surface-mslp header)."""
+    return (f"{fm._md()['label']} F{fm.FHR:03d} Forecast — "
+            f"{ant.DOMAIN_NAME}: {product}")
+
+
+def _apply_patches(domain, model):
+    """Point weather_maps + forecast_maps at the Antarctic domain and a global
+    model. Order matters — see the module docstring."""
+    ant._apply_region_patches(domain)      # Antarctic extent + SH physics + stations
+    fm.MODEL = model
+    fm._apply_model_patches()              # fm reclaims all forecast data fetchers
+
+    # CRITICAL: fm's fetchers pull a hardcoded CONUS `BOX` for the NCSS/grib
+    # request (wm.EXTENT only crops the DISPLAY — that's why apply_sector works
+    # inside CONUS but a whole other continent renders as a collapsed constant
+    # field). Redirect the fetch box to the buffered Antarctic domain so every
+    # fm fetcher (upper-air, surface, precip, grib) pulls the right region.
+    n, s, w, e = ant._clamped_box(ant.ANT_EXTENT)
+    fm.BOX = dict(north=n, south=s, west=w, east=e)
+
+    fm._title = _antarctic_title           # de-CONUS the titles
+    out_dir = os.path.join(OUTPUT_BASE, domain.lower())
+    os.makedirs(out_dir, exist_ok=True)
+    wm.OUTPUT_DIR = out_dir                 # isolate from the CONUS forecast PNGs
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="FROSTBYTE Antarctica Forecast Charts (global models)")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--domain', default='AP', metavar='CODE',
+                        help="domain: " + ", ".join(
+                            f"{k} ({v['name']})" for k, v in ant.DOMAINS.items()))
+    common.add_argument('--model', default='gfs', metavar='NAME',
+                        help="global model: " + ", ".join(
+                            f"{k} ({fm.MODELS[k]['label']}, to F{fm.MODELS[k]['max_fhr']:03d})"
+                            for k in GLOBAL_MODELS))
+    common.add_argument('--fhr', default='24', metavar='SPEC',
+                        help="forecast hour(s): '24', '0,24,48', or '0-120/24' "
+                             "(range step defaults to 6). Clamped to the model max.")
+    common.add_argument('--run', default='latest', metavar='YYYYMMDDHH',
+                        help="pin a specific model cycle instead of the newest.")
+    common.add_argument('--animate', action='store_true',
+                        help="render the --fhr range as animation frames and emit "
+                             "the ANIM_* manifest for the GUI flip-player.")
+    common.add_argument('--fps', default='8', metavar='N',
+                        help="animation playback rate (with --animate)")
+
+    prods = [k for k in fm.COMMANDS] + ['all']
+    sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
+    for name in prods:
+        tag = '  [no polar data]' if name in POLAR_DEAD else ''
+        sub.add_parser(name, help=(name + tag), parents=[common])
+
+    args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    code = str(getattr(args, 'domain', 'AP')).upper()
+    if code not in ant.DOMAINS:
+        logging.warning(f"Unknown domain '{code}'; falling back to AP. "
+                        f"Valid: {', '.join(ant.DOMAINS)}")
+        code = 'AP'
+
+    model = str(getattr(args, 'model', 'gfs')).lower().strip()
+    if model not in GLOBAL_MODELS:
+        logging.warning(f"Model '{model}' has no Antarctic coverage; using gfs. "
+                        f"(Global models: {', '.join(GLOBAL_MODELS)})")
+        model = 'gfs'
+
+    _apply_patches(code, model)
+    logging.info(f"Domain: {code} — {ant.DOMAIN_NAME}  extent={ant.ANT_EXTENT}  model={model}")
+
+    # --run pin (mirror fm.main's parse) then resolve the cycle.
+    run_spec = str(getattr(args, 'run', 'latest') or 'latest').strip().lower()
+    if run_spec not in ('', 'latest'):
+        try:
+            fm.RUN_PIN = datetime.strptime(run_spec, '%Y%m%d%H').replace(tzinfo=timezone.utc)
+        except ValueError:
+            logging.error(f"--run wants YYYYMMDDHH (got '{run_spec}').")
+            sys.exit(2)
+
+    hours = fm._parse_fhr_spec(args.fhr, fm.MODELS[model]['max_fhr'])
+    try:
+        fm._resolve_run()
+    except Exception as e:
+        logging.error(f"Could not resolve a {fm._md()['label']} cycle: {e}")
+        sys.exit(1)
+
+    # Multi-hour THREDDS politeness: declare the whole valid-time window so the
+    # fetchers pull each level's range in one request (same trick as fm.main).
+    if (len(hours) > 1 and fm.RUN_DT is not None
+            and fm._md()['kind'] == 'thredds' and fm._md().get('range_cache', True)):
+        fm.HOURS_SPAN = (fm.RUN_DT + timedelta(hours=hours[0]),
+                         fm.RUN_DT + timedelta(hours=hours[-1]))
+
+    def _dispatch(cmd):
+        if cmd == 'all':
+            for name, fn in fm.COMMANDS.items():
+                if name in POLAR_DEAD:
+                    continue
+                try:
+                    fn()
+                except Exception as e:
+                    logging.error(f"'{name}' failed: {e}")
+        elif cmd in fm.COMMANDS:
+            fm.COMMANDS[cmd]()
+        else:
+            logging.error(f"Command '{cmd}' is invalid.")
+
+    animate = bool(getattr(args, 'animate', False))
+    try:
+        fps = max(1, int(getattr(args, 'fps', 8) or 8))
+    except (TypeError, ValueError):
+        fps = 8
+    frames_dir, frames = None, []
+    if animate:
+        if args.command == 'all':
+            logging.error("--animate needs a single product, not 'all'.")
+            return
+        if len(hours) < 2:
+            logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
+            return
+        frames_dir = os.path.join(
+            wm.OUTPUT_DIR, f"anim_antfcst_{model}_{args.command}_"
+            f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
+        os.makedirs(frames_dir, exist_ok=True)
+
+    for i, h in enumerate(hours):
+        fm.FHR = h
+        fm.VALID_DT = (fm.RUN_DT + timedelta(hours=h)) if fm.RUN_DT else None
+        if len(hours) > 1:
+            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
+                  f"Rendering F{h:03d}...", flush=True)
+            print(f"\n===== F{h:03d}"
+                  + (f"  (valid {fm.VALID_DT:%a %d %b %HZ})" if fm.VALID_DT else "")
+                  + " =====", flush=True)
+        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                   for fn in os.listdir(wm.OUTPUT_DIR)} if animate else None)
+        try:
+            _dispatch(args.command)
+        except Exception as e:
+            logging.error(f"F{h:03d} failed: {e}")
+            continue
+        if animate:
+            def _is_new(fn):
+                if not fn.lower().endswith('.png'):
+                    return False
+                try:
+                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                except OSError:
+                    return False
+                return fn not in before or m > before[fn] + 0.5
+            for fn in sorted(f for f in os.listdir(wm.OUTPUT_DIR) if _is_new(f)):
+                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+                shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                frames.append(dst)
+
+    if animate:
+        if len(frames) >= 2:
+            print("PROGRESS 0.95 Encoding animation...", flush=True)
+            ant._finish_animation(frames_dir, frames, fps)   # reuse the AU/ANT encoder
+        else:
+            logging.error("Animation produced fewer than 2 frames; nothing to play.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,112 @@
+"""Shared helpers for the Marine Key Messages products (Atlantic / E-Pac / W-Pac).
+
+`marine_key_messages_ATL/EPAC/WPAC` in tropical_atl.py, tropical_epac.py and
+tropical_wpac.py are near-identical twins; these three helpers used to be copied
+verbatim into all three. They are hoisted here so a tweak is one edit, not three.
+
+Design notes:
+  * The three basin scripts are standalone (each defines its own `get_category_color`,
+    `pe_stroke`, category thresholds), so the drawing helpers take those as parameters
+    rather than importing them -- each basin keeps using its own.
+  * The track drawers return an (legend_handle, legend_label) tuple (or None) instead of
+    mutating a handles/labels list, so the caller stays in control of legend order.
+"""
+
+import numpy as np
+import cartopy.crs as ccrs
+from matplotlib.lines import Line2D
+
+
+def frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,
+                        base_ext, lon_clamp, lat_clamp):
+    """Frame the marine map on the storm PATH (observed + official forecast) instead of the
+    whole AOR. Bounds every finite track point, pads for the wind-radii / seas hazards, holds
+    a minimum size so a slow/stationary storm keeps geographic context, locks to `base_ext`'s
+    aspect ratio (so the figure + right-hand panel geometry is unchanged), and slides -- never
+    squashes -- the box back inside `lon_clamp`/`lat_clamp` (the wave field is a plain lon/lat
+    slice that cannot wrap). Returns `base_ext` unchanged on empty input or any failure."""
+    base = list(base_ext)
+    try:
+        aspect = (base[1] - base[0]) / (base[3] - base[2])          # width / height
+        xs = [float(v) for v in list(obs_lons) + list(fc_lons) if np.isfinite(float(v))]
+        ys = [float(v) for v in list(obs_lats) + list(fc_lats) if np.isfinite(float(v))]
+        if not xs or not ys:
+            return base
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        # Pad for the wind-radii / seas hazards and general breathing room (fraction + floor).
+        px = max(4.0, 0.30 * (x1 - x0))
+        py = max(3.0, 0.30 * (y1 - y0))
+        x0 -= px; x1 += px; y0 -= py; y1 += py
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        # Floor: never zoom tighter than this so a near-stationary storm still gets context.
+        w = max(x1 - x0, 22.0)
+        h = max(y1 - y0, 14.0)
+        # Lock to the AOR box aspect so panel geometry stays put, then never exceed the AOR
+        # box itself (a long multi-day track just draws the full AOR). Capping both dims to
+        # the base box -- which already has the target aspect -- preserves that aspect.
+        if w / h > aspect: h = w / aspect
+        else:              w = h * aspect
+        w = min(w, base[1] - base[0])
+        h = min(h, base[3] - base[2])
+        x0, x1 = cx - w / 2.0, cx + w / 2.0
+        y0, y1 = cy - h / 2.0, cy + h / 2.0
+        # Slide (don't squash) back inside the basin's data footprint.
+        lo_x, hi_x = lon_clamp
+        lo_y, hi_y = lat_clamp
+        if x0 < lo_x: x1 += lo_x - x0; x0 = lo_x
+        if x1 > hi_x: x0 -= x1 - hi_x; x1 = hi_x
+        if y0 < lo_y: y1 += lo_y - y0; y0 = lo_y
+        if y1 > hi_y: y0 -= y1 - hi_y; y1 = hi_y
+        ext = [max(x0, lo_x), min(x1, hi_x), max(y0, lo_y), min(y1, hi_y)]
+        print(f"[DEBUG] Marine window framed on storm path: "
+              f"lon {ext[0]:.1f}..{ext[1]:.1f}, lat {ext[2]:.1f}..{ext[3]:.1f}")
+        return ext
+    except Exception as _fe:
+        print(f"[DEBUG] Marine auto-frame failed ({type(_fe).__name__}); using full AOR box.")
+        return list(base_ext)
+
+
+def draw_observed_track(ax, obs_lons, obs_lats, pe_stroke):
+    """Past track in the shear close-up's faint grey-dotted style, so it reads clearly apart
+    from the white forecast centerline. Returns (handle, label) or None when there is no
+    multi-point observed track to draw."""
+    if obs_lons is None or obs_lats is None or len(obs_lats) <= 1:
+        return None
+    ax.plot(obs_lons, obs_lats, color='#D0D0D0', linewidth=1.6, linestyle=(0, (1, 1.5)),
+            alpha=0.85, path_effects=pe_stroke, transform=ccrs.PlateCarree(), zorder=5)
+    return (Line2D([0], [0], color='#D0D0D0', linewidth=1.6, linestyle=(0, (1, 1.5)),
+                   path_effects=pe_stroke),
+            'Observed Track')
+
+
+def draw_forecast_track(ax, fc_lons, fc_lats, official_forecast, current_winds_kt,
+                        get_category_color, pe_stroke, agency_tag):
+    """Forecast track in the house "shear close-up" style: a white centerline with
+    category-colored fix dots at each tau, so the forecast intensity trend reads straight off
+    the marker colours. vmax is pulled from `official_forecast['vmax']` with a length-guarded
+    fallback to the current wind. Returns (handle, label). The colour helper and stroke are
+    passed in so each basin uses its own. Call only when a forecast exists."""
+    fx = np.asarray(fc_lons, dtype=float)
+    fy = np.asarray(fc_lats, dtype=float)
+    try:
+        fcv = np.asarray((official_forecast or {}).get('vmax', []), dtype=float)
+    except Exception:
+        fcv = np.array([], dtype=float)
+    if fcv.shape[0] != fx.shape[0]:
+        fcv = np.full(fx.shape[0], float(current_winds_kt))
+    good = np.isfinite(fx) & np.isfinite(fy)
+    if good.sum() >= 2:
+        ax.plot(fx[good], fy[good], color='white', linewidth=2.4, alpha=0.95,
+                path_effects=pe_stroke, transform=ccrs.PlateCarree(), zorder=5.3)
+    for xi, yi, vi in zip(fx, fy, fcv):
+        if not (np.isfinite(xi) and np.isfinite(yi)):
+            continue
+        col, _ = get_category_color(vi if np.isfinite(vi) else float(current_winds_kt))
+        ax.scatter(xi, yi, s=48, color=col, edgecolors='black', linewidths=0.9,
+                   transform=ccrs.PlateCarree(), zorder=5.6)
+    leg_col, _ = get_category_color(float(current_winds_kt))
+    handle = Line2D([0], [0], color='white', linewidth=2.4, marker='o',
+                    markerfacecolor=leg_col, markeredgecolor='black', markersize=8,
+                    path_effects=pe_stroke)
+    return (handle, f'Forecast Track ({agency_tag} official)')

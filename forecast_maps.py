@@ -1,0 +1,4067 @@
+#!/usr/bin/env python3
+"""
+=====================================================================
+ FROSTBYTE — CONUS FORECAST CHARTS  (multi-model, F000–F384)
+=====================================================================
+Same product suite and FROSTBYTE glass styling as weather_maps.py, but
+driven by *forecast* fields from any of five freely available models:
+
+  gfs    GFS 0.25°           UCAR THREDDS NCSS      F000–F384 (3-hourly;
+                                                    12-hourly past F240)
+  nam    NAM 12 km           UCAR THREDDS NCSS      F000–F084
+  nam3k  NAM 3 km CONUS nest NOMADS grib filter     F000–F060 (hourly)
+         (NOMADS retired OPeNDAP per SCN 25-81; the grib-filter CGI is the
+          surviving subsetting service, same one meso_wpac.py uses)
+  hrrr   HRRR 2.5 km         UCAR THREDDS NCSS      F000–F048 (F19+ only
+                                                    on 00/06/12/18z runs)
+  ecmwf  ECMWF IFS 0.25°     ECMWF open data        F000–F360 (3-hourly to
+         (the free open-data feed COD plots)        F144, then 6-hourly;
+                                                    00z/12z cycles)
+
+The rendering engine is weather_maps.py, untouched: this script only
+swaps wm.fetch_upper_air_model for a model-aware forecast fetcher (the
+same trick weather_maps_wpac.py / au_weather_maps.py use for regions),
+then reuses wm.run_upper_air_pipeline / wm.generate_upper_air_map.
+
+USAGE
+  forecast_maps.py wind300   --model gfs   --fhr 96
+  forecast_maps.py vort500   --model nam3k --fhr 0-36/6
+  forecast_maps.py mslp      --model ecmwf --fhr 24,48,72
+  forecast_maps.py all       --model hrrr  --fhr 12
+  forecast_maps.py slpprecip --model gfs   --fhr 24        (QPF suite: also
+                             cprecip / ptotal / p6 / p12 / p24 / clouds)
+  forecast_maps.py refc      --model hrrr  --fhr 1-18/1 --animate
+                             (CAM imagery: refc + simsat hrrr/nam3k,
+                              simwv hrrr; refc carries 10 m wind arrows)
+  forecast_maps.py runs      --model hrrr                 (list posted cycles)
+  forecast_maps.py refc      --model hrrr  --fhr 6 --run 2026071519
+                             (pin any posted cycle instead of the newest)
+
+DEPENDENCIES beyond weather_maps.py's: netCDF4 (nam3k OPeNDAP) and
+eccodes or cfgrib+xarray (ecmwf grib decode) — both already required by
+meso_wpac.py, so nothing new for the FrostByte venv.
+
+NOTE ON SATELLITE: 500wv always uses the RH-simulated water-vapor
+background here. Real GOES imagery is an observation and has no meaning
+at forecast valid times.
+=====================================================================
+"""
+import io
+import json
+import logging
+import os
+import time
+import re
+import shutil
+import subprocess
+import sys
+import argparse
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import matplotlib.lines as mlines
+import matplotlib.patheffects as pe
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import requests
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter
+from siphon.catalog import TDSCatalog
+
+# The CONUS engine, untouched — we only override the data source.
+import weather_maps as wm
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# ====================================================================
+# 1. MODEL REGISTRY
+# ====================================================================
+# CONUS fetch box: matches wm.fetch_upper_air_model's RAP request exactly.
+BOX = dict(north=55.0, south=15.0, west=-130.0, east=-60.0)
+
+MODELS = {
+    'gfs': dict(
+        kind='thredds', label='GFS 0.25\u00b0', max_fhr=384, stride=1, range_cache=True,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml',
+        step_note='3-hourly to F240, 12-hourly to F384'),
+    'nam': dict(
+        kind='thredds', label='NAM 12 km', max_fhr=84, stride=1, range_cache=True,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/NAM/CONUS_12km/latest.xml',
+        step_note='hourly to F36, 3-hourly to F84 (RH sits on its own level set '
+                  'and is fetched separately)'),
+    'hrrr': dict(
+        kind='thredds', label='HRRR 2.5 km', max_fhr=48, stride=3, range_cache=True,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml',
+        # The UCAR feed is the NOAAPort/IDD HRRR subset: HGT/TMP/DPT/UGRD/VGRD on
+        # the five mandatory levels 1000-500 hPa ONLY (no 300/250!), with
+        # dewpoint instead of RH -- RH is reconstructed exactly from T + Td.
+        plevels=(100000, 92500, 85000, 70000, 50000),
+        # NOMADS grib-filter side door for fields the NOAAPort feed drops
+        # entirely (simulated GOES brightness temps SBT113/114/123/124 live
+        # only in the full wrfsfc files). Same CGI machinery as nam3k.
+        filt='filter_hrrr_2d.pl',
+        file_tpl='hrrr.t{hh:02d}z.wrfsfcf{fhr:02d}.grib2',
+        dir_tpl='/hrrr.{ymd}/conus',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{ymd}/conus/',
+        step_note='hourly; F19-F48 only on 00/06/12/18z cycles; levels limited '
+                  'to 1000/925/850/700/500 hPa (no 300 mb on this feed)'),
+    'nam3k': dict(
+        kind='nomads_filter', label='NAM 3 km CONUS Nest', max_fhr=60, cycles=(0, 6, 12, 18),
+        filt='filter_nam_conusnest.pl',
+        file_tpl='nam.t{hh:02d}z.conusnest.hiresf{fhr:02d}.tm00.grib2',
+        dir_tpl='/nam.{ymd}',
+        pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/nam/prod/nam.{ymd}/',
+        step_note='hourly to F60 (NOMADS grib filter; OPeNDAP was retired, SCN 25-81)'),
+    'ecmwf': dict(
+        kind='ecmwf', label='ECMWF IFS 0.25\u00b0 (open data)', max_fhr=360, cycles=(0, 12),
+        base='https://data.ecmwf.int/forecasts',
+        step_note='3-hourly to F144, 6-hourly to F360 (00z/12z runs)'),
+}
+
+# --- Run state (set in main) ----------------------------------------
+MODEL = 'gfs'      # active model key
+DRAW_FRONTS = False  # opt-in via --fronts: synthesized fronts on mslp
+FHR = 0            # forecast hour currently being generated
+RUN_DT = None      # model cycle time (UTC)
+VALID_DT = None    # RUN_DT + FHR
+RUN_PIN = None     # --run YYYYMMDDHH: pin a specific cycle instead of latest
+_PIN_CAT = None    # resolved per-run THREDDS catalog URL when RUN_PIN is set
+
+_DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
+
+
+def _md():
+    return MODELS[MODEL]
+
+
+def _active_catalog():
+    """The THREDDS catalog every fetch should open: latest.xml normally, or
+    the pinned cycle's own per-run catalog when --run is in effect. UCAR grib
+    collections expose each run as a catalogRef named like
+    'HRRR_CONUS_2p5km_20260715_2200.grib2' whose catalog holds exactly that
+    run's dataset — so pinning is just swapping the catalog URL, and it flows
+    through the engine's CAPE/shear/composite fetchers untouched (they all do
+    TDSCatalog(url).datasets[0])."""
+    return _PIN_CAT or _md()['cat']
+
+
+def _thredds_run_refs():
+    """Available cycles on the active model's THREDDS collection, newest
+    first -> [(run_dt, ref_name), ...] (UCAR keeps ~2-3 days; hourly HRRR)."""
+    base = _md()['cat'].replace('latest.xml', 'catalog.xml')
+    cat = _retry(lambda: TDSCatalog(base), f"{_md()['label']} collection catalog")
+    runs = []
+    for name in cat.catalog_refs:
+        m = _DSNAME_RE.search(name)
+        if m:
+            runs.append((datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M')
+                         .replace(tzinfo=timezone.utc), name))
+    runs.sort(reverse=True)
+    return runs
+
+
+def _apply_run_pin():
+    """Aim the process at the --run cycle (validating it actually exists on
+    the model's feed) instead of resolving 'latest'. Raises RuntimeError with
+    a `runs`-command hint when the cycle isn't posted / already purged."""
+    global RUN_DT, _PIN_CAT
+    md = _md()
+    hint = f"; `forecast_maps.py runs --model {MODEL}` lists what's available"
+    if md['kind'] == 'thredds':
+        want = f"{RUN_PIN:%Y%m%d}_{RUN_PIN:%H%M}"
+        for run_dt, name in _thredds_run_refs():
+            if run_dt == RUN_PIN:
+                _PIN_CAT = md['cat'].replace('latest.xml', name + '/catalog.xml')
+                RUN_DT = RUN_PIN
+                logging.info(f"Pinned {md['label']} cycle {RUN_PIN:%Y-%m-%d %HZ} "
+                             f"({name}).")
+                return
+        raise RuntimeError(f"{md['label']} has no {want} run on THREDDS "
+                           f"(not posted yet, or already purged){hint}.")
+    if RUN_PIN.hour not in md.get('cycles', range(24)):
+        raise RuntimeError(f"{md['label']} only runs at "
+                           f"{'/'.join(f'{c:02d}Z' for c in md['cycles'])}; "
+                           f"{RUN_PIN:%HZ} isn't a cycle{hint}.")
+    if md['kind'] == 'nomads_filter':
+        url = (md['pub'].format(ymd=RUN_PIN.strftime('%Y%m%d'))
+               + md['file_tpl'].format(hh=RUN_PIN.hour, fhr=0) + '.idx')
+    else:   # ecmwf
+        url = _ecmwf_index_url(_ecmwf_url(RUN_PIN, 0))
+    ok = _retry(lambda: requests.head(url, timeout=20,
+                                      allow_redirects=True).status_code,
+                'run-pin probe', tries=2) == 200
+    if not ok:
+        raise RuntimeError(f"{md['label']} {RUN_PIN:%Y-%m-%d %HZ} isn't "
+                           f"reachable (not posted yet, or purged){hint}.")
+    RUN_DT = RUN_PIN
+    logging.info(f"Pinned {md['label']} cycle {RUN_PIN:%Y-%m-%d %HZ}.")
+
+
+def list_runs():
+    """Print the model's available cycles as machine-readable 'RUN <stamp>
+    <label>' lines (the GUI's run-picker refresh parses these). THREDDS
+    models read one collection catalog; nam3k/ecmwf probe their posting
+    sites cycle-by-cycle (HEAD requests, throttled)."""
+    md = _md()
+    runs = []
+    if md['kind'] == 'thredds':
+        runs = [dt for dt, _ in _thredds_run_refs()][:30]
+    else:
+        now = datetime.now(timezone.utc)
+        days = 3 if md['kind'] == 'ecmwf' else 2
+        for back in range(0, days):
+            day = now - timedelta(days=back)
+            for hh in sorted(md['cycles'], reverse=True):
+                run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+                if run > now:
+                    continue
+                if md['kind'] == 'nomads_filter':
+                    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+                           + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+                else:
+                    url = _ecmwf_index_url(_ecmwf_url(run, 0))
+                try:
+                    if _retry(lambda u=url: requests.head(
+                            u, timeout=15, allow_redirects=True).status_code,
+                            'runs probe', tries=1) == 200:
+                        runs.append(run)
+                except Exception:
+                    continue
+    if not runs:
+        logging.error(f"No {md['label']} cycles found.")
+        return
+    for run in runs:
+        print(f"RUN {run:%Y%m%d%H} {run:%d %b %HZ}", flush=True)
+
+
+def _parse_fhr_spec(spec, max_fhr):
+    """'24' | '0,24,48' | '0-120/24' (range step defaults to 6) -> sorted list,
+    clamped to [0, max_fhr]."""
+    hours = []
+    for part in str(spec).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r'^(\d+)\s*-\s*(\d+)(?:\s*/\s*(\d+))?$', part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            step = int(m.group(3) or 6) or 6
+            hours.extend(range(min(a, b), max(a, b) + 1, step))
+        elif part.isdigit():
+            hours.append(int(part))
+        else:
+            logging.warning(f"Ignoring unrecognized --fhr token '{part}'")
+    return sorted({min(max(h, 0), max_fhr) for h in hours}) or [0]
+
+
+def _snap_ecmwf(fhr):
+    """ECMWF oper open data posts 3-hourly steps to F144, 6-hourly F150-F360."""
+    if fhr <= 144:
+        return int(round(fhr / 3.0)) * 3
+    return min(360, max(150, int(round(fhr / 6.0)) * 6))
+
+
+# ====================================================================
+# 2. UPPER-AIR FETCHERS  (each returns wm.fetch_upper_air_model's dict)
+# ====================================================================
+def _meshgrid_coords(lon, lat, field_shape):
+    """Promote 1-D lat/lon axes to the 2-D (ny, nx) mesh the wm blender
+    expects (copied from weather_maps_wpac.py; regular-grid models hand
+    back 1-D axes where RAP hands back 2-D auxiliaries)."""
+    lon = np.asarray(lon)
+    lat = np.asarray(lat)
+    if lon.ndim == 2 and lat.ndim == 2:
+        return lon, lat
+    ny, nx = field_shape
+    lon1d, lat1d = lon.ravel(), lat.ravel()
+    if lon1d.size == nx and lat1d.size == ny:
+        return np.meshgrid(lon1d, lat1d)
+    if lon1d.size == ny and lat1d.size == nx:
+        LON, LAT = np.meshgrid(lon1d, lat1d)
+        return LON.T, LAT.T
+    return np.broadcast_to(lon1d[:nx], field_shape).copy(), \
+           np.broadcast_to(lat1d[:ny][:, None], field_shape).copy()
+
+
+def _unmask(a):
+    """netCDF4/OPeNDAP hand back masked arrays with 9.999e20 fills; the wm
+    blender wants plain float arrays with NaN holes."""
+    if a is None:
+        return None
+    a = np.ma.masked_invalid(np.ma.masked_greater(np.ma.asarray(a), 1e19))
+    return np.ma.filled(a.astype('float64'), np.nan)
+
+
+def _log_actual_valid(data):
+    """Best-effort: read the time coordinate of an NCSS reply and log the
+    valid time the server actually returned (it snaps to nearest available,
+    e.g. when a run is only partially posted)."""
+    try:
+        import netCDF4
+        tvars = [n for n in data.variables if n.startswith('time')]
+        if not tvars:
+            return
+        tv = data.variables[tvars[0]]
+        val = netCDF4.num2date(np.ravel(tv[:])[0], tv.units)
+        actual = datetime(val.year, val.month, val.day, val.hour,
+                          tzinfo=timezone.utc)
+        if VALID_DT is not None and abs((actual - VALID_DT).total_seconds()) > 1800:
+            logging.warning(f"    Server returned valid {actual:%Y-%m-%d %HZ} "
+                            f"(requested {VALID_DT:%Y-%m-%d %HZ}) — run may not "
+                            f"extend to F{FHR:03d} yet.")
+        else:
+            logging.info(f"    Valid {actual:%Y-%m-%d %HZ} confirmed.")
+    except Exception:
+        pass
+
+
+# ---------------------- polite HTTP client ---------------------------
+# UCAR THREDDS and NOMADS both rate-limit bursty clients (the connection/443
+# errors seen mid-animation are temporary auto-throttles, not bans, and lift
+# on their own). Two defenses here: (1) every outbound request is spaced
+# REQUEST_GAP_S apart and retried with backoff on transient failures; and
+# (2) multi-hour THREDDS runs fetch each level's ENTIRE time window in one
+# NCSS request and slice frames locally, collapsing ~80 requests into ~2.
+REQUEST_GAP_S = 1.2
+_LAST_HIT = 0.0
+
+
+def _throttle():
+    global _LAST_HIT
+    wait = _LAST_HIT + REQUEST_GAP_S - time.time()
+    if wait > 0:
+        time.sleep(wait)
+    _LAST_HIT = time.time()
+
+
+def _structural_400(msg):
+    """Server 400s that describe the request, not the weather of the network:
+    retrying these verbatim can never succeed."""
+    return ('different vertical levels' in msg
+            or 'is not contained' in msg
+            or 'does not intersect' in msg)
+
+
+def _retry(fn, what, tries=3):
+    last = None
+    for k in range(tries):
+        try:
+            _throttle()
+            return fn()
+        except Exception as e:
+            last = e
+            if _structural_400(str(e)):
+                raise
+            if k < tries - 1:
+                back = 4 * (k + 1)
+                logging.warning(f"{what} hiccup ({str(e)[:120]}); retrying in {back}s...")
+                time.sleep(back)
+    raise last
+
+
+# ---------------------- THREDDS (gfs / nam / hrrr) -------------------
+_ISO_CORE = ['Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
+             'v-component_of_wind_isobaric', 'Temperature_isobaric']
+_ISO_RH = 'Relative_humidity_isobaric'
+_ISO_Q = 'Specific_humidity_isobaric'
+_ISO_DPT = 'Dewpoint_temperature_isobaric'
+
+# (MODEL, level) -> {'times': [datetime...], 'fields': {name: float32 [t,y,x]},
+#                    'lat2d': ..., 'lon2d': ...}
+_TR_CACHE = {}
+HOURS_SPAN = None   # (first_valid, last_valid); set by main() for multi-hour runs
+
+
+def _thredds_resolve_run():
+    global RUN_DT
+    try:
+        def go():
+            cat = TDSCatalog(_md()['cat'])
+            return getattr(cat.datasets[0], 'name', '') or ''
+        m = _DSNAME_RE.search(_retry(go, f"{_md()['label']} catalog"))
+        if m:
+            RUN_DT = datetime.strptime(m.group(1) + m.group(2),
+                                       '%Y%m%d%H%M').replace(tzinfo=timezone.utc)
+            return
+    except Exception as e:
+        logging.warning(f"Could not read {_md()['label']} cycle from catalog: {e}")
+    guess = datetime.now(timezone.utc) - timedelta(hours=3)
+    RUN_DT = guess.replace(hour=(guess.hour // 6) * 6, minute=0,
+                           second=0, microsecond=0)
+    logging.warning(f"Assuming {_md()['label']} cycle {RUN_DT:%Y-%m-%d %HZ}.")
+
+
+def _ncss_times(data):
+    """Decode the time coordinate of an NCSS reply into UTC datetimes."""
+    import netCDF4
+    for name in data.variables:
+        if name.startswith('time') and hasattr(data.variables[name], 'units'):
+            tv = data.variables[name]
+            out = []
+            for t in np.ravel(netCDF4.num2date(tv[:], tv.units)):
+                out.append(datetime(t.year, t.month, t.day, t.hour, t.minute,
+                                    tzinfo=timezone.utc))
+            return out
+    return []
+
+
+def _ncss_fetch(varnames, level, time_sel):
+    """One NCSS request for ``varnames`` at ``level``. time_sel is 'range'
+    (HOURS_SPAN window), a datetime, or None (dataset default). Returns
+    (netCDF data, [vars actually requested]) — vars missing from the dataset
+    are dropped up front so one absent field can't 400 the whole request
+    (the HRRR isobaric-RH case)."""
+    md = _md()
+
+    def go():
+        ds = TDSCatalog(_active_catalog()).datasets[0].subset()
+        avail = set(ds.variables)
+        use = [v for v in varnames if v in avail]
+        if not use:
+            return None, []
+        query = ds.query()
+        query.lonlat_box(**BOX)
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(*use)
+        query.vertical_level([level])
+        st = int(md.get('stride', 1))
+        if st > 1:
+            query.add_query_parameter(horizStride=st)
+        if time_sel == 'range':
+            query.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
+        elif time_sel is not None:
+            query.time(time_sel)
+        return ds.get_data(query), use
+
+    return _retry(go, f"{md['label']} NCSS")
+
+
+def _thredds_load(level):
+    """Load (and, for multi-hour runs, CACHE) every isobaric field this
+    product suite needs at ``level``. Two THREDDS quirks are absorbed here:
+
+    * NAM keeps Relative_humidity_isobaric on a different vertical-level set
+      than height/wind/temp, and NCSS rejects mixed-set requests with
+      'different vertical levels'. On that 400 the request is re-issued
+      per-variable (a handful of extra hits, once per level per run).
+    * HRRR has no isobaric RH at all; _ncss_fetch drops absent variables and
+      fetch_thredds_upper later derives RH from specific humidity instead."""
+    md = _md()
+    key = (MODEL, level)
+    rangemode = bool(HOURS_SPAN) and md.get('range_cache', True)
+    if rangemode and key in _TR_CACHE:
+        return _TR_CACHE[key]
+    time_sel = 'range' if rangemode else (VALID_DT if VALID_DT is not None else None)
+
+    fields, times, lat2d, lon2d = {}, None, None, None
+    queue = [_ISO_CORE + [_ISO_RH, _ISO_Q, _ISO_DPT]]
+    while queue:
+        group = queue.pop(0)
+        try:
+            data, used = _ncss_fetch(group, level, time_sel)
+        except Exception as e:
+            msg = str(e)
+            if 'different vertical levels' in msg and len(group) > 1:
+                logging.info(f"    {md['label']}: variables sit on different "
+                             f"vertical-level sets; re-requesting per variable.")
+                queue = [[v] for v in group] + queue
+                continue
+            raise
+        if data is None:
+            continue
+        t_g = _ncss_times(data)
+        if times is None and t_g:
+            times = t_g
+        nt = max(len(times or t_g or [0]), 1)
+        for name in used:
+            try:
+                v = _unmask(data.variables[name][:]).astype('float32')
+            except Exception:
+                continue
+            v = v.reshape((-1,) + v.shape[-2:])       # (t*lev, y, x); lev == 1
+            if times and t_g and v.shape[0] == len(t_g) and t_g != times:
+                # This group came back on its own time cadence (NAM's RH can be
+                # 3-hourly where the core vars are hourly): align it onto the
+                # master axis by nearest valid time.
+                idx = [int(np.argmin([abs((a - b).total_seconds()) for a in t_g]))
+                       for b in times]
+                v = v[idx]
+            elif v.shape[0] != nt:
+                v = np.repeat(v[:1], nt, axis=0)
+            fields[name] = v
+        if lat2d is None:
+            for cand in ('lat', 'latitude'):
+                if cand in data.variables:
+                    lat = _unmask(data.variables[cand][:])
+                    lon = _unmask(data.variables['lon' if cand == 'lat'
+                                                 else 'longitude'][:])
+                    ref = next(iter(fields.values()))
+                    lon2d, lat2d = _meshgrid_coords(lon, lat, ref.shape[-2:])
+                    break
+
+    if not fields or lat2d is None:
+        return None
+    entry = {'times': times or [], 'fields': fields,
+             'lat2d': lat2d, 'lon2d': lon2d}
+    if rangemode:
+        _TR_CACHE[key] = entry
+        span = f"{entry['times'][0]:%d %HZ}..{entry['times'][-1]:%d %HZ}"                if entry['times'] else "?"
+        logging.info(f"    Cached {md['label']} {int(level/100)} hPa window "
+                     f"({len(entry['times'])} times, {span}); further frames "
+                     f"slice locally with no new requests.")
+    return entry
+
+
+def fetch_thredds_upper(level):
+    """Model-aware forecast fetch returning wm.fetch_upper_air_model's dict,
+    sliced from the (possibly cached) time window at the current VALID_DT."""
+    md = _md()
+    logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{FHR:03d})...")
+    try:
+        entry = _thredds_load(level)
+    except Exception as e:
+        msg = str(e)
+        if 'does not intersect' in msg:
+            logging.error(f"{md['label']}: F{FHR:03d} is beyond this cycle's "
+                          f"posted range{_beyond_run_hint(msg)}; skipping.")
+        else:
+            logging.error(f"{md['label']} fetch failed at {level} Pa: {msg}")
+        return None
+    if entry is None or 'Geopotential_height_isobaric' not in entry['fields']:
+        logging.error(f"{md['label']} fetch returned no usable fields.")
+        return None
+
+    times = entry['times']
+    i = 0
+    if VALID_DT is not None and times:
+        diffs = [abs((t - VALID_DT).total_seconds()) for t in times]
+        i = int(np.argmin(diffs))
+        if diffs[i] > 5400:
+            logging.warning(f"    F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not in "
+                            f"this run (last posted valid {times[-1]:%d %b %HZ}); "
+                            f"skipping frame.")
+            return None
+        logging.info(f"    Using valid {times[i]:%Y-%m-%d %HZ}.")
+
+    F = entry['fields']
+
+    def sl(name):
+        a = F.get(name)
+        return None if a is None else np.asarray(a[min(i, a.shape[0] - 1)],
+                                                 dtype='float64')
+
+    hgt = sl('Geopotential_height_isobaric')
+    temp = sl('Temperature_isobaric')
+    rh = sl(_ISO_RH)
+    if rh is None and temp is not None:
+        dpt = sl(_ISO_DPT)
+        if dpt is not None:
+            rh = _rh_from_dewpoint(temp, dpt)
+            logging.info("    RH reconstructed exactly from T + dewpoint (this "
+                         "feed carries isobaric DPT instead of RH).")
+    if rh is None and temp is not None:
+        q = sl(_ISO_Q)
+        if q is not None:
+            rh = _rh_from_q(q, temp, level / 100.0)
+            logging.info("    RH derived from specific humidity.")
+    if rh is None:
+        rh = np.full_like(hgt, 50.0)
+        logging.warning("    No RH, DPT, or Q at this level; using a flat 50% "
+                        "placeholder (humidity products won't be meaningful).")
+    logging.info(f"\u2705 {md['label']} {int(level/100)} hPa ready ({hgt.shape}).")
+    return {'lat': entry['lat2d'], 'lon': entry['lon2d'], 'hgt': hgt,
+            'u': sl('u-component_of_wind_isobaric'),
+            'v': sl('v-component_of_wind_isobaric'),
+            'temp': temp, 'rh': rh}
+
+
+# ---------------------- NOMADS grib filter (nam3k) -------------------
+# NOMADS retired its OPeNDAP/GDS service (Service Change Notice 25-81); the
+# grib-filter CGI is the consolidated subsetting service that remains, and the
+# NAM 3 km CONUS nest is served through filter_nam_conusnest.pl with
+# server-side variable/level/box subsetting.
+NOMADS_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/'
+
+
+def _nomads_resolve_run():
+    """Newest nest cycle whose f00 file is posted (probe the tiny .idx)."""
+    global RUN_DT
+    md = _md()
+    now = datetime.now(timezone.utc)
+    for back in range(0, 2):
+        day = now - timedelta(days=back)
+        for hh in sorted(md['cycles'], reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=2):
+                continue
+            url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+                   + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+            try:
+                def go():
+                    return requests.head(url, timeout=20, allow_redirects=True).status_code
+                if _retry(go, 'NOMADS probe', tries=2) == 200:
+                    RUN_DT = run
+                    logging.info(f"NAM nest cycle: {run:%Y-%m-%d %HZ} (NOMADS grib filter)")
+                    return
+            except Exception:
+                continue
+    raise RuntimeError("No recent NAM CONUS-nest cycle reachable on NOMADS "
+                       "(grib filter).")
+
+
+def _nomads_grib(extra_params, fhr):
+    """Server-side-subset GRIB2 from the NOMADS filter CGI -> temp file path."""
+    md = _md()
+    params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
+              'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
+              'subregion': '',
+              'leftlon': BOX['west'], 'rightlon': BOX['east'],
+              'toplat': BOX['north'], 'bottomlat': BOX['south']}
+    params.update(extra_params)
+
+    def go():
+        r = requests.get(NOMADS_CGI + md['filt'], params=params, timeout=180)
+        r.raise_for_status()
+        if not r.content.startswith(b'GRIB'):
+            snippet = r.content[:200].decode('utf-8', 'replace')
+            raise RuntimeError(f"NOMADS filter returned non-GRIB reply: {snippet}")
+        return r.content
+
+    blob = _retry(go, 'NOMADS grib filter')
+    tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+    tf.write(blob)
+    tf.close()
+    return tf.name
+
+
+def fetch_nomads_upper(level):
+    """NAM 3 km nest isobaric fetch via the grib filter. The nest runs on a
+    Lambert grid; the reader hands back true 2-D lat/lon so no regular-grid
+    assumption is made. Strided by 2 (~6 km) — the engine's display mesh is
+    0.1\u00b0, so native 3 km only buys a heavier decode."""
+    md = _md()
+    logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{FHR:03d})...")
+    path = None
+    try:
+        params = {f'lev_{int(level / 100)}_mb': 'on',
+                  'var_HGT': 'on', 'var_TMP': 'on', 'var_UGRD': 'on',
+                  'var_VGRD': 'on', 'var_RH': 'on'}
+        path = _nomads_grib(params, FHR)
+        msgs = _read_grib_messages(path)
+        if 'gh' not in msgs:
+            logging.error(f"{md['label']} reply missing geopotential height.")
+            return None
+        extent = [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
+        s = 2
+
+        def sub(name):
+            if name not in msgs:
+                return None
+            v, la, lo = _grib_subset(*msgs[name], extent)
+            return v[::s, ::s]
+
+        hgt = sub('gh')
+        _, la, lo = _grib_subset(*msgs['gh'], extent)
+        lat2d, lon2d = la[::s, ::s], lo[::s, ::s]
+        temp = _phys(sub('t'), 150.0, 340.0)
+        rh = _phys(sub('r'), 0.0, 105.0)
+        u = _phys(sub('u'), -175.0, 175.0)
+        v = _phys(sub('v'), -175.0, 175.0)
+        hgt = _phys(hgt, -800.0, 35000.0)
+        if rh is None:
+            rh = np.full_like(hgt, 50.0)
+            logging.warning("    Nest reply had no RH; using flat 50% placeholder.")
+        logging.info(f"\u2705 {md['label']} {int(level/100)} hPa fetched ({hgt.shape}).")
+        return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
+                'u': u, 'v': v, 'temp': temp, 'rh': rh}
+    except Exception as e:
+        logging.error(f"{md['label']} fetch failed at {level} Pa: {e}")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _nomads_surface(extent):
+    """NAM nest surface fields via the grib filter (2 m T/Td, 10 m wind, PRMSL)."""
+    params = {'lev_2_m_above_ground': 'on', 'lev_10_m_above_ground': 'on',
+              'lev_mean_sea_level': 'on',
+              'var_TMP': 'on', 'var_DPT': 'on', 'var_RH': 'on',
+              'var_UGRD': 'on', 'var_VGRD': 'on', 'var_PRMSL': 'on'}
+    path = _nomads_grib(params, FHR)
+    try:
+        msgs = _read_grib_messages(path)
+
+        def pick(*names):
+            for nm in names:
+                if nm in msgs:
+                    v, la, lo = _grib_subset(*msgs[nm], extent)
+                    return v[::3, ::3], la[::3, ::3], lo[::3, ::3]
+            return None, None, None
+
+        t_k, lat2d, lon2d = pick('2t', 't2m', 't')
+        dp_k, _, _ = pick('2d', 'd2m')
+        rh, _, _ = pick('2r', 'r2', 'r')
+        u_ms, _, _ = pick('10u', 'u10', 'u')
+        v_ms, _, _ = pick('10v', 'v10', 'v')
+        p_pa, _, _ = pick('prmsl', 'msl')
+        return dict(t_k=t_k, dp_k=dp_k, rh=rh, u_ms=u_ms, v_ms=v_ms, p_pa=p_pa,
+                    lon2d=lon2d, lat2d=lat2d)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+# ---------------------- ECMWF open data ------------------------------
+def _ecmwf_resolve_run():
+    """Find the newest 00z/12z IFS oper cycle whose open-data files exist.
+    Posting latency is ~7-9 h, so probe the .index for step 0 newest-first."""
+    global RUN_DT
+    md = _md()
+    now = datetime.now(timezone.utc)
+    for back in range(0, 3):
+        day = now - timedelta(days=back)
+        for hh in sorted(md['cycles'], reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > now - timedelta(hours=7):
+                continue
+            try:
+                r = requests.head(_ecmwf_index_url(_ecmwf_url(run, 0)), timeout=20,
+                                  allow_redirects=True)
+                if r.status_code == 200:
+                    RUN_DT = run
+                    logging.info(f"ECMWF IFS cycle: {run:%Y-%m-%d %HZ} (open data)")
+                    return
+            except Exception:
+                continue
+    raise RuntimeError("No recent ECMWF open-data cycle reachable at data.ecmwf.int.")
+
+
+def _ecmwf_url(run, fhr):
+    return (f"{_md()['base']}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/oper/"
+            f"{run:%Y%m%d%H}0000-{fhr}h-oper-fc.grib2")
+
+
+def _ecmwf_index_url(url):
+    """The open-data index sidecar REPLACES the '.grib2' suffix:
+    '...-oper-fc.grib2' -> '...-oper-fc.index'. (The portal used to also
+    answer 'url + .index'; that spelling 404s now, which silently broke
+    every ECMWF product until 2026-07-15.)"""
+    return (url[:-len('.grib2')] if url.endswith('.grib2') else url) + '.index'
+
+
+def _ecmwf_fetch_grib(run, fhr, selectors):
+    """Byte-range fetch of individual GRIB messages using the open-data
+    .index sidecar (JSON lines with _offset/_length), concatenated into a
+    temp .grib2. ``selectors`` is a list of dicts matched against index
+    entries (param / levtype / levelist)."""
+    url = _ecmwf_url(run, fhr)
+
+    def _get_idx():
+        r = requests.get(_ecmwf_index_url(url), timeout=60)
+        r.raise_for_status()
+        return r
+    idx = _retry(_get_idx, 'ECMWF index')
+    picks = []
+    for line in idx.text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        for sel in selectors:
+            if all(str(e.get(k, '')) == str(v) for k, v in sel.items()):
+                picks.append((int(e['_offset']), int(e['_length'])))
+                break
+    if not picks:
+        raise RuntimeError(f"No index entries matched {selectors} in "
+                           f"{_ecmwf_index_url(url)}")
+    blob = b''
+    for off, length in picks:
+        def _get_part(off=off, length=length):
+            r = requests.get(url, timeout=120,
+                             headers={'Range': f'bytes={off}-{off + length - 1}'})
+            r.raise_for_status()
+            return r.content
+        blob += _retry(_get_part, 'ECMWF byte-range')
+    tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+    tf.write(blob)
+    tf.close()
+    return tf.name
+
+
+def _read_grib_messages(path):
+    """Decode every message in a small GRIB file -> {shortName: (vals2d, lats,
+    lons)}. Lat/lon come from eccodes' 'latitudes'/'longitudes' arrays, so this
+    works for ANY grid — the ECMWF regular 0.25° lat/lon AND the NAM nest's
+    Lambert conformal projection — with no regular-grid assumption. eccodes
+    first (already a FrostByte dep via meso_wpac.py), pygrib fallback."""
+    out = {}
+    try:
+        import eccodes as ec
+        with open(path, 'rb') as f:
+            while True:
+                gid = ec.codes_grib_new_from_file(f)
+                if gid is None:
+                    break
+                try:
+                    sn = ec.codes_get(gid, 'shortName')
+                    ni = ec.codes_get(gid, 'Ni')
+                    nj = ec.codes_get(gid, 'Nj')
+                    vals = ec.codes_get_array(gid, 'values').reshape(nj, ni)
+                    # GRIB bitmap-missing cells come back as the message's
+                    # missingValue (often 9999 or ~1e20) — the NOMADS filter's
+                    # subregion crop codes everything outside the requested box
+                    # this way. np.isfinite(9999) is TRUE, so without this they
+                    # masquerade as real data (e.g. 9999 m/s "winds" rendering
+                    # as solid-black pennant stacks). Convert to NaN here.
+                    vals = np.asarray(vals, dtype='float64')
+                    try:
+                        mv = float(ec.codes_get(gid, 'missingValue'))
+                        vals[vals == mv] = np.nan
+                    except Exception:
+                        pass
+                    vals[np.abs(vals) > 1e15] = np.nan
+                    lats = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
+                    lons = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
+                    out[sn] = (vals, lats, lons)
+                finally:
+                    ec.codes_release(gid)
+        if out:
+            return out
+    except ImportError:
+        pass
+    import pygrib
+    with pygrib.open(path) as g:
+        for msg in g:
+            lats, lons = msg.latlons()
+            vals = np.ma.filled(np.ma.masked_invalid(
+                np.ma.asarray(msg.values, dtype='float64')), np.nan)
+            vals[np.abs(vals) > 1e15] = np.nan
+            out[msg.shortName] = (vals, lats, lons)
+    return out
+
+
+def _grib_subset(vals, lats, lons, extent):
+    """Cut a lat/lon box out of any decoded GRIB field. Accepts 1-D axes
+    (regular grids) or 2-D coordinate arrays (Lambert/other projections),
+    and handles 0..360 longitudes (ECMWF open data) by shifting the west
+    hemisphere to negative degrees. Returns (vals, lat2d, lon2d)."""
+    lats = np.asarray(lats)
+    lons = np.asarray(lons)
+    if lats.ndim == 1 or lons.ndim == 1:
+        lon2d, lat2d = np.meshgrid(np.ravel(lons), np.ravel(lats))
+    else:
+        lat2d, lon2d = lats, lons
+    lo = np.where(lon2d > 180.0, lon2d - 360.0, lon2d)
+    inbox = ((lo >= extent[0]) & (lo <= extent[1])
+             & (lat2d >= extent[2]) & (lat2d <= extent[3]))
+    if not inbox.any():
+        raise RuntimeError("Requested box does not intersect the GRIB grid.")
+    rows = np.where(inbox.any(axis=1))[0]
+    cols = np.where(inbox.any(axis=0))[0]
+    j0, j1, i0, i1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+    return vals[j0:j1, i0:i1], lat2d[j0:j1, i0:i1], lo[j0:j1, i0:i1]
+
+
+def _rh_from_q(q, t_k, p_hpa):
+    """RH (%) from specific humidity when a feed lacks 'r'."""
+    es = 6.112 * np.exp(17.67 * (t_k - 273.15) / (t_k - 29.65))
+    qs = 0.622 * es / np.maximum(p_hpa - 0.378 * es, 1e-3)
+    return np.clip(100.0 * q / np.maximum(qs, 1e-10), 0.0, 100.0)
+
+
+def _rh_from_dewpoint(t_k, td_k):
+    """Exact RH (%) from temperature + dewpoint (Bolton 1980). The HRRR
+    NOAAPort feed carries isobaric DPT instead of RH, so this recovers the
+    real humidity field rather than a placeholder."""
+    es = 6.112 * np.exp(17.67 * (t_k - 273.15) / (t_k - 29.65))
+    e = 6.112 * np.exp(17.67 * (td_k - 273.15) / (td_k - 29.65))
+    return np.clip(100.0 * e / np.maximum(es, 1e-6), 0.0, 105.0)
+
+
+def fetch_ecmwf_upper(level):
+    """ECMWF IFS 0.25\u00b0 open-data isobaric fetch at F{FHR}. Requests gh/t/u/v/r
+    (plus q as an RH fallback) for the single level via index byte-ranges."""
+    md = _md()
+    fhr = _snap_ecmwf(FHR)
+    if fhr != FHR:
+        logging.warning(f"ECMWF steps are 3-hourly to F144 / 6-hourly beyond; "
+                        f"using F{fhr:03d} for requested F{FHR:03d}.")
+    lev = str(int(level / 100))
+    logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{fhr:03d})...")
+    path = None
+    try:
+        sels = [dict(param=p, levtype='pl', levelist=lev)
+                for p in ('gh', 't', 'u', 'v', 'r', 'q')]
+        path = _ecmwf_fetch_grib(RUN_DT, fhr, sels)
+        msgs = _read_grib_messages(path)
+        if 'gh' not in msgs:
+            logging.error("ECMWF reply missing geopotential height.")
+            return None
+        extent = [BOX['west'], BOX['east'], BOX['south'], BOX['north']]
+        hgt, lat2d, lon2d = _grib_subset(*msgs['gh'], extent)
+
+        def sub(name):
+            if name not in msgs:
+                return None
+            return _grib_subset(*msgs[name], extent)[0]
+
+        temp = sub('t')
+        rh = sub('r')
+        if rh is None and 'q' in msgs and temp is not None:
+            rh = _rh_from_q(sub('q'), temp, float(lev))
+            logging.info("    RH derived from specific humidity (no 'r' in feed).")
+        logging.info(f"\u2705 {md['label']} {lev} hPa fetched ({hgt.shape}).")
+        return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
+                'u': sub('u'), 'v': sub('v'), 'temp': temp, 'rh': rh}
+    except Exception as e:
+        logging.error(f"{md['label']} fetch failed at {level} Pa: {e}")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _ecmwf_surface(extent):
+    """ECMWF open-data surface fields (msl, 2t, 2d, 10u, 10v)."""
+    fhr = _snap_ecmwf(FHR)
+    sels = [dict(param=p, levtype='sfc')
+            for p in ('msl', '2t', '2d', '10u', '10v')]
+    path = _ecmwf_fetch_grib(RUN_DT, fhr, sels)
+    try:
+        msgs = _read_grib_messages(path)
+
+        def sub(name):
+            if name not in msgs:
+                return None
+            return _grib_subset(*msgs[name], extent)[0]
+
+        t_k = sub('2t')
+        _, lat2d, lon2d = _grib_subset(*msgs['msl'], extent)
+        return dict(t_k=t_k, dp_k=sub('2d'), rh=None,
+                    u_ms=sub('10u'), v_ms=sub('10v'), p_pa=sub('msl'),
+                    lon2d=lon2d, lat2d=lat2d)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+# ---------------------- THREDDS surface ------------------------------
+def _find_var(available, options):
+    for opt in options:
+        if opt in available:
+            return opt
+    return None
+
+
+def _thredds_surface(extent):
+    """Surface fields off the latest THREDDS run at VALID_DT. Candidate-name
+    lists absorb the GFS/NAM/HRRR MSLP naming differences."""
+    md = _md()
+    ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
+                f"{md['label']} catalog")
+    avail = set(ds.variables)
+    t_var = _find_var(avail, ['Temperature_height_above_ground'])
+    dp_var = _find_var(avail, ['Dewpoint_temperature_height_above_ground'])
+    rh_var = _find_var(avail, ['Relative_humidity_height_above_ground'])
+    u_var = _find_var(avail, ['u-component_of_wind_height_above_ground'])
+    v_var = _find_var(avail, ['v-component_of_wind_height_above_ground'])
+    p_var = _find_var(avail, ['Pressure_reduced_to_MSL_msl',
+                              'MSLP_Eta_model_reduction_msl',
+                              'MSLP_MAPS_System_Reduction_msl'])
+    query = ds.query()
+    query.lonlat_box(**BOX)
+    query.accept('netcdf4')
+    query.add_lonlat(True)
+    query.variables(*[x for x in (t_var, dp_var, rh_var, u_var, v_var, p_var) if x])
+    if VALID_DT is not None:
+        query.time(VALID_DT)
+    data = _retry(lambda: ds.get_data(query), f"{md['label']} surface NCSS")
+    _log_actual_valid(data)
+
+    def get(name):
+        if not name:
+            return None
+        v = data.variables[name][:].squeeze()
+        if v.ndim == 3:
+            v = v[0]
+        return _unmask(v)
+
+    t_k = get(t_var)
+    lon = get('lon') if 'lon' in data.variables else get('longitude')
+    lat = get('lat') if 'lat' in data.variables else get('latitude')
+    lon2d, lat2d = _meshgrid_coords(lon, lat, t_k.shape)
+    # GFS (global 0.25°) returns longitude in 0–360; the CONUS display grid in
+    # _surface_to_display is built in −180..180, so without this wrap the
+    # western-hemisphere source points (230–300°E) never match the −125..−66
+    # grid and the coverage mask NaNs the entire field (the 'GFS lon 0-360
+    # regrid' bug). The NOMADS/grib path already wraps in _grib_subset; the
+    # regional NAM/HRRR grids are already negative so np.where is a no-op there.
+    lon2d = np.where(lon2d > 180.0, lon2d - 360.0, lon2d)
+    return dict(t_k=t_k, dp_k=get(dp_var), rh=get(rh_var),
+                u_ms=get(u_var), v_ms=get(v_var), p_pa=get(p_var),
+                lon2d=lon2d, lat2d=lat2d)
+
+
+# ====================================================================
+# 3. SURFACE PIPELINE  (shared post-processing + FROSTBYTE renderer,
+#    ported from weather_maps_wpac.run_mslp for the CONUS box)
+# ====================================================================
+def _phys(field, lo, hi):
+    """NaN anything outside a physically possible range. Last line of defense
+    against coded-missing values or unit mix-ups reaching the plot (a 9999
+    that slipped past decode would otherwise render as, e.g., a 19,000-kt
+    wind barb — the solid-black sawtooth artifacts)."""
+    if field is None:
+        return None
+    f = np.asarray(field, dtype='float64')
+    return np.where(np.isfinite(f) & (f >= lo) & (f <= hi), f, np.nan)
+
+
+def _surface_to_display(raw, extent):
+    """Units + 0.1\u00b0 display regrid, mirroring the regional adapters so the
+    surface chart matches the upper-air charts for smoothing/barb density."""
+    t_k, dp_k, rh = raw['t_k'], raw['dp_k'], raw['rh']
+    t_k = _phys(t_k, 180.0, 340.0)
+    dp_k = _phys(dp_k, 150.0, 320.0)
+    rh = _phys(rh, 0.0, 105.0)
+    u_ms = _phys(raw['u_ms'], -125.0, 125.0)
+    v_ms = _phys(raw['v_ms'], -125.0, 125.0)
+    p_pa = _phys(raw['p_pa'], 87000.0, 109000.0)
+    if dp_k is None:
+        rh = raw['rh'] if rh is not None else np.full_like(t_k, 60.0)
+        dp_c = wm.compute_dewpoint(t_k, rh)
+        dp_f = dp_c * 9.0 / 5.0 + 32.0
+    else:
+        dp_f = (dp_k - 273.15) * 9.0 / 5.0 + 32.0
+    temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
+    u_kt = u_ms * 1.94384
+    v_kt = v_ms * 1.94384
+    mslp = p_pa / 100.0
+
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    pts = np.column_stack((raw['lon2d'].ravel(), raw['lat2d'].ravel()))
+
+    # --- Coverage mask: regional models (HRRR, NAM nest) don't span the full
+    # display box, and the NOMADS filter pads its subregion rectangle with
+    # coded-missing cells. Coverage therefore counts only source points that
+    # carry a VALID temperature (coded-missing/garbage cells are not
+    # coverage), and the resulting mask is eroded a few cells so thin ribbons
+    # of junk hugging a Lambert domain boundary can't survive at the edge.
+    from scipy.spatial import cKDTree
+    from scipy.ndimage import binary_erosion
+    okpts = np.isfinite(pts).all(axis=1) & np.isfinite(
+        np.asarray(t_k, dtype='float64').ravel())
+    tree = cKDTree(pts[okpts])
+    dist, _ = tree.query(np.column_stack((grid_x.ravel(), grid_y.ravel())), k=1)
+    cover = (dist <= 0.4).reshape(grid_x.shape)
+    cover = binary_erosion(cover, iterations=2, border_value=0)
+
+    def regrid(field, sigma=1.0):
+        vals = np.asarray(field, dtype='float64').ravel()
+        good = okpts & np.isfinite(vals)
+        res = griddata(pts[good], vals[good], (grid_x, grid_y), method='linear')
+        nanmask = np.isnan(res)
+        if nanmask.any():
+            res[nanmask] = griddata(pts[good], vals[good],
+                                    (grid_x[nanmask], grid_y[nanmask]),
+                                    method='nearest')
+        res = gaussian_filter(res, sigma=sigma)
+        res[~cover] = np.nan
+        return res
+
+    return (grid_y, grid_x, regrid(temp_f), regrid(dp_f),
+            regrid(u_kt), regrid(v_kt), regrid(mslp, 2.0), cover)
+
+
+def run_mslp():
+    """CONUS surface FORECAST: MSLP isobars, temperature fill, tiered dewpoint
+    isodrosotherms, 10 m barbs — FROSTBYTE glass theme. The WPC fronts /
+    pressure-center overlays are analysis products and intentionally absent
+    at forecast valid times."""
+    md = _md()
+    extent = list(wm.EXTENT)
+    logging.info(f"CONUS surface forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        raw = {'thredds': _thredds_surface,
+               'nomads_filter': _nomads_surface,
+               'ecmwf': _ecmwf_surface}[md['kind']](extent)
+    except Exception as e:
+        msg = str(e)
+        if 'does not intersect' in msg:
+            logging.error(f"F{FHR:03d} is beyond this cycle's posted "
+                          f"range{_beyond_run_hint(msg)}; no surface map.")
+        else:
+            logging.error(f"Surface fetch failed: {msg}")
+        return
+    if raw.get('t_k') is None or raw.get('p_pa') is None:
+        logging.error("No surface data; aborting surface map.")
+        return
+    (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
+     g_cover) = _surface_to_display(raw, extent)
+    run_date = VALID_DT or datetime.now(timezone.utc)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+
+    # Shared FrostByte base geography (tropical_atl.py dotted-boundary theme:
+    # crisp 10m coasts, fine dotted country + state/province borders).
+    wm._draw_geo_features(ax)
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = wm.LABEL_STYLE
+    gl.ylabel_style = wm.LABEL_STYLE
+
+    _tray = wm.add_map_glass_tray(fig, ax, extent=extent)
+
+    temp_cmap = wm.get_ga_temp_cmap()
+    norm = mcolors.Normalize(vmin=-40.0, vmax=120.0)
+    cf_temp = ax.contourf(grid_x, grid_y, g_temp, levels=np.arange(-40, 121, 2.0),
+                          cmap=temp_cmap, norm=norm, transform=ccrs.PlateCarree(),
+                          extend='both', alpha=0.85, zorder=1.5)
+
+    wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4), fmt='%d mb')
+    if g_dp is not None:
+        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
+    wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
+
+    skip = 13
+    ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+             g_u[::skip, ::skip], g_v[::skip, ::skip],
+             transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+
+    wm.draw_major_cities(ax)
+
+    fronts = (_overlay_synth_fronts(ax, extent, g_p, cover=g_cover)
+              if DRAW_FRONTS else [])
+
+    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65\u00b0F',
+                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74\u00b0F',
+                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td \u2265 75\u00b0F',
+                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    if fronts:
+        FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
+                        'warm': ('red', 'Warm Front (synth)'),
+                        'stationary': ('magenta', 'Stationary (synth)'),
+                        'occluded': ('purple', 'Occluded (synth)')}
+        for kind in ('cold', 'warm', 'stationary', 'occluded'):
+            if any(k == kind for k, _, _ in fronts):
+                col, lab = FRONT_LEGEND[kind]
+                handles.append(mlines.Line2D(
+                    [], [], color=col, linewidth=2.5, label=lab,
+                    path_effects=[pe.Stroke(linewidth=4.0, foreground='black'),
+                                  pe.Normal()]))
+    leg = ax.legend(handles=handles,
+                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
+                    labelcolor='white', fontsize=10, title="Surface Forecast",
+                    fancybox=True)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    wm.outline_legend(leg)
+    ax.add_artist(leg)
+
+    wm.draw_glass_map_header(
+        fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Dewpoint "
+             f"({md['label']})",
+        run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=0.085, width=0.855,
+        tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
+
+    os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(
+        wm.OUTPUT_DIR,
+        wm.sector_filename(
+            f"fcst_{MODEL}_mslp_temp_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    if callable(wm.POST_SAVE_HOOK):
+        try:
+            wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
+        except Exception as _e:
+            logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+    logging.info(f"\u2705 Generated {os.path.basename(out_path)}")
+    print(f"\u2705 Saved: {out_path}", flush=True)
+
+
+def _fcst_surface_fields(product_label):
+    """Fetch + display-regrid the model's 2 m surface fields for the surface
+    products (RH / dewpoint), sharing the MSLP surface path so it works for every
+    forecast model (GFS/NAM/HRRR/ECMWF) at any valid hour. Returns
+    (grid_y, grid_x, temp_f, dp_f, u_kt, v_kt, mslp, run_date) on the display
+    grid, or None if the fetch fails or F-hr is beyond the posted range."""
+    md = _md()
+    extent = list(wm.EXTENT)
+    logging.info(f"CONUS surface {product_label} forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        raw = {'thredds': _thredds_surface,
+               'nomads_filter': _nomads_surface,
+               'ecmwf': _ecmwf_surface}[md['kind']](extent)
+    except Exception as e:
+        msg = str(e)
+        if 'does not intersect' in msg:
+            logging.error(f"F{FHR:03d} is beyond this cycle's posted "
+                          f"range{_beyond_run_hint(msg)}; no surface {product_label} map.")
+        else:
+            logging.error(f"Surface {product_label} fetch failed: {msg}")
+        return None
+    if raw.get('t_k') is None:
+        logging.error(f"No surface data; aborting surface {product_label} map.")
+        return None
+    (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p,
+     g_cover) = _surface_to_display(raw, extent)
+    run_date = VALID_DT or datetime.now(timezone.utc)
+    return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, run_date
+
+
+def _fcst_save_surface(buf, tag, run_date):
+    """Write a surface-product buffer with the fcst filename convention + hook."""
+    if not buf:
+        return
+    os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(
+        wm.OUTPUT_DIR,
+        wm.sector_filename(
+            f"fcst_{MODEL}_{tag}_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+    with open(out_path, 'wb') as f:
+        f.write(buf.getbuffer())
+    if callable(wm.POST_SAVE_HOOK):
+        try:
+            wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
+        except Exception as _e:
+            logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+    logging.info(f"\u2705 Generated {os.path.basename(out_path)}")
+    print(f"\u2705 Saved: {out_path}", flush=True)
+
+
+def run_surfrh():
+    """CONUS surface 2 m RH FORECAST \u2014 RH fill (from the model's 2 m T + Td) with
+    MSLP isobars and 10 m barbs. HRRR carries 2 m DPT so its RH is exact."""
+    fields = _fcst_surface_fields('RH')
+    if fields is None:
+        return
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, run_date = fields
+    buf = wm.render_surface_rh(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                               run_date, _title('Surface 2 m Relative Humidity'))
+    _fcst_save_surface(buf, 'surfrh', run_date)
+
+
+def run_surfdew():
+    """CONUS surface 2 m DEWPOINT FORECAST \u2014 Td fill (the model's 2 m dewpoint)
+    with MSLP isobars and 10 m barbs, sharing the MSLP surface path."""
+    fields = _fcst_surface_fields('dewpoint')
+    if fields is None:
+        return
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, run_date = fields
+    buf = wm.render_surface_dewpoint(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                     run_date, _title('Surface 2 m Dewpoint'))
+    _fcst_save_surface(buf, 'surfdew', run_date)
+
+
+# ====================================================================
+# 3b. SYNTHESIZED SURFACE FRONTS  (all models, any forecast hour)
+# ====================================================================
+# WPC's drawn fronts are analysis products and don't exist at forecast valid
+# times, so fronts here are LOCATED ALGORITHMICALLY from the model's own
+# fields, Hewson (1998)-style:
+#
+#   * locate:   fronts live where the 850 hPa theta-e gradient is strong and
+#               the Thermal Front Parameter TFP = -grad|grad(theta_e)| . n
+#               crosses zero (the warm edge of the baroclinic zone). 850 is
+#               used because surface fronts are LOW-LEVEL baroclinic features;
+#               the 300 mb jet / 500 mb shortwaves are their upper-level
+#               signatures, not their position.
+#   * classify: front-normal 850 theta-e advection. Cold advection along the
+#               line -> cold front; warm advection -> warm front; near-zero ->
+#               stationary; mixed-sign segments wrapped close to a closed MSLP
+#               low -> occluded.
+#
+# Every backend already fetches 850 hgt/T/RH/u/v for the upper-air products,
+# so this costs one extra 850 fetch per frame (free after the first frame of
+# an animation thanks to the range cache).
+FRONT_GRAD_ZONE = 3.5     # K/100km: candidate baroclinic-zone mask for TFP
+FRONT_GRAD_KEEP = 6.0     # K/100km: segment-mean gradient needed to keep it
+FRONT_MAX_STRAIGHT = 0.985  # chord/path ratio ceiling for long fronts: real
+                            # fronts meander, so a razor-straight long line is
+                            # an interpolation-streak artifact, not weather
+FRONT_STAT_EXTRA = 1.5    # K/100km: stationary fronts must beat KEEP by this
+                          # (kills the weak-gradient summer spaghetti)
+FRONT_ADV_SPLIT = 0.35    # K/hr: |theta-e advection| separating cold/warm
+FRONT_MIN_KM = 500.0      # minimum along-front length
+FRONT_SMOOTH_SIGMA = 8    # gaussian sigma (0.1-deg cells) on theta-e
+FRONT_GRAD_JUNK = 25.0    # K/100km: gradients above this (post-smoothing) are
+                          # terrain/coverage-edge artifacts, not fronts
+FRONT_ROUGH_MAX = 1.5     # K: small-scale theta-e roughness ceiling; below-
+                          # ground 850 extrapolation over high terrain is
+                          # speckly at the 3-cell scale where real fronts are
+                          # smooth, so rough zones are excluded
+FRONT_EDGE_DEG = 0.7      # keep fronts this far off the display-extent frame
+FRONT_MAX_COUNT = 10      # busiest maps keep only the strongest N fronts
+
+
+def _theta_e(t_k, rh, p_hpa):
+    """Bolton (1980) equivalent potential temperature. NaN-hardened: regional
+    models leave NaN outside their domain and interpolation edges can carry
+    physically absurd values, so inputs are masked to a plausible range and
+    the math runs with float warnings suppressed — bad cells simply stay NaN
+    and downstream masking drops them."""
+    t_k = np.asarray(t_k, dtype='float64')
+    ok = np.isfinite(t_k) & (t_k > 180.0) & (t_k < 340.0)
+    t = np.where(ok, t_k, np.nan)
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        es = 6.112 * np.exp(17.67 * (t - 273.15) / (t - 29.65))
+        e = np.clip(np.nan_to_num(rh, nan=50.0), 1.0, 100.0) / 100.0 * es
+        r = np.clip(0.622 * e / np.maximum(p_hpa - e, 1.0), 0.0, 0.04)
+        tl = 2840.0 / (3.5 * np.log(t) - np.log(np.maximum(e, 1e-3)) - 4.805) + 55.0
+        the = (t * (1000.0 / p_hpa) ** (0.2854 * (1.0 - 0.28 * r))
+               * np.exp(r * (1.0 + 0.81 * r) * (3376.0 / np.maximum(tl, 150.0) - 2.54)))
+    return np.where(np.isfinite(the) & (the > 200.0) & (the < 420.0), the, np.nan)
+
+
+def _find_mslp_lows(grid_x, grid_y, mslp):
+    """Closed-low centers: local MSLP minima below 1008 hPa."""
+    from scipy.ndimage import minimum_filter
+    p = gaussian_filter(np.nan_to_num(mslp, nan=1050.0), 3)
+    m = (p == minimum_filter(p, size=25)) & (p < 1008.0)
+    return list(zip(grid_x[m].ravel(), grid_y[m].ravel()))
+
+
+def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
+                   cover=None, extent=None):
+    """Returns a list of (kind, xs, ys) with kind in cold/warm/stationary/
+    occluded. Coordinates are lon/lat on the display mesh. ``cover`` is the
+    model-domain coverage mask from the surface regrid: the engine's 850 blend
+    extrapolates in streaks beyond a regional model's footprint (the parallel
+    'phantom fronts' seen off the NAM nest's SE corner), so front detection is
+    confined to genuinely covered cells."""
+    # NaN-aware smoothing (wm._nan_gaussian renormalises by valid weight) so
+    # a regional model's coverage edge doesn't bleed NaN 3-4 sigma inward and
+    # shave usable area off the front analysis.
+    the_raw = _theta_e(t850, rh850, 850.0)
+    the = wm._nan_gaussian(the_raw, FRONT_SMOOTH_SIGMA)
+
+    # Below-ground 850 extrapolation over high terrain is SPECKLY at the
+    # few-cell scale where real atmospheric fields are smooth; measure that
+    # small-scale roughness and exclude rough zones from the search.
+    rough = wm._nan_gaussian(np.abs(the_raw - wm._nan_gaussian(the_raw, 3)), 3)
+    smooth_enough = ~(rough > FRONT_ROUGH_MAX)   # NaN-safe: NaN rough -> keep
+
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        dx_km = 111.0 * 0.1 * np.clip(np.cos(np.radians(grid_y)), 0.2, 1.0)
+        dy_km = 111.0 * 0.1
+        dthdy, dthdx = np.gradient(the)
+        dthdx, dthdy = dthdx / dx_km, dthdy / dy_km          # K/km
+        mag = np.hypot(dthdx, dthdy)
+        mag100 = mag * 100.0                                  # K/100km
+        nhx = dthdx / np.maximum(mag, 1e-9)
+        nhy = dthdy / np.maximum(mag, 1e-9)
+        dmdy, dmdx = np.gradient(wm._nan_gaussian(mag, 2))
+        dmdx, dmdy = dmdx / dx_km, dmdy / dy_km
+        tfp = -(dmdx * nhx + dmdy * nhy)                      # K/km^2
+
+        # theta-e advection by the 850 flow (K/hr): + warm, - cold
+        adv = -(np.nan_to_num(u850) * dthdx
+                + np.nan_to_num(v850) * dthdy) * 3.6          # m/s*K/km -> K/hr
+
+        # Zero-TFP contours, only inside strong baroclinic zones. Gradients
+        # beyond FRONT_GRAD_JUNK are physically implausible at synoptic scale
+        # after this much smoothing — they mark below-ground 850 extrapolation
+        # over high terrain and coverage-edge artifacts, not fronts.
+        zone = (mag100 >= FRONT_GRAD_ZONE) & (mag100 <= FRONT_GRAD_JUNK)
+        zone &= smooth_enough
+        if cover is not None:
+            if cover.shape == zone.shape:
+                zone &= cover
+            else:
+                # Both meshes are supposed to be the same 0.1-deg display
+                # grid; if they ever drift apart, say so LOUDLY and resample
+                # by index rather than silently skipping the gate.
+                logging.warning(f"Front coverage mask shape {cover.shape} != "
+                                f"analysis grid {zone.shape}; resampling.")
+                jj = np.clip((np.arange(zone.shape[0]) * cover.shape[0])
+                             // zone.shape[0], 0, cover.shape[0] - 1)
+                ii = np.clip((np.arange(zone.shape[1]) * cover.shape[1])
+                             // zone.shape[1], 0, cover.shape[1] - 1)
+                zone &= cover[np.ix_(jj, ii)]
+        if extent is not None:
+            # keep fronts off the map frame (edge-of-domain gradient artifacts
+            # otherwise draw a front hugging the axes border)
+            zone &= ((grid_x >= extent[0] + FRONT_EDGE_DEG)
+                     & (grid_x <= extent[1] - FRONT_EDGE_DEG)
+                     & (grid_y >= extent[2] + FRONT_EDGE_DEG)
+                     & (grid_y <= extent[3] - FRONT_EDGE_DEG))
+        masked = np.where(zone, tfp, np.nan)
+    figt = plt.figure(figsize=(1, 1))
+    axt = figt.add_subplot(111)
+    try:
+        cs = axt.contour(grid_x, grid_y, masked, levels=[0.0])
+        segs = [s for lev in cs.allsegs for s in lev]
+    finally:
+        plt.close(figt)
+
+    lat0, lon0 = grid_y[0, 0], grid_x[0, 0]
+    ny, nx = grid_x.shape
+    lows = _find_mslp_lows(grid_x, grid_y, mslp) if mslp is not None else []
+
+    def sample(field, seg):
+        jj = np.clip(np.round((seg[:, 1] - lat0) / 0.1).astype(int), 0, ny - 1)
+        ii = np.clip(np.round((seg[:, 0] - lon0) / 0.1).astype(int), 0, nx - 1)
+        return field[jj, ii]
+
+    fronts = []
+    from scipy.ndimage import gaussian_filter1d
+    for seg in segs:
+        if len(seg) < 8:
+            continue
+        d = np.hypot(np.diff(seg[:, 0]) * 111.0
+                     * np.cos(np.radians(seg[:-1, 1])),
+                     np.diff(seg[:, 1]) * 111.0)
+        path_km = float(d.sum())
+        if path_km < FRONT_MIN_KM:
+            continue
+        # Straightness rejector: a long, dead-straight "front" is the
+        # signature of an interpolation streak or grid artifact (chord/path
+        # of 1.0 means zero meander), never a real baroclinic zone.
+        chord_km = float(np.hypot(
+            (seg[-1, 0] - seg[0, 0]) * 111.0
+            * np.cos(np.radians(seg[:, 1].mean())),
+            (seg[-1, 1] - seg[0, 1]) * 111.0))
+        if path_km > 700.0 and chord_km / max(path_km, 1e-6) > FRONT_MAX_STRAIGHT:
+            continue
+        g = sample(mag100, seg)
+        mean_g = np.nanmean(g)
+        if mean_g < FRONT_GRAD_KEEP:
+            continue
+        a = sample(adv, seg)
+        if not np.isfinite(a).any():
+            continue
+        mean_a = np.nanmean(a)
+        frac_cold = np.nanmean(a < -FRONT_ADV_SPLIT)
+        frac_warm = np.nanmean(a > FRONT_ADV_SPLIT)
+
+        kind = 'stationary'
+        if mean_a <= -FRONT_ADV_SPLIT:
+            kind = 'cold'
+        elif mean_a >= FRONT_ADV_SPLIT:
+            kind = 'warm'
+        # Stationary zones need a decisively strong gradient, or every weak
+        # summer theta-e wrinkle turns into red/blue spaghetti.
+        if kind == 'stationary' and mean_g < FRONT_GRAD_KEEP + FRONT_STAT_EXTRA:
+            continue
+        # Mixed-sign segment wrapped around a closed low -> occluded.
+        if lows and frac_cold > 0.25 and frac_warm > 0.25:
+            mid = seg[len(seg) // 2]
+            if any(np.hypot(mid[0] - lx, mid[1] - ly) < 3.5 for lx, ly in lows):
+                kind = 'occluded'
+
+        xs = gaussian_filter1d(seg[:, 0], 2)[::3]
+        ys = gaussian_filter1d(seg[:, 1], 2)[::3]
+        fronts.append((float(mean_g) * path_km, kind, xs, ys))
+
+    # Busiest maps keep only the strongest fronts (gradient x length score).
+    fronts.sort(key=lambda f: -f[0])
+    return [(k, xs, ys) for _, k, xs, ys in fronts[:FRONT_MAX_COUNT]]
+
+
+def _draw_synth_fronts(ax, fronts):
+    """MetPy front symbology with the engine's screen-space black halo (same
+    technique as wm.fetch_and_plot_wpc_fronts). Falls back to plain colored
+    lines if metpy is unavailable."""
+    import math
+    from matplotlib.transforms import offset_copy
+    try:
+        from metpy.plots import (ColdFront, WarmFront, StationaryFront,
+                                 OccludedFront)
+        STYLES = {
+            'cold': (ColdFront, 'blue', {'color': 'black'}),
+            'warm': (WarmFront, 'red', {'color': 'black'}),
+            'stationary': (StationaryFront, 'red', {'colors': ('black', 'black')}),
+            'occluded': (OccludedFront, 'purple', {'color': 'black'}),
+        }
+    except ImportError:
+        STYLES = None
+
+    if STYLES is None:
+        colors = {'cold': 'blue', 'warm': 'red',
+                  'stationary': 'magenta', 'occluded': 'purple'}
+        for kind, xs, ys in fronts:
+            ax.plot(xs, ys, transform=ccrs.PlateCarree(), color=colors[kind],
+                    lw=2.5, zorder=15,
+                    path_effects=[pe.Stroke(linewidth=5.0, foreground='black'),
+                                  pe.Normal()])
+        return
+
+    HALO_R = 1.4
+    HALO_RING = [(math.cos(a) * HALO_R, math.sin(a) * HALO_R)
+                 for a in [i * math.pi / 4.0 for i in range(8)]]
+    geo_disp = ccrs.PlateCarree()._as_mpl_transform(ax)
+    for kind, xs, ys in fronts:
+        FrontClass, line_color, black_kw = STYLES[kind]
+        size, spacing, lw, z = 6.0, 1.0, 2.5, 15
+        for dxp, dyp in HALO_RING:
+            tr = offset_copy(geo_disp, fig=ax.figure, x=dxp, y=dyp, units='points')
+            ax.plot(xs, ys, transform=tr, color='black', lw=lw,
+                    path_effects=[FrontClass(size=size, spacing=spacing, **black_kw)],
+                    zorder=z - 0.1)
+        ax.plot(xs, ys, transform=ccrs.PlateCarree(), color=line_color, lw=lw,
+                path_effects=[pe.Stroke(linewidth=lw + 2.5, foreground='black'),
+                              FrontClass(size=size, spacing=spacing)],
+                zorder=z)
+
+
+def _overlay_synth_fronts(ax, extent, mslp_display, cover=None):
+    """Fetch 850 hPa off the active model, locate + classify + draw fronts.
+    Any failure degrades to a warning; the surface map itself is unaffected."""
+    try:
+        gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(85000, extent)
+        if gx is None:
+            logging.warning("Front synthesis skipped: no 850 hPa data.")
+            return []
+        fronts = _locate_fronts(gx, gy, u, v, temp, rh, mslp=mslp_display,
+                                cover=cover, extent=extent)
+        if fronts:
+            _draw_synth_fronts(ax, fronts)
+            kinds = {}
+            for k, _, _ in fronts:
+                kinds[k] = kinds.get(k, 0) + 1
+            logging.info("    Synthesized fronts: "
+                         + ", ".join(f"{v} {k}" for k, v in sorted(kinds.items())))
+        else:
+            logging.info("    No frontal zones met the synthesis criteria.")
+        return fronts
+    except Exception as e:
+        logging.warning(f"Front synthesis failed (map continues without): {e}")
+        return []
+
+
+# ====================================================================
+# 3c. PRECIP / CLOUD / RADAR / SIMULATED-SATELLITE PRODUCTS
+# ====================================================================
+# The QPF family (slpprecip / cprecip / ptotal / p6 / p12 / p24), average
+# cloud cover, and the convection-allowing-model imagery (refc simulated
+# reflectivity, simsat simulated IR) — all driven by the same per-model
+# accumulation engine. What each feed actually carries (probed 2026-07-15):
+#
+#   gfs    TDS posts BOTH a run-total (0,F) record AND the native 6-h-reset
+#          bucket at every 3-h step (12-h steps past F240), for APCP and
+#          ACPCP alike -> accumulations are pure record differencing.
+#          TCDC comes as a Mixed_intervals_Average (the true "avg cloud").
+#   nam    Uniform 3-h buckets (0-3, 3-6, ...) for APCP/ACPCP -> windows
+#          tile exactly. TCDC instantaneous. (NOAAPort NAM has REFC too,
+#          but simulated radar is deliberately HRRR/nam3k-only.)
+#   hrrr   Uniform 1-h buckets, REFC + TCDC on THREDDS. NO ACPCP anywhere
+#          (convection-allowing: all precip is explicit) and NO simulated
+#          brightness temps on the NOAAPort feed -> simsat rides the NOMADS
+#          grib filter (wrfsfc SBT113/114/123/124, keys added to MODELS).
+#   nam3k  One APCP record per hourly file, reset every 3 h (f01=0-1,
+#          f05=3-5, f13=12-13): cum(F) = sum of the 3-h closers + the
+#          partial. NCPCP rides the same buckets -> convective = APCP-NCPCP.
+#          REFC + TCDC + BRTMP (11 um simulated Tb) per frame via the filter.
+#   ecmwf  tp = run-total from F0 (metres!) at every step -> differencing;
+#          tcc 0-1. No convective precip / radar / Tb in open data.
+_BND_TOL = 0.51    # hours: bucket-edge matching tolerance (records are integer
+                   # hours; 0.51 also absorbs any bounds float noise)
+
+# Candidate TDS variable names, first-present-wins (absorbs the per-model
+# interval spellings; _Mixed_intervals covers gfs, 3_Hour nam, 1_Hour hrrr).
+_APCP_CANDS = ['Total_precipitation_surface_Mixed_intervals_Accumulation',
+               'Total_precipitation_surface_3_Hour_Accumulation',
+               'Total_precipitation_surface_1_Hour_Accumulation']
+_ACPCP_CANDS = ['Convective_precipitation_surface_Mixed_intervals_Accumulation',
+                'Convective_precipitation_surface_3_Hour_Accumulation',
+                'Convective_precipitation_surface_1_Hour_Accumulation']
+_TCDC_CANDS = ['Total_cloud_cover_entire_atmosphere_Mixed_intervals_Average',
+               'Total_cloud_cover_entire_atmosphere_single_layer',
+               'Total_cloud_cover_entire_atmosphere']
+_REFC_CANDS = ['Composite_reflectivity_entire_atmosphere',
+               'Composite_reflectivity_entire_atmosphere_single_layer']
+_MSLP_CANDS = ['Pressure_reduced_to_MSL_msl', 'MSLP_Eta_model_reduction_msl',
+               'MSLP_MAPS_System_Reduction_msl']
+
+_S2D_CACHE = {}    # (MODEL, cands, stride, need_bounds) -> _thredds_series entry
+_N3K_CACHE = {}    # ('apcp'|'ncpcp', fhr) -> (mm2d, lat2d, lon2d)
+_EC_SFC_CACHE = {}  # (param, snapped_fhr) -> (field2d, lat2d, lon2d)
+
+
+def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
+    """Level-free 2-D variable series off the active THREDDS model.
+    ``varnames`` is a candidate list (first present in the dataset wins).
+    ``vlevel`` pins a height coordinate for variables that carry one (10 m
+    winds sit on a 10/80 m height_above_ground axis — WITHOUT the pin the
+    reply interleaves both levels into the time axis and the slicer would
+    hand back the wrong one).
+
+    * need_bounds=True (accumulations / interval averages): the variable's
+      ENTIRE posted time axis comes down in one NCSS request and is cached
+      for the process. All interval logic downstream keys off the time
+      coordinate's *bounds* arrays, never the coordinate values — TDS
+      coordinates interval records inconsistently (end vs midpoint), the
+      bounds are exact.
+    * need_bounds=False (instantaneous fields): with HOURS_SPAN set the
+      whole animation window is fetched once and cached (the _thredds_load
+      trick); single frames issue one time-targeted request, uncached.
+
+    Returns {'var', 'times', 'bounds' [(s_hr, e_hr) since RUN_DT] | None,
+    'fields' float32 [t, y, x], 'lat2d', 'lon2d'} or None if the feed has
+    no candidate."""
+    import netCDF4
+    md = _md()
+    st = int(stride if stride is not None else md.get('stride', 1))
+    rangemode = need_bounds or bool(HOURS_SPAN)
+    key = (MODEL, tuple(varnames), st, need_bounds, vlevel)
+    if rangemode and key in _S2D_CACHE:
+        return _S2D_CACHE[key]
+
+    ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
+                f"{md['label']} catalog")
+    var = _find_var(set(ds.variables), varnames)
+    if var is None:
+        return None
+
+    def go():
+        q = ds.query()
+        q.lonlat_box(**BOX)
+        q.accept('netcdf4')
+        q.add_lonlat(True)
+        q.variables(var)
+        if vlevel is not None:
+            q.vertical_level([vlevel])
+        if st > 1:
+            q.add_query_parameter(horizStride=st)
+        if need_bounds:
+            q.all_times()
+        elif HOURS_SPAN:
+            q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
+        elif VALID_DT is not None:
+            q.time(VALID_DT)
+        return ds.get_data(q)
+    data = _retry(go, f"{md['label']} {var} NCSS")
+
+    v = data.variables[var]
+    tname = next((d for d in v.dimensions if d.startswith('time')), None)
+    times, bounds = [], None
+    if tname and tname in data.variables:
+        tv = data.variables[tname]
+        for t in np.ravel(netCDF4.num2date(tv[:], tv.units)):
+            times.append(datetime(t.year, t.month, t.day, t.hour, t.minute,
+                                  tzinfo=timezone.utc))
+        bname = getattr(tv, 'bounds', None)
+        if bname and bname in data.variables and RUN_DT is not None:
+            tb = np.asarray(data.variables[bname][:], dtype='float64')
+
+            def _hrs(cft):
+                dt = datetime(cft.year, cft.month, cft.day, cft.hour,
+                              cft.minute, tzinfo=timezone.utc)
+                return (dt - RUN_DT).total_seconds() / 3600.0
+            b0 = np.ravel(netCDF4.num2date(tb[:, 0], tv.units))
+            b1 = np.ravel(netCDF4.num2date(tb[:, 1], tv.units))
+            bounds = [(_hrs(a), _hrs(b)) for a, b in zip(b0, b1)]
+    fields = _unmask(data.variables[var][:]).astype('float32')
+    fields = fields.reshape((-1,) + fields.shape[-2:])
+    lat = _unmask(data.variables['lat' if 'lat' in data.variables
+                                 else 'latitude'][:])
+    lon = _unmask(data.variables['lon' if 'lon' in data.variables
+                                 else 'longitude'][:])
+    lon = np.where(lon > 180.0, lon - 360.0, lon)   # GFS NCSS serves 0-360
+    lon2d, lat2d = _meshgrid_coords(lon, lat, fields.shape[-2:])
+    entry = {'var': var, 'times': times, 'bounds': bounds,
+             'fields': fields, 'lat2d': lat2d, 'lon2d': lon2d}
+    if rangemode:
+        _S2D_CACHE[key] = entry
+        logging.info(f"    Cached {md['label']} {var} "
+                     f"({fields.shape[0]} records); further frames slice "
+                     f"locally with no new requests.")
+    return entry
+
+
+def _thredds_at_valid(varnames, stride=None, hi_res=False, vlevel=None):
+    """Instantaneous 2-D field at VALID_DT -> (field2d, lat2d, lon2d) or None.
+    hi_res=True lifts the model stride on SINGLE frames (full 3-km texture for
+    imagery products) but keeps it for animations, where the range cache would
+    otherwise pull hundreds of MB in one request."""
+    if hi_res and not HOURS_SPAN and stride is None:
+        stride = 1
+    entry = _thredds_series(varnames, need_bounds=False, stride=stride,
+                            vlevel=vlevel)
+    if entry is None:
+        return None
+    i = 0
+    if VALID_DT is not None and entry['times']:
+        diffs = [abs((t - VALID_DT).total_seconds()) for t in entry['times']]
+        i = int(np.argmin(diffs))
+        if diffs[i] > 5400:
+            logging.warning(f"    F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not "
+                            f"in this run's {entry['var']} series; skipping.")
+            return None
+    f = np.asarray(entry['fields'][min(i, entry['fields'].shape[0] - 1)],
+                   dtype='float64')
+    return f, entry['lat2d'], entry['lon2d']
+
+
+def _rec_by_bounds(entry, s_hr, e_hr):
+    """Index of the record whose interval == (s_hr, e_hr) within tolerance."""
+    for i, (s, e) in enumerate(entry['bounds'] or []):
+        if abs(s - s_hr) <= _BND_TOL and abs(e - e_hr) <= _BND_TOL:
+            return i
+    return None
+
+
+def _thredds_accum_window(varnames, h0, h1):
+    """Accumulation over the forecast window (h0, h1] hours from a TDS
+    interval variable -> (amount2d, lat2d, lon2d) or None.
+
+    Strategy 1 — run-total differencing: GFS posts (0, F) records at every
+    step, so window = rec(0,h1) - rec(0,h0). Strategy 2 — exact bucket
+    tiling for the uniform-bucket feeds (NAM 3-h, HRRR 1-h): each bucket
+    must START precisely where coverage ends. The strict chaining matters:
+    GFS's overlapping mixed records would double-count under any looser
+    'sum what intersects' rule, so a gap aborts loudly instead of summing
+    wrong."""
+    entry = _thredds_series(varnames, need_bounds=True)
+    if entry is None:
+        logging.error(f"{_md()['label']}'s feed carries none of {varnames[0]} "
+                      f"and friends.")
+        return None
+    if not entry['bounds']:
+        logging.error(f"{entry['var']} came back with no interval bounds; "
+                      f"cannot build accumulations from it.")
+        return None
+    F = entry['fields']
+    i1 = _rec_by_bounds(entry, 0.0, h1)
+    if i1 is not None and (h0 <= _BND_TOL
+                           or _rec_by_bounds(entry, 0.0, h0) is not None):
+        amt = np.asarray(F[i1], dtype='float64')
+        if h0 > _BND_TOL:
+            amt = amt - F[_rec_by_bounds(entry, 0.0, h0)]
+        return np.clip(amt, 0.0, None), entry['lat2d'], entry['lon2d']
+
+    # Short buckets only (span <= 12 h) so GFS run-totals can't sneak in.
+    recs = sorted((s, e, i) for i, (s, e) in enumerate(entry['bounds'])
+                  if s >= h0 - _BND_TOL and e <= h1 + _BND_TOL
+                  and 0 < (e - s) <= 12.01)
+    total, cur = None, float(h0)
+    for s, e, i in recs:
+        if e <= cur + _BND_TOL:
+            continue                      # already covered (duplicate record)
+        if abs(s - cur) > _BND_TOL:
+            logging.error(f"{entry['var']}: bucket gap at F{cur:g}->F{s:g}; "
+                          f"cannot tile the (F{h0:g}, F{h1:g}] window. Is "
+                          f"F{h1:g} on this model's precip cadence?")
+            return None
+        total = (np.asarray(F[i], dtype='float64') if total is None
+                 else total + F[i])
+        cur = e
+    if total is None or cur < h1 - _BND_TOL:
+        logging.error(f"{entry['var']}: records only reach F{cur:g} of the "
+                      f"requested (F{h0:g}, F{h1:g}] window"
+                      f"{_beyond_run_hint('')}; is the run fully posted?")
+        return None
+    return np.clip(total, 0.0, None), entry['lat2d'], entry['lon2d']
+
+
+# ---------------------- NAM-nest bucket walker ------------------------
+def _nam3k_field(params, names, fhr=None, what='field'):
+    """One grib-filter request for ONE variable -> (field2d, lat2d, lon2d),
+    cropped to the display extent at native 3 km. If the decode's shortName
+    table doesn't know the NCEP-local field (SBT/BRTMP come back 'unknown'
+    on some eccodes builds), a single-message reply is used regardless of
+    its name — the request asked for exactly one variable."""
+    path = _nomads_grib(params, FHR if fhr is None else fhr)
+    try:
+        msgs = _read_grib_messages(path)
+        got = next((msgs[n] for n in names if n in msgs), None)
+        if got is None and len(msgs) == 1:
+            got = next(iter(msgs.values()))
+        if got is None:
+            logging.error(f"No {what} message in the {_md()['label']} grib "
+                          f"(have: {sorted(msgs)}).")
+            return None
+        v, la, lo = _grib_subset(*got, list(wm.EXTENT))
+        return v, la, lo
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _nam3k_bucket(kind, fhr):
+    """The nest's native precip bucket ENDING at ``fhr`` (mm since the last
+    3-hourly reset). kind 'apcp'|'ncpcp'. Cached per hour — cumulative sums
+    and animations revisit the same boundary files repeatedly."""
+    ck = (kind, int(fhr))
+    if ck in _N3K_CACHE:
+        return _N3K_CACHE[ck]
+    var = {'apcp': 'var_APCP', 'ncpcp': 'var_NCPCP'}[kind]
+    names = {'apcp': ('tp', 'apcp'), 'ncpcp': ('lsp', 'ncpcp')}[kind]
+    got = _nam3k_field({'lev_surface': 'on', var: 'on'}, names,
+                       fhr=fhr, what=kind.upper())
+    if got is not None:
+        v, la, lo = got
+        got = (np.clip(np.nan_to_num(v, nan=0.0), 0.0, None), la, lo)
+    _N3K_CACHE[ck] = got
+    return got
+
+
+def _nam3k_cum(kind, h):
+    """Run-cumulative nest precip at hour ``h`` by summing the 3-h bucket
+    closers (f03, f06, ...) plus the partial bucket when h isn't a multiple
+    of 3. Returns (mm2d, lat2d, lon2d), zeros for h == 0, or None on a
+    failed boundary fetch. kind 'total'|'conv' (conv = APCP - NCPCP; the
+    nest carries no ACPCP)."""
+    h = int(h)
+    hours = list(range(3, (h // 3) * 3 + 1, 3))
+    if h % 3:
+        hours.append(h)
+    if not hours:
+        return 'ZERO'
+    if len(hours) > 4:
+        logging.info(f"    Summing {len(hours)} {_md()['label']} bucket files "
+                     f"for F{h:03d} (one-time; boundary hours are cached)...")
+    total = la = lo = None
+    for hh in hours:
+        got = _nam3k_bucket('apcp', hh)
+        if got is None:
+            return None
+        b, la, lo = got
+        if kind == 'conv':
+            gotn = _nam3k_bucket('ncpcp', hh)
+            if gotn is None:
+                return None
+            b = np.clip(b - gotn[0], 0.0, None)
+        total = b.copy() if total is None else total + b
+    return total, la, lo
+
+
+# ---------------------- ECMWF surface fields --------------------------
+def _ecmwf_sfc_field(param, fhr_snapped):
+    """One open-data surface param at a (pre-snapped) step, cached."""
+    ck = (param, int(fhr_snapped))
+    if ck in _EC_SFC_CACHE:
+        return _EC_SFC_CACHE[ck]
+    path = _ecmwf_fetch_grib(RUN_DT, int(fhr_snapped),
+                             [dict(param=param, levtype='sfc')])
+    try:
+        msgs = _read_grib_messages(path)
+        got = next((msgs[n] for n in (param,) if n in msgs), None)
+        if got is None and len(msgs) == 1:
+            got = next(iter(msgs.values()))
+        if got is None:
+            logging.error(f"No '{param}' message in the ECMWF grib "
+                          f"(have: {sorted(msgs)}).")
+            out = None
+        else:
+            out = _grib_subset(*got, list(wm.EXTENT))
+        _EC_SFC_CACHE[ck] = out
+        return out
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+# ---------------------- accumulation master switch --------------------
+def _accum_cadence():
+    """The model's precip-accumulation cadence (hours) at the current FHR."""
+    if MODEL == 'gfs':
+        return 12 if FHR > 240 else 3
+    if MODEL == 'nam':
+        return 3            # NOAAPort APCP is 3-hourly even where NAM is hourly
+    if MODEL in ('hrrr', 'nam3k'):
+        return 1
+    return 6 if FHR > 144 else 3   # ecmwf
+
+
+def _snap_to_cadence():
+    """Precip windows only exist on the accumulation cadence; snap the frame
+    hour onto it (the _snap_ecmwf treatment, applied model-wide) and keep
+    FHR / VALID_DT / titles / filenames consistent."""
+    global FHR, VALID_DT
+    step = _accum_cadence()
+    F = min(int(round(FHR / float(step))) * step, _md()['max_fhr'])
+    if F != FHR:
+        logging.warning(f"{_md()['label']} precip is {step}-hourly here; "
+                        f"using F{F:03d} for requested F{FHR:03d}.")
+        FHR = F
+        if RUN_DT is not None:
+            VALID_DT = RUN_DT + timedelta(hours=F)
+    return F
+
+
+_HRRR_TOT_CACHE = {}   # fhr -> (run_total_mm, lat2d, lon2d)
+
+
+def _hrrr_apcp_nomads(h0, h1):
+    """HRRR precip window off NOMADS for hours the UCAR THREDDS feed can't
+    reach (the NOAAPort subset stops at F18 on EVERY cycle; the wrfsfc files
+    on NOMADS run to F48 on 00/06/12/18Z). Each file carries TWO APCP
+    messages — the run-total '0-X hour acc' and the 1-h bucket — with the
+    SAME shortName, so this reader keys on stepRange instead of the
+    shortName-keyed _read_grib_messages (which would keep whichever came
+    last). Window = total(h1) - total(h0); run-totals are cached per hour
+    (animations re-difference for free)."""
+    def total_at(fhr):
+        fhr = int(fhr)
+        if fhr == 0:
+            return 0.0, None, None
+        if fhr in _HRRR_TOT_CACHE:
+            return _HRRR_TOT_CACHE[fhr]
+        path = _nomads_grib({'var_APCP': 'on', 'lev_surface': 'on'}, fhr)
+        try:
+            got = None
+            try:
+                import eccodes as ec
+                with open(path, 'rb') as fh:
+                    while True:
+                        gid = ec.codes_grib_new_from_file(fh)
+                        if gid is None:
+                            break
+                        try:
+                            if str(ec.codes_get(gid, 'stepRange')) == f"0-{fhr}":
+                                ni = ec.codes_get(gid, 'Ni')
+                                nj = ec.codes_get(gid, 'Nj')
+                                vals = np.asarray(
+                                    ec.codes_get_array(gid, 'values'),
+                                    dtype='float64').reshape(nj, ni)
+                                vals[np.abs(vals) > 1e15] = np.nan
+                                lats = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
+                                lons = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
+                                got = (vals, lats, lons)
+                        finally:
+                            ec.codes_release(gid)
+            except ImportError:
+                import pygrib
+                with pygrib.open(path) as g:
+                    for msg in g:
+                        if int(getattr(msg, 'startStep', -1)) == 0 and \
+                                int(getattr(msg, 'endStep', -1)) == fhr:
+                            lats, lons = msg.latlons()
+                            vals = np.ma.filled(np.ma.masked_invalid(
+                                np.ma.asarray(msg.values, dtype='float64')), np.nan)
+                            got = (vals, lats, lons)
+            if got is None:
+                raise RuntimeError(f"no 0-{fhr} h APCP record in the reply")
+            v, la, lo = _grib_subset(*got, list(wm.EXTENT))
+            entry = (np.clip(np.nan_to_num(v, nan=0.0), 0.0, None), la, lo)
+            _HRRR_TOT_CACHE[fhr] = entry
+            return entry
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    t1, la, lo = total_at(h1)
+    t0, _, _ = total_at(h0)
+    amt = t1 - (t0 if not np.isscalar(t0) else 0.0)
+    logging.info(f"    HRRR window F{int(h0):03d}→F{int(h1):03d} via NOMADS "
+                 f"run-total differencing (THREDDS feed stops at F18).")
+    return np.clip(amt, 0.0, None), la, lo
+
+
+def fetch_accum_precip(kind, h0, h1):
+    """Accumulated precip over (h0, h1] hours for the ACTIVE model, native
+    grid. kind 'total'|'conv'. Returns (mm2d, lat2d, lon2d) or None (reason
+    already logged)."""
+    md = _md()
+    h0, h1 = max(0.0, float(h0)), float(h1)
+    if h1 <= h0 + 1e-6:
+        logging.error("Empty accumulation window requested.")
+        return None
+    if kind == 'conv':
+        if MODEL == 'hrrr':
+            logging.error("HRRR is convection-allowing — ALL its precip is "
+                          "explicit, so there is no ACPCP field. Use "
+                          "slpprecip/ptotal for QPF or refc for the storms.")
+            return None
+        if MODEL == 'ecmwf':
+            logging.error("ECMWF open data does not include convective "
+                          "precipitation (no 'cp' in the index).")
+            return None
+    if md['kind'] == 'thredds':
+        # UCAR's NOAAPort HRRR subset stops at F18 on EVERY cycle AND is
+        # fetched at stride 3 (~7.5 km); the NOMADS wrfsfc files carry the
+        # full horizon (F48 on synoptic cycles) at native 2.5 km plus
+        # run-total APCP records -> difference those. Routing is decided by
+        # the WHOLE request (HOURS_SPAN), not the current frame: a 0-48
+        # animation must not switch grids mid-loop (frames after F18 would
+        # visibly sharpen).
+        span_end = h1
+        if HOURS_SPAN and RUN_DT is not None:
+            span_end = max(span_end,
+                           (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
+        if MODEL == 'hrrr' and span_end > 18:
+            try:
+                return _hrrr_apcp_nomads(h0, h1)
+            except Exception as e:
+                logging.error(f"HRRR NOMADS precip fetch failed: {e}")
+                return None
+        cands = _ACPCP_CANDS if kind == 'conv' else _APCP_CANDS
+        return _thredds_accum_window(cands, h0, h1)
+    if md['kind'] == 'nomads_filter':
+        c1 = _nam3k_cum(kind, h1)
+        if c1 is None or isinstance(c1, str):   # failed fetch / empty window
+            return None
+        amt, la, lo = c1
+        if h0 > _BND_TOL:
+            c0 = _nam3k_cum(kind, h0)
+            if c0 is None:
+                return None
+            if not isinstance(c0, str):          # 'ZERO' -> nothing to subtract
+                amt = amt - c0[0]
+        return np.clip(amt, 0.0, None), la, lo
+    # ecmwf: tp is metres accumulated from F0 at every posted step
+    f1, f0 = _snap_ecmwf(h1), _snap_ecmwf(h0)
+    if abs(f1 - h1) > _BND_TOL or abs(f0 - h0) > _BND_TOL:
+        logging.error(f"ECMWF posts 3-hourly steps to F144 / 6-hourly beyond; "
+                      f"the (F{h0:g}, F{h1:g}] window doesn't sit on them.")
+        return None
+    got1 = _ecmwf_sfc_field('tp', f1)
+    if got1 is None:
+        return None
+    amt, la, lo = np.asarray(got1[0], dtype='float64'), got1[1], got1[2]
+    if f0 > 0:
+        got0 = _ecmwf_sfc_field('tp', f0)
+        if got0 is None:
+            return None
+        amt = amt - got0[0]
+    return np.clip(amt * 1000.0, 0.0, None), la, lo   # m -> mm
+
+
+def _fetch_mslp_hpa():
+    """MSLP (hPa) at VALID_DT on the active model's native mesh, for the
+    isobar/H-L overlays -> (mslp2d, lat2d, lon2d) or None."""
+    md = _md()
+    try:
+        if md['kind'] == 'thredds':
+            got = _thredds_at_valid(_MSLP_CANDS)
+            if got is None:
+                return None
+            p, la, lo = got
+            return _phys(p / 100.0, 870.0, 1090.0), la, lo
+        if md['kind'] == 'nomads_filter':
+            got = _nam3k_field({'lev_mean_sea_level': 'on', 'var_PRMSL': 'on'},
+                               ('prmsl', 'msl'), what='PRMSL')
+            if got is None:
+                return None
+            return _phys(got[0] / 100.0, 870.0, 1090.0), got[1], got[2]
+        got = _ecmwf_sfc_field('msl', _snap_ecmwf(FHR))
+        if got is None:
+            return None
+        return _phys(got[0] / 100.0, 870.0, 1090.0), got[1], got[2]
+    except Exception as e:
+        logging.warning(f"MSLP overlay unavailable ({e}).")
+        return None
+
+
+def _fetch_wind10():
+    """10 m u/v (m/s) at VALID_DT on the active model's native-ish mesh for
+    the vector overlays -> (u, v, lat2d, lon2d) or None. Model stride is fine
+    here — the arrows get decimated far below it anyway."""
+    md = _md()
+    try:
+        if md['kind'] == 'thredds':
+            gu = _thredds_at_valid(['u-component_of_wind_height_above_ground'],
+                                   vlevel=10.0)
+            gv = _thredds_at_valid(['v-component_of_wind_height_above_ground'],
+                                   vlevel=10.0)
+            if gu is None or gv is None:
+                return None
+            return (_phys(gu[0], -125.0, 125.0), _phys(gv[0], -125.0, 125.0),
+                    gu[1], gu[2])
+        if md['kind'] == 'nomads_filter':
+            path = _nomads_grib({'lev_10_m_above_ground': 'on',
+                                 'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR)
+            try:
+                msgs = _read_grib_messages(path)
+                mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
+                mv = next((msgs[n] for n in ('10v', 'v10', 'v') if n in msgs), None)
+                if mu is None or mv is None:
+                    return None
+                u, la, lo = _grib_subset(*mu, list(wm.EXTENT))
+                v, _, _ = _grib_subset(*mv, list(wm.EXTENT))
+                return (_phys(u, -125.0, 125.0), _phys(v, -125.0, 125.0), la, lo)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        got_u = _ecmwf_sfc_field('10u', _snap_ecmwf(FHR))
+        got_v = _ecmwf_sfc_field('10v', _snap_ecmwf(FHR))
+        if got_u is None or got_v is None:
+            return None
+        return (_phys(got_u[0], -125.0, 125.0), _phys(got_v[0], -125.0, 125.0),
+                got_u[1], got_u[2])
+    except Exception as e:
+        logging.warning(f"10 m wind overlay unavailable ({e}).")
+        return None
+
+
+# ---------------------- shared drawing pieces -------------------------
+# Short-interval precip ramp (inches) — COD-style fine bins so 1-h HRRR
+# cells and 3-h GFS swaths both read. Under 0.01" stays transparent.
+_PR_LEVELS = [0.01, 0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0]
+_PR_COLORS = ['#9fd0f7', '#4f9be8', '#1f5fd0', '#8ee08e', '#3fbf3f', '#187f18',
+              '#f7f754', '#f2c12e', '#ee7f2a', '#e02a2a', '#a01414', '#a03fd0']
+
+# Storm-total / windowed-accumulation ramp (inches) — keep in sync with
+# radar_mrms.py's _QPE_BOUNDS/_QPE_COLORS so model QPF and MRMS QPE read on
+# the same scale (radar_mrms itself imports sat.py, too heavy to import here).
+_QPF_BOUNDS = [0.01, 0.10, 0.25, 0.50, 0.75, 1.0, 1.5, 2.0,
+               3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0]
+_QPF_COLORS = ['#b3f0b3', '#66e066', '#33cc33', '#009900',
+               '#ffff66', '#ffcc33', '#ff9900', '#ff6600',
+               '#ff0000', '#cc0000', '#990000',
+               '#cc66ff', '#9933ff', '#6600cc', '#ffffff']
+
+# NWS base-reflectivity ramp — keep in sync with radar_mrms.py's _DBZ_*.
+_DBZ_BOUNDS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75]
+_DBZ_COLORS = ['#04e9e7', '#019ff4', '#0300f4', '#02fd02', '#01c501', '#008e00',
+               '#fdf802', '#e5bc00', '#fd9500', '#fd0000', '#d40000', '#bc0000',
+               '#f800fd', '#9854c6']
+
+
+def _listed_cmap(colors, bounds, over=None):
+    cmap = mcolors.ListedColormap(colors)
+    cmap.set_under((0, 0, 0, 0))
+    cmap.set_bad((0, 0, 0, 0))
+    if over:
+        cmap.set_over(over)
+    return cmap, mcolors.BoundaryNorm(bounds, cmap.N)
+
+
+def _ir_cmap():
+    """The FrostByte IR enhancement — same node ramp as sat.py's
+    _goes_ir_wv_cmap (Ch14 branch), so simulated satellite matches the real
+    GOES products pixel-for-pixel. Returns (cmap, norm, ticks)."""
+    node_levels = np.array([-110, -75, -65, -55, -45, -28, -20, -15,
+                            25.999, 26, 56])
+    node_colors = [(1., 1., 1.), (0., 0., 0.), (1., 0., 0.), (1., .5, 0.),
+                   (0., 1., 0.), (0., 0., 1.), (.5, 0., .5), (1., 1., 1.),
+                   (0., 0., 0.), (.7, .7, .7), (0., 0., 0.)]
+    nn = (node_levels - node_levels.min()) / (node_levels.max() - node_levels.min())
+    nn[0], nn[-1] = 0.0, 1.0
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        'fcst_ir_cmap', list(zip(nn, node_colors)))
+    norm = mcolors.Normalize(vmin=-110, vmax=56)
+    return cmap, norm, [-110, -75, -65, -55, -45, -28, -15, 26, 56]
+
+
+def _wv_cmap():
+    """The FrostByte water-vapor enhancement — same node ramp as sat.py's
+    _goes_ir_wv_cmap (WV/Ch9 branch), so simulated WV matches the real GOES
+    water-vapor products. Returns (cmap, norm, ticks, ticklabels)."""
+    levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
+    C_RED, C_YELLOW, C_BLUE = (1., 0., 0.), (1., 1., 0.), (0., 0., 1.)
+    C_WHITE, C_GREEN, C_TEAL, C_LB = (1., 1., 1.), (0., .5, 0.), (0., 1., 1.), (.5, .5, 1.)
+    vmin_data, vmax_data = levels.min(), levels.max()
+    nodes = np.flip((levels - vmin_data) / (vmax_data - vmin_data))
+    node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
+    nodes[0], nodes[-1] = 0.0, 1.0
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        'fcst_wv_cmap', list(zip(nodes, node_colors)))
+    norm = mcolors.Normalize(vmin=vmin_data, vmax=vmax_data)
+    ticks = np.sort(levels)
+    labels = [f'{l:.1f}' if abs(l + 15.5) < 1e-6 else str(int(l)) for l in ticks]
+    return cmap, norm, ticks, labels
+
+
+def _cell_deg(lat2d):
+    """Median mesh spacing in degrees (drives smoothing/window sizes so the
+    same overlay code behaves on 0.25-deg GFS and 3-km Lambert meshes)."""
+    d = np.nanmedian(np.abs(np.diff(np.asarray(lat2d, dtype='float64'), axis=0)))
+    return float(d) if np.isfinite(d) and d > 1e-4 else 0.1
+
+
+def _draw_mslp_overlay(ax, mslp_got, hl=True):
+    """White house isobars + field-derived H/L markers on the native mesh.
+    Port of the run_thickness_pipeline block with the window/smoothing sizes
+    converted from cells to degrees, so 3-km meshes don't sprout a marker on
+    every mesoscale wiggle."""
+    if mslp_got is None:
+        return
+    mslp, la, lo = mslp_got
+    dcell = _cell_deg(la)
+    extra = max(0.0, 0.35 / dcell - 3.0)   # draw_isobars adds its own sigma=3
+    p = wm._nan_gaussian(mslp, extra) if extra > 0.5 else mslp
+    wm.draw_isobars(ax, lo, la, p, np.arange(940, 1064, 4), fmt='%d mb')
+    if not hl:
+        return
+    try:
+        from scipy.ndimage import minimum_filter, maximum_filter
+        ps = gaussian_filter(np.nan_to_num(p, nan=np.nanmedian(p)),
+                             sigma=max(2.0, 0.3 / dcell))
+        # 7.5-deg extrema window == the engine thickness chart's 75-cell
+        # window on its 0.1-deg mesh (5 deg sprayed markers over flat
+        # summer pressure fields).
+        nb = int(np.clip(round(7.5 / dcell), 15, 301)) // 2 * 2 + 1
+        edge = max(3, int(1.2 / dcell))
+        placed = []
+        for flag, color, filt in (('L', '#FF4536', minimum_filter(ps, size=nb)),
+                                  ('H', '#2E7DFF', maximum_filter(ps, size=nb))):
+            yy, xx = np.where(ps == filt)
+            for y, x in zip(yy, xx):
+                if not (edge <= y < ps.shape[0] - edge
+                        and edge <= x < ps.shape[1] - edge):
+                    continue
+                if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2
+                       for py, px in placed):
+                    continue
+                placed.append((y, x))
+                ax.text(lo[y, x], la[y, x], flag, color=color, fontsize=26,
+                        fontweight='bold', ha='center', va='center', zorder=6,
+                        path_effects=wm.TEXT_OUTLINE,
+                        transform=ccrs.PlateCarree(), clip_on=True)
+                ax.text(lo[y, x], la[y, x] - 0.8, f"{ps[y, x]:.0f}",
+                        color='white', fontsize=10, fontweight='bold',
+                        ha='center', va='top', zorder=6,
+                        path_effects=wm.TEXT_OUTLINE,
+                        transform=ccrs.PlateCarree(), clip_on=True)
+    except Exception as e:
+        logging.warning(f"H/L markers skipped ({e}).")
+
+
+def _draw_wind_vectors(ax, wind_got):
+    """COD-style 10 m wind arrows (kt): light gray with a thin black edge so
+    they read over both the dark bed and bright echo cores. Decimated to a
+    fixed on-screen density regardless of the source mesh."""
+    if wind_got is None:
+        return False
+    u_ms, v_ms, la, lo = wind_got
+    u_kt, v_kt = np.asarray(u_ms) * 1.94384, np.asarray(v_ms) * 1.94384
+    # Decimate against the VISIBLE window, not the fetch mesh — the fetch is
+    # CONUS-wide, so a --sector zoom would otherwise show 1/3 the density.
+    vis = ((np.asarray(lo) >= wm.EXTENT[0]) & (np.asarray(lo) <= wm.EXTENT[1]))
+    cols_vis = max(1, int(vis.any(axis=0).sum()))
+    skip = max(1, int(round(cols_vis / 46.0)))
+    ax.quiver(lo[::skip, ::skip], la[::skip, ::skip],
+              u_kt[::skip, ::skip], v_kt[::skip, ::skip],
+              transform=ccrs.PlateCarree(), color='#d4dae2',
+              edgecolor='black', linewidth=0.35, width=0.0015,
+              scale=1500, scale_units='width', headwidth=3.6,
+              headlength=4.2, minshaft=1.8, zorder=2.6, alpha=0.95)
+    return True
+
+
+def _overlay_thickness_lines(ax):
+    """Dashed 1000-500 hPa thickness contours (classic blue < 540 dam <= red,
+    bold 540) via the engine's model-patched blender. Best-effort: a failed
+    fetch drops the lines, never the chart. Returns True when drawn."""
+    if not _level_ok(50000, 100000):
+        return False
+    try:
+        gx, gy, h500 = wm.blend_upper_air_models(50000, wm.EXTENT)[:3]
+        h1000 = wm.blend_upper_air_models(100000, wm.EXTENT)[2]
+        if gx is None or h500 is None or h1000 is None:
+            return False
+        thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
+        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 1.4),
+                              (np.arange(546, 649, 6), '#FF4536', 1.4),
+                              ([540], '#2E7DFF', 3.0)]:
+            cs = ax.contour(gx, gy, thk, levels=lv, colors=color,
+                            linewidths=lw, linestyles='dashed', zorder=2.2,
+                            transform=ccrs.PlateCarree())
+            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.5,
+                                           foreground='black'), pe.Normal()])
+            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=10,
+                               fontsize=9)
+            for lb in labels:
+                lb.set_fontweight('bold')
+                lb.set_path_effects([pe.withStroke(linewidth=3,
+                                                   foreground='black'),
+                                     pe.Normal()])
+        return True
+    except Exception as e:
+        logging.warning(f"Thickness lines unavailable ({e}).")
+        return False
+
+
+def _open_chart():
+    """Standard FROSTBYTE chart scaffold (figure, glass tray, geo features) —
+    the render_pwat_chart opening block, shared by every product below."""
+    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(wm.EXTENT, crs=ccrs.PlateCarree())
+    wm._draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = wm.LABEL_STYLE
+    gl.ylabel_style = wm.LABEL_STYLE
+    tray = wm.add_map_glass_tray(fig, ax)
+    return fig, ax, tray
+
+
+def _relay_sat_geo(ax, res='10m'):
+    """Relay geography in FrostByte cyan over a dark halo for the simulated-
+    satellite products (simsat/simwv), whose imagery buries the base map. Same
+    tropical_atl.py theme as wm._draw_geo_features -- solid haloed coastline,
+    fine DOTTED country + state/province borders -- at 10m so it lines up with
+    the base geo _open_chart already drew underneath the imagery."""
+    H, C = '#0A141D', wm.GLASS_ACCENT                # dark under-halo, cyan accent
+    ax.add_feature(cfeature.COASTLINE.with_scale(res), edgecolor=H, linewidth=2.6, zorder=3.1)
+    ax.add_feature(cfeature.COASTLINE.with_scale(res), edgecolor=C, linewidth=1.0, zorder=3.16)
+    ax.add_feature(cfeature.BORDERS.with_scale(res), edgecolor=H, linestyle=':', linewidth=1.7, zorder=3.1)
+    ax.add_feature(cfeature.BORDERS.with_scale(res), edgecolor=C, linestyle=':',
+                   linewidth=0.9, alpha=0.9, zorder=3.16)
+    try:
+        ax.add_feature(cfeature.STATES.with_scale(res), facecolor='none', edgecolor=C,
+                       linestyle=':', linewidth=0.55, alpha=0.6, zorder=3.14)
+    except Exception:
+        pass
+    # US Interstates over the simulated imagery -- same net every other CONUS
+    # chart carries. (_relay_sat_geo bypasses wm._draw_geo_features, so the
+    # DRAW_US_ROADS flag doesn't reach it; draw them explicitly here.)
+    wm.draw_interstates_from_shapefile(ax)
+
+
+def _glass_cbar(fig, ax, mappable, label, ticks=None, ticklabels=None,
+                extend='max'):
+    """Horizontal glass colorbar with EXPLICIT (non-uniform) ticks — the
+    BoundaryNorm ramps here need their own tick sets, which add_clean_colorbar
+    doesn't carry. Same rect geometry + glassify as the engine's bar."""
+    try:
+        ax.apply_aspect()
+    except Exception:
+        pass
+    pos = ax.get_position()
+    cax = fig.add_axes([pos.x0 + 0.004, 0.095, pos.width - 0.008, 0.025])
+    cb = fig.colorbar(mappable, cax=cax, orientation='horizontal',
+                      extend=extend, extendfrac=0.012)
+    cb.set_label(label, fontsize=13, fontweight='bold', color='white',
+                 labelpad=10)
+    cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
+    if ticks is not None:
+        cb.set_ticks(list(ticks))
+        cb.ax.set_xticklabels(
+            [f'{t:g}' for t in ticks] if ticklabels is None else ticklabels)
+    cb.ax.tick_params(axis='x', length=0, colors='white')
+    for tl in cb.ax.get_xticklabels():
+        tl.set_fontsize(10)
+        tl.set_fontweight('bold')
+        tl.set_color('white')
+        tl.set_path_effects(wm.TEXT_OUTLINE)
+    try:
+        wm.glassify_colorbar(fig, cb)
+    except Exception:
+        pass
+    return cb
+
+
+def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
+    """Cities, source chip, glass header, save via wm.save_map_buf (side-crop
+    + the GUI 'Saved:' line). Title passed RAW — draw_glass_map_header
+    sector_titles it itself."""
+    wm.reset_label_anchors()
+    wm.draw_major_cities(ax)
+    if src_line:
+        ax.text(0.008, 0.012, src_line, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left',
+                zorder=10, path_effects=[pe.Stroke(linewidth=2.4,
+                                                   foreground='black'),
+                                         pe.Normal()],
+                bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+    valid = VALID_DT or datetime.now(timezone.utc)
+    wm.draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
+                             x0=0.08, width=0.86, tray=tray,
+                             badge_text="FROSTBYTE", ax=ax)
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(wm.OUTPUT_DIR, wm.sector_filename(
+        f"{file_tag}_{valid.strftime('%Y%m%d_%H%MZ')}.png"))
+    wm.save_map_buf(buf, out_path)
+    return out_path
+
+
+# ---------------------- the products themselves -----------------------
+def run_slpprecip():
+    """MSLP, 1000-500 hPa thickness lines & latest-step precip — the classic
+    COD-style surface QPF panel at the forecast valid time. The fill is the
+    model's NATIVE accumulation step (1 h for hrrr/nam3k, 3 h gfs/nam/ecmwf,
+    stretching to 12/6 h on the far GFS/ECMWF fences), drawn on the native
+    mesh so HRRR/nest convective cells keep their texture."""
+    F = _snap_to_cadence()
+    step = _accum_cadence()
+    logging.info(f"CONUS MSLP/thickness/precip forecast "
+                 f"({_md()['label']}, F{F:03d})...")
+    precip = None
+    if F >= step:
+        precip = fetch_accum_precip('total', F - step, F)
+    else:
+        logging.warning("    F000 has no accumulation window yet; rendering "
+                        "MSLP/thickness only.")
+    mslp = _fetch_mslp_hpa()
+    if precip is None and mslp is None:
+        logging.error("Neither precip nor MSLP available; no chart.")
+        return
+    fig, ax, tray = _open_chart()
+    pf = None
+    if precip is not None:
+        mm, la, lo = precip
+        inches = np.ma.masked_invalid(np.ma.masked_less(mm / 25.4, _PR_LEVELS[0]))
+        cmap, norm = _listed_cmap(_PR_COLORS, _PR_LEVELS, over='#e86ae8')
+        pf = ax.contourf(lo, la, inches, levels=_PR_LEVELS, cmap=cmap,
+                         norm=norm, transform=ccrs.PlateCarree(),
+                         extend='max', alpha=0.92, zorder=1.6)
+    _overlay_thickness_lines(ax)
+    _draw_mslp_overlay(ax, mslp)
+    src = (f"{_md()['label']} · fill: F{max(F - step, 0):03d}→F{F:03d} "
+           f"precip · dashed: 1000-500 thickness (dam) · white: MSLP")
+    if pf is not None:
+        _glass_cbar(fig, ax, pf, f'{step}-h Precipitation (in)',
+                    ticks=_PR_LEVELS, extend='max')
+    _finish_chart(fig, ax, tray,
+                  _title(f'MSLP, Thickness & {step}-h Precip'),
+                  f"fcst_{MODEL}_slpprecip_f{F:03d}", src_line=src)
+
+
+def run_cprecip():
+    """Convective (parameterized) precipitation over the latest step + MSLP.
+    gfs/nam ride ACPCP; nam3k derives it as APCP - NCPCP (the nest posts
+    large-scale precip, not ACPCP). hrrr/ecmwf fail cleanly — HRRR resolves
+    its convection (no ACPCP exists), ECMWF open data doesn't ship cp."""
+    F = _snap_to_cadence()
+    step = _accum_cadence()
+    logging.info(f"CONUS convective-precip forecast ({_md()['label']}, F{F:03d})...")
+    if F < step:
+        logging.error("F000 has no accumulation window; pick F%02d or later." % step)
+        return
+    precip = fetch_accum_precip('conv', F - step, F)
+    if precip is None:
+        return
+    mm, la, lo = precip
+    fig, ax, tray = _open_chart()
+    inches = np.ma.masked_invalid(np.ma.masked_less(mm / 25.4, _PR_LEVELS[0]))
+    cmap, norm = _listed_cmap(_PR_COLORS, _PR_LEVELS, over='#e86ae8')
+    pf = ax.contourf(lo, la, inches, levels=_PR_LEVELS, cmap=cmap, norm=norm,
+                     transform=ccrs.PlateCarree(), extend='max', alpha=0.92,
+                     zorder=1.6)
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa())
+    src = (f"{_md()['label']} · convective share of "
+           f"F{F - step:03d}→F{F:03d} precip"
+           + (" (APCP - NCPCP)" if MODEL == 'nam3k' else " (ACPCP)"))
+    _glass_cbar(fig, ax, pf, f'{step}-h Convective Precip (in)',
+                ticks=_PR_LEVELS, extend='max')
+    _finish_chart(fig, ax, tray, _title(f'Convective Precip ({step}-h) & MSLP'),
+                  f"fcst_{MODEL}_cprecip_f{F:03d}", src_line=src)
+
+
+def _cycle_max_fhr():
+    """Posted horizon of the ACTIVE cycle — HRRR's off-synoptic hourly runs
+    stop at F18 (only 00/06/12/18Z extend to F48); everything else posts its
+    registry max."""
+    if MODEL == 'hrrr' and RUN_DT is not None and RUN_DT.hour % 6 != 0:
+        return 18
+    return _md()['max_fhr']
+
+
+def _explain_window_floor(hours_back, menu_name):
+    """The one-time, say-it-properly version of the window-product floor:
+    a model run's rain ledger starts at ZERO at F000 (initialization carries
+    the atmosphere's state, not a record of past rainfall), so a rolling
+    window can only exist once the run has simulated that many hours."""
+    cyc_max = _cycle_max_fhr()
+    if cyc_max < hours_back:
+        reach = (f"this {RUN_DT:%HZ} cycle only reaches F{cyc_max:03d}, so "
+                 f"{hours_back}-h windows NEVER fit it — pick a 00/06/12/18Z "
+                 f"cycle in the run picker" if RUN_DT is not None else
+                 f"this cycle only reaches F{cyc_max:03d}")
+    else:
+        reach = f"the first frame with enough history is F{hours_back:03d}"
+    logging.error(
+        f"{menu_name} sums THIS RUN's own precip over the {hours_back} h "
+        f"ending at each frame — a run starts its rain bucket at zero at "
+        f"F000 (past rainfall lives in observations, not in the model), so "
+        f"{reach}. For what actually fell in the last {hours_back} h use "
+        f"the Radar card's MRMS QPE; for this run's total so far use ptotal.")
+
+
+def _run_accum_window(hours_back, tag, menu_name):
+    """Shared body for p6/p12/p24: rolling accumulation ENDING at F, MRMS-QPE
+    ramp so model QPF reads on the same scale as the radar module's QPE."""
+    F = _snap_to_cadence()
+    if F < hours_back:
+        # Animations with a partially-valid window land here for their early
+        # frames — a short skip note; the full explanation is printed ONCE
+        # up front by main() when NO requested hour clears the floor.
+        logging.info(f"    F{F:03d} skipped — {hours_back}-h window needs "
+                     f"F ≥ {hours_back:03d}.")
+        return
+    logging.info(f"CONUS {menu_name} forecast ({_md()['label']}, F{F:03d})...")
+    got = fetch_accum_precip('total', F - hours_back, F)
+    if got is None:
+        return
+    mm, la, lo = got
+    fig, ax, tray = _open_chart()
+    mx = float(np.nanmax(np.nan_to_num(mm, nan=0.0))) / 25.4   # RAW max
+    mm_s, la_s, lo_s = _smooth_for_display(mm, la, lo)
+    inches = np.ma.masked_less(mm_s / 25.4, _QPF_BOUNDS[0])
+    cmap, norm = _listed_cmap(_QPF_COLORS, _QPF_BOUNDS)
+    pf = ax.contourf(lo_s, la_s, inches, levels=_QPF_BOUNDS, cmap=cmap,
+                     norm=norm, transform=ccrs.PlateCarree(), alpha=0.92,
+                     zorder=1.6, extend='max')
+    src = (f"{_md()['label']} · F{F - hours_back:03d}→F{F:03d} "
+           f"accumulation · max {mx:.2f}\"")
+    _glass_cbar(fig, ax, pf, f'{hours_back}-h Precip Accumulation (in)',
+                ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
+    _finish_chart(fig, ax, tray, _title(f'{hours_back}-h Precip Accumulation'),
+                  f"fcst_{MODEL}_{tag}_f{F:03d}", src_line=src)
+
+
+def run_p6():
+    _run_accum_window(6, 'p6', '6-h accumulation')
+
+
+def run_p12():
+    _run_accum_window(12, 'p12', '12-h accumulation')
+
+
+def run_p24():
+    _run_accum_window(24, 'p24', '24-h accumulation')
+
+
+def _smooth_for_display(field, la, lo, target_deg=0.04, sigma_cells=0.9):
+    """Anti-blocking for the ACCUMULATION/COVER fields (ptotal, p6/12/24,
+    clouds): spline-refine the mesh until cells are ~target_deg, then a
+    light gaussian scaled to the ORIGINAL cell size — hard pcolormesh
+    squares (GFS 0.25°, HRRR's stride-3 fetch) melt into the house look
+    without shaving real maxima (the max chip is stamped from the RAW field
+    anyway). Imagery products (refc/simsat/simwv/smoke) deliberately stay
+    native — radar and satellite speckle is signal, not noise."""
+    from scipy.ndimage import zoom
+    f = np.nan_to_num(np.asarray(field, dtype='float64'), nan=0.0)
+    la = np.asarray(la, dtype='float64')
+    lo = np.asarray(lo, dtype='float64')
+    dcell = _cell_deg(la)
+    up = int(np.clip(np.ceil(dcell / max(target_deg, 1e-6)), 1, 6))
+    if up > 1:
+        f = zoom(f, up, order=1)
+        la = zoom(la, up, order=1)
+        lo = zoom(lo, up, order=1)
+    f = gaussian_filter(f, sigma=sigma_cells * up)
+    return f, la, lo
+
+
+def run_ptotal():
+    """Run-total precipitation, F000 -> F. GFS/ECMWF difference their posted
+    run-total records; NAM/HRRR tile every bucket (one cached NCSS request);
+    the nest walks its 3-h boundary files (cached per hour, so animations
+    and later frames come nearly free)."""
+    F = _snap_to_cadence()
+    if F <= 0:
+        logging.error("ptotal needs F > 0 (nothing has accumulated at F000).")
+        return
+    logging.info(f"CONUS total-accumulation forecast ({_md()['label']}, F{F:03d})...")
+    got = fetch_accum_precip('total', 0, F)
+    if got is None:
+        return
+    mm, la, lo = got
+    fig, ax, tray = _open_chart()
+    mx = float(np.nanmax(np.nan_to_num(mm, nan=0.0))) / 25.4   # RAW max
+    mm_s, la_s, lo_s = _smooth_for_display(mm, la, lo)
+    inches = np.ma.masked_less(mm_s / 25.4, _QPF_BOUNDS[0])
+    cmap, norm = _listed_cmap(_QPF_COLORS, _QPF_BOUNDS)
+    pf = ax.contourf(lo_s, la_s, inches, levels=_QPF_BOUNDS, cmap=cmap,
+                     norm=norm, transform=ccrs.PlateCarree(), alpha=0.92,
+                     zorder=1.6, extend='max')
+    src = f"{_md()['label']} · F000→F{F:03d} run total · max {mx:.2f}\""
+    _glass_cbar(fig, ax, pf, 'Total Precip Accumulation (in)',
+                ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
+    _finish_chart(fig, ax, tray,
+                  _title(f'Total Precip Accumulation (F000→F{F:03d})'),
+                  f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src)
+
+
+def run_clouds():
+    """Total cloud cover. GFS ships a TRUE interval average (TCDC Mixed-
+    intervals Average — picked by bounds END == F, shortest window); NAM/
+    HRRR/nam3k are valid-time instantaneous; ECMWF tcc is 0-1 -> %."""
+    md = _md()
+    logging.info(f"CONUS cloud-cover forecast ({md['label']}, F{FHR:03d})...")
+    tc = la = lo = None
+    note = 'total cloud cover'
+    try:
+        if md['kind'] == 'thredds':
+            entry = _thredds_series(_TCDC_CANDS, need_bounds=True) \
+                if MODEL == 'gfs' else None
+            if entry and entry.get('bounds'):
+                # interval-average var: record ending at F, shortest window
+                cands = [(e - s, i) for i, (s, e) in enumerate(entry['bounds'])
+                         if abs(e - FHR) <= _BND_TOL and e > s]
+                if cands:
+                    span, i = min(cands)
+                    tc = np.asarray(entry['fields'][i], dtype='float64')
+                    la, lo = entry['lat2d'], entry['lon2d']
+                    note = f'{span:g}-h average total cloud cover'
+            if tc is None:
+                got = _thredds_at_valid(_TCDC_CANDS)
+                if got is None:
+                    logging.error(f"{md['label']}'s feed has no TCDC variable.")
+                    return
+                tc, la, lo = got
+        elif md['kind'] == 'nomads_filter':
+            # single lev spelling — the plain 'lev_entire_atmosphere' 500s
+            # the nest filter (see run_pwat)
+            got = _nam3k_field(
+                {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                 'var_TCDC': 'on'},
+                ('tcc', 'tcdc'), what='TCDC')
+            if got is None:
+                return
+            tc, la, lo = got
+        else:
+            got = _ecmwf_sfc_field('tcc', _snap_ecmwf(FHR))
+            if got is None:
+                return
+            tc, la, lo = got
+            tc = np.asarray(tc, dtype='float64') * 100.0   # fraction -> %
+    except Exception as e:
+        logging.error(f"Cloud-cover fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+    tc = _phys(tc, 0.0, 100.0)
+    # Data-side smoothing only (GFS 0.25° reads as hard tiles otherwise);
+    # the render stays a pcolormesh — see the seams note below.
+    tc, la, lo = _smooth_for_display(tc, la, lo)
+    fig, ax, tray = _open_chart()
+    # White with graduated opacity — thin cloud lets the dark map bed show
+    # through (the satellite-loop look) instead of burying it in slate.
+    # pcolormesh, not contourf: 20 graded translucent bands leave visible
+    # marching-squares seams; a continuous mesh doesn't.
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        'fcst_clouds', [(0.00, (1.0, 1.0, 1.0, 0.08)),
+                        (0.35, (0.94, 0.97, 1.0, 0.36)),
+                        (0.70, (0.97, 0.99, 1.0, 0.74)),
+                        (1.00, (1.0, 1.0, 1.0, 0.97))])
+    cmap.set_bad((0, 0, 0, 0))
+    norm = mcolors.Normalize(vmin=5, vmax=100)
+    ax.pcolormesh(lo, la, np.ma.masked_invalid(np.ma.masked_less(tc, 5.0)),
+                  cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                  zorder=1.6, shading='auto')
+    # The colorbar can't ride the translucent ramp (it would wash out against
+    # the bar's own background): composite it over the land color instead.
+    xs = cmap(np.linspace(0.0, 1.0, 256))
+    bed = np.asarray(mcolors.to_rgba(wm.LAND_COLOR))
+    comp = xs * xs[:, 3:4] + bed * (1.0 - xs[:, 3:4])
+    comp[:, 3] = 1.0
+    sm = plt.cm.ScalarMappable(cmap=mcolors.ListedColormap(comp), norm=norm)
+    src = f"{md['label']} · {note} · clear sky (<5%) left unshaded"
+    _glass_cbar(fig, ax, sm, 'Average Total Cloud Cover (%)',
+                ticks=list(range(10, 101, 10)), extend='neither')
+    _finish_chart(fig, ax, tray, _title('Average Total Cloud Cover'),
+                  f"fcst_{MODEL}_clouds_f{FHR:03d}", src_line=src)
+
+
+def _need_cam(product):
+    """Gate the convection-allowing-model imagery to hrrr/nam3k, loudly."""
+    if MODEL in ('hrrr', 'nam3k'):
+        return True
+    logging.error(f"{product} is a convection-allowing-model product — run it "
+                  f"with --model hrrr or --model nam3k. ({_md()['label']} "
+                  f"parameterizes its convection; the field would be "
+                  f"misleadingly smooth even where the feed carries it.)")
+    return False
+
+
+def run_refc():
+    """Simulated composite reflectivity (HRRR / NAM nest only), NWS dBZ ramp
+    on the native mesh — the model-radar look: what the storms themselves
+    should look like, not where the QPF smears. MSLP isobars ride on top for
+    synoptic anchoring."""
+    if not _need_cam('Simulated reflectivity'):
+        return
+    logging.info(f"CONUS simulated reflectivity ({_md()['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'hrrr':
+            got = _thredds_at_valid(_REFC_CANDS, hi_res=True)
+        else:
+            # single lev spelling — the plain 'lev_entire_atmosphere' 500s
+            # the nest filter (see run_pwat)
+            got = _nam3k_field(
+                {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                 'var_REFC': 'on'},
+                ('refc', 'refd'), what='REFC')
+    except Exception as e:
+        logging.error(f"REFC fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+    if got is None:
+        return
+    refc, la, lo = got
+    refc = _phys(refc, -35.0, 90.0)
+    fig, ax, tray = _open_chart()
+    cmap, norm = _listed_cmap(_DBZ_COLORS, _DBZ_BOUNDS)
+    pm = ax.pcolormesh(lo, la, np.ma.masked_invalid(
+                           np.ma.masked_less(refc, _DBZ_BOUNDS[0])),
+                       cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                       zorder=1.6, shading='auto')
+    _draw_mslp_overlay(ax, _fetch_mslp_hpa(), hl=False)
+    arrows = _draw_wind_vectors(ax, _fetch_wind10())
+    src = (f"{_md()['label']} · simulated composite reflectivity "
+           f"(entire column max) · white: MSLP"
+           + (" · arrows: 10 m wind (kt)" if arrows else ""))
+    _glass_cbar(fig, ax, pm, 'Simulated Composite Reflectivity (dBZ)',
+                ticks=_DBZ_BOUNDS[::2], extend='max')
+    _finish_chart(fig, ax, tray, _title('Simulated Composite Reflectivity'),
+                  f"fcst_{MODEL}_refc_f{FHR:03d}", src_line=src)
+
+
+def run_simsat():
+    """Simulated IR satellite (HRRR / NAM nest only): the model's synthetic
+    ~11 um brightness temperature through the FrostByte IR enhancement, so
+    forecast frames splice visually into the real GOES loops. HRRR's SBT
+    channels exist only in the full NOMADS wrfsfc files (SBT124 = GOES-East
+    10.7 um); the nest ships a single BRTMP top-of-atmosphere field."""
+    if not _need_cam('Simulated satellite'):
+        return
+    logging.info(f"CONUS simulated IR satellite ({_md()['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'hrrr':
+            got = _nam3k_field({'lev_top_of_atmosphere': 'on',
+                                'var_SBT124': 'on'},
+                               ('sbt124', 'sbta124'), what='SBT124')
+            chan = 'SBT124 (GOES-East 10.7 µm synthetic Tb, NOMADS wrfsfc)'
+        else:
+            got = _nam3k_field({'lev_top_of_atmosphere': 'on',
+                                'var_BRTMP': 'on'},
+                               ('btmp', 'brtmp'), what='BRTMP')
+            chan = 'BRTMP (11 µm synthetic Tb, top of atmosphere)'
+    except Exception as e:
+        logging.error(f"Simulated-satellite fetch failed: {e}")
+        return
+    if got is None:
+        return
+    tb_c = _phys(np.asarray(got[0], dtype='float64') - 273.15, -120.0, 60.0)
+    la, lo = got[1], got[2]
+    fig, ax, tray = _open_chart()
+    cmap, norm, ticks = _ir_cmap()
+    pm = ax.pcolormesh(lo, la, np.ma.masked_invalid(tb_c), cmap=cmap,
+                       norm=norm, transform=ccrs.PlateCarree(), zorder=1.6,
+                       shading='auto')
+    # Imagery swallows the base map; relay coast/state lines in FrostByte
+    # cyan over a dark halo (the sat.py treatment) so geography stays legible.
+    _relay_sat_geo(ax)
+    src = f"{_md()['label']} · {chan}"
+    _glass_cbar(fig, ax, pm, 'Simulated Brightness Temperature (°C)',
+                ticks=ticks, extend='neither')
+    _finish_chart(fig, ax, tray, _title('Simulated IR Satellite'),
+                  f"fcst_{MODEL}_simsat_f{FHR:03d}", src_line=src)
+
+
+def run_simwv():
+    """Simulated mid-level water vapor (HRRR only): the model's synthetic
+    GOES water-vapor-band brightness temperature (SBT123, ~6.5 µm — the
+    mid/upper-tropospheric moisture channel) through the FrostByte WV
+    enhancement, so it splices into the real GOES WV loops. HRRR-only by
+    data availability: the NAM nest publishes a single 11 µm window Tb
+    (BRTMP) and no WV-band channel, and no other backend has one at all."""
+    if MODEL != 'hrrr':
+        logging.error("Simulated water vapor needs the HRRR (--model hrrr): "
+                      "its NOMADS wrfsfc files carry a GOES WV-band synthetic "
+                      "Tb (SBT123). The NAM nest posts only the 11 µm window "
+                      "channel (BRTMP), and no other backend has one at all.")
+        return
+    logging.info(f"CONUS simulated WV satellite ({_md()['label']}, F{FHR:03d})...")
+    try:
+        got = _nam3k_field({'lev_top_of_atmosphere': 'on', 'var_SBT123': 'on'},
+                           ('sbt123', 'sbta123'), what='SBT123')
+    except Exception as e:
+        logging.error(f"Simulated-WV fetch failed: {e}")
+        return
+    if got is None:
+        return
+    tb_c = _phys(np.asarray(got[0], dtype='float64') - 273.15, -120.0, 40.0)
+    la, lo = got[1], got[2]
+    fig, ax, tray = _open_chart()
+    cmap, norm, ticks, labels = _wv_cmap()
+    pm = ax.pcolormesh(lo, la, np.ma.masked_invalid(tb_c), cmap=cmap,
+                       norm=norm, transform=ccrs.PlateCarree(), zorder=1.6,
+                       shading='auto')
+    _relay_sat_geo(ax)
+    src = (f"{_md()['label']} · SBT123 (GOES-East ~6.5 µm synthetic WV Tb, "
+           f"NOMADS wrfsfc)")
+    _glass_cbar(fig, ax, pm, 'Simulated WV Brightness Temperature (°C)',
+                ticks=ticks, ticklabels=labels, extend='neither')
+    _finish_chart(fig, ax, tray, _title('Simulated Mid-Level Water Vapor'),
+                  f"fcst_{MODEL}_simwv_f{FHR:03d}", src_line=src)
+
+
+# ---------------- dust / haboob potential ---------------------------------
+def _dust_fields(want_refc):
+    """Collect gust / 10 m wind / MSLP / 2 m RH / topsoil moisture (and REFC
+    for haboob) for the active model at VALID_DT, regridded to wm's 0.1°
+    display mesh — wm.render_dust_chart's contract, shared with the CONUS
+    analysis version. Per-feed reality (probed):
+      gfs   everything incl. 0-10 cm soil moisture
+      nam   NO gust -> sustained 10 m wind, thresholds scaled (flagged on map)
+      hrrr  gust + REFC, NO 2 m RH -> derived from 2 m T/Td, no soil
+      nam3k GUST/RH/SOILW/REFC/PRMSL, one grib-filter fetch
+      ecmwf 10fg gust, RH from 2t/2d; no soil, no reflectivity
+    Missing soil -> the renderer's land-mask gate takes over."""
+    md = _md()
+    kind = md['kind']
+    parts = {}      # name -> (field, lat2d, lon2d)
+    sustained = False
+    try:
+        if kind == 'thredds':
+            g = _thredds_at_valid(['Wind_speed_gust_surface'])
+            w = _fetch_wind10()
+            if g is not None:
+                parts['gust'] = (_phys(g[0] * 1.94384, 0.0, 200.0), g[1], g[2])
+            elif w is not None:
+                sustained = True
+                parts['gust'] = (_phys(np.hypot(w[0], w[1]) * 1.94384,
+                                       0.0, 200.0), w[2], w[3])
+                logging.info(f"    {md['label']} feed has no surface gust; "
+                             f"using sustained 10 m wind (thresholds scaled).")
+            if w is not None:
+                parts['u'] = (w[0] * 1.94384, w[2], w[3])
+                parts['v'] = (w[1] * 1.94384, w[2], w[3])
+            rh = _thredds_at_valid(['Relative_humidity_height_above_ground'],
+                                   vlevel=2.0)
+            if rh is None:
+                t2 = _thredds_at_valid(['Temperature_height_above_ground'],
+                                       vlevel=2.0)
+                d2 = _thredds_at_valid(['Dewpoint_temperature_height_above_ground'],
+                                       vlevel=2.0)
+                if t2 is not None and d2 is not None:
+                    parts['rh2m'] = (_rh_from_dewpoint(t2[0], d2[0]), t2[1], t2[2])
+                    logging.info("    2 m RH derived from T + dewpoint "
+                                 "(no RH_height_above_ground on this feed).")
+            else:
+                parts['rh2m'] = (_phys(rh[0], 0.0, 105.0), rh[1], rh[2])
+            try:
+                so = _thredds_at_valid(
+                    ['Volumetric_Soil_Moisture_Content_depth_below_surface_layer',
+                     'Liquid_Volumetric_Soil_Moisture_non_Frozen_depth_below_surface_layer'],
+                    vlevel=0.05)
+            except Exception:
+                so = None
+            if so is not None:
+                soil = np.where((so[0] >= 0.0) & (so[0] <= 1.0), so[0], np.nan)
+                parts['soil'] = (soil, so[1], so[2])
+            if want_refc:
+                rf = _thredds_at_valid(
+                    ['Composite_reflectivity_entire_atmosphere',
+                     'Composite_reflectivity_entire_atmosphere_single_layer'])
+                if rf is not None:
+                    parts['refc'] = (rf[0], rf[1], rf[2])
+            mp = _fetch_mslp_hpa()
+            if mp is not None:
+                parts['mslp'] = mp
+        elif kind == 'nomads_filter':
+            params = {'lev_surface': 'on', 'lev_2_m_above_ground': 'on',
+                      'lev_10_m_above_ground': 'on', 'lev_mean_sea_level': 'on',
+                      'lev_0-0.1_m_below_ground': 'on',
+                      'var_GUST': 'on', 'var_RH': 'on', 'var_UGRD': 'on',
+                      'var_VGRD': 'on', 'var_PRMSL': 'on', 'var_SOILW': 'on'}
+            if want_refc:
+                params['lev_entire_atmosphere_(considered_as_a_single_layer)'] = 'on'
+                params['var_REFC'] = 'on'
+            path = _nomads_grib(params, FHR)
+            try:
+                msgs = _read_grib_messages(path)
+
+                def pick(*names):
+                    m = next((msgs[n] for n in names if n in msgs), None)
+                    if m is None:
+                        return None
+                    v, la, lo = _grib_subset(*m, list(wm.EXTENT))
+                    return v, la, lo
+
+                got = pick('gust', 'i10fg', 'fg10')
+                if got:
+                    parts['gust'] = (_phys(got[0] * 1.94384, 0.0, 200.0),
+                                     got[1], got[2])
+                got = pick('10u', 'u10', 'u')
+                if got:
+                    parts['u'] = (got[0] * 1.94384, got[1], got[2])
+                got = pick('10v', 'v10', 'v')
+                if got:
+                    parts['v'] = (got[0] * 1.94384, got[1], got[2])
+                got = pick('2r', 'r2', 'r')
+                if got:
+                    parts['rh2m'] = (_phys(got[0], 0.0, 105.0), got[1], got[2])
+                got = pick('prmsl', 'msl')
+                if got:
+                    parts['mslp'] = (_phys(got[0] / 100.0, 870.0, 1090.0),
+                                     got[1], got[2])
+                got = pick('soilw', 'swvl1', 'sm')
+                if got:
+                    soil = np.where((got[0] >= 0.0) & (got[0] <= 1.0),
+                                    got[0], np.nan)
+                    parts['soil'] = (soil, got[1], got[2])
+                if want_refc:
+                    got = pick('refc')
+                    if got:
+                        parts['refc'] = (got[0], got[1], got[2])
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        else:   # ecmwf
+            fhr = _snap_ecmwf(FHR)
+            sels = [dict(param=p, levtype='sfc')
+                    for p in ('10fg', 'msl', '2t', '2d', '10u', '10v')]
+            path = _ecmwf_fetch_grib(RUN_DT, fhr, sels)
+            try:
+                msgs = _read_grib_messages(path)
+
+                def pick(*names):
+                    m = next((msgs[n] for n in names if n in msgs), None)
+                    if m is None:
+                        return None
+                    v, la, lo = _grib_subset(*m, list(wm.EXTENT))
+                    return v, la, lo
+
+                got = pick('10fg', 'fg10', 'gust')
+                if got:
+                    parts['gust'] = (_phys(got[0] * 1.94384, 0.0, 200.0),
+                                     got[1], got[2])
+                t2 = pick('2t', 't2m')
+                d2 = pick('2d', 'd2m')
+                if t2 and d2:
+                    parts['rh2m'] = (_rh_from_dewpoint(t2[0], d2[0]), t2[1], t2[2])
+                got = pick('10u', 'u10')
+                if got:
+                    parts['u'] = (got[0] * 1.94384, got[1], got[2])
+                got = pick('10v', 'v10')
+                if got:
+                    parts['v'] = (got[0] * 1.94384, got[1], got[2])
+                got = pick('msl', 'prmsl')
+                if got:
+                    parts['mslp'] = (_phys(got[0] / 100.0, 870.0, 1090.0),
+                                     got[1], got[2])
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    except Exception as e:
+        logging.error(f"Dust-field fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return None
+    if 'gust' not in parts:
+        logging.error(f"{md['label']}: no gust (or 10 m wind) field; "
+                      f"dust/haboob map unavailable.")
+        return None
+
+    # Regrid everything onto wm's 0.1° display mesh (fields can sit on
+    # DIFFERENT meshes here — e.g. HRRR REFC at model stride vs MSLP).
+    extent = list(wm.EXTENT)
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+
+    def rg(name, sigma=1.0):
+        got = parts.get(name)
+        if got is None:
+            return None
+        vals, la, lo = got
+        pts = np.column_stack((np.asarray(lo).ravel(), np.asarray(la).ravel()))
+        v = np.asarray(vals, dtype='float64').ravel()
+        good = np.isfinite(pts).all(axis=1) & np.isfinite(v)
+        if not good.any():
+            return None
+        res = griddata(pts[good], v[good], (grid_x, grid_y), method='linear')
+        if sigma:
+            res = gaussian_filter(np.ma.filled(np.ma.masked_invalid(res), np.nan),
+                                  sigma=sigma)
+        return res
+
+    return dict(grid_x=grid_x, grid_y=grid_y,
+                gust=rg('gust', 1.0), u=rg('u', 1.0), v=rg('v', 1.0),
+                mslp=rg('mslp', 2.0), rh2m=rg('rh2m', 1.0),
+                soil=rg('soil', 0), refc=rg('refc', 0),
+                gust_is_sustained=sustained)
+
+
+def run_dust():
+    """Dust / blowing-dust potential at F{FHR} — the CONUS port of the
+    Mideast shamal chart on every forecast backend (see _dust_fields for
+    what each feed can gate on)."""
+    logging.info(f"CONUS dust potential forecast ({_md()['label']}, F{FHR:03d})...")
+    f = _dust_fields(want_refc=False)
+    if f is None:
+        return
+    soil_note = 'soil gate' if f.get('soil') is not None else 'no soil field (land-mask gate)'
+    wm.render_dust_chart(f, 'dust', _title('Dust / Blowing-Dust Potential'),
+                         f"fcst_{MODEL}_dust_f{FHR:03d}",
+                         VALID_DT or datetime.now(timezone.utc),
+                         src_note=f"{_md()['label']} · gust + 2 m RH · {soil_note}")
+
+
+def run_haboob():
+    """Haboob (thunderstorm-outflow dust) potential at F{FHR}: the dust gate
+    confined to ~80 km of >=35 dBZ simulated cells. Needs a reflectivity
+    field, so gfs/nam/hrrr/nam3k; ECMWF open data has none -> clean error."""
+    if MODEL == 'ecmwf':
+        logging.error("ECMWF open data carries no reflectivity (or convective "
+                      "precip) for the storm-proximity gate — haboob runs on "
+                      "gfs/nam/hrrr/nam3k; the plain dust product works on ECMWF.")
+        return
+    logging.info(f"CONUS haboob potential forecast ({_md()['label']}, F{FHR:03d})...")
+    f = _dust_fields(want_refc=True)
+    if f is None:
+        return
+    soil_note = 'soil gate' if f.get('soil') is not None else 'no soil field (land-mask gate)'
+    wm.render_dust_chart(f, 'haboob', _title('Haboob (Outflow Dust) Potential'),
+                         f"fcst_{MODEL}_haboob_f{FHR:03d}",
+                         VALID_DT or datetime.now(timezone.utc),
+                         src_note=f"{_md()['label']} · gust + REFC proximity "
+                                  f"+ 2 m RH · {soil_note}")
+
+
+# ---------------- HRRR-Smoke forecast -------------------------------------
+def _fcst_smoke(kind):
+    """HRRR-Smoke at F{FHR} (MASSDEN 8 m or COLMD column) + 10 m transport
+    winds off the NOMADS wrfsfc grib filter, rendered through the shared
+    wm.render_smoke_chart. HRRR-only: no other backend runs a smoke tracer
+    (the UCAR THREDDS HRRR feed doesn't carry these fields either)."""
+    if MODEL != 'hrrr':
+        logging.error("Smoke products need the HRRR (--model hrrr): the "
+                      "operational HRRR-Smoke tracer (MASSDEN/COLMD) lives "
+                      "only in its NOMADS wrfsfc files — no other backend "
+                      "carries model smoke.")
+        return
+    logging.info(f"CONUS HRRR-Smoke forecast ({'8 m' if kind == 'sfc' else 'column'}, "
+                 f"F{FHR:03d})...")
+    path = None
+    try:
+        params = {'var_UGRD': 'on', 'var_VGRD': 'on',
+                  'lev_10_m_above_ground': 'on'}
+        if kind == 'sfc':
+            params.update({'var_MASSDEN': 'on', 'lev_8_m_above_ground': 'on'})
+        else:
+            params.update({
+                'var_COLMD': 'on',
+                'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                'lev_entire_atmosphere_\\(considered_as_a_single_layer\\)': 'on'})
+        path = _nomads_grib(params, FHR)
+        msgs = _read_grib_messages(path)
+        wind_names = {'10u', 'u10', 'u', '10v', 'v10', 'v'}
+        mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
+        mv = next((msgs[n] for n in ('10v', 'v10', 'v') if n in msgs), None)
+        sm = next((msgs[n] for n in ('mdens', 'massden', 'colmd', 'tcolmd')
+                   if n in msgs), None)
+        if sm is None:   # NCEP-local param often decodes as 'unknown'
+            sm = next((v for k, v in msgs.items() if k not in wind_names), None)
+        if sm is None:
+            logging.error("HRRR reply carried no smoke message.")
+            return
+        smoke, la, lo = _grib_subset(*sm, list(wm.EXTENT))
+        scale = 1e9 if kind == 'sfc' else 1e6    # kg/m3 -> ug/m3 | kg/m2 -> mg/m2
+        smoke = np.where(np.isfinite(smoke) & (smoke >= 0.0), smoke * scale, np.nan)
+        u_kt = v_kt = None
+        if mu is not None and mv is not None:
+            u_kt = _grib_subset(*mu, list(wm.EXTENT))[0] * 1.94384
+            v_kt = _grib_subset(*mv, list(wm.EXTENT))[0] * 1.94384
+    except Exception as e:
+        logging.error(f"HRRR-Smoke fetch failed: {e}")
+        return
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    prod = ('Near-Surface Smoke (8 m)' if kind == 'sfc'
+            else 'Vertically Integrated Smoke')
+    tag = 'smoke' if kind == 'sfc' else 'smokecol'
+    wm.render_smoke_chart(
+        dict(smoke=smoke, u_kt=u_kt, v_kt=v_kt, lat2d=la, lon2d=lo),
+        kind, _title(f'HRRR-Smoke {prod}'),
+        f"fcst_{MODEL}_{tag}_f{FHR:03d}",
+        VALID_DT or datetime.now(timezone.utc),
+        src_note=f"HRRR-Smoke · {'MASSDEN 8 m' if kind == 'sfc' else 'COLMD column'} "
+                 f"(NOMADS wrfsfc) · F{FHR:03d}")
+
+
+def run_smoke(): _fcst_smoke('sfc')
+def run_smokecol(): _fcst_smoke('col')
+
+
+def _fcst_precip_rate(extent):
+    """Model-aware precip layer for the engine thickness chart: the latest
+    native-step accumulation ending at VALID_DT expressed as mm/hr — the
+    'true valid-time precip per model' follow-up run_thickness used to
+    promise. Returns (lon2d, lat2d, rate) or None, like the engine's."""
+    step = _accum_cadence()
+    if FHR < step or abs(FHR - round(FHR / float(step)) * step) > 1e-6:
+        return None
+    got = fetch_accum_precip('total', FHR - step, FHR)
+    if got is None:
+        return None
+    mm, la, lo = got
+    return lo, la, np.asarray(mm, dtype='float64') / float(step)
+
+
+# ====================================================================
+# 4. UPPER-AIR PIPELINE RUNNERS  (same product suite as the regionals)
+# ====================================================================
+def _level_ok(*levels):
+    """Guard against plotting a level the model's feed doesn't carry (NCSS
+    otherwise silently substitutes the NEAREST level it has -- a 300 mb request
+    against HRRR's 1000-500 hPa feed would quietly plot 500 mb data under a
+    300 mb title)."""
+    lv = _md().get('plevels')
+    if not lv:
+        return True
+    bad = [l for l in levels if l not in lv]
+    if bad:
+        have = "/".join(str(int(p / 100)) for p in sorted(lv, reverse=True))
+        want = ", ".join(f"{int(l / 100)} hPa" for l in bad)
+        logging.error(f"{_md()['label']}'s feed carries only {have} hPa; "
+                      f"{want} products aren't available for this model.")
+        return False
+    return True
+
+
+def _beyond_run_hint(msg):
+    """Parse NCSS's 'does not intersect actual time range ... - END' into a
+    friendly 'this cycle only extends to Fxxx' hint."""
+    m = re.search(r'actual time range .*? - (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)', msg)
+    if m and RUN_DT is not None:
+        try:
+            end = datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%SZ').replace(
+                tzinfo=timezone.utc)
+            return f" (this cycle only extends to F{int((end - RUN_DT).total_seconds() // 3600):03d})"
+        except ValueError:
+            pass
+    return ""
+
+
+def _title(product):
+    return f"{_md()['label']} F{FHR:03d} Forecast \u2014 CONUS: {product}"
+
+
+def _pipe(level, variable, cmap, product, cb_label, levels=None,
+          wv_background=False, plot_vort_max=False, file_tag=None):
+    if not _level_ok(level):
+        return
+    tag = (file_tag or f"fcst_{MODEL}_{variable}") + f"_f{FHR:03d}"
+    wm.run_upper_air_pipeline(level, variable, cmap, _title(product), cb_label,
+                              levels=levels, wv_background=wv_background,
+                              plot_vort_max=plot_vort_max, file_tag=tag,
+                              run_date=VALID_DT)
+
+
+def run_wind300():
+    """300 hPa jet with dual-level (500 hPa temp) jet-axis tracing at F{FHR},
+    mirroring weather_maps.run_wind300."""
+    if not _level_ok(30000, 50000):
+        return
+    logging.info(f"CONUS 300 hPa forecast pipeline ({_md()['label']}, F{FHR:03d})...")
+    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000, wm.EXTENT)
+    _, _, _, _, _, temp_500, _ = wm.blend_upper_air_models(50000, wm.EXTENT)
+    if gx is None:
+        return
+    run_date = VALID_DT or datetime.now(timezone.utc)
+    buf = wm.generate_upper_air_map(
+        gx, gy, hgt, u, v, temp, rh, run_date, 30000, 'wind_speed', 'cool',
+        _title('300-hPa Jet Stream, Streaks & Axes'),
+        'Wind Speed (knots)', np.arange(20, 201, 10), temp_500=temp_500)
+    if buf:
+        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+        fn = wm.sector_filename(
+            f"fcst_{MODEL}_wind_speed_f{FHR:03d}_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+        out_path = os.path.join(wm.OUTPUT_DIR, fn)
+        with open(out_path, 'wb') as f:
+            f.write(buf.getbuffer())
+        if callable(wm.POST_SAVE_HOOK):
+            try:
+                wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+        logging.info(f"\u2705 Generated {fn}")
+        print(f"\u2705 Saved: {out_path}", flush=True)
+
+
+def run_wind200():
+    """200 hPa jet with dual-level (500 hPa temp) jet-axis tracing at F{FHR},
+    mirroring run_wind300 one level up (where the jet cores peak)."""
+    if not _level_ok(20000, 50000):
+        return
+    logging.info(f"CONUS 200 hPa forecast pipeline ({_md()['label']}, F{FHR:03d})...")
+    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(20000, wm.EXTENT)
+    _, _, _, _, _, temp_500, _ = wm.blend_upper_air_models(50000, wm.EXTENT)
+    if gx is None:
+        return
+    run_date = VALID_DT or datetime.now(timezone.utc)
+    buf = wm.generate_upper_air_map(
+        gx, gy, hgt, u, v, temp, rh, run_date, 20000, 'wind_speed', 'cool',
+        _title('200-hPa Jet Stream, Streaks & Axes'),
+        'Wind Speed (knots)', np.arange(20, 231, 10), temp_500=temp_500)
+    if buf:
+        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+        fn = wm.sector_filename(
+            f"fcst_{MODEL}_wind_speed_f{FHR:03d}_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+        out_path = os.path.join(wm.OUTPUT_DIR, fn)
+        with open(out_path, 'wb') as f:
+            f.write(buf.getbuffer())
+        if callable(wm.POST_SAVE_HOOK):
+            try:
+                wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+        logging.info(f"\u2705 Generated {fn}")
+        print(f"\u2705 Saved: {out_path}", flush=True)
+
+
+def run_wind500():
+    _pipe(50000, 'wind_speed', 'YlOrBr', '500-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 181, 10))
+
+
+def run_temp500():
+    _pipe(50000, 'temperature', 'RdYlBu_r', '500-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-54, 7, 3))
+
+
+def run_temp700():
+    _pipe(70000, 'temperature', 'RdYlBu_r', '700-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-33, 22, 3))
+
+
+def run_temp850():
+    _pipe(85000, 'temperature', 'RdYlBu_r', '850-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-27, 31, 3))
+
+
+def run_vort500():
+    _pipe(50000, 'vorticity', 'seismic', '500-hPa Relative Vorticity and Heights',
+          'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41), plot_vort_max=True)
+
+
+def run_500wv():
+    _pipe(50000, 'vorticity', 'RdBu_r', 'Simulated WV / Heights / Vort Max',
+          'Vorticity (10\u207b\u2075 s\u207b\u00b9)', np.linspace(-25, 25, 51),
+          wv_background=True, plot_vort_max=True, file_tag=f'fcst_{MODEL}_vorticity_wv')
+
+
+def run_rh925():
+    _pipe(92500, 'relative_humidity', 'BuGn', '925-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh850():
+    _pipe(85000, 'relative_humidity', 'BuGn', '850-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh700():
+    _pipe(70000, 'relative_humidity', 'BuGn', '700-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh500():
+    _pipe(50000, 'relative_humidity', 'BuGn', '500-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh300():
+    _pipe(30000, 'relative_humidity', 'BuGn', '300-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_fronto700():
+    _pipe(70000, 'frontogenesis', 'RdBu_r', '700-hPa Frontogenesis and Heights',
+          'Frontogenesis (K/100km/3hr)', np.linspace(-6, 6, 41))
+
+
+def run_wind850():
+    _pipe(85000, 'wind_speed', 'YlOrBr', '850-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 141, 10))
+
+
+def run_dew850():
+    _pipe(85000, 'dewpoint', 'BuGn', '850-hPa Dewpoint and Heights',
+          'Dewpoint (\u00b0C)', np.arange(-40, 31, 2))
+
+
+def run_mAdv850():
+    _pipe(85000, 'moisture_advection', 'BrBG', '850-hPa Moisture Advection and Heights',
+          'Moisture Advection (g/kg/hr)', np.arange(-3, 3.01, 0.2))
+
+
+def run_tAdv850():
+    _pipe(85000, 'temp_advection', 'RdBu_r', '850-hPa Temperature Advection and Heights',
+          'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+
+def run_divcon300():
+    _pipe(30000, 'divergence', 'RdBu_r', '300-hPa Divergence and Heights',
+          'Divergence ($10^{-5}$ s$^{-1}$)', np.linspace(-15, 15, 31))
+
+
+# ---- 925 hPa / extra 850 hPa suite --------------------------------------
+# All five mandatory levels (1000/925/850/700/500) exist on every backend
+# including HRRR's NOAAPort feed, so these run on every model.
+def run_wind925():
+    _pipe(92500, 'wind_speed', 'YlOrBr', '925-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 121, 10))
+
+
+def run_dew925():
+    _pipe(92500, 'dewpoint', 'BuGn', '925-hPa Dewpoint and Heights',
+          'Dewpoint (\u00b0C)', np.arange(-30, 33, 2))
+
+
+def run_tAdv925():
+    _pipe(92500, 'temp_advection', 'RdBu_r',
+          '925-hPa Temperature Advection and Heights',
+          'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+
+def run_mAdv925():
+    _pipe(92500, 'moisture_advection', 'BrBG',
+          '925-hPa Moisture Advection and Heights',
+          'Moisture Advection (g/kg/hr)', np.arange(-4, 4.01, 0.25))
+
+
+def run_fronto850():
+    _pipe(85000, 'frontogenesis', 'RdBu_r', '850-hPa Frontogenesis and Heights',
+          'Frontogenesis (K/100km/3hr)', np.linspace(-8, 8, 41))
+
+
+def run_thickness():
+    """MSLP & 1000–500 hPa thickness at the forecast valid time (engine
+    dual-level product; both heights ride the selected model's fetch).
+
+    The precip layer is the ACTIVE MODEL's own valid-time precipitation
+    (latest native-step accumulation as mm/hr, via _fcst_precip_rate) — the
+    engine default would be RAP *analysis* precip, which would silently
+    mislabel analysis rain as forecast rain on an F0xx chart. A frame hour
+    off the model's precip cadence just drops the layer, never the chart."""
+    _prev_precip = wm.fetch_precip_rate
+    wm.fetch_precip_rate = _fcst_precip_rate
+    try:
+        wm.run_thickness_pipeline(
+            title=_title('MSLP & 1000-500 hPa Thickness'),
+            file_tag=f"fcst_{MODEL}_thickness_f{FHR:03d}",
+            run_date=VALID_DT)
+    finally:
+        wm.fetch_precip_rate = _prev_precip
+
+
+def run_pwat():
+    """Total precipitable water at the forecast valid time, rendered with the
+    CONUS analysis PWAT styling (wm.render_pwat_chart). Every backend carries
+    the column-integrated field: GFS/NAM/HRRR expose
+    Precipitable_water_entire_atmosphere_single_layer on THREDDS (yes — even
+    HRRR's NOAAPort feed), the NAM nest offers var_PWAT on the grib filter,
+    and ECMWF open data ships tcwv (total column water vapour, same kg/m^2)."""
+    md = _md()
+    logging.info(f"CONUS PWAT forecast ({md['label']}, F{FHR:03d})...")
+    kind = md['kind']
+    try:
+        if kind == 'thredds':
+            ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
+                        f"{md['label']} catalog")
+            pw_var = _find_var(set(ds.variables),
+                               ['Precipitable_water_entire_atmosphere_single_layer',
+                                'Precipitable_water_entire_atmosphere'])
+            if not pw_var:
+                logging.error(f"{md['label']}'s feed carries no PWAT variable.")
+                return
+            query = ds.query()
+            query.lonlat_box(**BOX)
+            query.accept('netcdf4')
+            query.add_lonlat(True)
+            query.variables(pw_var)
+            if VALID_DT is not None:
+                query.time(VALID_DT)
+            data = _retry(lambda: ds.get_data(query), f"{md['label']} PWAT NCSS")
+            _log_actual_valid(data)
+            pw = _unmask(data.variables[pw_var][:].squeeze())
+            if pw.ndim == 3:
+                pw = pw[0]
+            lon = _unmask(data.variables['lon' if 'lon' in data.variables
+                                         else 'longitude'][:])
+            lat = _unmask(data.variables['lat' if 'lat' in data.variables
+                                         else 'latitude'][:])
+            lon2d, lat2d = _meshgrid_coords(lon, lat, pw.shape)
+        elif kind == 'nomads_filter':
+            # ONLY the '(considered_as_a_single_layer)' spelling: the nest
+            # filter 500s outright on the plain 'lev_entire_atmosphere'
+            # param (verified 2026-07-15), and one bad param poisons the
+            # whole CGI request rather than being ignored.
+            params = {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                      'var_PWAT': 'on'}
+            path = _nomads_grib(params, FHR)
+            try:
+                msgs = _read_grib_messages(path)
+                got = next((msgs[nm] for nm in ('pwat', 'tciwv', 'tcwv') if nm in msgs), None)
+                if got is None:
+                    logging.error(f"No PWAT message in the {md['label']} grib "
+                                  f"(have: {sorted(msgs)}).")
+                    return
+                pw, lat2d, lon2d = _grib_subset(*got, list(wm.EXTENT))
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        else:  # ecmwf
+            path = _ecmwf_fetch_grib(RUN_DT, _snap_ecmwf(FHR),
+                                     [{'param': 'tcwv', 'levtype': 'sfc'}])
+            try:
+                msgs = _read_grib_messages(path)
+                got = next((msgs[nm] for nm in ('tcwv', 'tciwv', 'pwat') if nm in msgs), None)
+                if got is None:
+                    logging.error(f"No tcwv message in the ECMWF grib "
+                                  f"(have: {sorted(msgs)}).")
+                    return
+                pw, lat2d, lon2d = _grib_subset(*got, list(wm.EXTENT))
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    except Exception as e:
+        logging.error(f"PWAT fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+    pw = _phys(pw, 0.0, 120.0)      # kg/m^2 == mm; column max on Earth ~ 80-90
+    wm.render_pwat_chart(lon2d, lat2d, pw, _title('Precipitable Water'),
+                         VALID_DT or datetime.now(timezone.utc),
+                         f"fcst_{MODEL}_pwat_f{FHR:03d}",
+                         src_line=f"{md['label']} column PWAT · F{FHR:03d}")
+
+
+def _fcst_cape(kind, prod_title):
+    """CAPE-family forecast via wm.generate_cape_map on the active model's
+    THREDDS feed. SB/MU/ML ride the model's own layer fields (GFS ML =
+    90-0 mb; NAM/HRRR fall back to the computed 100-hPa parcel where the
+    layer is absent); NCAPE/DCAPE need the isobaric profile stack — GFS/NAM
+    carry T+RH, HRRR's NOAAPort feed does NOT (no isobaric RH), so those two
+    fail cleanly there. nam3k/ecmwf lack a THREDDS feed entirely."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"CAPE products need a THREDDS model (gfs/nam/hrrr); "
+                      f"'{MODEL}' has no gridded CAPE path here yet.")
+        return
+    wm.generate_cape_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
+                         title=_title(prod_title),
+                         file_tag=f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                         model_label=md['label'])
+
+
+def run_sbcape(): _fcst_cape('sbcape', 'Surface-Based CAPE & CIN')
+def run_mlcape(): _fcst_cape('mlcape', 'Mixed-Layer CAPE & CIN')
+def run_mucape(): _fcst_cape('mucape', 'Most-Unstable CAPE & CIN')
+def run_ncape(): _fcst_cape('ncape', 'Normalized CAPE')
+def run_dcape(): _fcst_cape('dcape', 'Downdraft CAPE')
+def run_cape3(): _fcst_cape('cape3', '0-3 km Mixed-Layer CAPE')
+
+
+def run_tropo():
+    """Tropospheric ducting index. Needs the isobaric T/RH/Z stack, so
+    gfs/nam only (HRRR's NOAAPort feed has no isobaric RH -> fails
+    cleanly; nam3k/ecmwf lack a THREDDS isobaric path entirely)."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"tropo needs a THREDDS model (gfs/nam); "
+                      f"'{MODEL}' has no isobaric profile path here yet.")
+        return
+    wm.generate_tropo_map(catalog=_active_catalog(), valid_dt=VALID_DT,
+                          title=_title('Tropospheric Ducting (VHF/UHF)'),
+                          file_tag=f"fcst_{MODEL}_tropo_f{FHR:03d}",
+                          model_label=md['label'])
+
+
+def _fcst_shear(kind, prod_title):
+    """Bulk-shear forecast via wm.generate_shear_map on the active model's
+    THREDDS feed. The fixed layers (sfc-1/3/6/8 km) need only isobaric
+    u/v/Z + psfc, which gfs/nam/hrrr all carry; effective shear also runs
+    the T/RH parcel scan, so it fails cleanly on HRRR (NOAAPort has no
+    isobaric RH). nam3k/ecmwf lack a THREDDS isobaric path entirely."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"Shear products need a THREDDS model (gfs/nam/hrrr); "
+                      f"'{MODEL}' has no isobaric wind-stack path here yet.")
+        return
+    wm.generate_shear_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
+                          title=_title(prod_title),
+                          file_tag=f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                          model_label=md['label'])
+
+
+def run_eshear(): _fcst_shear('eshear', 'Effective Bulk Shear')
+def run_shear1(): _fcst_shear('shear1', 'Sfc-1 km Bulk Shear')
+def run_shear3(): _fcst_shear('shear3', 'Sfc-3 km Bulk Shear')
+def run_shear6(): _fcst_shear('shear6', 'Sfc-6 km Bulk Shear')
+def run_shear8(): _fcst_shear('shear8', 'Sfc-8 km Bulk Shear')
+
+
+def run_muli():
+    """MU Lifted Index + 850/500 mb winds. Needs the isobaric T/RH stack,
+    so gfs/nam only (HRRR's NOAAPort feed has no isobaric RH -> fails
+    cleanly; nam3k/ecmwf lack a THREDDS isobaric path entirely)."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"muli needs a THREDDS model (gfs/nam); "
+                      f"'{MODEL}' has no isobaric profile path here yet.")
+        return
+    wm.generate_muli_map(catalog=_active_catalog(), valid_dt=VALID_DT,
+                         title=_title('MU Lifted Index & 850/500 mb Winds'),
+                         file_tag=f"fcst_{MODEL}_muli_f{FHR:03d}",
+                         model_label=md['label'])
+
+
+def _fcst_comp(kind, prod_title):
+    """Supercell/sig-tornado composites. Need the isobaric T/RH/wind stack,
+    so gfs/nam only (HRRR's NOAAPort feed has no isobaric RH -> fails
+    cleanly; nam3k/ecmwf lack a THREDDS isobaric path entirely)."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"{kind} needs a THREDDS model (gfs/nam); "
+                      f"'{MODEL}' has no isobaric profile path here yet.")
+        return
+    wm.generate_composite_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
+                              title=_title(prod_title),
+                              file_tag=f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                              model_label=md['label'])
+
+
+def run_scp(): _fcst_comp('scp', 'Supercell Composite (Right-Moving)')
+def run_scplm(): _fcst_comp('scplm', 'Supercell Composite (Left-Moving)')
+def run_sigtor(): _fcst_comp('sigtor', 'Significant Tornado (Effective Layer)')
+def run_sigtorf(): _fcst_comp('sigtorf', 'Significant Tornado (Fixed Layer)')
+
+
+def _fcst_capeshear(kind, prod_title):
+    """CAPE + effective-shear combo. Same feed needs as the composites:
+    isobaric T/RH/winds -> gfs/nam only."""
+    md = _md()
+    if md['kind'] != 'thredds':
+        logging.error(f"{kind} needs a THREDDS model (gfs/nam); "
+                      f"'{MODEL}' has no isobaric profile path here yet.")
+        return
+    wm.generate_cape_shear_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
+                               title=_title(prod_title),
+                               file_tag=f"fcst_{MODEL}_{kind}_f{FHR:03d}",
+                               model_label=md['label'])
+
+
+def run_mueshear(): _fcst_capeshear('mueshear', 'MUCAPE & Effective Bulk Shear')
+def run_mleshear(): _fcst_capeshear('mleshear', 'ML CAPE & Effective Bulk Shear')
+def run_sbshear(): _fcst_capeshear('sbshear', 'SBCAPE & Sfc-6 km Bulk Shear')
+
+
+COMMANDS = {
+    'wind300': run_wind300,
+    'wind200': run_wind200,
+    'wind500': run_wind500,
+    'temp500': run_temp500,
+    'temp700': run_temp700,
+    'temp850': run_temp850,
+    'vort500': run_vort500,
+    '500wv': run_500wv,
+    'rh925': run_rh925,
+    'rh850': run_rh850,
+    'rh700': run_rh700,
+    'rh500': run_rh500,
+    'rh300': run_rh300,
+    'fronto700': run_fronto700,
+    'wind850': run_wind850,
+    'dew850': run_dew850,
+    'mAdv850': run_mAdv850,
+    'tAdv850': run_tAdv850,
+    'fronto850': run_fronto850,
+    'wind925': run_wind925,
+    'dew925': run_dew925,
+    'tAdv925': run_tAdv925,
+    'mAdv925': run_mAdv925,
+    'divcon300': run_divcon300,
+    'mslp': run_mslp,
+    'surfrh': run_surfrh,
+    'surfdew': run_surfdew,
+    'thickness': run_thickness,
+    'pwat': run_pwat,
+    'slpprecip': run_slpprecip,
+    'cprecip': run_cprecip,
+    'ptotal': run_ptotal,
+    'p6': run_p6, 'p12': run_p12, 'p24': run_p24,
+    'clouds': run_clouds,
+    'refc': run_refc,
+    'simsat': run_simsat,
+    'simwv': run_simwv,
+    'dust': run_dust,
+    'haboob': run_haboob,
+    'smoke': run_smoke,
+    'smokecol': run_smokecol,
+    'sbcape': run_sbcape, 'mlcape': run_mlcape,
+    'mucape': run_mucape, 'ncape': run_ncape, 'dcape': run_dcape,
+    'cape3': run_cape3,
+    'tropo': run_tropo,
+    'eshear': run_eshear, 'shear1': run_shear1, 'shear3': run_shear3,
+    'shear6': run_shear6, 'shear8': run_shear8,
+    'muli': run_muli,
+    'scp': run_scp, 'scplm': run_scplm,
+    'sigtor': run_sigtor, 'sigtorf': run_sigtorf,
+    'mueshear': run_mueshear, 'mleshear': run_mleshear,
+    'sbshear': run_sbshear,
+}
+
+
+def _find_ffmpeg():
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _finish_animation(frames_dir, frames, fps):
+    """Encode the MP4 (when ffmpeg is available) and print the same ANIM_*
+    manifest sat.py / meso_wpac.py emit, so the GUI hands the frames to its
+    in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
+    mp4_path = ""
+    exe = _find_ffmpeg()
+    if not exe:
+        print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
+              "pip install imageio-ffmpeg", flush=True)
+    else:
+        mp4_path = os.path.join(frames_dir, "anim.mp4")
+        try:
+            h0, w0 = plt.imread(frames[0]).shape[:2]
+            w0 -= w0 % 2
+            h0 -= h0 % 2
+            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+        except Exception:
+            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        cmd = [exe, "-y", "-framerate", str(fps),
+               "-i", os.path.join(frames_dir, "frame_%03d.png"),
+               "-vf", vf, "-c:v", "libx264", "-crf", "18",
+               "-pix_fmt", "yuv420p", mp4_path]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except Exception as e:
+            err = (getattr(e, 'stderr', '') or str(e)).strip()[-300:]
+            print(f"ANIM_MP4_NOTE ffmpeg failed: {err}", flush=True)
+            mp4_path = ""
+    print(f"ANIM_FRAMES_DIR {os.path.abspath(frames_dir)}")
+    print(f"ANIM_FRAME_COUNT {len(frames)}")
+    print(f"ANIM_FPS {fps}")
+    print(f"ANIM_MP4 {mp4_path or 'NONE'}", flush=True)
+
+
+# ====================================================================
+# 5. ENTRY POINT
+# ====================================================================
+def _apply_model_patches():
+    """Aim the wm engine's data source at the active forecast model.
+    Everything else (CONUS extent, cities, interstates, styling) stays at
+    weather_maps.py defaults."""
+    wm.fetch_upper_air_model = {
+        'thredds': fetch_thredds_upper,
+        'nomads_filter': fetch_nomads_upper,
+        'ecmwf': fetch_ecmwf_upper,
+    }[_md()['kind']]
+    # Real GOES imagery is an observation; at forecast valid times the 500wv
+    # product must use the engine's RH-simulated water-vapor fallback.
+    wm.fetch_goes_ch9 = lambda: (None, None)
+
+
+def _resolve_run():
+    kind = _md()['kind']
+    if RUN_PIN is not None:
+        _apply_run_pin()
+    elif kind == 'thredds':
+        _thredds_resolve_run()
+    elif kind == 'nomads_filter':
+        _nomads_resolve_run()
+    else:
+        _ecmwf_resolve_run()
+    if RUN_DT is not None:
+        logging.info(f"{_md()['label']} cycle {RUN_DT:%Y-%m-%d %HZ}; "
+                     f"steps: {_md()['step_note']}.")
+
+
+def main():
+    global MODEL, FHR, VALID_DT
+    # This suite is CONUS-only, so give every chart the same US Interstate net
+    # the CONUS analysis maps carry. Set here in main() (the entry point when
+    # forecast_maps is run as a subprocess) rather than at module scope, so it
+    # does NOT leak into modules that merely import us for the engine
+    # (antarctica_forecast_maps, gefs_severe -> severe_outlook, which draws its
+    # own roads). Drawn through wm._draw_geo_features for every product.
+    wm.DRAW_US_ROADS = True
+    parser = argparse.ArgumentParser(
+        description="FROSTBYTE CONUS Forecast Charts (multi-model)")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--model', default='gfs', metavar='NAME',
+                        help="forecast model: " + ", ".join(
+                            f"{k} ({v['label']}, to F{v['max_fhr']:03d})"
+                            for k, v in MODELS.items()))
+    common.add_argument('--fhr', default='24', metavar='SPEC',
+                        help="forecast hour(s): '24', '0,24,48', or "
+                             "'0-120/24' (range step defaults to 6). "
+                             "Clamped to the model's max hour.")
+    common.add_argument('--run', default='latest', metavar='YYYYMMDDHH',
+                        help="pin a specific model cycle instead of the "
+                             "newest one (e.g. 2026071518; hourly cycles "
+                             "for hrrr). 'latest' (default) keeps the "
+                             "current auto-resolve. `runs` lists what each "
+                             "model has posted.")
+    common.add_argument('--sector', choices=sorted(wm.SPC_SECTORS), default=None,
+                        metavar='KEY',
+                        help='SPC mesoscale sector zoom (same keys as the '
+                             'analysis engine): ' +
+                             ', '.join(f"{k}={v[0]}" for k, v in
+                                       sorted(wm.SPC_SECTORS.items())))
+    common.add_argument('--jobs', default='0', metavar='N',
+                        help="'all' only: products rendered in parallel "
+                             "(each in its own subprocess, cycle pinned so "
+                             "they all plot the same run). 0 = auto "
+                             "(min(4, cores)); 1 = the old serial loop.")
+
+    common.add_argument('--animate', action='store_true',
+                        help="render the --fhr range as animation frames and "
+                             "emit the ANIM_* manifest for the GUI flip-player "
+                             "(also encodes an MP4 when ffmpeg is available)")
+    common.add_argument('--fps', default='8', metavar='N',
+                        help="animation playback rate (with --animate)")
+    common.add_argument('--fronts', action='store_true',
+                        help="overlay SYNTHESIZED surface fronts on the mslp "
+                             "product (located from 850 hPa theta-e, classified "
+                             "by thermal advection). Experimental: strong "
+                             "warm-season moisture boundaries (e.g. the SW "
+                             "monsoon edge) can read as fronts in theta-e.")
+    common.add_argument('--no-fronts', action='store_true',
+                        help=argparse.SUPPRESS)   # legacy no-op (off is default)
+
+    sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
+    for name, help_text in [
+        ('mslp', 'Surface MSLP / temperature / dewpoint forecast'),
+        ('surfrh', 'Surface 2 m relative humidity'),
+        ('surfdew', 'Surface 2 m dewpoint'),
+        ('wind300', '300 hPa wind + jet axes'),
+        ('wind200', '200 hPa wind + jet axes'),
+        ('wind500', '500 hPa wind speed'),
+        ('temp500', '500 hPa temperature'),
+        ('temp700', '700 hPa temperature'),
+        ('temp850', '850 hPa temperature'),
+        ('500wv', '500mb vorticity over simulated WV'),
+        ('thickness', 'MSLP & 1000-500 hPa thickness'),
+        ('vort500', '500 hPa relative vorticity'),
+        ('rh925', '925 hPa relative humidity'),
+        ('rh850', '850 hPa relative humidity'),
+        ('rh700', '700 hPa relative humidity'),
+        ('rh500', '500 hPa relative humidity'),
+        ('rh300', '300 hPa relative humidity'),
+        ('fronto700', '700 hPa frontogenesis'),
+        ('wind850', '850 hPa wind speed'),
+        ('dew850', '850 hPa dewpoint'),
+        ('mAdv850', '850 hPa moisture advection'),
+        ('tAdv850', '850 hPa temperature advection'),
+        ('fronto850', '850 hPa frontogenesis'),
+        ('wind925', '925 hPa wind speed'),
+        ('dew925', '925 hPa dewpoint'),
+        ('tAdv925', '925 hPa temperature advection'),
+        ('mAdv925', '925 hPa moisture advection'),
+        ('divcon300', '300 hPa divergence/convergence'),
+        ('pwat', 'Total precipitable water (entire column)'),
+        ('slpprecip', 'MSLP, 1000-500 thickness & latest-step precip'),
+        ('cprecip', 'Convective precip & MSLP (gfs/nam/nam3k only)'),
+        ('ptotal', 'Total precip accumulation, F000 to F'),
+        ('p6', '6-h precip accumulation ending at F'),
+        ('p12', '12-h precip accumulation ending at F'),
+        ('p24', '24-h precip accumulation ending at F'),
+        ('clouds', 'Average total cloud cover'),
+        ('refc', 'Simulated composite reflectivity + 10 m wind (hrrr/nam3k only)'),
+        ('simsat', 'Simulated IR satellite (hrrr/nam3k only)'),
+        ('simwv', 'Simulated mid-level water vapor (hrrr only)'),
+        ('dust', 'Dust / blowing-dust potential (gust + dryness gates)'),
+        ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
+        ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),
+        ('smokecol', 'HRRR-Smoke vertically integrated smoke (COLMD; hrrr only)'),
+        ('runs', "List the model's available cycles (for the GUI run picker)"),
+        ('sbcape', 'Surface-based CAPE & CIN'),
+        ('mlcape', 'Mixed-layer CAPE & CIN'),
+        ('mucape', 'Most-unstable CAPE & CIN'),
+        ('ncape', 'Normalized CAPE (gfs/nam only)'),
+        ('dcape', 'Downdraft CAPE (gfs/nam only)'),
+        ('cape3', '0-3 km ML CAPE / 3CAPE (gfs/nam only)'),
+        ('tropo', 'Tropospheric ducting — VHF/UHF radio propagation (gfs/nam only)'),
+        ('eshear', 'Effective bulk shear (gfs/nam only)'),
+        ('shear1', 'Sfc-1 km bulk shear'),
+        ('shear3', 'Sfc-3 km bulk shear'),
+        ('shear6', 'Sfc-6 km bulk shear'),
+        ('shear8', 'Sfc-8 km bulk shear'),
+        ('muli', 'MU Lifted Index + 850/500 mb winds (gfs/nam only)'),
+        ('scp', 'Supercell Composite, right-mover (gfs/nam only)'),
+        ('scplm', 'Supercell Composite, left-mover (gfs/nam only)'),
+        ('sigtor', 'Significant Tornado, effective layer (gfs/nam only)'),
+        ('sigtorf', 'Significant Tornado, fixed layer (gfs/nam only)'),
+        ('mueshear', 'MUCAPE + effective bulk shear barbs (gfs/nam only)'),
+        ('mleshear', 'ML CAPE + effective bulk shear barbs (gfs/nam only)'),
+        ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (gfs/nam only)'),
+        ('all', 'Generate every product above'),
+    ]:
+        sub.add_parser(name, help=help_text, parents=[common])
+
+    args = parser.parse_args()
+
+    global DRAW_FRONTS
+    DRAW_FRONTS = (bool(getattr(args, 'fronts', False))
+                   and not getattr(args, 'no_fronts', False))
+
+    MODEL = str(args.model).lower().strip()
+    if MODEL not in MODELS:
+        logging.error(f"Unknown model '{MODEL}'. Valid: {', '.join(MODELS)}")
+        sys.exit(2)
+
+    # SPC mesoscale sector: mutate the wm engine's EXTENT/title/filename
+    # state exactly like the analysis CLI does — every product here reads
+    # wm.EXTENT at call time, so the zoom applies across the whole suite.
+    if getattr(args, 'sector', None):
+        wm.apply_sector(args.sector)
+
+    if args.command == 'runs':
+        # Cycle listing for the GUI's run picker (and humans): no product
+        # dispatch, no run resolve — just probe and print RUN lines.
+        try:
+            list_runs()
+        except Exception as e:
+            logging.error(f"Could not list {_md()['label']} cycles: {e}")
+            sys.exit(1)
+        return
+
+    global RUN_PIN
+    run_spec = str(getattr(args, 'run', 'latest') or 'latest').strip().lower()
+    if run_spec not in ('', 'latest'):
+        try:
+            RUN_PIN = datetime.strptime(run_spec, '%Y%m%d%H').replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            logging.error(f"--run wants YYYYMMDDHH (got '{run_spec}').")
+            sys.exit(2)
+
+    hours = _parse_fhr_spec(args.fhr, MODELS[MODEL]['max_fhr'])
+    _apply_model_patches()
+    try:
+        _resolve_run()
+    except Exception as e:
+        logging.error(f"Could not resolve a {_md()['label']} cycle: {e}")
+        sys.exit(1)
+
+    # Rolling-window precip products have a hard floor (the run needs that
+    # many hours of its own simulated history). When the whole request sits
+    # under the floor — or the cycle can't even reach it — explain ONCE and
+    # stop, instead of erroring per animation frame.
+    _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
+                     'p12': (12, '12-h accumulation'),
+                     'p24': (24, '24-h accumulation')}
+    if args.command in _WINDOW_FLOOR:
+        need, menu = _WINDOW_FLOOR[args.command]
+        if max(hours) < need or need > _cycle_max_fhr():
+            _explain_window_floor(need, menu)
+            sys.exit(1)
+
+    # Multi-hour THREDDS runs: declare the full valid-time window so the
+    # fetchers pull each level's whole range in ONE NCSS request and slice
+    # frames locally, instead of hammering the server once per frame (which
+    # is what trips UCAR's rate limiter mid-animation).
+    global HOURS_SPAN
+    if (len(hours) > 1 and RUN_DT is not None
+            and _md()['kind'] == 'thredds' and _md().get('range_cache', True)):
+        HOURS_SPAN = (RUN_DT + timedelta(hours=hours[0]),
+                      RUN_DT + timedelta(hours=hours[-1]))
+        logging.info(f"Multi-hour run: each level's F{hours[0]:03d}-F{hours[-1]:03d} "
+                     f"window will be fetched in one request and sliced locally.")
+
+    def _dispatch_all():
+        """Render every product for the current hour. --jobs 1 keeps the old
+        serial loop; otherwise fan out one SUBPROCESS per product. Safe to
+        parallelize: the fetch caches (_TR_CACHE & co.) are per-process dicts
+        and every download lands in a uniquely named temp file, so workers
+        share nothing on disk — they just re-fetch what they need, which the
+        serial single-hour loop did anyway. The cycle is pinned via --run so
+        a model run posting mid-sweep can't split the set across two cycles;
+        the worker cap keeps NOMADS/THREDDS rate limiters happy."""
+        try:
+            jobs = int(getattr(args, 'jobs', 0) or 0)
+        except (TypeError, ValueError):
+            jobs = 0
+        if jobs <= 0:
+            jobs = min(4, os.cpu_count() or 1)
+        if jobs == 1:
+            for name, fn in COMMANDS.items():
+                try:
+                    fn()
+                except Exception as e:
+                    logging.error(f"'{name}' failed: {e}")
+            return
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        run_pin = RUN_DT.strftime('%Y%m%d%H') if RUN_DT else 'latest'
+
+        def child_cmd(name):
+            cmd = [sys.executable, os.path.abspath(__file__), name,
+                   '--model', MODEL, '--fhr', str(FHR), '--run', run_pin]
+            if getattr(args, 'sector', None):
+                cmd += ['--sector', args.sector]
+            if DRAW_FRONTS:
+                cmd += ['--fronts']
+            return cmd
+
+        names = list(COMMANDS)
+        logging.info(f"'all': {len(names)} products, {jobs} parallel workers "
+                     f"(cycle pinned to {run_pin}; --jobs 1 for serial).")
+        # Pin each child's OpenBLAS to 1 thread. Without this, every one of the
+        # `jobs` product subprocesses starts a 12-thread OpenBLAS pool (one per
+        # core), so jobs*12 threads thrash 12 cores. Rendering is griddata/cartopy
+        # bound, not BLAS, so per-product speed is unchanged -- `jobs` alone then
+        # controls true core usage. Passed via env= (child-only); an explicit
+        # user override is respected.
+        child_env = dict(os.environ)
+        for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                   "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            child_env.setdefault(_v, "1")
+        failed, done = [], 0
+        with ThreadPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(subprocess.run, child_cmd(n),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=1800, env=child_env): n
+                    for n in names}
+            for fut in as_completed(futs):
+                name = futs[fut]
+                done += 1
+                try:
+                    proc = fut.result()
+                except Exception as e:              # timeout, spawn failure
+                    failed.append(name)
+                    logging.error(f"'{name}' failed: {e}")
+                else:
+                    if proc.returncode != 0:
+                        failed.append(name)
+                        tail = (proc.stdout or '').strip().splitlines()
+                        logging.error(f"'{name}' failed: "
+                                      + (" | ".join(tail[-3:]) if tail
+                                         else f"exit {proc.returncode}"))
+                print(f"PROGRESS {done / len(names):.3f} "
+                      f"all: {done}/{len(names)} ({name})", flush=True)
+        if failed:
+            logging.error(f"'all': {len(failed)}/{len(names)} failed: "
+                          + ", ".join(sorted(failed)))
+        else:
+            logging.info(f"'all': all {len(names)} products rendered.")
+
+    def _dispatch():
+        if args.command == 'all':
+            _dispatch_all()
+        elif args.command in COMMANDS:
+            COMMANDS[args.command]()
+        else:
+            logging.error(f"Command '{args.command}' is invalid.")
+
+    animate = bool(getattr(args, 'animate', False))
+    try:
+        fps = max(1, int(getattr(args, 'fps', 8) or 8))
+    except (TypeError, ValueError):
+        fps = 8
+    frames_dir, frames = None, []
+    if animate:
+        if args.command == 'all':
+            logging.error("--animate needs a single product, not 'all'.")
+            return
+        if len(hours) < 2:
+            logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
+            return
+        frames_dir = os.path.join(
+            wm.OUTPUT_DIR, f"anim_fcst_{MODEL}_{args.command}_"
+            f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
+        os.makedirs(frames_dir, exist_ok=True)
+
+    for i, h in enumerate(hours):
+        FHR = h
+        VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
+        if len(hours) > 1:
+            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
+                  f"Rendering F{h:03d}...", flush=True)
+            print(f"\n===== {_md()['label']}  F{h:03d}"
+                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
+                  + " =====", flush=True)
+        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+        # Snapshot NAME + MTIME: product filenames are valid-time stamped and
+        # deterministic per cycle, so re-running the same cycle OVERWRITES
+        # them. A pure name-diff then sees "nothing new" and collects zero
+        # frames; the mtime comparison catches overwrites too.
+        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                   for fn in os.listdir(wm.OUTPUT_DIR)}
+                  if animate else None)
+        try:
+            _dispatch()
+        except Exception as e:
+            logging.error(f"F{h:03d} failed: {e}")
+            continue
+        if animate:
+            # Everything the product wrote this hour becomes the next frame(s):
+            # new names OR refreshed mtimes (overwritten repeats of a cycle).
+            def _is_new(fn):
+                if not fn.lower().endswith('.png'):
+                    return False
+                try:
+                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                except OSError:
+                    return False
+                return fn not in before or m > before[fn] + 0.5
+            new = sorted(fn for fn in os.listdir(wm.OUTPUT_DIR) if _is_new(fn))
+            for fn in new:
+                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+                # MOVE, not copy: animation frames live only in the anim
+                # folder — the per-hour stills would otherwise pile up in
+                # output/ as duplicates of every frame.
+                shutil.move(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                frames.append(dst)
+
+    if animate:
+        if len(frames) >= 2:
+            print("PROGRESS 0.95 Encoding animation...", flush=True)
+            _finish_animation(frames_dir, frames, fps)
+        else:
+            logging.error("Animation produced fewer than 2 frames; nothing to play.")
+
+
+if __name__ == "__main__":
+    main()

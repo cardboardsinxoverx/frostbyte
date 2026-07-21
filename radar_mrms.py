@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""FrostByte MRMS radar — themed base-reflectivity frame from NOAA MRMS.
+
+FIRST-FRAME PROTOTYPE. Pulls the latest MergedReflectivityQCComposite GRIB2 from
+NCEP (public, no API key -> distribution-safe), decodes it with cfgrib (already a
+FrostByte dependency), masks the no-coverage / below-threshold sentinels, applies
+the standard NWS dBZ colortable, and renders it into the FrostByte glass frame
+cropped to a region.
+
+This is the render-it-yourself replacement for the canned tempest.aos.wisc.edu
+GIF. Once the single frame looks right, the animation loop is a near-copy of
+sat.sat_animate (grab the k-th most recent MRMS file instead of the k-th most
+recent ABI scan).
+
+Data source (verified live):
+    https://mrms.ncep.noaa.gov/data/2D/MergedReflectivityQCComposite/
+    -> MRMS_MergedReflectivityQCComposite_<level>_<YYYYMMDD>-<HHMMSS>.grib2.gz
+    New file ~every 2 minutes. Archive (past events, FB_ALLOW_STALE testing):
+    https://mtarchive.geol.iastate.edu/YYYY/MM/DD/mrms/ncep/<product>/
+
+Usage:
+    .venv-1/bin/python radar_mrms.py conus
+    .venv-1/bin/python radar_mrms.py se
+"""
+import os
+import re
+import sys
+import gzip
+import time
+import shutil
+import hashlib
+import tempfile
+import logging
+import argparse
+import subprocess
+import contextlib
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+import numpy as np
+import requests
+import xarray as xr
+
+import matplotlib
+matplotlib.use('Agg')  # headless render; matches sat.py
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+import cartopy.crs as ccrs
+
+logging.basicConfig(level=logging.INFO, format='%(message)s')
+log = logging.getLogger('radar_mrms')
+
+# --- FrostByte theme: reuse sat.py's helpers so radar is pixel-identical to the
+#     satellite frame. Falls back to a minimal local styling if sat can't import
+#     (keeps this module runnable stand-alone during development). ---
+try:
+    from sat import (_add_frost_map_features, _frost_title_header,
+                     _style_map_frame, GLASS_ACCENT, GLASS_FILL, COAST_HALO,
+                     _find_ffmpeg, draw_us_overlays)
+    _HAVE_THEME = True
+except Exception as _e:                                    # pragma: no cover
+    log.warning("Could not import FrostByte theme from sat.py (%s); "
+                "using local fallback styling.", _e)
+    _HAVE_THEME = False
+    GLASS_ACCENT, GLASS_FILL, COAST_HALO = '#00BFFF', '#222A35', '#0A141D'
+
+    def _find_ffmpeg():
+        return shutil.which("ffmpeg")
+
+    def draw_us_overlays(*_a, **_k):   # no sat.py -> no cities/roads overlay
+        pass
+
+# NWS Watch/Warning/Advisory polygon overlay (shared module; keyless NWS API).
+try:
+    import wwa_overlay
+    _HAVE_WWA = True
+except Exception as _we:                                   # pragma: no cover
+    log.warning("WWA overlay unavailable (%s); radar renders without warnings.", _we)
+    _HAVE_WWA = False
+
+# Dark map bed the radar echoes glow over (masked cells show this, not white).
+MAP_BG = '#0b1016'
+
+NCEP_BASE = "https://mrms.ncep.noaa.gov/data/2D"
+DEFAULT_PRODUCT = "MergedReflectivityQCComposite"
+
+# Human-readable header label per product.
+PRODUCT_TITLE = {
+    "MergedReflectivityQCComposite": "Base Reflectivity",
+    "MultiSensor_QPE_01H_Pass2": "1-hr Precip (QPE)",
+    "MultiSensor_QPE_24H_Pass2": "24-hr Precip (QPE)",
+    "MultiSensor_QPE_72H_Pass2": "72-hr Precip (QPE)",
+}
+
+# Region crops: (lon_min, lon_max, lat_min, lat_max, domain).
+# `domain` selects the MRMS mosaic tile: "" = CONUS (.../2D/<product>/), otherwise
+# an OCONUS domain (.../2D/<DOMAIN>/<product>/). All keyless, same file format;
+# read_mrms_field pulls each grid's coords from the file, so the crop just works.
+REGIONS = {
+    # CONUS mosaic
+    "conus": (-125.0, -66.5, 23.5, 50.0, ""),
+    "chase": (-104.0, -90.0, 32.0, 44.0, ""),   # central plains / "chase alley"
+    # SPC mesoanalysis sectors, matching weather_maps.py --sector keys/extents
+    # (nw/sw/ne/se replaced the old ad-hoc boxes of the same names 2026-07).
+    # All fit inside the MRMS CONUS grid (-130..-60, 20..55).
+    "nw":      (-129.00, -100.75, 36.75, 52.00, ""),
+    "sw":      (-126.75, -100.50, 27.75, 43.75, ""),
+    "gb":      (-121.75,  -99.50, 33.75, 47.50, ""),
+    "nplains": (-110.50,  -83.50, 38.00, 51.00, ""),
+    "cplains": (-108.50,  -86.00, 31.75, 44.00, ""),
+    "splains": (-110.00,  -85.00, 25.25, 39.50, ""),
+    "mw":      (-102.50,  -79.50, 32.75, 46.00, ""),
+    "gl":      ( -96.75,  -74.00, 38.25, 50.50, ""),
+    "ne":      ( -89.75,  -64.00, 36.50, 51.75, ""),
+    "ec":      ( -92.75,  -71.00, 30.00, 44.00, ""),
+    "se":      ( -97.25,  -76.50, 24.25, 38.50, ""),
+    # OCONUS mosaics (separate MRMS domains, still no API key)
+    "alaska": (-172.0, -129.0, 51.0, 72.0, "ALASKA"),
+    "hawaii": (-161.0, -154.0, 18.4, 22.6, "HAWAII"),
+    "pr":     (-68.0, -64.5, 17.3, 19.0, "CARIB"),    # Puerto Rico + USVI
+    "guam":   (144.0, 146.4, 12.8, 15.6, "GUAM"),     # Guam + Marianas
+}
+
+
+def _region_spec(region):
+    """Return (extent4, domain) for a region name."""
+    if region not in REGIONS:
+        raise ValueError(f"Unknown region '{region}'. Choose: {', '.join(REGIONS)}")
+    *extent, domain = REGIONS[region]
+    return tuple(extent), domain
+
+# --- Standard NWS/NEXRAD base-reflectivity colortable (5 dBZ bins, 5..75). The
+#     ramp any wx person recognizes: cyan->blue->green->yellow->orange->red->
+#     magenta->purple. Below 5 dBZ (incl. the -999/-99 sentinels) is masked. ---
+_DBZ_BOUNDS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75]
+_DBZ_COLORS = [
+    '#04e9e7', '#019ff4', '#0300f4',   #  5-20  cyan / blues
+    '#02fd02', '#01c501', '#008e00',   # 20-35  greens
+    '#fdf802', '#e5bc00', '#fd9500',   # 35-50  yellow / orange
+    '#fd0000', '#d40000', '#bc0000',   # 50-65  reds
+    '#f800fd', '#9854c6',              # 65-75  magenta / purple
+]
+
+
+def _make_dbz_cmap():
+    cmap = ListedColormap(_DBZ_COLORS)
+    cmap.set_under((0, 0, 0, 0))   # < 5 dBZ -> transparent
+    cmap.set_bad((0, 0, 0, 0))     # NaN / sentinels -> transparent
+    norm = BoundaryNorm(_DBZ_BOUNDS, cmap.N)
+    return cmap, norm
+
+
+# --- QPE (precipitation accumulation) colortable, in INCHES. Nonlinear bins
+#     (fine near zero, coarse at flood totals), AHPS-style green->purple->white. ---
+_QPE_BOUNDS = [0.01, 0.10, 0.25, 0.50, 0.75, 1.0, 1.5, 2.0,
+               3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0]
+_QPE_COLORS = [
+    '#b3f0b3', '#66e066', '#33cc33', '#009900',   # greens
+    '#ffff66', '#ffcc33', '#ff9900', '#ff6600',   # yellow -> orange
+    '#ff0000', '#cc0000', '#990000',              # reds
+    '#cc66ff', '#9933ff', '#6600cc',              # purples
+    '#ffffff',                                     # white (extreme)
+]
+
+
+def _make_qpe_cmap():
+    cmap = ListedColormap(_QPE_COLORS)
+    cmap.set_under((0, 0, 0, 0))   # < 0.01 in / no-coverage -> transparent
+    cmap.set_bad((0, 0, 0, 0))
+    norm = BoundaryNorm(_QPE_BOUNDS, cmap.N)
+    return cmap, norm
+
+
+def _is_qpe(product):
+    return 'QPE' in product.upper()
+
+
+def _product_style(product):
+    """Per-product display spec: unit transform, colormap, colorbar. MRMS QPE is
+    stored in mm (kg/m^2) -> convert to inches for a US product; reflectivity is
+    already in dBZ."""
+    if _is_qpe(product):
+        cmap, norm = _make_qpe_cmap()
+        return dict(
+            transform=lambda a: a * 0.0393701,        # mm -> inches
+            cmap=cmap, norm=norm, bounds=_QPE_BOUNDS,
+            ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0],
+            cbar_label='Precip accumulation (in)', mask_below=0.01, extend='max',
+        )
+    cmap, norm = _make_dbz_cmap()
+    return dict(
+        transform=lambda a: a, cmap=cmap, norm=norm, bounds=_DBZ_BOUNDS,
+        ticks=_DBZ_BOUNDS[::2], cbar_label='Base Reflectivity (dBZ)',
+        mask_below=5.0, extend='max',
+    )
+
+
+def add_reflectivity_colorbar(fig, cax, product=DEFAULT_PRODUCT, accent='#00BFFF',
+                              text_outline=None, label_color='white', fontsize=11):
+    """Draw the MRMS reflectivity/QPE colorbar onto `cax` using the product's own
+    cmap/norm/bounds -- so a satellite (or any host) figure that overlays radar via
+    overlay_reflectivity() can show the SAME dBZ scale radar_mrms' standalone maps
+    carry. Returns the Colorbar. Kept here so the scale is defined in exactly one
+    place (_product_style) and never drifts between the overlay and its legend."""
+    from matplotlib.cm import ScalarMappable
+    style = _product_style(_resolve_product(product))
+    sm = ScalarMappable(cmap=style['cmap'], norm=style['norm']); sm.set_array([])
+    cb = fig.colorbar(sm, cax=cax, orientation='horizontal',
+                      boundaries=style['bounds'], ticks=style['ticks'],
+                      extend=style['extend'])
+    cb.set_label(style['cbar_label'], color=label_color, fontsize=fontsize,
+                 weight='bold', path_effects=text_outline)
+    cb.ax.tick_params(labelcolor=label_color, labelsize=max(8, fontsize - 2))
+    cb.outline.set_edgecolor(accent); cb.outline.set_linewidth(1.6)
+    if text_outline:
+        for t in cb.ax.get_xticklabels():
+            t.set_path_effects(text_outline); t.set_fontweight('bold')
+    return cb
+
+
+# Friendly aliases so the CLI/GUI can pass short names instead of full MRMS strings.
+PRODUCT_ALIASES = {
+    'reflectivity': 'MergedReflectivityQCComposite',
+    'refl': 'MergedReflectivityQCComposite',
+    'qpe1h': 'MultiSensor_QPE_01H_Pass2',
+    'qpe24h': 'MultiSensor_QPE_24H_Pass2',
+    'qpe72h': 'MultiSensor_QPE_72H_Pass2',
+}
+
+
+def _resolve_product(p):
+    return PRODUCT_ALIASES.get(p.lower(), p)
+
+
+# --------------------------------------------------------------------------
+# Fetch
+# --------------------------------------------------------------------------
+def _product_base(product, domain=""):
+    """URL of the directory holding `product` files for a domain ("" = CONUS)."""
+    return f"{NCEP_BASE}/{domain + '/' if domain else ''}{product}/"
+
+
+def latest_mrms_url(product=DEFAULT_PRODUCT, domain=""):
+    """Scrape the NCEP directory listing for the newest .grib2.gz of `product`.
+    Returns (url, filename)."""
+    base = _product_base(product, domain)
+    r = requests.get(base, timeout=25)
+    r.raise_for_status()
+    names = re.findall(rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz',
+                       r.text)
+    if not names:
+        raise RuntimeError(f"No MRMS files found at {base}")
+    # Filenames sort chronologically (YYYYMMDD-HHMMSS), so the last is newest.
+    newest = sorted(set(names))[-1]
+    return base + newest, newest
+
+
+def recent_mrms_files(product, n, domain=""):
+    """Return the `n` most recent MRMS files as (url, filename), oldest -> newest.
+
+    Unlike sat's per-offset S3 relisting, MRMS publishes every timestamp in one
+    directory, so a single listing gives the whole loop already in time order."""
+    base = _product_base(product, domain)
+    r = requests.get(base, timeout=25)
+    r.raise_for_status()
+    names = re.findall(rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz',
+                       r.text)
+    if not names:
+        raise RuntimeError(f"No MRMS files found at {base}")
+    names = sorted(set(names))[-n:]          # newest n, chronological
+    return [(base + nm, nm) for nm in names]
+
+
+def nearest_mrms_url(product, when, domain=""):
+    """Return (url, filename) of the MRMS file whose valid time is closest to
+    `when` (tz-aware UTC). Used to time-match a radar overlay to each satellite
+    animation frame's scan time. Falls back to newest if times can't be parsed."""
+    base = _product_base(product, domain)
+    r = requests.get(base, timeout=25)
+    r.raise_for_status()
+    names = sorted(set(re.findall(
+        rf'MRMS_{re.escape(product)}_[\d.]+_\d{{8}}-\d{{6}}\.grib2\.gz', r.text)))
+    if not names:
+        raise RuntimeError(f"No MRMS files found at {base}")
+    best = min(names, key=lambda nm: abs(
+        (_parse_valid_time(nm) - when).total_seconds()))
+    return base + best, best
+
+
+def overlay_reflectivity(ax, extent, when=None, alpha=0.9, zorder=2.0,
+                         product=DEFAULT_PRODUCT, domain="", min_dbz=None,
+                         intensity_alpha=True):
+    """Composite MRMS base reflectivity onto an EXISTING cartopy GeoAxes (e.g. a
+    satellite frame). `extent` = (lon_min, lon_max, lat_min, lat_max) in -180..180
+    (typically ax.get_extent(crs=PlateCarree)). cartopy reprojects the PlateCarree
+    radar mesh onto ax's own projection, and the axes boundary clips it.
+
+    Draws at `zorder` (default 2.0: above the satellite raster, below the cyan
+    coastlines at 2.4/2.5). Time-matches to `when` if given, else uses the latest
+    scan. NEVER raises -- returns the radar valid time on success, None otherwise,
+    so a radar hiccup can't break the satellite render.
+
+    Look (College of DuPage style): `alpha` is the PEAK opacity of the strongest
+    cores. With `intensity_alpha` (default), opacity ramps with dBZ -- light echoes
+    stay semi-transparent and heavy cores go nearly opaque -- so precip pops over a
+    busy IR cloud-top colormap instead of washing it into a flat haze. Set
+    `intensity_alpha=False` for a flat `alpha` everywhere. `min_dbz` overrides the
+    echo floor (default: the product's own mask_below, 5 dBZ for reflectivity)."""
+    try:
+        product = _resolve_product(product)
+        if when is not None:
+            url, fname = nearest_mrms_url(product, when, domain)
+        else:
+            url, fname = latest_mrms_url(product, domain)
+        valid = _parse_valid_time(fname)
+        grib_path = download_and_unzip(url)
+        lon180, lat, data, _var = read_mrms_field(grib_path)
+        # Crop to the view (+1 deg pad) before meshing the 3500x7000 grid.
+        pad = 1.0
+        sub_lon, sub_lat, sub = crop_region(
+            lon180, lat, data,
+            (extent[0] - pad, extent[1] + pad, extent[2] - pad, extent[3] + pad))
+        style = _product_style(product)
+        floor = style['mask_below'] if min_dbz is None else float(min_dbz)
+        sub = style['transform'](sub)
+        valid_cell = np.isfinite(sub) & (sub >= floor)
+        sub_ma = np.ma.masked_where(~valid_cell, sub)
+        mesh = ax.pcolormesh(sub_lon, sub_lat, sub_ma, cmap=style['cmap'],
+                             norm=style['norm'], transform=ccrs.PlateCarree(),
+                             shading='nearest', alpha=alpha, zorder=zorder)
+        # Per-cell opacity ramp (reflectivity only; QPE stays flat). Maps floor->
+        # ALPHA_LO*alpha and >=RAMP_TOP dBZ -> alpha, so a 45+ dBZ core is solid and
+        # a 10 dBZ return is a faint tint. Falls back to flat alpha on older
+        # matplotlib that rejects an array in QuadMesh.set_alpha.
+        if intensity_alpha and not _is_qpe(product):
+            ALPHA_LO, RAMP_TOP = 0.35, 45.0
+            frac = np.clip((np.asarray(sub, dtype='float32') - floor)
+                           / max(RAMP_TOP - floor, 1e-6), 0.0, 1.0)
+            a = (ALPHA_LO + (1.0 - ALPHA_LO) * frac) * alpha
+            a = np.where(valid_cell, a, 0.0).astype('float32')
+            try:
+                mesh.set_alpha(a)
+            except (TypeError, ValueError):
+                mesh.set_alpha(alpha)   # array alpha unsupported -> flat
+        return valid
+    except Exception as e:
+        log.warning("Radar overlay skipped: %s", e)
+        return None
+
+
+def _parse_valid_time(filename):
+    """Extract the UTC valid time from ...-YYYYMMDD-HHMMSS.grib2.gz -> datetime."""
+    m = re.search(r'_(\d{8})-(\d{6})\.grib2', filename)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(
+        tzinfo=timezone.utc)
+
+
+MRMS_CACHE_TTL_S = 6 * 3600   # match sat.py's fb_seviri_* slot-cache lifetime
+
+def download_and_unzip(url, workdir=None):
+    """Download the .grib2.gz and gunzip to a real .grib2 (cfgrib can't read .gz).
+
+    Slot-cached in the system temp dir (fb_mrms_<urlhash>_<name>) -- the same
+    idea as sat.py's fb_seviri_* cache: MRMS filenames are immutable
+    (product+level+timestamp), so re-renders, animation reruns, and satellite
+    loops whose frames time-match an already-fetched scan skip the network and
+    the gunzip entirely. The URL hash keeps same-named CONUS vs OCONUS-domain
+    (and iastate-archive) files apart. Entries older than 6 h are swept on each
+    call. `workdir` is accepted for back-compat but no longer used -- the cache
+    path is returned instead. Writes are staged to pid-suffixed temp names and
+    os.replace()'d, so parallel workers (anim ThreadPool, sat.py's per-frame
+    processes) can race on one scan and readers still only ever see a complete
+    file."""
+    cache_dir = tempfile.gettempdir()
+    try:                                    # hygiene sweep (mirrors fetch_seviri's)
+        now = time.time()
+        for fn in os.listdir(cache_dir):
+            if fn.startswith("fb_mrms_"):
+                p = os.path.join(cache_dir, fn)
+                if now - os.path.getmtime(p) > MRMS_CACHE_TTL_S:
+                    os.remove(p)
+    except OSError:
+        pass
+
+    base = os.path.basename(url)
+    if base.endswith('.gz'):
+        base = base[:-3]
+    key = hashlib.sha1(url.encode()).hexdigest()[:8]
+    grib_path = os.path.join(cache_dir, f"fb_mrms_{key}_{base}")
+    try:
+        if os.path.getsize(grib_path) > 0:
+            log.info("MRMS cache hit: %s", base)
+            return grib_path
+    except OSError:
+        pass
+
+    gz_part = f"{grib_path}.gz.part{os.getpid()}"
+    grib_part = f"{grib_path}.part{os.getpid()}"
+    try:
+        with requests.get(url, timeout=60, stream=True) as r:
+            r.raise_for_status()
+            with open(gz_part, 'wb') as f:
+                shutil.copyfileobj(r.raw, f)
+        with gzip.open(gz_part, 'rb') as fin, open(grib_part, 'wb') as fout:
+            shutil.copyfileobj(fin, fout)
+        os.replace(grib_part, grib_path)
+    finally:
+        for p in (gz_part, grib_part):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    return grib_path
+
+
+# --------------------------------------------------------------------------
+# Decode
+# --------------------------------------------------------------------------
+@contextlib.contextmanager
+def _silence_stderr():
+    """Redirect the C-level stderr (fd 2) to /dev/null for the duration of the
+    block. eccodes prints a benign 'Key dataTime ... Truncating time: non-zero
+    seconds' ERROR on every MRMS read (MRMS timestamps carry seconds); this keeps
+    it out of the GUI job log without hiding Python-level exceptions."""
+    try:
+        fd = sys.stderr.fileno()
+    except Exception:
+        yield
+        return
+    saved = os.dup(fd)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, fd)
+        yield
+    finally:
+        os.dup2(saved, fd)
+        os.close(devnull)
+        os.close(saved)
+
+
+def read_mrms_field(grib_path):
+    """Open the single-field MRMS GRIB2 with cfgrib and return (lon180, lat, data).
+
+    lon180 is 1-D longitude normalized to -180..180 (MRMS stores 0..360 -> the
+    same 'lon 0-360' trap that zonal-ized the GFS surface maps). lat is 1-D
+    (descending, north first). data is 2-D (lat, lon).
+    """
+    with _silence_stderr():
+        ds = xr.open_dataset(
+            grib_path, engine='cfgrib',
+            backend_kwargs={'indexpath': ''},   # don't litter .idx next to a temp file
+        )
+    # MRMS composite is one field; cfgrib often names it 'unknown'. Take the
+    # first (only) data variable rather than hard-coding the name.
+    varname = list(ds.data_vars)[0]
+    da = ds[varname]
+
+    lat = ds['latitude'].values
+    lon = ds['longitude'].values
+    lon180 = np.where(lon > 180.0, lon - 360.0, lon)
+
+    data = np.asarray(da.values, dtype='float32')
+    return lon180, lat, data, varname
+
+
+def crop_region(lon180, lat, data, extent):
+    """Slice the full CONUS grid down to `extent` before plotting (24.5M-point
+    full grid is wasteful to pcolormesh when we only draw one region)."""
+    lon_min, lon_max, lat_min, lat_max = extent
+    jx = np.where((lon180 >= lon_min) & (lon180 <= lon_max))[0]
+    iy = np.where((lat >= lat_min) & (lat <= lat_max))[0]
+    if jx.size == 0 or iy.size == 0:
+        raise RuntimeError("Region extent falls outside the MRMS grid.")
+    sub = data[iy.min():iy.max() + 1, jx.min():jx.max() + 1]
+    return lon180[jx.min():jx.max() + 1], lat[iy.min():iy.max() + 1], sub
+
+
+# --------------------------------------------------------------------------
+# Render
+# --------------------------------------------------------------------------
+def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT,
+                     wwa=False, wwa_alerts=None):
+    """Render one already-downloaded MRMS GRIB2 into a themed frame. Shared by the
+    single-frame path and the animator (one file -> one PNG).
+
+    `wwa` overlays active NWS Watch/Warning/Advisory polygons. `wwa_alerts` is an
+    optional pre-fetched list (from wwa_overlay.fetch_active_alerts) so an
+    animation fetches once and reuses it across every frame instead of hammering
+    the API per frame -- when None (single frame), the overlay fetches itself."""
+    extent, _domain = _region_spec(region)
+    product = _resolve_product(product)
+    style = _product_style(product)
+
+    lon180, lat, data, varname = read_mrms_field(grib_path)
+    sub_lon, sub_lat, sub = crop_region(lon180, lat, data, extent)
+
+    # Unit transform (mm->in for QPE), then mask no-coverage / sub-threshold /
+    # non-finite so only real echoes/accumulation paint over the dark bed.
+    sub = style['transform'](sub)
+    sub = np.ma.masked_where(~np.isfinite(sub) | (sub < style['mask_below']), sub)
+
+    cmap, norm = style['cmap'], style['norm']
+
+    # Figure sized to the region's PlateCarree (1:1 degree) pixel aspect, with a
+    # top margin for the FrostByte header and a bottom margin for the colorbar.
+    lon_span = extent[1] - extent[0]
+    lat_span = extent[3] - extent[2]
+    fig_w = 12.0
+    map_frac_w, map_frac_h, map_bottom = 0.94, 0.78, 0.10
+    fig_h = (fig_w * map_frac_w * (lat_span / lon_span)) / map_frac_h
+
+    fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
+    ax = fig.add_axes([(1 - map_frac_w) / 2, map_bottom, map_frac_w, map_frac_h],
+                      projection=ccrs.PlateCarree())
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    ax.set_facecolor(MAP_BG)
+
+    mesh = ax.pcolormesh(sub_lon, sub_lat, sub, cmap=cmap, norm=norm,
+                         transform=ccrs.PlateCarree(), shading='nearest', zorder=1.5)
+
+    # FrostByte geography (cyan coastlines/borders/states over dark halo) + frame.
+    if _HAVE_THEME:
+        _add_frost_map_features(ax, res='50m', states=True, borders=True)
+        _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
+        # Primary roads + population-decluttered city dots/labels + Interstate
+        # shields -- the identical reference overlay the satellite frames carry, so
+        # a radar frame reads like a sat frame. Cities thin themselves by zoom.
+        draw_us_overlays(ax, extent)
+    else:                                                  # pragma: no cover
+        import cartopy.feature as cfeature
+        ax.add_feature(cfeature.COASTLINE.with_scale('50m'), edgecolor=GLASS_ACCENT, lw=1.0)
+        ax.add_feature(cfeature.BORDERS.with_scale('50m'), edgecolor=GLASS_ACCENT,
+                       linestyle=':', lw=0.9, alpha=0.85)
+        # 10m admin_1: the 50m set has no Mexico/Cuba/Caribbean/etc. provinces.
+        ax.add_feature(cfeature.STATES.with_scale('10m'), edgecolor=GLASS_ACCENT,
+                       linestyle=':', lw=0.5, alpha=0.5)
+
+    # --- Active NWS Watch/Warning/Advisory polygons (zorder 12: above the radar
+    #     + reference overlay so the warning boxes stay prominent; fills stay
+    #     translucent so echoes and city labels read through). Single frames
+    #     fetch here; animations pass a pre-fetched list so the API is hit once. ---
+    n_wwa = 0
+    if wwa and _HAVE_WWA:
+        alerts = wwa_alerts
+        if alerts is None:
+            try:
+                alerts, _ = wwa_overlay.fetch_alerts(extent, winter=True)
+            except Exception as e:
+                log.warning("WWA fetch failed (%s); rendering without warnings.", e)
+                alerts = []
+        try:
+            n_wwa = wwa_overlay.draw_alerts(ax, alerts, extent, legend=True,
+                                            zorder=12.0, accent=GLASS_ACCENT)
+        except Exception as e:
+            log.warning("WWA draw failed: %s", e)
+
+    # Slim horizontal colorbar centered under the map (product-specific scale).
+    cax = fig.add_axes([0.5 - 0.30, 0.045, 0.60, 0.020])
+    cb = fig.colorbar(mesh, cax=cax, orientation='horizontal',
+                      boundaries=style['bounds'], ticks=style['ticks'],
+                      extend=style['extend'])
+    cb.set_label(style['cbar_label'], color='white', fontsize=10)
+    cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white', labelsize=8)
+    cb.outline.set_edgecolor(GLASS_ACCENT)
+
+    # Header.
+    vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
+    label = PRODUCT_TITLE.get(product, "Base Reflectivity")
+    title_top = f"MRMS {label} — {region.upper()}"
+    title_bot = f"{vstr}  ·  {product}  ·  NOAA/MRMS"
+    if n_wwa:
+        title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
+    if _HAVE_THEME:
+        _frost_title_header(ax, title_top, title_bot)
+    else:                                                  # pragma: no cover
+        fig.suptitle(title_top + "\n" + title_bot, color='white')
+
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    fig.savefig(out_path, dpi=140, facecolor='black', bbox_inches='tight',
+                pad_inches=0.15)
+    plt.close(fig)
+    log.info("Saved %s", out_path)
+    return out_path
+
+
+def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False):
+    """Fetch the latest MRMS file and render a single frame."""
+    product = _resolve_product(product)
+    _extent, domain = _region_spec(region)
+    url, fname = latest_mrms_url(product, domain)
+    valid = _parse_valid_time(fname)
+    log.info("Latest %s: %s", product, fname)
+    grib_path = download_and_unzip(url)
+    return render_from_grib(grib_path, region, out_path, valid, product, wwa=wwa)
+
+
+# --------------------------------------------------------------------------
+# Animate  (loop = N most-recent MRMS files rendered chronologically -> MP4)
+# --------------------------------------------------------------------------
+def _emit(frac, msg):
+    """Same PROGRESS contract sat.py uses so the GUI progress bar tracks us."""
+    frac = max(0.0, min(1.0, float(frac)))
+    print(f"PROGRESS {frac:.3f} {msg}", flush=True)
+    log.info(msg)
+
+
+# Parallel frame pool, same contract as sat.py's animation pool: spawn (not
+# fork -- forking with live requests/matplotlib state is how event loops
+# deadlock), workers marked as preferred OOM victims, BLAS pinned to 1 thread
+# per worker so N workers really use ~N cores, and any pool-level failure drops
+# to the original sequential loop rather than sinking the run.
+_WORKER_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                      "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+def _pin_worker_blas_threads(n=1):
+    """Cap each spawn worker's BLAS/OpenMP pool to `n` threads (workers inherit
+    the env at spawn). The frame render is pcolormesh/cartopy-bound, not BLAS
+    bound, so per-frame speed is unchanged; what changes is that `workers`
+    processes use ~`workers` cores instead of workers*ncore. Explicit user
+    overrides are respected. Returns priors for _restore_worker_thread_env."""
+    prior = {v: os.environ.get(v) for v in _WORKER_THREAD_ENV}
+    for v in _WORKER_THREAD_ENV:
+        if prior[v] is None:
+            os.environ[v] = str(n)
+    return prior
+
+
+def _restore_worker_thread_env(prior):
+    """Undo _pin_worker_blas_threads in the parent once the pool is torn down."""
+    for v, val in prior.items():
+        if val is None:
+            os.environ.pop(v, None)
+        else:
+            os.environ[v] = val
+
+
+def _anim_pool_init():
+    """Runs in each spawn worker: preferred OOM victim (a dead worker just
+    drops the run to the sequential fallback) + a little niceness so the
+    desktop stays responsive."""
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("500")
+    except OSError:
+        pass
+    try:
+        os.nice(5)
+    except (AttributeError, OSError):
+        pass
+
+
+def _radar_worker_count(n_frames):
+    """Frames render from ALREADY-DOWNLOADED gribs, so this pool is pure CPU --
+    cap it at ~75% of the box (the fb_limits CPUQuota ceiling; more workers
+    would just queue against the quota) and RAM-guard at ~1.2 GB/frame (MRMS
+    conus mosaic slice + Agg canvas + cartopy features; sector crops are
+    smaller). FROSTBYTE_ANIM_WORKERS overrides everything (1 = sequential)."""
+    n_frames = max(1, int(n_frames))
+    env = os.environ.get("FROSTBYTE_ANIM_WORKERS")
+    if env:
+        try:
+            return max(1, min(int(env), n_frames))
+        except ValueError:
+            pass
+    cores = os.cpu_count() or 2
+    core_cap = max(1, round(cores * 0.75))
+    try:
+        import psutil
+        usable_gb = (psutil.virtual_memory().available / (1024 ** 3)) * 0.80
+        ram_cap = int(usable_gb // 1.2)
+        return max(1, min(ram_cap, core_cap, n_frames))
+    except Exception:
+        return max(1, min(4, core_cap, n_frames))
+
+
+def _render_frame_task(payload):
+    """Worker entry point: render ONE radar frame in a spawn process.
+    Returns (index, out_path_or_None, error_or_None)."""
+    # A runtime --extent region (GUI map picker) only exists in the parent's
+    # REGIONS dict; re-register it in this fresh interpreter before rendering.
+    REGIONS.setdefault(payload['region'], tuple(payload['region_spec']))
+    try:
+        render_from_grib(payload['gpath'], payload['region'], payload['out'],
+                         payload['valid'], payload['product'],
+                         wwa=payload['wwa'], wwa_alerts=payload['wwa_alerts'])
+        return payload['i'], payload['out'], None
+    except Exception as e:
+        return payload['i'], None, str(e)
+
+
+def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT_PRODUCT,
+            wwa=False):
+    """Render an N-frame reflectivity loop and (optionally) encode an MP4.
+
+    Emits the SAME manifest sat_animate does, so the GUI flip-player picks radar
+    up with zero new wiring:
+        ANIM_FRAMES_DIR <abs dir> / ANIM_FRAME_COUNT <int>
+        ANIM_FPS <int> / ANIM_MP4 <abs path | NONE>
+
+    `wwa` overlays active NWS warnings, fetched ONCE and reused across all frames
+    (the alerts feed is current-only, and one fetch keeps the loop fast).
+    """
+    _extent, domain = _region_spec(region)   # validates region
+    product = _resolve_product(product)
+    n_frames = max(2, int(n_frames))
+    fps = max(1, int(fps))
+
+    # One WWA fetch for the whole loop (not per frame).
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        try:
+            wwa_alerts, _ = wwa_overlay.fetch_alerts(_extent, winter=True)
+            log.info("WWA: %d active hazard polygon(s) for the loop.", len(wwa_alerts))
+        except Exception as e:
+            log.warning("WWA fetch failed (%s); loop renders without warnings.", e)
+            wwa_alerts = []
+
+    run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    base_tag = f"{region}_{run_stamp}"
+    run_dir = f"{out_dir.rstrip('/').rstrip(os.sep)}_{run_stamp}"
+    os.makedirs(run_dir, exist_ok=True)
+
+    _emit(0.01, f"Listing {n_frames} most-recent MRMS scans for {region.upper()}...")
+    files = recent_mrms_files(product, n_frames, domain)   # oldest -> newest
+    if len(files) < 2:
+        raise RuntimeError(f"Animation needs >=2 scans; MRMS listed only {len(files)}.")
+
+    # Download all scans in parallel (network I/O), then render sequentially
+    # (matplotlib/Agg is single-threaded). Gribs land in the fb_mrms_* slot
+    # cache (see download_and_unzip) -- an immediate rerun, or a satellite loop
+    # time-matching the same scans, re-renders without touching the network.
+    def _dl(i_url):
+        i, (url, fname) = i_url
+        return i, download_and_unzip(url), _parse_valid_time(fname)
+
+    _emit(0.03, f"Downloading {len(files)} scans...")
+    gribs = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+        for i, gpath, valid in ex.map(_dl, list(enumerate(files))):
+            gribs[i] = (gpath, valid)
+
+    # Fan the frames across a spawn pool (gribs are local by now, so this is
+    # pure CPU; see _radar_worker_count for the ~75%-of-box sizing). Any pool
+    # failure falls back to the original sequential loop.
+    n = len(files)
+    payloads = [dict(i=i, gpath=gribs[i][0], valid=gribs[i][1], region=region,
+                     region_spec=REGIONS[region],
+                     out=os.path.join(run_dir, f"_off_{i:03d}.png"),
+                     product=product, wwa=wwa, wwa_alerts=wwa_alerts)
+                for i in range(n)]
+    rendered = {}                       # index -> temp path
+    workers = _radar_worker_count(n)
+    used_parallel = False
+    if workers > 1:
+        ctx = multiprocessing.get_context("spawn")
+        _blas_prior = _pin_worker_blas_threads(1)
+        ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
+                                 initializer=_anim_pool_init)
+        try:
+            _emit(0.05, f"Rendering {n} frames on {workers} workers...")
+            futs = [ex.submit(_render_frame_task, p) for p in payloads]
+            done = 0
+            for fut in as_completed(futs, timeout=max(600, 60 * n)):
+                i, out, err = fut.result()
+                done += 1
+                if out:
+                    rendered[i] = out
+                else:
+                    log.warning("Frame %d failed (%s); skipping.", i, err)
+                _emit(0.05 + 0.85 * (done / n), f"Rendered {done}/{n} frames...")
+            used_parallel = True
+        except Exception as e:
+            log.warning("Parallel radar render unavailable (%s); using sequential.", e)
+            rendered = {}
+        finally:
+            ex.shutdown(wait=used_parallel, cancel_futures=not used_parallel)
+            _restore_worker_thread_env(_blas_prior)
+
+    if not used_parallel:
+        for p in payloads:
+            i = p['i']
+            try:
+                render_from_grib(p['gpath'], region, p['out'], p['valid'], product,
+                                 wwa=wwa, wwa_alerts=wwa_alerts)
+                rendered[i] = p['out']
+            except Exception as e:
+                log.warning("Frame %d failed (%s); skipping.", i, e)
+            _emit(0.05 + 0.85 * ((i + 1) / n), f"Rendered {i + 1}/{n} frames...")
+
+    # Renumber survivors consecutively in chronological (index) order --
+    # ffmpeg's image2 %03d pattern stops at the first gap, so a failed frame
+    # must not leave a hole in the sequence.
+    frames = []
+    for j, i in enumerate(sorted(rendered)):
+        final = os.path.join(run_dir, f"{base_tag}_{j:03d}.png")
+        try:
+            os.replace(rendered[i], final)
+        except OSError:
+            shutil.copyfile(rendered[i], final)
+        frames.append(final)
+
+    if len(frames) < 2:
+        raise RuntimeError(f"Only {len(frames)} frames rendered; need >=2.")
+    count = len(frames)
+
+    mp4_path, mp4_note = "", ""
+    if make_mp4:
+        ffmpeg_exe = _find_ffmpeg()
+        if not ffmpeg_exe:
+            mp4_note = "ffmpeg not found. Install ffmpeg, or: pip install imageio-ffmpeg"
+            log.warning(mp4_note)
+            print(f"ANIM_MP4_NOTE {mp4_note}", flush=True)
+        else:
+            mp4_path = os.path.join(run_dir, f"anim_{base_tag}.mp4")
+            _emit(0.95, "Encoding MP4 (ffmpeg, crf 18)...")
+            # Lock every frame onto frame 0's even canvas (image2 demuxer aborts on
+            # odd dims or 1px drift) -- same guard sat_animate uses.
+            import matplotlib.image as mpimg
+            try:
+                h0, w0 = mpimg.imread(frames[0]).shape[:2]
+            except Exception:
+                h0, w0 = 0, 0
+            if w0 >= 2 and h0 >= 2:
+                w0 -= w0 % 2; h0 -= h0 % 2
+                vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+                      f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+            else:
+                vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            cmd = [ffmpeg_exe, "-y", "-framerate", str(fps),
+                   "-i", os.path.join(run_dir, f"{base_tag}_%03d.png"),
+                   "-vf", vf, "-c:v", "libx264", "-crf", "18",
+                   "-pix_fmt", "yuv420p", mp4_path]
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                log.info("Encoded MP4: %s", mp4_path)
+            except subprocess.CalledProcessError as e:
+                mp4_note = f"ffmpeg failed: {((e.stderr or '').strip()[-300:]) or 'unknown'}"
+                log.warning(mp4_note)
+                print(f"ANIM_MP4_NOTE {mp4_note}", flush=True)
+                mp4_path = ""
+
+    _emit(1.0, "Done")
+    print(f"ANIM_FRAMES_DIR {os.path.abspath(run_dir)}")
+    print(f"ANIM_FRAME_COUNT {count}")
+    print(f"ANIM_FPS {fps}")
+    print(f"ANIM_MP4 {os.path.abspath(mp4_path) if mp4_path else 'NONE'}")
+    print(f"Success: radar animation with {count} frames for {region.upper()} -> {run_dir}"
+          + (f" (MP4: {mp4_path})" if mp4_path else f" (MP4: none - {mp4_note})"))
+    return run_dir
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="FrostByte MRMS reflectivity frame (prototype)")
+    p.add_argument('region', nargs='?', default='conus',
+                   choices=list(REGIONS), help="Region crop (default: conus)")
+    p.add_argument('--product', default=DEFAULT_PRODUCT,
+                   help="MRMS 2D product (default: %(default)s)")
+    p.add_argument('--out', default=None, help="Output PNG path (single frame)")
+    p.add_argument('--animate', action='store_true', help="Render an N-frame loop + MP4")
+    p.add_argument('--frames', type=int, default=12, help="Frames in the loop (default: 12)")
+    p.add_argument('--fps', type=int, default=10, help="Playback fps (default: 10)")
+    p.add_argument('--no-mp4', action='store_true', help="Skip MP4 encode (frames only)")
+    p.add_argument('--extent', nargs=4, type=float,
+                   metavar=('LON_W', 'LON_E', 'LAT_S', 'LAT_N'),
+                   help="Custom crop box (degrees, lon -180..180). Overrides the "
+                        "region positional; must lie in the MRMS CONUS mosaic "
+                        "(-130..-60, 20..55). Used by the GUI's map picker "
+                        "(SPC quadrants / drawn boxes).")
+    p.add_argument('--label', default='custom',
+                   help="Region name for titles/filenames with --extent "
+                        "(default: %(default)s)")
+    wwa_grp = p.add_mutually_exclusive_group()
+    wwa_grp.add_argument('--wwa', dest='wwa', action='store_true', default=True,
+                         help="Overlay active NWS Watch/Warning/Advisory polygons "
+                              "(default: on)")
+    wwa_grp.add_argument('--no-wwa', dest='wwa', action='store_false',
+                         help="Disable the NWS warning overlay")
+    args = p.parse_args(argv)
+
+    if args.extent is not None:
+        # Register the box as a runtime region: everything downstream
+        # (render/animate/titles) already routes purely on the REGIONS key.
+        lon0, lon1 = sorted(args.extent[:2])
+        lat0, lat1 = sorted(args.extent[2:])
+        lon0, lon1 = max(lon0, -129.9), min(lon1, -60.1)   # CONUS mosaic bounds
+        lat0, lat1 = max(lat0, 20.1), min(lat1, 54.9)
+        if lon1 - lon0 < 0.5 or lat1 - lat0 < 0.5:
+            p.error("--extent box is outside (or <0.5° inside) the MRMS CONUS mosaic")
+        key = re.sub(r'[^A-Za-z0-9_.¼½-]+', '_', args.label.strip()).strip('_').lower() or 'custom'
+        REGIONS[key] = (lon0, lon1, lat0, lat1, "")
+        args.region = key
+
+    try:
+        if args.animate:
+            out_dir = args.out or os.path.join('output_sat', f"anim_radar_{args.region}")
+            animate(args.region, out_dir, n_frames=args.frames, fps=args.fps,
+                    make_mp4=not args.no_mp4, product=args.product, wwa=args.wwa)
+            return 0
+        out = args.out or os.path.join('outputs', f"radar_mrms_{args.region}.png")
+        render_frame(args.region, out, product=args.product, wwa=args.wwa)
+    except Exception as e:
+        log.error("Failed to render MRMS frame: %s", e)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

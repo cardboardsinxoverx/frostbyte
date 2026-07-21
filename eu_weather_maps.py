@@ -1,0 +1,1440 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+FROSTBYTE — Europe Analysis Maps
+================================
+A *regional adapter* for your CONUS ``weather_maps.py``. It reproduces the same
+upper-air (300/500/700/850 hPa) and surface (MSLP / T / Td / wind) analysis
+charts — with identical FROSTBYTE glass theming — but over a European box
+(25W-45E, 35N-71N), driven by global GFS data.
+
+WHY AN ADAPTER (not a fork)
+---------------------------
+Your CONUS charts are built on RAP / HRRR / RTMA, which only exist over CONUS,
+plus a few CONUS-only overlays (US interstates, WPC fronts & pressure centers,
+GOES-East water vapor). None of those cover Europe. Instead of duplicating
+2,500 lines that would drift out of sync, this module imports ``weather_maps.py``
+unchanged and swaps ONLY:
+
+  * region      : EXTENT is mutated in place to the Europe box.
+  * upper air   : RAP  -> GFS 0.25 deg  (same THREDDS/siphon path; the GFS
+                  isobaric variable names are identical to RAP's, so your entire
+                  Delaunay blend + plotting core runs untouched).
+  * surface     : HRRR/RAP/RTMA -> GFS surface fields.
+  * water vapor : GOES-East -> your existing RH-simulated WV fallback (true
+                  Meteosat can be dropped in later; see note in run_500wv).
+  * overlays    : US interstates + WPC fronts/pressure centers are disabled;
+                  US city labels -> your EUROPE_LOCATIONS list.
+
+Everything else — colormaps, isobars, isotherms, jet streaks/axes, shortwave
+axes, the glass header/tray/colorbar, filenames — is inherited verbatim. This
+follows the same structure as the WPac / AU adapters: region EXTENT mutated in
+place, GFS fetchers shape-compatible with the RAP fetchers, GFS-only, and full
+forecast-hour (--fhr) + animation (--animate) support off the latest GFS run.
+
+USAGE
+-----
+    python eu_weather_maps.py wind300      # 300 hPa jet + axes
+    python eu_weather_maps.py wind500
+    python eu_weather_maps.py vort500
+    python eu_weather_maps.py 500wv        # 500 vort over simulated WV
+    python eu_weather_maps.py rh700
+    python eu_weather_maps.py fronto700
+    python eu_weather_maps.py wind850
+    python eu_weather_maps.py dew850
+    python eu_weather_maps.py mAdv850
+    python eu_weather_maps.py tAdv850
+    python eu_weather_maps.py divcon300
+    python eu_weather_maps.py mslp         # surface analysis
+    python eu_weather_maps.py all          # every product above
+
+    # forecasts off the latest GFS run (GFS-only, F000-F384):
+    python eu_weather_maps.py vort500 --fhr 96
+    python eu_weather_maps.py mslp --fhr 0-72/6 --animate --fps 8
+
+Outputs land in the same ``output/`` folder your CONUS script uses, tagged
+``eu_`` so they don't collide with the CONUS PNGs.
+"""
+
+import io
+import os
+import re
+import sys
+import shutil
+import subprocess
+import time
+import logging
+import argparse
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import matplotlib.lines as mlines
+import matplotlib.patheffects as pe
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter
+from siphon.catalog import TDSCatalog
+
+# Import your CONUS engine untouched; we only override region + data sources.
+import weather_maps as wm
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# ====================================================================
+# 1. EUROPE REGION CONFIG
+# ====================================================================
+# [W, E, S, N] in degrees_east / north. Iceland & Iberia to the Urals-ish east,
+# North Africa's Med coast up to the Norwegian/Barents Sea.
+EU_EXTENT = [-25.0, 45.0, 35.0, 71.0]
+
+# GFS 0.25 deg global — the drop-in replacement for RAP/HRRR/RTMA over any basin.
+GFS_CATALOG = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+
+# ====================================================================
+# 1b. FORECAST-HOUR STATE  (set from --fhr in main)
+# ====================================================================
+# FHR == 0 keeps the original analysis behaviour byte-for-byte: the NCSS
+# request carries no time selection, exactly as before. FHR > 0 asks the
+# latest GFS run for run_time + FHR via NCSS time selection, so any product
+# below can be generated at F000–F384 off the same latest.xml dataset.
+FHR = 0          # current forecast hour being generated
+RUN_DT = None    # latest GFS cycle time, parsed once from the catalog name
+VALID_DT = None  # RUN_DT + FHR for the hour currently being generated
+
+_DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
+
+
+def _parse_fhr_spec(spec, max_fhr=384):
+    """Parse '--fhr' into a sorted hour list. Accepts a single hour ('24'),
+    a comma list ('0,24,48'), and/or ranges with an optional step
+    ('0-120/24'; step defaults to 6). Hours clamp to [0, max_fhr]."""
+    hours = []
+    for part in str(spec).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r'^(\d+)\s*-\s*(\d+)(?:\s*/\s*(\d+))?$', part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            step = int(m.group(3) or 6) or 6
+            hours.extend(range(min(a, b), max(a, b) + 1, step))
+        elif part.isdigit():
+            hours.append(int(part))
+        else:
+            logging.warning(f"Ignoring unrecognized --fhr token '{part}'")
+    out = sorted({min(max(h, 0), max_fhr) for h in hours}) or [0]
+    off = [h for h in out if h % 3]
+    if off:
+        logging.warning(f"GFS pressure-level output is 3-hourly; {off} will "
+                        f"snap to the nearest available valid time.")
+    return out
+
+
+def _resolve_run():
+    """Parse the latest GFS cycle time from the THREDDS catalog dataset name
+    (e.g. 'GFS_Global_0p25deg_20260707_0600.grib2'). Called once from main()
+    before any forecast-hour loop so every product shares the same cycle."""
+    global RUN_DT
+    try:
+        cat = TDSCatalog(GFS_CATALOG)
+        m = _DSNAME_RE.search(getattr(cat.datasets[0], 'name', '') or '')
+        if m:
+            RUN_DT = datetime.strptime(m.group(1) + m.group(2),
+                                       '%Y%m%d%H%M').replace(tzinfo=timezone.utc)
+            logging.info(f"Latest GFS cycle: {RUN_DT:%Y-%m-%d %HZ}")
+            return
+    except Exception as e:
+        logging.warning(f"Could not read GFS cycle from catalog: {e}")
+    # Fallback: most recent synoptic cycle likely fully posted (~4 h latency).
+    guess = datetime.now(timezone.utc) - timedelta(hours=4)
+    RUN_DT = guess.replace(hour=(guess.hour // 6) * 6, minute=0,
+                           second=0, microsecond=0)
+    logging.warning(f"Assuming GFS cycle {RUN_DT:%Y-%m-%d %HZ} (catalog parse failed).")
+
+
+def _apply_fhr(query):
+    """Inject the forecast valid time into an NCSS query when FHR > 0.
+    At FHR == 0 this is a no-op, preserving the original analysis request."""
+    if FHR > 0 and VALID_DT is not None:
+        query.time(VALID_DT)
+        logging.info(f"    -> F{FHR:03d}: requesting valid {VALID_DT:%Y-%m-%d %HZ}")
+
+
+def _fhr_tag():
+    """Filename suffix for forecast products ('' at analysis time)."""
+    return f"_f{FHR:03d}" if FHR > 0 else ""
+
+
+def _fx_title(title):
+    """'GFS Analysis — ...' -> 'GFS F096 Forecast — ...' when FHR > 0."""
+    if FHR <= 0:
+        return title
+    return (title.replace('GFS 500mb Analysis', f'GFS 500mb F{FHR:03d} Forecast')
+                 .replace('GFS Analysis', f'GFS F{FHR:03d} Forecast'))
+
+
+def _stamp_date():
+    """Header/filename timestamp: the forecast VALID time when FHR > 0
+    (run + FHR), otherwise now (analysis, original behaviour)."""
+    if FHR > 0 and VALID_DT is not None:
+        return VALID_DT
+    return datetime.now(timezone.utc)
+
+
+# ---- polite THREDDS client -----------------------------------------
+# UCAR rate-limits bursty NCSS clients (connection/443 errors mid-animation
+# are temporary auto-throttles, not bans). Space requests out and retry
+# transient failures with backoff.
+_LAST_HIT = 0.0
+REQUEST_GAP_S = 1.2
+
+
+def _polite_get_data(ds, query, what):
+    global _LAST_HIT
+    last = None
+    for k in range(3):
+        wait = _LAST_HIT + REQUEST_GAP_S - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_HIT = time.time()
+        try:
+            return ds.get_data(query)
+        except Exception as e:
+            last = e
+            msg = str(e)
+            if ('does not intersect' in msg or 'is not contained' in msg
+                    or 'different vertical levels' in msg):
+                raise                     # structural 400s: retrying can't help
+            if k < 2:
+                back = 4 * (k + 1)
+                logging.warning(f"{what} hiccup ({msg[:120]}); retrying in {back}s...")
+                time.sleep(back)
+    raise last
+
+
+# City labels for Europe. Kept self-contained (no external gazetteer import).
+EUROPE_LOCATIONS = [
+    {"name": "London",     "lat": 51.51, "lon":  -0.13},
+    {"name": "Paris",      "lat": 48.86, "lon":   2.35},
+    {"name": "Berlin",     "lat": 52.52, "lon":  13.41},
+    {"name": "Madrid",     "lat": 40.42, "lon":  -3.70},
+    {"name": "Rome",       "lat": 41.90, "lon":  12.50},
+    {"name": "Dublin",     "lat": 53.35, "lon":  -6.26},
+    {"name": "Lisbon",     "lat": 38.72, "lon":  -9.14},
+    {"name": "Amsterdam",  "lat": 52.37, "lon":   4.90},
+    {"name": "Brussels",   "lat": 50.85, "lon":   4.35},
+    {"name": "Zurich",     "lat": 47.38, "lon":   8.54},
+    {"name": "Munich",     "lat": 48.14, "lon":  11.58},
+    {"name": "Vienna",     "lat": 48.21, "lon":  16.37},
+    {"name": "Prague",     "lat": 50.08, "lon":  14.44},
+    {"name": "Warsaw",     "lat": 52.23, "lon":  21.01},
+    {"name": "Copenhagen", "lat": 55.68, "lon":  12.57},
+    {"name": "Oslo",       "lat": 59.91, "lon":  10.75},
+    {"name": "Stockholm",  "lat": 59.33, "lon":  18.07},
+    {"name": "Helsinki",   "lat": 60.17, "lon":  24.94},
+    {"name": "Reykjavik",  "lat": 64.15, "lon": -21.94},
+    {"name": "Barcelona",  "lat": 41.39, "lon":   2.17},
+    {"name": "Milan",      "lat": 45.46, "lon":   9.19},
+    {"name": "Budapest",   "lat": 47.50, "lon":  19.04},
+    {"name": "Bucharest",  "lat": 44.43, "lon":  26.10},
+    {"name": "Belgrade",   "lat": 44.79, "lon":  20.45},
+    {"name": "Athens",     "lat": 37.98, "lon":  23.73},
+    {"name": "Istanbul",   "lat": 41.01, "lon":  28.98},
+    {"name": "Kyiv",       "lat": 50.45, "lon":  30.52},
+    {"name": "Moscow",     "lat": 55.76, "lon":  37.62},
+    {"name": "Algiers",    "lat": 36.78, "lon":   3.06},
+]
+
+
+# ====================================================================
+# 2. GFS FETCHERS  (shape-compatible drop-ins for your RAP fetchers)
+# ====================================================================
+def _find_var(available, options):
+    for opt in options:
+        if opt in available:
+            return opt
+    return None
+
+
+def _meshgrid_coords(lon, lat, field_shape):
+    """RAP (Lambert) hands your blender 2-D auxiliary lon/lat; GFS (regular
+    lat/lon) hands back 1-D axes. The blender flattens lon/lat and assumes they
+    line up 1:1 with the flattened field, so a 1-D pair would blow up on the
+    shape mismatch. This promotes 1-D axes to a 2-D (ny, nx) mesh that matches
+    the field, leaving already-2-D coords alone."""
+    lon = np.asarray(lon)
+    lat = np.asarray(lat)
+    if lon.ndim == 2 and lat.ndim == 2:
+        return lon, lat
+    ny, nx = field_shape
+    # Orient the 1-D axes to the field's (lat, lon) layout, then mesh.
+    lon1d = lon.ravel()
+    lat1d = lat.ravel()
+    if lon1d.size == nx and lat1d.size == ny:
+        return np.meshgrid(lon1d, lat1d)          # -> both (ny, nx)
+    if lon1d.size == ny and lat1d.size == nx:      # transposed field
+        LON, LAT = np.meshgrid(lon1d, lat1d)
+        return LON.T, LAT.T
+    # Fallback: broadcast whatever we have to the field shape.
+    return np.broadcast_to(lon1d[:nx], field_shape).copy(), \
+           np.broadcast_to(lat1d[:ny][:, None], field_shape).copy()
+
+
+def _clamped_box(extent, buf=6.0):
+    """Buffered fetch box clamped to the Europe sector. NCSS on the GFS
+    Global_0p25deg subset accepts negative (°W) longitudes, so the Atlantic
+    fringe west of the prime meridian is requested directly."""
+    north = min(85.0, extent[3] + buf)
+    south = max(20.0, extent[2] - buf)
+    west = max(-40.0, extent[0] - buf)
+    east = min(60.0, extent[1] + buf)
+    return north, south, west, east
+
+
+def fetch_gfs_upper(level):
+    """GFS 0.25 deg isobaric fetch, returning the SAME dict your
+    ``blend_upper_air_models`` expects from ``fetch_upper_air_model``. GFS shares
+    RAP's isobaric variable names, so the only real work is the Europe lon/lat
+    box and promoting the 1-D GFS axes to a 2-D mesh."""
+    logging.info(f"Fetching GFS 0.25deg isobaric data for {level} Pa (Europe"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    try:
+        north, south, west, east = _clamped_box(EU_EXTENT)
+
+        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        query = ds.query()
+        query.lonlat_box(north=north, south=south, east=east, west=west)
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables('Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
+                        'v-component_of_wind_isobaric', 'Temperature_isobaric',
+                        'Relative_humidity_isobaric')
+        query.vertical_level([level])
+        _apply_fhr(query)
+        data = _polite_get_data(ds, query, 'GFS NCSS')
+
+        def get_var(name, fallbacks=None):
+            for n in [name] + (fallbacks or []):
+                try:
+                    v = data.variables[n][:].squeeze()
+                    if v.ndim == 3:
+                        v = v[0]
+                    return v
+                except Exception:
+                    continue
+            return None
+
+        hgt = get_var('Geopotential_height_isobaric')
+        u = get_var('u-component_of_wind_isobaric')
+        v = get_var('v-component_of_wind_isobaric')
+        temp = get_var('Temperature_isobaric')
+        rh = get_var('Relative_humidity_isobaric')
+        lon = get_var('lon', ['longitude'])
+        lat = get_var('lat', ['latitude'])
+
+        if hgt is None or lon is None or lat is None:
+            logging.error("GFS upper-air fetch returned no usable fields.")
+            return None
+
+        lon2d, lat2d = _meshgrid_coords(lon, lat, np.asarray(hgt).shape)
+        logging.info(f"GFS {int(level/100)} hPa fetched ({np.asarray(hgt).shape}).")
+        return {'lat': lat2d, 'lon': lon2d, 'hgt': hgt,
+                'u': u, 'v': v, 'temp': temp, 'rh': rh}
+    except Exception as e:
+        logging.error(f"GFS upper-air fetch failed at {level} Pa: {e}")
+        return None
+
+
+def fetch_gfs_surface(extent):
+    """GFS 0.25 deg surface fetch (2 m T, 2 m RH -> Td, 10 m wind, MSLP),
+    regridded onto the same 0.1 deg mesh your surface blender produces so the
+    Europe surface chart matches the upper-air charts for smoothing and barb
+    density. Returns (grid_y, grid_x, temp_F, dewpoint_F, u_kt, v_kt, mslp_hPa),
+    mirroring ``blend_surface_models``."""
+    logging.info("Fetching GFS 0.25deg surface fields (Europe)...")
+    try:
+        north, south, west, east = _clamped_box(extent)
+
+        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        avail = set(ds.variables)
+
+        t_var = _find_var(avail, ['Temperature_height_above_ground'])
+        dp_var = _find_var(avail, ['Dewpoint_temperature_height_above_ground'])
+        rh_var = _find_var(avail, ['Relative_humidity_height_above_ground'])
+        u_var = _find_var(avail, ['u-component_of_wind_height_above_ground'])
+        v_var = _find_var(avail, ['v-component_of_wind_height_above_ground'])
+        p_var = _find_var(avail, ['Pressure_reduced_to_MSL_msl',
+                                  'MSLP_Eta_model_reduction_msl'])
+
+        query = ds.query()
+        query.lonlat_box(north=north, south=south, east=east, west=west)
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(*[x for x in (t_var, dp_var, rh_var, u_var, v_var, p_var) if x])
+        _apply_fhr(query)
+        data = _polite_get_data(ds, query, 'GFS NCSS')
+
+        def get(name):
+            if not name:
+                return None
+            v = data.variables[name][:].squeeze()
+            if v.ndim == 3:
+                v = v[0]     # take the lowest requested height level (2 m / 10 m)
+            return np.asarray(v, dtype='float64')
+
+        t_k = get(t_var)
+        u_ms = get(u_var)
+        v_ms = get(v_var)
+        p_pa = get(p_var)
+        lon = get('lon') if 'lon' in data.variables else get('longitude')
+        lat = get('lat') if 'lat' in data.variables else get('latitude')
+        # GFS returns longitudes in 0-360, but the display mesh (grid_lon below)
+        # and EU_EXTENT are in -180..180. Western-hemisphere / prime-meridian
+        # basins would otherwise regrid onto a target that doesn't overlap the
+        # source points, collapsing every field to a purely zonal band.
+        if lon is not None:
+            lon = np.where(np.asarray(lon) > 180.0, np.asarray(lon) - 360.0, lon)
+        lon2d, lat2d = _meshgrid_coords(lon, lat, t_k.shape)
+
+        # Dewpoint: prefer a direct GFS field; otherwise derive from 2 m RH.
+        dp_k = get(dp_var)
+        if dp_k is None:
+            rh = get(rh_var)
+            if rh is None:
+                rh = np.full_like(t_k, 60.0)
+            dp_c = wm.compute_dewpoint(t_k, rh)   # T in K, RH in %  -> deg C
+            dp_f = dp_c * 9.0 / 5.0 + 32.0
+        else:
+            dp_f = (dp_k - 273.15) * 9.0 / 5.0 + 32.0
+
+        temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
+        u_kt = u_ms * 1.94384
+        v_kt = v_ms * 1.94384
+        mslp_hpa = p_pa / 100.0
+
+        # --- Regrid the single GFS source onto the 0.1 deg display mesh ---
+        grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+        grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
+        grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+        pts = np.column_stack((lon2d.ravel(), lat2d.ravel()))
+
+        def regrid(field, sigma=1.0):
+            vals = field.ravel()
+            good = np.isfinite(vals)
+            res = griddata(pts[good], vals[good], (grid_x, grid_y), method='linear')
+            nanmask = np.isnan(res)
+            if nanmask.any():
+                res[nanmask] = griddata(pts[good], vals[good],
+                                        (grid_x[nanmask], grid_y[nanmask]), method='nearest')
+            return gaussian_filter(res, sigma=sigma)
+
+        g_temp = regrid(temp_f, 1.0)
+        g_dp = regrid(dp_f, 1.0)
+        g_u = regrid(u_kt, 1.0)
+        g_v = regrid(v_kt, 1.0)
+        g_p = regrid(mslp_hpa, 2.0)
+
+        logging.info("GFS surface fields regridded to 0.1 deg.")
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    except Exception as e:
+        logging.error(f"GFS surface fetch failed: {e}")
+        return None, None, None, None, None, None, None
+
+
+# ====================================================================
+# 3. REGIONAL OVERLAY OVERRIDES
+# ====================================================================
+def draw_eu_cities(ax):
+    """Europe city labels in FrostByte cyan with a black outline (dot + text),
+    so they stay legible over the bright 300-mb wind fill."""
+    # Dots register before any label so a label can't land on a
+    # neighbouring city's dot (see wm.register_label_anchors).
+    wm.register_label_anchors((c['lon'], c['lat']) for c in EUROPE_LOCATIONS)
+    for c in EUROPE_LOCATIONS:
+        lon, lat = c['lon'], c['lat']
+        if not (EU_EXTENT[0] <= lon <= EU_EXTENT[1] and
+                EU_EXTENT[2] <= lat <= EU_EXTENT[3]):
+            continue
+        ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
+                markersize=5, transform=ccrs.PlateCarree(), zorder=5)
+        wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
+                           extent=EU_EXTENT, fontsize=10)
+
+
+def _no_op(*args, **kwargs):
+    """Silently skip a CONUS-only overlay (interstates, GOES-East, etc.)."""
+    return None
+
+
+def _lon_lbl(lon):
+    """Format a longitude with an E/W suffix (Europe straddles the meridian)."""
+    return f"{abs(lon):.1f}{'E' if lon >= 0 else 'W'}"
+
+
+def draw_shortwave_axes_eu(ax, grid_x, grid_y, u, v, hgt, level, variable,
+                           # --- Westerly wave belt / jet coupling ---
+                           u_min_ms=0.0, min_jet_wind=25.0, jet_search_deg=6.0,
+                           # --- Wave significance (meridional-wind flank amplitude) ---
+                           v_amp_min_ms=5.0, amp_search_deg=6.0,
+                           # --- Spatial guards ---
+                           edge_margin_deg=2.5, subtropical_lat_floor_deg=25.0,
+                           row_step_deg=0.5, link_lon_tol_deg=3.0, link_gap_deg=2.0,
+                           min_axis_span_deg=4.0,
+                           # --- Closed-low / cutoff exclusion ---
+                           tc_scale_deg=5.0, tc_vort_core_deg=2.0, tc_vort_thresh=8.0,
+                           tc_exclusion_radius_deg=8.0,
+                           # --- Smoothing ---
+                           v_smooth_sigma=2.5, hgt_smooth_sigma=2.0):
+    """Europe shortwave Trough & Ridge axes via the v = 0 (zero meridional
+    wind) method — the standard objective technique, and what this engine's
+    header always intended ("Orthogonal Kinematics, v=0 method").
+
+    A v = 0 line is a TROUGH where the meridional wind swings negative -> positive
+    from west to east (dv/dx > 0) and a RIDGE where it swings positive -> negative
+    (dv/dx < 0). Classifying by the sign of dv/dx structurally guarantees that
+    troughs and ridges ALTERNATE, and that a ridge is never drawn inside a trough
+    (or vice versa) — the exact failures the vorticity-extremum method produced.
+    Because the axes come from EACH level's own wind field, the westward tilt with
+    height is honoured automatically: 700-hPa axes fall downstream of the 500-hPa
+    axes wherever GFS actually resolves baroclinic tilt, and both sit downstream
+    of the 300-hPa jet streak.
+
+    Only v = 0 lines in the westerly jet belt (u > u_min, wind >= min_jet_wind
+    nearby, poleward of subtropical_lat_floor_deg) that carry a real meridional
+    swing (flank |v| >= v_amp_min_ms) are kept, so weak subtropical wiggles are
+    ignored. Cut-off lows — which have a v = 0 line straight through their centre
+    — are masked to tc_exclusion_radius_deg. Returns (trough_count, ridge_count).
+    """
+    from scipy.ndimage import maximum_filter, minimum_filter, distance_transform_edt
+    import matplotlib.lines as mlines
+
+    print("\n" + "=" * 50)
+    print(" 🌀 EUROPE SHORTWAVE AXES (v = 0 meridional-wind method)")
+    print("=" * 50)
+
+    # --- Fields ---
+    u_s = gaussian_filter(u, sigma=v_smooth_sigma)
+    v_s = gaussian_filter(v, sigma=v_smooth_sigma)
+    hgt_s = gaussian_filter(hgt, sigma=hgt_smooth_sigma)
+    wind_kts = wm.compute_wind_speed(u, v)
+    vort = wm.compute_vorticity(u, v, grid_y, grid_x)
+    vort_adv = wm.compute_advection(vort, u, v, grid_y, grid_x) * 1e4
+    smooth_vort = gaussian_filter(vort, sigma=2.0)
+
+    # --- PVA shading (vorticity maps only) — shortwave energy ---
+    if variable == 'vorticity':
+        pva = np.where((vort_adv > 2) & (vort > 0), vort_adv, np.nan)
+        if np.nanmax(vort_adv) > 2.0:
+            ax.contourf(grid_x, grid_y, pva, levels=[2, 5, 10, 20],
+                        colors=['#FFFF00', '#FFA500', '#FF0000', '#8B0000'],
+                        alpha=0.35, zorder=3.5)
+            print("  ✅ Plotted PVA shading (Shortwave Energy).")
+
+    # --- Grid geometry ---
+    lat_1d = grid_y[:, 0]
+    lon_1d = grid_x[0, :]
+    dlat = abs(lat_1d[1] - lat_1d[0])
+    dlon = abs(lon_1d[1] - lon_1d[0])
+    d_deg = (dlat + dlon) / 2.0
+    ny, nx = v_s.shape
+    ext = wm.EXTENT
+
+    # Interior mask first — it also gates cutoff detection, so grid-edge / buffer
+    # minima (where finite-difference vorticity is NaN) can't masquerade as lows.
+    interior = ((grid_x > ext[0] + edge_margin_deg) & (grid_x < ext[1] - edge_margin_deg) &
+                (grid_y > ext[2] + edge_margin_deg) & (grid_y < ext[3] - edge_margin_deg))
+
+    jet_win = max(int(round(jet_search_deg / d_deg)), 3)
+    wind_nearby = maximum_filter(wind_kts, size=jet_win)
+
+    # --- Cut-off low exclusion (a v=0 line runs through every closed low) ---
+    # A cutoff is a CLOSED height low (its own minimum over ~tc_scale_deg) whose
+    # OWN core (within a small ~tc_vort_core_deg radius) is strongly CYCLONIC.
+    # Using a SMALL vorticity window — not the wide closed-low window — stops a
+    # distant positive-vorticity patch, a NaN grid edge, or a terrain-induced
+    # anticyclonic 'low' from being mislabelled a cyclone.
+    closure_win = max(int(round(tc_scale_deg / d_deg)), 3)
+    vort_win = max(int(round(tc_vort_core_deg / d_deg)), 3)
+    finite_vort = np.where(np.isfinite(smooth_vort), smooth_vort, -1e9)
+    hgt_closed_min = minimum_filter(hgt_s, size=closure_win)
+    vort_core_max = maximum_filter(finite_vort, size=vort_win)
+    tc_center = (hgt_s == hgt_closed_min) & (vort_core_max >= tc_vort_thresh) & interior
+    if tc_center.any():
+        tc_zone = (distance_transform_edt(~tc_center) * d_deg) <= tc_exclusion_radius_deg
+        for cy, cx in zip(*np.where(tc_center)):
+            print(f"  🌀 Cut-off low @ ({grid_y[cy, cx]:.1f}N, {_lon_lbl(grid_x[cy, cx])}) "
+                  f"core vort +{vort_core_max[cy, cx]:.0f} — axes suppressed within "
+                  f"{tc_exclusion_radius_deg:.0f}°")
+    else:
+        tc_zone = np.zeros_like(v_s, dtype=bool)
+
+    # --- Meridional-wind flank amplitude (peak |v| within +-amp_search_deg per row) ---
+    amp_cells = max(int(round(amp_search_deg / dlon)), 1)
+    v_flank = maximum_filter(np.abs(v_s), size=(1, 2 * amp_cells + 1))
+
+    # --- Westerly wave belt. base_belt = jet / subtropical / interior / not-cutoff;
+    #     the flank-amplitude gate is applied per crossing below so we can LOG how
+    #     many waves it removes (the usual reason for 'no axes'). ---
+    base_belt = ((u_s > u_min_ms) & (np.abs(grid_y) >= subtropical_lat_floor_deg) &
+                 (wind_nearby >= min_jet_wind) & interior & (~tc_zone))
+
+    # --- Row scan: locate v = 0 crossings, classify by sign of dv/dx ---
+    row_step = max(int(round(row_step_deg / dlat)), 1)
+    crossings = []       # amplitude-passing crossings, for linking
+    n_belt_all = 0       # crossings in the jet belt BEFORE the amplitude gate
+    for j in range(0, ny, row_step):
+        row = v_s[j, :]
+        bb = base_belt[j, :]
+        vf = v_flank[j, :]
+        for i in range(nx - 1):
+            a, b = row[i], row[i + 1]
+            if a == 0:
+                a = 1e-12
+            if (a < 0) != (b < 0):                       # sign change -> v = 0 here
+                if not (bb[i] or bb[i + 1]):
+                    continue
+                n_belt_all += 1
+                if max(vf[i], vf[i + 1]) < v_amp_min_ms:  # too weak a wave -> skip
+                    continue
+                frac = a / (a - b) if (a - b) != 0 else 0.5
+                lon_c = lon_1d[i] + frac * (lon_1d[i + 1] - lon_1d[i])
+                kind = 'TROUGH' if (b - a) > 0 else 'RIDGE'   # dv/dx > 0 -> trough
+                crossings.append((lat_1d[j], lon_c, kind, j))
+    print(f"  v=0 crossings in jet belt: {n_belt_all} total, "
+          f"{len(crossings)} with flank |v| >= {v_amp_min_ms:.0f} m/s")
+
+    # --- Zigzag generator for ridge axes ---
+    def make_zigzag(lon_arr, lat_arr, amplitude=0.35, step=0.7):
+        lon_arr = np.asarray(lon_arr, float); lat_arr = np.asarray(lat_arr, float)
+        dx = np.diff(lon_arr); dy = np.diff(lat_arr)
+        dist = np.sqrt(dx ** 2 + dy ** 2)
+        cum = np.concatenate(([0], np.cumsum(dist)))
+        if cum[-1] < step * 2:
+            return lon_arr, lat_arr
+        d = np.arange(0, cum[-1], step)
+        ilon = np.interp(d, cum, lon_arr)
+        ilat = np.interp(d, cum, lat_arr)
+        zlon, zlat = [], []
+        for k in range(len(ilon)):
+            if k == 0:
+                ddx, ddy = ilon[1] - ilon[0], ilat[1] - ilat[0]
+            elif k == len(ilon) - 1:
+                ddx, ddy = ilon[-1] - ilon[-2], ilat[-1] - ilat[-2]
+            else:
+                ddx, ddy = ilon[k + 1] - ilon[k - 1], ilat[k + 1] - ilat[k - 1]
+            nrm = np.sqrt(ddx ** 2 + ddy ** 2) or 1
+            nx_, ny_ = -ddy / nrm, ddx / nrm
+            s = 1 if k % 2 == 0 else -1
+            zlon.append(ilon[k] + nx_ * s * amplitude)
+            zlat.append(ilat[k] + ny_ * s * amplitude)
+        return np.array(zlon), np.array(zlat)
+
+    # --- Link crossings north -> south into coherent axes ---
+    rows = sorted(set(c[3] for c in crossings), reverse=True)   # north first
+    by_row = {r: [] for r in rows}
+    for idx, c in enumerate(crossings):
+        by_row[c[3]].append(idx)
+
+    # Largest latitude gap a chain may bridge before closing (merges same-axis
+    # fragments split by a short dead spot in the v=0 line).
+    max_gap_rows = max(int(round(link_gap_deg / dlat)), row_step)
+
+    active, finished = [], []
+    for r in rows:
+        claimed = set()
+        still = []
+        for ch in active:
+            if ch['last_row'] - r > max_gap_rows:            # gap too big -> close it
+                finished.append(ch)
+                continue
+            best, best_d = None, link_lon_tol_deg + 1
+            for k in by_row[r]:
+                if k in claimed:
+                    continue
+                _, lonk, kindk, _ = crossings[k]
+                if kindk != ch['kind']:
+                    continue
+                dd = abs(lonk - ch['last_lon'])
+                if dd < best_d:
+                    best_d, best = dd, k
+            if best is not None:
+                latk, lonk, _, _ = crossings[best]
+                ch['pts'].append((lonk, latk))
+                ch['last_lon'], ch['last_row'] = lonk, r
+                claimed.add(best)
+            still.append(ch)
+        active = still
+        for k in by_row[r]:
+            if k in claimed:
+                continue
+            latk, lonk, kindk, _ = crossings[k]
+            active.append({'kind': kindk, 'pts': [(lonk, latk)], 'last_lon': lonk, 'last_row': r})
+    finished.extend(active)
+
+    # --- Draw axes that span enough latitude to be a real wave ---
+    trough_count = ridge_count = 0
+    print(f"  chains linked: {len(finished)} (need span >= {min_axis_span_deg:.0f}° to draw)")
+    try:
+        for ch in finished:
+            pts = np.array(ch['pts'], float)
+            if len(pts) < 2:
+                continue
+            span = pts[:, 1].max() - pts[:, 1].min()
+            if span < min_axis_span_deg:
+                print(f"  ✂️  {ch['kind']:6s} lon~{_lon_lbl(pts[:, 0].mean())} span {span:.1f}° "
+                      f"< {min_axis_span_deg:.0f}° — found but not drawn")
+                continue
+            order = np.argsort(pts[:, 1])            # sort south -> north for a clean line
+            lon_ax, lat_ax = pts[order, 0], pts[order, 1]
+            if ch['kind'] == 'TROUGH':
+                ax.plot(lon_ax, lat_ax, color='black', linewidth=2.5, linestyle='-',
+                        zorder=4.8, transform=ccrs.PlateCarree(),
+                        path_effects=[pe.Stroke(linewidth=6.0, foreground='#4B0082'), pe.Normal()])
+                trough_count += 1
+            else:
+                zz_lon, zz_lat = make_zigzag(lon_ax, lat_ax)
+                ax.plot(zz_lon, zz_lat, color='black', linewidth=2.0, linestyle='-',
+                        zorder=4.8, transform=ccrs.PlateCarree(),
+                        path_effects=[pe.Stroke(linewidth=5.0, foreground='#00CED1'), pe.Normal()])
+                ridge_count += 1
+            print(f"  --> {ch['kind']:6s} lon~{_lon_lbl(lon_ax.mean())}  "
+                  f"lat {lat_ax.min():.0f}-{lat_ax.max():.0f}N")
+        print(f"\n  ✅ Summary: {trough_count} Trough Axes, {ridge_count} Ridge Axes.")
+    except Exception as e:
+        print(f"  ❌ Axis extraction failed: {e}")
+    print("=" * 50 + "\n")
+
+    # --- Legend (identical to the CONUS engine) ---
+    trough_line = mlines.Line2D([], [], color='black', lw=2.5, linestyle='-', label='Trough Axis',
+                                path_effects=[pe.Stroke(linewidth=6, foreground='#4B0082'), pe.Normal()])
+    ridge_line = mlines.Line2D([], [], color='black', lw=2.0, linestyle='-', label='Ridge (Zigzag)',
+                               path_effects=[pe.Stroke(linewidth=5, foreground='#00CED1'), pe.Normal()])
+    leg_waves = ax.legend(handles=[trough_line, ridge_line], loc='lower right',
+                          facecolor=wm.LAND_COLOR, edgecolor='black', labelcolor='white',
+                          fontsize=10, title="Kinematic Axes", fancybox=True)
+    leg_waves.get_title().set_color('white')
+    leg_waves.get_title().set_fontweight('bold')
+    wm.outline_legend(leg_waves)
+    ax.add_artist(leg_waves)
+
+    return trough_count, ridge_count
+
+
+def _apply_region_patches():
+    """Point the CONUS engine at the Europe box and global data sources.
+
+    NOTE: EXTENT is *mutated in place* rather than reassigned. Several places in
+    weather_maps.py read the module global EXTENT, but ``add_map_glass_tray``
+    also captured the original list object as a default argument at import time.
+    Mutating the same list updates both the global reads and that captured
+    default, so the glass tray/header stay aligned to the Europe aspect ratio."""
+    wm.EXTENT[:] = EU_EXTENT
+
+    # Major-highway overlay (the international equivalent of US Interstates),
+    # drawn through wm._draw_geo_features for every Europe product.
+    wm.DRAW_INTL_ROADS = True
+
+    # FrostByte cyan coastlines / country + island borders, with a black halo so
+    # they read over the bright 300-mb wind fill. Defaults in weather_maps.py stay
+    # black, so CONUS maps are unaffected.
+    wm.COAST_COLOR = wm.GLASS_ACCENT
+    wm.BORDER_COLOR = wm.GLASS_ACCENT
+    wm.STATE_COLOR = wm.GLASS_ACCENT
+    wm.GEO_HALO = 'black'
+
+    # RAP -> GFS for every upper-air pipeline (blend_upper_air_models resolves
+    # this name from wm's globals, so the patch is picked up automatically).
+    wm.fetch_upper_air_model = fetch_gfs_upper
+
+    # Thickness-chart precip layer: same GFS feed, forecast-hour aware.
+    wm.fetch_precip_rate = lambda extent: wm._fetch_precip_rate_ncss(
+        GFS_CATALOG, extent, _apply_fhr)
+
+    # No GOES-East over Europe: force the RH-simulated water-vapor fallback.
+    # (True Meteosat WV can be dropped in later; see the note in run_500wv.)
+    wm.fetch_goes_ch9 = lambda: (None, None)
+
+    # Drop CONUS-only vector overlays; swap in Europe city labels.
+    wm.draw_interstates_from_shapefile = _no_op
+    wm.draw_major_cities = draw_eu_cities
+
+    # Cutoff-aware shortwave axes for the European longwave pattern.
+    wm.draw_shortwave_axes = draw_shortwave_axes_eu
+
+
+# ====================================================================
+# 4. EUROPE PIPELINE RUNNERS
+# ====================================================================
+def _pipe(level, variable, cmap, title, cb_label, levels=None,
+          wv_background=False, plot_vort_max=False, file_tag=None):
+    """Thin wrapper over wm.run_upper_air_pipeline with a Europe file tag.
+    Forecast-aware: at FHR > 0 the title flips to 'F0xx Forecast', the file
+    tag gains '_f0xx', and the header/filename stamp the forecast VALID time."""
+    wm.run_upper_air_pipeline(level, variable, cmap, _fx_title(title), cb_label,
+                              levels=levels,
+                              wv_background=wv_background, plot_vort_max=plot_vort_max,
+                              file_tag=(file_tag or f"eu_{variable}") + _fhr_tag(),
+                              run_date=_stamp_date() if FHR > 0 else None)
+
+
+def run_wind300():
+    """300 hPa jet with the dual-level (500 hPa temp) jet-axis tracing, mirroring
+    your CONUS run_wind300 but titled for GFS/Europe."""
+    logging.info("Europe 300 hPa pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ") with jet-axis fetch...")
+    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000, EU_EXTENT)
+    _, _, _, _, _, temp_500, _ = wm.blend_upper_air_models(50000, EU_EXTENT)
+    if gx is None:
+        return
+    run_date = _stamp_date()
+    buf = wm.generate_upper_air_map(
+        gx, gy, hgt, u, v, temp, rh, run_date, 30000, 'wind_speed', 'cool',
+        _fx_title('GFS Analysis — Europe: 300-hPa Jet Stream, Streaks & Axes'),
+        'Wind Speed (knots)', np.arange(20, 201, 10), temp_500=temp_500)
+    if buf:
+        fn = f"eu_wind_speed{_fhr_tag()}_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
+        wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))
+
+
+def run_wind200():
+    """200 hPa jet — the level where the jet cores peak. Same dual-level
+    (500 hPa temp) axis tracing as run_wind300, one level up."""
+    logging.info("Europe 200 hPa pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ") with jet-axis fetch...")
+    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(20000, EU_EXTENT)
+    _, _, _, _, _, temp_500, _ = wm.blend_upper_air_models(50000, EU_EXTENT)
+    if gx is None:
+        return
+    run_date = _stamp_date()
+    buf = wm.generate_upper_air_map(
+        gx, gy, hgt, u, v, temp, rh, run_date, 20000, 'wind_speed', 'cool',
+        _fx_title('GFS Analysis — Europe: 200-hPa Jet Stream, Streaks & Axes'),
+        'Wind Speed (knots)', np.arange(20, 231, 10), temp_500=temp_500)
+    if buf:
+        fn = f"eu_wind_speed{_fhr_tag()}_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
+        wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))
+
+
+def run_wind500():
+    _pipe(50000, 'wind_speed', 'YlOrBr',
+          'GFS Analysis — Europe: 500-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 181, 10))
+
+
+def run_temp500():
+    _pipe(50000, 'temperature', 'RdYlBu_r',
+          'GFS Analysis — Europe: 500-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-54, 7, 3))
+
+
+def run_temp700():
+    _pipe(70000, 'temperature', 'RdYlBu_r',
+          'GFS Analysis — Europe: 700-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-33, 22, 3))
+
+
+def run_temp850():
+    _pipe(85000, 'temperature', 'RdYlBu_r',
+          'GFS Analysis — Europe: 850-hPa Temperature and Heights',
+          'Temperature (°C)', np.arange(-27, 31, 3))
+
+
+def run_vort500():
+    _pipe(50000, 'vorticity', 'seismic',
+          'GFS Analysis — Europe: 500-hPa Relative Vorticity and Heights',
+          'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41), plot_vort_max=True)
+
+
+def run_500wv():
+    """500 hPa vorticity over a water-vapor-style background. With GOES-East
+    disabled for this basin, generate_upper_air_map falls back to its
+    RH-simulated WV shading. To use *real* Meteosat imagery here, port the tiling
+    from your satellite pipeline and hand generate_upper_air_map a (sat_ds,
+    sat_var) pair via a small custom runner."""
+    _pipe(50000, 'vorticity', 'RdBu_r',
+          'GFS 500mb Analysis — Europe: Simulated WV / Heights / Vort Max',
+          'Vorticity (10⁻⁵ s⁻¹)', np.linspace(-25, 25, 51),
+          wv_background=True, plot_vort_max=True, file_tag='eu_vorticity_wv')
+
+
+def run_rh925():
+    _pipe(92500, 'relative_humidity', 'BuGn',
+          'GFS Analysis — Europe: 925-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh850():
+    _pipe(85000, 'relative_humidity', 'BuGn',
+          'GFS Analysis — Europe: 850-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh700():
+    _pipe(70000, 'relative_humidity', 'BuGn',
+          'GFS Analysis — Europe: 700-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh500():
+    _pipe(50000, 'relative_humidity', 'BuGn',
+          'GFS Analysis — Europe: 500-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_rh300():
+    _pipe(30000, 'relative_humidity', 'BuGn',
+          'GFS Analysis — Europe: 300-hPa Relative Humidity and Heights',
+          'Relative Humidity (%)', np.arange(10, 101, 5))
+
+
+def run_fronto700():
+    _pipe(70000, 'frontogenesis', 'RdBu_r',
+          'GFS Analysis — Europe: 700-hPa Frontogenesis and Heights',
+          'Frontogenesis (K/100km/3hr)', np.linspace(-6, 6, 41))
+
+
+def run_wind850():
+    _pipe(85000, 'wind_speed', 'YlOrBr',
+          'GFS Analysis — Europe: 850-hPa Wind Speeds and Heights',
+          'Wind Speed (knots)', np.arange(20, 141, 10))
+
+
+def run_dew850():
+    _pipe(85000, 'dewpoint', 'BuGn',
+          'GFS Analysis — Europe: 850-hPa Dewpoint and Heights',
+          'Dewpoint (°C)', np.arange(-40, 31, 2))
+
+
+def run_mAdv850():
+    _pipe(85000, 'moisture_advection', 'BrBG',
+          'GFS Analysis — Europe: 850-hPa Moisture Advection and Heights',
+          'Moisture Advection (g/kg/hr)', np.arange(-3, 3.01, 0.2))
+
+
+def run_tAdv850():
+    _pipe(85000, 'temp_advection', 'RdBu_r',
+          'GFS Analysis — Europe: 850-hPa Temperature Advection and Heights',
+          'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+
+def run_divcon300():
+    _pipe(30000, 'divergence', 'RdBu_r',
+          'GFS Analysis — Europe: 300-hPa Divergence and Heights',
+          'Divergence ($10^{-5}$ s$^{-1}$)', np.linspace(-15, 15, 31))
+
+
+# ====================================================================
+# 5. EUROPE SURFACE ANALYSIS
+# ====================================================================
+def run_mslp():
+    """Europe surface analysis: GFS-fed MSLP isobars, temperature fill, tiered
+    dewpoint isodrosotherms, and 10 m wind barbs, in the FROSTBYTE glass theme.
+    The CONUS WPC fronts/pressure-center overlays are intentionally omitted
+    (US-only ArcGIS service); everything else reuses your engine's helpers so the
+    styling is identical."""
+    logging.info("Europe surface analysis (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    run_date = _stamp_date()
+
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = fetch_gfs_surface(EU_EXTENT)
+    if g_temp is None:
+        logging.error("No GFS surface data; aborting surface map.")
+        return
+
+    # Fold real surface obs (NDBC buoys over water + METARs over land) into
+    # the analysis GFS grids IN PLACE before contouring — masked, no station
+    # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
+    # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
+    if FHR <= 0:
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=EU_EXTENT)
+
+    fig = plt.figure(figsize=(17, 11), facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EU_EXTENT, crs=ccrs.PlateCarree())
+
+    # Base geography: shared 10m dotted-boundary theme, forced black (reads best
+    # over the temperature fill) though the region theme is otherwise cyan.
+    wm.draw_geo_black(ax)
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = wm.LABEL_STYLE
+    gl.ylabel_style = wm.LABEL_STYLE
+
+    _tray = wm.add_map_glass_tray(fig, ax, extent=EU_EXTENT)
+
+    cf_temp = None
+    if g_temp is not None:
+        temp_cmap = wm.get_ga_temp_cmap()
+        temp_levels = np.arange(-40, 121, 2.0)
+        cf_temp = ax.contourf(grid_x, grid_y, g_temp, levels=temp_levels, cmap=temp_cmap,
+                              norm=mcolors.Normalize(vmin=-40.0, vmax=120.0),
+                              transform=ccrs.PlateCarree(), extend='both', alpha=0.85, zorder=1.5)
+
+    if g_p is not None:
+        # Mid-latitude MSLP spans a wide band; 4 mb isobars keep deep Atlantic
+        # lows and continental highs legible without crowding.
+        wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(944, 1052, 4), fmt='%d mb')
+
+    if g_dp is not None:
+        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
+
+    if g_temp is not None:
+        wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
+                                  mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
+
+    if g_u is not None and g_v is not None:
+        skip = 12
+        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                 g_u[::skip, ::skip], g_v[::skip, ::skip],
+                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+
+    draw_eu_cities(ax)
+
+    # --- Legend (isobars + dewpoint tiers; no US fronts) ---
+    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
+                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
+                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
+                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    surf_handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    leg = ax.legend(handles=surf_handles,
+                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
+                    labelcolor='white', fontsize=10, title="Surface Analysis", fancybox=True)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    wm.outline_legend(leg)
+    ax.add_artist(leg)
+
+    wm.draw_glass_map_header(
+        fig, ("Europe Surface Analysis — MSLP, Temperature & Dewpoint (GFS)"
+              if FHR <= 0 else
+              f"Europe Surface F{FHR:03d} Forecast — MSLP, Temperature & Dewpoint (GFS)"),
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
+
+    os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(
+        wm.OUTPUT_DIR, f"eu_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    # Trim the dark figure-background side-bands (near-square sub-domains centre
+    # the map in the 18x11 figure) exactly as save_map_buf does for every other
+    # product — run_mslp saves inline, so it invokes the shared post-save hook.
+    if callable(wm.POST_SAVE_HOOK):
+        try:
+            wm.POST_SAVE_HOOK(out_path)
+        except Exception as _e:
+            logging.warning(f"Side-crop skipped for {os.path.basename(out_path)}: {_e}")
+    logging.info(f"✅ Europe surface analysis saved: {out_path}")
+
+
+def _find_ffmpeg():
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _finish_animation(frames_dir, frames, fps):
+    """Encode the MP4 (when ffmpeg is available) and print the same ANIM_*
+    manifest sat.py / meso_wpac.py emit, so the GUI hands the frames to its
+    in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
+    mp4_path = ""
+    exe = _find_ffmpeg()
+    if not exe:
+        print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
+              "pip install imageio-ffmpeg", flush=True)
+    else:
+        mp4_path = os.path.join(frames_dir, "anim.mp4")
+        try:
+            h0, w0 = plt.imread(frames[0]).shape[:2]
+            w0 -= w0 % 2
+            h0 -= h0 % 2
+            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+        except Exception:
+            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        cmd = [exe, "-y", "-framerate", str(fps),
+               "-i", os.path.join(frames_dir, "frame_%03d.png"),
+               "-vf", vf, "-c:v", "libx264", "-crf", "18",
+               "-pix_fmt", "yuv420p", mp4_path]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except Exception as e:
+            err = (getattr(e, 'stderr', '') or str(e)).strip()[-300:]
+            print(f"ANIM_MP4_NOTE ffmpeg failed: {err}", flush=True)
+            mp4_path = ""
+    print(f"ANIM_FRAMES_DIR {os.path.abspath(frames_dir)}")
+    print(f"ANIM_FRAME_COUNT {len(frames)}")
+    print(f"ANIM_FPS {fps}")
+    print(f"ANIM_MP4 {mp4_path or 'NONE'}", flush=True)
+
+
+def run_thickness():
+    """MSLP & 1000–500 hPa thickness (engine dual-level product: both heights
+    ride the patched GFS fetch — no surface data or satellite imagery)."""
+    wm.run_thickness_pipeline(
+        title=_fx_title('GFS Analysis — Europe: MSLP & 1000–500 hPa Thickness'),
+        file_tag='eu_thickness' + _fhr_tag(),
+        run_date=_stamp_date() if FHR > 0 else None)
+
+
+# ====================================================================
+# 6. ENTRY POINT
+# ====================================================================
+def _run_cape(kind, prod_title):
+    """Shared GFS CAPE runner: wm.generate_cape_map with the GFS catalog and
+    this region's extent/valid time. SB/MU/ML ride GFS's own layer fields
+    (ML = 90-0 mb); NCAPE/DCAPE are computed from the GFS profile stack."""
+    logging.info("Europe " + kind + " pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    wm.generate_cape_map(kind, catalog=wm.GFS_CATALOG,
+                         valid_dt=(valid if FHR > 0 else None),
+                         title=_fx_title('GFS Analysis \u2014 Europe: ' + prod_title),
+                         file_tag=f"eu_" + kind + _fhr_tag(), model_label='GFS')
+
+
+def run_sbcape(): _run_cape('sbcape', 'SB CAPE & CIN')
+def run_mlcape(): _run_cape('mlcape', 'ML CAPE & CIN')
+def run_mucape(): _run_cape('mucape', 'MU CAPE & CIN')
+def run_ncape(): _run_cape('ncape', 'Normalized CAPE')
+def run_dcape(): _run_cape('dcape', 'Downdraft CAPE')
+def run_cape3(): _run_cape('cape3', '0-3 km ML CAPE')
+
+
+def run_tropo():
+    """Tropospheric ducting index off the GFS profile stack (same engine
+    as the CONUS chart; catalog/extent swapped by this adapter)."""
+    logging.info("Europe tropo pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    wm.generate_tropo_map(catalog=wm.GFS_CATALOG,
+                          valid_dt=(valid if FHR > 0 else None),
+                          title=_fx_title('GFS Analysis — Europe: Tropospheric Ducting (VHF/UHF)'),
+                          file_tag="eu_tropo" + _fhr_tag(), model_label='GFS')
+
+
+def run_muli():
+    """MU Lifted Index + 850/500 mb winds off the GFS profile stack (same
+    engine as the CONUS chart; catalog/extent swapped by this adapter)."""
+    logging.info("Europe muli pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    wm.generate_muli_map(catalog=wm.GFS_CATALOG,
+                         valid_dt=(valid if FHR > 0 else None),
+                         title=_fx_title('GFS Analysis \u2014 Europe: MU Lifted Index & 850/500 mb Winds'),
+                         file_tag="eu_muli" + _fhr_tag(), model_label='GFS')
+
+def _run_comp(kind, prod_title):
+    """Shared GFS composite runner (SCP / sig-tornado) via
+    wm.generate_composite_map — hemisphere-aware, so SH domains read
+    'RM' as the dynamically dominant (cyclonic) mover."""
+    logging.info("Europe " + kind + " pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    wm.generate_composite_map(kind, catalog=wm.GFS_CATALOG,
+                              valid_dt=(valid if FHR > 0 else None),
+                              title=_fx_title('GFS Analysis \u2014 Europe: ' + prod_title),
+                              file_tag="eu_" + kind + _fhr_tag(), model_label='GFS')
+
+
+def run_scp(): _run_comp('scp', 'Supercell Composite (RM)')
+def run_scplm(): _run_comp('scplm', 'Supercell Composite (LM)')
+def run_sigtor(): _run_comp('sigtor', 'Significant Tornado (Eff. Layer)')
+def run_sigtorf(): _run_comp('sigtorf', 'Significant Tornado (Fixed Layer)')
+
+
+def _run_capeshear(kind, prod_title):
+    """CAPE + effective-shear combo via wm.generate_cape_shear_map (same
+    catalog/extent conventions as _run_comp)."""
+    logging.info("Europe " + kind + " pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    wm.generate_cape_shear_map(kind, catalog=wm.GFS_CATALOG,
+                               valid_dt=(valid if FHR > 0 else None),
+                               title=_fx_title('GFS Analysis \u2014 Europe: ' + prod_title),
+                               file_tag="eu_" + kind + _fhr_tag(), model_label='GFS')
+
+
+def run_mueshear(): _run_capeshear('mueshear', 'MUCAPE & Effective Bulk Shear')
+def run_mleshear(): _run_capeshear('mleshear', 'ML CAPE & Effective Bulk Shear')
+def run_sbshear(): _run_capeshear('sbshear', 'SBCAPE & Sfc-6 km Bulk Shear')
+
+
+def run_surfrh():
+    """Europe surface 2 m RH — RH fill (from GFS 2 m T + Td) with MSLP isobars
+    and 10 m barbs, matching the Europe isobaric RH charts. Forecast-aware."""
+    logging.info("Europe surface RH (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    run_date = _stamp_date()
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = fetch_gfs_surface(EU_EXTENT)
+    if g_temp is None:
+        logging.error("No GFS surface data; aborting surface RH map.")
+        return
+
+    # Fold real surface obs (NDBC buoys over water + METARs over land) into
+    # the analysis GFS grids IN PLACE before contouring — masked, no station
+    # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
+    # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
+    if FHR <= 0:
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=EU_EXTENT)
+
+    title = ("Europe Surface Analysis — 2 m Relative Humidity (GFS)" if FHR <= 0
+             else f"Europe Surface F{FHR:03d} Forecast — 2 m Relative Humidity (GFS)")
+    buf = wm.render_surface_rh(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                               run_date, title)
+    if buf:
+        wm.save_map_buf(buf, os.path.join(
+            wm.OUTPUT_DIR,
+            f"eu_surfrh{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+
+
+def run_surfdew():
+    """Europe surface 2 m dewpoint — Td fill (GFS 2 m dewpoint) with MSLP isobars
+    and 10 m barbs, matching the Europe surface RH chart. Forecast-aware."""
+    logging.info("Europe surface dewpoint (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    run_date = _stamp_date()
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = fetch_gfs_surface(EU_EXTENT)
+    if g_dp is None:
+        logging.error("No GFS surface data; aborting surface dewpoint map.")
+        return
+
+    # Fold real surface obs (NDBC buoys over water + METARs over land) into
+    # the analysis GFS grids IN PLACE before contouring — masked, no station
+    # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
+    # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
+    if FHR <= 0:
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=EU_EXTENT)
+    title = ("Europe Surface Analysis — 2 m Dewpoint (GFS)" if FHR <= 0
+             else f"Europe Surface F{FHR:03d} Forecast — 2 m Dewpoint (GFS)")
+    buf = wm.render_surface_dewpoint(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                     run_date, title)
+    if buf:
+        wm.save_map_buf(buf, os.path.join(
+            wm.OUTPUT_DIR,
+            f"eu_surfdew{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+
+
+def run_pwat():
+    """GFS total precipitable water over the Europe (analysis at FHR 0,
+    the forecast valid time otherwise), rendered with the CONUS PWAT styling
+    via the shared wm.render_pwat_chart."""
+    logging.info("Europe PWAT pipeline (GFS"
+                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+    valid = _stamp_date()
+    data = wm.fetch_gfs_pwat(EU_EXTENT, valid_dt=(valid if FHR > 0 else None),
+                             buffer=1.0)
+    if not data:
+        return
+    wm.render_pwat_chart(data['lon'], data['lat'], data['pwat'],
+                         _fx_title('GFS Analysis \u2014 Europe: Precipitable Water'),
+                         valid, f"eu_pwat{_fhr_tag()}",
+                         src_line='GFS 0.25\u00b0 column PWAT')
+
+
+COMMANDS = {
+    'wind300': run_wind300,
+    'wind200': run_wind200,
+    'wind500': run_wind500,
+    'temp500': run_temp500,
+    'temp700': run_temp700,
+    'temp850': run_temp850,
+    'vort500': run_vort500,
+    '500wv': run_500wv,
+    'rh925': run_rh925,
+    'rh850': run_rh850,
+    'rh700': run_rh700,
+    'rh500': run_rh500,
+    'rh300': run_rh300,
+    'fronto700': run_fronto700,
+    'wind850': run_wind850,
+    'dew850': run_dew850,
+    'mAdv850': run_mAdv850,
+    'tAdv850': run_tAdv850,
+    'divcon300': run_divcon300,
+    'mslp': run_mslp,
+    'surfrh': run_surfrh,
+    'surfdew': run_surfdew,
+    'sbcape': run_sbcape, 'mlcape': run_mlcape, 'mucape': run_mucape,
+    'ncape': run_ncape, 'dcape': run_dcape, 'cape3': run_cape3,
+    'tropo': run_tropo,
+    'muli': run_muli,
+    'scp': run_scp, 'scplm': run_scplm,
+    'sigtor': run_sigtor, 'sigtorf': run_sigtorf,
+    'mueshear': run_mueshear, 'mleshear': run_mleshear,
+    'sbshear': run_sbshear,
+    'pwat': run_pwat,
+    'thickness': run_thickness,
+}
+
+
+def main():
+    global FHR, VALID_DT
+    parser = argparse.ArgumentParser(description="FROSTBYTE Europe Map Generator")
+
+    # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--fhr', default='0', metavar='SPEC',
+                        help="forecast hour(s) 0-384 off the latest GFS run: "
+                             "'24', '0,24,48', or '0-120/24' (range step defaults "
+                             "to 6). 0 = analysis (default, original behaviour).")
+
+    common.add_argument('--animate', action='store_true',
+                        help="render the --fhr range as animation frames and "
+                             "emit the ANIM_* manifest for the GUI flip-player "
+                             "(also encodes an MP4 when ffmpeg is available)")
+    common.add_argument('--fps', default='8', metavar='N',
+                        help="animation playback rate (with --animate)")
+
+    sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
+    for name, help_text in [
+        ('mslp', 'Surface MSLP / temperature / dewpoint (GFS)'),
+        ('surfrh', 'Surface 2 m relative humidity (GFS)'),
+        ('surfdew', 'Surface 2 m dewpoint (GFS)'),
+        ('wind300', '300 hPa wind + jet axes'),
+        ('wind200', '200 hPa wind + jet axes'),
+        ('wind500', '500 hPa wind speed'),
+        ('temp500', '500 hPa temperature'),
+        ('temp700', '700 hPa temperature'),
+        ('temp850', '850 hPa temperature'),
+        ('500wv', '500mb vorticity over simulated WV'),
+        ('thickness', 'MSLP & 1000-500 hPa thickness'),
+        ('vort500', '500 hPa relative vorticity'),
+        ('rh925', '925 hPa relative humidity'),
+        ('rh850', '850 hPa relative humidity'),
+        ('rh700', '700 hPa relative humidity'),
+        ('rh500', '500 hPa relative humidity'),
+        ('rh300', '300 hPa relative humidity'),
+        ('fronto700', '700 hPa frontogenesis'),
+        ('wind850', '850 hPa wind speed'),
+        ('dew850', '850 hPa dewpoint'),
+        ('mAdv850', '850 hPa moisture advection'),
+        ('tAdv850', '850 hPa temperature advection'),
+        ('divcon300', '300 hPa divergence/convergence'),
+        ('sbcape', 'Surface-based CAPE & CIN (GFS)'),
+        ('mlcape', 'Mixed-layer CAPE & CIN (GFS 90-0 mb)'),
+        ('mucape', 'Most-unstable CAPE & CIN (GFS 255-0 mb)'),
+        ('ncape', 'Normalized CAPE (computed)'),
+        ('dcape', 'Downdraft CAPE (computed)'),
+        ('cape3', '0-3 km ML CAPE / 3CAPE (computed)'),
+        ('tropo', 'Tropospheric ducting — VHF/UHF radio propagation (computed)'),
+        ('muli', 'MU Lifted Index + 850/500 mb winds (computed)'),
+        ('scp', 'Supercell Composite, right-mover (computed)'),
+        ('scplm', 'Supercell Composite, left-mover (computed)'),
+        ('sigtor', 'Significant Tornado, effective layer (computed)'),
+        ('sigtorf', 'Significant Tornado, fixed layer (computed)'),
+        ('mueshear', 'MUCAPE + effective bulk shear barbs (computed)'),
+        ('mleshear', 'ML CAPE + effective bulk shear barbs (computed)'),
+        ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (computed)'),
+        ('pwat', 'Total precipitable water (GFS column)'),
+        ('all', 'Generate every product above'),
+    ]:
+        sub.add_parser(name, help=help_text, parents=[common])
+
+    args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    # Point the engine at Europe before any pipeline runs.
+    _apply_region_patches()
+
+    hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
+    if any(h > 0 for h in hours):
+        _resolve_run()   # one catalog read; every hour shares the same GFS cycle
+
+    def _dispatch():
+        if args.command == 'all':
+            for name, fn in COMMANDS.items():
+                try:
+                    fn()
+                except Exception as e:
+                    logging.error(f"'{name}' failed: {e}")
+        elif args.command in COMMANDS:
+            COMMANDS[args.command]()
+        else:
+            logging.error(f"Command '{args.command}' is invalid.")
+
+    animate = bool(getattr(args, 'animate', False))
+    try:
+        fps = max(1, int(getattr(args, 'fps', 8) or 8))
+    except (TypeError, ValueError):
+        fps = 8
+    frames_dir, frames = None, []
+    if animate:
+        if args.command == 'all':
+            logging.error("--animate needs a single product, not 'all'.")
+            return
+        if len(hours) < 2:
+            logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
+            return
+        frames_dir = os.path.join(
+            wm.OUTPUT_DIR, f"anim_eu_{args.command}_"
+            f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
+        os.makedirs(frames_dir, exist_ok=True)
+
+    for i, h in enumerate(hours):
+        FHR = h
+        VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        if len(hours) > 1:
+            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
+                  f"Rendering F{h:03d}...", flush=True)
+            print(f"\n===== F{h:03d}"
+                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
+                  + " =====", flush=True)
+        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
+        # Snapshot NAME + MTIME: product filenames are valid-time stamped and
+        # deterministic per cycle, so re-running the same cycle OVERWRITES
+        # them. A pure name-diff then sees "nothing new" and collects zero
+        # frames; the mtime comparison catches overwrites too.
+        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                   for fn in os.listdir(wm.OUTPUT_DIR)}
+                  if animate else None)
+        try:
+            _dispatch()
+        except Exception as e:
+            logging.error(f"F{h:03d} failed: {e}")
+            continue
+        if animate:
+            # Everything the product wrote this hour becomes the next frame(s):
+            # new names OR refreshed mtimes (overwritten repeats of a cycle).
+            def _is_new(fn):
+                if not fn.lower().endswith('.png'):
+                    return False
+                try:
+                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                except OSError:
+                    return False
+                return fn not in before or m > before[fn] + 0.5
+            new = sorted(fn for fn in os.listdir(wm.OUTPUT_DIR) if _is_new(fn))
+            for fn in new:
+                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+                shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                frames.append(dst)
+
+    if animate:
+        if len(frames) >= 2:
+            print("PROGRESS 0.95 Encoding animation...", flush=True)
+            _finish_animation(frames_dir, frames, fps)
+        else:
+            logging.error("Animation produced fewer than 2 frames; nothing to play.")
+
+
+if __name__ == "__main__":
+    main()

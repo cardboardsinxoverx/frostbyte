@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""
+sector_map.py -- COD-NEXLAB-style clickable sector map for FrostByte.
+
+A QGraphicsScene map picker modeled on College of DuPage's satellite/radar
+pages: a themed basemap with every sector drawn as a translucent box; hovering
+a box lights it up (name + bounds in the readout bar), left-click selects it,
+right-click lists every overlapping sector under the cursor (the SPC boxes
+stack heavily), wheel zooms, middle-drag pans.
+
+Sector geometry is NOT duplicated here: the lat/lon boxes are AST-extracted
+straight out of sat.py (CUSTOM_REGIONS / HEMISPHERE_REGIONS / WEST_HEMI_REGIONS
+/ HIMAWARI_SECTORS / COMPOSITE_SECTORS) and radar_mrms.py (REGIONS), so a
+sector edit there moves the clickable box here automatically. Only 'conus'
+(the native CMIPC scan, no crop box in sat.py) gets a nominal box.
+
+Basemaps are rendered once per (extent, palette) with cartopy into
+cache/sector_maps/ and reused; first open of a bird costs a few seconds,
+after that it's instant. matplotlib/cartopy import lazily -- the module
+itself only needs PyQt6 + stdlib, so the GUI can import it at startup.
+
+Standalone demo:
+    .venv-1/bin/python sector_map.py            # satellite picker (all birds)
+    .venv-1/bin/python sector_map.py radar      # MRMS radar picker
+    .venv-1/bin/python sector_map.py skewt      # Skew-T sounding-site picker
+"""
+
+import ast
+import hashlib
+import json
+import os
+import sys
+
+from PyQt6.QtCore import Qt, QRectF, QPointF, QObject, pyqtSignal
+from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QCursor,
+                        QPolygonF)
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
+    QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
+    QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QMenu,
+    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
+_PAL_VERSION = 3   # bump to invalidate cached basemaps after a palette change
+
+
+# ---------------------------------------------------------------------------
+# Palette -- FrostByte theme tokens with map-specific derived colors.
+# ---------------------------------------------------------------------------
+def _load_palette():
+    tokens = {}
+    try:
+        with open(os.path.join(HERE, "frostbyte_theme.json")) as f:
+            tokens = json.load(f).get("FrostByte", {})
+    except Exception:
+        pass
+    t = lambda k, d: tokens.get(k, d)
+    return {
+        "bg":        t("bg", "#14161C"),
+        "surface":   t("surface", "#1C1F28"),
+        "inset":     t("inset", "#0F1116"),
+        "text":      t("text", "#E6E9F0"),
+        "muted":     t("text_muted", "#9AA3B4"),
+        "cyan":      t("cyan", "#1FC4E8"),
+        "cyan_hi":   t("cyan_bright", "#41E4FF"),
+        "border":    t("border", "#2C3242"),
+        # basemap fills (slightly deeper than the GUI surfaces so cyan pops)
+        "m_ocean":   "#0C0E15",
+        "m_land":    "#262B38",
+        "m_coast":   "#56627C",
+        "m_border":  "#3D4557",
+        "m_state":   "#303747",
+        "m_grid":    "#20263346",   # RGBA hex (matplotlib accepts #RRGGBBAA)
+        # live/dynamic sectors (mesoscale floaters) — warm, to stand apart
+        # from the cyan fixed sectors and read as "this one moves".
+        "amber":     t("warning", "#E7B34D"),
+        "amber_hi":  "#FFD27A",
+    }
+
+
+PAL = _load_palette()
+
+
+# ---------------------------------------------------------------------------
+# Sector geometry -- AST-extracted from sat.py / radar_mrms.py so the boxes
+# can never drift from what the render scripts actually crop.
+# ---------------------------------------------------------------------------
+def _literal_assigns(path, wanted):
+    """Return {name: literal_value} for top-level `NAME = <literal>` assigns."""
+    with open(path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=path)
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                name = getattr(tgt, "id", None) or getattr(tgt, "attr", None)
+                if name in wanted and name not in out:
+                    try:
+                        out[name] = ast.literal_eval(node.value)
+                    except (ValueError, SyntaxError):
+                        pass
+    return out
+
+
+def load_sat_extents():
+    """{region_key: [lon0, lon1, lat0, lat1]} for every geographic sat sector."""
+    got = _literal_assigns(os.path.join(HERE, "sat.py"),
+                           {"CUSTOM_REGIONS", "HEMISPHERE_REGIONS",
+                            "WEST_HEMI_REGIONS", "EAST_HEMI_REGIONS",
+                            "HIMAWARI_SECTORS", "COMPOSITE_SECTORS"})
+    ext = {}
+    for name in ("CUSTOM_REGIONS", "HEMISPHERE_REGIONS", "WEST_HEMI_REGIONS",
+                 "EAST_HEMI_REGIONS", "HIMAWARI_SECTORS"):
+        ext.update(got.get(name, {}))
+    for key, cfg in got.get("COMPOSITE_SECTORS", {}).items():
+        if isinstance(cfg, dict) and "extent" in cfg:
+            ext[key] = cfg["extent"]
+    # SLIDER twins share the raw Himawari sector boxes (hs_ prefix, see sat.py)
+    for key, box in list(ext.items()):
+        if key.startswith("himawari_"):
+            ext["hs_" + key] = box
+    # GOES-East CONUS is the native CMIPC scan (no crop box in sat.py); nominal
+    # lower-48 frame for the picker only.
+    ext.setdefault("conus", [-127.0, -65.0, 22.5, 51.5])
+    return ext
+
+
+def load_radar_regions():
+    """{key: (lon0, lon1, lat0, lat1, domain)} straight from radar_mrms.py."""
+    got = _literal_assigns(os.path.join(HERE, "radar_mrms.py"), {"REGIONS"})
+    return got.get("REGIONS", {})
+
+
+def load_fcst_domains():
+    """Extents for the Forecast Models card's region combo (CONUS/ATL/EU/
+    WPAC/AU/MIDEAST), read from each adapter script's own module constant."""
+    def one(fname, name):
+        got = _literal_assigns(os.path.join(HERE, fname), {name})
+        return got.get(name)
+    domains = {
+        "CONUS":   ("CONUS (all models)", one("weather_maps.py", "EXTENT")),
+        "ATL":     ("Atlantic", one("atl_weather_maps.py", "ATL_EXTENT")),
+        "EU":      ("Europe", one("eu_weather_maps.py", "EU_EXTENT")),
+        "WPAC":    ("W. Pacific", one("weather_maps_wpac.py", "WPAC_EXTENT")),
+        "MIDEAST": ("Middle East", one("mideast_weather_maps.py", "ME_EXTENT")),
+        "AU":      ("Australia / NZ",
+                    load_au_domains().get("AU", ("", None))[1]),
+    }
+    return {k: v for k, v in domains.items() if v[1]}
+
+
+def load_au_domains():
+    """{code: (name, extent)} from au_weather_maps.py DOMAINS."""
+    got = _literal_assigns(os.path.join(HERE, "au_weather_maps.py"), {"DOMAINS"})
+    return {code: (cfg.get("name", code), cfg.get("extent"))
+            for code, cfg in got.get("DOMAINS", {}).items()
+            if isinstance(cfg, dict) and cfg.get("extent")}
+
+
+def load_ant_domains():
+    """{code: (name, extent)} from antarctica_weather_maps.py DOMAINS."""
+    got = _literal_assigns(os.path.join(HERE, "antarctica_weather_maps.py"),
+                           {"DOMAINS"})
+    return {code: (cfg.get("name", code), cfg.get("extent"))
+            for code, cfg in got.get("DOMAINS", {}).items()
+            if isinstance(cfg, dict) and cfg.get("extent")}
+
+
+def build_conus_sector_boxes(sector_labels):
+    """Boxes for a CONUS + SPC-sector picker. `sector_labels` is the GUI's
+    {combo label: weather_maps --sector key or None-for-CONUS} dict; extents
+    come from radar_mrms.py REGIONS (same boxes as SPC_SECTORS by design)."""
+    radar = load_radar_regions()
+    conus = list(radar.get("conus", (-125, -66.5, 20, 50, ""))[:4])
+    boxes = {}
+    for label, key in sector_labels.items():
+        if key is None:
+            boxes[label] = (label, conus)
+        elif key in radar:
+            boxes[label] = (label, list(radar[key][:4]))
+    return boxes
+
+
+def load_skewt_stations():
+    """Sounding sites from skewt.py: {code: (lat, lon, city, icao)}. The GUI's
+    Skew-T card takes the bare code (its ICAO entry strips a leading K)."""
+    got = _literal_assigns(os.path.join(HERE, "skewt.py"),
+                           {"STATIONS", "NWS_STATIONS", "ICAO_LOCATIONS"})
+    coords = got.get("STATIONS", {})
+    icaos = got.get("NWS_STATIONS", {})
+    cities = got.get("ICAO_LOCATIONS", {})
+    out = {}
+    for code, (lat, lon) in coords.items():
+        icao = icaos.get(code, code)
+        out[code] = (lat, lon, cities.get(icao, icao), icao)
+    return out
+
+
+def load_gui_satellites():
+    """The GUI's SATELLITES {bird: {'pos':…, 'sectors': {label: key}}} dict,
+    for the standalone demo (the GUI passes its own live dict). The 'prods'
+    values in that dict are variable references, so literal_eval the outer
+    dict per-field and keep only the literal 'pos'/'sectors' entries."""
+    path = os.path.join(HERE, "frostbyte_gui.py")
+    with open(path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=path)
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign)
+                and any(getattr(t, "attr", None) == "SATELLITES"
+                        for t in node.targets)
+                and isinstance(node.value, ast.Dict)):
+            continue
+        sats = {}
+        for k_node, v_node in zip(node.value.keys, node.value.values):
+            if not (isinstance(k_node, ast.Constant) and isinstance(v_node, ast.Dict)):
+                continue
+            entry = {}
+            for fk, fv in zip(v_node.keys, v_node.values):
+                if isinstance(fk, ast.Constant) and fk.value in ("pos", "sectors"):
+                    try:
+                        entry[fk.value] = ast.literal_eval(fv)
+                    except (ValueError, SyntaxError):
+                        pass
+            if "sectors" in entry:
+                sats[k_node.value] = entry
+        return sats
+    return {}
+
+
+# Sectors with no fixed geography (storm/meso floaters) or that render the
+# whole disk -- offered as buttons beside the map instead of boxes on it.
+_NON_GEO = {"goes_east_fd", "west_fulldisk", "hs_fulldisk", "himawari_raw",
+            "eumetsat_fd", "iodc_fd", "africa", "iodc", "eatlantic",
+            "tcweb_floater"}
+
+
+def _is_side_sector(key):
+    return (key in _NON_GEO or "floater" in key or "meso" in key
+            or "hemisphere" in key or key.endswith(("_nh", "_sh")))
+
+
+# ---------------------------------------------------------------------------
+# Basemap rendering (lazy cartopy) + cache
+# ---------------------------------------------------------------------------
+def _basemap_path(extent, ppd):
+    tag = hashlib.md5(
+        f"v{_PAL_VERSION}|{[round(v, 3) for v in extent]}|{round(ppd, 2)}"
+        .encode()).hexdigest()[:12]
+    return os.path.join(CACHE_DIR, f"bm_{tag}.png")
+
+
+def _render_basemap(png_path, extent, ppd):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+
+    lon0, lon1, lat0, lat1 = extent
+    dpi = 100
+    fig = plt.figure(figsize=((lon1 - lon0) * ppd / dpi,
+                              (lat1 - lat0) * ppd / dpi), dpi=dpi)
+    fig.patch.set_facecolor(PAL["m_ocean"])
+    # add_axes([0,0,1,1]) + figsize matched to the extent aspect = the saved
+    # PNG maps linearly px<->degrees with zero margins (the scene transform
+    # relies on this exactness).
+    ax = fig.add_axes([0, 0, 1, 1],
+                      projection=ccrs.PlateCarree(central_longitude=(lon0 + lon1) / 2))
+    ax.set_extent(extent, crs=ccrs.PlateCarree())
+    ax.set_facecolor(PAL["m_ocean"])
+    ax.axis("off")
+
+    scale = "10m" if (lon1 - lon0) < 20 else "50m"
+    ax.add_feature(cfeature.LAND.with_scale(scale),
+                   facecolor=PAL["m_land"], edgecolor="none", zorder=1)
+    ax.add_feature(cfeature.LAKES.with_scale(scale), facecolor=PAL["m_ocean"],
+                   edgecolor=PAL["m_coast"], linewidth=0.3, zorder=2)
+    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
+                   edgecolor=PAL["m_coast"], linewidth=0.6, zorder=3)
+    ax.add_feature(cfeature.BORDERS.with_scale(scale),
+                   edgecolor=PAL["m_border"], linewidth=0.45, zorder=3)
+    try:
+        ax.add_feature(cfeature.STATES.with_scale(scale),
+                       edgecolor=PAL["m_state"], linewidth=0.3, zorder=3)
+    except Exception:
+        pass   # states shapefile unavailable at this scale -- cosmetic only
+    ax.gridlines(draw_labels=False, xlocs=range(-180, 181, 10),
+                 ylocs=range(-90, 91, 10), color=PAL["m_grid"],
+                 linewidth=0.35, linestyle=(0, (2, 4)), zorder=4)
+
+    os.makedirs(os.path.dirname(png_path), exist_ok=True)
+    fig.savefig(png_path, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+
+def basemap_pixmap(extent, ppd):
+    path = _basemap_path(extent, ppd)
+    if not os.path.exists(path):
+        _render_basemap(path, extent, ppd)
+    return QPixmap(path)
+
+
+# ---------------------------------------------------------------------------
+# Scene items
+# ---------------------------------------------------------------------------
+class SectorBoxItem(QGraphicsRectItem):
+    """One clickable/hoverable sector box. Smaller boxes ride higher zValues so
+    the topmost hover target is always the tightest sector under the cursor
+    (COD behavior); right-click reaches the buried larger ones."""
+
+    def __init__(self, key, label, extent, rect, owner, dashed=False):
+        super().__init__(rect)
+        self.key, self.label, self.extent, self.owner = key, label, extent, owner
+        area = max(1e-6, (extent[1] - extent[0]) * (extent[3] - extent[2]))
+        self.setZValue(1e6 / area)
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{label}\n{fmt_extent(extent)}")
+        p = QColor(PAL["cyan"]); p.setAlpha(185)
+        self._pen_idle = QPen(p)
+        self._pen_idle.setWidthF(1.2)
+        self._pen_idle.setCosmetic(True)
+        if dashed:   # sub-sector / derived boxes read differently from official ones
+            self._pen_idle.setStyle(Qt.PenStyle.DashLine)
+        self._pen_hot = QPen(QColor(PAL["cyan_hi"]))
+        self._pen_hot.setWidthF(2.6)
+        self._pen_hot.setCosmetic(True)
+        c = QColor(PAL["cyan"]); c.setAlpha(11)
+        self._brush_idle = QBrush(c)
+        h = QColor(PAL["cyan_hi"]); h.setAlpha(70)
+        self._brush_hot = QBrush(h)
+        self.set_hot(False)
+
+    def set_hot(self, hot):
+        self.setPen(self._pen_hot if hot else self._pen_idle)
+        self.setBrush(self._brush_hot if hot else self._brush_idle)
+
+    def hoverEnterEvent(self, ev):
+        self.set_hot(True)
+        self.owner.on_hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self.set_hot(False)
+        self.owner.on_hover(None)
+        super().hoverLeaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner.on_pick(self.key, self.label)
+        else:
+            super().mousePressEvent(ev)
+
+    def readout_text(self):
+        return f"{self.label}   —   {fmt_extent(self.extent)}"
+
+
+class StationDotItem(QGraphicsEllipseItem):
+    """A point site (sounding station): constant-size dot + code tag that
+    don't scale with zoom, hover ring, click to pick."""
+
+    R = 4.0
+
+    def __init__(self, code, city, icao, lat, lon, pos, owner):
+        super().__init__(-self.R, -self.R, 2 * self.R, 2 * self.R)
+        self.key, self.label, self.owner = code, code, owner
+        self.city, self.icao, self.lat, self.lon = city, icao, lat, lon
+        self.setPos(pos)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.setZValue(5e6)                      # above every sector box
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{code} — {city} ({icao})")
+        p = QColor(PAL["cyan"]); p.setAlpha(220)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.2)
+        self._pen_hot = QPen(QColor(PAL["cyan_hi"])); self._pen_hot.setWidthF(2.2)
+        c = QColor(PAL["cyan"]); c.setAlpha(110)
+        self._brush_idle = QBrush(c)
+        self._brush_hot = QBrush(QColor(PAL["cyan_hi"]))
+        self._tag = QGraphicsSimpleTextItem(code, self)
+        f = QFont(); f.setPointSizeF(7.5); self._tag.setFont(f)
+        self._tag.setPos(self.R + 2, -self.R - 3)
+        self.set_hot(False)
+
+    def set_hot(self, hot):
+        self.setPen(self._pen_hot if hot else self._pen_idle)
+        self.setBrush(self._brush_hot if hot else self._brush_idle)
+        self._tag.setBrush(QBrush(QColor(
+            PAL["cyan_hi"] if hot else PAL["muted"])))
+
+    def hoverEnterEvent(self, ev):
+        self.set_hot(True)
+        self.owner.on_hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self.set_hot(False)
+        self.owner.on_hover(None)
+        super().hoverLeaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner.on_pick(self.key, self.label)
+        else:
+            super().mousePressEvent(ev)
+
+    def readout_text(self):
+        ns = "S" if self.lat < 0 else "N"
+        ew = "W" if self.lon < 0 else "E"
+        return (f"{self.key} — {self.city} ({self.icao})   ·   "
+                f"{abs(self.lat):.2f}°{ns} {abs(self.lon):.2f}°{ew}")
+
+
+class MesoFootprintItem(QGraphicsPolygonItem):
+    """Live mesoscale-floater footprint: the actual (tilted, off-nadir) meso
+    scan box drawn from its true corner lon/lats. Amber + dashed so it reads as
+    a moving target next to the fixed cyan sectors. Click picks the sector."""
+
+    def __init__(self, key, label, center, valid, poly_pts, owner):
+        super().__init__(QPolygonF(poly_pts))
+        self.key, self.label, self.owner = key, label, owner
+        self.center, self.valid = center, valid
+        self.setZValue(4e6)          # above sector boxes, below station dots
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        clat, clon = center
+        self.setToolTip(f"{label} (live)\ncenter {abs(clat):.1f}°"
+                        f"{'S' if clat < 0 else 'N'} {abs(clon):.1f}°"
+                        f"{'W' if clon < 0 else 'E'}  ·  valid {valid}")
+        p = QColor(PAL["amber"]); p.setAlpha(230)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.8)
+        self._pen_idle.setCosmetic(True)
+        self._pen_idle.setStyle(Qt.PenStyle.DashLine)
+        self._pen_hot = QPen(QColor(PAL["amber_hi"])); self._pen_hot.setWidthF(2.8)
+        self._pen_hot.setCosmetic(True)
+        c = QColor(PAL["amber"]); c.setAlpha(45)
+        self._brush_idle = QBrush(c)
+        h = QColor(PAL["amber_hi"]); h.setAlpha(90)
+        self._brush_hot = QBrush(h)
+        # constant-size tag at the footprint's first corner
+        self._tag = QGraphicsSimpleTextItem(
+            f"{'M1' if key.endswith('1') else 'M2'} · {valid}", self)
+        self._tag.setFlag(
+            QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        f = QFont(); f.setPointSizeF(8.0); f.setBold(True); self._tag.setFont(f)
+        self._tag.setPos(poly_pts[3])       # NW corner
+        self.set_hot(False)
+
+    def set_hot(self, hot):
+        self.setPen(self._pen_hot if hot else self._pen_idle)
+        self.setBrush(self._brush_hot if hot else self._brush_idle)
+        self._tag.setBrush(QBrush(QColor(
+            PAL["amber_hi"] if hot else PAL["amber"])))
+
+    def hoverEnterEvent(self, ev):
+        self.set_hot(True); self.owner.on_hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self.set_hot(False); self.owner.on_hover(None)
+        super().hoverLeaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner.on_pick(self.key, self.label)
+        else:
+            super().mousePressEvent(ev)
+
+    def readout_text(self):
+        clat, clon = self.center
+        return (f"{self.label} (live)   —   center {abs(clat):.2f}°"
+                f"{'S' if clat < 0 else 'N'} {abs(clon):.2f}°"
+                f"{'W' if clon < 0 else 'E'}   ·   valid {self.valid}")
+
+
+class _MesoSignals(QObject):
+    """Carries the off-thread live-meso fetch result back to the GUI thread."""
+    ready = pyqtSignal(str, object)
+
+
+def fmt_extent(e):
+    def lon(v): return f"{abs(v):g}°{'W' if v < 0 else 'E'}"
+    def lat(v): return f"{abs(v):g}°{'S' if v < 0 else 'N'}"
+    return f"{lon(e[0])}–{lon(e[1])}, {lat(e[2])}–{lat(e[3])}"
+
+
+class MapPanel:
+    """One basemap pixmap + its sector boxes placed in the shared scene.
+    Owns the linear lon/lat -> scene-pixel transform for its extent."""
+
+    def __init__(self, scene, owner, extent, boxes, ppd, origin=(0.0, 0.0),
+                 title=None):
+        self.extent, self.ppd = extent, ppd
+        self.x0, self.y0 = origin
+        pm = basemap_pixmap(extent, ppd)
+        self.pix = scene.addPixmap(pm)
+        self.pix.setPos(self.x0, self.y0)
+        self.pix.setZValue(-1e9)
+        frame = QGraphicsRectItem(QRectF(self.x0, self.y0,
+                                         pm.width(), pm.height()))
+        fpen = QPen(QColor(PAL["border"])); fpen.setCosmetic(True)
+        frame.setPen(fpen)
+        frame.setZValue(-1e8)
+        scene.addItem(frame)
+        self.width, self.height = pm.width(), pm.height()
+        if title:
+            t = QGraphicsSimpleTextItem(title)
+            t.setBrush(QBrush(QColor(PAL["muted"])))
+            f = QFont(); f.setPointSizeF(9); t.setFont(f)
+            t.setPos(self.x0 + 4, self.y0 + self.height + 4)
+            scene.addItem(t)
+        for key, (label, box) in boxes.items():
+            scene.addItem(SectorBoxItem(key, label, box,
+                                        self.rect_for(box), owner))
+
+    def rect_for(self, e):
+        lon0, lon1, lat0, lat1 = self.extent
+        x = self.x0 + (e[0] - lon0) * self.ppd
+        y = self.y0 + (lat1 - e[3]) * self.ppd
+        return QRectF(x, y, (e[1] - e[0]) * self.ppd, (e[3] - e[2]) * self.ppd)
+
+    def pos_for(self, lon, lat):
+        return QPointF(self.x0 + (lon - self.extent[0]) * self.ppd,
+                       self.y0 + (self.extent[3] - lat) * self.ppd)
+
+
+class SectorMapView(QGraphicsView):
+    """Fit-to-window view with wheel zoom, middle-drag pan, and a right-click
+    menu listing every sector box under the cursor (smallest first)."""
+
+    def __init__(self, scene, owner):
+        super().__init__(scene)
+        self.owner = owner
+        self._panning = False
+        self._pan_last = QPointF()
+        self._fitted = False
+        self._rubber = None          # shift-drag box (custom extents)
+        self._rubber_a = QPointF()
+        self.setRenderHints(self.renderHints())
+        self.setBackgroundBrush(QBrush(QColor(PAL["inset"])))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setTransformationAnchor(
+            QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+
+    def fit_all(self):
+        r = self.scene().itemsBoundingRect().adjusted(-8, -8, 8, 8)
+        self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
+        self._fitted = True
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.fit_all()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._fitted:
+            self.fit_all()
+
+    def wheelEvent(self, ev):
+        self._fitted = False
+        s = 1.18 if ev.angleDelta().y() > 0 else 1 / 1.18
+        self.scale(s, s)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.MiddleButton:
+            self._panning = True
+            self._pan_last = ev.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if (ev.button() == Qt.MouseButton.LeftButton
+                and ev.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                and getattr(self.owner, "allow_custom_drag", False)):
+            self._rubber_a = self.mapToScene(ev.pos())
+            self._rubber = QGraphicsRectItem(QRectF(self._rubber_a, self._rubber_a))
+            pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.2)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            self._rubber.setPen(pen)
+            fill = QColor(PAL["cyan_hi"]); fill.setAlpha(45)
+            self._rubber.setBrush(QBrush(fill))
+            self._rubber.setZValue(1e12)
+            self.scene().addItem(self._rubber)
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._rubber is not None:
+            r = QRectF(self._rubber_a, self.mapToScene(ev.pos())).normalized()
+            self._rubber.setRect(r)
+            self.owner.on_drag_preview(r)
+            return
+        if self._panning:
+            d = ev.position() - self._pan_last
+            self._pan_last = ev.position()
+            self._fitted = False
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value() - int(d.x()))
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value() - int(d.y()))
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._rubber is not None and ev.button() == Qt.MouseButton.LeftButton:
+            rect = self._rubber.rect().normalized()
+            self.scene().removeItem(self._rubber)
+            self._rubber = None
+            self.owner.on_drag_rect(rect)
+            return
+        if ev.button() == Qt.MouseButton.MiddleButton and self._panning:
+            self._panning = False
+            self.unsetCursor()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def contextMenuEvent(self, ev):
+        pos = self.mapToScene(ev.pos())
+        hits = [it for it in self.scene().items(pos)
+                if isinstance(it, SectorBoxItem)]
+        if not hits:
+            return
+        hits.sort(key=lambda it: -it.zValue())    # smallest area first
+        menu = QMenu(self)
+        for it in hits:
+            menu.addAction(it.label,
+                           lambda k=it.key, l=it.label: self.owner.on_pick(k, l))
+        menu.exec(ev.globalPos())
+
+
+# ---------------------------------------------------------------------------
+# Dialog core
+# ---------------------------------------------------------------------------
+_HINT = ("Hover a sector to light it up · click to select · right-click for "
+         "overlapping sectors · wheel zooms, middle-drag pans")
+
+
+class _BaseMapDialog(QDialog):
+    """Shared chrome: readout bar, graphics view, side-sector column,
+    generate-now checkbox. Subclasses fill the scene via _rebuild()."""
+
+    def __init__(self, parent=None, title="Select sector"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.picked_key = None
+        self.picked_label = None
+        self.picked_extent = None     # set only by custom picks (quadrants/drawn)
+        self.allow_custom_drag = False
+        self._hint = _HINT
+        self.resize(1180, 820)
+        # Own background always (the GUI stylesheet doesn't cover QDialog);
+        # standalone demo additionally needs basic widget chrome.
+        base_css = f"QDialog {{ background:{PAL['bg']}; }}"
+        if parent is None:
+            base_css += (
+                f"QLabel {{ color:{PAL['text']}; }}"
+                f"QComboBox, QPushButton {{ background:{PAL['surface']}; "
+                f"color:{PAL['text']}; border:1px solid {PAL['border']}; "
+                f"border-radius:6px; padding:4px 10px; }}"
+                f"QPushButton:hover {{ border-color:{PAL['cyan']}; }}"
+                f"QCheckBox {{ color:{PAL['text']}; }}")
+        self.setStyleSheet(base_css)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(6)
+
+        self.top_row = QHBoxLayout()
+        outer.addLayout(self.top_row)
+
+        self.readout = QLabel(_HINT)
+        self.readout.setStyleSheet(
+            f"color:{PAL['cyan_hi']}; font-weight:bold; font-size:13px;")
+        self.readout.setMinimumHeight(22)
+        outer.addWidget(self.readout)
+
+        mid = QHBoxLayout()
+        mid.setSpacing(8)
+        outer.addLayout(mid, stretch=1)
+
+        self.scene = QGraphicsScene(self)
+        self.view = SectorMapView(self.scene, self)
+        self.view.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Expanding)
+        mid.addWidget(self.view, stretch=1)
+
+        # Side column: whole-disk / floating sectors (no fixed geography).
+        self.side_box = QVBoxLayout()
+        self.side_box.setSpacing(4)
+        side_wrap = QWidget()
+        side_wrap.setLayout(self.side_box)
+        self.side_scroll = QScrollArea()
+        self.side_scroll.setWidget(side_wrap)
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFixedWidth(230)
+        self.side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.side_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # keep the column on the dialog's dark background (the default
+        # QScrollArea/viewport paint an opaque light base otherwise)
+        self.side_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }")
+        mid.addWidget(self.side_scroll)
+
+        bottom = QHBoxLayout()
+        self.generate_chk = QCheckBox("Generate immediately on pick")
+        self.generate_chk.setChecked(True)
+        bottom.addWidget(self.generate_chk)
+        bottom.addStretch(1)
+        fit_b = QPushButton("⤢ Fit")
+        fit_b.clicked.connect(self.view.fit_all)
+        bottom.addWidget(fit_b)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        bottom.addWidget(cancel)
+        outer.addLayout(bottom)
+
+    @property
+    def generate_now(self):
+        return self.generate_chk.isChecked()
+
+    # -- callbacks from scene items -------------------------------------
+    def on_hover(self, item):
+        self.readout.setText(self._hint if item is None else item.readout_text())
+
+    def on_pick(self, key, label):
+        self.picked_key, self.picked_label = key, label
+        self.accept()
+
+    def on_pick_custom(self, extent, label):
+        self.picked_extent = [round(v, 2) for v in extent]
+        self.picked_key, self.picked_label = "__custom__", label
+        self.accept()
+
+    # shift-drag hooks (active only when allow_custom_drag is set)
+    def on_drag_preview(self, scene_rect):
+        pass
+
+    def on_drag_rect(self, scene_rect):
+        pass
+
+    # -- helpers ----------------------------------------------------------
+    def _clear_side(self):
+        while self.side_box.count():
+            w = self.side_box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+
+    def _add_side_header(self, text):
+        h = QLabel(text)
+        h.setStyleSheet(f"color:{PAL['muted']}; font-weight:bold; "
+                        f"font-size:11px; margin-top:4px;")
+        self.side_box.addWidget(h)
+
+    def _add_side_button(self, key, label):
+        b = QPushButton(label)
+        b.setStyleSheet("text-align:left; padding:4px 8px;")
+        b.setToolTip(label)
+        b._full_label = label
+        fm = b.fontMetrics()
+        b.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 186))
+        b.clicked.connect(lambda _c, k=key, l=label: self.on_pick(k, l))
+        self.side_box.addWidget(b)
+        if not hasattr(self, "_side_buttons"):
+            self._side_buttons = {}
+        self._side_buttons[key] = b
+        return b
+
+    @staticmethod
+    def _auto_extent(boxes, pad=2.5):
+        lons = [b[0] for _, b in boxes.values()] + [b[1] for _, b in boxes.values()]
+        lats = [b[2] for _, b in boxes.values()] + [b[3] for _, b in boxes.values()]
+        return [min(lons) - pad, max(lons) + pad,
+                max(-85.0, min(lats) - pad), min(85.0, max(lats) + pad)]
+
+
+# ---------------------------------------------------------------------------
+# Satellite picker
+# ---------------------------------------------------------------------------
+class SatSectorMapDialog(_BaseMapDialog):
+    """Pick (bird, sector) on a map. `satellites` is the GUI's SATELLITES dict
+    ({bird: {'pos':…, 'sectors': {label: key}}}); picked_bird/picked_label
+    match the Bird/Sector combo texts so the GUI can setCurrentText() them."""
+
+    def __init__(self, parent=None, satellites=None, current_bird=None):
+        super().__init__(parent, "Select satellite sector on map")
+        self.satellites = satellites or load_gui_satellites()
+        self.extents = load_sat_extents()
+        self.picked_bird = None
+
+        self.top_row.addWidget(QLabel("Bird"))
+        self.bird_combo = QComboBox()
+        self.bird_combo.addItems(list(self.satellites.keys()))
+        if current_bird in self.satellites:
+            self.bird_combo.setCurrentText(current_bird)
+        self.bird_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.top_row.addWidget(self.bird_combo)
+        self.pos_lbl = QLabel("")
+        self.pos_lbl.setStyleSheet(f"color:{PAL['muted']};")
+        self.top_row.addWidget(self.pos_lbl)
+        self.top_row.addStretch(1)
+        self._alive = True
+        self._meso_sig = _MesoSignals()
+        self._meso_sig.ready.connect(self._on_meso_ready)
+        self._meso_token = 0          # bumped per rebuild to drop stale fetches
+        self._geo_panel = None
+        self._rebuild()
+
+    def on_pick(self, key, label):
+        self.picked_bird = self.bird_combo.currentText()
+        super().on_pick(key, label)
+
+    def closeEvent(self, ev):
+        self._alive = False
+        super().closeEvent(ev)
+
+    def _rebuild(self):
+        bird = self.bird_combo.currentText()
+        info = self.satellites.get(bird, {})
+        self.pos_lbl.setText(f"⌖ {info.get('pos', '')}")
+        self.scene.clear()
+        self._clear_side()
+        self._side_buttons = {}
+        self._geo_panel = None
+        self._meso_token += 1
+
+        geo, side = {}, []
+        for label, key in info.get("sectors", {}).items():
+            box = self.extents.get(key)
+            if box is not None and not _is_side_sector(key):
+                geo[key] = (label, box)
+            else:
+                side.append((key, label))
+
+        if geo:
+            extent = self._auto_extent(geo)
+            ppd = max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
+            self._geo_panel = MapPanel(self.scene, self, extent, geo, ppd)
+        else:
+            note = QGraphicsSimpleTextItem(
+                "No fixed-geography sectors for this bird —\n"
+                "pick from the list on the right.")
+            note.setBrush(QBrush(QColor(PAL["muted"])))
+            f = QFont(); f.setPointSizeF(12); note.setFont(f)
+            self.scene.addItem(note)
+
+        # Which meso floaters does this bird carry? (east_meso1/2 or west_meso1/2)
+        self._meso_labels = {key: label
+                             for label, key in info.get("sectors", {}).items()
+                             if "meso" in key and self.extents.get(key) is None}
+
+        if side:
+            self._add_side_header("FULL DISK / FLOATERS")
+            for key, label in side:
+                self._add_side_button(key, label)
+        self.side_scroll.setVisible(bool(side))
+        self.side_box.addStretch(1)
+        self.view.fit_all()
+
+        if self._meso_labels and self._geo_panel is not None:
+            self._start_meso_fetch(bird)
+
+    # -- live mesoscale-floater positions (fetched off-thread from S3) -----
+    def _start_meso_fetch(self, bird):
+        side = "east" if "east" in bird.lower() else \
+               "west" if "west" in bird.lower() else None
+        if side is None:
+            return
+        for key, btn in self._side_buttons.items():
+            if "meso" in key:
+                btn.setText(btn._full_label + "  · locating…")
+        token = self._meso_token
+        import threading
+
+        def _work():
+            try:
+                import sat
+                data = sat.live_meso_sectors(side)
+            except Exception as e:          # network/S3/import failure -> silent
+                data = {"_error": str(e)}
+            if self._alive:
+                self._meso_sig.ready.emit(f"{bird}\x00{token}", data)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_meso_ready(self, tagged, data):
+        if not self._alive:
+            return
+        bird, _, tok = tagged.partition("\x00")
+        if int(tok) != self._meso_token or self._geo_panel is None:
+            return                          # a newer rebuild superseded this
+        panel = self._geo_panel
+        pe = panel.extent
+        drew = False
+        for mkey in ("meso1", "meso2"):
+            region = f"{'east' if 'east' in bird.lower() else 'west'}_{mkey}"
+            label = self._meso_labels.get(region)
+            btn = self._side_buttons.get(region)
+            info = (data or {}).get(mkey)
+            if not info or not info.get("available"):
+                # Still selectable — sat.py will grab whatever the latest meso
+                # frame is; we just can't preview a box that isn't scanning now.
+                if btn is not None:
+                    btn.setText(btn._full_label + "  · (not running now)")
+                continue
+            clat, clon = info["center"]
+            valid = info.get("valid", "")
+            if btn is not None:
+                ns = "S" if clat < 0 else "N"; ew = "W" if clon < 0 else "E"
+                btn.setText(f"{btn._full_label} · {abs(clat):.1f}{ns} "
+                            f"{abs(clon):.1f}{ew} ({valid})")
+            # draw the true footprint when it falls on the visible basemap
+            corners = info.get("corners") or []
+            in_view = (pe[0] - 1 <= clon <= pe[1] + 1
+                       and pe[2] - 1 <= clat <= pe[3] + 1)
+            if label and in_view and len(corners) == 4:
+                pts = [panel.pos_for(lo, la) for lo, la in corners]
+                self.scene.addItem(
+                    MesoFootprintItem(region, label, (clat, clon),
+                                      valid, pts, self))
+                drew = True
+        # A footprint can reach past the basemap edge (off-nadir mesos tilt into
+        # Canada); refit so it's fully visible — but only if the user hasn't
+        # already zoomed/panned during the fetch.
+        if drew and getattr(self.view, "_fitted", False):
+            self.view.fit_all()
+
+
+# ---------------------------------------------------------------------------
+# Radar (MRMS) picker
+# ---------------------------------------------------------------------------
+_RADAR_LABELS = {
+    "conus": "CONUS", "chase": "Chase Alley (C. Plains)",
+    "nw": "Pacific Northwest", "sw": "Southwest", "gb": "Great Basin",
+    "nplains": "Northern Plains", "cplains": "Central Plains",
+    "splains": "Southern Plains", "mw": "Midwest", "gl": "Great Lakes",
+    "ne": "Northeast", "ec": "East Central", "se": "Southeast",
+    "alaska": "Alaska", "hawaii": "Hawaii", "pr": "Puerto Rico / USVI",
+    "guam": "Guam / Marianas",
+}
+
+
+class RadarMapDialog(_BaseMapDialog):
+    """Pick an MRMS region: CONUS map with the SPC sector boxes + chase alley,
+    and the OCONUS domains (Alaska/Hawaii/PR/Guam) as COD-style insets below.
+    picked_key is the radar_mrms.py region key (== the GUI combo text) — OR,
+    for the quadrant sub-sectors and shift-drawn boxes, picked_key is
+    '__custom__' and picked_extent carries the box (radar_mrms.py --extent)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select radar region on map")
+        self.allow_custom_drag = True
+        self._hint = ("Hover a sector · click to select · right-click for "
+                      "overlapping sectors · SHIFT-drag draws a custom box · "
+                      "wheel zooms, middle-drag pans")
+        self.readout.setText(self._hint)
+        regions = load_radar_regions()
+        self.top_row.addWidget(QLabel("NOAA MRMS mosaics — CONUS + OCONUS domains"))
+        self.quad_chk = QCheckBox("SPC quadrant sub-sectors")
+        self.quad_chk.setToolTip("Split each SPC sector into 4 overlapping "
+                                 "quarter boxes (dashed) for localized views")
+        self.quad_chk.toggled.connect(self._toggle_quads)
+        self.top_row.addWidget(self.quad_chk)
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+        self._quad_items, self._quads = [], {}
+
+        conus_boxes, insets = {}, []
+        for key, spec in regions.items():
+            *box, domain = spec
+            label = _RADAR_LABELS.get(key, key)
+            if domain:                          # OCONUS -> its own inset panel
+                insets.append((key, label, list(box)))
+            elif key == "conus":                # the main panel frame itself
+                self._conus_extent = list(box)
+            else:
+                conus_boxes[key] = (label, list(box))
+
+        extent = [self._conus_extent[0] - 2, self._conus_extent[1] + 2,
+                  self._conus_extent[2] - 2, self._conus_extent[3] + 2]
+        # CONUS itself is a pickable box too (the full mosaic).
+        conus_boxes["conus"] = ("CONUS", self._conus_extent)
+        # SPC parents feed the quadrant toggle (not chase/conus).
+        self._spc_boxes = {k: v for k, v in conus_boxes.items()
+                           if k not in ("conus", "chase")}
+        ppd = 1500.0 / (extent[1] - extent[0])
+        self._main = MapPanel(self.scene, self, extent, conus_boxes, ppd)
+
+        x, y = 0.0, self._main.height + 26.0
+        for key, label, box in insets:
+            ippd = 240.0 / max(box[1] - box[0], 3.0)
+            panel = MapPanel(self.scene, self, box,
+                             {key: (label, box)}, ippd, origin=(x, y),
+                             title=label)
+            x += panel.width + 18.0
+        self.view.fit_all()
+
+    # -- SPC quadrant sub-sectors (dashed quarter boxes, 12% overlap) -----
+    def _toggle_quads(self, on):
+        for it in self._quad_items:
+            self.scene.removeItem(it)
+        self._quad_items, self._quads = [], {}
+        if not on:
+            return
+        for pkey, (plabel, box) in self._spc_boxes.items():
+            lon0, lon1, lat0, lat1 = box
+            mx, my = (lon0 + lon1) / 2, (lat0 + lat1) / 2
+            ox = (lon1 - lon0) * 0.06
+            oy = (lat1 - lat0) * 0.06
+            quads = {"NW": [lon0, mx + ox, my - oy, lat1],
+                     "NE": [mx - ox, lon1, my - oy, lat1],
+                     "SW": [lon0, mx + ox, lat0, my + oy],
+                     "SE": [mx - ox, lon1, lat0, my + oy]}
+            for qname, qbox in quads.items():
+                key = f"q:{pkey}:{qname.lower()}"
+                label = f"{plabel} · {qname} ¼"
+                self._quads[key] = qbox
+                item = SectorBoxItem(key, label, qbox,
+                                     self._main.rect_for(qbox), self,
+                                     dashed=True)
+                self.scene.addItem(item)
+                self._quad_items.append(item)
+
+    def on_pick(self, key, label):
+        if key.startswith("q:"):
+            self.on_pick_custom(self._quads[key], label)
+        else:
+            super().on_pick(key, label)
+
+    # -- shift-drag: scene rect -> lon/lat box on the CONUS panel ---------
+    def _rect_to_extent(self, r):
+        p = self._main
+        e = p.extent
+        lon0 = e[0] + (r.left() - p.x0) / p.ppd
+        lon1 = e[0] + (r.right() - p.x0) / p.ppd
+        lat1 = e[3] - (r.top() - p.y0) / p.ppd
+        lat0 = e[3] - (r.bottom() - p.y0) / p.ppd
+        return [max(lon0, e[0]), min(lon1, e[1]),
+                max(lat0, e[2]), min(lat1, e[3])]
+
+    def on_drag_preview(self, r):
+        b = self._rect_to_extent(r)
+        self.readout.setText(f"Custom box   —   {fmt_extent(b)}")
+
+    def on_drag_rect(self, r):
+        b = self._rect_to_extent(r)
+        if (b[1] - b[0]) < 1.2 or (b[3] - b[2]) < 1.2:
+            self.readout.setText(
+                "Custom box too small (needs ≥1.2°) — " + self._hint)
+            return
+        self.on_pick_custom(b, "Custom box")
+
+
+# ---------------------------------------------------------------------------
+# Skew-T sounding-site picker
+# ---------------------------------------------------------------------------
+class StationMapDialog(_BaseMapDialog):
+    """Pick a Skew-T sounding site (COD sounding-page style): every station in
+    skewt.py STATIONS as a hoverable dot with its code tag; non-CONUS sites go
+    to the side list. picked_key is the station code the GUI's ICAO box takes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select Skew-T sounding site on map")
+        self._hint = ("Hover a site for its station · click to select · "
+                      "wheel zooms (dots stay put), middle-drag pans")
+        self.readout.setText(self._hint)
+        self.generate_chk.setText("Plot immediately on pick")
+        self.top_row.addWidget(QLabel("Skew-T sounding sites — skewt.py station list"))
+        self.top_row.addStretch(1)
+
+        stations = load_skewt_stations()
+        conus, side = {}, []
+        for code, (lat, lon, city, icao) in sorted(stations.items()):
+            if -130 <= lon <= -60 and 20 <= lat <= 55:
+                conus[code] = (lat, lon, city, icao)
+            else:
+                side.append((code, f"{code} — {city}"))
+
+        lons = [v[1] for v in conus.values()]
+        lats = [v[0] for v in conus.values()]
+        extent = [min(lons) - 3, max(lons) + 3, min(lats) - 2.5, max(lats) + 2.5]
+        panel = MapPanel(self.scene, self, extent, {},
+                         1500.0 / (extent[1] - extent[0]))
+        for code, (lat, lon, city, icao) in conus.items():
+            self.scene.addItem(StationDotItem(code, city, icao, lat, lon,
+                                              panel.pos_for(lon, lat), self))
+
+        if side:
+            self._add_side_header("INTERNATIONAL")
+            for code, label in side:
+                self._add_side_button(code, label)
+        self.side_scroll.setVisible(bool(side))
+        self.side_box.addStretch(1)
+        self.view.fit_all()
+
+
+# ---------------------------------------------------------------------------
+# Airport catalog (airportsdata) — nearest-station lookups for the meteogram/
+# windrose pickers and ICAO snapping in the cross-section route builder.
+# ---------------------------------------------------------------------------
+_AIRPORTS = None
+
+
+def _airport_catalog():
+    """(codes, names, lats[np], lons[np]) for US/CA airports with an IATA code
+    (a good proxy for METAR-reporting sites). Loaded once, lazily (~1 s)."""
+    global _AIRPORTS
+    if _AIRPORTS is None:
+        import numpy as np
+        import airportsdata
+        rows = [(a["icao"], f"{a['name']}, {a['city']} {a['subd']}",
+                 a["lat"], a["lon"])
+                for a in airportsdata.load("icao").values()
+                if a["country"] in ("US", "CA") and a["iata"]]
+        rows.sort()
+        _AIRPORTS = ([r[0] for r in rows], [r[1] for r in rows],
+                     np.array([r[2] for r in rows]),
+                     np.array([r[3] for r in rows]))
+    return _AIRPORTS
+
+
+def _nearest_airport(lat, lon):
+    """(icao, name, lat, lon, km) of the closest catalog airport."""
+    import numpy as np
+    codes, names, lats, lons = _airport_catalog()
+    coslat = np.cos(np.radians(lat))
+    d2 = (lats - lat) ** 2 + ((lons - lon) * coslat) ** 2
+    i = int(np.argmin(d2))
+    return codes[i], names[i], float(lats[i]), float(lons[i]), \
+        float(np.sqrt(d2[i]) * 111.2)
+
+
+class _NearestAirportMixin:
+    """Adds a full-map hover catcher: as the cursor moves, the closest airport
+    lights up (marker + readout); a click hands it to _on_airport_click()."""
+
+    def _init_nearest(self, panel, dot_layer=True):
+        self._panel = panel
+        if dot_layer:   # faint density layer so the network is visible
+            _, _, lats, lons = _airport_catalog()
+            c = QColor(PAL["cyan"]); c.setAlpha(70)
+            e = panel.extent
+            for la, lo in zip(lats, lons):
+                if e[0] <= lo <= e[1] and e[2] <= la <= e[3]:
+                    d = QGraphicsEllipseItem(-1.1, -1.1, 2.2, 2.2)
+                    d.setPos(panel.pos_for(lo, la))
+                    d.setPen(QPen(Qt.PenStyle.NoPen))
+                    d.setBrush(QBrush(c))
+                    d.setZValue(-1e6)
+                    self.scene.addItem(d)
+        catcher = _HoverCatcher(QRectF(panel.x0, panel.y0,
+                                       panel.width, panel.height), self)
+        self.scene.addItem(catcher)
+        self._near_marker = QGraphicsEllipseItem(-5, -5, 10, 10)
+        self._near_marker.setFlag(
+            QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.2)
+        self._near_marker.setPen(pen)
+        self._near_marker.setBrush(QBrush(QColor(PAL["cyan_hi"])))
+        self._near_marker.setZValue(6e6)
+        self._near_tag = QGraphicsSimpleTextItem("", self._near_marker)
+        f = QFont(); f.setPointSizeF(8.5); f.setBold(True)
+        self._near_tag.setFont(f)
+        self._near_tag.setBrush(QBrush(QColor(PAL["cyan_hi"])))
+        self._near_tag.setPos(8, -16)
+        self._near_marker.setVisible(False)
+        self.scene.addItem(self._near_marker)
+        self._near_icao = None
+
+    def _lonlat_at(self, scene_pos):
+        p = self._panel
+        return (p.extent[0] + (scene_pos.x() - p.x0) / p.ppd,
+                p.extent[3] - (scene_pos.y() - p.y0) / p.ppd)
+
+    def _on_catcher_move(self, scene_pos):
+        lon, lat = self._lonlat_at(scene_pos)
+        icao, name, alat, alon, km = _nearest_airport(lat, lon)
+        self._near_icao = icao
+        self._near_marker.setPos(self._panel.pos_for(alon, alat))
+        self._near_marker.setVisible(True)
+        self._near_tag.setText(icao)
+        self.readout.setText(
+            f"{icao} — {name}   ·   {abs(alat):.2f}°N {abs(alon):.2f}°W"
+            f"   ({km:.0f} km from cursor)")
+        self._hover_lonlat = (lon, lat)
+
+    def _on_catcher_leave(self):
+        self._near_marker.setVisible(False)
+        self.readout.setText(self._hint)
+
+    def _on_catcher_click(self, scene_pos):
+        self._on_airport_click(scene_pos)
+
+
+class _HoverCatcher(QGraphicsRectItem):
+    """Invisible full-panel item that forwards hover moves and clicks."""
+
+    def __init__(self, rect, owner):
+        super().__init__(rect)
+        self.owner = owner
+        self.setPen(QPen(Qt.PenStyle.NoPen))
+        self.setBrush(QBrush(Qt.GlobalColor.transparent))
+        self.setAcceptHoverEvents(True)
+        self.setZValue(-1e5)          # under real boxes/dots, over the pixmap
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def hoverMoveEvent(self, ev):
+        self.owner._on_catcher_move(ev.scenePos())
+
+    def hoverLeaveEvent(self, ev):
+        self.owner._on_catcher_leave()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner._on_catcher_click(ev.scenePos())
+        else:
+            super().mousePressEvent(ev)
+
+
+# ---------------------------------------------------------------------------
+# Generic fixed-box picker (CONUS sectors, AU domains, ...)
+# ---------------------------------------------------------------------------
+class SimpleBoxMapDialog(_BaseMapDialog):
+    """One panel of fixed boxes; picked_key is the box key you passed in
+    (for the GUI combos, pass the combo label as the key)."""
+
+    def __init__(self, parent=None, title="Select region",
+                 boxes=None, note="", gen_label=None):
+        super().__init__(parent, title)
+        if note:
+            self.top_row.addWidget(QLabel(note))
+        self.top_row.addStretch(1)
+        if gen_label:
+            self.generate_chk.setText(gen_label)
+        self.side_scroll.setVisible(False)
+        boxes = boxes or {}
+        extent = self._auto_extent(boxes)
+        MapPanel(self.scene, self, extent, boxes,
+                 max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0]))))
+        self.view.fit_all()
+
+
+# ---------------------------------------------------------------------------
+# Forecast Models picker — 6 adapter domains, SPC sectors nested in CONUS,
+# BoM city domains nested in AU.
+# ---------------------------------------------------------------------------
+class ForecastDomainDialog(_BaseMapDialog):
+    """World map for the Forecast card. Click a domain box -> that region;
+    click a dashed SPC box -> CONUS + that sector; click a dashed AU city
+    domain -> AU + that code. Results: picked_region / picked_sector /
+    picked_au."""
+
+    def __init__(self, parent=None, sector_labels=None):
+        super().__init__(parent, "Select forecast domain on map")
+        self.picked_region = None
+        self.picked_sector = None      # fcst_sector combo label (or None)
+        self.picked_au = None          # fcst_au_domain code (or None)
+        self.top_row.addWidget(QLabel(
+            "Forecast domains — CONUS carries the SPC sector zooms, "
+            "AU the BoM city domains (dashed)"))
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+
+        domains = load_fcst_domains()
+        extent = [-130.0, 190.0, -56.0, 74.0]
+        ppd = 1600.0 / (extent[1] - extent[0])
+        boxes = {f"d:{code}": (label, list(ext))
+                 for code, (label, ext) in domains.items()}
+        panel = MapPanel(self.scene, self, extent, boxes, ppd)
+
+        dash = []
+        for label, key in (sector_labels or {}).items():
+            if key is None:
+                continue
+            box = build_conus_sector_boxes({label: key}).get(label)
+            if box:
+                dash.append((f"s:{label}", f"CONUS · {label} sector", box[1]))
+        for code, (name, ext) in load_au_domains().items():
+            if code != "AU":
+                dash.append((f"a:{code}", f"AU · {name}", list(ext)))
+        for key, label, ext in dash:
+            self.scene.addItem(SectorBoxItem(key, label, ext,
+                                             panel.rect_for(ext), self,
+                                             dashed=True))
+        self.view.fit_all()
+
+    def on_pick(self, key, label):
+        kind, _, val = key.partition(":")
+        if kind == "d":
+            self.picked_region = val
+        elif kind == "s":
+            self.picked_region, self.picked_sector = "CONUS", val
+        elif kind == "a":
+            self.picked_region, self.picked_au = "AU", val
+        super().on_pick(key, label)
+
+
+# ---------------------------------------------------------------------------
+# Meteogram / windrose: click anywhere, nearest METAR-ish airport is picked
+# ---------------------------------------------------------------------------
+class NearestStationDialog(_BaseMapDialog, _NearestAirportMixin):
+    """CONUS map with the airport network as faint dots; the closest site to
+    the cursor lights up live, click selects it. picked_key = full ICAO."""
+
+    def __init__(self, parent=None, title="Select station on map",
+                 gen_label="Generate immediately on pick"):
+        super().__init__(parent, title)
+        self._hint = ("Move the cursor — the nearest station lights up · "
+                      "click to select it · wheel zooms, middle-drag pans")
+        self.readout.setText(self._hint)
+        self.generate_chk.setText(gen_label)
+        self.top_row.addWidget(QLabel(
+            "US/CA airports with METAR-style IDs (airportsdata) — "
+            "OCONUS/intl sites: type the ICAO instead"))
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+        extent = [-130.0, -60.0, 20.0, 55.0]
+        panel = MapPanel(self.scene, self, extent, {},
+                         1500.0 / (extent[1] - extent[0]))
+        self._init_nearest(panel, dot_layer=True)
+        self.view.fit_all()
+
+    def _on_airport_click(self, scene_pos):
+        if self._near_icao:
+            self.on_pick(self._near_icao, self._near_icao)
+
+
+# ---------------------------------------------------------------------------
+# Cross-section route builder — click waypoints, snap to airports, use route
+# ---------------------------------------------------------------------------
+class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
+    """Build a cross_section.py waypoint route by clicking the map. Clicks
+    within ~15 km of a catalog airport snap to its ICAO; elsewhere they become
+    lat,lon waypoints. picked_route is the ordered list of waypoint strings."""
+
+    SNAP_KM = 15.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Draw cross-section route on map")
+        self.picked_route = []
+        self._wp_items = []
+        self._hint = ("Click to add waypoints (snaps to airports within "
+                      "15 km) · ↶ removes the last · ✓ Use route when done")
+        self.readout.setText(self._hint)
+        self.generate_chk.setText("Generate on Use route")
+        self.top_row.addWidget(QLabel("Great-circle legs between waypoints — "
+                                      "GFS: anywhere; RAP/HRRR: CONUS"))
+        self.top_row.addStretch(1)
+        for text, cb in (("↶ Undo", self._undo), ("✕ Clear", self._clear)):
+            b = QPushButton(text); b.clicked.connect(cb)
+            self.top_row.addWidget(b)
+        use_b = QPushButton("✓ Use route")
+        use_b.clicked.connect(self._use_route)
+        self.top_row.addWidget(use_b)
+        self.side_scroll.setVisible(False)
+
+        extent = [-168.0, -52.0, 15.0, 72.0]
+        panel = MapPanel(self.scene, self, extent, {},
+                         1500.0 / (extent[1] - extent[0]))
+        self._init_nearest(panel, dot_layer=True)
+        pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.0)
+        pen.setCosmetic(True)
+        self._route_pen = pen
+        self._line_items = []
+        self.view.fit_all()
+
+    def _on_airport_click(self, scene_pos):
+        lon, lat = self._lonlat_at(scene_pos)
+        icao, name, alat, alon, km = _nearest_airport(lat, lon)
+        if km <= self.SNAP_KM:
+            wp, plat, plon = icao, alat, alon
+        else:
+            wp, plat, plon = f"{lat:.2f},{lon:.2f}", lat, lon
+        self.picked_route.append(wp)
+        n = len(self.picked_route)
+        dot = QGraphicsEllipseItem(-5, -5, 10, 10)
+        dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        dot.setPos(self._panel.pos_for(plon, plat))
+        dot.setPen(self._route_pen)
+        dot.setBrush(QBrush(QColor(PAL["cyan"])))
+        dot.setZValue(7e6)
+        tag = QGraphicsSimpleTextItem(f"{n} · {wp}", dot)
+        f = QFont(); f.setPointSizeF(8.5); f.setBold(True); tag.setFont(f)
+        tag.setBrush(QBrush(QColor(PAL["cyan_hi"])))
+        tag.setPos(8, -18)
+        self.scene.addItem(dot)
+        self._wp_items.append((dot, self._panel.pos_for(plon, plat)))
+        self._redraw_lines()
+        self._show_route()
+
+    def _redraw_lines(self):
+        for it in self._line_items:
+            self.scene.removeItem(it)
+        self._line_items = []
+        pts = [p for _, p in self._wp_items]
+        for a, b in zip(pts, pts[1:]):
+            ln = self.scene.addLine(a.x(), a.y(), b.x(), b.y(), self._route_pen)
+            ln.setZValue(6.5e6)
+            self._line_items.append(ln)
+
+    def _show_route(self):
+        self.readout.setText("Route:  " + "  →  ".join(self.picked_route)
+                             if self.picked_route else self._hint)
+
+    def _undo(self):
+        if not self.picked_route:
+            return
+        self.picked_route.pop()
+        dot, _ = self._wp_items.pop()
+        self.scene.removeItem(dot)
+        self._redraw_lines()
+        self._show_route()
+
+    def _clear(self):
+        while self.picked_route:
+            self._undo()
+
+    def _use_route(self):
+        if len(self.picked_route) < 2:
+            self.readout.setText("Need at least 2 waypoints — " + self._hint)
+            return
+        self.picked_key = "__route__"
+        self.picked_label = " → ".join(self.picked_route)
+        self.accept()
+
+
+# ---------------------------------------------------------------------------
+# State maps picker — clickable state polygons (Natural Earth admin-1)
+# ---------------------------------------------------------------------------
+class StateMapDialog(_BaseMapDialog):
+    """Clickable state polygons for the state-maps card. `state_labels` is the
+    GUI combo list ('Georgia (GA)', ...); picked_key returns that exact label."""
+
+    def __init__(self, parent=None, state_labels=()):
+        super().__init__(parent, "Select state on map")
+        self.top_row.addWidget(QLabel("Detailed state weather maps"))
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+        extent = [-127.0, -65.0, 23.0, 51.0]
+        panel = MapPanel(self.scene, self, extent, {},
+                         1500.0 / (extent[1] - extent[0]))
+
+        import cartopy.io.shapereader as shpreader
+        want = {}
+        for lbl in state_labels:
+            name = lbl.rsplit(" (", 1)[0]
+            want[name] = lbl
+        shp = shpreader.natural_earth(resolution="50m", category="cultural",
+                                      name="admin_1_states_provinces_lakes")
+        from PyQt6.QtGui import QPolygonF
+        from PyQt6.QtWidgets import QGraphicsPolygonItem
+
+        class _StatePoly(QGraphicsPolygonItem):
+            def __init__(s, poly, key, label, owner):
+                super().__init__(poly)
+                s.key, s.label, s.owner = key, label, owner
+                s.setAcceptHoverEvents(True)
+                s.setCursor(Qt.CursorShape.PointingHandCursor)
+                s.setToolTip(label)
+                s.setZValue(10)
+                p = QColor(PAL["cyan"]); p.setAlpha(200)
+                s._pen_idle = QPen(p); s._pen_idle.setWidthF(1.3)
+                s._pen_idle.setCosmetic(True)
+                s._pen_hot = QPen(QColor(PAL["cyan_hi"]))
+                s._pen_hot.setWidthF(2.4); s._pen_hot.setCosmetic(True)
+                c = QColor(PAL["cyan"]); c.setAlpha(30)
+                s._brush_idle = QBrush(c)
+                h = QColor(PAL["cyan_hi"]); h.setAlpha(85)
+                s._brush_hot = QBrush(h)
+                s.set_hot(False)
+
+            def set_hot(s, hot):
+                s.setPen(s._pen_hot if hot else s._pen_idle)
+                s.setBrush(s._brush_hot if hot else s._brush_idle)
+
+            def hoverEnterEvent(s, ev):
+                for part in s.owner._state_parts.get(s.key, ()):
+                    part.set_hot(True)
+                s.owner.on_hover(s)
+
+            def hoverLeaveEvent(s, ev):
+                for part in s.owner._state_parts.get(s.key, ()):
+                    part.set_hot(False)
+                s.owner.on_hover(None)
+
+            def mousePressEvent(s, ev):
+                if ev.button() == Qt.MouseButton.LeftButton:
+                    s.owner.on_pick(s.key, s.label)
+
+            def readout_text(s):
+                return s.label
+
+        self._state_parts = {}
+        for rec in shpreader.Reader(shp).records():
+            name = rec.attributes.get("name")
+            # admin filter matters: NE admin-1 is global (Bulgaria has a
+            # 'Montana' province; several countries have a 'Georgia'-alike)
+            if (name not in want or
+                    rec.attributes.get("admin") != "United States of America"):
+                continue
+            label = want[name]
+            geom = rec.geometry.simplify(0.02)
+            polys = getattr(geom, "geoms", [geom])
+            for g in polys:
+                pts = [panel.pos_for(x, y) for x, y in g.exterior.coords]
+                item = _StatePoly(QPolygonF(pts), label, label, self)
+                self.scene.addItem(item)
+                self._state_parts.setdefault(label, []).append(item)
+        self.view.fit_all()
+
+
+# ---------------------------------------------------------------------------
+# Standalone demo
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    mode = (sys.argv[1] if len(sys.argv) > 1 else "sat").lower()
+    _CONUS_SECTORS = {"CONUS": None, "NW": "nw", "SW": "sw", "GB": "gb",
+                      "N Plns": "nplains", "C Plns": "cplains",
+                      "S Plns": "splains", "MW": "mw", "GL": "gl",
+                      "NE": "ne", "E Cntrl": "ec", "SE": "se"}
+    _STATES = ["Alabama (AL)", "California (CA)", "Florida (FL)",
+               "Georgia (GA)", "Louisiana (LA)", "Minnesota (MN)",
+               "Mississippi (MS)", "Montana (MT)", "North Carolina (NC)",
+               "Oklahoma (OK)", "South Carolina (SC)", "Tennessee (TN)",
+               "Texas (TX)", "Virginia (VA)", "West Virginia (WV)"]
+    if mode.startswith("rad"):
+        dlg = RadarMapDialog()
+    elif mode.startswith("skew"):
+        dlg = StationMapDialog()
+    elif mode.startswith("sec"):
+        dlg = SimpleBoxMapDialog(
+            title="Select CONUS sector",
+            boxes=build_conus_sector_boxes(_CONUS_SECTORS),
+            note="weather_maps.py --sector zooms")
+    elif mode.startswith("fc") or mode.startswith("mod"):
+        dlg = ForecastDomainDialog(sector_labels=_CONUS_SECTORS)
+    elif mode.startswith("met") or mode.startswith("wind"):
+        dlg = NearestStationDialog()
+    elif mode.startswith("rou") or mode.startswith("cross"):
+        dlg = RouteMapDialog()
+    elif mode.startswith("st"):
+        dlg = StateMapDialog(state_labels=_STATES)
+    else:
+        dlg = SatSectorMapDialog()
+    if dlg.exec():
+        print(f"picked: key={dlg.picked_key!r} label={dlg.picked_label!r}"
+              + (f" bird={dlg.picked_bird!r}" if hasattr(dlg, "picked_bird") else "")
+              + (f" route={dlg.picked_route!r}" if hasattr(dlg, "picked_route") else "")
+              + (f" region={dlg.picked_region!r} sector={dlg.picked_sector!r}"
+                 f" au={dlg.picked_au!r}" if hasattr(dlg, "picked_region") else "")
+              + f" generate={dlg.generate_now}")
+    else:
+        print("cancelled")

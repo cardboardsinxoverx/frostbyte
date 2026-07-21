@@ -1,0 +1,3 @@
+python windrose.py MKJS 2025-10-27 2025-10-29 --source blend --storm melissa --storm-year 2025 --bin-width 5
+python windrose.py MKJS 2025-10-27 2025-10-29 --source model --storm melissa --storm-year 2025   # parametric only
+python windrose.py MKJS 2025-10-27 2025-10-29 --source asos                                       # back to observed

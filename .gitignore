@@ -1,0 +1,92 @@
+# ============================================================================
+# FrostByte .gitignore
+# Tracks source + real assets; ignores the ~70 GB of caches, outputs,
+# virtualenvs, vendored blobs, and backup/throwaway scripts that currently
+# share this directory. The shippable tree is produced from tracked files
+# at build time (git archive), so it can never drift from what you edit.
+#
+# NOTE: env/cache/output patterns are UNANCHORED (no leading slash) on
+# purpose — "state maps/" is a nested near-copy of the project with its own
+# .venv-1/.wx_cache/etc., and those must be ignored too.
+# ============================================================================
+
+# --- Python bytecode / build / test caches ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# --- Virtual environments (unanchored: also catches "state maps/.venv-1") ---
+.venv/
+.venv-1/
+venv/
+bot/
+/frostbyte/
+
+# --- Runtime output & caches (unanchored: also catches "state maps/.wx_cache") ---
+output/
+outputs/
+output_sat/
+cache/
+.wx_cache/
+weather_data/
+hrrr/
+data/
+watch_state/
+*.log
+.watch_*.lock
+
+# --- Stale duplicate GIS data under "state maps/" (canonical copy is /gis_data) ---
+/state maps/gis_data/
+
+# --- Loose generated imagery / data dumped at the repo root ---
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.mp4
+/*.mov
+/*.webp
+/*.bufr
+/*.kmz
+
+# --- Large vendored / unrelated blobs ---
+/CRTM/
+/crtm_fix_temp/
+/pycrtm_/
+/Roo-Code/
+*.tar.gz
+*.xcf
+code_*.deb
+/=*
+
+# --- Editable deps installed via the conda env, not tracked as app source ---
+/SHARPpy/
+/python-awips/
+
+# --- Backup / duplicate / throwaway scripts ---
+*.bak
+*.bak_*
+*.pre_*.bak
+* (*).py
+/fix_crtm_*.py
+/probe_*.py
+/state maps/import os.py
+
+# --- Editor / OS junk ---
+/.vscode/
+.DS_Store
+Thumbs.db
+
+# --- icons/: ~9.3 GB is unrelated media (a 7.4 GB .mov, 16K TIFs, etc.).
+#     Ignore everything, then re-include only the real emblem/icon assets. ---
+/icons/*
+!/icons/new icons/
+!/icons/AerisIcons/
+!/icons/Aeris_WxIcons_55x55/
+!/icons/*.png

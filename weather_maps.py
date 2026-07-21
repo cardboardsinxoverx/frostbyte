@@ -1,0 +1,10016 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+Advanced CONUS Weather Map Generator
+Surface Maps: Blended HRRR/RAP/RTMA with explicit high-terrain hypsometric reduction.
+Upper Air Maps: Blended RAP (13km) + GFS (0.25deg) Isobaric Data.
+Includes universal 4 dam upper-air intervals, dynamic colorbar locators, optimized wind barbs,
+and tiered surface dew point contours.
+"""
+
+import logging
+import io
+import os
+import re
+import shutil
+import sys
+import pandas as pd
+from datetime import datetime, timezone, timedelta
+import requests
+import argparse
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.colors import LinearSegmentedColormap
+import matplotlib.patheffects as pe
+import matplotlib.ticker as ticker
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cartopy.io.shapereader as shpreader
+import numpy as np
+import xarray as xr
+
+from scipy import ndimage
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter
+
+from siphon.catalog import TDSCatalog
+
+import geopandas as gpd
+from shapely.geometry import Polygon
+from metpy.plots import ColdFront, WarmFront, StationaryFront, OccludedFront
+import metpy.calc as mpcalc
+from metpy.units import units
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# --- Constants & Layout Definitions ---
+REGION = "CONUS"
+EXTENT = [-125, -66.5, 20, 50]
+
+# --- SPC-style mesoscale sectors (--sector) ---
+# Extents georeferenced off the SPC Mesoscale Analysis sector locator
+# (spc.noaa.gov/exper/mesoanalysis): the locator's Lambert projection was
+# recovered by registering its state borders to Natural Earth (1.3 px RMS),
+# then each sector rectangle's edges were converted and rounded outward to
+# 0.25 deg. Lambert boxes bow in lat/lon, so these cover slightly MORE than
+# the SPC plots at mid-edges -- sectors overlap by design, matching SPC.
+SPC_SECTORS = {
+    'nw':      ('Pacific Northwest', [-129.00, -100.75, 36.75, 52.00]),
+    'sw':      ('Southwest',         [-126.75, -100.50, 27.75, 43.75]),
+    'gb':      ('Great Basin',       [-121.75,  -99.50, 33.75, 47.50]),
+    'nplains': ('Northern Plains',   [-110.50,  -83.50, 38.00, 51.00]),
+    'cplains': ('Central Plains',    [-108.50,  -86.00, 31.75, 44.00]),
+    'splains': ('Southern Plains',   [-110.00,  -85.00, 25.25, 39.50]),
+    'mw':      ('Midwest',           [-102.50,  -79.50, 32.75, 46.00]),
+    'gl':      ('Great Lakes',       [ -96.75,  -74.00, 38.25, 50.50]),
+    'ne':      ('Northeast',         [ -89.75,  -64.00, 36.50, 51.75]),
+    'ec':      ('East Central',      [ -92.75,  -71.00, 30.00, 44.00]),
+    'se':      ('Southeast',         [ -97.25,  -76.50, 24.25, 38.50]),
+}
+SECTOR_KEY = None      # set by --sector; None = full CONUS
+SECTOR_LABEL = None
+
+def apply_sector(key):
+    """Re-target the whole engine at an SPC mesoscale sector. Every fetcher,
+    blender and plot reads the module-global EXTENT at call time, so mutating
+    it here re-scopes them all; titles and filenames pick up the sector via
+    sector_title()/sector_filename()."""
+    global EXTENT, SECTOR_KEY, SECTOR_LABEL, POST_SAVE_HOOK
+    label, extent = SPC_SECTORS[key]
+    EXTENT = list(extent)
+    SECTOR_KEY, SECTOR_LABEL = key, label
+    # Sector aspects rarely match the 18x11 figure; trim the resulting dark
+    # side-margins from every saved PNG (same mechanism as the Mideast adapter).
+    POST_SAVE_HOOK = _crop_sides
+    logging.info(f"Sector '{key}' ({label}): extent {EXTENT}")
+
+def sector_title(title):
+    if not SECTOR_LABEL:
+        return title
+    return title.replace('CONUS', SECTOR_LABEL) if 'CONUS' in title else f"{SECTOR_LABEL} {title}"
+
+def sector_filename(name):
+    return f"{SECTOR_KEY}_{name}" if SECTOR_KEY else name
+
+def sector_barb_skip(base):
+    """Thin barbs proportionally to the domain so sector zooms don't turn
+    into a solid barb carpet (blend grids are also finer on sectors)."""
+    span = EXTENT[1] - EXTENT[0]
+    scale = span / 58.5                      # CONUS reference width
+    if span <= 40: scale *= 2.0              # sector grids run 0.05 deg, twice as dense
+    return max(5, int(round(base * scale)))
+
+def blend_grid_res():
+    """0.1 deg on CONUS-scale domains, 0.05 deg on mesoscale sectors."""
+    return 0.1 if (EXTENT[1] - EXTENT[0]) > 40 else 0.05
+FIG_BG_COLOR = '#333333'
+OCEAN_COLOR = '#1A2A3A'
+LAND_COLOR = '#2B2B2B'
+GRIDLINE_COLOR = '#3932A0'
+TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
+INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
+OUTPUT_DIR = os.path.join(os.getcwd(), 'output')
+
+# ====================================================================
+# PAST-HOUR (ARCHIVE) ANALYSIS — COD-mesoanalysis-style time scrolling
+# ====================================================================
+# ANALYSIS_DT = None renders the live analysis exactly as always. The CLI's
+# --past flag sets it to an archived top-of-hour, and every THREDDS fetcher
+# below then (a) swaps the 'latest run' dataset for the collection's *Best
+# time series* (which serves each archived hour's shortest-lead field — the
+# analysis — on one time axis; UCAR keeps ~2 days of RAP/HRRR/RTMA/GFS) and
+# (b) adds a time filter for that hour. Current-issuance layers that have no
+# archive (real GOES imagery, GOES TPW correction, WPC fronts, SPC/WPC
+# outlooks) skip themselves with a note instead of lying about the hour.
+ANALYSIS_DT = None
+
+
+def analysis_stamp():
+    """The timestamp charts should carry: the archived hour when --past is
+    in effect, else 'now' (the original behaviour, byte-for-byte)."""
+    return ANALYSIS_DT if ANALYSIS_DT is not None else datetime.now(timezone.utc)
+
+
+def _tds_subset(latest_xml_url):
+    """NCSS handle honoring ANALYSIS_DT: datasets[0] of latest.xml (the
+    newest run) when live; the collection's 'Best ... Time Series' dataset
+    when a past hour is requested. Falls back to the newest run if a
+    collection has no Best dataset (shouldn't happen on UCAR grib feeds)."""
+    if ANALYSIS_DT is None:
+        return TDSCatalog(latest_xml_url).datasets[0].subset()
+    cat = TDSCatalog(latest_xml_url.replace('latest.xml', 'catalog.xml'))
+    for name in cat.datasets:
+        if str(name).startswith('Best'):
+            return cat.datasets[name].subset()
+    logging.warning(f"No 'Best' time series under {latest_xml_url}; archive "
+                    f"hour will ride the newest run instead.")
+    return TDSCatalog(latest_xml_url).datasets[0].subset()
+
+
+def _apply_analysis_time(query):
+    """Add the archive-hour time filter to an NCSS query when --past is in
+    effect. Returns True when a filter was applied."""
+    if ANALYSIS_DT is None:
+        return False
+    query.time(ANALYSIS_DT.replace(tzinfo=None))
+    return True
+
+# Optional callback(out_path) run right after a map PNG is written (before the
+# '✅ Saved:' line the GUI watches). The default is _crop_sides (set just below,
+# once it's defined): it trims the dark figure-background bands beside a map
+# whose domain is squarer than the 18x11 figure, and is a no-op on side-flush
+# CONUS renders — so every product ships tight to the frame like sat.py does.
+# Adapters may override it (the Atlantic box is ultra-wide, so it swaps in a
+# row compactor instead). Kept as a module hook because products save inside
+# the shared pipeline, out of the adapter's reach.
+POST_SAVE_HOOK = None    # -> _crop_sides after its definition below
+
+def _crop_sides(path, tol=12, pad_px=10):
+    """Trim the dark figure-background bands from the LEFT and RIGHT of a saved
+    PNG (port of the Mideast adapter's cropper). SPC --sector domains are
+    squarer than the shared 18x11 figure, so cartopy's equal-aspect shrink
+    centres the map and leaves wide background margins on both sides. Only
+    whole columns that are ENTIRELY background (within `tol`, sampled from the
+    top-left corner) are dropped, so the widest drawn element -- map frame,
+    header bar or colorbar, all flush via the header's ax auto-fit -- sets the
+    crop and can never be clipped. CONUS renders are side-flush already, so
+    this is a no-op there."""
+    try:
+        from PIL import Image
+        im = Image.open(path).convert('RGB')
+        a = np.asarray(im)
+        bg = a[0, 0].astype(np.int16)
+        col_is_bg = (np.abs(a.astype(np.int16) - bg).max(axis=2) <= tol).all(axis=0)
+        cols = np.where(~col_is_bg)[0]
+        if cols.size == 0:
+            return
+        left = max(int(cols[0]) - pad_px, 0)
+        right = min(int(cols[-1]) + 1 + pad_px, a.shape[1])
+        if left <= 0 and right >= a.shape[1]:
+            return                      # nothing to trim
+        im.crop((left, 0, right, a.shape[0])).save(path)
+    except Exception as e:
+        logging.warning(f"Side-crop skipped for {os.path.basename(path)}: {e}")
+
+
+def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
+    """Collapse tall figure-background ROW bands in a saved PNG (port of the
+    Atlantic adapter's compactor). Products with no colorbar (the outlook
+    charts) leave the CONUS box centred in the 18x11 figure with dead bands
+    between the header and the map frame and below the map; every run of
+    >= min_gap consecutive all-background rows (within tol of the corner
+    pixel) collapses to pad_px. Rows containing ANY drawn pixel are kept, so
+    element order/content are untouched — only dead space shrinks."""
+    try:
+        from PIL import Image
+        im = Image.open(path).convert('RGB')
+        a = np.asarray(im)
+        bg = a[0, 0].astype(np.int16)
+        row_is_bg = (np.abs(a.astype(np.int16) - bg).max(axis=2) <= tol).all(axis=1)
+        keep = np.ones(a.shape[0], dtype=bool)
+        i, H = 0, a.shape[0]
+        while i < H:
+            if row_is_bg[i]:
+                j = i
+                while j < H and row_is_bg[j]:
+                    j += 1
+                if j - i >= min_gap:
+                    keep[i + pad_px // 2: j - (pad_px - pad_px // 2)] = False
+                i = j
+            else:
+                i += 1
+        if keep.all():
+            return
+        Image.fromarray(a[keep]).save(path)
+    except Exception as e:
+        logging.warning(f"Row-compact skipped for {os.path.basename(path)}: {e}")
+
+
+def _crop_sides_and_rows(path):
+    """Post-save hook for colorbar-less products (outlooks): trim side bands
+    AND collapse the vertical dead bands. Each step no-ops when clean."""
+    _crop_sides(path)
+    _compact_rows(path)
+
+
+# Default: every product trims its dark side bands (no-op on side-flush CONUS).
+POST_SAVE_HOOK = _crop_sides
+
+
+def save_map_buf(buf, out_path):
+    """Write a rendered-map PNG buffer to disk, run the active POST_SAVE_HOOK
+    (side/row crop), and emit the '✅ Saved: <path>' line the GUI watches. The
+    single choke point every jet writer routes through, so side-cropping and
+    the Saved line stay consistent across CONUS and every adapter."""
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    with open(out_path, 'wb') as f:
+        f.write(buf.getbuffer())
+    logging.info(f"✅ Generated {os.path.basename(out_path)}")
+    if callable(POST_SAVE_HOOK):
+        try:
+            POST_SAVE_HOOK(out_path)
+        except Exception as _e:
+            logging.warning(f"POST_SAVE_HOOK failed on {os.path.basename(out_path)}: {_e}")
+    print(f"✅ Saved: {out_path}", flush=True)
+
+# Standardized Text Styling for Axes and Labels
+LABEL_STYLE = {
+    'size': 11, 
+    'fontweight': 'bold', 
+    'color': 'white', 
+    'path_effects': TEXT_OUTLINE
+}
+
+# ====================================================================
+# FROSTBYTE GLASSY THEME EXTENSION
+# Frosted-glass panels, glossy "gel" gradient bars and a TV-style header,
+# matching the FROSTBYTE Skew-T look, applied across all map charts.
+# ====================================================================
+import colorsys
+from matplotlib.patches import FancyBboxPatch
+
+GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
+GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
+
+# --- Base geographic-feature styling ---------------------------------------
+# Coastline / border / state line colors, overridable per-adapter (the WPac
+# adapter flips these to cyan). Defaults preserve the original CONUS look.
+# GEO_HALO, when set to a color, draws a wider halo of that color BENEATH the
+# coast + borders so cyan lines stay legible over bright fills (e.g. 300-mb wind).
+COAST_COLOR  = 'black'
+BORDER_COLOR = 'black'
+STATE_COLOR  = 'black'
+GEO_HALO     = None
+# Opt-in flags for the road overlays drawn through _draw_geo_features. Both
+# default OFF; a caller flips the one it wants ONCE (module global) and then
+# every product it renders picks up roads with no per-product wiring:
+#   DRAW_INTL_ROADS  Natural Earth worldwide major highways (draw_major_roads) --
+#                    the "interstate-equivalent" net for the regional adapters
+#                    (Europe / Australia / Mideast / W.Pacific / Atlantic), set
+#                    in each adapter's _apply_region_patches.
+#   DRAW_US_ROADS    US Interstates / primary roads from the TIGER file
+#                    (draw_interstates_from_shapefile), set by the CONUS forecast
+#                    suite (forecast_maps) so its charts match the CONUS analysis
+#                    maps -- those call draw_interstates_from_shapefile directly
+#                    and leave this flag OFF, so there is never a double-draw.
+DRAW_INTL_ROADS = False
+DRAW_US_ROADS   = False
+
+
+def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
+                       state_lw=0.6, state_alpha=0.75, halo_lw=2.0):
+    """Ocean/land fill + coastline / country-border / state lines, colored from
+    the module constants. When GEO_HALO is set, a wider halo of that color is
+    laid under the coast + borders first, so cyan lines read cleanly over bright
+    fills. Adapters (e.g. WPac) recolor by setting COAST_COLOR/BORDER_COLOR/
+    STATE_COLOR/GEO_HALO before rendering.
+
+    The defaults ARE tropical_atl.py's political-boundary theme -- crisp 10m
+    coasts with fine, faint DOTTED country + state/province borders -- shared by
+    every product (upper-air, surface, PWAT, CAPE, outlooks, and the forecast
+    maps that call through here) so the whole suite reads as one map. Only the
+    colors change per adapter; the dotted treatment stays. Knobs, pass to
+    override (e.g. a coarser res for a big hemispheric domain):
+      res          Natural Earth scale ('10m'/'50m'/'110m') for every feature;
+                   None falls back to cartopy's 110m default.
+      border_lw / border_alpha   country-border dotted line width / opacity.
+      state_lw  / state_alpha    state/province dotted line width / opacity.
+      halo_lw      width of the GEO_HALO under-stroke on the borders (the coast
+                   halo stays 3.0); keep it near ~2x border_lw so a thin accent
+                   isn't swallowed by a fat halo."""
+    _feat = (lambda f: f.with_scale(res)) if res else (lambda f: f)
+    ax.add_feature(_feat(cfeature.OCEAN), facecolor=OCEAN_COLOR, zorder=0)
+    ax.add_feature(_feat(cfeature.LAND), facecolor=LAND_COLOR, zorder=0)
+    if GEO_HALO:
+        ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=GEO_HALO, linewidth=3.0, zorder=2.9)
+        ax.add_feature(_feat(cfeature.BORDERS), edgecolor=GEO_HALO, linestyle=':', linewidth=halo_lw, zorder=2.9)
+    ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=COAST_COLOR, linewidth=1.4, zorder=3)
+    ax.add_feature(_feat(cfeature.BORDERS), edgecolor=BORDER_COLOR, linestyle=':', linewidth=border_lw, zorder=3, alpha=border_alpha)
+    # State / province boundaries. facecolor='none' so only the lines draw over
+    # the fills; wrapped because the 10m admin_1 shapefile downloads on first use
+    # (mirrors tropical_atl.py's guard).
+    try:
+        ax.add_feature(_feat(cfeature.STATES), facecolor='none', edgecolor=STATE_COLOR,
+                       linestyle=':', linewidth=state_lw, zorder=3, alpha=state_alpha)
+    except Exception as _e:
+        print(f"[DEBUG] state/province boundaries unavailable ({type(_e).__name__}); skipping.")
+    # Road overlays (both opt-in, see the DRAW_*_ROADS flags). The regional
+    # adapters flip on the worldwide Natural Earth net; the CONUS forecast suite
+    # flips on the TIGER US Interstates so its charts match the CONUS analysis
+    # maps. Each clips to the axis extent, so an out-of-region view is a no-op.
+    if DRAW_INTL_ROADS:
+        draw_major_roads(ax)
+    if DRAW_US_ROADS:
+        draw_interstates_from_shapefile(ax)
+
+
+def draw_geo_black(ax, **kw):
+    """`_draw_geo_features` with the geography forced BLACK and un-haloed, then
+    the module colors restored. The regional surface analyses (Atlantic / Europe
+    / Mideast / WPac / Australia) want black coast + borders over their bright
+    temperature fill -- the CONUS surface look -- even though those adapters set
+    the region theme to cyan for their other products. This keeps them on the
+    shared 10m dotted-boundary theme without each one re-hardcoding it."""
+    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+    _prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'black'
+    GEO_HALO = None
+    try:
+        _draw_geo_features(ax, **kw)
+    finally:
+        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _prev
+
+
+GLASS_ALPHA  = 0.62        # Frosted translucency
+GLASS_SHINE  = 0.10        # Strength of the top sheen
+
+
+def _glossy_gradient(base_color, n_points=256):
+    """Vertical 'hard gel' gradient (bright reflection top -> base -> dark
+    horizon -> soft reflective bottom). Returns an (n, 1, 3) image array so
+    imshow renders it as horizontal bands from top to bottom."""
+    rgb = mcolors.to_rgb(base_color)
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    c_top       = colorsys.hsv_to_rgb(h, max(0.0, s - 0.30), min(1.0, v * 1.6 + 0.12))
+    c_mid_upper = rgb
+    c_mid_lower = colorsys.hsv_to_rgb(h, min(1.0, s + 0.10), v * 0.55)
+    c_bot       = colorsys.hsv_to_rgb(h, s, min(1.0, v * 0.95))
+    half = n_points // 2
+    R = np.concatenate([np.linspace(c_top[0], c_mid_upper[0], half), np.linspace(c_mid_lower[0], c_bot[0], half)])
+    G = np.concatenate([np.linspace(c_top[1], c_mid_upper[1], half), np.linspace(c_mid_lower[1], c_bot[1], half)])
+    B = np.concatenate([np.linspace(c_top[2], c_mid_upper[2], half), np.linspace(c_mid_lower[2], c_bot[2], half)])
+    col = np.stack([R, G, B], axis=-1)
+    return col.reshape(len(R), 1, 3)
+
+
+def add_glass_panel(fig, x, y, w, h, accent=GLASS_ACCENT, fill=GLASS_FILL,
+                    alpha=GLASS_ALPHA, radius=0.012, zorder=2, shine=True):
+    """Frosted-glass rounded panel built from figure-level artists. Pass a low
+    zorder to sit behind content, or a high one to back a floating element."""
+    fig.add_artist(FancyBboxPatch(
+        (x + 0.0015, y - 0.0020), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
+        facecolor='black', edgecolor='none', alpha=0.30,
+        transform=fig.transFigure, zorder=zorder - 0.2, clip_on=False))
+    fig.add_artist(FancyBboxPatch(
+        (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
+        facecolor=fill, edgecolor='none', alpha=alpha,
+        transform=fig.transFigure, zorder=zorder, clip_on=False))
+    if shine:
+        fig.add_artist(FancyBboxPatch(
+            (x + radius * 0.4, y + h * 0.5), max(w - radius * 0.8, 0.001), h * 0.46,
+            boxstyle=f"round,pad=0,rounding_size={radius * 0.7}",
+            facecolor='white', edgecolor='none', alpha=GLASS_SHINE,
+            transform=fig.transFigure, zorder=zorder + 0.1, clip_on=False))
+    fig.add_artist(FancyBboxPatch(
+        (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={radius}",
+        facecolor='none', edgecolor=accent, linewidth=1.6, alpha=0.9,
+        transform=fig.transFigure, zorder=zorder + 0.2, clip_on=False))
+    fig.add_artist(plt.Line2D(
+        [x + radius, x + w - radius], [y + h - 0.0010, y + h - 0.0010],
+        color='white', alpha=0.28, linewidth=1.0,
+        transform=fig.transFigure, zorder=zorder + 0.25, clip_on=False))
+
+
+def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
+    """Draw a single rounded glossy 'gel' bar (gradient fill + shine + rim) in
+    its own transparent axes, returning that axes for optional extra drawing."""
+    axb = fig.add_axes([x, y, w, h], zorder=30)
+    axb.set_axis_off(); axb.set_xlim(0, 1); axb.set_ylim(0, 1)
+    im = axb.imshow(_glossy_gradient(base_color), aspect='auto', extent=[0, 1, 0, 1], zorder=1)
+    clip = FancyBboxPatch((0.0, 0.0), 1.0, 1.0, boxstyle="round,pad=0,rounding_size=0.06",
+                          transform=axb.transAxes, facecolor='none', edgecolor='none')
+    axb.add_patch(clip); im.set_clip_path(clip)
+    axb.plot([0.01, 0.99], [0.93, 0.93], color='white', alpha=0.45, lw=1.2, transform=axb.transAxes, zorder=3)
+    axb.add_patch(FancyBboxPatch((0.003, 0.04), 0.994, 0.92, boxstyle="round,pad=0,rounding_size=0.06",
+                                 transform=axb.transAxes, facecolor='none', edgecolor=rim_color, linewidth=2.0, zorder=4))
+    return axb
+
+
+# ---------------------------------------------------------------------------
+# FROSTBYTE EMBLEM BADGE (replaces the drawn "FROSTBYTE" gel text badge).
+# Point FROSTBYTE_ICON at your SVG. The loader tries, in order: a same-named
+# .png next to the SVG (no runtime deps), cairosvg, then ImageMagick `convert`.
+# Each result is sanity-checked, so a weak renderer's black-disc output is
+# rejected and the header falls back to the drawn gel badge instead.
+# ---------------------------------------------------------------------------
+FROSTBYTE_ICON = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons/frostbyte_metoc_icon.svg"
+BADGE_EMBLEM_SCALE = 1.8   # emblem height as a multiple of the header-bar height
+EMBLEM_DRAW_SCALE = 0.72   # shrink ONLY the drawn emblem; layout/anchor stay put
+_ICON_CACHE = {}
+
+
+def _icon_looks_valid(arr):
+    """Reject a degenerate rasterization (the 'black circle' a weak SVG renderer
+    produces when it drops the clipped/filtered/gradient interior). A correct
+    emblem spans navy/cyan/white/silver, so it has real color spread and a
+    meaningful fraction of bright pixels; a flattened dark disc has neither."""
+    if arr is None or getattr(arr, 'ndim', 0) != 3 or arr.shape[2] < 3:
+        return False
+    opaque = arr[..., 3] > 30 if arr.shape[2] == 4 else np.ones(arr.shape[:2], bool)
+    if opaque.sum() < 0.05 * opaque.size:
+        return False
+    rgb = arr[..., :3].astype(np.float32)[opaque]
+    spread = float(rgb.std())
+    lum = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+    bright_frac = float((lum > 120).mean())
+    return spread > 22.0 and bright_frac > 0.03
+
+
+def load_badge_icon(path=FROSTBYTE_ICON, px=512):
+    """Rasterize the FrostByte emblem to an RGBA array (cached). Tries, in order:
+    a same-named .png next to the SVG, cairosvg, then ImageMagick `convert`. Each
+    result is sanity-checked, so a weak renderer's black-disc output is rejected
+    and the caller falls back to the drawn gel badge instead. Returns the array
+    or None."""
+    if path in _ICON_CACHE:
+        return _ICON_CACHE[path]
+    arr = None
+
+    def _try(loader, why):
+        nonlocal arr
+        if arr is not None:
+            return
+        try:
+            cand = loader()
+        except Exception as e:
+            logging.debug(f"badge: {why} failed ({e}).")
+            return
+        if cand is None:
+            return
+        if _icon_looks_valid(cand):
+            arr = cand
+        else:
+            logging.debug(f"badge: {why} produced a degenerate (likely all-dark) "
+                          f"image; rejecting. Use librsvg/cairosvg for the emblem.")
+
+    png_path = os.path.splitext(path)[0] + '.png'
+
+    def _from_png():
+        from PIL import Image
+        return np.asarray(Image.open(png_path).convert('RGBA')) if os.path.exists(png_path) else None
+
+    def _from_cairosvg():
+        if not os.path.exists(path):
+            return None
+        import cairosvg
+        from PIL import Image
+        png = cairosvg.svg2png(url=path, output_width=px, output_height=px)
+        return np.asarray(Image.open(io.BytesIO(png)).convert('RGBA'))
+
+    def _from_convert():
+        if not os.path.exists(path):
+            return None
+        import subprocess, tempfile
+        from PIL import Image
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tf:
+            tmp = tf.name
+        subprocess.run(['convert', '-background', 'none', '-density', '300',
+                        path, '-resize', f'{px}x{px}', f'png32:{tmp}'],
+                       check=True, capture_output=True, timeout=30)
+        out = np.asarray(Image.open(tmp).convert('RGBA'))
+        try: os.remove(tmp)
+        except Exception: pass
+        return out
+
+    _try(_from_png, "PNG next to SVG")
+    _try(_from_cairosvg, "cairosvg")
+    _try(_from_convert, "ImageMagick convert")
+
+    if arr is None:
+        logging.info(f"Badge emblem unavailable/garbled for {path}; using the drawn "
+                     f"FROSTBYTE gel badge. For the emblem, install librsvg2-bin and run "
+                     f"'rsvg-convert -w 1024 -h 1024 <svg> -o <samename>.png', or pip install cairosvg.")
+    _ICON_CACHE[path] = arr
+    return arr
+
+
+def draw_frostbyte_icon(fig, x_right, y_bottom, size_frac, icon=None):
+    """Place the square FrostByte emblem with its right edge at x_right and its
+    bottom at y_bottom (figure fractions), kept square in inches and sized to
+    `size_frac` of the figure height. Returns the badge's left x for layout, or
+    None if the icon couldn't be loaded."""
+    if icon is None:
+        icon = load_badge_icon()
+    if icon is None:
+        return None
+    fig_w_in, fig_h_in = fig.get_size_inches()
+    w_frac = (size_frac * fig_h_in) / fig_w_in        # square in inches
+    x0 = x_right - w_frac
+    iax = fig.add_axes([x0, y_bottom, w_frac, size_frac], zorder=34)
+    iax.imshow(icon, interpolation='antialiased')
+    iax.axis('off')
+    iax.patch.set_alpha(0.0)
+    return x0
+
+
+def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
+    """Greedy word-wrap `title` into at most `max_lines` rows, returning
+    (lines, ts) for the LARGEST font in `size_ladder` (points) whose wrap fits
+    `avail_frac` (figure-fraction width). Character widths use the same bold
+    ~0.62-em/char estimate as the single-line auto-fit in draw_glass_map_header.
+    A leading em-dash / hyphen on a continuation row is dropped, so a title
+    split at its ' — ' separator reads cleanly. Falls back to the smallest
+    ladder size (accepting however many rows it needs) so a stray long word
+    can never overflow the bar."""
+    def _wrap(ts):
+        budget = max(1.0, avail_frac * fig_w_pt / (ts * 0.62))   # chars per row
+        lines, cur = [], ''
+        for word in title.split(' '):
+            trial = (cur + ' ' + word).strip()
+            if len(trial) <= budget or not cur:
+                cur = trial
+            else:
+                lines.append(cur); cur = word
+        if cur:
+            lines.append(cur)
+        return [lines[0]] + [re.sub(r'^[—\-]\s*', '', ln) for ln in lines[1:]]
+    for ts in size_ladder:
+        lines = _wrap(ts)
+        if len(lines) <= max_lines:
+            return lines, ts
+    return _wrap(size_ladder[-1]), size_ladder[-1]
+
+
+def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text="FROSTBYTE", accent=GLASS_ACCENT, ax=None):
+    title = sector_title(title)   # --sector localizes every map's title in one place
+    """Glossy map header in the flat blue-line theme (matching skewt.py): a
+    glossy title bar anchored to the map's LEFT edge (title left, valid time
+    right), the FrostByte emblem at the top-RIGHT of the frame, and the byline
+    nested just UNDER the bar, right-aligned to the bar's right edge. `tray` is
+    accepted for call-site compatibility but no longer used — with the frosted
+    tray gone, the bar anchors to the map's own left edge (x0).
+
+    If `ax` is provided, x0/width are OVERRIDDEN by the axes' actual drawn
+    position (after cartopy's equal-aspect shrink), so the bar and emblem stay
+    flush with the map on any domain aspect ratio (AU/NZ, WPac, city zooms)."""
+    map_top = None
+    if ax is not None:
+        try:
+            ax.apply_aspect()               # settle the equal-aspect box shrink
+            pos = ax.get_position()
+            x0, width = pos.x0, pos.width
+            map_top = pos.y1                # drawn top edge — caps a stacked bar's growth
+        except Exception as e:
+            logging.warning(f"Header ax-alignment failed, using x0/width: {e}")
+        # FrostByte in-map watermark. The header is the one chokepoint every
+        # wm-family product (CONUS + sectors, forecast_maps, the regional
+        # adapters, cross_section) passes through with the map axes in hand,
+        # so stamping here covers them all without touching each save site.
+        try:
+            from fb_watermark import draw_map_watermark
+            draw_map_watermark(ax)
+        except Exception:
+            pass
+    fw, fh = fig.get_size_inches()
+    frame_left = x0
+    frame_right = x0 + width
+
+    bh = 0.052
+    icon_top = 0.995                       # top edge shared by the emblem and the bar
+    icon_right = frame_right
+
+    # Emblem square, TOP-anchored, at the frame's top-right.
+    size_frac = max(bh * BADGE_EMBLEM_SCALE, 0.045)
+    icon_w = (size_frac * fh) / fw
+    icon_x0 = icon_right - icon_w
+    icon_y0 = icon_top - size_frac
+    icon_cy = icon_top - size_frac / 2.0
+
+    # --- Title bar: anchored at the map's left edge, extending to just before the
+    #     emblem. The byline now lives UNDER the bar, so no right-hand reserve. ---
+    by = icon_top - bh
+    right_gap = 0.012
+    bar_x0 = frame_left
+    bar_w = max((icon_x0 - right_gap) - bar_x0, 0.20)
+
+    n = len(title)
+    ts = 21 if n <= 38 else (18 if n <= 50 else (16 if n <= 62 else 14))
+    # Auto-fit: the length->size ladder above assumes the wide CONUS-style bar
+    # (~0.85 of the figure). Squarer domains (e.g. the Mideast box, ~1.3
+    # aspect) shrink the equal-aspect axes — and with them this bar — to ~0.5,
+    # where even short titles run under the right-aligned valid time. Estimate
+    # both strings' widths (bold ~0.62 em/char; digits+stroke in the date run
+    # wider, ~0.80) and step the title size down until they coexist. Regions
+    # whose titles already fit take the ladder size unchanged.
+    fig_w_pt = fw * 72.0
+    date_frac = (len(date_str) * 14 * 0.80) / fig_w_pt
+    avail = bar_w - 0.022 - date_frac - 0.015
+    while ts > 10 and (n * ts * 0.62) / fig_w_pt > avail:
+        ts -= 1
+
+    if (n * ts * 0.62) / fig_w_pt <= avail:
+        # --- Single line (CONUS + wide domains): title left, valid time right ---
+        _gel_bar(fig, bar_x0, by, bar_w, bh, '#11314d', accent, accent)
+        fig.text(bar_x0 + 0.010, by + bh / 2, title, color='white', fontsize=ts, fontweight='bold',
+                 ha='left', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=3, foreground='black')])
+        fig.text(bar_x0 + bar_w - 0.012, by + bh / 2, date_str, color='#BFEFFF', fontsize=14, fontweight='bold',
+                 ha='right', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
+        # --- Byline nested just UNDER the bar, right edge aligned to the bar's right edge ---
+        fig.text(bar_x0 + bar_w, by - 0.006, "created by: Evan J. Lane",
+                 color='#9AA0A6', fontsize=9, ha='right', va='top', zorder=33)
+    else:
+        # --- Stacked layout: even at the 10-pt floor the title won't share this
+        #     (equal-aspect-shrunk) bar with the valid time — the near-square
+        #     AU/NZ regional boxes (Perth, Tasman, Brisbane, ...) and other
+        #     squarer domains. Word-wrap the title across up to two rows, then
+        #     drop the valid time (with the byline tucked to its right) onto a
+        #     final row. The bar grows DOWNWARD only as far as the map's top edge
+        #     allows, so it never overruns the chart. ---
+        title_lines, ts = _wrap_title_lines(
+            title, bar_w - 0.024, fig_w_pt, (18, 17, 16, 15, 14, 13, 12, 11))
+        n_rows = len(title_lines) + 1
+        cap_bottom = (map_top + 0.006) if map_top is not None else 0.905
+        bh_s = min(n_rows * (1.5 * ts / 72.0 / fh) + 0.012, icon_top - cap_bottom)
+        by_s = icon_top - bh_s
+        _gel_bar(fig, bar_x0, by_s, bar_w, bh_s, '#11314d', accent, accent)
+        inner_top, inner_bot = icon_top - 0.008, by_s + 0.006
+        step = (inner_top - inner_bot) / n_rows
+        for i, line in enumerate(title_lines):
+            fig.text(bar_x0 + 0.012, inner_top - (i + 0.5) * step, line,
+                     color='white', fontsize=ts, fontweight='bold', ha='left', va='center',
+                     zorder=33, path_effects=[pe.withStroke(linewidth=3, foreground='black')])
+        cy = inner_top - (n_rows - 0.5) * step
+        fig.text(bar_x0 + 0.012, cy, date_str, color='#BFEFFF',
+                 fontsize=max(11, min(13, ts - 2)), fontweight='bold', ha='left', va='center',
+                 zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
+        fig.text(bar_x0 + bar_w - 0.012, cy, "created by: Evan J. Lane",
+                 color='#9AA0A6', fontsize=9, ha='right', va='center', zorder=33)
+
+    # --- FrostByte emblem (or gel fallback) at the frame's top-right ---
+    _icon = load_badge_icon()
+    if _icon is not None:
+        # Shrink only the drawn emblem, keeping its TOP-RIGHT corner exactly where
+        # it was (icon_right / icon_top). The title bar and byline are computed
+        # from the original size_frac, so nothing else moves.
+        emblem_frac = size_frac * EMBLEM_DRAW_SCALE
+        draw_frostbyte_icon(fig, icon_right, icon_top - emblem_frac, emblem_frac, icon=_icon)
+    else:
+        _gel_bar(fig, icon_x0, icon_y0, icon_w, size_frac, accent, accent, 'white')
+        bn = len(badge_text)
+        bs = 13 if bn <= 9 else (11 if bn <= 13 else 9)
+        fig.text(icon_x0 + icon_w / 2, icon_cy, badge_text, color='white', fontsize=bs, fontweight='bold',
+                 ha='center', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
+
+
+def glassify_colorbar(fig, cb, pad=0.010, bottom_pad=0.024):
+    """Flat blue-line theme: give the colorbar just the FrostByte cyan rim, with
+    no frosted-glass tray behind it (pad/bottom_pad kept for call-site
+    compatibility)."""
+    try:
+        cb.outline.set_edgecolor(GLASS_ACCENT)
+        cb.outline.set_linewidth(1.6)
+    except Exception as e:
+        logging.warning(f"glassify_colorbar failed: {e}")
+
+
+def style_axes_blue_border(ax, accent=GLASS_ACCENT, lw=2.2):
+    """Recolor the map's own frame to the FrostByte cyan 'blue-theme' line,
+    replacing the old frosted-glass tray. Works for plain Matplotlib axes and for
+    Cartopy GeoAxes, which expose the frame as the 'geo' spine on modern cartopy
+    or as outline_patch on older versions. Ticks/labels stay white."""
+    if ax is None:
+        return
+    try:
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+            spine.set_edgecolor(accent)
+            spine.set_linewidth(lw)
+    except Exception:
+        pass
+    op = getattr(ax, 'outline_patch', None)     # cartopy < 0.18 fallback
+    if op is not None:
+        try:
+            op.set_edgecolor(accent)
+            op.set_linewidth(lw)
+        except Exception:
+            pass
+
+
+def add_map_glass_tray(fig, ax, extent=None, lat_label_w=0.027, lon_label_h=0.020,
+                       gap=0.008, side_pad=0.010, top_pad=0.012):
+    """Flat blue-line map frame (replaces the old frosted-glass tray): recolor the
+    map's own border to the FrostByte cyan and draw no panel behind it. Kept under
+    the original name/signature so existing call sites work unchanged; returns
+    None (the header no longer aligns to a tray)."""
+    style_axes_blue_border(ax)
+    return None
+
+
+# --- Image-based legend handles (for the front symbols) ---
+import matplotlib.image as mpimg
+from matplotlib.image import BboxImage
+from matplotlib.transforms import Bbox, TransformedBbox
+from matplotlib.legend_handler import HandlerBase
+
+ICON_DIR = "/media/evan/Main/frostbyte/frostbyte_project/icons/"
+FRONT_ICON_FILES = {
+    'cold':       'Cold_front_symbol.png',
+    'warm':       'Warm_front_symbol.png',
+    'stationary': 'Stationary_front_symbol.png',
+    'occluded':   'Occluded_front_symbol.png',
+}
+
+
+class HandlerImage(HandlerBase):
+    """Legend handler that renders a PNG stretched to fill the handle box, so a
+    front-symbol image can be used as a legend swatch."""
+    def __init__(self, image_data, **kw):
+        super().__init__(**kw)
+        self.image_data = image_data
+
+    def create_artists(self, legend, orig_handle, xdescent, ydescent, width, height, fontsize, trans):
+        bb = Bbox.from_bounds(xdescent, ydescent, width, height)
+        image = BboxImage(TransformedBbox(bb, trans), interpolation='bilinear', clip_on=False, zorder=5)
+        image.set_data(self.image_data)
+        return [image]
+
+
+def load_front_icons(icon_dir=ICON_DIR):
+    """Load the four front-symbol PNGs. Returns a dict {key: image_array or None}.
+    Missing files degrade gracefully (None) so the caller can fall back to lines."""
+    icons = {}
+    for key, fname in FRONT_ICON_FILES.items():
+        path = os.path.join(icon_dir, fname)
+        try:
+            icons[key] = mpimg.imread(path)
+        except Exception as e:
+            logging.warning(f"Front legend icon not found ({path}): {e}")
+            icons[key] = None
+    return icons
+# ====================================================================
+
+# Physics Constants
+G = 9.80665          
+RD = 287.05          
+LAPSE_RATE = 0.0065  
+EARTH_RADIUS = 6371000 
+OMEGA = 7.292e-5  
+
+# ====================================================================
+# 1. COLORMAPS & STYLING
+# ====================================================================
+
+def get_ga_temp_cmap():
+    color_stops_data = [
+        (-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"), 
+        (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"), 
+        (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"), 
+        (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"), 
+        (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"), 
+        (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"), 
+        (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"), 
+        (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"), 
+        (125, "#FFDDC1"), (130, "#FFFFFF")
+    ]
+    min_val, max_val = -100, 130
+    normalized_stops = [((v - min_val) / (max_val - min_val), c) for v, c in color_stops_data]
+    return mcolors.LinearSegmentedColormap.from_list('ga_temp_cmap', normalized_stops)
+
+# helper functions
+def outline_legend(leg, outline=TEXT_OUTLINE, zorder=20):
+    """Give a legend's white title and entry labels the standard black outline,
+    and frost its frame to match the glassy theme (cyan rim, translucent body,
+    rounded corners when the legend was built with fancybox=True).
+
+    Also lifts the whole box above every in-axes map annotation — reference
+    city names sit at z 12 (interstate shields 11.5/11.6, ITCZ/jet stamps
+    16-17), so anything lower lets those labels paint across the key."""
+    if leg is None:
+        return leg
+    leg.set_zorder(zorder)
+    title = leg.get_title()
+    if title is not None and title.get_text():
+        title.set_path_effects(outline)
+    for txt in leg.get_texts():
+        txt.set_path_effects(outline)
+    # --- Glassy frame ---
+    try:
+        fr = leg.get_frame()
+        fr.set_facecolor(GLASS_FILL)
+        fr.set_edgecolor(GLASS_ACCENT)
+        fr.set_alpha(0.72)
+        fr.set_linewidth(1.6)
+        try:
+            fr.set_boxstyle("round,pad=0.4,rounding_size=0.04")  # only sticks if fancybox frame
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return leg
+
+# ====================================================================
+# 2. PHYSICS & CALCULATIONS
+# ====================================================================
+
+def calculate_adjusted_mslp(p_sfc, t_sfc_k, elevation_m):
+    elevation_safe = np.where(elevation_m < 0, 0, elevation_m)
+    base = 1.0 - ((LAPSE_RATE * elevation_safe) / (t_sfc_k + (LAPSE_RATE * elevation_safe)))
+    exponent = - (G / (RD * LAPSE_RATE))
+    return p_sfc * (base ** exponent)
+
+def get_dlon_dlat(lat, lon):
+    if lon.ndim == 2:
+        dlon = np.abs(np.mean(np.diff(lon, axis=1)))
+        dlat = np.abs(np.mean(np.diff(lat, axis=0)))
+    else:
+        dlon = np.abs(lon[1] - lon[0])
+        dlat = np.abs(lat[1] - lat[0])
+    if dlon == 0: dlon = 0.1
+    if dlat == 0: dlat = 0.1
+    return dlon, dlat
+
+def compute_wind_speed(u, v):
+    return np.sqrt(u**2 + v**2) * 1.94384
+
+def _lat_row_sign(lat):
+    """+1.0 if latitude increases with row index (south->north, e.g. the internal
+    np.arange display mesh), -1.0 if it decreases (north->south, e.g. raw GFS
+    grids). Meridional centered differences must be multiplied by this so that
+    d/dy always points NORTH regardless of how the grid rows are ordered."""
+    lat = np.asarray(lat)
+    d = np.nanmean(np.diff(lat, axis=0)) if lat.ndim == 2 else np.nanmean(np.diff(lat))
+    return 1.0 if d >= 0 else -1.0
+
+def compute_vorticity(u, v, lat, lon):
+    lat_rad = np.deg2rad(lat)
+    dlon, dlat = get_dlon_dlat(lat, lon)
+    dx = EARTH_RADIUS * np.cos(lat_rad) * np.deg2rad(dlon)
+    dy = EARTH_RADIUS * np.deg2rad(dlat) * _lat_row_sign(lat)
+    v_x = np.full_like(v, np.nan)
+    u_y = np.full_like(u, np.nan)
+    
+    if dx.ndim == 2: v_x[:, 1:-1] = (v[:, 2:] - v[:, :-2]) / (2 * dx[:, 1:-1])
+    else: v_x[:, 1:-1] = (v[:, 2:] - v[:, :-2]) / (2 * dx[:, None])
+    u_y[1:-1, :] = (u[2:, :] - u[:-2, :]) / (2 * dy)
+    
+    return (v_x - u_y) * 1e5
+
+def compute_advection(phi, u, v, lat, lon):
+    lat_rad = np.deg2rad(lat)
+    dlon, dlat = get_dlon_dlat(lat, lon)
+    dx = EARTH_RADIUS * np.cos(lat_rad) * np.deg2rad(dlon)
+    dy = EARTH_RADIUS * np.deg2rad(dlat) * _lat_row_sign(lat)
+    phi_x = np.full_like(phi, np.nan)
+    phi_y = np.full_like(phi, np.nan)
+    
+    if dx.ndim == 2: phi_x[:, 1:-1] = (phi[:, 2:] - phi[:, :-2]) / (2 * dx[:, 1:-1])
+    else: phi_x[:, 1:-1] = (phi[:, 2:] - phi[:, :-2]) / (2 * dx[:, None])
+    phi_y[1:-1, :] = (phi[2:, :] - phi[:-2, :]) / (2 * dy)
+    
+    return u * phi_x + v * phi_y
+
+
+def compute_cyclonic_curvature(u, v, lat, lon, smooth_sigma=1.0, kappa_sigma=3.0):
+    """Signed streamline curvature, sign-normalised so POSITIVE = CYCLONIC in
+    BOTH hemispheres (NH cyclonic is CCW, SH cyclonic is CW):
+
+        kappa = (u^2 dv/dx - v^2 du/dy + uv (dv/dy - du/dx)) / |V|^3
+
+    kappa's units are 1/m and are INDEPENDENT of the wind's speed unit (m/s or
+    knots cancel), so 1/kappa is the local streamline turning radius in metres.
+    The 300-hPa jet logic uses this twice: to demote cyclonic warm arcs out of
+    the STJ class, and to reject tropical-cyclone wind maxima as jet cores —
+    a TC eyewall/CDO ring turns with a radius of O(100-300 km), while even a
+    hard trough-base jet streak stays >~1000 km."""
+    lat = np.asarray(lat, dtype=float)
+    u_s = gaussian_filter(u, sigma=smooth_sigma)
+    v_s = gaussian_filter(v, sigma=smooth_sigma)
+    lat_rad = np.deg2rad(lat)
+    dx_m = np.gradient(lon, axis=1) * 111320.0 * np.maximum(np.cos(lat_rad), 0.05)
+    dy_m = np.gradient(lat, axis=0) * 111320.0
+    dudx = np.gradient(u_s, axis=1) / dx_m
+    dudy = np.gradient(u_s, axis=0) / dy_m
+    dvdx = np.gradient(v_s, axis=1) / dx_m
+    dvdy = np.gradient(v_s, axis=0) / dy_m
+    spd = np.sqrt(u_s ** 2 + v_s ** 2)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        kappa = (u_s ** 2 * dvdx - v_s ** 2 * dudy
+                 + u_s * v_s * (dvdy - dudx)) / np.maximum(spd, 1e-6) ** 3
+    kappa = gaussian_filter(np.nan_to_num(kappa), sigma=kappa_sigma)
+    return kappa * np.sign(lat)
+
+
+# ====================================================================
+# MONSOONAL TROUGH / ITCZ AXIS  (opt-in surface overlay, --itcz)
+# ====================================================================
+# The near-equatorial trough where the trade winds (open-ocean ITCZ) or the
+# monsoon flow (land monsoon trough) converge into a cyclonic shear line.
+# Located objectively as the LOW-LEVEL (850 hPa) ZONAL-WIND REVERSAL on its
+# cyclonic-shear side — the line where u crosses zero with westerlies
+# (monsoon / equatorial flow) equatorward and trade easterlies poleward —
+# traced as a quasi-zonal polyline with the SAME offscreen zero-contour trick
+# the synthesized fronts use. Working from u=0 rather than relative vorticity
+# (a wind derivative, hence noise-amplifying) keeps the axis on the SYNOPTIC
+# reversal instead of chasing mesoscale wind wrinkles. Drawn in the WMO
+# surface-analysis convention: a black-cased line carrying a repeating
+# long-dash / double-dot pattern.
+#
+# Every regional adapter already fetches 850 hPa u/v for its upper-air
+# products (fetch_gfs_upper(85000)), so this is a draw-time overlay: hand
+# overlay_itcz the 850 wind mesh and it detects + draws, or draws nothing.
+
+ITCZ_COLOR      = '#FF2E9A'   # bright rose-magenta: distinct from the fronts
+                              # (blue/red/purple), troughs (orange) and tropical
+                              # waves (yellow) that can share a surface chart
+ITCZ_BELT_LAT   = 25.0        # |lat| ceiling: the ITCZ / monsoon trough lives in
+                              # the deep tropics; 25 keeps the subtropical ridge's
+                              # own easterly<->westerly reversal out of the search
+ITCZ_EQ_SKIP    = 2.0         # skip the +/- this equatorial strip (deg)
+ITCZ_SMOOTH_SIG = 5.0         # gaussian sigma (grid cells) on the 850 u field;
+                              # heavy on purpose — we want the SYNOPTIC reversal,
+                              # not mesoscale wind wrinkles
+ITCZ_SHEAR_MIN  = 0.6         # (m/s)/deg: minimum cyclonic meridional shear
+                              # across the axis, so a real wind reversal qualifies
+                              # and a u=0 wiggle in near-calm air does not
+ITCZ_MIN_KM     = 2200.0      # minimum along-axis length: basin-scale only. The
+                              # overlay is opt-in and conservative by design —
+                              # better to draw nothing than a spurious squiggle
+ITCZ_MAX_TILT   = 0.9         # sum|dlat|/sum|dlon| ceiling -> quasi-zonal only;
+                              # rejects the near-meridional u=0 crossings a
+                              # closed low or a col in the flow would throw off
+ITCZ_EDGE_DEG   = 0.6         # keep the axis this far off the map frame (deg)
+ITCZ_MAX_COUNT  = 2           # at most N axes (e.g. a split ITCZ / twin trough)
+ITCZ_LON_OVERLAP = 0.25       # two axes sharing more than this fraction of the
+                              # shorter one's longitude span are a fork, not two
+                              # features -> keep the equatorward (ITCZ) branch
+
+
+def locate_itcz(lon2d, lat2d, u, v, extent=None):
+    """Place the monsoonal trough / ITCZ axis as the low-level ZONAL-WIND
+    REVERSAL on its cyclonic-shear side: the line where the (heavily smoothed)
+    850 hPa zonal wind crosses zero with u decreasing polewards — monsoon /
+    equatorial westerlies on the equatorward flank, trade easterlies on the
+    poleward flank. Tracing u=0 (a field, not a derivative) keeps the axis on
+    the synoptic reversal instead of chasing the mesoscale noise a vorticity
+    field is full of. Returns (xs, ys) lon/lat polylines, strongest first.
+
+    ``v`` is accepted for API symmetry (and a possible future convergence gate)
+    but is not used by the current zonal-reversal method."""
+    lon2d = np.asarray(lon2d, dtype=float)
+    lat2d = np.asarray(lat2d, dtype=float)
+    u = np.asarray(u, dtype=float)
+    # GFS hands back 0..360 longitudes; a signed-frame domain (Atlantic / E Pac,
+    # extent[0] < 0) needs them wrapped to -180..180 so the extent gate and the
+    # drawn axis land in the map's own frame. Positive-frame boxes (WPac / AU /
+    # Mideast) are already consistent and left untouched.
+    if extent is not None and extent[0] < 0:
+        lon2d = ((lon2d + 180.0) % 360.0) - 180.0
+
+    us = _nan_gaussian(u, ITCZ_SMOOTH_SIG)
+    # Meridional shear in TRUE-latitude terms (signed by the mesh's row order),
+    # then hemisphere-normalised so shear < 0 == CYCLONIC in BOTH hemispheres.
+    dlat_deg = np.gradient(lat2d, axis=0)
+    dphi = np.where(np.abs(dlat_deg) < 1e-6, np.nan, dlat_deg)
+    dudy = np.gradient(us, axis=0) / dphi              # (m/s)/deg, +ve = northward
+    shear = dudy * np.sign(lat2d)
+
+    abslat = np.abs(lat2d)
+    zone = (np.isfinite(us) & (shear < 0)
+            & (abslat <= ITCZ_BELT_LAT) & (abslat >= ITCZ_EQ_SKIP))
+    if extent is not None:
+        zone &= ((lon2d >= extent[0] + ITCZ_EDGE_DEG)
+                 & (lon2d <= extent[1] - ITCZ_EDGE_DEG)
+                 & (lat2d >= extent[2] + ITCZ_EDGE_DEG)
+                 & (lat2d <= extent[3] - ITCZ_EDGE_DEG))
+    if not zone.any():
+        return []
+    masked = np.where(zone, us, np.nan)
+
+    figt = plt.figure(figsize=(1, 1))
+    axt = figt.add_subplot(111)
+    try:
+        cs = axt.contour(lon2d, lat2d, masked, levels=[0.0])
+        segs = [s for lev in cs.allsegs for s in lev]
+    finally:
+        plt.close(figt)
+    if not segs:
+        return []
+
+    # Mesh-aware O(1) nearest-cell sampler (regular GFS grid; a signed step
+    # handles a N->S mesh because both terms flip together).
+    lon1d, lat1d = lon2d[0, :], lat2d[:, 0]
+    slon = lon1d[1] - lon1d[0]
+    slat = lat1d[1] - lat1d[0]
+    ny, nx = us.shape
+
+    def sample(field, seg):
+        ii = np.clip(np.round((seg[:, 0] - lon1d[0]) / slon).astype(int), 0, nx - 1)
+        jj = np.clip(np.round((seg[:, 1] - lat1d[0]) / slat).astype(int), 0, ny - 1)
+        return field[jj, ii]
+
+    from scipy.ndimage import gaussian_filter1d
+    out = []
+    for seg in segs:
+        if len(seg) < 8:
+            continue
+        dlon_seg = np.abs(np.diff(seg[:, 0]))
+        dlat_seg = np.abs(np.diff(seg[:, 1]))
+        zonal = float(dlon_seg.sum())
+        if zonal < 1e-6 or float(dlat_seg.sum()) / zonal > ITCZ_MAX_TILT:
+            continue                                   # quasi-zonal only
+        path_km = float(np.hypot(
+            np.diff(seg[:, 0]) * 111.0 * np.cos(np.radians(seg[:-1, 1])),
+            np.diff(seg[:, 1]) * 111.0).sum())
+        if path_km < ITCZ_MIN_KM:
+            continue
+        # A genuine reversal: the cross-axis cyclonic shear must actually bite.
+        strength = float(np.nanmean(np.abs(sample(shear, seg))))
+        if not np.isfinite(strength) or strength < ITCZ_SHEAR_MIN:
+            continue
+        xs = gaussian_filter1d(seg[:, 0], 1.5)
+        ys = gaussian_filter1d(seg[:, 1], 1.5)
+        step = max(1, len(xs) // 150)
+        out.append((strength * path_km, xs[::step], ys[::step]))
+
+    # De-fork: two u=0 reversals stacked at the SAME meridians (e.g. off West
+    # Africa the ITCZ near 12N and the Saharan intertropical-discontinuity near
+    # 20N) would draw as a fork. Walk candidates equatorward-first and keep one
+    # only if it doesn't overlap an already-kept axis in longitude — so the
+    # ITCZ proper wins and the poleward branch is dropped, while a genuinely
+    # SPLIT ITCZ (separate longitude bands, no overlap) keeps both.
+    out.sort(key=lambda t: (abs(float(np.mean(t[2]))), -t[0]))
+    kept = []
+    for cand in out:
+        _, xs, ys = cand
+        lo, hi = float(xs.min()), float(xs.max())
+        span = max(hi - lo, 1e-6)
+        forked = False
+        for _, kxs, _ in kept:
+            klo, khi = float(kxs.min()), float(kxs.max())
+            ov = min(hi, khi) - max(lo, klo)
+            if ov > 0 and ov / min(span, max(khi - klo, 1e-6)) > ITCZ_LON_OVERLAP:
+                forked = True
+                break
+        if not forked:
+            kept.append(cand)
+        if len(kept) >= ITCZ_MAX_COUNT:
+            break
+    return [(xs, ys) for _, xs, ys in kept]
+
+
+def _itcz_dashes(scale=1.0):
+    """WMO ITCZ pattern in points: long dash, gap, dot, gap, dot, gap. The 0.1
+    'on' segments render as round dots under a round cap style."""
+    return (14 * scale, 5 * scale, 0.1, 5 * scale, 0.1, 5 * scale)
+
+
+def itcz_legend_handle(label='ITCZ / Monsoon Trough'):
+    """A legend key matching the drawn axis (for adapters that expose one)."""
+    import matplotlib.lines as mlines
+    return mlines.Line2D([], [], color=ITCZ_COLOR, lw=2.6, label=label,
+                         dashes=_itcz_dashes(0.7), dash_capstyle='round',
+                         solid_capstyle='round',
+                         path_effects=[pe.Stroke(linewidth=4.2, foreground='black'),
+                                       pe.Normal()])
+
+
+def draw_itcz(ax, axes, label=True):
+    """Draw each (xs, ys) axis from locate_itcz in the WMO ITCZ convention:
+    a black-cased line carrying the long-dash / double-dot pattern."""
+    if not axes:
+        return
+    dashes = _itcz_dashes()
+    for xs, ys in axes:
+        ax.plot(xs, ys, transform=ccrs.PlateCarree(), color=ITCZ_COLOR, lw=2.8,
+                dashes=dashes, dash_capstyle='round', solid_capstyle='round',
+                zorder=16,
+                path_effects=[pe.Stroke(linewidth=5.0, foreground='black'),
+                              pe.Normal()])
+    if label:
+        xs, ys = max(axes, key=lambda a: len(a[0]))
+        mid = len(xs) // 2
+        ax.text(xs[mid], ys[mid] + 0.5, 'ITCZ / MONSOON TROUGH',
+                transform=ccrs.PlateCarree(), color=ITCZ_COLOR, fontsize=9.5,
+                fontweight='bold', ha='center', va='bottom',
+                path_effects=TEXT_OUTLINE, zorder=17)
+
+
+def overlay_itcz(ax, extent, lon2d, lat2d, u850, v850, label=True):
+    """Detect + draw the monsoonal trough / ITCZ axis from an 850 hPa wind mesh
+    (the dict a regional adapter's fetch_gfs_upper(85000) returns). Returns the
+    number of axes drawn; any failure degrades to 0 and leaves the map intact."""
+    try:
+        axes = locate_itcz(lon2d, lat2d, u850, v850, extent=extent)
+        if not axes:
+            logging.info("    No monsoon-trough / ITCZ axis met the criteria.")
+            return 0
+        draw_itcz(ax, axes, label=label)
+        logging.info(f"    Monsoon-trough / ITCZ: drew {len(axes)} axis "
+                     f"segment(s).")
+        return len(axes)
+    except Exception as e:
+        logging.warning(f"ITCZ overlay failed (map continues without): {e}")
+        return 0
+
+
+def detect_closed_low_zone(grid_x, grid_y, hgt, u, v,
+                           scale_deg=5.0, vort_core_deg=2.0, vort_thresh=8.0,
+                           exclusion_radius_deg=6.0, edge_margin_deg=1.5):
+    """Closed-low / tropical-cyclone detector — the SAME physics test
+    draw_shortwave_axes already trusts: a centre is a CLOSED height minimum
+    over ~scale_deg whose OWN small-radius vorticity core is strongly
+    cyclonic. Returns (bool zone mask dilated to exclusion_radius_deg,
+    list of (lon, lat) centres). Used by the 300-hPa jet logic so a TC's
+    wind ring is never contoured as a jet streak or traced as a jet axis."""
+    from scipy.ndimage import maximum_filter, minimum_filter, distance_transform_edt
+    lat1, lon1 = grid_y[:, 0], grid_x[0, :]
+    d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
+                   abs(float(np.nanmean(np.diff(lon1)))))
+    hgt_s = gaussian_filter(hgt, sigma=2.0)
+    smooth_vort = gaussian_filter(compute_vorticity(u, v, grid_y, grid_x), sigma=2.0)
+    finite_vort = np.where(np.isfinite(smooth_vort), smooth_vort, -1e9)
+    closure_win = max(int(round(scale_deg / d_deg)), 3)
+    vort_win = max(int(round(vort_core_deg / d_deg)), 3)
+    interior = ((grid_x > EXTENT[0] + edge_margin_deg) & (grid_x < EXTENT[1] - edge_margin_deg) &
+                (grid_y > EXTENT[2] + edge_margin_deg) & (grid_y < EXTENT[3] - edge_margin_deg))
+    tc_center = ((hgt_s == minimum_filter(hgt_s, size=closure_win)) &
+                 (maximum_filter(finite_vort, size=vort_win) >= vort_thresh) & interior)
+    centres = [(float(grid_x[cy, cx]), float(grid_y[cy, cx]))
+               for cy, cx in zip(*np.where(tc_center))]
+    if tc_center.any():
+        zone = (distance_transform_edt(~tc_center) * d_deg) <= exclusion_radius_deg
+    else:
+        zone = np.zeros(hgt_s.shape, dtype=bool)
+    return zone, centres
+
+
+# ====================================================================
+# --- JET CLASSIFICATION (STJ / PFJ / AJ), 300 & 200 hPa -------------
+# ====================================================================
+# The three westerly jets are DIFFERENT beasts and get different numbers:
+# the subtropical jet (angular-momentum jet on the Hadley-cell rim) is the
+# planet's strongest and cores at 200 hPa; the polar-front jet cores near
+# 300 hPa; the arctic jet is the weakest and cores at 400-500 hPa, so it
+# presents 15-25 kt weaker than its core on BOTH chart levels. One flat
+# 45-kt membership / 80-kt seed (the old logic) therefore both drowned the
+# STJ in sub-jet fluff AND made a real 60-75 kt arctic jet untraceable.
+JET_AJ, JET_PFJ, JET_STJ = 0, 1, 2
+JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
+JET_CLASS_COLORS = {JET_AJ: '#E6E6FA', JET_PFJ: '#00BFFF', JET_STJ: '#FF4500'}
+JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
+
+# Per-level (Pa) / per-class thresholds, all in KNOTS:
+#   mask   = minimum speed to BE that jet (membership; axis tracing floor)
+#   core   = minimum speed for a jet MAX to seed an axis
+#   streaks= per-class isotach ladder for the streak contours
+#   stj_hgt_floor = minimum geopotential height (m) of the chart level for
+#       the STJ class — the STJ rides the poleward rim of the high-thickness
+#       subtropical column, so low-height (troughy/polar) columns can't be
+#       STJ no matter how warm T500 is. Kills the summer whole-CONUS-orange
+#       failure mode of the old T500-only classifier.
+#   sup_core = minimum core speed for a CONFIRMED STJ/PFJ superposition —
+#       superposed jets are anomalously strong because both fronts'
+#       thermal-wind contributions add through the column.
+JET_CLASS_PARAMS = {
+    30000: {'mask':  {JET_AJ: 50, JET_PFJ: 60, JET_STJ: 70},
+            'core':  {JET_AJ: 65, JET_PFJ: 80, JET_STJ: 100},
+            # Ladders run well past each class's core floor: the PFJ is the
+            # residual class, so demoted 150-kt STJ trough segments and SH
+            # winter 150+ kt cores need rungs up to 160 or the star label
+            # ("PFJ 159 kt") outruns the outermost ring by 40 kt.
+            'streaks': {JET_AJ: [65, 80, 100], JET_PFJ: [80, 100, 120, 140, 160],
+                        JET_STJ: [100, 120, 140, 160, 180]},
+            'stj_hgt_floor': 9350.0, 'sup_core': 120.0},
+    20000: {'mask':  {JET_AJ: 40, JET_PFJ: 50, JET_STJ: 80},
+            'core':  {JET_AJ: 55, JET_PFJ: 70, JET_STJ: 110},
+            'streaks': {JET_AJ: [55, 70, 90], JET_PFJ: [70, 90, 110, 130, 150],
+                        JET_STJ: [110, 130, 150, 170, 190]},
+            'stj_hgt_floor': 12100.0, 'sup_core': 130.0},
+}
+# Airmass boundaries at 500 hPa. -16C: winter STJ cores overlie T500 of
+# -10..-15C while PFJ cores overlie -18..-30C, so the frontal midpoint is
+# ~-16C (old -14C leaked summer PFJ into the STJ class). -34C: ordinary
+# polar-maritime troughs reach -28..-32C most of the cold season; genuine
+# arctic air at 500 hPa is <= about -34C (old -26C labelled garden-variety
+# PFJ troughs "Arctic Jet" all winter).
+STJ_T500_MAX_C = -16.0
+AJ_T500_MAX_C = -34.0
+# Latitude sanity gates (abs(lat), so the AU/NZ southern-hemisphere adapter
+# works unchanged): the subtropical front lives equatorward of ~40 (winter
+# STJ cores 25-35, East Asia to ~35); the arctic frontal zone lives at
+# 55-75. 40 (not 45) matters in high summer: a strong 41-43N westerly max
+# passes the warm-T500 test but is the PFJ in its summer position — the
+# real summer STJ decays to 30-40 kt, so 100+ kt at that latitude is
+# baroclinic (PFJ) dynamics and must get PFJ thresholds, or it fails the
+# STJ core floor and vanishes from the chart entirely (seen on the ME
+# 200-hPa chart, Jul 2026: 108-kt Black Sea max vs a 118-kt eff. STJ bar).
+STJ_LAT_MAX_DEG = 40.0
+AJ_LAT_MIN_DEG = 50.0
+# Curvature demotion radii. STJ flows ONLY anticyclonically (2750 km kept:
+# at STJ speeds the curvature Rossby number V/fR hits ~0.3 there — the
+# regime where flow departs the anticyclonic Hadley-rim balance). AJ flows
+# ONLY cyclonically (it lives on the cyclonic-shear flank of arctic
+# troughs; an anticyclonically-ridging cold segment is a polar ridge = PFJ).
+# The PFJ meanders both ways — no gate. Quasi-straight flow keeps its
+# thermal class in every case: straight segments are the best-balanced,
+# most reliably classified parts of any jet.
+STJ_CYC_DEMOTE_RADIUS_M = 2750e3
+AJ_ANT_DEMOTE_RADIUS_M = 3000e3
+
+
+def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None):
+    """Three-way jet class grid (JET_AJ / JET_PFJ / JET_STJ) from 500-hPa
+    temperature + latitude + chart-level height + sign-normalised streamline
+    curvature (POSITIVE = cyclonic in both hemispheres — pass the field from
+    compute_cyclonic_curvature, never raw kappa, or the gates invert in the
+    SH). PFJ is the residual class: anything failing an STJ or AJ gate.
+
+    wind_kts (optional): enables the AJ strength demotion. The arctic jet is
+    a shallow low-tropopause jet that physically cannot present 100+ kt at
+    300 hPa — a polar-night storm-track core under T500 <= -34 C air (an
+    arctic outbreak dragged over the North Atlantic jet) is the PFJ
+    ingesting arctic air, so AJ-class cells at/above the PFJ core floor are
+    reclassed PFJ."""
+    params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
+    alat = np.abs(np.asarray(lat, dtype=float))
+    cls = np.full(np.shape(t500_c), JET_PFJ, dtype=np.uint8)
+    stj = ((t500_c > STJ_T500_MAX_C) &
+           (alat <= STJ_LAT_MAX_DEG) &
+           (hgt >= params['stj_hgt_floor']) &
+           (cyc_curv <= 1.0 / STJ_CYC_DEMOTE_RADIUS_M))
+    aj = ((t500_c <= AJ_T500_MAX_C) &
+          (alat >= AJ_LAT_MIN_DEG) &
+          (cyc_curv >= -1.0 / AJ_ANT_DEMOTE_RADIUS_M))
+    if wind_kts is not None:
+        aj &= (wind_kts < float(params['core'][JET_PFJ]))
+    cls[stj] = JET_STJ
+    cls[aj] = JET_AJ
+    return cls
+
+
+def gradient_wind_speed_factor(hgt, grid_x, grid_y, cyc_curv, wind_kts):
+    """Bounded gradient-wind threshold scaling for the jet gates.
+
+    Real flow in a cyclonically-curved trough base is SUBgeostrophic (a
+    sharp base at 45N, V ~ 50 m/s, R ~ 1500 km balances near 0.76*Vg), so
+    fixed-knot gates systematically miss trough-base jet maxes; ridge-crest
+    flow is SUPERgeostrophic and over-triggers them. This returns a factor
+    grid in [0.75, 1.15] that multiplies the DETECTION thresholds only —
+    the drawn/labelled isotachs stay raw observed knots.
+
+    Solves V^2*kappa + f*V - f*Vg = 0 per cell (natural coordinates) with
+    |f| floored at its 15-deg value and the whole correction tapered to a
+    no-op equatorward of 10 deg (WPac grid crosses the equator; geostrophy
+    is meaningless there). The anticyclonic branch has no balanced solution
+    when Vg > fR/4 — capped at the physical max anticyclonic gradient wind
+    fR/2 instead of erroring. cyc_curv must be the sign-normalised field
+    (positive = cyclonic, both hemispheres)."""
+    lat = np.asarray(grid_y, dtype=float)
+    lat_rad = np.deg2rad(lat)
+    f = np.maximum(np.abs(2.0 * OMEGA * np.sin(lat_rad)), 3.8e-5)
+    hgt_s = gaussian_filter(hgt, sigma=2.0)
+    dx_m = np.gradient(np.asarray(grid_x, dtype=float), axis=1) * 111320.0 \
+        * np.maximum(np.cos(lat_rad), 0.05)
+    dy_m = np.gradient(lat, axis=0) * 111320.0
+    dzdx = np.gradient(hgt_s, axis=1) / dx_m
+    dzdy = np.gradient(hgt_s, axis=0) / dy_m
+    vg = (G / f) * np.hypot(dzdx, dzdy)                    # m/s
+
+    kappa = np.asarray(cyc_curv, dtype=float)
+    straight = np.abs(kappa) < 2e-8                        # R > 50,000 km
+    k_safe = np.where(straight, 1e-9, kappa)
+    disc = f ** 2 + 4.0 * k_safe * f * vg
+    with np.errstate(invalid='ignore', divide='ignore'):
+        root = (-f + np.sqrt(np.maximum(disc, 0.0))) / (2.0 * k_safe)
+    vgr = np.where(straight, vg, root)
+    anti_capped = (~straight) & (kappa < 0.0) & (disc <= 0.0)
+    vgr = np.where(anti_capped, f / (2.0 * np.abs(k_safe)), vgr)
+
+    ratio = vgr / np.maximum(vg, 5.0)      # 5 m/s floor kills weak-gradient noise
+    factor = np.clip(ratio, 0.75, 1.15)
+    w = np.clip((np.abs(lat) - 10.0) / 10.0, 0.0, 1.0)     # tropics taper
+    factor = 1.0 + w * (factor - 1.0)
+    factor = np.where(wind_kts < 40.0, 1.0, factor)        # skip sub-jet flow
+    return np.where(np.isfinite(factor), factor, 1.0)
+
+
+def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
+                     core_thr_eff, vortex_cell, tc_centres, t500_c, level,
+                     extent=None, gw_factor=None):
+    """Find, gate, and CLASS-AWARE-merge jet wind maxima. Returns a list of
+    dicts {lon, lat, kt, cls, superposed}, one per axis seed.
+
+    Gates per candidate local max (2.5-deg physical neighborhood, so 0.05-deg
+    sector grids behave like the 0.1-deg synoptic grids): must beat its OWN
+    class's core threshold (already gradient-wind-scaled by the caller), not
+    be predominantly easterly (no backwards jets — but meridional blocking
+    legs where u ~ 0 pass), sit outside TC/vortex cells, and not be
+    radial TC OUTFLOW (within 8 deg of a closed-low centre with the wind
+    blowing away from it — a TC's poleward outflow channel is anticyclonic
+    warm 60-100 kt air that would otherwise seed a bogus "STJ").
+
+    Merge rules (replaces the class-blind 6-deg single linkage, which fused
+    a parallel STJ+PFJ couplet and silently deleted the weaker jet exactly
+    when superposition matters):
+      - same class within 6 deg -> one jet, keep the strongest core;
+      - different class within 2.5 deg -> superposition candidate (two
+        distinct jets cannot coexist closer than ~one core half-width);
+      - different class at 2.5-6 deg -> split-flow / parallel-jet regime:
+        DO NOT merge, seed both;
+      - inside a merged cluster, members > 8 deg from every accepted seed
+        also seed (single-linkage chains can bridge distinct jets).
+
+    Superposition ("shared energy") is a property of a SINGLE core, not of
+    a core pair: when the STJ and PFJ truly phase they merge into ONE wind
+    max (and the 2.5-deg local-max neighborhood shadows any secondary peak
+    anyway). An accepted STJ/PFJ core is flagged superposed=True when both:
+      - thermal fusion: T500 within 3 deg of the core spans BOTH airmasses
+        (> STJ_T500_MAX_C and <= -26 C) — the proxy for the polar and
+        subtropical tropopause breaks being collocated;
+      - anomalous strength: core >= sup_core (both fronts' thermal winds
+        are adding through the column)."""
+    from scipy.ndimage import maximum_filter
+    params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
+    if extent is None:
+        extent = EXTENT
+    lat1, lon1 = grid_y[:, 0], grid_x[0, :]
+    d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
+                   abs(float(np.nanmean(np.diff(lon1)))))
+    neigh = max(int(round(2.5 / max(d_deg, 1e-6))), 3)
+    local_max = maximum_filter(wind_kts, size=neigh) == wind_kts
+
+    # "No backwards jets" — but only reject PREDOMINANTLY easterly flow
+    # (direction beyond ~107° from due west). A strict u > 0 test throws
+    # away the strongest feature on high-amplitude blocking charts: the
+    # meridional leg of an omega/Rex block carries 100+ kt where smoothed u
+    # hovers around zero. A TEJ core is near-purely easterly and still fails.
+    westerly_ok = u_smooth > -0.3 * np.hypot(u_smooth, v_smooth)
+    core_ok = (local_max & (wind_kts >= core_thr_eff) &
+               westerly_ok & (~vortex_cell))
+
+    # Diagnostic: log candidates that were locally strong but failed a gate.
+    min_core = 0.75 * min(params['core'].values())
+    rejected = local_max & (wind_kts >= min_core) & (~core_ok)
+    for ry, rx in zip(*np.where(rejected)):
+        if not (extent[0] <= grid_x[ry, rx] <= extent[1] and
+                extent[2] <= grid_y[ry, rx] <= extent[3]):
+            continue
+        cname = JET_CLASS_NAMES[int(cls_grid[ry, rx])]
+        if not westerly_ok[ry, rx]:
+            why = 'easterly (backwards)'
+        elif vortex_cell[ry, rx]:
+            why = 'TC / closed vortex'
+        else:
+            why = (f'below {cname} core floor '
+                   f'({wind_kts[ry, rx]:.0f} < {core_thr_eff[ry, rx]:.0f} kt eff.)')
+        print(f"  ✋ Core REJECTED [{why}]: {wind_kts[ry, rx]:.0f} kt at "
+              f"({grid_y[ry, rx]:.1f}, {grid_x[ry, rx]:.1f})")
+
+    raw = []
+    for y, x in zip(*np.where(core_ok)):
+        lon_v, lat_v = float(grid_x[y, x]), float(grid_y[y, x])
+        # Accept cores anywhere on the DATA grid, not just inside the map
+        # frame: the grid runs 0.5° past EXTENT, and jet maxima love map
+        # edges — a Pacific-jet max just off the CONUS west frame must
+        # still seed, or the jet crosses the whole chart as streaks with
+        # no axis and no star (integration_direction='both' carries the
+        # axis into the frame; the star clips at the boundary).
+        outflow = False
+        for clon, clat in tc_centres:
+            dlon_ = (lon_v - clon) * np.cos(np.deg2rad(0.5 * (lat_v + clat)))
+            dlat_ = lat_v - clat
+            dist = float(np.hypot(dlon_, dlat_))
+            if 1e-6 < dist <= 8.0:
+                wspd = float(np.hypot(u_smooth[y, x], v_smooth[y, x]))
+                if wspd > 0:
+                    radial = (dlon_ * u_smooth[y, x] + dlat_ * v_smooth[y, x]) / (dist * wspd)
+                    if radial > 0.5:
+                        outflow = True
+                        break
+        if outflow:
+            print(f"  ✋ Core REJECTED [TC outflow channel]: "
+                  f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
+            continue
+        raw.append({'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
+                    'cls': int(cls_grid[y, x]), 'y': y, 'x': x})
+
+    for c in raw:
+        print(f"  --> Core Found [{JET_CLASS_NAMES[c['cls']]}]: {c['kt']:.1f} kt "
+              f"at ({c['lat']:.2f}, {c['lon']:.2f})")
+
+    # --- class-aware single-linkage merge -------------------------------
+    parent = list(range(len(raw)))
+
+    def _find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(len(raw)):
+        for j in range(i + 1, len(raw)):
+            ci, cj = raw[i], raw[j]
+            dlon = (ci['lon'] - cj['lon']) * np.cos(np.deg2rad(0.5 * (ci['lat'] + cj['lat'])))
+            dist = float(np.hypot(dlon, ci['lat'] - cj['lat']))
+            if ci['cls'] == cj['cls']:
+                if dist <= 6.0:
+                    parent[_find(i)] = _find(j)
+            elif dist <= 2.5:
+                parent[_find(i)] = _find(j)
+            # 2.5-6.0 deg, different class: parallel jets — keep both.
+
+    clusters = {}
+    for i in range(len(raw)):
+        clusters.setdefault(_find(i), []).append(i)
+
+    cores = []
+    for members in clusters.values():
+        # accept the strongest member, then any member > 8 deg from every
+        # accepted seed (guards against single-linkage chain bridges)
+        members = sorted(members, key=lambda m: -raw[m]['kt'])
+        accepted = []
+        for m in members:
+            cm = raw[m]
+            far = True
+            for a in accepted:
+                ca = raw[a]
+                dlon = (cm['lon'] - ca['lon']) * np.cos(np.deg2rad(0.5 * (cm['lat'] + ca['lat'])))
+                if np.hypot(dlon, cm['lat'] - ca['lat']) <= 8.0:
+                    far = False
+                    break
+            if far:
+                accepted.append(m)
+        for m in accepted:
+            cm = raw[m]
+            superposed = False
+            if cm['cls'] in (JET_STJ, JET_PFJ) and t500_c is not None:
+                box = max(int(round(3.0 / max(d_deg, 1e-6))), 3)
+                y0, y1 = max(cm['y'] - box, 0), cm['y'] + box + 1
+                x0, x1 = max(cm['x'] - box, 0), cm['x'] + box + 1
+                t_box = t500_c[y0:y1, x0:x1]
+                thermal_fusion = (np.nanmax(t_box) > STJ_T500_MAX_C and
+                                  np.nanmin(t_box) <= -26.0)
+                # Scale the strength bar like the detection gates: a truly
+                # superposed jet in a subgeostrophic trough base observes
+                # 15-20% below its balanced speed, so a raw-knots bar would
+                # silently drop exactly the trough-amplification geometry
+                # superposition events prefer.
+                sup_bar = params['sup_core'] * (
+                    float(gw_factor[cm['y'], cm['x']]) if gw_factor is not None else 1.0)
+                superposed = thermal_fusion and cm['kt'] >= sup_bar
+                if thermal_fusion and not superposed:
+                    print(f"  ~ Superposition candidate at ({cm['lat']:.1f}, "
+                          f"{cm['lon']:.1f}) NOT confirmed "
+                          f"({cm['kt']:.0f} kt vs "
+                          f"{sup_bar:.0f} kt eff. bar)")
+            if superposed:
+                print(f"  ⚡ SUPERPOSED STJ/PFJ jet confirmed: {cm['kt']:.0f} kt "
+                      f"at ({cm['lat']:.1f}, {cm['lon']:.1f}) — shared-energy segment")
+            cores.append({'lon': cm['lon'], 'lat': cm['lat'], 'kt': cm['kt'],
+                          'cls': cm['cls'], 'superposed': superposed})
+
+    merged = len(raw) - len(cores)
+    if cores:
+        print(f"• Merged {merged} duplicate core(s) on shared jets -> "
+              f"seeding {len(cores)} streamline(s) through distinct jet cores...")
+    else:
+        print("  --> No significant jet cores found inside map extent.")
+    return cores
+
+
+def _nan_gaussian(arr, sigma):
+    """Gaussian smooth that ignores NaNs (renormalises by the valid weight) so
+    edges/missing data don't bleed zeros into the field."""
+    arr = np.asarray(arr, dtype='float64')
+    mask = np.isfinite(arr)
+    if sigma <= 0 or not mask.any():
+        return arr
+    filled = np.where(mask, arr, 0.0)
+    sm = gaussian_filter(filled, sigma=sigma)
+    norm = gaussian_filter(mask.astype('float64'), sigma=sigma)
+    out = np.divide(sm, norm, out=np.full_like(sm, np.nan), where=norm > 1e-6)
+    return out
+
+
+def temperature_advection_khr(temp_k, u, v, lon2d, lat2d, smooth_sigma=1.5, mask_below=0.0):
+    """Temperature advection in K/hr with the correct meteorological sign
+    (advection = -V·∇T, so warm-air advection is POSITIVE). Uses MetPy for
+    projection-aware gradients and unit handling; lightly smooths the inputs so
+    the field renders as a smooth continuous wash. By default nothing is masked,
+    so 0 advection shows as the pale colorbar center and the whole map is shaded;
+    set mask_below > 0 to hide the weak near-zero band instead. Falls back
+    to a sign-correct finite-difference estimate if MetPy is unavailable."""
+    T = _nan_gaussian(temp_k, smooth_sigma)
+    U = _nan_gaussian(u, smooth_sigma)
+    V = _nan_gaussian(v, smooth_sigma)
+    try:
+        dx, dy = mpcalc.lat_lon_grid_deltas(lon2d, lat2d)
+        adv = mpcalc.advection(T * units.kelvin, U * units('m/s'), V * units('m/s'), dx=dx, dy=dy)
+        data = np.asarray(adv.to('kelvin/hour').magnitude, dtype='float64')
+    except Exception as e:
+        logging.warning(f"MetPy advection unavailable ({e}); using sign-corrected fallback.")
+        data = -compute_advection(T, U, V, lat2d, lon2d) * 3600.0
+    if mask_below and mask_below > 0:
+        data = np.where(np.isfinite(data) & (np.abs(data) < mask_below), np.nan, data)
+    return data
+
+
+def _mixing_ratio_gkg(temp_k, rh_pct, p_pa):
+    """Water-vapor mixing ratio (g/kg) from temperature, RH and pressure, via the
+    Bolton saturation-vapor-pressure formula. Used as a MetPy-free fallback."""
+    Tc = temp_k - 273.15
+    es = 6.112 * np.exp(17.67 * Tc / (Tc + 243.5))      # hPa
+    e = np.clip(rh_pct, 0.0, 100.0) / 100.0 * es         # hPa
+    p_hpa = p_pa / 100.0
+    w = 0.622 * e / np.maximum(p_hpa - e, 1e-6)          # kg/kg
+    return w * 1000.0                                    # g/kg
+
+
+def moisture_advection_gkghr(temp_k, rh_pct, u, v, lon2d, lat2d, p_pa,
+                             smooth_sigma=1.5, mask_below=0.0):
+    """True moisture advection in g/kg per hour: advection of the water-vapor
+    MIXING RATIO (not RH), with the correct sign (-V·∇q, so moistening is
+    POSITIVE). Mixing ratio is derived from RH+T+pressure with MetPy; the field
+    is lightly smoothed and rendered as a smooth continuous wash. By default
+    nothing is masked, so 0 advection shows as the pale colorbar center; set
+    mask_below > 0 to hide the weak near-zero band instead. Falls back to a
+    MetPy-free mixing-ratio + sign-correct finite-difference estimate."""
+    T = _nan_gaussian(temp_k, smooth_sigma)
+    R = _nan_gaussian(rh_pct, smooth_sigma)
+    U = _nan_gaussian(u, smooth_sigma)
+    V = _nan_gaussian(v, smooth_sigma)
+    try:
+        q = mpcalc.mixing_ratio_from_relative_humidity(
+            pressure=p_pa * units.pascal, temperature=T * units.kelvin,
+            relative_humidity=R * units.percent).to('g/kg')
+        dx, dy = mpcalc.lat_lon_grid_deltas(lon2d, lat2d)
+        adv = mpcalc.advection(q, U * units('m/s'), V * units('m/s'), dx=dx, dy=dy)
+        data = np.asarray(adv.to('g/kg/hour').magnitude, dtype='float64')
+    except Exception as e:
+        logging.warning(f"MetPy moisture advection unavailable ({e}); using fallback.")
+        q = _mixing_ratio_gkg(T, R, p_pa)
+        data = -compute_advection(q, U, V, lat2d, lon2d) * 3600.0   # g/kg/hr, sign-correct
+    if mask_below and mask_below > 0:
+        data = np.where(np.isfinite(data) & (np.abs(data) < mask_below), np.nan, data)
+    return data
+
+def compute_dewpoint(T, rh):
+    T_C = T - 273.15
+    rh = np.clip(rh, 1e-10, 100)
+    ln_rh = np.log(rh / 100.0)
+    a, b = 17.67, 243.5
+    gamma = (a * T_C) / (b + T_C)
+    return (b * (ln_rh + gamma)) / (a - ln_rh - gamma)
+
+def rh_from_temp_dewpoint(temp_f, dp_f):
+    """2 m relative humidity (%) from temperature and dewpoint, both in °F.
+
+    Magnus form (a=17.67, b=243.5) — the exact inverse of compute_dewpoint():
+    RH = 100·es(Td)/es(T) = 100·exp(γ(Td) − γ(T)) with γ(x)=a·x/(b+x). Feed it
+    the same 2 m T/Td the surface (MSLP) charts already blend, so surface RH is
+    consistent with the dewpoint isodrosotherms on those maps. Clipped to
+    [0, 100] since interpolation can nudge Td a hair above T."""
+    a, b = 17.67, 243.5
+    t_c = (np.asarray(temp_f, dtype='float64') - 32.0) / 1.8
+    td_c = (np.asarray(dp_f, dtype='float64') - 32.0) / 1.8
+    gamma_t = (a * t_c) / (b + t_c)
+    gamma_d = (a * td_c) / (b + td_c)
+    rh = 100.0 * np.exp(gamma_d - gamma_t)
+    return np.clip(rh, 0.0, 100.0)
+
+def compute_divergence(u, v, lat, lon):
+    lat_rad = np.deg2rad(lat)
+    dlon, dlat = get_dlon_dlat(lat, lon)
+    dx = EARTH_RADIUS * np.cos(lat_rad) * np.deg2rad(dlon)
+    dy = EARTH_RADIUS * np.deg2rad(dlat) * _lat_row_sign(lat)
+    u_x = np.full_like(u, np.nan)
+    v_y = np.full_like(v, np.nan)
+    
+    if dx.ndim == 2: u_x[:, 1:-1] = (u[:, 2:] - u[:, :-2]) / (2 * dx[:, 1:-1])
+    else: u_x[:, 1:-1] = (u[:, 2:] - u[:, :-2]) / (2 * dx[:, None])
+    v_y[1:-1, :] = (v[2:, :] - v[:-2, :]) / (2 * dy)
+    
+    return (u_x + v_y) * 1e5
+
+def frontogenesis_700hPa(T, u, v, lat, lon, level_pa=70000, smooth_sigma=1.0):
+    """2D Petterssen kinematic frontogenesis on a constant-pressure surface,
+    F = d|grad(theta)|/dt from the horizontal wind's deformation + convergence
+    acting on the potential-temperature gradient. Positive = frontogenesis.
+    Returned in K/100km/3hr (AWIPS/SPC convention).
+
+    Improvements over the original:
+      * Meridional derivative sign follows the grid's actual latitude ordering
+        (via _lat_row_sign), so south->north display meshes and north->south
+        raw model grids both produce correct fields.
+      * Computed on potential temperature theta rather than raw T (the NWS/SPC
+        convention). At constant pressure this scales |grad T| by (1000/p)^kappa.
+      * Inputs are lightly NaN-aware smoothed before differencing: F is built
+        from PRODUCTS of first derivatives, which double the grid-scale noise
+        wavenumber and turn raw model fields into speckle.
+    `T` may be Kelvin or Celsius (auto-detected)."""
+    try:
+        T = np.asarray(T, dtype='float64')
+        T_k = T + 273.15 if np.nanmax(T) < 150.0 else T          # accept C or K
+        theta = T_k * (100000.0 / float(level_pa)) ** 0.2854      # Poisson eqn
+
+        TH = _nan_gaussian(theta, smooth_sigma)
+        U = _nan_gaussian(u, smooth_sigma)
+        V = _nan_gaussian(v, smooth_sigma)
+
+        lat_rad = np.deg2rad(lat)
+        dlon, dlat = get_dlon_dlat(lat, lon)
+        dx = EARTH_RADIUS * np.cos(lat_rad) * np.deg2rad(dlon)
+        dy = EARTH_RADIUS * np.deg2rad(dlat) * _lat_row_sign(lat)
+
+        dT_dx, dT_dy = np.full_like(TH, np.nan), np.full_like(TH, np.nan)
+        du_dx, du_dy = np.full_like(U, np.nan), np.full_like(U, np.nan)
+        dv_dx, dv_dy = np.full_like(V, np.nan), np.full_like(V, np.nan)
+
+        if dx.ndim == 2:
+            dT_dx[:, 1:-1] = (TH[:, 2:] - TH[:, :-2]) / (2 * dx[:, 1:-1])
+            du_dx[:, 1:-1] = (U[:, 2:] - U[:, :-2]) / (2 * dx[:, 1:-1])
+            dv_dx[:, 1:-1] = (V[:, 2:] - V[:, :-2]) / (2 * dx[:, 1:-1])
+        else:
+            dT_dx[:, 1:-1] = (TH[:, 2:] - TH[:, :-2]) / (2 * dx[:, None])
+            du_dx[:, 1:-1] = (U[:, 2:] - U[:, :-2]) / (2 * dx[:, None])
+            dv_dx[:, 1:-1] = (V[:, 2:] - V[:, :-2]) / (2 * dx[:, None])
+
+        dT_dy[1:-1, :] = (TH[2:, :] - TH[:-2, :]) / (2 * dy)
+        du_dy[1:-1, :] = (U[2:, :] - U[:-2, :]) / (2 * dy)
+        dv_dy[1:-1, :] = (V[2:, :] - V[:-2, :]) / (2 * dy)
+
+        mag_grad_T = np.sqrt(dT_dx**2 + dT_dy**2)
+        mag_grad_T_safe = np.where(mag_grad_T < 1e-10, 1e-10, mag_grad_T)
+
+        F = (1 / mag_grad_T_safe) * (- (dT_dx**2) * du_dx - dT_dx * dT_dy * (dv_dx + du_dy) - (dT_dy**2) * dv_dy)
+        return F * 1e5 * 10800
+    except Exception as e:
+        logging.error(f"Error computing frontogenesis: {e}")
+        return None
+
+# front stuff
+def fetch_and_plot_wpc_fronts(ax, extent):
+    """
+    Fetches WPC Fronts via ArcGIS API and plots them on the given axes.
+    Scans multiple layers (1-6) to ensure both Fronts and Troughs are caught,
+    then combines them before plotting.
+    """
+    if ANALYSIS_DT is not None:
+        logging.info("WPC fronts skipped: the drawn-front feed is "
+                     "current-issuance only, no archive at past hours.")
+        return
+    logging.info("Fetching WPC Fronts (ArcGIS Source)...")
+    print("\n--- FETCHING FRONTS (ARCGIS API) ---")
+    
+    base_url = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer"
+    
+    # We scan layers 1 through 6 to catch Highs, Lows, Fronts, and Troughs.
+    layers_to_scan = [1, 2, 3, 4, 5, 6] 
+    all_gdfs = []
+    
+    for layer_id in layers_to_scan:
+        try:
+            print(f"• Scanning Layer {layer_id}...", end=" ", flush=True)
+            query_url = f"{base_url}/{layer_id}/query?where=1%3D1&outFields=*&f=geojson&outSR=4326"
+            
+            r = requests.get(query_url, timeout=5)
+            if r.status_code != 200:
+                print(f"HTTP {r.status_code}. ❌")
+                continue
+                
+            data = r.json()
+            if 'features' in data and data['features']:
+                gdf_layer = gpd.GeoDataFrame.from_features(data['features'])
+                if not gdf_layer.empty:
+                    if gdf_layer.crs is None: 
+                        gdf_layer.set_crs("EPSG:4326", allow_override=True)
+                    all_gdfs.append(gdf_layer)
+                    print(f"Found {len(gdf_layer)} items. ✅")
+                else:
+                    print("Empty. ⚪")
+            else:
+                print("Empty. ⚪")
+        except Exception: 
+            print("Error. ⚠️")
+            continue
+
+    if not all_gdfs:
+        print("❌ Could not find frontal data on any scanned layer.")
+        return
+
+    full_gdf = pd.concat(all_gdfs, ignore_index=True)
+    
+    xmin_d, ymin_d, xmax_d, ymax_d = full_gdf.total_bounds
+    if abs(xmin_d) > 180 or abs(xmax_d) > 180:
+        print("• ⚠️ Converting Web Mercator to Lat/Lon...", end=" ", flush=True)
+        try:
+            full_gdf.crs = "EPSG:3857"
+            full_gdf = full_gdf.to_crs("EPSG:4326")
+            print("Done. ✅")
+        except: pass
+
+    try:
+        xmin, xmax, ymin, ymax = extent
+        bbox_poly = Polygon([(xmin-10, ymin-10), (xmin-10, ymax+10), (xmax+10, ymax+10), (xmax+10, ymin-10)])
+        
+        gdf_clipped = full_gdf[full_gdf.geometry.intersects(bbox_poly)]
+        
+        if gdf_clipped.empty:
+            print(f"• No fronts found inside map area.")
+            return
+        
+        count = 0
+
+        # Black outline for the front SYMBOLS (cold triangles, warm scallops,
+        # occluded/stationary pips) AND the base line. We draw the EXACT same
+        # front (identical size/spacing -> identical pip positions) in black a
+        # few times, each nudged a hair in screen space, then the colored front
+        # on top. The nudge is applied in the axes transform, not by changing
+        # metpy's size/spacing, so the black copies sit on the same pips as the
+        # colored ones and read as an even rim — no drift. StationaryFront uses
+        # a `colors` pair rather than `color`, so it carries its own black kwarg.
+        import math
+        from matplotlib.transforms import offset_copy
+        HALO_R = 1.4  # outline radius in points
+        HALO_RING = [(math.cos(a) * HALO_R, math.sin(a) * HALO_R)
+                     for a in [i * math.pi / 4.0 for i in range(8)]]
+        geo_disp = ccrs.PlateCarree()._as_mpl_transform(ax)
+
+        def get_style(feature_type):
+            ft = str(feature_type).upper()
+
+            def front(FrontClass, line_color, black_kw, size=6.0, spacing=1.0, lw=2.5):
+                return {'kind': 'front', 'FrontClass': FrontClass, 'line_color': line_color,
+                        'black_kw': black_kw, 'size': size, 'spacing': spacing, 'lw': lw, 'zorder': 15}
+
+            def dashed(color, lw=2.0, ls='--', dashes=(5, 5)):
+                return {'kind': 'dashed', 'plot_kw': {
+                    'color': color, 'lw': lw, 'linestyle': ls, 'dashes': dashes, 'zorder': 15,
+                    'path_effects': [pe.Stroke(linewidth=lw + 2.0, foreground='black'), pe.Normal()]}}
+
+            if 'COLD' in ft: return front(ColdFront, 'blue', {'color': 'black'})
+            elif 'WARM' in ft: return front(WarmFront, 'red', {'color': 'black'})
+            elif 'STAT' in ft: return front(StationaryFront, 'red', {'colors': ('black', 'black')})
+            elif 'OCCL' in ft: return front(OccludedFront, 'purple', {'color': 'black'})
+            elif 'TROF' in ft or 'TROUGH' in ft: return dashed('#FF8C00')
+            elif 'DRY' in ft: return dashed('brown', ls='-')
+            return None
+
+        def draw_front(x, y, s):
+            """Colored front with a black outline on both its line and symbols."""
+            FrontClass, size, spacing = s['FrontClass'], s['size'], s['spacing']
+            lw, z = s['lw'], s['zorder']
+            # Black symbol/line halo: same geometry, nudged in screen space.
+            for dx, dy in HALO_RING:
+                tr = offset_copy(geo_disp, fig=ax.figure, x=dx, y=dy, units='points')
+                ax.plot(x, y, transform=tr, color='black', lw=lw,
+                        path_effects=[FrontClass(size=size, spacing=spacing, **s['black_kw'])],
+                        zorder=z - 0.1)
+            # Colored front on top, with a crisp black casing on the base line.
+            ax.plot(x, y, transform=ccrs.PlateCarree(), color=s['line_color'], lw=lw,
+                    path_effects=[pe.Stroke(linewidth=lw + 2.5, foreground='black'),
+                                  FrontClass(size=size, spacing=spacing)],
+                    zorder=z)
+
+        for _, row in gdf_clipped.iterrows():
+            row_text = str(row.to_dict()).upper()
+            
+            ftype = "UNKNOWN"
+            if "COLD" in row_text: ftype = "COLD"
+            elif "WARM" in row_text: ftype = "WARM"
+            elif "STATIONARY" in row_text: ftype = "STATIONARY"
+            elif "OCCLUDED" in row_text: ftype = "OCCLUDED"
+            elif "TROUGH" in row_text or "TROF" in row_text: ftype = "TROUGH"
+            elif "DRY" in row_text: ftype = "DRY"
+            
+            style = get_style(ftype)
+            if style:
+                if row.geometry.geom_type == 'LineString': geoms = [row.geometry]
+                elif row.geometry.geom_type == 'MultiLineString': geoms = row.geometry.geoms
+                else: continue
+
+                for line in geoms:
+                    x, y = line.xy
+                    if style['kind'] == 'dashed':
+                        ax.plot(x, y, transform=ccrs.PlateCarree(), **style['plot_kw'])
+                    else:
+                        draw_front(x, y, style)
+                    count += 1
+
+        print(f"✅ Plotted {count} frontal features.\n")
+
+    except Exception as e:
+        print(f"❌ Error plotting fronts: {e}")
+
+def _add_black_outline_to_icon(img_arr, thickness=3):
+    """Return a straight-alpha RGBA copy of an icon (e.g. the H/L stamp PNG)
+    with a solid black outline halo added around its opaque pixels, so the
+    glyph reads cleanly against a busy background. The halo is built by
+    grey-dilating the alpha channel and compositing the original glyph on top."""
+    arr = np.array(img_arr, dtype=np.float32)
+    if arr.max() > 1.0:
+        arr = arr / 255.0
+    if arr.ndim == 2:                                   # grayscale -> RGBA
+        arr = np.dstack([arr, arr, arr, np.ones_like(arr)])
+    if arr.shape[2] == 3:                               # RGB -> add opaque alpha
+        arr = np.dstack([arr, np.ones(arr.shape[:2], np.float32)])
+
+    pad = thickness + 2
+    arr = np.pad(arr, ((pad, pad), (pad, pad), (0, 0)), mode='constant')
+
+    ga = arr[..., 3]                                    # glyph alpha
+    k = 2 * thickness + 1
+    ha = ndimage.grey_dilation(ga, size=(k, k))         # halo alpha (dilated)
+
+    res_a = ga + ha * (1.0 - ga)                        # glyph over black halo
+    safe = np.where(res_a > 1e-6, res_a, 1.0)
+    res_rgb = arr[..., 0:3] * ga[..., None] / safe[..., None]  # black (0) where glyph absent
+
+    out = np.zeros_like(arr)
+    out[..., 0:3] = np.clip(res_rgb, 0.0, 1.0)
+    out[..., 3] = np.clip(res_a, 0.0, 1.0)
+    return out
+
+
+def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
+    """
+    Fetches NWS High/Low Pressure Centers via ArcGIS API and plots them.
+    Uses background pressure grid to assign exact values if available.
+    """
+    import geopandas as gpd
+    from matplotlib.offsetbox import AnnotationBbox, TextArea, OffsetImage, VPacker
+    import matplotlib.patheffects as pe
+    from shapely.geometry import Polygon
+    from scipy.spatial import cKDTree
+    import re
+
+    if ANALYSIS_DT is not None:
+        logging.info("WPC pressure centers skipped: the drawn H/L feed is "
+                     "current-issuance only, no archive at past hours.")
+        return
+    logging.info("Fetching WPC Pressure Centers (ArcGIS Source)...")
+    print("\n--- FETCHING PRESSURE CENTERS (WPC) ---")
+    
+    ICON_PATHS = {
+        'H': "/media/evan/Main/frostbyte/frostbyte_project/icons/high.png",
+        'L': "/media/evan/Main/frostbyte/frostbyte_project/icons/low.png"
+    }
+    
+    # --- AI BRAIN RESIZING ADJUSTMENTS ---
+    ICON_ZOOM = 0.065  # Dropped from 0.15 (much better proportion for CONUS)
+
+    base_url = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer"
+    layers_to_scan = [0, 1, 2, 3] 
+    all_gdfs = []
+    
+    for layer_id in layers_to_scan:
+        try:
+            print(f"• Scanning Layer {layer_id}...", end=" ", flush=True)
+            query_url = f"{base_url}/{layer_id}/query?where=1%3D1&outFields=*&f=geojson&outSR=4326"
+            r = requests.get(query_url, timeout=5)
+            
+            if r.status_code == 200:
+                data = r.json()
+                if 'features' in data and data['features']:
+                    gdf_layer = gpd.GeoDataFrame.from_features(data['features'])
+                    points = gdf_layer[gdf_layer.geometry.type.isin(['Point', 'MultiPoint'])]
+                    if not points.empty:
+                        if points.crs is None: points.set_crs("EPSG:4326", allow_override=True)
+                        all_gdfs.append(points)
+                        print(f"Found {len(points)} items. ✅")
+                    else:
+                        print("No points. ⚪")
+                else:
+                    print("Empty. ⚪")
+            else:
+                print(f"HTTP {r.status_code}. ❌")
+        except Exception:
+            print("Timeout/Error. ⚠️")
+            continue
+
+    if not all_gdfs:
+        print("❌ No pressure centers found.")
+        return
+
+    full_gdf = pd.concat(all_gdfs, ignore_index=True)
+    
+    xmin_d, ymin_d, xmax_d, ymax_d = full_gdf.total_bounds
+    if abs(xmin_d) > 180 or abs(xmax_d) > 180:
+        try:
+            full_gdf.crs = "EPSG:3857"
+            full_gdf = full_gdf.to_crs("EPSG:4326")
+        except: pass
+
+    xmin, xmax, ymin, ymax = extent
+    buffer_deg = 15.0 
+    bbox_poly = Polygon([(xmin-buffer_deg, ymin-buffer_deg), (xmin-buffer_deg, ymax+buffer_deg), 
+                         (xmax+buffer_deg, ymax+buffer_deg), (xmax+buffer_deg, ymin-buffer_deg)])
+    full_gdf = full_gdf[full_gdf.geometry.intersects(bbox_poly)]
+    
+    if full_gdf.empty:
+        print("• No systems inside map boundary.")
+        return
+
+    pressure_tree = None
+    p_vals = None
+    if pressure_data:
+        try:
+            p_lat, p_lon, p_grid = pressure_data
+            if p_lat is not None and p_grid is not None:
+                pts = np.column_stack((p_lon.ravel(), p_lat.ravel()))
+                p_vals = p_grid.ravel()
+                pressure_tree = cKDTree(pts)
+        except Exception as e:
+            logging.warning(f"Failed to build pressure lookup tree: {e}")
+
+    count = 0
+    print(f"• Plotting systems...", end=" ")
+    
+    for _, row in full_gdf.iterrows():
+        try:
+            row_text = str(row.to_dict()).upper()
+            sys_type = None
+            color = 'black'
+            
+            if "HIGH" in row_text or "'TYPE': 'H'" in row_text:
+                sys_type, color = 'H', 'blue'
+            elif "LOW" in row_text or "'TYPE': 'L'" in row_text:
+                sys_type, color = 'L', 'red'
+            
+            if not sys_type: continue
+
+            geom = row.geometry
+            if geom.geom_type == 'MultiPoint': geom = geom.centroid
+            lon_sys, lat_sys = geom.x, geom.y
+
+            plot_lon = max(xmin, min(lon_sys, xmax))
+            plot_lat = max(ymin, min(lat_sys, ymax))
+            
+            pressure_val = "U"
+            
+            if pressure_tree:
+                dist, idx = pressure_tree.query([lon_sys, lat_sys])
+                if dist < 1.5:
+                    pressure_val = int(round(p_vals[idx]))
+            
+            if pressure_val == "U":
+                row_data = row.to_dict()
+                if 'geometry' in row_data: del row_data['geometry']
+                for col_name, val in row_data.items():
+                    if 'ID' in str(col_name).upper() and 'GUID' not in str(col_name).upper(): continue
+                    val_str = str(val).strip()
+                    numbers = re.findall(r'\b(\d{3,4}(?:\.\d+)?)\b', val_str)
+                    for num_str in numbers:
+                        try:
+                            f_val = float(num_str)
+                            if 850 <= f_val <= 1100:
+                                pressure_val = int(round(f_val))
+                                break
+                        except: continue
+                    if pressure_val != "U": break
+
+            label_text = f"{pressure_val} hPa" if pressure_val != "U" else "U"
+            
+            # --- AI BRAIN TEXT ADJUSTMENTS ---
+            # Font size dropped to 8, outline thinned to 2.0 to prevent blobbing
+            text_area = TextArea(label_text, textprops=dict(
+                color='black', fontsize=8, fontweight='bold',
+                path_effects=[pe.withStroke(linewidth=2.0, foreground='white')]
+            ))
+            
+            icon_path = ICON_PATHS.get(sys_type)
+            final_artist = None
+            
+            if icon_path and os.path.exists(icon_path):
+                try:
+                    img_arr = plt.imread(icon_path)
+                    try:
+                        img_arr = _add_black_outline_to_icon(img_arr, thickness=3)
+                    except Exception:
+                        pass
+                    image_box = OffsetImage(img_arr, zoom=ICON_ZOOM)
+                    # Separator reduced from 2 to 1 so the text sits tighter to the icon
+                    packed_box = VPacker(children=[image_box, text_area], align="center", pad=0, sep=1)
+                    final_artist = AnnotationBbox(packed_box, (plot_lon, plot_lat), 
+                                                  frameon=False, pad=0.0, zorder=16)
+                except Exception: pass
+            
+            if final_artist is None:
+                ha, va = 'center', 'center'
+                if lon_sys <= xmin: ha = 'left'
+                elif lon_sys >= xmax: ha = 'right'
+                if lat_sys <= ymin: va = 'bottom'
+                elif lat_sys >= ymax: va = 'top'
+
+                # Font size dropped to 9 for the fallback text; black glyph
+                # outline + black box edge so the stamp is outlined in black.
+                ax.text(plot_lon, plot_lat, f'{sys_type}\n{label_text}', 
+                        color=color, fontsize=9, fontweight='bold',
+                        ha=ha, va=va, transform=ccrs.PlateCarree(),
+                        path_effects=[pe.withStroke(linewidth=2.5, foreground='black')],
+                        bbox=dict(facecolor='white', alpha=0.7, edgecolor='black', pad=1), 
+                        zorder=16, clip_on=False)
+            else:
+                ax.add_artist(final_artist)
+
+            count += 1
+
+        except Exception: continue
+            
+    print(f"Done. Plotted {count} Pressure Centers. ✅\n")
+
+
+# ====================================================================
+# NDBC MARINE OBSERVATIONS (assimilated into the surface chart's grids)
+# ====================================================================
+# The surface analysis blends RAP/HRRR/RTMA grids; offshore that blend is
+# nearly pure model (RTMA's obs weight thins fast off the coast), so the
+# chart never actually saw a measured value over water. Rather than
+# cluttering the map with station plots, the obs are folded INTO the
+# blended fields: NDBC's latest_obs.txt (every moored buoy + C-MAN
+# coastal station in one keyless fetch) is QC'd against the blend, then a
+# Cressman-style correction pass nudges the 2 m temp / dewpoint / MSLP
+# grids toward each ob over water, so the drawn isobars, isotherms and
+# isodrosotherms carry the buoys without a single extra glyph. The
+# classic station plots are still available behind --buoy-plots.
+_BUOY_OBS = True          # ingest buoy obs at all — --no-buoys clears this
+_BUOY_PLOTS = False       # ALSO draw station plots — --buoy-plots sets this
+_BUOY_URL = 'https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt'
+_MS_TO_KT = 1.94384
+
+
+def fetch_buoy_obs(extent, max_age_h=2.0):
+    """Latest NDBC buoy / C-MAN obs inside `extent` in plot-ready units.
+
+    latest_obs.txt is one whitespace row per station ('MM' = missing;
+    WSPD m/s, ATMP/WTMP/DEWP degC, PRES hPa and already sea-level), so a
+    single fetch covers every platform. Stations older than `max_age_h`,
+    outside the (slightly inset) extent, or with no atmospheric sensor at
+    all (pure tide/wave gauges) are dropped. Current-obs feed only — under
+    --past it skips itself with a note instead of lying about the hour."""
+    if ANALYSIS_DT is not None:
+        logging.info("Buoy obs skipped: latest_obs.txt is current-only, "
+                     "no archive at past hours.")
+        return []
+    logging.info("Fetching NDBC buoy / C-MAN latest obs...")
+    try:
+        r = requests.get(_BUOY_URL, timeout=15)
+        r.raise_for_status()
+    except Exception as e:
+        logging.warning(f"NDBC latest_obs fetch failed ({e}); surface chart "
+                        f"renders without buoy obs.")
+        return []
+
+    def num(tok, lo, hi):
+        try:
+            v = float(tok)
+        except ValueError:
+            return None                      # 'MM'
+        return v if lo <= v <= hi else None
+
+    xmin, xmax, ymin, ymax = extent
+    # Inset the box a hair so an edge station's text doesn't ride the frame.
+    pad_x, pad_y = 0.02 * (xmax - xmin), 0.02 * (ymax - ymin)
+    now = datetime.now(timezone.utc)
+    obs = []
+    for line in r.text.splitlines():
+        t = line.split()
+        if not t or t[0].startswith('#') or len(t) < 20:
+            continue
+        try:
+            lat, lon = float(t[1]), float(t[2])
+            ob_dt = datetime(int(t[3]), int(t[4]), int(t[5]),
+                             int(t[6]), int(t[7]), tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if not (xmin + pad_x <= lon <= xmax - pad_x
+                and ymin + pad_y <= lat <= ymax - pad_y):
+            continue
+        age_h = (now - ob_dt).total_seconds() / 3600.0
+        if not (-0.5 <= age_h <= max_age_h):
+            continue
+        wdir = num(t[8], 0, 360)
+        wspd = num(t[9], 0, 105)             # m/s
+        pres = num(t[15], 870, 1090)         # hPa, sea level
+        atmp = num(t[17], -60, 60)           # degC
+        wtmp = num(t[18], -5, 45)
+        dewp = num(t[19], -60, 40)
+        wind_ok = wdir is not None and wspd is not None
+        if not wind_ok and pres is None and atmp is None and dewp is None:
+            continue                          # water-level/wave gauge only
+        obs.append({
+            'id': t[0], 'lat': lat, 'lon': lon, 'age_h': age_h,
+            'wdir': wdir if wind_ok else None,
+            'wspd_kt': wspd * _MS_TO_KT if wind_ok else None,
+            'pres': pres,
+            'atmp_f': atmp * 1.8 + 32.0 if atmp is not None else None,
+            'dewp_f': dewp * 1.8 + 32.0 if dewp is not None else None,
+            'wtmp_f': wtmp * 1.8 + 32.0 if wtmp is not None else None,
+        })
+    logging.info(f"NDBC latest_obs: {len(obs)} fresh marine stations in extent.")
+    return obs
+
+
+def _thin_buoy_obs(obs, sep_x, sep_y):
+    """Greedy min-separation thin so coastal station strings don't stack
+    station plots on top of each other. Richer platforms win a slot first
+    (a full buoy beats a bare anemometer C-MAN), freshest breaks ties; a
+    challenger is dropped only when it overlaps a kept plot in BOTH axes."""
+    def richness(o):
+        return sum(o[k] is not None
+                   for k in ('wspd_kt', 'pres', 'atmp_f', 'dewp_f', 'wtmp_f'))
+    kept = []
+    for o in sorted(obs, key=lambda o: (-richness(o), o['age_h'])):
+        if all(abs(o['lon'] - k['lon']) >= sep_x
+               or abs(o['lat'] - k['lat']) >= sep_y for k in kept):
+            kept.append(o)
+    return kept
+
+
+def _water_weight(grid_y, grid_x):
+    """0..1 water weight on the blend grid (1 = open water, 0 = land),
+    Natural Earth 50m land minus lakes, coastline softened one cell. Buoy
+    corrections are scaled by this so a marine increment can bend offshore
+    isobars without touching the land analysis, where RTMA is already
+    obs-rich and a lake-moderated temperature would be a lie. Returns None
+    (→ corrections skip themselves) if shapely/NE data are unavailable."""
+    try:
+        import shapely
+        from shapely.geometry import box as _sbox
+        bx = _sbox(float(grid_x.min()), float(grid_y.min()),
+                   float(grid_x.max()), float(grid_y.max()))
+        land = shapely.union_all(
+            [g for g in cfeature.NaturalEarthFeature('physical', 'land', '50m')
+             .geometries() if g.intersects(bx)])
+        lakes = shapely.union_all(
+            [g for g in cfeature.NaturalEarthFeature('physical', 'lakes', '50m')
+             .geometries() if g.intersects(bx)])
+        shapely.prepare(land); shapely.prepare(lakes)
+        on_land = shapely.contains_xy(land, grid_x.ravel(), grid_y.ravel())
+        in_lake = shapely.contains_xy(lakes, grid_x.ravel(), grid_y.ravel())
+        water = ((~on_land) | in_lake).reshape(grid_x.shape).astype(np.float32)
+        return np.clip(gaussian_filter(water, sigma=1.0), 0.0, 1.0)
+    except Exception as e:
+        logging.warning(f"Water mask unavailable ({e}); buoy corrections "
+                        f"will be skipped.")
+        return None
+
+
+def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
+                flag_key='_marine', source_label='Buoy'):
+    """Stamps each ob with residuals vs the blend and drops bad sensors.
+
+    Backgrounds for temp/dewpoint are sampled from the medium-weighted side
+    of the local grid (0.35-deg Gaussian window): a coastal ob compared
+    against a half-land blend cell would show a huge 'error' that is really
+    the land/sea contrast, not the sensor. Obs whose neighborhood is
+    essentially outside their medium (a harbor C-MAN for the marine pass, a
+    pier METAR for the land pass) get `flag_key`=False — they are plotted
+    (if asked) but never assimilated.
+
+    Generalized from the buoy-only original: `w_water` is the assimilation
+    medium's weight (the water mask for buoys, the land mask for METARs) and
+    `flag_key` names the per-ob assimilable flag ('_marine' / '_land'), so the
+    same QC serves either network. The residual keys (`_t_res`/`_d_res`/
+    `_p_res`) are shared, which is safe because buoys and METARs are QC'd on
+    separate obs lists.
+
+    Gross-error gates judge each residual against the LOCAL MEDIAN residual
+    (buddies within 2.5 deg), not the analysis alone, so a storm the model
+    misplaced — which displaces every ob around it — survives, while a
+    drifting sensor does not. Pairwise same-sign support is not enough:
+    OLCN6/RPRN6, two NOS drifters 1 deg apart, vouched for each other at
+    -8/-9 hPa while five surrounding stations sat at +-1; a median cannot
+    be outvoted. Seen live the same day: PWAW3 -19 hPa, 45161 +10, BARN6
+    +8. Supersaturated dewpoints (Td > T) are dropped up front."""
+    for o in obs:                             # supersaturated Td = bad sensor
+        if (o['dewp_f'] is not None and o['atmp_f'] is not None
+                and o['dewp_f'] > o['atmp_f'] + 1.0):
+            o['dewp_f'] = None
+
+    ys, xs = grid_y[:, 0], grid_x[0, :]
+    res_deg = ys[1] - ys[0]
+    half = max(2, int(round(0.35 / res_deg)))
+    sig2_cells = (0.15 / res_deg) ** 2
+    specs = (('atmp_f', g_temp, '_t_res'),
+             ('dewp_f', g_dp, '_d_res'),
+             ('pres',   g_p,   '_p_res'))
+    for o in obs:
+        iy = int(np.clip(round((o['lat'] - ys[0]) / res_deg), 0, len(ys) - 1))
+        ix = int(np.clip(round((o['lon'] - xs[0]) / (xs[1] - xs[0])), 0, len(xs) - 1))
+        y0, y1 = max(iy - half, 0), min(iy + half + 1, len(ys))
+        x0, x1 = max(ix - half, 0), min(ix + half + 1, len(xs))
+        wy, wx = np.mgrid[y0:y1, x0:x1]
+        gauss = np.exp(-((wy - iy) ** 2 + (wx - ix) ** 2) / (2.0 * sig2_cells))
+        ww = (w_water[y0:y1, x0:x1] * gauss) if w_water is not None else None
+        o[flag_key] = (ww is not None
+                       and float(ww.sum()) / float(gauss.sum()) >= 0.15)
+        for key, grid, res_key in specs:
+            if o[key] is None or grid is None:
+                continue
+            if o[flag_key]:
+                win = grid[y0:y1, x0:x1]
+                wv = np.where(np.isfinite(win), ww, 0.0)
+                if wv.sum() <= 0:
+                    continue
+                bg = float(np.nansum(np.where(wv > 0, win, 0.0) * wv) / wv.sum())
+            else:
+                bg = float(grid[iy, ix])
+                if not np.isfinite(bg):
+                    continue
+            o[res_key] = o[key] - bg
+
+    for key, res_key, gate, unit in (('pres',   '_p_res',  6.0, 'hPa'),
+                                     ('atmp_f', '_t_res', 10.0, 'F'),
+                                     ('dewp_f', '_d_res', 12.0, 'F')):
+        for o in obs:
+            r = o.get(res_key)
+            if r is None or abs(r) <= gate:
+                continue
+            buddies = [k[res_key] for k in obs
+                       if k is not o and k.get(res_key) is not None
+                       and abs(k['lon'] - o['lon']) < 2.5
+                       and abs(k['lat'] - o['lat']) < 2.5]
+            local = float(np.median(buddies)) if len(buddies) >= 2 else 0.0
+            if abs(r - local) > gate:
+                logging.info(f"{source_label} QC: dropped {o['id']} {key} "
+                             f"{o[key]:.1f} {unit} ({r:+.1f} vs analysis, "
+                             f"{r - local:+.1f} vs local median).")
+                o[key] = None
+                o[res_key] = None
+    return obs
+
+
+def apply_buoy_corrections(grid_y, grid_x, specs, obs,
+                           sigma_km=100.0, cutoff_km=300.0, damp=0.35,
+                           w_water=None, flag_key='_marine'):
+    """Single-pass Cressman/Barnes correction: spread each assimilable ob's
+    QC'd (ob - blend) residual over the grid with a Gaussian kernel
+    (sigma_km, hard cutoff), normalized as sum(w*res)/(sum(w)+damp) so the
+    correction approaches the obs consensus where obs cluster and fades
+    to zero where none exist, then scaled by the medium weight (`w_water`)
+    so the complementary medium is untouched. specs is
+    ((grid, res_key, label), ...); grids are modified IN PLACE and must
+    therefore be corrected BEFORE anything is contoured.
+
+    Generalized from the buoy-only original: `flag_key` selects which obs are
+    assimilated ('_marine' for NDBC buoys over water, '_land' for METARs over
+    land) and `w_water` carries whichever mask that medium uses (the water
+    weight for buoys, the land weight for METARs), so the same routine folds
+    either network into the grids.
+    RTMA has already assimilated near-shore obs, so where the blend
+    matches a buoy the residual — and the correction — is ~0; this only
+    moves the field where the models actually missed. Returns a
+    {label: (n_obs, max_abs_correction)} summary for logging."""
+    ys, xs = grid_y[:, 0], grid_x[0, :]
+    used = {}
+    for grid, res_key, label in specs:
+        if grid is None:
+            continue
+        W = np.zeros(grid.shape, dtype=np.float32)
+        WD = np.zeros(grid.shape, dtype=np.float32)
+        n = 0
+        for o in obs:
+            r = o.get(res_key)
+            if r is None or not o.get(flag_key):
+                continue
+            coslat = max(0.2, np.cos(np.deg2rad(o['lat'])))
+            y0 = int(np.searchsorted(ys, o['lat'] - cutoff_km / 111.0))
+            y1 = int(np.searchsorted(ys, o['lat'] + cutoff_km / 111.0)) + 1
+            x0 = int(np.searchsorted(xs, o['lon'] - cutoff_km / (111.0 * coslat)))
+            x1 = int(np.searchsorted(xs, o['lon'] + cutoff_km / (111.0 * coslat))) + 1
+            dy = (ys[y0:y1, None] - o['lat']) * 111.0
+            dx = (xs[None, x0:x1] - o['lon']) * 111.0 * coslat
+            d2 = dy * dy + dx * dx
+            w = np.exp(-d2 / (2.0 * sigma_km ** 2)).astype(np.float32)
+            w[d2 > cutoff_km ** 2] = 0.0
+            W[y0:y1, x0:x1] += w
+            WD[y0:y1, x0:x1] += w * np.float32(r)
+            n += 1
+        if n == 0:
+            continue
+        corr = WD / (W + np.float32(damp))
+        if w_water is not None:
+            corr *= w_water
+        good = np.isfinite(grid)
+        grid[good] += corr[good]
+        used[label] = (n, float(np.max(np.abs(corr))))
+    return used
+
+
+def ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None, extent=None):
+    """Fetch → QC → assimilate NDBC marine obs into the given blend grids
+    (IN PLACE, so call it before anything is contoured). Shared by the
+    mslp/tempgrad surface analysis and the surfrh/surfdew products so all
+    three carry identical obs-corrected offshore fields. Returns the QC'd
+    obs list for optional station plotting; [] when ingestion is disabled
+    (--no-buoys), archived (--past), or anything fails — the chart then
+    renders the pure model blend exactly as before.
+
+    `w_water` may be supplied by ingest_surface_obs so the (moderately
+    expensive) Natural-Earth water mask is built once and shared with the
+    METAR land pass; when None it is computed here as before."""
+    if not _BUOY_OBS:
+        return []
+    try:
+        obs = fetch_buoy_obs(extent if extent is not None else EXTENT)
+        if not obs:
+            return []
+        if w_water is None:
+            w_water = _water_weight(grid_y, grid_x)
+        qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water)
+        used = apply_buoy_corrections(
+            grid_y, grid_x,
+            ((g_temp, '_t_res', '2m temp (F)'),
+             (g_dp,   '_d_res', '2m dewpoint (F)'),
+             (g_p,    '_p_res', 'MSLP (hPa)')),
+            obs, w_water=w_water)
+        for label, (n, mx) in used.items():
+            logging.info(f"Buoy assimilation: {label} corrected with "
+                         f"{n} obs, max adjustment {mx:.1f}.")
+        return obs
+    except Exception as e:
+        logging.error(f"Buoy ingest failed; rendering the pure model "
+                      f"blend instead: {e}")
+        return []
+
+
+def draw_buoy_obs(ax, extent, obs=None):
+    """OPT-IN (--buoy-plots) classic station plots for NDBC marine obs:
+    white obs barb off a white-ringed station dot, air temp upper-left
+    (white), dewpoint lower-left (isodrosotherm tier colors), sea-level
+    pressure upper-right (grey, whole hPa — directly comparable to the
+    isobars), water temp lower-right (turquoise). Pass obs that already
+    went through qc_buoy_obs so bad sensors never print. Returns how many
+    stations were drawn so the caller can skip the legend entry."""
+    if obs is None:
+        obs = fetch_buoy_obs(extent)
+    obs = [o for o in obs if any(o[k] is not None
+                                 for k in ('wspd_kt', 'pres', 'atmp_f', 'dewp_f'))]
+    if not obs:
+        return 0
+    span = extent[1] - extent[0]
+    # ~one full station-plot footprint (T + dot + 4-digit pressure runs
+    # ~80 px on the fixed 18x11 canvas at any zoom, and px/deg scales with
+    # 1/span, so the needed degrees scale with span).
+    sep_x = max(0.32, span / 30.0)
+    kept = _thin_buoy_obs(obs, sep_x, 0.65 * sep_x)
+
+    def td_tier(td_f):
+        return '#87CEFA' if td_f < 65 else ('#32CD32' if td_f < 75 else '#FFA500')
+
+    for o in kept:
+        lon, lat = o['lon'], o['lat']
+        ax.plot(lon, lat, marker='o', markersize=4.5,
+                markerfacecolor='#101820', markeredgecolor='white',
+                markeredgewidth=1.2, transform=ccrs.PlateCarree(), zorder=6.5)
+        if o['wspd_kt'] is not None and o['wspd_kt'] >= 0.5:
+            rad = np.deg2rad(o['wdir'])
+            u, v = -o['wspd_kt'] * np.sin(rad), -o['wspd_kt'] * np.cos(rad)
+            b = ax.barbs([lon], [lat], [u], [v], transform=ccrs.PlateCarree(),
+                         length=6, color='white', linewidth=1.1, zorder=6.4)
+            b.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'),
+                                pe.Normal()])
+        for val, (dx, dy), ha, color in (
+                (o['atmp_f'], (-8, 6), 'right', 'white'),
+                (o['dewp_f'], (-8, -6), 'right',
+                 td_tier(o['dewp_f']) if o['dewp_f'] is not None else None),
+                (o['pres'], (8, 6), 'left', '#E0E0E0'),
+                (o['wtmp_f'], (8, -6), 'left', '#40E0D0')):
+            if val is None:
+                continue
+            ax.annotate(f"{val:.0f}", xy=(lon, lat), xytext=(dx, dy),
+                        textcoords='offset points', ha=ha, va='center',
+                        color=color, fontsize=8, fontweight='bold',
+                        path_effects=TEXT_OUTLINE, zorder=6.6,
+                        annotation_clip=True)
+    logging.info(f"Plotted {len(kept)} buoy/C-MAN station plots "
+                 f"({len(obs) - len(kept)} thinned for overlap).")
+    return len(kept)
+
+
+# ====================================================================
+# METAR SURFACE OBSERVATIONS (assimilated into the surface chart's grids)
+# ====================================================================
+# The land counterpart to the NDBC buoy assimilation above. RTMA already
+# folds METARs into its 2.5 km analysis, but it is only one of the three
+# models the surface blend averages (RAP/HRRR/RTMA), so the blended field
+# drifts off the actual station wherever RTMA's vote is diluted or RTMA is
+# late/missing. Rather than clutter the map with ~2500 CONUS station plots,
+# the obs are folded INTO the blended fields exactly like the buoys: fetch
+# → QC vs the blend → single-pass Cressman correction, this time scaled by
+# the LAND weight (1 − water) so the marine side the buoys own is untouched.
+# The two passes are complementary (water vs land masks) and self-limiting
+# (where the blend already matches an ob the residual, and the correction,
+# is ~0), so together they carry the whole surface's real obs without a
+# single extra glyph. There is no station-plot path — the METARs are always
+# masked. --no-metars turns the whole pass off.
+_METAR_OBS = True         # ingest METAR land obs — --no-metars clears this
+# AWC's decoded bulk cache: one gzipped CSV of every current global METAR
+# (lat/lon/elev/temp/dewpoint/wind/altimeter/SLP all decoded). One ~250 KB
+# fetch (~1 s) returns the complete network — the /api/data/metar bbox
+# endpoint silently thins by area and caps ~400/request, so the cache file
+# is the only way to actually get "as many stations as possible".
+_METAR_URL = 'https://aviationweather.gov/data/cache/metars.cache.csv.gz'
+# Above this elevation the METAR's reported sea-level pressure is a large,
+# convention-dependent reduction that can sit systematically off the model's
+# own reduction (a bias the buddy-median QC can't see when every neighbour
+# shares it), so MSLP is not assimilated there. Directly-measured 2 m temp
+# and dewpoint are always kept — they have no reduction.
+_METAR_MSLP_MAX_ELEV_M = 1000.0
+
+
+def fetch_metar_obs(extent, max_age_h=2.0):
+    """Latest decoded METAR surface obs inside `extent`, in the same
+    plot-ready dict shape as fetch_buoy_obs (so the shared QC / correction
+    code consumes either). Source is AWC's decoded bulk cache CSV — one
+    fetch for the entire global network, from which we keep the freshest ob
+    per station inside the (slightly inset) extent.
+
+    Fields used: 2 m temp / dewpoint (°C → °F, directly measured) and the
+    station's reported sea-level pressure (`sea_level_pressure_mb`; the
+    honest SLPxxx reduction, used only ≤ _METAR_MSLP_MAX_ELEV_M — above that
+    it is dropped rather than derived from the altimeter). Wind is parsed
+    for completeness but not assimilated (the surface blend keeps its model
+    wind, exactly as with the buoys). Current-obs feed only — under --past
+    it skips itself instead of lying about the hour."""
+    if ANALYSIS_DT is not None:
+        logging.info("METAR obs skipped: the decoded cache is current-only, "
+                     "no archive at past hours.")
+        return []
+    import csv
+    import gzip
+    logging.info("Fetching AWC decoded METAR cache...")
+    try:
+        r = requests.get(_METAR_URL, timeout=30)
+        r.raise_for_status()
+        text = gzip.decompress(r.content).decode('latin-1')
+    except Exception as e:
+        logging.warning(f"METAR cache fetch failed ({e}); surface chart "
+                        f"renders without METAR obs.")
+        return []
+
+    rows = list(csv.reader(io.StringIO(text)))
+    # The file leads with a few metadata lines; the real table starts at the
+    # 'raw_text,station_id,...' header. Map each needed column to its FIRST
+    # index (the cloud columns 'sky_cover'/'cloud_base_ft_agl' repeat 4×; a
+    # plain reader + first-occurrence map avoids the DictReader key collapse).
+    hdr_i = next((i for i, row in enumerate(rows)
+                  if row and row[0] == 'raw_text'), None)
+    if hdr_i is None:
+        logging.warning("METAR cache: header row not found; skipping METAR obs.")
+        return []
+    col = {}
+    for j, name in enumerate(rows[hdr_i]):
+        col.setdefault(name, j)
+    need = ('station_id', 'latitude', 'longitude', 'temp_c', 'dewpoint_c',
+            'sea_level_pressure_mb', 'wind_dir_degrees', 'wind_speed_kt',
+            'elevation_m', 'observation_time')
+    if any(k not in col for k in need):
+        logging.warning("METAR cache: unexpected columns; skipping METAR obs.")
+        return []
+
+    def cell(row, name):
+        j = col[name]
+        return row[j] if j < len(row) else ''
+
+    def num(tok, lo, hi):
+        try:
+            v = float(tok)
+        except (TypeError, ValueError):
+            return None
+        return v if lo <= v <= hi else None
+
+    xmin, xmax, ymin, ymax = extent
+    pad_x, pad_y = 0.02 * (xmax - xmin), 0.02 * (ymax - ymin)
+    now = datetime.now(timezone.utc)
+    obs = []
+    for row in rows[hdr_i + 1:]:
+        if not row or len(row) <= col['elevation_m']:
+            continue
+        lat = num(cell(row, 'latitude'), ymin, ymax)
+        lon = num(cell(row, 'longitude'), xmin, xmax)
+        if lat is None or lon is None:
+            continue
+        if not (xmin + pad_x <= lon <= xmax - pad_x
+                and ymin + pad_y <= lat <= ymax - pad_y):
+            continue
+        try:
+            # observation_time is ISO8601 with millis + 'Z'
+            # (e.g. 2026-07-21T03:15:00.000Z) — fromisoformat handles both
+            # the fractional seconds and the offset once Z→+00:00.
+            ob_dt = datetime.fromisoformat(
+                cell(row, 'observation_time').replace('Z', '+00:00'))
+            if ob_dt.tzinfo is None:
+                ob_dt = ob_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        age_h = (now - ob_dt).total_seconds() / 3600.0
+        if not (-0.5 <= age_h <= max_age_h):
+            continue
+        atmp = num(cell(row, 'temp_c'), -60, 60)          # °C
+        dewp = num(cell(row, 'dewpoint_c'), -60, 40)      # °C
+        elev = num(cell(row, 'elevation_m'), -500, 6000)
+        altim = num(cell(row, 'altim_in_hg'), 25.0, 33.0)  # inHg (QNH)
+        pres = num(cell(row, 'sea_level_pressure_mb'), 870, 1090)   # hPa, sea level
+        low_enough = elev is not None and elev <= _METAR_MSLP_MAX_ELEV_M
+        if pres is not None and not low_enough:
+            pres = None                                    # unreliable reduction aloft
+        wdir = num(cell(row, 'wind_dir_degrees'), 0, 360)  # 'VRB' → None
+        wspd = num(cell(row, 'wind_speed_kt'), 0, 250)     # already knots
+        if atmp is None and dewp is None and pres is None and altim is None:
+            continue                                       # nothing assimilable
+        obs.append({
+            'id': cell(row, 'station_id'), 'lat': lat, 'lon': lon, 'age_h': age_h,
+            'wdir': wdir if wdir is not None else None,
+            'wspd_kt': wspd,
+            'pres': pres,
+            'atmp_f': atmp * 1.8 + 32.0 if atmp is not None else None,
+            'dewp_f': dewp * 1.8 + 32.0 if dewp is not None else None,
+            'wtmp_f': None,
+            # kept for the altimeter→SLP fallback below; harmless to QC/Cressman.
+            '_altim_inhg': altim if low_enough else None,
+            '_elev_m': elev,
+        })
+    # Keep only the freshest ob per station (the cache is one-row-per-station
+    # already, but guard against any duplicate id just in case).
+    freshest = {}
+    for o in obs:
+        k = o['id']
+        if k not in freshest or o['age_h'] < freshest[k]['age_h']:
+            freshest[k] = o
+    obs = list(freshest.values())
+
+    # Reported SLP (the METAR SLPxxx remark) is largely a US convention — most
+    # ICAO stations abroad send only the QNH altimeter, so `sea_level_pressure_mb`
+    # is empty for them and MSLP assimilation would starve outside the US. Fill
+    # it by reducing the altimeter to MSLP with the station's actual 2 m temp
+    # (MetPy), for the low-elevation stations only (≤ _METAR_MSLP_MAX_ELEV_M,
+    # where the reduction is trustworthy) that have a temp but no reported SLP.
+    need = [o for o in obs if o['pres'] is None
+            and o['_altim_inhg'] is not None and o['atmp_f'] is not None]
+    if need:
+        try:
+            a = np.array([o['_altim_inhg'] for o in need]) * units.inHg
+            h = np.array([o['_elev_m'] for o in need]) * units.m
+            t = np.array([(o['atmp_f'] - 32.0) / 1.8 for o in need]) * units.degC
+            slp = mpcalc.altimeter_to_sea_level_pressure(a, h, t).to('hPa').magnitude
+            n_der = 0
+            for o, s in zip(need, np.atleast_1d(slp)):
+                if np.isfinite(s) and 870.0 <= s <= 1090.0:
+                    o['pres'] = float(s)
+                    n_der += 1
+            if n_der:
+                logging.info(f"METAR: derived MSLP from altimeter for {n_der} "
+                             f"stations without a reported SLP remark.")
+        except Exception as e:
+            logging.warning(f"METAR altimeter→MSLP reduction skipped ({e}).")
+    for o in obs:                                          # drop scratch keys
+        o.pop('_altim_inhg', None); o.pop('_elev_m', None)
+    logging.info(f"AWC METAR cache: {len(obs)} fresh land stations in extent.")
+    return obs
+
+
+def ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None, extent=None):
+    """Fetch → QC → assimilate METAR land obs into the blend grids IN PLACE,
+    the land twin of ingest_buoy_obs. Corrections are scaled by the LAND
+    weight (1 − water), with a tighter Cressman footprint than the buoys
+    (sigma 45 km / cutoff 150 km) because the land network is dense and we
+    want to sharpen mesoscale gradients, not smear them. Returns the QC'd
+    obs list (never plotted — always masked); [] when disabled (--no-metars),
+    archived (--past), or anything fails, so the chart falls back to the pure
+    blend exactly as before. `w_water` is shared from ingest_surface_obs."""
+    if not _METAR_OBS:
+        return []
+    try:
+        obs = fetch_metar_obs(extent if extent is not None else EXTENT)
+        if not obs:
+            return []
+        if w_water is None:
+            w_water = _water_weight(grid_y, grid_x)
+        if w_water is None:
+            logging.info("METAR assimilation skipped: land mask unavailable.")
+            return obs
+        w_land = np.clip(1.0 - w_water, 0.0, 1.0).astype(np.float32)
+        qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_land,
+                    flag_key='_land', source_label='METAR')
+        used = apply_buoy_corrections(
+            grid_y, grid_x,
+            ((g_temp, '_t_res', '2m temp (F)'),
+             (g_dp,   '_d_res', '2m dewpoint (F)'),
+             (g_p,    '_p_res', 'MSLP (hPa)')),
+            obs, sigma_km=45.0, cutoff_km=150.0,
+            w_water=w_land, flag_key='_land')
+        for label, (n, mx) in used.items():
+            logging.info(f"METAR assimilation: {label} corrected with "
+                         f"{n} obs, max adjustment {mx:.1f}.")
+        return obs
+    except Exception as e:
+        logging.error(f"METAR ingest failed; rendering without METAR "
+                      f"corrections: {e}")
+        return []
+
+
+def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
+    """Run both surface-obs assimilation passes — NDBC buoys over water and
+    METARs over land — into the blend grids IN PLACE, sharing one Natural-Earth
+    water mask between them (it is the only expensive part). This is what the
+    mslp/tempgrad surface analysis and the surfrh/surfdew products call so all
+    of them carry the same obs-corrected fields. Returns the buoy obs list
+    (for the opt-in --buoy-plots station plots); the METAR obs are always
+    masked, so they are assimilated and discarded.
+
+    `extent` (lon_min, lon_max, lat_min, lat_max) defaults to the module EXTENT
+    (CONUS). The GFS-only regional adapters (Europe / Atlantic / WPac / AU /
+    Mideast / Antarctica) pass THEIR box so the obs fetch is filtered to the
+    region — the global METAR cache and Natural-Earth mask work for any of
+    them, and buoys/METARs simply no-op where the network has no coverage.
+    All the adapter extents share the feeds' -180..180 longitude convention
+    (positive-east ≤ 180, straddling 0, or negative), none cross the dateline,
+    so the plain bbox filter is correct without any longitude wrapping."""
+    # Build the (moderately expensive) water mask once and share it; both
+    # passes fall back to computing their own if this is None. _water_weight
+    # is internally defensive — it returns None rather than raising. Skip it
+    # entirely under --past (ANALYSIS_DT set): both feeds are current-only and
+    # early-return [], so building the mask would just be wasted work on every
+    # archived-hour / animation frame.
+    build_mask = (ANALYSIS_DT is None) and (_BUOY_OBS or _METAR_OBS)
+    w_water = _water_weight(grid_y, grid_x) if build_mask else None
+    buoy_obs = ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p,
+                               w_water=w_water, extent=extent)
+    ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p,
+                     w_water=w_water, extent=extent)
+    return buoy_obs
+
+
+def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
+                        # --- Physical scales (km / m / m^-1 — no cell units) ---
+                        smooth_km=250.0,
+                        kappa0=1.0 / 2.5e6,          # 1/(2500 km) turning radius —
+                        # generous on purpose: broad planetary ridges turn gently
+                        # (radius > 1500 km) yet carry the deepest axes on the map;
+                        # the flank-depth gate below does the significance filtering.
+                        trace_step_km=25.0,
+                        min_len_km=500.0,
+                        min_area_km2=150000.0,
+                        max_axes=6,
+                        min_seed_lat=None,
+                        min_depth_m=None, debug_rejects=False):
+    """Trough & Ridge axes from the HEIGHT FIELD's contour curvature.
+
+    Replaces the v = 0 kinematic method, whose gates (25 m/s jet proximity,
+    westerly-only, flank |v|, 8° closed-low suppression, 4° latitude span)
+    starved detection to near-zero in weak summer flow, displaced ridge axes
+    off their weak-wind apexes toward the jet, and erased the axis through
+    every cutoff low — the most important trough on the map.
+
+    Method (Schemm/Rüdisühli/Sprenger 2020-style, numpy/scipy only):
+      1. Smooth z at ~smooth_km — the synoptic field the drawn contours show.
+      2. Signed isoline curvature  κ = (zxx·zy² − 2·zx·zy·zxy + zyy·zx²)/|∇z|³
+         with metric (cos-lat) derivatives. Sign convention: κ > 0 on height
+         VALLEYS (troughs), κ < 0 on crests (ridges) — hemisphere-independent
+         (zy enters squared; verified numerically on NH, SH, and 40°-tilted
+         synthetic waves), so the AU/NZ adapter needs no sign flip.
+      3. Closed lows/highs found FIRST by flood-fill closure (connected region
+         within half a contour interval of the extremum, not touching the
+         domain edge). They ANCHOR axes — a trace reaching a closed region is
+         extended to its centre, hand-analysis style — instead of suppressing
+         them.
+      4. ndimage.label the trough/ridge curvature blobs; small blobs dropped
+         by cos-lat-weighted area (edge-touching blobs skip the area gate but
+         face a stricter depth gate — sectors legitimately clip waves).
+      5. One axis per blob: seed at the blob's |κ| maximum (guaranteed on the
+         spine) and integrate ±∇z in trace_step_km steps — on an axis the
+         height gradient points ALONG it — re-centring each step on the local
+         κ ridge. Terminate where |κ| falls below kappa0/2, |∇z| dies, the
+         domain ends, or a matching closed centre is reached.
+      6. Gate by physical significance: arc length ≥ min_len_km AND cross-axis
+         flank amplitude (_flank_depth: the WEAKER flank's height rise/drop
+         sampled ±300/±500 km perpendicular to the axis) ≥ 40% of the map's
+         plotted contour interval — anything deep enough to visibly kink the
+         drawn contours gets an axis; anything shallower would be invisible.
+      7. Dedup overlapping same-kind axes (keep the deeper), cap at max_axes.
+
+    u/v are accepted for call-site compatibility (and PVA shading) but no
+    longer steer placement: axes land on the height trough the viewer sees,
+    not the actual-wind v=0 line. `level` (Pa) sets the plotted contour
+    interval (60 m at 500 hPa, 40 m at 700 hPa) used by the closure and depth
+    gates. min_seed_lat optionally floors seed latitude (monsoon-trough
+    country on regional adapters). Returns (trough_count, ridge_count)."""
+    from scipy.ndimage import label as ndi_label, minimum_filter, maximum_filter
+    from scipy.interpolate import RegularGridInterpolator
+    import matplotlib.lines as mlines
+
+    print("\n" + "=" * 50)
+    print(" 🌀 SHORTWAVE AXES (height-curvature spine method)")
+    print("=" * 50)
+
+    # --- PVA shading (vorticity maps only) — shortwave energy (unchanged) ---
+    if variable == 'vorticity':
+        vort = compute_vorticity(u, v, grid_y, grid_x)
+        vort_adv = compute_advection(vort, u, v, grid_y, grid_x) * 1e4
+        pva = np.where((vort_adv > 2) & (vort > 0), vort_adv, np.nan)
+        if np.nanmax(vort_adv) > 2.0:
+            ax.contourf(grid_x, grid_y, pva, levels=[2, 5, 10, 20],
+                        colors=['#FFFF00', '#FFA500', '#FF0000', '#8B0000'],
+                        alpha=0.35, zorder=3.5)
+            print("  ✅ Plotted PVA shading (Shortwave Energy).")
+
+    def _detect_axes():
+        """Whole detection pipeline in a guarded scope: an overlay must
+        never cost the map product itself (generate_upper_air_map catches
+        escaped exceptions by DROPPING the entire render)."""
+        # --- Grid geometry (dlat/dlon in degrees; may be 0.1 CONUS or 0.05 sector) ---
+        lat_1d = grid_y[:, 0]
+        lon_1d = grid_x[0, :]
+        dlat = abs(lat_1d[1] - lat_1d[0])
+        dlon = abs(lon_1d[1] - lon_1d[0])
+        ny, nx = hgt.shape
+        KM_PER_DEG = 111.32
+        coslat = np.cos(np.deg2rad(np.clip(lat_1d, -85, 85)))
+        cos_mid = float(np.cos(np.deg2rad(np.mean(lat_1d))))
+        cell_km_y = KM_PER_DEG * dlat
+        cell_km_x_mid = KM_PER_DEG * dlon * cos_mid
+
+        # Plotted contour interval (m) — the display-derived significance scale.
+        cint = 60.0 if level <= 50000 else 40.0
+        # NB: bind a NEW name — rebinding the min_depth_m parameter inside this
+        # nested scope would make it local and the read above an UnboundLocalError.
+        depth_floor = 0.4 * cint if min_depth_m is None else float(min_depth_m)
+
+        # --- Smoothed height fields (NaN-guarded; sigmas physical, capped so a
+        #     small --sector domain can't be smoothed into a plane) ---
+        z_fill = np.where(np.isfinite(hgt), hgt, np.nanmean(hgt))
+        def _sig(km):
+            sy = km / cell_km_y
+            sx = km / cell_km_x_mid
+            return (min(sy, ny / 8.0), min(sx, nx / 8.0))
+        z_s = gaussian_filter(z_fill, sigma=_sig(smooth_km))
+
+        # --- Metric derivatives & signed contour curvature ---
+        dy_m = 111320.0 * dlat
+        dx_m_row = (111320.0 * dlon * coslat)[:, None]
+        zx = np.gradient(z_s, axis=1) / dx_m_row
+        zy = np.gradient(z_s, axis=0) / dy_m
+        zxx = np.gradient(zx, axis=1) / dx_m_row
+        zyy = np.gradient(zy, axis=0) / dy_m
+        zxy = np.gradient(zx, axis=0) / dy_m
+        g2 = zx ** 2 + zy ** 2
+        gmag = np.sqrt(g2)
+        g_floor = 0.1 * np.nanmedian(gmag)          # self-scaling weak-gradient floor
+        kappa = (zxx * zy ** 2 - 2.0 * zx * zy * zxy + zyy * zx ** 2) \
+            / np.maximum(g2, g_floor ** 2) ** 1.5
+        kappa[gmag < g_floor] = 0.0                  # κ undefined where contours vanish
+        kappa[:2, :] = kappa[-2:, :] = 0.0           # one-sided-gradient guard band
+        kappa[:, :2] = kappa[:, -2:] = 0.0
+
+        # --- Closed lows / highs by flood-fill closure: connected region within
+        #     ±cint/2 of the extremum that does NOT touch the domain edge. These
+        #     anchor axes; their interiors are excluded from curvature blobs
+        #     (κ is singular around a vortex core). ---
+        ext_win = max(int(round(450.0 / cell_km_y)), 3)
+        closed_regions = []      # (kind, center_lon, center_lat, mask)
+        closed_mask_any = np.zeros_like(z_s, dtype=bool)
+        for kind, extremum in (('low', minimum_filter(z_s, size=ext_win)),
+                               ('high', maximum_filter(z_s, size=ext_win))):
+            # `seen` marks each candidate's own TIED-EXTREMUM plateau, so a flat
+            # region of equal cells can't re-run the flood fill per cell
+            # (quadratic blowup on plateaus) — but it must NOT blanket the whole
+            # flooded region: a weak edge-touching maximum floods everything
+            # higher than itself, which includes every real high on the map.
+            # Candidates are processed deepest-first so dominant centres claim
+            # their interiors (closed_mask_any) before shallower neighbours run.
+            seen = np.zeros_like(z_s, dtype=bool)
+            cand = np.argwhere((z_s == extremum))
+            order = np.argsort((1 if kind == 'low' else -1) * z_s[cand[:, 0], cand[:, 1]])
+            for j, i in cand[order]:
+                if seen[j, i] or closed_mask_any[j, i]:
+                    continue
+                thr = z_s[j, i] + 0.5 * cint if kind == 'low' else z_s[j, i] - 0.5 * cint
+                region = (z_s <= thr) if kind == 'low' else (z_s >= thr)
+                lbl, _n = ndi_label(region)
+                reg = (lbl == lbl[j, i])
+                seen |= reg & (z_s == z_s[j, i])
+                if reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any() or reg[:, -1].any():
+                    continue                          # open wave, not a closed centre
+                closed_regions.append((kind, lon_1d[i], lat_1d[j], reg))
+                closed_mask_any |= reg
+                print(f"  ⭕ closed {kind:4s} @ ({lat_1d[j]:.1f}N, {abs(lon_1d[i]):.1f}W) "
+                      f"— will anchor axes")
+
+        # --- Curvature blobs ---
+        eight = np.ones((3, 3), dtype=bool)
+        cell_area_km2 = (cell_km_y * KM_PER_DEG * dlon) * coslat[:, None] * np.ones((1, nx))
+        seed_lat_ok = np.ones_like(z_s, dtype=bool)
+        if min_seed_lat is not None:
+            seed_lat_ok = np.abs(grid_y) >= float(min_seed_lat)
+
+        axes_found = []          # dicts: kind, pts (lon,lat), depth, length_km, edge
+        kap_pct = np.percentile(np.abs(kappa[kappa != 0]), [50, 90, 99]) if (kappa != 0).any() else [0, 0, 0]
+        print(f"  |κ| percentiles 50/90/99: {kap_pct[0]:.2e}/{kap_pct[1]:.2e}/{kap_pct[2]:.2e} "
+              f"(threshold {kappa0:.2e})")
+
+        # Interpolators (lat ascending, lon ascending) for the trace.
+        _rgi = dict(bounds_error=False, fill_value=None)
+        I_zx = RegularGridInterpolator((lat_1d, lon_1d), zx, **_rgi)
+        I_zy = RegularGridInterpolator((lat_1d, lon_1d), zy, **_rgi)
+        I_kap = RegularGridInterpolator((lat_1d, lon_1d), kappa, **_rgi)
+        I_gm = RegularGridInterpolator((lat_1d, lon_1d), gmag, **_rgi)
+
+        def _trace(seed_lat, seed_lon, sgn):
+            """March ±∇z from the seed, re-centring on the κ spine each step.
+            sgn=+1 traces troughs (κ>0), −1 ridges. Returns list of (lon,lat)."""
+            branches = []
+            for direction in (+1.0, -1.0):
+                pts = []
+                trail = []            # sparse breadcrumb trail: anti-orbit guard
+                la, lo = float(seed_lat), float(seed_lon)
+                for _step in range(200):
+                    gx_v = float(I_zx([[la, lo]])[0])
+                    gy_v = float(I_zy([[la, lo]])[0])
+                    gm = np.hypot(gx_v, gy_v)
+                    if gm < g_floor:                      # flat: closed-centre country
+                        break
+                    # step along ±gradient (km → degrees)
+                    ux_, uy_ = direction * gx_v / gm, direction * gy_v / gm
+                    cl = max(np.cos(np.deg2rad(la)), 0.1)
+                    lo2 = lo + (trace_step_km * ux_) / (KM_PER_DEG * cl)
+                    la2 = la + (trace_step_km * uy_) / KM_PER_DEG
+                    # re-centre on the κ spine: probe perpendicular offsets
+                    px_, py_ = -uy_, ux_
+                    best, best_v = (lo2, la2), -np.inf
+                    for off_km in (-30.0, -15.0, 0.0, 15.0, 30.0):
+                        lo3 = lo2 + (off_km * px_) / (KM_PER_DEG * cl)
+                        la3 = la2 + (off_km * py_) / KM_PER_DEG
+                        kv = sgn * float(I_kap([[la3, lo3]])[0])
+                        if kv > best_v:
+                            best_v, best = kv, (lo3, la3)
+                    lo, la = best
+                    if not (lat_1d[0] <= la <= lat_1d[-1] and lon_1d[0] <= lo <= lon_1d[-1]):
+                        break
+                    if best_v < 0.5 * kappa0:             # spine died out
+                        break
+                    # Anti-orbit: around a closed centre the curvature annulus never
+                    # dies, so a trace could circle forever. Stop on re-approach to
+                    # our own path from >= 8 steps back.
+                    if len(trail) >= 2:
+                        dtr = np.hypot((np.array([t[0] for t in trail[:-1]]) - lo)
+                                       * KM_PER_DEG * cos_mid,
+                                       (np.array([t[1] for t in trail[:-1]]) - la)
+                                       * KM_PER_DEG)
+                        if dtr.min() < 4.0 * trace_step_km:
+                            break
+                    if _step % 8 == 7:
+                        trail.append((lo, la))
+                    pts.append((lo, la))
+                branches.append(pts)
+            # up-branch reversed + seed + down-branch = one continuous axis
+            line = branches[0][::-1] + [(float(seed_lon), float(seed_lat))] + branches[1]
+            return line
+
+        def _arc_km(pts):
+            if len(pts) < 2:
+                return 0.0
+            p = np.asarray(pts)
+            cl = np.cos(np.deg2rad(0.5 * (p[1:, 1] + p[:-1, 1])))
+            dxk = (p[1:, 0] - p[:-1, 0]) * KM_PER_DEG * cl
+            dyk = (p[1:, 1] - p[:-1, 1]) * KM_PER_DEG
+            return float(np.sum(np.hypot(dxk, dyk)))
+
+        # NaN (not extrapolation) outside the grid: an off-domain flank sample must
+        # not poison the min-flank depth — nanmin falls back to the valid side.
+        I_zs = RegularGridInterpolator((lat_1d, lon_1d), z_s,
+                                       bounds_error=False, fill_value=np.nan)
+
+        def _flank_depth(pts, sgn):
+            """Cross-axis amplitude: how far the height flanks sit above (trough)
+            or below (ridge) the axis, sampled ±300/±500 km perpendicular to the
+            local axis tangent. Unlike a fixed large-scale background difference —
+            which under-measures BROAD ridges/troughs whose own scale approaches
+            the background's — this measures the actual contour kink the axis
+            marks, at any wavelength. Returns the max along the axis (m)."""
+            p = np.asarray(pts, float)
+            if len(p) < 3:
+                return 0.0
+            t = np.gradient(p, axis=0)
+            cl = np.clip(np.cos(np.deg2rad(p[:, 1])), 0.1, None)
+            tx_km = t[:, 0] * cl
+            ty_km = t[:, 1]
+            nrm = np.hypot(tx_km, ty_km)
+            ok = nrm > 1e-9
+            nx_, ny_ = np.zeros_like(nrm), np.zeros_like(nrm)
+            nx_[ok] = -ty_km[ok] / nrm[ok]
+            ny_[ok] = tx_km[ok] / nrm[ok]
+            z_axis = I_zs(p[:, ::-1])
+            best = 0.0
+            for off_km in (300.0, 500.0):
+                lo_p = p[:, 0] + off_km * nx_ / (KM_PER_DEG * cl)
+                la_p = p[:, 1] + off_km * ny_ / KM_PER_DEG
+                lo_m = p[:, 0] - off_km * nx_ / (KM_PER_DEG * cl)
+                la_m = p[:, 1] - off_km * ny_ / KM_PER_DEG
+                zp = I_zs(np.column_stack([la_p, lo_p]))
+                zm = I_zs(np.column_stack([la_m, lo_m]))
+                # The WEAKER flank governs: a real trough (ridge) needs BOTH sides
+                # higher (lower). A mean would let an axis skirting a closed high
+                # score its inner flank against the high and cancel to ~zero. A
+                # flank hanging off the grid (edge troughs) is NaN -> nanmin uses
+                # the in-domain side alone rather than inventing terrain.
+                with np.errstate(invalid='ignore'):
+                    amp = np.nanmin(np.stack([sgn * (zp - z_axis),
+                                              sgn * (zm - z_axis)]), axis=0)
+                amp = np.where(np.isfinite(amp), amp, 0.0)
+                if ok.any() and np.nanmax(amp[ok]) > best:
+                    best = float(np.nanmax(amp[ok]))
+            return best
+
+        def _closed_center_seeds(kind_want, sgn):
+            """Seed pairs just outside each matching closed centre, offset along the
+            region's PCA major axis. The κ-spine trace can't cross a closed centre
+            (∇z dies there) and orbits its curvature annulus if seeded on it; from
+            a major-axis end, one branch stalls at the centre (→ anchored) and the
+            other walks the crest/valley ARM outward — the axis a hand analyst
+            draws through a closed high or cutoff low."""
+            seeds = []
+            for ckind, clo, cla, reg in closed_regions:
+                if ckind != kind_want:
+                    continue
+                # min_seed_lat must gate THIS path too: the Mideast adapter's
+                # monsoon-belt floor is defeated if a closed heat low south of it
+                # can still emit seeds (verified leak on synthetic 15N heat low).
+                if min_seed_lat is not None and abs(cla) < float(min_seed_lat):
+                    continue
+                jj, ii = np.where(reg)
+                pts_xy = np.column_stack([(lon_1d[ii] - clo) * cos_mid, lat_1d[jj] - cla])
+                if len(pts_xy) < 8:
+                    continue
+                cov = np.cov(pts_xy.T)
+                evals, evecs = np.linalg.eigh(cov)
+                major = evecs[:, int(np.argmax(evals))]
+                half_len = 2.0 * np.sqrt(max(evals.max(), 1e-6))   # ~2 sigma in deg
+                for s_dir in (+1.0, -1.0):
+                    slo = clo + s_dir * (half_len + 1.0) * major[0] / max(cos_mid, 0.1)
+                    sla = cla + s_dir * (half_len + 1.0) * major[1]
+                    if lat_1d[0] < sla < lat_1d[-1] and lon_1d[0] < slo < lon_1d[-1]:
+                        seeds.append((sla, slo))
+            return seeds
+
+        for kind, sgn in (('TROUGH', +1.0), ('RIDGE', -1.0)):
+            mask = (sgn * kappa >= kappa0) & (~closed_mask_any) & seed_lat_ok
+            lbl, nblob = ndi_label(mask, structure=eight)
+            seed_list = []
+            for b in range(1, nblob + 1):
+                blob = (lbl == b)
+                area = float(np.sum(cell_area_km2[blob]))
+                touches_edge = (blob[:3, :].any() or blob[-3:, :].any()
+                                or blob[:, :3].any() or blob[:, -3:].any())
+                if area < min_area_km2 and not touches_edge:
+                    continue
+                jj, ii = np.where(blob)
+                k_here = sgn * kappa[jj, ii]
+                s = int(np.argmax(k_here))
+                seed_list.append((lat_1d[jj[s]], lon_1d[ii[s]], touches_edge, area))
+            for sla, slo in _closed_center_seeds('low' if kind == 'TROUGH' else 'high', sgn):
+                seed_list.append((sla, slo, False, np.inf))
+            for seed_lat, seed_lon, touches_edge, area in seed_list:
+                pts = _trace(seed_lat, seed_lon, sgn)
+                if len(pts) < 3:
+                    continue
+                # End-trim: the trace runs out to kappa0/2 so it doesn't fragment
+                # across weak spots, but the drawn ENDPOINTS should stop where the
+                # wave is still meaningfully curved (>= kappa0) — otherwise ridge
+                # tails wander across the col into the next trough's territory.
+                kv = sgn * I_kap(np.asarray(pts)[:, ::-1])
+                strong = np.where(kv >= kappa0)[0]
+                if len(strong) < 3:
+                    continue
+                pts = pts[int(strong[0]):int(strong[-1]) + 1]
+                # closed-centre anchoring: extend whichever end reached a matching
+                # closed region to that region's centre (axis drawn INTO the cutoff)
+                want = 'low' if kind == 'TROUGH' else 'high'
+                anchored_to = set()
+                for endi in (0, -1):
+                    elo, ela = pts[endi]
+                    for ckind, clo, cla, reg in closed_regions:
+                        if ckind != want:
+                            continue
+                        if min_seed_lat is not None and abs(cla) < float(min_seed_lat):
+                            continue                      # don't extend INTO the belt
+                        if (clo, cla) in anchored_to:
+                            continue                      # no hairpins through one centre
+                        dk = np.hypot((elo - clo) * KM_PER_DEG * cos_mid,
+                                      (ela - cla) * KM_PER_DEG)
+                        if dk < 450.0:
+                            anchor = (clo, cla)
+                            pts = ([anchor] + pts) if endi == 0 else (pts + [anchor])
+                            anchored_to.add((clo, cla))
+                            break
+                length = _arc_km(pts)
+                depth = _flank_depth(pts, sgn)
+                need_depth = depth_floor * (1.2 if (touches_edge and area < min_area_km2) else 1.0)
+                if length < min_len_km or depth < need_depth:
+                    print(f"  ✂️  {kind:6s} ~{abs(np.mean([p[0] for p in pts])):.0f}W "
+                          f"len {length:.0f} km depth {depth:.0f} m — below gates "
+                          f"({min_len_km:.0f} km / {need_depth:.0f} m)")
+                    if debug_rejects:
+                        Pr = np.asarray(pts)
+                        ax.plot(Pr[:, 0], Pr[:, 1], color='#888888', lw=1.2, ls=':',
+                                zorder=4.7, transform=ccrs.PlateCarree())
+                        ax.text(Pr[0, 0], Pr[0, 1], f"{kind[0]}{depth:.0f}m",
+                                color='#aaaaaa', fontsize=7, transform=ccrs.PlateCarree())
+                    continue
+                axes_found.append({'kind': kind, 'pts': pts, 'depth': depth,
+                                   'len': length})
+
+        # --- Dedup overlapping same-kind axes (keep the deeper), cap the count ---
+        axes_found.sort(key=lambda a: -a['depth'])
+        kept = []
+        for cand_ax in axes_found:
+            dup = False
+            P = np.asarray(cand_ax['pts'])
+            for k_ax in kept:
+                if k_ax['kind'] != cand_ax['kind']:
+                    continue
+                Q = np.asarray(k_ax['pts'])
+                dx_k = (P[:, None, 0] - Q[None, :, 0]) * KM_PER_DEG * cos_mid
+                dy_k = (P[:, None, 1] - Q[None, :, 1]) * KM_PER_DEG
+                near = (np.hypot(dx_k, dy_k).min(axis=1) < 200.0)
+                if near.mean() > 0.5:
+                    dup = True
+                    break
+            if not dup:
+                kept.append(cand_ax)
+        return kept[:max_axes]
+
+    try:
+        kept = _detect_axes()
+    except Exception as _e:
+        print(f"  ❌ Axis detection failed ({_e}) — no axes drawn.")
+        kept = []
+
+    # --- Zigzag generator for ridge axes ---
+    def make_zigzag(lon_arr, lat_arr, amplitude=0.35, step=0.7):
+        lon_arr = np.asarray(lon_arr, float); lat_arr = np.asarray(lat_arr, float)
+        dx = np.diff(lon_arr); dy = np.diff(lat_arr)
+        dist = np.sqrt(dx ** 2 + dy ** 2)
+        cum = np.concatenate(([0], np.cumsum(dist)))
+        if cum[-1] < step * 2:
+            return lon_arr, lat_arr
+        d = np.arange(0, cum[-1], step)
+        # Include the TRUE endpoint: arange stops short of cum[-1] by up to one
+        # step (~0.7°), which drew every ridge visibly short at its far end —
+        # worst exactly when that end is anchored into a closed high's centre.
+        if cum[-1] - d[-1] < 0.5 * step:
+            d = d[:-1]                    # avoid a cramped final zig
+        d = np.append(d, cum[-1])
+        ilon = np.interp(d, cum, lon_arr)
+        ilat = np.interp(d, cum, lat_arr)
+        zlon, zlat = [], []
+        for k in range(len(ilon)):
+            if k == 0:
+                ddx, ddy = ilon[1] - ilon[0], ilat[1] - ilat[0]
+            elif k == len(ilon) - 1:
+                ddx, ddy = ilon[-1] - ilon[-2], ilat[-1] - ilat[-2]
+            else:
+                ddx, ddy = ilon[k + 1] - ilon[k - 1], ilat[k + 1] - ilat[k - 1]
+            nrm = np.sqrt(ddx ** 2 + ddy ** 2) or 1
+            nx_, ny_ = -ddy / nrm, ddx / nrm
+            s = 1 if k % 2 == 0 else -1
+            # Pin the endpoints ON the detected axis (no normal displacement)
+            # so the drawn ridge starts/ends exactly where the axis does.
+            amp = 0.0 if k in (0, len(ilon) - 1) else amplitude
+            zlon.append(ilon[k] + nx_ * s * amp)
+            zlat.append(ilat[k] + ny_ * s * amp)
+        return np.array(zlon), np.array(zlat)
+
+    # --- Smooth (decimate + Chaikin) and draw the kept axes ---
+    def _chaikin(P, iters=2):
+        for _ in range(iters):
+            Q = [P[0]]
+            for a_, b_ in zip(P[:-1], P[1:]):
+                Q.append(0.75 * a_ + 0.25 * b_)
+                Q.append(0.25 * a_ + 0.75 * b_)
+            Q.append(P[-1])
+            P = np.asarray(Q)
+        return P
+
+    trough_count = ridge_count = 0
+    try:
+        for ax_d in kept:
+            P = np.asarray(ax_d['pts'], float)
+            if len(P) > 8:                      # traced every 25 km; thin to ~75 km
+                P = np.vstack([P[::3], P[-1:]])
+            P = _chaikin(P)
+            lon_ax, lat_ax = P[:, 0], P[:, 1]
+            if ax_d['kind'] == 'TROUGH':
+                ax.plot(lon_ax, lat_ax, color='black', linewidth=2.5, linestyle='-',
+                        zorder=4.8, transform=ccrs.PlateCarree(),
+                        path_effects=[pe.Stroke(linewidth=6.0, foreground='#4B0082'), pe.Normal()])
+                trough_count += 1
+            else:
+                zz_lon, zz_lat = make_zigzag(lon_ax, lat_ax)
+                ax.plot(zz_lon, zz_lat, color='black', linewidth=2.0, linestyle='-',
+                        zorder=4.8, transform=ccrs.PlateCarree(),
+                        path_effects=[pe.Stroke(linewidth=5.0, foreground='#00CED1'), pe.Normal()])
+                ridge_count += 1
+            print(f"  --> {ax_d['kind']:6s} ~{abs(lon_ax.mean()):.0f}W  "
+                  f"lat {lat_ax.min():.0f}-{lat_ax.max():.0f}N  "
+                  f"len {ax_d['len']:.0f} km  depth {ax_d['depth']:.0f} m")
+        print(f"\n  ✅ Summary: {trough_count} Trough Axes, {ridge_count} Ridge Axes.")
+    except Exception as e:
+        print(f"  ❌ Axis extraction failed: {e}")
+    print("=" * 50 + "\n")
+
+    # --- Legend (identical to the CONUS engine) ---
+    trough_line = mlines.Line2D([], [], color='black', lw=2.5, linestyle='-', label='Trough Axis',
+                                path_effects=[pe.Stroke(linewidth=6, foreground='#4B0082'), pe.Normal()])
+    ridge_line = mlines.Line2D([], [], color='black', lw=2.0, linestyle='-', label='Ridge (Zigzag)',
+                               path_effects=[pe.Stroke(linewidth=5, foreground='#00CED1'), pe.Normal()])
+    leg_waves = ax.legend(handles=[trough_line, ridge_line], loc='lower right',
+                          facecolor=LAND_COLOR, edgecolor='black', labelcolor='white',
+                          fontsize=10, title="Kinematic Axes", fancybox=True)
+    leg_waves.get_title().set_color('white')
+    leg_waves.get_title().set_fontweight('bold')
+    outline_legend(leg_waves)
+    ax.add_artist(leg_waves)
+
+    return trough_count, ridge_count
+
+# ====================================================================
+# 3. Model Fetchers (Surface & Upper-Air)
+# ====================================================================
+
+def fetch_rap_full(extent):
+    logging.info("Fetching RAP Surface Variables & Elevation Geopotential...")
+    try:
+        buffer = 8.0
+        bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
+        ncss = _tds_subset('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml')
+        available = set(ncss.variables)
+
+        def find_var(options):
+            for opt in options:
+                if opt in available: return opt
+            return None
+
+        temp_var = find_var(['Temperature_height_above_ground', 'Temperature_surface', 'tmp2m'])
+        dp_var = find_var(['Dewpoint_temperature_height_above_ground', 'Dewpoint_temperature_surface', 'dpt2m'])
+        u_var = find_var(['u-component_of_wind_height_above_ground', 'u-component_of_wind_surface'])
+        v_var = find_var(['v-component_of_wind_height_above_ground', 'v-component_of_wind_surface'])
+        sfc_press_var = find_var(['MSLP_MAPS_System_Reduction_msl', 'Pressure_reduced_to_MSL_msl'])
+        orog_var = find_var(['Geopotential_height_surface', 'orography', 'HGT_surface'])
+        pw_var = find_var(['Precipitable_water_entire_atmosphere_single_layer',
+                           'Precipitable_water_entire_atmosphere'])
+
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+
+        vars_to_fetch = [v for v in [temp_var, dp_var, u_var, v_var, sfc_press_var, orog_var, pw_var] if v]
+        query.variables(*vars_to_fetch)
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+        
+        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
+        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        
+        def get_val(v_name):
+            val = data.variables[v_name][:].squeeze()
+            if val.ndim == 3: val = val[0]
+            return val
+
+        t_k = get_val(temp_var)
+        dp_k = get_val(dp_var) if dp_var else np.full_like(t_k, np.nan)
+        p_sfc = get_val(sfc_press_var)
+        elev = get_val(orog_var) if orog_var else np.zeros_like(t_k)
+        
+        calculated_mslp = (p_sfc / 100.0) if sfc_press_var else np.zeros_like(t_k)
+
+        return {
+            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'temp': (t_k - 273.15) * 9/5 + 32,
+            'dewpoint': (dp_k - 273.15) * 9/5 + 32,
+            'u': get_val(u_var) * 1.94384, 'v': get_val(v_var) * 1.94384,
+            'pressure': calculated_mslp,
+            'pwat': get_val(pw_var) if pw_var else None   # kg/m^2 == mm
+        }
+    except Exception as e:
+        logging.error(f"RAP Surface Fetch Failed: {e}")
+        return None
+
+# Composite sectors whose second bird is Meteosat/SEVIRI (EUMETSAT Data Tailor):
+# these need EUMETSAT creds and are subject to the NRT licence-gate 403 on
+# <1 h-old imagery (see sat.py fetch_seviri; not usage throttling).
+# (Mirrors sat.py's COMPOSITE_SECTORS 'birds' entries; sat is NOT importable
+# here -- see the HDF5 note in fetch_composite_wv -- so the set is duplicated.)
+_SEVIRI_COMPOSITE_SECTORS = {'composite_atlantic', 'composite_tropatl', 'composite_natl'}
+COMPOSITE_WV_TTL_MIN = 20   # reuse a fetched grid this long (GOES FD cadence is 10 min)
+
+
+def fetch_composite_wv(extent=None, sector='composite_conus'):
+    """Composite Ch 9 Water Vapor over `extent` for the given sat.py sector
+    (default: the GOES East+West CONUS blend; the Atlantic adapter passes
+    'composite_atlantic' for GOES-East + Meteosat-0°). Returns
+    (lon_1d, lat_1d, wv_degC_2d, timestamp) or None -> caller falls back to the
+    single-bird fetch_goes_ch9, then the RH simulation.
+
+    Runs sat.build_composite_grid in a SUBPROCESS on purpose: sat reads the GOES
+    S3 netCDFs with the h5netcdf (h5py) engine, and this process has already loaded
+    netCDF4 (via siphon/xarray-OPeNDAP). Both bundle their own libhdf5, and mixing
+    them in one process corrupts HDF5 state ("H5DSget_num_scales" errors). A fresh
+    interpreter isolates h5py's HDF5 from netCDF4's; the grid comes back via .npz.
+
+    Same protections as the tropical scripts' fetch_composite_ir:
+      * cross-agency sectors bail early without EUMETSAT creds, and honor the
+        shared /tmp 403 memo (an NRT licence-gate 403 that survives even
+        fetch_seviri's aged-slot fallback parks ALL composite fetches on
+        their fallbacks for 15 min);
+      * the fetch window is padded ±4° so view aspect-padding never exposes
+        bare strips;
+      * the finished grid is cached (fb_comp_wv_<hash>.npz, 20 min TTL) --
+        re-renders and animation reruns skip the subprocess entirely."""
+    import subprocess, tempfile, json, hashlib, time as _time
+    if ANALYSIS_DT is not None:
+        logging.info("Composite WV: archive hour requested (real satellite is "
+                     "current-only); falling back to the RH simulation.")
+        return None
+    if extent is None: extent = EXTENT
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+    temp_dir = tempfile.gettempdir()
+    _memo = os.path.join(temp_dir, "fb_comp_ir_throttled")   # shared across products
+    if sector in _SEVIRI_COMPOSITE_SECTORS:
+        if not (os.environ.get('EUMETSAT_KEY') and os.environ.get('EUMETSAT_SECRET')):
+            logging.info("Composite WV: EUMETSAT creds not set; falling back to single-bird.")
+            return None
+        try:
+            if os.path.exists(_memo) and (_time.time() - os.path.getmtime(_memo) < 15 * 60):
+                logging.info("Composite WV: EUMETSAT 403 memo fresh (NRT licence gate); falling back to single-bird.")
+                return None
+        except OSError:
+            pass
+
+    # Pad the FETCH window (see tropical_atl.fetch_composite_ir): the grid covers
+    # only what's asked, so aspect padding of the view needs margin. Pad before
+    # the cache key so every caller with the same base extent shares one grid.
+    _PAD = 4.0
+    lon0, lon1 = max(-180.0, lon0 - _PAD), min(180.0, lon1 + _PAD)
+    lat0, lat1 = max(-70.0, lat0 - _PAD), min(70.0, lat1 + _PAD)
+
+    _key = hashlib.sha1(f"wv09|{sector}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
+                        .encode()).hexdigest()[:12]
+    cache_path = os.path.join(temp_dir, f"fb_comp_wv_{_key}.npz")
+    try:
+        if os.path.exists(cache_path) and (_time.time() - os.path.getmtime(cache_path)
+                                           < COMPOSITE_WV_TTL_MIN * 60):
+            d = np.load(cache_path)
+            res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
+            d.close()
+            logging.info(f"Composite WV: grid cache hit ({os.path.basename(cache_path)}).")
+            return res
+    except Exception as e:
+        logging.info(f"Composite WV: unreadable grid cache ({e}); refetching.")
+
+    logging.info(f"Fetching composite Ch 9 WV background ({sector}, isolated)...")
+    proj_dir = os.path.dirname(os.path.abspath(__file__))
+    out_path = None
+    prog = (
+        "import sys, json, logging; logging.disable(logging.CRITICAL);"
+        "import numpy as np, sat;"
+        "ext = json.loads(sys.argv[1]); out = sys.argv[2]; sec = sys.argv[3];"
+        "lon, lat, wv, chn, wts, ets, e = sat.build_composite_grid(9, sec, extent=ext);"
+        "np.savez_compressed(out, lon=lon, lat=lat, wv=wv, ets=np.array(str(ets)))"
+    )
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.npz', delete=False) as tf:
+            out_path = tf.name
+        r = subprocess.run([sys.executable, '-c', prog,
+                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sector],
+                           cwd=proj_dir, timeout=420, capture_output=True, text=True)
+        if r.returncode != 0:
+            logging.error(f"Composite WV subprocess failed: {r.stderr.strip()[-300:]}")
+            if '403' in (r.stderr or '') and sector in _SEVIRI_COMPOSITE_SECTORS:
+                try:
+                    with open(_memo, 'w') as _mf:
+                        _mf.write('403')
+                except OSError:
+                    pass
+            return None
+        d = np.load(out_path)
+        res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
+        d.close()
+        try:
+            os.replace(out_path, cache_path)
+            out_path = None
+            _now = _time.time()
+            for _fn in os.listdir(temp_dir):
+                if _fn.startswith("fb_comp_wv_") and _fn.endswith(".npz"):
+                    _p = os.path.join(temp_dir, _fn)
+                    if _now - os.path.getmtime(_p) > 6 * 3600:
+                        os.remove(_p)
+        except OSError:
+            pass
+        logging.info(f"✅ Composite WV fetched (valid {res[3]}).")
+        return res
+    except Exception as e:
+        logging.error(f"Composite WV fetch failed: {e}")
+        return None
+    finally:
+        if out_path and os.path.exists(out_path):
+            try: os.remove(out_path)
+            except OSError: pass
+
+
+# Best single bird per SPC mesoscale sector for the 500wv background. Mirrors
+# sat.py's own split: the 3 WESTERN sectors sit near GOES-West's 137.2W nadir
+# (GOES-East sees them ~55-65 deg off-nadir), everything from the Plains east is
+# GOES-East's domain. So a sub-sector gets ONE clean, near-nadir bird instead of
+# the two-bird composite (which the full-CONUS 500wv still uses -- no single bird
+# images all of CONUS well).
+_SPC_SECTOR_BIRD = {
+    'nw': 'goes_west', 'sw': 'goes_west', 'gb': 'goes_west',
+    'nplains': 'goes_east', 'cplains': 'goes_east', 'splains': 'goes_east',
+    'mw': 'goes_east', 'gl': 'goes_east', 'ne': 'goes_east',
+    'ec': 'goes_east', 'se': 'goes_east',
+}
+_GOES_BIRD_ID = {'goes_west': ('18', 'noaa-goes18'), 'goes_east': ('19', 'noaa-goes19')}
+GOES_WV_SINGLE_TTL_MIN = 20    # reuse a fetched grid this long (GOES FD cadence is 10 min)
+
+
+def fetch_goes_wv_single(extent, bird):
+    """Single-bird GOES Ch9 Water Vapor (°C) over `extent`, resampled to a plain
+    lon/lat (PlateCarree) grid -- the SPC sub-sector background, in place of the
+    two-bird composite. `bird` is 'goes_west' or 'goes_east'. Returns
+    (lon_1d, lat_1d, wv_degC_2d, timestamp) matching fetch_composite_wv's contract,
+    so it renders through the SAME composite imshow path, or None -> caller falls
+    back to fetch_goes_ch9 then the RH simulation.
+
+    Reuses sat.py's per-side fetch + geostationary->lonlat resample
+    (sat._composite_fetch_side / _resample_geos_to_lonlat) for JUST this bird: no
+    second bird, no seam, no blend. Rides the FULL DISK feed index-cropped to the
+    box (skip=1 -> full native 2 km Ch9) so the western sectors, which run east past
+    the GOES-West PACUS limb, still fill -- same mechanism sat.py's west_nw/sw/gb use.
+
+    Runs in a SUBPROCESS for the same HDF5 reason as fetch_composite_wv, caches the
+    finished grid (fb_goes_wv_<hash>.npz, TTL GOES_WV_SINGLE_TTL_MIN) keyed by
+    (bird, extent) so re-renders and animation reruns skip the subprocess."""
+    import subprocess, tempfile, json, hashlib, time as _time
+    if ANALYSIS_DT is not None:
+        logging.info("GOES-single WV: archive hour requested (real satellite is "
+                     "current-only); falling back to the RH simulation.")
+        return None
+    sat_id, bucket = _GOES_BIRD_ID.get(bird, _GOES_BIRD_ID['goes_east'])
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+
+    # Pad the FETCH window (same reason as fetch_composite_wv: the grid covers only
+    # what's asked, so view aspect-padding needs margin). Pad before the cache key.
+    _PAD = 4.0
+    lon0, lon1 = max(-180.0, lon0 - _PAD), min(180.0, lon1 + _PAD)
+    lat0, lat1 = max(-70.0, lat0 - _PAD), min(70.0, lat1 + _PAD)
+    _RES = 0.02          # ~native 2 km Ch9 for a zoomed sub-sector
+
+    temp_dir = tempfile.gettempdir()
+    _key = hashlib.sha1(f"wv09|{bird}|{lon0:.2f},{lon1:.2f},{lat0:.2f},{lat1:.2f}"
+                        .encode()).hexdigest()[:12]
+    cache_path = os.path.join(temp_dir, f"fb_goes_wv_{_key}.npz")
+    try:
+        if os.path.exists(cache_path) and (_time.time() - os.path.getmtime(cache_path)
+                                           < GOES_WV_SINGLE_TTL_MIN * 60):
+            d = np.load(cache_path)
+            res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
+            d.close()
+            logging.info(f"GOES-single WV: grid cache hit ({os.path.basename(cache_path)}).")
+            return res
+    except Exception as e:
+        logging.info(f"GOES-single WV: unreadable grid cache ({e}); refetching.")
+
+    logging.info(f"Fetching single-bird {bird} Ch 9 WV background (isolated)...")
+    proj_dir = os.path.dirname(os.path.abspath(__file__))
+    out_path = None
+    prog = (
+        "import sys, json, logging; logging.disable(logging.CRITICAL);"
+        "import numpy as np, sat;"
+        "ext = json.loads(sys.argv[1]); out = sys.argv[2];"
+        "sid = sys.argv[3]; bkt = sys.argv[4];"
+        "lon0, lon1, lat0, lat1 = ext;"
+        "x, y, proj, val, ts, chn = sat._composite_fetch_side(sid, bkt, '09', 'FullDisk', ext, 0, 1);"
+        f"tlon = np.arange(lon0, lon1, {_RES}); tlat = np.arange(lat0, lat1, {_RES});"
+        "wv = sat._resample_geos_to_lonlat(x, y, val, proj, tlon, tlat);"
+        "np.savez_compressed(out, lon=tlon, lat=tlat, wv=wv.astype(np.float32), ets=np.array(str(ts)))"
+    )
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.npz', delete=False) as tf:
+            out_path = tf.name
+        r = subprocess.run([sys.executable, '-c', prog,
+                            json.dumps([lon0, lon1, lat0, lat1]), out_path, sat_id, bucket],
+                           cwd=proj_dir, timeout=300, capture_output=True, text=True)
+        if r.returncode != 0:
+            logging.error(f"GOES-single WV subprocess failed: {(r.stderr or '').strip()[-300:]}")
+            return None
+        d = np.load(out_path)
+        res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
+        d.close()
+        try:
+            os.replace(out_path, cache_path)
+            out_path = None
+            _now = _time.time()
+            for _fn in os.listdir(temp_dir):
+                if _fn.startswith("fb_goes_wv_") and _fn.endswith(".npz"):
+                    _p = os.path.join(temp_dir, _fn)
+                    if _now - os.path.getmtime(_p) > 6 * 3600:
+                        os.remove(_p)
+        except OSError:
+            pass
+        logging.info(f"✅ Single-bird {bird} WV fetched (valid {res[3]}).")
+        return res
+    except Exception as e:
+        logging.error(f"GOES-single WV fetch failed: {e}")
+        return None
+    finally:
+        if out_path and os.path.exists(out_path):
+            try: os.remove(out_path)
+            except OSError: pass
+
+
+def fetch_goes_ch9():
+    """Fetches real GOES-16 Ch 9 Water Vapor for the background overlay."""
+    if ANALYSIS_DT is not None:
+        logging.info("Archive hour requested: real GOES imagery is current-only; "
+                     "the 500wv product falls back to its RH-simulated WV.")
+        return None, None
+    logging.info("Fetching real GOES-16 Ch 9 Water Vapor for background overlay...")
+    try:
+        import metpy
+        cat = TDSCatalog('https://thredds.ucar.edu/thredds/catalog/satellite/goes/east/products/CloudAndMoistureImagery/CONUS/Channel09/current/catalog.xml')
+        datasets = sorted(list(cat.datasets.values()), key=lambda d: d.name)
+        latest_url = datasets[-1].access_urls['OPeNDAP']
+        
+        ds = xr.open_dataset(latest_url)
+        ds = ds.metpy.parse_cf()
+        var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
+        logging.info("✅ GOES-16 Data Fetched Successfully.")
+        return ds, var
+    except ImportError:
+        logging.error("MetPy is required for real GOES overlays. Run: pip install metpy")
+        return None, None
+    except Exception as e:
+        logging.error(f"Failed to fetch GOES data: {e}")
+        return None, None
+    
+def fetch_hrrr_sfc(extent):
+    logging.info("Fetching HRRR Surface Data & Surface Pressure...")
+    try:
+        buffer = 8.0
+        bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
+        ncss = _tds_subset('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml')
+        available = set(ncss.variables)
+
+        def find(opts):
+            for o in opts: 
+                if o in available: return o
+            return None
+
+        t_var = find(['Temperature_height_above_ground', 'Temperature_surface'])
+        dp_var = find(['Dewpoint_temperature_height_above_ground', 'Dewpoint_temperature_surface'])
+        u_var = find(['u-component_of_wind_height_above_ground', 'u-component_of_wind_surface'])
+        v_var = find(['v-component_of_wind_height_above_ground', 'v-component_of_wind_surface'])
+        sfc_p_var = find(['MSLP_MAPS_System_Reduction_msl', 'Pressure_reduced_to_MSL_msl'])
+        orog_var = find(['Geopotential_height_surface', 'HGT_surface'])
+        pw_var = find(['Precipitable_water_entire_atmosphere_single_layer',
+                       'Precipitable_water_entire_atmosphere'])
+
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+
+        valid_vars = [v for v in [t_var, dp_var, u_var, v_var, sfc_p_var, orog_var, pw_var] if v]
+        query.variables(*valid_vars)
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+        
+        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
+        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        
+        def get(name):
+            if not name: return np.zeros_like(data.variables[lat_var][:])
+            val = data.variables[name][:].squeeze()
+            if val.ndim == 3: val = val[0]
+            return val
+
+        t_k = get(t_var)
+        dp_k = get(dp_var) if dp_var else np.full_like(t_k, np.nan)
+        p_sfc = get(sfc_p_var)
+        elev = get(orog_var) if orog_var else np.zeros_like(t_k)
+        
+        calculated_mslp = p_sfc / 100.0
+
+        return {
+            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'temp': (t_k - 273.15) * 9/5 + 32,
+            'dewpoint': (dp_k - 273.15) * 9/5 + 32,
+            'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
+            'pressure': calculated_mslp,
+            'pwat': get(pw_var) if pw_var else None   # kg/m^2 == mm
+        }
+    except Exception as e:
+        logging.error(f"HRRR Surface Fetch Failed: {e}")
+        return None
+
+def fetch_rtma_sfc(extent):
+    logging.info("Fetching RTMA 2.5km Surface Analysis...")
+    try:
+        buffer = 8.0
+        bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
+
+        ncss = _tds_subset('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RTMA/CONUS_2p5km/latest.xml')
+        available = set(ncss.variables)
+        
+        def get_best_match(keywords, fallback):
+            for kw in keywords:
+                if kw in available: return kw
+            for var_name in available:
+                if 'error' in var_name.lower() or 'uncertainty' in var_name.lower():
+                    continue
+                if all(k in var_name for k in keywords[0].split('_') if len(k)>3):
+                    return var_name
+            return fallback
+
+        t_var = get_best_match(['Temperature_height_above_ground', 'Temperature_surface', 'tmp2m'], 'Temperature_height_above_ground')
+        dp_var = get_best_match(['Dewpoint_temperature_height_above_ground', 'Dewpoint_temperature_surface', 'dpt2m'], 'Dewpoint_temperature_height_above_ground')
+        u_var = get_best_match(['u-component_of_wind_height_above_ground', 'u-component_of_wind_surface'], 'u-component_of_wind_height_above_ground')
+        v_var = get_best_match(['v-component_of_wind_height_above_ground', 'v-component_of_wind_surface'], 'v-component_of_wind_height_above_ground')
+        sfc_p_var = get_best_match(['MSLP_MAPS_System_Reduction_msl', 'Pressure_reduced_to_MSL_msl'], None)
+        orog_var = get_best_match(['Geopotential_height_surface', 'HGT_surface'], 'Geopotential_height_surface')
+
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        
+        valid_vars = [v for v in [t_var, dp_var, u_var, v_var, sfc_p_var, orog_var] if v]
+        query.variables(*valid_vars)
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+        
+        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
+        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        
+        def get(name):
+            if not name: return np.zeros_like(data.variables[lat_var][:])
+            val = data.variables[name][:].squeeze()
+            if val.ndim == 3: val = val[0]
+            return val
+
+        t_k = get(t_var)
+        dp_k = get(dp_var) if dp_var else np.full_like(t_k, np.nan)
+        p_sfc = get(sfc_p_var)
+        elev = get(orog_var) if orog_var else np.zeros_like(t_k)
+        
+        calculated_mslp = p_sfc / 100.0
+
+        return {
+            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'temp': (t_k - 273.15) * 9/5 + 32,
+            'dewpoint': (dp_k - 273.15) * 9/5 + 32,
+            'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
+            'pressure': calculated_mslp
+        }
+    except Exception as e:
+        logging.error(f"RTMA Fetch Failed: {e}")
+        return None
+
+def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
+    """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it pins
+    to the run's analysis hour (f000) — the original behaviour, used to pad
+    the fringe of the CONUS PWAT blend beyond the RAP/HRRR domains. Passing a
+    ``valid_dt`` requests that FORECAST valid time from the latest run instead
+    (NCSS snaps to the nearest available step), which is how the overseas
+    adapters serve their PWAT product at --fhr."""
+    if valid_dt is None and ANALYSIS_DT is not None:
+        valid_dt = ANALYSIS_DT   # --past archive hour, served by the Best series
+    logging.info("Fetching GFS 0.25 PWAT"
+                 + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else " (analysis f000)")
+                 + "...")
+    try:
+        import re
+        bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
+        gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+        if ANALYSIS_DT is not None:
+            ncss = _tds_subset(gfs_cat)
+            ds_name = ''
+        else:
+            ds0 = TDSCatalog(gfs_cat).datasets[0]
+            ncss = ds0.subset()
+            ds_name = ds0.name
+
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables('Precipitable_water_entire_atmosphere_single_layer')
+        if valid_dt is not None:
+            query.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+        else:
+            # Pin to the run's analysis hour (f000); without a time filter NCSS
+            # defaults to "present", which can be a few forecast hours into the run.
+            m = re.search(r'(\d{8})_(\d{4})', ds_name)
+            if m:
+                query.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        data = ncss.get_data(query)
+
+        lat = data.variables[next(v for v in data.variables if 'lat' in v.lower())][:]
+        lon = data.variables[next(v for v in data.variables if 'lon' in v.lower())][:]
+        pw = data.variables['Precipitable_water_entire_atmosphere_single_layer'][:].squeeze()
+        if pw.ndim == 3: pw = pw[0]
+        if lat.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        # GFS serves 0-360 longitudes; normalize to -180..180 ONLY for
+        # negative-convention extents (CONUS/ATL/EU), or the west-hemisphere
+        # griddata goes zonal (see the surface-map regrid bug). Positive
+        # extents that touch 180°E (WPac/AU) must KEEP 0-360 — wrapping a
+        # few >180 columns to -179.x makes the mesh non-monotonic and
+        # contourf smears horizontal streaks across the chart.
+        if extent[0] < 0:
+            lon = np.where(lon > 180, lon - 360, lon)
+            # Extents crossing 0° (EU/ATL) can come back as two 0-360
+            # segments that de-sort after the wrap; contourf needs a
+            # monotonic mesh, so re-order the columns.
+            if not np.all(np.diff(lon[0, :]) > 0):
+                order = np.argsort(lon[0, :])
+                lon, lat, pw = lon[:, order], lat[:, order], pw[:, order]
+        return {'lat': lat, 'lon': lon, 'pwat': pw}
+    except Exception as e:
+        logging.error(f"GFS PWAT Fetch Failed: {e}")
+        return None
+
+def fetch_goes_tpw(extent):
+    """Latest GOES-19 ABI L2 Total Precipitable Water (CONUS, 10 km, ~5-min
+    cadence) from the NODD S3 bucket. Clear-sky only: keeps DQF_Overall == 0
+    retrievals. Returns (lon_pts, lat_pts, pw_mm, scan_dt) or None.
+
+    Read with netCDF4 on a downloaded temp file -- NOT h5netcdf/s3fs like
+    sat.py -- so it stays on the libhdf5 already loaded by siphon/netCDF4
+    (mixing h5py into this process corrupts HDF5 state; see fetch_composite_wv)."""
+    import re, tempfile
+    if ANALYSIS_DT is not None:
+        logging.info("GOES TPW correction skipped for archive hours (the "
+                     "clear-sky truth layer is current-only).")
+        return None
+    logging.info("Fetching GOES-19 L2 TPW (clear-sky truth layer)...")
+    bucket = 'https://noaa-goes19.s3.amazonaws.com'
+    now = datetime.now(timezone.utc)
+    key = None
+    try:
+        for back in range(4):   # walk back up to 4 hours of prefixes
+            t = now - timedelta(hours=back)
+            prefix = f"ABI-L2-TPWC/{t.year}/{t.timetuple().tm_yday:03d}/{t.hour:02d}/"
+            r = requests.get(f"{bucket}/?list-type=2&prefix={prefix}", timeout=30)
+            keys = re.findall(r'<Key>([^<]+\.nc)</Key>', r.text)
+            if keys:
+                key = sorted(keys)[-1]
+                break
+        if key is None:
+            logging.warning("GOES TPW: no recent ABI-L2-TPWC files found.")
+            return None
+
+        scan_dt = datetime.strptime(re.search(r'_s(\d{13})', key).group(1), '%Y%j%H%M%S')
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix='.nc', delete=False) as tf:
+                tmp_path = tf.name
+                tf.write(requests.get(f"{bucket}/{key}", timeout=60).content)
+
+            import netCDF4
+            d = netCDF4.Dataset(tmp_path)
+            tpw = np.ma.filled(d.variables['TPW'][:], np.nan)          # mm
+            dqf = np.ma.filled(d.variables['DQF_Overall'][:], 255)
+            x = d.variables['x'][:].astype(np.float64)                 # radians
+            y = d.variables['y'][:].astype(np.float64)
+            p = d.variables['goes_imager_projection']
+            lam0 = np.deg2rad(p.longitude_of_projection_origin)
+            H = p.perspective_point_height + p.semi_major_axis
+            req, rpol = p.semi_major_axis, p.semi_minor_axis
+            d.close()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        # Standard GOES-R PUG fixed-grid -> lat/lon inversion
+        xx, yy = np.meshgrid(x, y)
+        with np.errstate(invalid='ignore'):
+            a = np.sin(xx)**2 + np.cos(xx)**2 * (np.cos(yy)**2 + (req**2/rpol**2)*np.sin(yy)**2)
+            b = -2.0 * H * np.cos(xx) * np.cos(yy)
+            c = H**2 - req**2
+            rs = (-b - np.sqrt(b**2 - 4*a*c)) / (2*a)
+            sx = rs * np.cos(xx) * np.cos(yy)
+            sy = -rs * np.sin(xx)
+            sz = rs * np.cos(xx) * np.sin(yy)
+            lat = np.rad2deg(np.arctan((req**2/rpol**2) * sz / np.sqrt((H - sx)**2 + sy**2)))
+            lon = np.rad2deg(lam0 - np.arctan(sy / (H - sx)))
+
+        good = ((dqf == 0) & np.isfinite(tpw) & np.isfinite(lat) & np.isfinite(lon)
+                & (lon >= extent[0]-1) & (lon <= extent[1]+1)
+                & (lat >= extent[2]-1) & (lat <= extent[3]+1)
+                & (tpw >= 0) & (tpw <= 120))
+        n = int(good.sum())
+        if n < 500:
+            logging.warning(f"GOES TPW: only {n} usable clear-sky pixels; skipping truth layer.")
+            return None
+        logging.info(f"GOES TPW: {n} clear-sky retrievals @ {scan_dt:%H:%M}Z ({os.path.basename(key)})")
+        return lon[good], lat[good], tpw[good], scan_dt
+    except Exception as e:
+        logging.error(f"GOES TPW Fetch Failed: {e}")
+        return None
+
+def fetch_upper_air_model(level):
+    logging.info(f"Fetching RAP isobaric data for {level} Pa"
+                 + (f" ({ANALYSIS_DT:%d %b %HZ} archive)" if ANALYSIS_DT else "")
+                 + "...")
+    try:
+        ds = _tds_subset('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml')
+        query = ds.query()
+        query.lonlat_box(north=55, south=15, east=-60, west=-130)
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables('Geopotential_height_isobaric', 'u-component_of_wind_isobaric',
+                        'v-component_of_wind_isobaric', 'Temperature_isobaric', 'Relative_humidity_isobaric')
+        query.vertical_level([level])
+        _apply_analysis_time(query)
+
+        data = ds.get_data(query)
+        
+        def get_var(name, fallbacks=None):
+            if fallbacks is None:
+                fallbacks = []
+            for n in [name] + fallbacks:
+                try:
+                    var = data.variables[n][:].squeeze()
+                    if var.ndim == 3:
+                        var = var[0]
+                    return var
+                except:
+                    continue
+            return None
+
+        result = {
+            'lat': get_var('lat', ['latitude']),
+            'lon': get_var('lon', ['longitude']),
+            'hgt': get_var('Geopotential_height_isobaric'),
+            'u': get_var('u-component_of_wind_isobaric'),
+            'v': get_var('v-component_of_wind_isobaric'),
+            'temp': get_var('Temperature_isobaric'),
+            'rh': get_var('Relative_humidity_isobaric')
+        }
+        
+        logging.info(f"✅ Successfully fetched RAP at {level} Pa")
+        return result
+
+    except Exception as e:
+        logging.error(f"RAP fetch failed at {level} Pa: {e}")
+        return None
+
+# ====================================================================
+# 4. BLENDERS
+# ====================================================================
+
+def blend_surface_models(rap_data, hrrr_data, rtma_data, extent):
+    from scipy.spatial import Delaunay, cKDTree
+    from scipy.interpolate import LinearNDInterpolator
+    logging.info("Blending Unified Surface Models (KDTree Spatial Masking)...")
+
+    res = blend_grid_res()
+    grid_lon = np.arange(extent[0]-0.5, extent[1]+0.5, res)
+    grid_lat = np.arange(extent[2]-0.5, extent[3]+0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    
+    # Flattened grid coordinates for KDTree spatial querying
+    grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
+    
+    pts_t, vals_t = [], []
+    pts_dp, vals_dp = [], []
+    pts_wind, vals_u, vals_v = [], [], []
+    pts_p, vals_p = [], []
+    
+    def add_to_blend(data_dict, step):
+        if not data_dict: return
+        
+        lon = data_dict['lon'][::step, ::step].flatten()
+        lat = data_dict['lat'][::step, ::step].flatten()
+        lon = np.where(lon > 180, lon - 360, lon)
+        
+        def extract(var_name, vmin, vmax):
+            if data_dict.get(var_name) is None: return None, None
+            arr = np.ma.filled(data_dict[var_name][::step, ::step].flatten(), np.nan)
+            valid = (~np.isnan(arr)) & (arr > vmin) & (arr < vmax)
+            if not np.any(valid): return None, None
+            return np.column_stack((lon[valid], lat[valid])), arr[valid]
+
+        p_t, v_t = extract('temp', -100, 150)
+        if p_t is not None:
+            pts_t.append(p_t)
+            vals_t.append(v_t)
+            
+        p_dp, v_dp = extract('dewpoint', -100, 150)
+        if p_dp is not None:
+            pts_dp.append(p_dp)
+            vals_dp.append(v_dp)
+            
+        p_p, v_p = extract('pressure', 800, 1150)
+        if p_p is not None:
+            pts_p.append(p_p)
+            vals_p.append(v_p)
+            
+        if data_dict.get('u') is not None and data_dict.get('v') is not None:
+            u_arr = np.ma.filled(data_dict['u'][::step, ::step].flatten(), np.nan)
+            v_arr = np.ma.filled(data_dict['v'][::step, ::step].flatten(), np.nan)
+            valid_w = (~np.isnan(u_arr)) & (np.abs(u_arr) < 200) & (~np.isnan(v_arr)) & (np.abs(v_arr) < 200)
+            if np.any(valid_w):
+                pts_wind.append(np.column_stack((lon[valid_w], lat[valid_w])))
+                vals_u.append(u_arr[valid_w])
+                vals_v.append(v_arr[valid_w])
+
+    add_to_blend(rap_data, 1)
+    add_to_blend(hrrr_data, 3)
+    add_to_blend(rtma_data, 3)
+
+    def make_cloud(pts_list, *reuse):
+        """Per-point-set geometry, built ONCE and shared by every field on the
+        same points: one Delaunay triangulation, one KD-tree, one all-pixels
+        query. griddata() would silently redo all three for every variable
+        (~500k-pt cloud each time). Pass previously built clouds as *reuse —
+        when the point set is bit-identical (the usual case: temp/dew/pressure
+        survive their validity filters together), that cloud is returned
+        instead of re-triangulating."""
+        if not pts_list: return None
+        # netCDF4 hands back MaskedArrays (mask usually all-False); griddata
+        # used to np.asarray() them silently, but Delaunay/cKDTree reject the
+        # TYPE outright — strip to the underlying data explicitly.
+        pts = np.ma.getdata(np.vstack(pts_list))
+        for c in reuse:
+            if c is not None and c[0].shape == pts.shape and np.array_equal(c[0], pts):
+                return c
+        tri = Delaunay(pts)
+        # distance -> extrapolation mask; index -> nearest-fill becomes a plain
+        # array lookup instead of a second full interpolation pass.
+        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
+        return pts, tri, dists.reshape(grid_x.shape), idx.reshape(grid_x.shape)
+
+    def interp_group(cloud, fields):
+        """fields = [(vals_list, sigma, mask_extrapolated), ...], all on ONE
+        cloud. A single multi-column interpolator evaluation covers every
+        field — the simplex walk dominates the cost and is identical per
+        column — then masking / nearest-fill / smoothing stay per-field."""
+        if cloud is None:
+            return [None] * len(fields)
+        pts, tri, dists, near_idx = cloud
+        cols = np.column_stack([np.ma.getdata(np.concatenate(v))
+                                for v, _s, _m in fields])
+
+        # 1. Standard linear interpolation (creates the bad convex hull bridge)
+        raw = LinearNDInterpolator(tri, cols)(grid_x, grid_y)   # (ny, nx, nfields)
+
+        out = []
+        for k, (_v, sigma, mask_extrapolated) in enumerate(fields):
+            res = np.ascontiguousarray(raw[..., k])
+            vals = cols[:, k]
+            if mask_extrapolated:
+                # 2. If a pixel is more than 0.3 degrees (~30km) from a real point, kill it.
+                # This instantly severs the convex hull bridge across the Gulf/Mexico.
+                res[dists > 0.3] = np.nan
+                mask_nan = np.isnan(res)
+                if np.any(mask_nan):
+                    # Safe blur technique so the edges don't shrink
+                    res[mask_nan] = vals[near_idx[mask_nan]]
+                    res = gaussian_filter(res, sigma=sigma)
+                    res[mask_nan] = np.nan   # re-apply the strict distance mask
+                else:
+                    res = gaussian_filter(res, sigma=sigma)
+            else:
+                # Temperature bypasses the distance mask so it seamlessly fills the map background
+                mask_nan = np.isnan(res)
+                if np.any(mask_nan):
+                    res[mask_nan] = vals[near_idx[mask_nan]]
+                res = gaussian_filter(res, sigma=sigma)
+            out.append(res)
+        return out
+
+    try:
+        cloud_t = make_cloud(pts_t)
+        cloud_dp = make_cloud(pts_dp, cloud_t)
+        cloud_p = make_cloud(pts_p, cloud_t, cloud_dp)
+
+        if cloud_dp is cloud_t and cloud_p is cloud_t:
+            # Usual case — identical point sets: ONE 3-column evaluation.
+            g_temp, g_dp, g_p = interp_group(cloud_t, [
+                (vals_t, 1.0, False), (vals_dp, 1.0, True), (vals_p, 4.0, True)])
+        else:
+            g_temp, = interp_group(cloud_t, [(vals_t, 1.0, False)])
+            g_dp, = interp_group(cloud_dp, [(vals_dp, 1.0, True)])
+            g_p, = interp_group(cloud_p, [(vals_p, 4.0, True)])
+
+        g_u, g_v = None, None
+        if pts_wind:
+            cloud_w = make_cloud(pts_wind, cloud_t)   # one triangulation for u AND v
+            g_u, g_v = interp_group(cloud_w, [(vals_u, 1.0, True),
+                                              (vals_v, 1.0, True)])
+
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    except Exception as e:
+        logging.error(f"Blending failed: {e}")
+        return None, None, None, None, None, None, None
+
+def blend_pwat_tiered(hrrr_data, rap_data, gfs_data, extent):
+    """Priority-tiered PWAT blend: HRRR is authoritative wherever its domain
+    reaches, RAP fills the ring beyond HRRR, and GFS only feathers in at the
+    outer fringe past both CONUS models (it never touches the interior).
+
+    Each source is gridded separately onto the shared 0.1 deg grid, then
+    combined with weights that ramp from 1 to 0 over ~1.5 deg beyond each
+    source's actual data coverage (cKDTree distance to nearest native point),
+    so the handoffs are seamless instead of hard seams. Missing sources just
+    drop out of the weighting. Returns (grid_y, grid_x, pwat_mm) or Nones."""
+    from scipy.spatial import cKDTree
+    logging.info("Blending Tiered PWAT (HRRR > RAP > GFS-fringe)...")
+
+    res = blend_grid_res()
+    grid_lon = np.arange(extent[0]-0.5, extent[1]+0.5, res)
+    grid_lat = np.arange(extent[2]-0.5, extent[3]+0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
+
+    def grid_source(data_dict, step):
+        """-> (gridded_field, dist_to_nearest_native_point) or None."""
+        if not data_dict or data_dict.get('pwat') is None:
+            return None
+        lon = np.ma.filled(data_dict['lon'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lat = np.ma.filled(data_dict['lat'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lon = np.where(lon > 180, lon - 360, lon)
+        pw = np.ma.filled(data_dict['pwat'][::step, ::step], np.nan).flatten()
+        valid = np.isfinite(lon) & np.isfinite(lat) & np.isfinite(pw) & (pw >= 0) & (pw <= 120)
+        if valid.sum() < 100:
+            return None
+        pts = np.column_stack((lon[valid], lat[valid]))
+        vals = pw[valid]
+        res = griddata(pts, vals, (grid_x, grid_y), method='linear')
+        # ONE tree query serves both the coverage distance AND the nearest
+        # fill (index lookup) — griddata(method='nearest') would build and
+        # query a second identical tree.
+        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
+        nan_mask = np.isnan(res)
+        if np.any(nan_mask):
+            res[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
+        return res, dists.reshape(grid_x.shape)
+
+    def coverage_weight(dist):
+        """1.0 on native coverage, feathering to 0 by ~1.65 deg beyond it."""
+        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+
+    tiers = []   # highest priority first
+    for name, data, step in [('HRRR', hrrr_data, 3), ('RAP', rap_data, 1), ('GFS', gfs_data, 1)]:
+        g = grid_source(data, step)
+        if g is not None:
+            tiers.append((name, g[0], coverage_weight(g[1])))
+        else:
+            logging.warning(f"PWAT blend: {name} unavailable, tier skipped.")
+
+    if not tiers:
+        logging.error("PWAT blend: no sources available.")
+        return None, None, None
+
+    blend = np.zeros_like(grid_x)
+    total_w = np.zeros_like(grid_x)
+    remaining = np.ones_like(grid_x)   # weight not yet claimed by higher tiers
+    for name, field, w in tiers:
+        w = w * remaining * np.isfinite(field)
+        blend += w * np.nan_to_num(field)
+        total_w += w
+        remaining = np.clip(1.0 - total_w, 0.0, 1.0)
+        logging.info(f"PWAT blend: {name} mean weight {w.mean():.2f}")
+
+    with np.errstate(invalid='ignore'):
+        blend = np.where(total_w > 0.05, blend / np.maximum(total_w, 1e-6), np.nan)
+    mask_nan = np.isnan(blend)
+    if np.any(mask_nan) and not np.all(mask_nan):
+        # Grid-to-grid nearest fill via EDT: the mesh is equally spaced, so
+        # nearest-in-pixels == nearest-in-degrees, and one vectorized pass
+        # replaces a full point-tree build + query over the whole grid.
+        fill_idx = ndimage.distance_transform_edt(
+            mask_nan, return_distances=False, return_indices=True)
+        blend[mask_nan] = blend[tuple(i[mask_nan] for i in fill_idx)]
+    blend = gaussian_filter(blend, sigma=1.0)
+    return grid_y, grid_x, blend
+
+def apply_goes_tpw_correction(grid_x, grid_y, pwat_mm, goes, gain=0.8, clamp_mm=6.0):
+    """Nudge the model blend toward the GOES-19 L2 clear-sky TPW retrievals.
+
+    Innovations (obs minus blend, sampled at each good retrieval) are gridded,
+    masked beyond 0.6 deg of any retrieval (cloudy areas keep pure model),
+    smoothed, clamped to +/-clamp_mm, and added at `gain` weight -- so the
+    satellite corrects regional moisture bias without imprinting 10-km
+    retrieval noise or clear/cloud boundary blotches on the field."""
+    from scipy.spatial import cKDTree
+    from scipy.interpolate import RegularGridInterpolator
+    if goes is None or pwat_mm is None:
+        return pwat_mm, None
+    try:
+        o_lon, o_lat, o_pw, scan_dt = goes
+        interp = RegularGridInterpolator((grid_y[:, 0], grid_x[0, :]), pwat_mm,
+                                         bounds_error=False, fill_value=np.nan)
+        model_at_obs = interp(np.column_stack((o_lat, o_lon)))
+        innov = o_pw - model_at_obs
+        ok = np.isfinite(innov) & (np.abs(innov) < 25.0)   # toss pathological retrievals
+        if ok.sum() < 500:
+            logging.warning("GOES TPW correction: too few usable innovations; skipping.")
+            return pwat_mm, None
+        innov, o_lon, o_lat = innov[ok], o_lon[ok], o_lat[ok]
+        logging.info(f"GOES TPW correction: median innovation {np.median(innov):+.1f} mm "
+                     f"over {ok.sum()} px @ {scan_dt:%H:%M}Z")
+
+        pts = np.column_stack((o_lon, o_lat))
+        corr = griddata(pts, innov, (grid_x, grid_y), method='linear')
+        dists, _ = cKDTree(pts).query(np.column_stack((grid_x.ravel(), grid_y.ravel())),
+                                      workers=-1)
+        corr[dists.reshape(grid_x.shape) > 0.6] = 0.0      # cloudy: pure model
+        corr = np.nan_to_num(corr)
+        corr = np.clip(gaussian_filter(corr, sigma=2.5), -clamp_mm, clamp_mm)
+        return np.clip(pwat_mm + gain * corr, 0.0, None), scan_dt
+    except Exception as e:
+        logging.error(f"GOES TPW correction failed (using pure model blend): {e}")
+        return pwat_mm, None
+
+def blend_upper_air_models(level, extent):
+    """RAP only. Optimized with Delaunay Caching and Mask Stripping."""
+    from scipy.spatial import Delaunay
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+    
+    logging.info("Fetching and processing RAP Upper-Air data...")
+    rap = fetch_upper_air_model(level)
+
+    if not rap or rap.get('hgt') is None:
+        logging.error("No valid RAP upper-air data available")
+        return None, None, None, None, None, None, None
+
+    res = blend_grid_res()
+    grid_lon = np.arange(extent[0]-0.5, extent[1]+0.5, res)
+    grid_lat = np.arange(extent[2]-0.5, extent[3]+0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    
+    def strip_mask(arr):
+        """Safely flattens and removes SciPy-breaking MaskedArray wrappers."""
+        if arr is None: return None
+        return np.ma.filled(arr.flatten(), np.nan)
+    
+    try:
+        # Unmask the coordinates
+        lon = strip_mask(rap['lon'])
+        lon = np.where(lon > 180, lon - 360, lon)
+        lat = strip_mask(rap['lat'])
+        
+        # Unmask the core filtering variables
+        hgt_raw = strip_mask(rap['hgt'])
+        temp_raw = strip_mask(rap['temp'])
+        
+        valid = (~np.isnan(hgt_raw)) & (~np.isnan(temp_raw)) & (~np.isnan(lon)) & (~np.isnan(lat))
+        
+        if not np.any(valid):
+            logging.error("No valid points in RAP data")
+            return None, None, None, None, None, None, None
+        
+        # pts is now guaranteed to be a standard np.ndarray
+        pts = np.column_stack((lon[valid], lat[valid]))
+        
+        hgts = hgt_raw[valid]
+        temps = temp_raw[valid]
+        us = strip_mask(rap['u'])[valid]
+        vs = strip_mask(rap['v'])[valid]
+        
+        if rap.get('rh') is not None:
+            rhs = strip_mask(rap['rh'])[valid]
+        else:
+            rhs = np.zeros_like(hgts)
+        
+        logging.info("Building Delaunay Triangulation geometry (Caching for speed)...")
+        # This will now succeed without the masked array ValueError
+        tri = Delaunay(pts)
+        
+        def interp_fast(vals, sigma=1.5):
+            lin = LinearNDInterpolator(tri, vals)
+            res = lin(grid_x, grid_y)
+            
+            mask = np.isnan(res)
+            if np.any(mask):
+                near = NearestNDInterpolator(pts, vals)
+                res[mask] = near(grid_x[mask], grid_y[mask])
+                
+            return gaussian_filter(res, sigma=sigma)
+        
+        logging.info("Applying cached interpolations to variables...")
+        hgt_grid = interp_fast(hgts, 2.0)
+        u_grid = interp_fast(us, 1.5)
+        v_grid = interp_fast(vs, 1.5)
+        temp_grid = interp_fast(temps, 1.5)
+        rh_grid = interp_fast(rhs, 1.5)
+        
+        logging.info("RAP upper-air data processed successfully")
+        return grid_x, grid_y, hgt_grid, u_grid, v_grid, temp_grid, rh_grid
+        
+    except Exception as e:
+        logging.error(f"RAP Upper-Air processing failed: {e}")
+        return None, None, None, None, None, None, None
+    
+# ==========================================
+# --- NAVY / MARINE MODULE ---
+# ==========================================
+
+def calc_marine_physics(water_temp_k, water_u, water_v, air_temp_f, air_dew_f, wind_speed_kts):
+    grad_v = np.gradient(np.ma.masked_invalid(water_v))
+    dv_dx = grad_v[1]
+    
+    grad_u = np.gradient(np.ma.masked_invalid(water_u))
+    du_dy = grad_u[0]
+    
+    vorticity = dv_dx - du_dy
+    water_c = water_temp_k - 273.15
+    air_c = (air_temp_f - 32) * 5/9
+    flux_potential = (water_c - air_c) * (wind_speed_kts * 0.514) 
+    
+    return vorticity, flux_potential, water_c
+
+def fetch_ocean_currents(extent):
+    import netCDF4 as nc
+    import time
+    print("\n--- MARINE DATA FETCH (RTOFS Direct Download with Cache) ---")
+    logging.info("Attempting to fetch RTOFS data via direct HTTPS...")
+
+    cache_dir = "cache"
+    os.makedirs(cache_dir, exist_ok=True)
+    temp_file = os.path.join(cache_dir, "rtofs_today.nc")
+    download_needed = True
+
+    if os.path.exists(temp_file):
+        file_age = time.time() - os.path.getmtime(temp_file)
+        file_size = os.path.getsize(temp_file)
+        
+        if file_age < 43200 and file_size > 10000000:
+            print(f"• Found valid cached RTOFS data ({int(file_age/60)} mins old). Skipping download.", flush=True)
+            download_needed = False
+        else:
+            print("• Cached file is old or corrupted. Redownloading...", flush=True)
+            try: os.remove(temp_file)
+            except: pass
+
+    if download_needed:
+        today = datetime.now(timezone.utc)
+        dates_to_try = [today, today - timedelta(days=1), today - timedelta(days=2)]
+        
+        session = requests.Session()
+        session.headers.update({'User-Agent': 'Mozilla/5.0 Frostbyte/1.0'})
+
+        files_to_try = [
+            "rtofs_glo_2ds_f000_prog.nc", 
+            "rtofs_glo_2ds_f024_prog.nc", 
+            "rtofs_glo_2ds.f000.nc",       
+            "rtofs_glo_2ds.f024.nc"        
+        ]
+
+        success = False
+        for date_obj in dates_to_try:
+            if success: break
+            date_str = date_obj.strftime('%Y%m%d')
+            base_url = f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtofs/prod/rtofs.{date_str}"
+
+            for filename in files_to_try:
+                url = f"{base_url}/{filename}"
+                print(f"• Trying {filename} for {date_str}...", end=" ", flush=True)
+
+                try:
+                    head = session.head(url, timeout=10)
+                    if head.status_code != 200:
+                        print("Not found.")
+                        continue
+
+                    print("Downloading...", end=" ", flush=True)
+                    r = session.get(url, stream=True, timeout=30)
+                    if r.status_code == 200:
+                        with open(temp_file, 'wb') as f:
+                            for chunk in r.iter_content(chunk_size=8192):
+                                if chunk: f.write(chunk)
+                        success = True
+                        print("Done.")
+                        break
+                    else:
+                        print("Failed.")
+                        continue
+
+                except Exception as e:
+                    print(f"Error ({e}).")
+                    if os.path.exists(temp_file):
+                        try: os.remove(temp_file)
+                        except: pass
+                    continue
+
+        if not success:
+            print("• All direct downloads failed.")
+            return None, None, None, None, None, None
+
+    print("Extracting...", end=" ", flush=True)
+    try:
+        ds = nc.Dataset(temp_file, 'r')
+
+        lat_var = next((v for v in ['lat', 'Latitude', 'latitude'] if v in ds.variables), None)
+        lon_var = next((v for v in ['lon', 'Longitude', 'longitude'] if v in ds.variables), None)
+
+        lats_raw = ds.variables[lat_var][:]
+        lons_raw = ds.variables[lon_var][:]
+        lons_raw = np.where(lons_raw > 180, lons_raw - 360, lons_raw)
+
+        lat_min, lat_max = extent[2] - 2, extent[3] + 2
+        lon_min, lon_max = extent[0] - 2, extent[1] + 2
+
+        if lats_raw.ndim == 2:
+            mask = (lats_raw >= lat_min) & (lats_raw <= lat_max) & \
+                   (lons_raw >= lon_min) & (lons_raw <= lon_max)
+            y_idxs, x_idxs = np.where(mask)
+        else:
+            y_mask = (lats_raw >= lat_min) & (lats_raw <= lat_max)
+            x_mask = (lons_raw >= lon_min) & (lons_raw <= lon_max)
+            y_idxs = np.where(y_mask)[0]
+            x_idxs = np.where(x_mask)[0]
+
+        if len(y_idxs) == 0 or len(x_idxs) == 0:
+            print("Extent not in grid.")
+            ds.close()
+            return None, None, None, None, None, None
+
+        y_min_idx, y_max_idx = y_idxs.min(), y_idxs.max()
+        x_min_idx, x_max_idx = x_idxs.min(), x_idxs.max()
+
+        if lats_raw.ndim == 2:
+            lats = lats_raw[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
+            lons = lons_raw[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
+        else:
+            lats = lats_raw[y_min_idx:y_max_idx+1]
+            lons = lons_raw[x_min_idx:x_max_idx+1]
+
+        sst_candidates = ['sst', 'SST', 'temperature', 'temp', 'sea_surface_temperature', 'Temperature']
+        u_candidates   = ['u_velocity', 'u', 'water_u', 'U', 'u_comp', 'velocity_u', 'surf_u', 'eastward_vel']
+        v_candidates   = ['v_velocity', 'v', 'water_v', 'V', 'v_comp', 'velocity_v', 'surf_v', 'northward_vel']
+        sal_candidates = ['sss', 'SSS', 'salinity', 'salt', 'Salinity', 'sea_surface_salinity']
+
+        sst_var = next((v for v in sst_candidates if v in ds.variables), None)
+        u_var   = next((v for v in u_candidates   if v in ds.variables), None)
+        v_var   = next((v for v in v_candidates   if v in ds.variables), None)
+        sal_var = next((v for v in sal_candidates if v in ds.variables), None)
+
+        def safe_slice(vname):
+            if not vname: return None
+            var_obj = ds.variables[vname]
+            ndim = len(var_obj.shape)
+            if ndim == 2: return var_obj[y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
+            if ndim == 3: return var_obj[0, y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
+            if ndim == 4: return var_obj[0, 0, y_min_idx:y_max_idx+1, x_min_idx:x_max_idx+1]
+            return None
+
+        w_temp = safe_slice(sst_var)
+        if w_temp is None: w_temp = np.full(lats.shape, np.nan, dtype=np.float32)
+        else: w_temp = np.asarray(w_temp, dtype=np.float32)
+
+        w_u = safe_slice(u_var)
+        if w_u is None: w_u = np.full_like(w_temp, np.nan)
+        else: w_u = np.asarray(w_u, dtype=np.float32)
+
+        w_v = safe_slice(v_var)
+        if w_v is None: w_v = np.full_like(w_temp, np.nan)
+        else: w_v = np.asarray(w_v, dtype=np.float32)
+
+        salinity = safe_slice(sal_var)
+        if salinity is None: salinity = np.full_like(w_temp, np.nan)
+        else: salinity = np.asarray(salinity, dtype=np.float32)
+
+        valid_temp = w_temp[np.isfinite(w_temp) & (w_temp > -50) & (w_temp < 100)]
+        if len(valid_temp) > 10 and np.nanmax(valid_temp) < 100:
+            w_temp = np.where(np.isfinite(w_temp), w_temp + 273.15, w_temp)
+
+        ocean_mask = (np.isfinite(w_temp) & (w_temp > 270) & (w_temp < 310) & np.isfinite(w_u) & np.isfinite(w_v)) 
+
+        w_temp = np.where(ocean_mask, w_temp, np.nan)
+        w_u    = np.where(ocean_mask, w_u,    np.nan)
+        w_v    = np.where(ocean_mask, w_v,    np.nan)
+        salinity = np.where(ocean_mask, salinity, np.nan)
+
+        print("Success! ✅ (ocean masked)")
+        ds.close()
+            
+        return lats, lons, w_temp, w_u, w_v, salinity
+
+    except Exception as e:
+        print(f"Error ({e}).")
+        if 'ds' in locals():
+            try: ds.close()
+            except: pass
+        return None, None, None, None, None, None
+
+# ====================================================================
+# 5. OVERLAYS & COLORBARS
+# ====================================================================
+
+# --- International major-road overlay (Natural Earth 10m) -------------------
+# CONUS maps carry US Interstates from the TIGER primary-roads file
+# (draw_interstates_from_shapefile below). The regional adapters have no US-only
+# equivalent, so they pull their "interstate-equivalent" roads from Natural
+# Earth's worldwide 10m roads set instead. We keep only the major classes --
+# 'Major Highway', anything flagged expressway, and city 'Beltway' ring roads --
+# which is the closest global analogue to the Interstate / primary-road network,
+# and drop the Secondary Highway / generic Road / Track / Ferry clutter (~10k of
+# 56k features survive). Same white-halo + thin-black-core styling as the
+# Interstates so the whole suite reads alike.
+INTL_ROADS_SHP = './shapefiles/ne_10m_roads.shp'
+_MAJOR_ROAD_CACHE = None   # (geometry, bounds) list, built once per process
+
+
+def _get_major_road_geoms():
+    """Lazily load + cache the Natural Earth major-road geometries as a list of
+    (geometry, bounds) tuples. Read once per process; the per-map cost is then
+    just the bbox filter in draw_major_roads, not disk I/O or attribute parsing."""
+    global _MAJOR_ROAD_CACHE
+    if _MAJOR_ROAD_CACHE is not None:
+        return _MAJOR_ROAD_CACHE
+    geoms = []
+    if not os.path.exists(INTL_ROADS_SHP):
+        logging.warning(f"Natural Earth roads shapefile not found at {INTL_ROADS_SHP}; "
+                        "international road overlay skipped.")
+        _MAJOR_ROAD_CACHE = geoms
+        return geoms
+    try:
+        for rec in shpreader.Reader(INTL_ROADS_SHP).records():
+            a = rec.attributes
+            if (a.get('type') in ('Major Highway', 'Beltway')
+                    or a.get('expressway') == 1):
+                g = rec.geometry
+                if g is not None:
+                    geoms.append((g, g.bounds))
+    except Exception as e:
+        logging.error(f"Failed to load international roads: {e}")
+    _MAJOR_ROAD_CACHE = geoms
+    logging.info(f"Loaded {len(geoms)} international major-road features.")
+    return geoms
+
+
+def draw_major_roads(ax, extent=None, white_lw=1.4, black_lw=0.55,
+                     zorder=9.5, max_span=150.0):
+    """Overlay Natural Earth major highways -- the international interstate
+    equivalent -- on `ax`, clipped to the current view for speed. Mirrors the
+    CONUS Interstate styling: a white halo with a thin black core so the net
+    reads over both bright temperature fills and satellite imagery.
+
+    extent    [W, E, S, N]; taken from the axis (falling back to the module
+              EXTENT) when None.
+    max_span  skip if the view is wider/taller than this (deg): on hemispheric
+              domains the roads collapse into unreadable clutter, so we bail
+              and the call is a cheap no-op."""
+    if extent is None:
+        try:
+            x0, x1, y0, y1 = ax.get_extent(ccrs.PlateCarree())
+            # An axis whose extent isn't set yet reports the whole globe; fall
+            # back to the region EXTENT the adapters maintain in that case.
+            extent = [x0, x1, y0, y1] if (x1 - x0) <= max_span else list(EXTENT)
+        except Exception:
+            extent = list(EXTENT)
+    W, E, S, N = extent
+    if (E - W) > max_span or (N - S) > max_span:
+        return
+    geoms = _get_major_road_geoms()
+    if not geoms:
+        return
+    # bbox pre-filter: keep only roads whose bounds intersect the view (+ a small
+    # pad so a road just off-screen still contributes its on-screen segment).
+    pad = 0.5
+    vis = [g for (g, b) in geoms
+           if not (b[2] < W - pad or b[0] > E + pad or b[3] < S - pad or b[1] > N + pad)]
+    if not vis:
+        return
+    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor='white',
+                      facecolor='none', linewidth=white_lw, zorder=zorder, alpha=0.85)
+    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor='black',
+                      facecolor='none', linewidth=black_lw, zorder=zorder + 0.1, alpha=0.9)
+
+
+def draw_interstates_from_shapefile(ax, shapefile=INTERSTATES_SHP):
+    if not os.path.exists(shapefile):
+        logging.error(f"Shapefile not found: {shapefile}")
+        return
+    try:
+        reader = shpreader.Reader(shapefile)
+        road_geoms = list(reader.geometries())
+        
+        if road_geoms:
+            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor='white', 
+                              facecolor='none', linewidth=1.8, zorder=10, alpha=0.85)
+            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor='black', 
+                              facecolor='none', linewidth=0.7, zorder=11, alpha=0.95)
+    except Exception as e: 
+        logging.error(f"Failed to draw interstates: {e}")
+
+# --- On-map text placement (shared by CONUS + every regional adapter) --------
+# Anchor registry for collision avoidance between the sparse point labels a map
+# stamps (city/town names, jet-max "STJ 113 kt" tags). generate_upper_air_map
+# clears it per figure; draw_major_cities fills it first, then the jet-stamp
+# block places its tags dodging those anchors (and one another).
+_LABEL_ANCHORS = []
+
+
+def reset_label_anchors():
+    """Clear the per-figure label-anchor registry. Call once, before the first
+    place_map_label of a render."""
+    _LABEL_ANCHORS.clear()
+
+
+def register_label_anchors(points):
+    """Pre-seed the collision registry with raw (lon, lat) POINTS — every city
+    dot / jet-max star — BEFORE placing any labels. Without this, a label only
+    dodges labels placed before it and can land squarely on a NEIGHBOURING
+    city's dot, visually swapping the pair (Atlanta/Cartersville, 0.55° apart:
+    Atlanta's dodge picked its NW diagonal, right beside Cartersville's dot)."""
+    _LABEL_ANCHORS.extend((float(lo), float(la)) for lo, la in points)
+
+
+def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
+                    reach=0.5, zorder=6, avoid=True, path_effects=None):
+    """Stamp a point label that (a) stays INSIDE the map — near an edge the
+    label flips onto its inside flank, with clip_on as a backstop, so names
+    never run off the sides onto the figure background (ported from sat.py's
+    draw_city_labels) — and (b) dodges labels already placed this figure by
+    choosing, among the four diagonal offsets, the one whose anchor is farthest
+    from every point in _LABEL_ANCHORS (this is what keeps city names off the
+    new jet-max stamps). Records the chosen anchor so later labels dodge it.
+    Returns the (lon, lat) actually used, or None if the point is off-map."""
+    if extent is None:
+        extent = EXTENT
+    if not (extent[0] <= lon <= extent[1] and extent[2] <= lat <= extent[3]):
+        return None
+    span_x = max(extent[1] - extent[0], 1e-6)
+    span_y = max(extent[3] - extent[2], 1e-6)
+    # Candidate offsets (dx, dy, ha, va): NE, NW, SE, SW.
+    cands = [( reach,  reach, 'left',  'baseline'),
+             (-reach,  reach, 'right', 'baseline'),
+             ( reach, -reach, 'left',  'top'),
+             (-reach, -reach, 'right', 'top')]
+    m = 0.015
+
+    def _inside(px, py):
+        return (extent[0] + m * span_x <= px <= extent[1] - m * span_x and
+                extent[2] + m * span_y <= py <= extent[3] - m * span_y)
+
+    viable = [c for c in cands if _inside(lon + c[0], lat + c[1])]
+    if not viable:
+        viable = cands                      # clip_on backstops the overflow
+    if avoid and _LABEL_ANCHORS:
+        def _clearance(c):
+            px, py = lon + c[0], lat + c[1]
+            return min((px - ax_) ** 2 + (py - ay_) ** 2
+                       for ax_, ay_ in _LABEL_ANCHORS)
+        # Prefer the classic NE placement (then NW/SE/SW) and only fall
+        # through to pure max-clearance when every candidate is crowded.
+        # Threshold 0.6*reach: the label's OWN dot is registered too and
+        # sits at 0.707*reach from every diagonal, so it must always pass —
+        # only a genuinely foreign anchor closer than 0.6*reach forces a
+        # dodge. Blind max-clearance picked near-arbitrary diagonals in
+        # open country and caused the Atlanta/Cartersville label swap.
+        _thresh2 = (0.6 * reach) ** 2
+        dx = dy = ha = va = None
+        for c in viable:
+            if _clearance(c) >= _thresh2:
+                dx, dy, ha, va = c
+                break
+        if dx is None:
+            dx, dy, ha, va = max(viable, key=_clearance)
+    else:
+        dx, dy, ha, va = viable[0]
+    ax.text(lon + dx, lat + dy, text, color=color, fontsize=fontsize,
+            fontweight='bold', ha=ha, va=va, clip_on=True,
+            path_effects=path_effects or TEXT_OUTLINE,
+            transform=ccrs.PlateCarree(), zorder=zorder)
+    _LABEL_ANCHORS.append((lon + dx, lat + dy))
+    return (lon + dx, lat + dy)
+
+
+def draw_major_cities(ax):
+    """Shared North-American reference overlay — primary roads, gold city
+    dots+labels, and Interstate shields — IDENTICAL to the satellite and radar
+    maps, because it delegates to the very same `sat.draw_us_overlays`. Every
+    analysis and forecast product calls this (directly or via forecast_maps'
+    `wm.draw_major_cities`), so they now carry the same reference layer the
+    imagery does.
+
+    Self-filters to the axis's CURRENT PlateCarree extent (not the module
+    `EXTENT` global), so it's correct for CONUS and every SPC sector zoom. The
+    visible city-dot anchors are registered FIRST so the jet-stamp collision
+    system keeps dodging them, exactly as the old hardcoded-city version did.
+    Degrades to a clean no-op if the shared overlay can't be imported."""
+    try:
+        import sat
+    except Exception as e:
+        logging.warning(f"Reference overlay unavailable (sat import failed: {e})")
+        return
+    try:
+        bounds = tuple(ax.get_extent(ccrs.PlateCarree()))
+    except Exception:
+        bounds = tuple(EXTENT)
+    # Pre-seed the jet-stamp registry with the city dots this overlay will draw,
+    # before any labels are placed (same contract the old version relied on).
+    try:
+        vis = sat.select_visible_cities(sat.cities, bounds)
+        register_label_anchors([(c['lon'], c['lat']) for c in vis])
+    except Exception as e:
+        logging.debug(f"City anchor registration skipped ({e})")
+    try:
+        sat.draw_us_overlays(ax, bounds, roads=True)
+    except Exception as e:
+        logging.warning(f"Reference overlay draw failed ({e})")
+
+def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb'):
+    smoothed_p = gaussian_filter(grid_p, sigma=3.0)
+    
+    cs = ax.contour(grid_x, grid_y, smoothed_p, levels=levels, 
+                    colors='white', linewidths=1.8, zorder=2.0, transform=ccrs.PlateCarree())
+    cs.set_path_effects([pe.Stroke(linewidth=3.5, foreground='black'), pe.Normal()])
+    
+    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=12, fontsize=10, colors='white')
+    for label in clabels:
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_fontweight('bold')
+    return cs
+
+def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2):
+    levels_cold = np.arange(-90, 1, levels_interval)
+    levels_warm = np.arange(levels_interval, 60, levels_interval)
+    
+    cs_cold = ax.contour(grid_x, grid_y, temp_c, levels=levels_cold,
+                         colors='#00BFFF', linestyles='--', linewidths=1.5,
+                         zorder=2.2, transform=ccrs.PlateCarree())
+    cs_cold.set_path_effects([pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    
+    clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors='#00BFFF')
+    for label in clabels_cold:
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_fontweight('bold')
+
+    cs_warm = ax.contour(grid_x, grid_y, temp_c, levels=levels_warm,
+                         colors='#FF4500', linestyles='--', linewidths=1.5,
+                         zorder=2.2, transform=ccrs.PlateCarree())
+    cs_warm.set_path_effects([pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    
+    clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors='#FF4500')
+    for label in clabels_warm:
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_fontweight('bold')
+
+def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
+                        casing_lw=3.0, fontsize=10, alpha=1.0, sigma=2.0,
+                        label_interval=None, label_zorder=None):
+    """Draws tiered, dashed dew point contours (isodrosotherms): blue < 65 °F,
+    green 65–74 °F, orange ≥ 75 °F. The style knobs default to the bold
+    surface-analysis look (the MSLP/temperature map); the surface-dewpoint
+    product calls it with a thin, 2 °F, SST-isotherm-style overlay to contour
+    its own dewpoint fill.
+
+    Levels come off one even-anchored grid (…62, 64, 66…) rather than each
+    tier's own np.arange(65,…)/np.arange(75,…). At the 2 °F interval the old
+    per-tier starts produced ODD levels (65, 67, 69…) that fell in the MIDDLE
+    of the dewpoint fill's even 2 °F bands, so the lines never traced the fill
+    on the dewpoint product; anchoring to even values makes each line sit on a
+    band boundary. Levels are also clipped to the field's range so a tier
+    absent from the domain (e.g. no Td ≥ 75 °F over a cold map) draws nothing
+    instead of emitting an empty-contour warning. (interval=5 is unchanged:
+    the same -40,-35,…,90 set, so the MSLP/temperature map is untouched.)
+
+    label_interval labels only levels that are a multiple of it (e.g. 4 → a
+    number on every other 2 °F line, so the dense dewpoint overlay reads without
+    overcrowding); None labels every line. label_zorder lifts the numbers above
+    a layer that would otherwise clip them — the dewpoint overlay puts them over
+    the 11.5/11.6 Interstate shields, just under the 12 city names."""
+    smoothed_dp = gaussian_filter(dp_f, sigma=sigma)
+    dmin, dmax = float(np.nanmin(smoothed_dp)), float(np.nanmax(smoothed_dp))
+    if not (np.isfinite(dmin) and np.isfinite(dmax)):
+        return
+
+    def plot_tier(levels, color):
+        levels = levels[(levels >= dmin) & (levels <= dmax)]
+        if len(levels) == 0:
+            return
+        cs = ax.contour(grid_x, grid_y, smoothed_dp, levels=levels,
+                        colors=color, linestyles='--', linewidths=linewidth,
+                        alpha=alpha, zorder=2.3, transform=ccrs.PlateCarree())
+        cs.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground='black'), pe.Normal()])
+
+        if label_interval is None:
+            lab_levels = levels
+        else:
+            lab_levels = levels[np.round(levels).astype(int) % label_interval == 0]
+        if len(lab_levels) == 0:
+            return
+        clabels = ax.clabel(cs, levels=lab_levels, fmt='%d°F', inline=True,
+                            inline_spacing=8, fontsize=fontsize, colors=color)
+        for label in clabels:
+            label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+            label.set_fontweight('bold')
+            if label_zorder is not None:
+                label.set_zorder(label_zorder)
+
+    lv = np.arange(-40, 91, interval)                    # even-anchored → aligns with the 2 °F fill bands
+    plot_tier(lv[lv < 65], '#87CEFA')                    # Light Blue  (< 65 °F)
+    plot_tier(lv[(lv >= 65) & (lv < 75)], '#32CD32')     # Lime Green  (65–74 °F)
+    plot_tier(lv[lv >= 75], '#FFA500')                   # Orange      (≥ 75 °F)
+
+
+def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5):
+    """Surface isotherms with inline numeric labels — the temperature counterpart
+    to the dew-point contours, but INVERSE: the line and the number both take
+    their colour from the temperature colormap (so each isotherm matches its
+    value on the colorbar), and they're outlined in WHITE instead of black."""
+    smoothed = gaussian_filter(temp_f, sigma=1.5)
+    levels = np.arange(-40, 121, interval)
+
+    cs = ax.contour(grid_x, grid_y, smoothed, levels=levels, cmap=cmap, norm=norm,
+                    linewidths=1.4, zorder=2.25, transform=ccrs.PlateCarree())
+    # White halo (the inverse of the dew points' black one) so the colorbar-hued
+    # lines read against the same-hued temperature fill.
+    cs.set_path_effects([pe.Stroke(linewidth=3.0, foreground='white'), pe.Normal()])
+
+    white_outline = [pe.withStroke(linewidth=3, foreground='white'), pe.Normal()]
+    clabels = ax.clabel(cs, fmt='%d°F', inline=True, inline_spacing=8, fontsize=10)
+    for label in clabels:
+        try:
+            val = float(label.get_text().replace('°F', '').replace('\u2212', '-'))
+            label.set_color(cmap(norm(val)))     # dynamic text colour == colorbar
+        except Exception:
+            pass
+        label.set_path_effects(white_outline)
+        label.set_fontweight('bold')
+        label.set_zorder(4.0)                    # keep the numbers readable on top
+    return cs
+
+def _cbar_rect_under_map(ax, y=0.08, h=0.025, inset=0.004):
+    """Colorbar rect anchored to the map's ACTUAL drawn width (after cartopy's
+    equal-aspect shrink), matching what add_clean_colorbar does. The WV-overlay
+    colorbars used a hard-coded full-width rect ([0.06, y, 0.88, h]); on a domain
+    whose map is narrower than the axes box (e.g. the square Mideast box) that
+    left the bar hanging out past both map edges. Anchoring it here keeps the
+    500wv bar flush with the map so the Mideast side-crop trims cleanly, and is a
+    no-op where the map already fills the box (CONUS/WPac)."""
+    try:
+        ax.apply_aspect()
+    except Exception:
+        pass
+    p = ax.get_position()
+    return [p.x0 + inset, y, p.width - 2 * inset, h]
+
+
+def add_clean_colorbar(fig, ax, cf, label):
+    if cf is not None:
+        # Dynamically grab the map's exact position on the figure. apply_aspect()
+        # first so the position reflects cartopy's equal-aspect shrink (matters
+        # on domains whose aspect doesn't match the axes rect, e.g. AU/NZ).
+        try:
+            ax.apply_aspect()
+        except Exception:
+            pass
+        pos = ax.get_position()
+        
+        # Shave off 0.4% from the edges so the triangular extensions don't stretch past the map
+        cb_x0 = pos.x0 + 0.004
+        cb_width = pos.width - 0.008
+        
+        # Bumped the Y-position up from 0.08 to 0.095 to clear the legend box
+        cax = fig.add_axes([cb_x0, 0.095, cb_width, 0.025])
+        cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extend='both', extendfrac=0.012)
+        
+        cb.set_label(label, fontsize=13, fontweight='bold', color='white', labelpad=10)
+        cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+        
+        if 'Temperature Advection' in label: ticks = np.arange(-3, 3.1, 1)
+        elif 'g/kg' in label: ticks = np.arange(-3, 3.1, 1)
+        elif 'Temperature' in label or 'Dewpoint' in label: ticks = np.arange(-40, 131, 10)
+        elif 'Relative Humidity' in label: ticks = np.arange(10, 101, 10)
+        elif 'Wind Speed' in label: ticks = np.arange(20, 201, 20)
+        elif 'Advection' in label or 'Vorticity' in label or 'Divergence' in label: ticks = np.arange(-20, 21, 5)
+        elif 'Precipitable Water' in label: ticks = np.arange(0, 3.01, 0.25)
+        else: ticks = cb.get_ticks()
+        
+        vmin, vmax = cf.get_clim()
+        valid_ticks = [t for t in ticks if vmin <= t <= vmax]
+        
+        cb.set_ticks(valid_ticks)
+        cb.ax.tick_params(axis='x', length=0, colors='white')
+        
+        # %g keeps integer ticks rendering as before ("10") but preserves
+        # fractional ticks (PWAT's 0.25") instead of collapsing them to 0.
+        cb.ax.set_xticklabels([f'{t:g}' for t in valid_ticks], fontsize=11, fontweight='bold', color='white')
+        
+        for tick_label in cb.ax.get_xticklabels():
+            tick_label.set_path_effects(TEXT_OUTLINE)
+
+        glassify_colorbar(fig, cb)
+
+# ====================================================================
+# 6. CORE GENERATION PLOTS 
+# ====================================================================
+
+def generate_mslp_temp_map():
+    import matplotlib.lines as mlines
+    logging.info("Starting Clean 2mb Surface Analysis Generator...")
+    run_date = analysis_stamp()
+    
+    rap_data = fetch_rap_full(EXTENT)
+    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    rtma_data = fetch_rtma_sfc(EXTENT)
+    
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(rap_data, hrrr_data, rtma_data, EXTENT)
+    # The native source grids (RTMA 2.5 km especially) are dead once blended;
+    # drop them BEFORE the figure work so they don't sit under the render peak.
+    del rap_data, hrrr_data, rtma_data
+
+    # --- SURFACE OBS: fold the measured marine (NDBC buoy / C-MAN) AND land
+    #     (METAR) surface into the blended grids BEFORE anything is contoured,
+    #     so the isobars / isotherms / isodrosotherms carry the obs without
+    #     station-plot clutter. METARs are always masked; --buoy-plots
+    #     re-enables the classic buoy plots. ---
+    buoy_obs = ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    
+    _draw_geo_features(ax)
+    
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf_temp = None
+    if g_temp is not None:
+        temp_cmap = get_ga_temp_cmap()
+        temp_levels = np.arange(-40, 121, 2.0)
+        cf_temp = ax.contourf(grid_x, grid_y, g_temp, levels=temp_levels, cmap=temp_cmap, 
+                              norm=mcolors.Normalize(vmin=-40.0, vmax=120.0), 
+                              transform=ccrs.PlateCarree(), extend='both', alpha=0.85, zorder=1.5)
+
+    if g_p is not None:
+        draw_isobars(ax, grid_x, grid_y, g_p, np.arange(950, 1050, 2), fmt='%d mb')
+        
+    if g_dp is not None:
+        draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
+
+    if g_temp is not None:
+        draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
+                               mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
+        
+    if g_u is not None and g_v is not None:
+        skip = sector_barb_skip(13)
+        u_kts, v_kts = g_u[::skip, ::skip], g_v[::skip, ::skip]
+        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip], u_kts, v_kts, 
+                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+
+    draw_major_cities(ax)
+
+    # --- ADD WPC FRONTS & PRESSURE CENTERS ---
+    try:
+        fetch_and_plot_wpc_fronts(ax, EXTENT)
+    except Exception as e:
+        logging.error(f"Failed to plot WPC Fronts on Surface Map: {e}")
+
+    try:
+        pressure_pack = (grid_y, grid_x, g_p)
+        fetch_and_plot_wpc_pressure_centers(ax, EXTENT, pressure_data=pressure_pack)
+    except Exception as e:
+        logging.error(f"Failed to plot WPC Pressure Centers on Surface Map: {e}")
+
+    # --- Optional NDBC station plots (obs are already IN the grids; this
+    #     just draws them for anyone who wants the raw numbers visible) ---
+    n_buoys = 0
+    if _BUOY_PLOTS and buoy_obs:
+        try:
+            n_buoys = draw_buoy_obs(ax, EXTENT, obs=buoy_obs)
+        except Exception as e:
+            logging.error(f"Failed to plot NDBC buoy obs on Surface Map: {e}")
+
+    # --- CUSTOM LEGEND ---
+    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)', 
+                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
+                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
+                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
+                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    
+    # Black line casing + normal colored symbols for the legend keys (the map's
+    # multi-pass symbol halo can't be reproduced in a single legend line).
+    cold_front_line = mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), ColdFront(size=6, spacing=1.0)])
+    warm_front_line = mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), WarmFront(size=6, spacing=1.0)])
+    stat_front_line = mlines.Line2D([], [], color='red', lw=2.5, label='Stationary', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), StationaryFront(size=6, spacing=1.0)])
+    occl_front_line = mlines.Line2D([], [], color='purple', lw=2.5, label='Occluded', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), OccludedFront(size=6, spacing=1.0)])
+
+    # --- Front legend entries: use PNG symbol images when available, else fall
+    #     back to the drawn line symbols (also fixes the missing Stationary line) ---
+    front_icons = load_front_icons()
+    front_handler_map = {}
+    front_handles = []
+    for key, label, fallback in [
+        ('cold', 'Cold Front', cold_front_line),
+        ('warm', 'Warm Front', warm_front_line),
+        ('stationary', 'Stationary', stat_front_line),
+        ('occluded', 'Occluded', occl_front_line),
+    ]:
+        if front_icons.get(key) is not None:
+            h = mlines.Line2D([], [], linestyle='none', label=label)  # placeholder swatch
+            front_handler_map[h] = HandlerImage(front_icons[key])
+            front_handles.append(h)
+        else:
+            front_handles.append(fallback)
+
+    legend_elements = [isobar_line, dp_blue, dp_green, dp_orange] + front_handles
+    if n_buoys:
+        legend_elements.append(
+            mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
+                          markerfacecolor='#101820', markeredgecolor='white',
+                          markeredgewidth=1.2, label='NDBC Buoy / C-MAN Obs'))
+
+    leg = ax.legend(handles=legend_elements, handler_map=front_handler_map,
+                    loc='lower right', facecolor=LAND_COLOR, edgecolor='black',
+                    labelcolor='white', fontsize=8, framealpha=1.0, borderpad=0.5,
+                    labelspacing=0.4, handlelength=2.0, handleheight=1.2,
+                    handletextpad=0.5, fancybox=True, title="Surface Analysis")
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    leg.get_frame().set_linewidth(1.5)
+    outline_legend(leg)
+    ax.add_artist(leg)
+
+
+    draw_glass_map_header(fig, "CONUS Surface Analysis & High-Terrain Adjusted MSLP Gradient",
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
+    
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(f"mslp_temp_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    if callable(POST_SAVE_HOOK):
+        try:
+            POST_SAVE_HOOK(out_path)
+        except Exception as _e:
+            logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+    logging.info(f"✅ Adjusted High-Terrain Map Saved: {out_path}")
+    
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf, run_date
+
+def get_dewpoint_cmap():
+    """Surface-dewpoint ramp (°F): dry browns/tans -> comfortable greens ->
+    muggy teals -> oppressive blues/purple. Reads intuitively for the wide 2 m
+    Td range (arctic-dry through tropical). Anchors are placed at meaningful
+    dewpoint values across the -20..85 °F fill span (pos = (Td + 20) / 105)."""
+    anchors = [
+        (0.00, '#4a3218'), (0.14, '#7a5230'), (0.29, '#b39364'),
+        (0.43, '#d8cf9a'), (0.52, '#bcd98a'), (0.62, '#83c568'),
+        (0.71, '#46a75c'), (0.79, '#1f9e7e'), (0.86, '#12939a'),
+        (0.91, '#256fc0'), (0.97, '#3f45b8'), (1.00, '#6a3fb0'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_dewpoint', anchors, N=256)
+
+def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, title,
+                         cmap, levels, norm, cb_label, extend='neither',
+                         dewpoint_contours=False):
+    """Shared surface-field renderer (FROSTBYTE glass theme): a filled 2 m field
+    with MSLP isobars and hemisphere-aware 10 m wind barbs, over the module
+    geography/cities. The surface RH and dewpoint products are thin wrappers over
+    this — every caller (CONUS RAP/HRRR/RTMA analysis, the forecast models, the
+    OCONUS GFS adapters) already blends these display-grid arrays for its MSLP
+    chart. Uses the module-global EXTENT (adapters/--sector set it before calling,
+    matching generate_upper_air_map). Returns a PNG BytesIO buffer; the caller
+    writes it with its own filename."""
+    try:
+        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
+        ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+        _draw_geo_features(ax)
+
+        gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                          alpha=0.4, linestyle='--')
+        gl.top_labels = False; gl.right_labels = False
+        gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+        _tray = add_map_glass_tray(fig, ax)
+
+        cf = ax.contourf(grid_x, grid_y, field, levels=levels, cmap=cmap, norm=norm,
+                         transform=ccrs.PlateCarree(), extend=extend,
+                         alpha=0.85, zorder=1.5)
+
+        if mslp is not None:
+            # 920–1064 spans deep Southern-Ocean/AU lows through continental
+            # highs, so the one shared range covers every basin this renderer
+            # serves (CONUS analysis + all OCONUS GFS adapters).
+            draw_isobars(ax, grid_x, grid_y, mslp, np.arange(920, 1064, 4), fmt='%d mb')
+
+        # Dewpoint product: overlay hairline dashed contours of the dewpoint
+        # fill itself (as the SST chart contours its SST), every 2 °F, tier-
+        # colored exactly like the surface-analysis dew-point lines. Light
+        # smoothing (sigma=1.0, vs the analysis map's 2.0) keeps each line
+        # tracing its own fill band; labels only every 4 °F (declutter) and
+        # lifted above the Interstate shields so they aren't clipped.
+        if dewpoint_contours:
+            draw_isodrosotherms(ax, grid_x, grid_y, field, interval=2,
+                                linewidth=0.7, casing_lw=1.8, fontsize=9,
+                                sigma=1.0, label_interval=4, label_zorder=11.7)
+
+        reset_label_anchors()
+        draw_interstates_from_shapefile(ax)
+        draw_major_cities(ax)
+
+        if u_kt is not None and v_kt is not None:
+            skip = sector_barb_skip(24)
+            ys = grid_y[::skip, ::skip]
+            # Hemisphere-aware barbs: flip in the Southern Hemisphere so the
+            # ticks/flags sit on the low-pressure side (SH convention), matching
+            # the AU/NZ adapter's run_mslp. Per-point (lat<0) rather than a basin
+            # flag — a no-op for the NH basins and correct for any equator-
+            # straddling domain. matplotlib accepts a bool array for flip_barb.
+            ax.barbs(grid_x[::skip, ::skip], ys,
+                     u_kt[::skip, ::skip], v_kt[::skip, ::skip],
+                     transform=ccrs.PlateCarree(), length=6, color='black', zorder=4,
+                     flip_barb=(ys < 0))
+
+        draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
+                              x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+        add_clean_colorbar(fig, ax, cf, cb_label)
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+        plt.close(fig)
+        buf.seek(0)
+        return buf
+    except Exception as e:
+        logging.error(f"Surface fill render error ({cb_label}): {e}", exc_info=True)
+        return None
+
+def render_surface_rh(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp, run_date,
+                      title, cb_label='Relative Humidity (%)'):
+    """Shared 2 m relative-humidity surface renderer. RH (%) fill derived from
+    2 m T + Td (both °F) via rh_from_temp_dewpoint(), on the shared surface
+    scaffolding (MSLP isobars + 10 m barbs). See _render_surface_fill."""
+    rh = rh_from_temp_dewpoint(temp_f, dp_f)
+    return _render_surface_fill(
+        grid_x, grid_y, rh, u_kt, v_kt, mslp, run_date, title,
+        cmap='BuGn', levels=np.arange(0, 101, 5),
+        norm=mcolors.Normalize(vmin=0.0, vmax=100.0), cb_label=cb_label,
+        extend='neither')
+
+def render_surface_dewpoint(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp, run_date,
+                            title, cb_label='Surface Dewpoint (°F)'):
+    """Shared 2 m dewpoint surface renderer. Fills the blended 2 m Td (°F)
+    directly on the shared surface scaffolding (MSLP isobars + 10 m barbs), and
+    overlays hairline dashed 2 m dewpoint contours every 2 °F — the way the SST
+    charts contour their SST fill — tier-colored (blue < 65, green 65–74, orange
+    ≥ 75 °F) to match the dew-point lines on the MSLP/temperature analysis. The
+    signature mirrors render_surface_rh (temp_f accepted but unused) so every
+    caller's run_surfdew is identical to its run_surfrh bar the title/cmap.
+    -20..85 °F with extend='both' spans arctic-dry through tropical."""
+    return _render_surface_fill(
+        grid_x, grid_y, dp_f, u_kt, v_kt, mslp, run_date, title,
+        cmap=get_dewpoint_cmap(), levels=np.arange(-20, 86, 2),
+        norm=mcolors.Normalize(vmin=-20.0, vmax=85.0), cb_label=cb_label,
+        extend='both', dewpoint_contours=True)
+
+def generate_surface_rh_map():
+    """CONUS surface 2 m relative-humidity analysis. Reuses the exact
+    RAP/HRRR/RTMA blend the MSLP surface analysis uses, then renders RH derived
+    from the blended 2 m T + Td. Honors --sector / --past via the shared blend
+    and EXTENT globals. Returns (buf, run_date)."""
+    logging.info("Starting Surface 2 m Relative Humidity Generator...")
+    run_date = analysis_stamp()
+
+    rap_data = fetch_rap_full(EXTENT)
+    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    rtma_data = fetch_rtma_sfc(EXTENT)
+
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
+        rap_data, hrrr_data, rtma_data, EXTENT)
+    del rap_data, hrrr_data, rtma_data   # dead post-blend; free before render
+    if g_temp is None or g_dp is None:
+        logging.error("Surface RH map aborted: blend produced no "
+                      "temperature/dewpoint field.")
+        return None, run_date
+
+    # Same buoy + METAR assimilation as the MSLP surface analysis, so the RH
+    # derived from T/Td (and the isobars) agree with it over water and land.
+    ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+
+    buf = render_surface_rh(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p, run_date,
+                            'CONUS Surface 2 m Relative Humidity')
+    if buf:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_path = os.path.join(
+            OUTPUT_DIR, sector_filename(f"surfrh_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+        with open(out_path, 'wb') as f:
+            f.write(buf.getbuffer())
+        if callable(POST_SAVE_HOOK):
+            try:
+                POST_SAVE_HOOK(out_path)
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+        logging.info(f"✅ Surface RH Map Saved: {out_path}")
+        print(f"✅ Saved: {out_path}", flush=True)
+    return buf, run_date
+
+def generate_surface_dewpoint_map():
+    """CONUS surface 2 m dewpoint analysis. Same RAP/HRRR/RTMA blend as the MSLP
+    surface analysis (which already draws Td isodrosotherms), rendered here as a
+    filled 2 m Td field. Honors --sector / --past via the shared blend and EXTENT
+    globals. Returns (buf, run_date)."""
+    logging.info("Starting Surface 2 m Dewpoint Generator...")
+    run_date = analysis_stamp()
+
+    rap_data = fetch_rap_full(EXTENT)
+    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    rtma_data = fetch_rtma_sfc(EXTENT)
+
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
+        rap_data, hrrr_data, rtma_data, EXTENT)
+    del rap_data, hrrr_data, rtma_data   # dead post-blend; free before render
+    if g_dp is None:
+        logging.error("Surface dewpoint map aborted: blend produced no "
+                      "dewpoint field.")
+        return None, run_date
+
+    # Same buoy + METAR assimilation as the MSLP surface analysis, so the
+    # filled Td (and the isobars) agree with it over water and land.
+    ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+
+    buf = render_surface_dewpoint(grid_x, grid_y, g_temp, g_dp, g_u, g_v, g_p,
+                                  run_date, 'CONUS Surface 2 m Dewpoint')
+    if buf:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_path = os.path.join(
+            OUTPUT_DIR, sector_filename(f"surfdew_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+        with open(out_path, 'wb') as f:
+            f.write(buf.getbuffer())
+        if callable(POST_SAVE_HOOK):
+            try:
+                POST_SAVE_HOOK(out_path)
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+        logging.info(f"✅ Surface Dewpoint Map Saved: {out_path}")
+        print(f"✅ Saved: {out_path}", flush=True)
+    return buf, run_date
+
+def get_pwat_cmap():
+    """WPC-style PW ramp: earth browns (dry) -> greens -> blues -> purples (juicy)."""
+    anchors = [
+        (0.00, '#5a4327'), (0.10, '#8a6b3d'), (0.20, '#c2a878'), (0.27, '#ded7a3'),
+        (0.33, '#b8d98a'), (0.40, '#7cc46a'), (0.47, '#3ba55f'), (0.53, '#1f9e8e'),
+        (0.60, '#2f7fbf'), (0.67, '#2b55b8'), (0.73, '#5a3fbf'), (0.80, '#8e3fbf'),
+        (0.87, '#c13fae'), (1.00, '#f06ad1'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_pwat', anchors, N=256)
+
+def generate_pwat_map():
+    import matplotlib.lines as mlines
+    logging.info("Starting Tiered PWAT Analysis Generator...")
+    run_date = analysis_stamp()
+
+    hrrr_data = fetch_hrrr_sfc(EXTENT)
+    rap_data = fetch_rap_full(EXTENT)
+    gfs_data = fetch_gfs_pwat(EXTENT)
+    goes_obs = fetch_goes_tpw(EXTENT)
+
+    grid_y, grid_x, pwat_mm = blend_pwat_tiered(hrrr_data, rap_data, gfs_data, EXTENT)
+    if pwat_mm is None:
+        logging.error("PWAT map aborted: blend produced no field.")
+        return None, run_date
+    pwat_mm, goes_scan = apply_goes_tpw_correction(grid_x, grid_y, pwat_mm, goes_obs)
+    pwat_in = pwat_mm / 25.4
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+    _draw_geo_features(ax)
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    pw_cmap = get_pwat_cmap()
+    pw_levels = np.arange(0.0, 3.01, 0.05)
+    cf_pw = ax.contourf(grid_x, grid_y, pwat_in, levels=pw_levels, cmap=pw_cmap,
+                        norm=mcolors.Normalize(vmin=0.0, vmax=3.0),
+                        transform=ccrs.PlateCarree(), extend='max', alpha=0.85, zorder=1.5)
+
+    c_lines = ax.contour(grid_x, grid_y, pwat_in, levels=np.arange(0.25, 3.01, 0.25),
+                         colors='white', linewidths=1.1, alpha=0.9,
+                         transform=ccrs.PlateCarree(), zorder=2.2)
+    c_lines.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
+    labels = ax.clabel(c_lines, inline=True, fontsize=8, fmt='%.2f"')
+    for lb in labels:
+        lb.set_color('white')
+        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+
+    draw_major_cities(ax)
+
+    # --- SOURCE / TRUTH-LAYER ANNOTATION ---
+    tier_names = []
+    if hrrr_data and hrrr_data.get('pwat') is not None: tier_names.append('HRRR')
+    if rap_data and rap_data.get('pwat') is not None: tier_names.append('RAP')
+    if gfs_data and gfs_data.get('pwat') is not None: tier_names.append('GFS (fringe)')
+    src_line = 'Blend: ' + ' ▸ '.join(tier_names) if tier_names else 'Blend: unavailable'
+    if goes_scan is not None:
+        src_line += f'  |  GOES-19 L2 TPW corrected ({goes_scan:%H:%M}Z clear-sky)'
+    else:
+        src_line += '  |  GOES-19 TPW correction unavailable'
+    ax.text(0.008, 0.012, src_line, transform=ax.transAxes, fontsize=8.5,
+            color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black', boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, "CONUS Precipitable Water Analysis",
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    add_clean_colorbar(fig, ax, cf_pw, 'Total Precipitable Water (in)')
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(f"pwat_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    if callable(POST_SAVE_HOOK):
+        try:
+            POST_SAVE_HOOK(out_path)
+        except Exception as _e:
+            logging.warning(f"POST_SAVE_HOOK failed on {out_path}: {_e}")
+    logging.info(f"✅ PWAT Analysis Map Saved: {out_path}")
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf, run_date
+
+
+def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
+                      src_line=None, smooth_sigma=1.0):
+    """Shared PWAT chart renderer — the FrostByte styling of the CONUS
+    analysis PWAT map (WPC-style ramp, 0.25\" white contours) for ANY single
+    already-fetched PWAT field: the multi-model CONUS forecast product and
+    the overseas adapters' GFS PWAT both route through here. ``grid_x/grid_y``
+    are 2-D lon/lat meshes (any regular grid — contourf needs no regrid),
+    ``pwat_mm`` in mm (kg/m^2). Frames to the module EXTENT (adapters mutate
+    it in place; --sector zooms come free) and saves via save_map_buf, so the
+    side-crop + GUI 'Saved:' line behave like every other product."""
+    if pwat_mm is None:
+        logging.error("PWAT chart aborted: no field.")
+        return None
+    pw = np.ma.filled(np.asarray(pwat_mm, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        pw = _nan_gaussian(pw, smooth_sigma)
+    pwat_in = pw / 25.4
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+    _draw_geo_features(ax)
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    pw_cmap = get_pwat_cmap()
+    pw_levels = np.arange(0.0, 3.01, 0.05)
+    cf_pw = ax.contourf(grid_x, grid_y, pwat_in, levels=pw_levels, cmap=pw_cmap,
+                        norm=mcolors.Normalize(vmin=0.0, vmax=3.0),
+                        transform=ccrs.PlateCarree(), extend='max', alpha=0.85, zorder=1.5)
+
+    c_lines = ax.contour(grid_x, grid_y, pwat_in, levels=np.arange(0.25, 3.01, 0.25),
+                         colors='white', linewidths=1.1, alpha=0.9,
+                         transform=ccrs.PlateCarree(), zorder=2.2)
+    c_lines.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
+    labels = ax.clabel(c_lines, inline=True, fontsize=8, fmt='%.2f"')
+    for lb in labels:
+        lb.set_color('white')
+        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    if src_line:
+        ax.text(0.008, 0.012, src_line, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
+    draw_glass_map_header(fig, title,
+                          valid_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    add_clean_colorbar(fig, ax, cf_pw, 'Total Precipitable Water (in)')
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+# ====================================================================
+# --- DUST / HABOOB POTENTIAL ----------------------------------------
+# ====================================================================
+# CONUS port of the Mideast shamal chart plus a convective sibling.
+# Deliberately simple, legend-documented lofting proxies:
+#   dust    strong surface gusts over DRY ground under DRY air — synoptic
+#           blowing dust (Plains lee troughs, SW winter winds, pre-frontal).
+#   haboob  the same dry-and-windy gate REQUIRED NEAR STORM CELLS (REFC >=
+#           HABOOB_REFC_DBZ dilated ~HABOOB_NEAR_KM): thunderstorm outflow
+#           lofting a dust wall (AZ/NM monsoon, TX/KS dryline storms).
+# Thresholds live here so over-/under-flagging is a one-line tune.
+DUST_GUST_MOD_KT = 25.0     # blowing dust possible
+DUST_GUST_HIGH_KT = 35.0    # widespread dust / duststorm potential
+DUST_RH_MAX_PCT = 35.0      # 2 m RH gate for SYNOPTIC dust
+DUST_SOIL_MAX = 0.15        # 0-10 cm volumetric soil moisture gate (m3/m3)
+HABOOB_RH_MAX_PCT = 45.0    # looser: outflow air moistens near the storm
+HABOOB_SOIL_MAX = 0.18
+HABOOB_REFC_DBZ = 35.0      # 'storm cell' reflectivity floor
+HABOOB_NEAR_KM = 80.0       # outflow reach beyond the cell edge
+
+
+def fetch_rap_dust_fields(extent, want_refc=False):
+    """RAP fields for the dust/haboob charts, regridded to the 0.1 deg
+    display mesh: 10 m gust (kt), 10 m u/v (kt), MSLP (hPa), 2 m RH (%),
+    composite reflectivity (dBZ, haboob only). The NOAAPort RAP carries no
+    soil moisture, so the CONUS analysis dryness gate is RH-only (the GFS
+    forecast versions add the soil gate). Honors --past via _tds_subset.
+    Returns dict or None."""
+    logging.info("Fetching RAP dust/haboob fields"
+                 + (f" ({ANALYSIS_DT:%d %b %HZ} archive)" if ANALYSIS_DT else "")
+                 + "...")
+    try:
+        buffer = 4.0
+        ncss = _tds_subset('https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml')
+        avail = set(ncss.variables)
+
+        def find(opts):
+            for o in opts:
+                if o in avail:
+                    return o
+            return None
+
+        gust_var = find(['Wind_speed_gust_surface'])
+        u_var = find(['u-component_of_wind_height_above_ground'])
+        v_var = find(['v-component_of_wind_height_above_ground'])
+        p_var = find(['MSLP_MAPS_System_Reduction_msl', 'Pressure_reduced_to_MSL_msl'])
+        rh_var = find(['Relative_humidity_height_above_ground'])
+        refc_var = find(['Composite_reflectivity_entire_atmosphere',
+                         'Composite_reflectivity_entire_atmosphere_single_layer']) \
+            if want_refc else None
+        if gust_var is None:
+            logging.error("RAP feed has no surface gust; dust/haboob map unavailable.")
+            return None
+
+        query = ncss.query()
+        query.lonlat_box(north=extent[3] + buffer, south=extent[2] - buffer,
+                         east=extent[1] + buffer, west=extent[0] - buffer)
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(*[x for x in (gust_var, u_var, v_var, p_var, rh_var,
+                                      refc_var) if x])
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+
+        def get(name):
+            if not name or name not in data.variables:
+                return None
+            v = data.variables[name][:].squeeze()
+            if v.ndim == 3:
+                v = v[0]     # first height level (10 m wind / 2 m RH)
+            return np.ma.filled(np.ma.masked_invalid(v).astype('float64'), np.nan)
+
+        gust_ms = get(gust_var)
+        lat = get('lat') if 'lat' in data.variables else get('latitude')
+        lon = get('lon') if 'lon' in data.variables else get('longitude')
+        if gust_ms is None or lat is None:
+            return None
+        pts = np.column_stack((np.asarray(lon).ravel(), np.asarray(lat).ravel()))
+
+        grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, 0.1)
+        grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, 0.1)
+        grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+
+        from scipy.spatial import Delaunay
+        from scipy.interpolate import LinearNDInterpolator
+        coord_good = np.isfinite(pts).all(axis=1)
+        tri_cache = {}   # one triangulation shared by every all-finite field
+
+        def regrid(field, sigma=1.0):
+            if field is None:
+                return None
+            vals = np.asarray(field, dtype='float64').ravel()
+            good = coord_good & np.isfinite(vals)
+            if not good.any():
+                return None
+            if good.sum() == coord_good.sum():
+                # Field is finite at every native point (the usual case):
+                # reuse ONE cached Delaunay instead of re-running Qhull per
+                # field — this fetch regrids up to 6 fields on identical points.
+                if 'tri' not in tri_cache:
+                    tri_cache['tri'] = Delaunay(pts[coord_good])
+                res = LinearNDInterpolator(tri_cache['tri'], vals[coord_good])(grid_x, grid_y)
+            else:
+                res = griddata(pts[good], vals[good], (grid_x, grid_y), method='linear')
+            if sigma:
+                res = gaussian_filter(np.ma.filled(np.ma.masked_invalid(res), np.nan),
+                                      sigma=sigma)
+            return res
+
+        return dict(
+            grid_x=grid_x, grid_y=grid_y,
+            gust=regrid(gust_ms * 1.94384, 1.0),
+            u=regrid(get(u_var) * 1.94384 if get(u_var) is not None else None, 1.0),
+            v=regrid(get(v_var) * 1.94384 if get(v_var) is not None else None, 1.0),
+            mslp=regrid(get(p_var) / 100.0 if get(p_var) is not None else None, 2.0),
+            rh2m=regrid(get(rh_var), 1.0),
+            soil=None,                                  # not in the RAP feed
+            refc=regrid(get(refc_var), 0) if refc_var else None,
+            gust_is_sustained=False)
+    except Exception as e:
+        logging.error(f"RAP dust/haboob fetch failed: {e}")
+        return None
+
+
+_LAND_MASK_CACHE = {}
+
+
+def _land_mask(grid_x, grid_y):
+    """Boolean land mask on the display mesh (True = land). Used when a feed
+    has no soil-moisture field: the soil gate's NaN-over-water trick is what
+    normally keeps dust hatching off the sea, so RH-only feeds (RAP, HRRR,
+    ECMWF) get this geometric gate instead — otherwise a dry offshore Santa
+    Ana would hatch open water. Cached per mesh (animations reuse it)."""
+    key = (grid_x.shape, round(float(grid_x[0, 0]), 3), round(float(grid_y[0, 0]), 3))
+    if key in _LAND_MASK_CACHE:
+        return _LAND_MASK_CACHE[key]
+    try:
+        import shapely
+        from shapely.geometry import box
+        from shapely.ops import unary_union
+        pad = box(float(np.nanmin(grid_x)) - 1, float(np.nanmin(grid_y)) - 1,
+                  float(np.nanmax(grid_x)) + 1, float(np.nanmax(grid_y)) + 1)
+        geoms = [g.intersection(pad) for g in
+                 cfeature.LAND.with_scale('50m').geometries()
+                 if g.envelope.intersects(pad)]
+        land = unary_union([g for g in geoms if not g.is_empty])
+        m = shapely.contains_xy(land, grid_x.ravel(), grid_y.ravel()) \
+            .reshape(grid_x.shape)
+    except Exception as e:
+        logging.warning(f"Land mask unavailable ({e}); dust gate may hatch water.")
+        m = np.ones(grid_x.shape, dtype=bool)
+    _LAND_MASK_CACHE[key] = m
+    return m
+
+
+def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
+    """Shared dust/haboob renderer (CONUS analysis AND the forecast models
+    route through here). ``f`` is fetch_rap_dust_fields' dict shape on ANY
+    regular-ish mesh; ``kind`` is 'dust' or 'haboob'. Frames to the module
+    EXTENT (--sector zooms come free) and saves via save_map_buf."""
+    import matplotlib.patches as mpatches
+    import matplotlib.lines as mlines
+    from scipy.ndimage import binary_dilation
+    if f is None or f.get('gust') is None:
+        logging.error(f"No gust field; aborting {kind} map.")
+        return None
+    grid_x, grid_y = f['grid_x'], f['grid_y']
+    g_gust, g_rh, g_soil, g_refc = f['gust'], f.get('rh2m'), f.get('soil'), f.get('refc')
+    sustained = bool(f.get('gust_is_sustained'))
+    # No-gust feeds (NAM) supply sustained 10 m speed instead; scale the
+    # tier thresholds down so the categories keep their meaning.
+    mod_kt = DUST_GUST_MOD_KT * (0.8 if sustained else 1.0)
+    high_kt = DUST_GUST_HIGH_KT * (0.8 if sustained else 1.0)
+    rh_max = HABOOB_RH_MAX_PCT if kind == 'haboob' else DUST_RH_MAX_PCT
+    soil_max = HABOOB_SOIL_MAX if kind == 'haboob' else DUST_SOIL_MAX
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    # Start the fill at 0 so calm areas read pale cream, not dark holes.
+    cf = ax.contourf(grid_x, grid_y, g_gust, levels=np.arange(0, 71, 5),
+                     cmap='YlOrBr', transform=ccrs.PlateCarree(),
+                     extend='max', alpha=0.85, zorder=1.5)
+
+    # --- dryness gate ---
+    dry = np.isfinite(g_gust)
+    gates = []
+    if g_rh is not None:
+        dry &= ~(g_rh > rh_max)          # NaN-safe: NaN RH keeps the cell
+        gates.append(f'RH₂ₘ ≤ {rh_max:.0f}%')
+    else:
+        logging.warning("No 2 m RH; dryness gate is wind-only (over-flags).")
+    if g_soil is not None and np.isfinite(g_soil).any():
+        dry &= (g_soil <= soil_max)      # NaN (water) -> False, masks the sea
+        gates.append(f'soil ≤ {soil_max:.2f}')
+    else:
+        # No soil field on this feed: the soil gate's NaN-over-water masking
+        # is gone too, so gate to land geometrically instead.
+        dry &= _land_mask(np.asarray(grid_x), np.asarray(grid_y))
+        gates.append('land only (no soil field)')
+    # --- haboob storm-proximity gate ---
+    near_note = None
+    if kind == 'haboob':
+        if g_refc is None or not np.isfinite(g_refc).any():
+            logging.error("Haboob chart needs composite reflectivity and this "
+                          "feed has none; use the dust product instead.")
+            plt.close(fig)
+            return None
+        dcell = np.nanmedian(np.abs(np.diff(np.asarray(grid_y), axis=0)))
+        if not np.isfinite(dcell) or dcell <= 0:
+            dcell = 0.1
+        iters = int(np.clip(round((HABOOB_NEAR_KM / 111.0) / dcell), 2, 40))
+        cells = np.nan_to_num(g_refc, nan=-99.0) >= HABOOB_REFC_DBZ
+        near = binary_dilation(cells, iterations=iters)
+        dry &= near
+        near_note = (f'within ~{HABOOB_NEAR_KM:.0f} km of ≥'
+                     f'{HABOOB_REFC_DBZ:.0f} dBZ cells')
+    risk_mod = dry & (g_gust >= mod_kt)
+    risk_high = dry & (g_gust >= high_kt)
+
+    # Storm cells (haboob): magenta cores over the gust fill, under hatching.
+    if kind == 'haboob' and g_refc is not None:
+        ax.contourf(grid_x, grid_y, np.ma.masked_invalid(g_refc),
+                    levels=[HABOOB_REFC_DBZ, 90.0], colors=['#E040E0'],
+                    transform=ccrs.PlateCarree(), alpha=0.55, zorder=2.0)
+        cs_c = ax.contour(grid_x, grid_y, np.nan_to_num(g_refc, nan=-99.0),
+                          levels=[HABOOB_REFC_DBZ], colors=['#FF66FF'],
+                          linewidths=1.2, transform=ccrs.PlateCarree(), zorder=2.1)
+        cs_c.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()])
+
+    for mask, hatch, color, lw in ((risk_mod, '///', '#FFD700', 2.0),
+                                   (risk_high, 'xxx', '#FF2020', 2.5)):
+        if not mask.any():
+            continue
+        cs_h = ax.contourf(grid_x, grid_y, mask.astype(float), levels=[0.5, 1.5],
+                           colors='none', hatches=[hatch],
+                           transform=ccrs.PlateCarree(), zorder=2.2)
+        cs_h.set_edgecolor(color)
+        cs_h.set_linewidth(0.0)
+        ax.contour(grid_x, grid_y, mask.astype(float), levels=[0.5], colors=[color],
+                   linewidths=lw, transform=ccrs.PlateCarree(), zorder=2.3)
+
+    if f.get('mslp') is not None:
+        draw_isobars(ax, grid_x, grid_y, f['mslp'], np.arange(940, 1064, 4), fmt='%d mb')
+    if f.get('u') is not None and f.get('v') is not None:
+        skip = sector_barb_skip(13)
+        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                 f['u'][::skip, ::skip], f['v'][::skip, ::skip],
+                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    wind_word = '10 m wind' if sustained else 'gust'
+    handles = [mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
+                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'),
+                                           pe.Normal()]),
+               mpatches.Patch(facecolor='none', hatch='///', edgecolor='#FFD700',
+                              label=f'Blowing dust ({wind_word} ≥ {mod_kt:.0f} kt, dry)'),
+               mpatches.Patch(facecolor='none', hatch='xxx', edgecolor='#FF2020',
+                              label=('Dust wall / haboob risk' if kind == 'haboob'
+                                     else 'Duststorm potential')
+                                    + f' (≥ {high_kt:.0f} kt)')]
+    if kind == 'haboob':
+        handles.append(mpatches.Patch(facecolor='#E040E0', alpha=0.55,
+                                      label=f'Storm cells (≥ {HABOOB_REFC_DBZ:.0f} dBZ)'))
+        if near_note:
+            handles.append(mlines.Line2D([], [], color='none', label=near_note))
+    if gates:
+        handles.append(mlines.Line2D([], [], color='none',
+                                     label='dry = ' + ', '.join(gates)))
+    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
+                    edgecolor='black', labelcolor='white', fontsize=10,
+                    title=('Haboob Potential' if kind == 'haboob' else 'Dust Potential'),
+                    fancybox=True)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    outline_legend(leg)
+    ax.add_artist(leg)
+
+    if src_note:
+        ax.text(0.008, 0.012, src_note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, run_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf,
+                       ('10 m Sustained Wind (knots)' if sustained
+                        else '10 m Wind Gust (knots)'))
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def run_dust():
+    """CONUS dust / blowing-dust potential (RAP analysis; --sector and --past
+    apply). Same recipe as the Mideast shamal chart: gust fill + hatched
+    dry-and-windy risk tiers + MSLP/barbs. RAP has no soil moisture, so the
+    dryness gate is 2 m RH-only here."""
+    f = fetch_rap_dust_fields(EXTENT, want_refc=False)
+    render_dust_chart(f, 'dust', 'RAP Analysis: Dust / Blowing-Dust Potential',
+                      'dust', analysis_stamp(),
+                      src_note='RAP · gust + 2 m RH gate (no soil field on this feed)')
+
+
+def run_haboob():
+    """CONUS haboob potential (RAP analysis): the dust gate confined to
+    thunderstorm outflow range — hatched only where dry, gusty air sits
+    within ~80 km of ≥35 dBZ cells (AZ/NM monsoon dust walls, dryline
+    outflows)."""
+    f = fetch_rap_dust_fields(EXTENT, want_refc=True)
+    render_dust_chart(f, 'haboob', 'RAP Analysis: Haboob (Outflow Dust) Potential',
+                      'haboob', analysis_stamp(),
+                      src_note='RAP · gust + REFC storm proximity + 2 m RH gate')
+
+
+# ====================================================================
+# --- HRRR-SMOKE (NEAR-SURFACE + VERTICALLY INTEGRATED) --------------
+# ====================================================================
+# Real model smoke, not a proxy: the operational HRRR runs an inline smoke
+# tracer (VIIRS/MODIS fire radiative power emissions, advected and mixed by
+# the model) and ships it in the NOMADS wrfsfc files as MASSDEN (8 m mass
+# density) and COLMD (vertically integrated). NEITHER rides the UCAR
+# NOAAPort/THREDDS feed, so these products pull the grib-filter side door
+# directly — the analysis is each cycle's F00, and --past archive hours
+# fetch that hour's own cycle (NOMADS keeps ~2 days of runs).
+#
+# The tiny GRIB fetch/decode helpers below are compact copies of
+# forecast_maps.py's (_nomads_grib / _read_grib_messages / _grib_subset):
+# that module imports THIS one, so sharing them would be a circular import.
+_HRRR_FILTER_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_hrrr_2d.pl'
+_HRRR_PUB = 'https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{ymd}/conus/'
+# NOAA HRRR-Smoke display ramp: same numeric ladder for both products
+# (near-surface reads it as ug/m3, column as mg/m2).
+_SMOKE_BOUNDS = [1, 2, 4, 6, 8, 12, 16, 20, 25, 30, 40, 60, 100, 200]
+_SMOKE_COLORS = ['#bfe2f0', '#86c9e6', '#4fb0dc', '#54bf6e', '#96cf50',
+                 '#d9d94a', '#f2c53d', '#f0a03a', '#ea7434', '#e04a2b',
+                 '#c62b24', '#a01c9c', '#5f1a96']
+
+
+def _hrrr_smoke_grib(var_params, run_dt, fhr=0):
+    """Server-side-subset GRIB2 from the HRRR 2-D grib filter -> temp path."""
+    import tempfile
+    params = {'file': f'hrrr.t{run_dt:%H}z.wrfsfcf{fhr:02d}.grib2',
+              'dir': f'/hrrr.{run_dt:%Y%m%d}/conus', 'subregion': '',
+              'leftlon': EXTENT[0] - 1.0, 'rightlon': EXTENT[1] + 1.0,
+              'toplat': EXTENT[3] + 1.0, 'bottomlat': EXTENT[2] - 1.0}
+    params.update(var_params)
+    r = requests.get(_HRRR_FILTER_CGI, params=params, timeout=180)
+    r.raise_for_status()
+    if not r.content.startswith(b'GRIB'):
+        raise RuntimeError("NOMADS filter returned non-GRIB reply: "
+                           + r.content[:160].decode('utf-8', 'replace'))
+    tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+    tf.write(r.content)
+    tf.close()
+    return tf.name
+
+
+def _read_grib_msgs_small(path):
+    """{shortName: (vals2d, lats, lons)} for every message in a small GRIB
+    (eccodes first, pygrib fallback; coded-missing -> NaN)."""
+    out = {}
+    try:
+        import eccodes as ec
+        with open(path, 'rb') as fh:
+            while True:
+                gid = ec.codes_grib_new_from_file(fh)
+                if gid is None:
+                    break
+                try:
+                    sn = ec.codes_get(gid, 'shortName')
+                    ni, nj = ec.codes_get(gid, 'Ni'), ec.codes_get(gid, 'Nj')
+                    vals = np.asarray(ec.codes_get_array(gid, 'values'),
+                                      dtype='float64').reshape(nj, ni)
+                    try:
+                        mv = float(ec.codes_get(gid, 'missingValue'))
+                        vals[vals == mv] = np.nan
+                    except Exception:
+                        pass
+                    vals[np.abs(vals) > 1e15] = np.nan
+                    lats = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
+                    lons = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
+                    out[sn] = (vals, lats, lons)
+                finally:
+                    ec.codes_release(gid)
+        if out:
+            return out
+    except ImportError:
+        pass
+    import pygrib
+    with pygrib.open(path) as g:
+        for msg in g:
+            lats, lons = msg.latlons()
+            vals = np.ma.filled(np.ma.masked_invalid(
+                np.ma.asarray(msg.values, dtype='float64')), np.nan)
+            vals[np.abs(vals) > 1e15] = np.nan
+            out[msg.shortName] = (vals, lats, lons)
+    return out
+
+
+def _grib_box_small(vals, lats, lons, extent):
+    """Cut extent [W,E,S,N] out of a decoded GRIB field (2-D coords OK)."""
+    lats, lons = np.asarray(lats), np.asarray(lons)
+    if lats.ndim == 1 or lons.ndim == 1:
+        lons, lats = np.meshgrid(np.ravel(lons), np.ravel(lats))
+    lo = np.where(lons > 180.0, lons - 360.0, lons)
+    inbox = ((lo >= extent[0]) & (lo <= extent[1])
+             & (lats >= extent[2]) & (lats <= extent[3]))
+    if not inbox.any():
+        raise RuntimeError("Requested box does not intersect the GRIB grid.")
+    rows = np.where(inbox.any(axis=1))[0]
+    cols = np.where(inbox.any(axis=0))[0]
+    j0, j1, i0, i1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+    return vals[j0:j1, i0:i1], lats[j0:j1, i0:i1], lo[j0:j1, i0:i1]
+
+
+def _resolve_hrrr_smoke_run():
+    """Cycle whose F00 serves the analysis hour: ANALYSIS_DT's own cycle
+    under --past (HRRR runs hourly, so the archive hour IS a cycle), else
+    the newest cycle whose wrfsfcf00 is posted."""
+    if ANALYSIS_DT is not None:
+        run = ANALYSIS_DT
+        url = (_HRRR_PUB.format(ymd=run.strftime('%Y%m%d'))
+               + f'hrrr.t{run:%H}z.wrfsfcf00.grib2.idx')
+        if requests.head(url, timeout=20, allow_redirects=True).status_code != 200:
+            raise RuntimeError(f"HRRR {run:%Y-%m-%d %HZ} is no longer on NOMADS "
+                               f"(~2-day retention); smoke archive ends there.")
+        return run
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    for back in range(0, 4):
+        run = now - timedelta(hours=back)
+        url = (_HRRR_PUB.format(ymd=run.strftime('%Y%m%d'))
+               + f'hrrr.t{run:%H}z.wrfsfcf00.grib2.idx')
+        try:
+            if requests.head(url, timeout=20,
+                             allow_redirects=True).status_code == 200:
+                return run
+        except Exception:
+            continue
+    raise RuntimeError("No recent HRRR cycle reachable on NOMADS.")
+
+
+def fetch_hrrr_smoke(kind):
+    """HRRR-Smoke analysis fields at the cycle's F00 -> dict(smoke, u_kt,
+    v_kt, lat2d, lon2d, run) on the native 3 km mesh, or None. kind 'sfc'
+    (MASSDEN 8 m, ug/m3) or 'col' (COLMD column, mg/m2). 10 m winds ride
+    the same filter request (transport barbs)."""
+    logging.info(f"Fetching HRRR-Smoke ({'8 m' if kind == 'sfc' else 'column'})"
+                 + (f" ({ANALYSIS_DT:%d %b %HZ} archive)" if ANALYSIS_DT else "")
+                 + "...")
+    path = None
+    try:
+        run = _resolve_hrrr_smoke_run()
+        var_params = {'var_UGRD': 'on', 'var_VGRD': 'on',
+                      'lev_10_m_above_ground': 'on'}
+        if kind == 'sfc':
+            var_params.update({'var_MASSDEN': 'on', 'lev_8_m_above_ground': 'on'})
+        else:
+            # The HRRR filter page spells this level BOTH with and without
+            # backslash-escaped parens depending on vintage; send both.
+            var_params.update({
+                'var_COLMD': 'on',
+                'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
+                'lev_entire_atmosphere_\\(considered_as_a_single_layer\\)': 'on'})
+        path = _hrrr_smoke_grib(var_params, run, fhr=0)
+        msgs = _read_grib_msgs_small(path)
+        wind_names = {'10u', 'u10', 'u', '10v', 'v10', 'v'}
+        mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
+        mv = next((msgs[n] for n in ('10v', 'v10', 'v') if n in msgs), None)
+        sm = next((msgs[n] for n in ('mdens', 'massden', 'colmd', 'tcolmd')
+                   if n in msgs), None)
+        if sm is None:   # NCEP-local param often decodes as 'unknown'
+            sm = next((v for k, v in msgs.items() if k not in wind_names), None)
+        if sm is None:
+            logging.error("HRRR reply carried no smoke message.")
+            return None
+        smoke, la, lo = _grib_box_small(*sm, list(EXTENT))
+        scale = 1e9 if kind == 'sfc' else 1e6     # kg/m3 -> ug/m3 | kg/m2 -> mg/m2
+        smoke = np.where(np.isfinite(smoke) & (smoke >= 0.0), smoke * scale, np.nan)
+        u_kt = v_kt = None
+        if mu is not None and mv is not None:
+            u_kt = _grib_box_small(*mu, list(EXTENT))[0] * 1.94384
+            v_kt = _grib_box_small(*mv, list(EXTENT))[0] * 1.94384
+        logging.info(f"✅ HRRR-Smoke F00 fetched (cycle {run:%Y-%m-%d %HZ}, "
+                     f"{smoke.shape}).")
+        return dict(smoke=smoke, u_kt=u_kt, v_kt=v_kt, lat2d=la, lon2d=lo, run=run)
+    except Exception as e:
+        logging.error(f"HRRR-Smoke fetch failed: {e}")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
+    """Shared HRRR-Smoke renderer (CONUS analysis and the hrrr forecast both
+    route here): native-mesh pcolormesh through the NOAA smoke ladder
+    (transparent below 1, so clear air keeps the dark FrostByte bed), 10 m
+    transport barbs, cities. kind 'sfc' | 'col' picks the units label."""
+    if f is None or f.get('smoke') is None:
+        logging.error("No smoke field; aborting smoke map.")
+        return None
+    lon2d, lat2d, smoke = f['lon2d'], f['lat2d'], f['smoke']
+    cmap = mcolors.ListedColormap(_SMOKE_COLORS)
+    cmap.set_under((0, 0, 0, 0))
+    cmap.set_bad((0, 0, 0, 0))
+    cmap.set_over('#38095c')
+    norm = mcolors.BoundaryNorm(_SMOKE_BOUNDS, cmap.N)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    pm = ax.pcolormesh(lon2d, lat2d,
+                       np.ma.masked_invalid(np.ma.masked_less(smoke, _SMOKE_BOUNDS[0])),
+                       cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                       zorder=1.6, shading='auto', alpha=0.95)
+
+    if f.get('u_kt') is not None and f.get('v_kt') is not None:
+        skip = max(1, int(round(lat2d.shape[1] / 42.0)))
+        ax.barbs(lon2d[::skip, ::skip], lat2d[::skip, ::skip],
+                 f['u_kt'][::skip, ::skip], f['v_kt'][::skip, ::skip],
+                 transform=ccrs.PlateCarree(), length=5.5, color='black',
+                 zorder=2.5)
+        ax.text(0.988, 0.018, 'barbs: 10 m wind (kt)', transform=ax.transAxes,
+                ha='right', va='bottom', color='white', fontsize=10,
+                fontweight='bold', path_effects=TEXT_OUTLINE, zorder=10)
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    if src_note:
+        ax.text(0.008, 0.012, src_note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, run_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+
+    # Custom bar (add_clean_colorbar forces extend='both'; smoke wants a
+    # transparent under-side and the nonlinear NOAA tick ladder).
+    try:
+        ax.apply_aspect()
+    except Exception:
+        pass
+    pos = ax.get_position()
+    cax = fig.add_axes([pos.x0 + 0.004, 0.095, pos.width - 0.008, 0.025])
+    cb = fig.colorbar(pm, cax=cax, orientation='horizontal', extend='max',
+                      extendfrac=0.012)
+    cb.set_label('Near-Surface Smoke (µg/m³)' if kind == 'sfc'
+                 else 'Vertically Integrated Smoke (mg/m²)',
+                 fontsize=13, fontweight='bold', color='white', labelpad=10)
+    cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+    cb.set_ticks(_SMOKE_BOUNDS)
+    cb.ax.set_xticklabels([f'{t:g}' for t in _SMOKE_BOUNDS])
+    cb.ax.tick_params(axis='x', length=0, colors='white')
+    for tl in cb.ax.get_xticklabels():
+        tl.set_fontsize(10); tl.set_fontweight('bold'); tl.set_color('white')
+        tl.set_path_effects(TEXT_OUTLINE)
+    glassify_colorbar(fig, cb)
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def run_smoke():
+    """CONUS near-surface smoke analysis (HRRR-Smoke MASSDEN @ 8 m, the
+    cycle's F00 off NOMADS; --sector and --past apply)."""
+    f = fetch_hrrr_smoke('sfc')
+    if f is None:
+        return
+    render_smoke_chart(f, 'sfc',
+                       'HRRR-Smoke Analysis: Near-Surface Smoke (8 m)',
+                       'smoke_sfc', analysis_stamp(),
+                       src_note=f"HRRR-Smoke cycle {f['run']:%d %b %HZ} F00 · "
+                                f"MASSDEN 8 m (NOMADS wrfsfc)")
+
+
+def run_smokecol():
+    """CONUS vertically integrated smoke analysis (HRRR-Smoke COLMD)."""
+    f = fetch_hrrr_smoke('col')
+    if f is None:
+        return
+    render_smoke_chart(f, 'col',
+                       'HRRR-Smoke Analysis: Vertically Integrated Smoke',
+                       'smoke_col', analysis_stamp(),
+                       src_note=f"HRRR-Smoke cycle {f['run']:%d %b %HZ} F00 · "
+                                f"COLMD column (NOMADS wrfsfc)")
+
+
+# ====================================================================
+# --- CAPE / SEVERE-THERMO ENGINE ------------------------------------
+# ====================================================================
+# SB and MU CAPE ride the model's own gridded fields (RAP: surface +
+# 255-0 mb layer; GFS adds 90-0 and 180-0 mb). ML CAPE, NCAPE and DCAPE
+# do NOT exist in any grib -- they are computed here from the isobaric
+# T/RH/Z profile stack with VECTORIZED parcel thermodynamics (Bolton
+# 1980 formulas; pseudoadiabats inverted by Newton iteration over the
+# whole grid at once). Validated against MetPy in test_cape.py.
+_RD, _CP_D, _EPS_W = 287.04, 1005.7, 0.622
+
+
+def _svp_pa(T):
+    """Saturation vapor pressure (Pa), Bolton 1980 eq 10. T in K."""
+    Tc = T - 273.15
+    return 611.2 * np.exp(17.67 * Tc / (Tc + 243.5))
+
+
+def _mix_ratio(p, e):
+    return _EPS_W * e / np.maximum(p - e, 1.0)
+
+
+def _dewpoint_K(T, rh):
+    """Dewpoint (K) from T (K) and RH (%) by inverting Bolton's SVP."""
+    e = np.clip(rh, 0.5, 100.0) / 100.0 * _svp_pa(T)
+    ln = np.log(np.maximum(e, 1e-3) / 611.2)
+    return 243.5 * ln / (17.67 - ln) + 273.15
+
+
+def _dewpoint_from_r_K(p, r, T_cap=None):
+    """Dewpoint (K) from mixing ratio r (kg/kg) at pressure p (Pa)."""
+    e = p * r / (_EPS_W + r)
+    ln = np.log(np.maximum(e, 1e-3) / 611.2)
+    Td = 243.5 * ln / (17.67 - ln) + 273.15
+    return Td if T_cap is None else np.minimum(Td, T_cap)
+
+
+def _tlcl_K(T, Td):
+    """LCL temperature (K), Bolton eq 15."""
+    return 1.0 / (1.0 / (Td - 56.0) + np.log(np.maximum(T / Td, 1.0)) / 800.0) + 56.0
+
+
+def _theta_e_K(T, p, r, Tlcl):
+    """Equivalent potential temperature (K), Bolton eq 39. r in kg/kg."""
+    rg = r * 1000.0
+    th = T * (100000.0 / p) ** (0.2854 * (1.0 - 0.28e-3 * rg))
+    return th * np.exp((3.376 / Tlcl - 0.00254) * rg * (1.0 + 0.81e-3 * rg))
+
+
+def _theta_e_sat_K(T, p):
+    """theta-e of a SATURATED parcel at (T, p) -- Tlcl == T."""
+    return _theta_e_K(T, p, _mix_ratio(p, _svp_pa(T)), T)
+
+
+def _pseudo_T(theta_e_target, p, T_guess, iters=6):
+    """Invert the pseudoadiabat: temperature (K) at pressure p (Pa) along the
+    theta-e = target moist adiabat. Vectorized Newton with a numeric
+    derivative; ~6 iterations converge to <0.05 K everywhere sensible."""
+    T = np.array(T_guess, dtype='float64', copy=True)
+    np.clip(T, 160.0, 340.0, out=T)
+    for _ in range(iters):
+        f = _theta_e_sat_K(T, p) - theta_e_target
+        df = _theta_e_sat_K(T + 0.5, p) - _theta_e_sat_K(T - 0.5, p)
+        T -= f / np.maximum(df, 1e-3)
+        np.clip(T, 150.0, 350.0, out=T)
+    return T
+
+
+def _moist_lapse_dTdp(T, p):
+    """Pseudoadiabatic dT/dp (K/Pa). Temperature-dependent latent heat."""
+    Lv = 2.501e6 - 2370.0 * (T - 273.15)
+    rs = _mix_ratio(p, _svp_pa(T))
+    num = _RD * T + Lv * rs
+    den = _CP_D + (Lv * Lv * rs * _EPS_W) / (_RD * T * T)
+    return num / (den * p)
+
+
+def _moist_step(T, p0, p1, nsub=2):
+    """RK2 (midpoint) integration of the pseudoadiabat from p0 to p1 (Pa),
+    vectorized. Used for the DCAPE descent — Bolton theta-e inversion drifts
+    ~1 K warm over a 400-hPa warm-moist descent (DCAPE came out 20% low vs
+    MetPy's ODE); stepping the actual lapse equation matches it."""
+    T = np.array(T, dtype='float64', copy=True)
+    dp = (np.asarray(p1, dtype='float64') - np.asarray(p0, dtype='float64')) / nsub
+    p = np.array(p0, dtype='float64', copy=True)
+    for _ in range(nsub):
+        k1 = _moist_lapse_dTdp(T, p)
+        Th = T + 0.5 * dp * k1
+        k2 = _moist_lapse_dTdp(Th, p + 0.5 * dp)
+        T += dp * k2
+        p += dp
+    return T
+
+
+def _parcel_areas(z, Tve, Tvp, lcl_z):
+    """CAPE, CIN, NCAPE, LFC/EL heights from a parcel virtual-temp curve.
+    Arrays (nlev, N), level 0 = lowest; NaN = below ground / below source.
+    Positive area counts above the LCL only; CIN is the negative area below
+    the LFC (0 where no LFC). Crossing heights are linearly interpolated."""
+    with np.errstate(invalid='ignore'):
+        B = G * (Tvp - Tve) / Tve
+    Bpos = np.where(np.isfinite(B) & (z >= lcl_z[None, :]), B, np.nan)
+    nlev, N = B.shape
+    cape = np.zeros(N)
+    cin = np.zeros(N)
+    lfc_z = np.full(N, np.nan)
+    el_z = np.full(N, np.nan)
+    for k in range(nlev - 1):
+        b0, b1 = Bpos[k], Bpos[k + 1]
+        dz = z[k + 1] - z[k]
+        seg = np.isfinite(b0) & np.isfinite(b1) & np.isfinite(dz) & (dz > 0)
+        pos = seg & (b0 > 0) & (b1 > 0)
+        cape[pos] += 0.5 * (b0[pos] + b1[pos]) * dz[pos]
+        up = seg & (b0 <= 0) & (b1 > 0)          # entering positive area
+        db = np.where(b1 - b0 == 0, 1.0, b1 - b0)
+        frac = np.where(up, -b0 / db, 0.0)
+        cape[up] += 0.5 * b1[up] * dz[up] * (1.0 - frac[up])
+        zc = z[k] + frac * dz
+        newlfc = up & np.isnan(lfc_z)
+        lfc_z[newlfc] = zc[newlfc]
+        dn = seg & (b0 > 0) & (b1 <= 0)          # leaving positive area
+        db = np.where(b0 - b1 == 0, 1.0, b0 - b1)
+        frac = np.where(dn, b0 / db, 0.0)
+        cape[dn] += 0.5 * b0[dn] * dz[dn] * frac[dn]
+        el_z[dn] = z[k][dn] + frac[dn] * dz[dn]
+        first = seg & (b0 > 0) & np.isnan(lfc_z)  # buoyant from the start
+        lfc_z[first] = z[k][first]
+    # CIN: negative area below the LFC (parcel-relative; B NaN below source)
+    for k in range(nlev - 1):
+        b0, b1 = B[k], B[k + 1]
+        dz = z[k + 1] - z[k]
+        seg = (np.isfinite(b0) & np.isfinite(b1) & np.isfinite(dz) & (dz > 0)
+               & np.isfinite(lfc_z) & (z[k + 1] <= lfc_z))
+        neg = seg & (b0 < 0) & (b1 < 0)
+        cin[neg] += 0.5 * (b0[neg] + b1[neg]) * dz[neg]
+    ncape = np.where(np.isfinite(lfc_z) & np.isfinite(el_z) & (el_z > lfc_z),
+                     cape / np.maximum(el_z - lfc_z, 1.0), 0.0)
+    return cape, cin, ncape, lfc_z, el_z
+
+
+def _lift_parcel(T0, r0, p0, z0, P, T):
+    """Lift one parcel per column (source T0/r0/p0/z0, each (N,)) through the
+    pressure stack P (nlev, N) and return its virtual-temperature curve Tvp
+    (nlev, N; NaN below the source) plus the LCL height z_lcl (N,). Shared by
+    _ascent_profile (full CAPE/CIN) and _cape_below (layer-limited CAPE)."""
+    nlev, N = P.shape
+    Td0 = _dewpoint_from_r_K(p0, r0, T_cap=T0)
+    Tlcl = _tlcl_K(T0, Td0)
+    th0 = T0 * (100000.0 / p0) ** 0.2854
+    p_lcl = p0 * (Tlcl / T0) ** (1.0 / 0.2854)
+    the0 = _theta_e_K(T0, p0, r0, Tlcl)
+    Tp_dry = th0[None, :] * (P / 100000.0) ** 0.2854
+    Tp_wet = _pseudo_T(np.broadcast_to(the0, (nlev, N)), P, T)
+    wet = P <= p_lcl[None, :]
+    Tp = np.where(wet, Tp_wet, Tp_dry)
+    rp = np.where(wet, _mix_ratio(P, _svp_pa(Tp)), r0[None, :])
+    Tvp = Tp * (1.0 + 0.608 * rp / (1.0 + rp))
+    Tvp = np.where(P <= p0[None, :] + 1.0, Tvp, np.nan)  # above source only
+    z_lcl = z0 + np.maximum(T0 - Tlcl, 0.0) * (_CP_D / G)
+    return Tvp, z_lcl
+
+
+def _ascent_profile(T0, r0, p0, z0, P, T, Tv_env, Zm):
+    """Lift one parcel per column (source T0/r0/p0/z0, each (N,)) through the
+    prepared environment stacks (nlev, N) and return the _parcel_areas
+    5-tuple (cape, cin, ncape, lfc_z, el_z). Shared by compute_parcel_fields
+    and the effective-inflow-layer scan in compute_effective_layer."""
+    Tvp, z_lcl = _lift_parcel(T0, r0, p0, z0, P, T)
+    return _parcel_areas(Zm, Tv_env, Tvp, z_lcl)
+
+
+def _cape_below(z, Tve, Tvp, lcl_z, z_top):
+    """Positive-buoyancy area (J/kg) between the LCL and z_top — the low-level
+    0-3 km ("3CAPE") CAPE when z_top = z_sfc + 3000. Uses the same virtual-
+    temperature buoyancy and below-LCL masking as _parcel_areas, but each
+    column's integral is truncated at z_top, with the straddling top segment
+    linearly clipped. Arrays (nlev, N); z / lcl_z / z_top in geopotential
+    metres MSL. Reduces exactly to the _parcel_areas CAPE as z_top -> +inf."""
+    with np.errstate(invalid='ignore'):
+        B = G * (Tvp - Tve) / Tve
+    Bpos = np.where(np.isfinite(B) & (z >= lcl_z[None, :]), B, np.nan)
+    nlev, N = B.shape
+    zt = np.asarray(z_top, dtype='float64').reshape(N)
+    cape = np.zeros(N)
+    for k in range(nlev - 1):
+        b0, b1 = Bpos[k], Bpos[k + 1]
+        z0, z1 = z[k], z[k + 1]
+        dz = z1 - z0
+        seg = (np.isfinite(b0) & np.isfinite(b1) & np.isfinite(dz)
+               & (dz > 0) & (z0 < zt))
+        if not seg.any():
+            continue
+        z_hi = np.minimum(z1, zt)                     # clip slab top to z_top
+        frac = np.clip((z_hi - z0) / np.where(dz == 0, 1.0, dz), 0.0, 1.0)
+        b_hi = b0 + (b1 - b0) * frac                  # buoyancy at clipped top
+        span = z_hi - z0
+        seg = seg & (span > 0)
+        denom = np.where(b0 - b_hi == 0, 1.0, b0 - b_hi)
+        fz = b0 / denom                               # zero-crossing frac of span
+        both = seg & (b0 > 0) & (b_hi > 0)            # fully buoyant slab
+        cape[both] += 0.5 * (b0[both] + b_hi[both]) * span[both]
+        up = seg & (b0 <= 0) & (b_hi > 0)             # LFC inside the slab
+        cape[up] += 0.5 * b_hi[up] * span[up] * (1.0 - fz[up])
+        dn = seg & (b0 > 0) & (b_hi <= 0)             # EL inside the slab
+        cape[dn] += 0.5 * b0[dn] * span[dn] * fz[dn]
+    return cape
+
+
+def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
+    """Vectorized severe-thermo fields from an isobaric stack.
+
+    p_lev (nlev,) Pa; T/RH/Z (nlev, ny, nx), RH in %; psfc (ny, nx) Pa.
+    Returns dict of (ny, nx) grids:
+      mlcape / mlcin : 100-hPa mixed-layer parcel (mean theta & r)
+      cape3          : 0-3 km AGL CAPE ("3CAPE") — same ML parcel, positive
+                       area truncated at 3 km above ground (low-level buoyancy)
+      mucape_calc    : most-unstable parcel (max theta-e, lowest 300 hPa)
+                       -- used for validation; charts use the model's field
+      ncape          : MU CAPE normalized by the LFC->EL depth (J/kg/m)
+      dcape          : downdraft CAPE, min-theta-e source in the 700-500
+                       hPa layer brought down pseudo-moist-adiabatically
+                       (MetPy convention: plain T, Rd * integral d ln p)
+    Below-ground levels are masked via psfc."""
+    nlev = len(p_lev)
+    ny, nx = psfc.shape
+    N = ny * nx
+    order = np.argsort(np.asarray(p_lev, dtype="float64"))[::-1]
+    p = np.asarray(p_lev, dtype="float64")[order]      # level 0 = lowest alt
+    T = np.asarray(T_in, dtype="float64").reshape(nlev, N)[order]
+    RH = np.clip(np.asarray(RH_in, dtype="float64").reshape(nlev, N)[order], 0.5, 100.0)
+    Z = np.asarray(Z_in, dtype="float64").reshape(nlev, N)[order]
+    ps = np.asarray(psfc, dtype="float64").reshape(N)
+
+    P = np.repeat(p[:, None], N, axis=1)
+    above = P <= ps[None, :] + 100.0                   # at/above ground (1 hPa slop)
+    e = RH / 100.0 * _svp_pa(T)
+    r = _mix_ratio(P, e)
+    Tv_env = np.where(above, T * (1.0 + 0.608 * r / (1.0 + r)), np.nan)
+    Td = _dewpoint_K(T, RH)
+    th_e = np.where(above, _theta_e_K(T, P, r, _tlcl_K(T, Td)), np.nan)
+    Zm = np.where(above, Z, np.nan)
+    cols = np.arange(N)
+    k_low = np.argmax(above, axis=0)                   # lowest valid level
+    z_low = np.where(np.isfinite(Zm[k_low, cols]), Zm[k_low, cols], 0.0)
+
+    def _ascent(T0, r0, p0, z0):
+        return _ascent_profile(T0, r0, p0, z0, P, T, Tv_env, Zm)
+
+    out = {}
+
+    # --- ML parcel: mean theta & r of the lowest 100 hPa -----------------
+    in_ml = above & (P >= ps[None, :] - 10000.0)
+    theta_all = T * (100000.0 / P) ** 0.2854
+    nml = np.maximum(in_ml.sum(axis=0), 1)
+    th_ml = np.where(in_ml, theta_all, 0.0).sum(axis=0) / nml
+    r_ml = np.where(in_ml, r, 0.0).sum(axis=0) / nml
+    T0 = th_ml * (ps / 100000.0) ** 0.2854
+    tvp_ml, zlcl_ml = _lift_parcel(T0, r_ml, ps.copy(), z_low, P, T)
+    cape, cin, _n, _l, _e2 = _parcel_areas(Zm, Tv_env, tvp_ml, zlcl_ml)
+    out['mlcape'] = cape.reshape(ny, nx)
+    out['mlcin'] = cin.reshape(ny, nx)
+    # 0-3 km AGL CAPE ("3CAPE"): the SAME ML parcel, positive area capped at
+    # 3 km above the lowest level — a low-level buoyancy / stretching proxy.
+    out['cape3'] = _cape_below(Zm, Tv_env, tvp_ml, zlcl_ml,
+                               z_low + 3000.0).reshape(ny, nx)
+
+    # --- MU parcel: max theta-e in the lowest 300 hPa --------------------
+    in_mu = above & (P >= ps[None, :] - 30000.0)
+    k_mu = np.argmax(np.where(in_mu, th_e, -np.inf), axis=0)
+    z0 = np.where(np.isfinite(Zm[k_mu, cols]), Zm[k_mu, cols], 0.0)
+    mucape, _c, ncape, _l, _e2 = _ascent(T[k_mu, cols], r[k_mu, cols],
+                                         P[k_mu, cols], z0)
+    out['mucape_calc'] = mucape.reshape(ny, nx)
+    out['ncape'] = ncape.reshape(ny, nx)
+
+    # --- DCAPE: min theta-e source in the 700-500 hPa layer --------------
+    # (Evans & Doswell / MetPy convention — validated against
+    # metpy.downdraft_cape in test_cape.py. High terrain: where the surface
+    # is above 700 hPa the layer slides up to psfc .. psfc-200 hPa.)
+    # Parcel = wet-bulb at the source (moist descent from the source's own
+    # LCL), then pseudoadiabatic ODE descent through every grid level below
+    # the source. Bolton inversion is NOT used here — see _moist_step.
+    dc_bot = np.minimum(70000.0, ps)
+    in_dc = above & (P <= dc_bot[None, :] + 1.0) & (P >= dc_bot[None, :] - 20000.0)
+    k_dc = np.argmin(np.where(in_dc, th_e, np.inf), axis=0)
+    T_src = T[k_dc, cols]
+    Td_src = np.minimum(Td[k_dc, cols], T_src)
+    p_src = P[k_dc, cols]
+    Tlcl_s = _tlcl_K(T_src, Td_src)
+    p_lcl_s = np.minimum(p_src * (Tlcl_s / T_src) ** (1.0 / 0.2854), p_src)
+    Tw_src = _moist_step(Tlcl_s, p_lcl_s, p_src, nsub=6)   # wet-bulb at source
+    # March downward level-by-level; each column activates at its own k_dc.
+    Tp_dn = np.full((nlev, N), np.nan)
+    Tp_dn[k_dc, cols] = Tw_src
+    for k in range(nlev - 2, -1, -1):                  # toward higher pressure
+        prev = Tp_dn[k + 1]
+        active = np.isfinite(prev) & (k < k_dc)
+        if active.any():
+            stepped = _moist_step(np.where(active, prev, 273.0),
+                                  p[k + 1], p[k], nsub=2)
+            Tp_dn[k] = np.where(active, stepped, Tp_dn[k])
+    below_src = above & (P >= p_src[None, :] - 1.0)
+    Tdiff = np.where(below_src, T - Tp_dn, np.nan)
+    dlnp = np.log(p[:-1] / p[1:])                      # 1-D, > 0
+    dc = np.zeros(N)
+    for k in range(nlev - 1):
+        d0, d1 = Tdiff[k], Tdiff[k + 1]
+        seg = np.isfinite(d0) & np.isfinite(d1)
+        dc[seg] += 0.5 * (d0[seg] + d1[seg]) * _RD * dlnp[k]
+    out['dcape'] = np.maximum(dc, 0.0).reshape(ny, nx)
+    return out
+
+
+# --- BULK WIND SHEAR ENGINE -----------------------------------------
+# Fixed layers (sfc-1/3/6/8 km) are plain vector differences between the
+# lowest above-ground isobaric level (~surface wind at RAP's 25-hPa
+# spacing) and u/v interpolated to terrain + depth. Effective shear
+# follows SPC (Thompson et al. 2007): the vector difference between the
+# effective inflow base (lowest parcel with CAPE >= 100 J/kg and CIN >=
+# -250 J/kg) and 50% of the depth up to the most-unstable parcel's
+# equilibrium level. Validated against MetPy in test_shear.py.
+MS_TO_KT = 1.94384
+
+
+def _sorted_stack(p_lev, psfc, *fields):
+    """Common shear-engine prep: sort levels bottom-up, flatten to (nlev, N)
+    and NaN everything below ground (same psfc slop as the parcel engine).
+    Returns (p_sorted, ps_flat, [masked fields])."""
+    nlev = len(p_lev)
+    order = np.argsort(np.asarray(p_lev, dtype='float64'))[::-1]
+    p = np.asarray(p_lev, dtype='float64')[order]
+    ps = np.asarray(psfc, dtype='float64').reshape(-1)
+    above = p[:, None] <= ps[None, :] + 100.0
+    out = []
+    for f in fields:
+        a = np.asarray(f, dtype='float64').reshape(nlev, ps.size)[order]
+        out.append(np.where(above, a, np.nan))
+    return p, ps, out
+
+
+def _interp_uv_at_z(z_t, Zm, U, V):
+    """u/v linearly interpolated in height to a per-column target (m MSL).
+    Zm/U/V are (nlev, N) with NaN below ground; z_t is (N,). Targets below
+    the lowest valid level clamp to it (the 'surface' wind); targets above
+    the stack top clamp to the top level. NaN targets stay NaN."""
+    nlev, N = Zm.shape
+    u_out = np.full(N, np.nan)
+    v_out = np.full(N, np.nan)
+    for k in range(nlev - 1):
+        z0, z1 = Zm[k], Zm[k + 1]
+        hit = (np.isfinite(z0) & np.isfinite(z1) & (z1 > z0)
+               & (z_t >= z0) & (z_t <= z1) & np.isnan(u_out))
+        if not hit.any():
+            continue
+        w = (z_t - z0) / np.maximum(z1 - z0, 1.0)
+        u_out[hit] = U[k][hit] + w[hit] * (U[k + 1][hit] - U[k][hit])
+        v_out[hit] = V[k][hit] + w[hit] * (V[k + 1][hit] - V[k][hit])
+    cols = np.arange(N)
+    k_low = np.argmax(np.isfinite(Zm), axis=0)
+    miss = np.isnan(u_out) & np.isfinite(z_t)
+    lo = miss & (z_t <= np.where(np.isfinite(Zm[k_low, cols]),
+                                 Zm[k_low, cols], -np.inf))
+    u_out[lo] = U[k_low, cols][lo]
+    v_out[lo] = V[k_low, cols][lo]
+    hi = miss & np.isfinite(Zm[-1]) & (z_t >= Zm[-1])
+    u_out[hi] = U[-1][hi]
+    v_out[hi] = V[-1][hi]
+    return u_out, v_out
+
+
+def compute_bulk_shear(p_lev, U_in, V_in, Z_in, psfc, depths_m):
+    """Fixed-layer bulk shear vectors from the isobaric wind stack.
+    p_lev (nlev,) Pa; U/V/Z (nlev, ny, nx); psfc (ny, nx) Pa; depths_m an
+    iterable of layer tops in metres AGL. Returns {depth: (du, dv)} in m/s
+    on the (ny, nx) grid."""
+    ny, nx = np.asarray(psfc).shape
+    p, ps, (U, V, Zm) = _sorted_stack(p_lev, psfc, U_in, V_in, Z_in)
+    cols = np.arange(ps.size)
+    k_low = np.argmax(np.isfinite(Zm), axis=0)
+    z_sfc = Zm[k_low, cols]
+    u_sfc = U[k_low, cols]
+    v_sfc = V[k_low, cols]
+    out = {}
+    for d in depths_m:
+        ut, vt = _interp_uv_at_z(z_sfc + d, Zm, U, V)
+        out[d] = ((ut - u_sfc).reshape(ny, nx), (vt - v_sfc).reshape(ny, nx))
+    return out
+
+
+def _eff_layer_scan(p_lev, T_in, RH_in, Z_in, psfc, scan=True):
+    """Environment prep + the per-level parcel scan shared by the
+    effective-layer products (effective shear, SCP/STP composites). A
+    parcel is lifted from every isobaric level in the lowest 300 hPa; the
+    effective base is the lowest with CAPE >= 100 J/kg and CIN >= -250
+    J/kg, the top the last CONTIGUOUS level above it still meeting both (a
+    later layer aloft never restarts it). Returns a dict of FLAT arrays:
+    env stacks (p, P, T, r, th_e, Tv_env, Zm, above; (nlev, N)), ps/cols/
+    k_low (N,), the scan results eff_base_z / eff_top_z / mu_el_z / mucape
+    / mucin (N,), k_base / k_top (N, -1 = none), and shape=(ny, nx).
+    scan=False skips the (expensive) per-level loop for callers that only
+    need the prepared environment — the eff/MU fields come back NaN/-1."""
+    nlev = len(p_lev)
+    ny, nx = np.asarray(psfc).shape
+    N = ny * nx
+    order = np.argsort(np.asarray(p_lev, dtype='float64'))[::-1]
+    p = np.asarray(p_lev, dtype='float64')[order]
+    T = np.asarray(T_in, dtype='float64').reshape(nlev, N)[order]
+    RH = np.clip(np.asarray(RH_in, dtype='float64').reshape(nlev, N)[order], 0.5, 100.0)
+    Z = np.asarray(Z_in, dtype='float64').reshape(nlev, N)[order]
+    ps = np.asarray(psfc, dtype='float64').reshape(N)
+    P = np.repeat(p[:, None], N, axis=1)
+    above = P <= ps[None, :] + 100.0
+    e = RH / 100.0 * _svp_pa(T)
+    r = _mix_ratio(P, e)
+    Tv_env = np.where(above, T * (1.0 + 0.608 * r / (1.0 + r)), np.nan)
+    Td = _dewpoint_K(T, RH)
+    th_e = np.where(above, _theta_e_K(T, P, r, _tlcl_K(T, Td)), np.nan)
+    Zm = np.where(above, Z, np.nan)
+    cols = np.arange(N)
+    k_low = np.argmax(above, axis=0)                   # lowest valid level
+
+    in_src = above & (P >= ps[None, :] - 30000.0)      # MU search depth
+    src_rows = np.nonzero(in_src.any(axis=1))[0]
+    kmax = int(src_rows.max()) + 1 if (scan and src_rows.size) else 0
+    cape_k = np.full((max(kmax, 1), N), np.nan)
+    cin_k = np.full((max(kmax, 1), N), np.nan)
+    el_k = np.full((max(kmax, 1), N), np.nan)
+    for k in range(kmax):
+        sel = in_src[k]
+        if not sel.any():
+            continue
+        z0 = np.where(np.isfinite(Zm[k]), Zm[k], 0.0)
+        cape, cin, _n, _l, el = _ascent_profile(T[k], r[k], P[k], z0,
+                                                P, T, Tv_env, Zm)
+        cape_k[k] = np.where(sel, cape, np.nan)
+        cin_k[k] = np.where(sel, cin, np.nan)
+        el_k[k] = np.where(sel, el, np.nan)
+
+    ok = np.isfinite(cape_k) & (cape_k >= 100.0) & (cin_k >= -250.0)
+    k_base = np.full(N, -1, dtype=int)
+    k_top = np.full(N, -1, dtype=int)
+    started = np.zeros(N, dtype=bool)
+    ended = np.zeros(N, dtype=bool)
+    for k in range(kmax):
+        okk = ok[k]
+        new = okk & ~started
+        k_base[new] = k
+        k_top[new] = k
+        grow = okk & started & ~ended & (k_top == k - 1)
+        k_top[grow] = k
+        ended |= started & ~okk
+        started |= okk
+    has = k_base >= 0
+    eff_base_z = np.where(has, Zm[np.maximum(k_base, 0), cols], np.nan)
+    eff_top_z = np.where(has, Zm[np.maximum(k_top, 0), cols], np.nan)
+
+    # MU parcel = max theta-e in the lowest 300 hPa; its EL/CAPE/CIN come
+    # straight out of the same scan (every candidate was already lifted).
+    k_mu = np.argmax(np.where(in_src[:max(kmax, 1)], th_e[:max(kmax, 1)],
+                              -np.inf), axis=0)
+    return {'p': p, 'P': P, 'T': T, 'r': r, 'th_e': th_e, 'Tv_env': Tv_env,
+            'Zm': Zm, 'above': above, 'ps': ps, 'cols': cols, 'k_low': k_low,
+            'k_base': k_base, 'k_top': k_top,
+            'eff_base_z': eff_base_z, 'eff_top_z': eff_top_z,
+            'mu_el_z': el_k[k_mu, cols], 'mucape': cape_k[k_mu, cols],
+            'mucin': cin_k[k_mu, cols], 'shape': (ny, nx)}
+
+
+def compute_effective_layer(p_lev, T_in, RH_in, Z_in, psfc):
+    """SPC effective inflow layer + MU-parcel EL, vectorized (see
+    _eff_layer_scan for the criteria). Returns dict(eff_base_z, eff_top_z,
+    mu_el_z, mucape) — heights in geopotential metres MSL, NaN where no
+    effective layer exists (Thompson et al. 2007)."""
+    s = _eff_layer_scan(p_lev, T_in, RH_in, Z_in, psfc)
+    ny, nx = s['shape']
+    return {'eff_base_z': s['eff_base_z'].reshape(ny, nx),
+            'eff_top_z': s['eff_top_z'].reshape(ny, nx),
+            'mu_el_z': s['mu_el_z'].reshape(ny, nx),
+            'mucape': s['mucape'].reshape(ny, nx)}
+
+
+def compute_effective_shear(p_lev, T_in, RH_in, Z_in, psfc, U_in, V_in):
+    """Effective bulk shear (SPC EBWD): vector wind difference between the
+    effective inflow base and 50% of the depth from that base to the
+    most-unstable parcel's EL. NaN where no effective inflow layer exists
+    or the MU EL isn't meaningfully (>500 m) above the base.
+    Returns (du, dv) in m/s plus the compute_effective_layer dict."""
+    eff = compute_effective_layer(p_lev, T_in, RH_in, Z_in, psfc)
+    ny, nx = np.asarray(psfc).shape
+    p, ps, (U, V, Zm) = _sorted_stack(p_lev, psfc, U_in, V_in, Z_in)
+    z_base = eff['eff_base_z'].reshape(-1)
+    z_el = eff['mu_el_z'].reshape(-1)
+    good = np.isfinite(z_base) & np.isfinite(z_el) & (z_el > z_base + 500.0)
+    zb = np.where(good, z_base, np.nan)
+    zt = np.where(good, z_base + 0.5 * (z_el - z_base), np.nan)
+    ub, vb = _interp_uv_at_z(zb, Zm, U, V)
+    ut, vt = _interp_uv_at_z(zt, Zm, U, V)
+    return (ut - ub).reshape(ny, nx), (vt - vb).reshape(ny, nx), eff
+
+
+def compute_mu_li(p_lev, T_in, RH_in, psfc):
+    """Most-unstable Lifted Index (K, = °C difference): environment minus
+    parcel temperature at 500 hPa for the max-theta-e parcel in the lowest
+    300 hPa. Plain-T convention (no virtual correction) matching the
+    classic LI / MetPy / SPC definition; negative = unstable. NaN where the
+    source parcel sits at/above ~520 hPa (extreme terrain). Validated
+    against MetPy in test_li.py."""
+    nlev = len(p_lev)
+    ny, nx = np.asarray(psfc).shape
+    N = ny * nx
+    order = np.argsort(np.asarray(p_lev, dtype='float64'))[::-1]
+    p = np.asarray(p_lev, dtype='float64')[order]
+    T = np.asarray(T_in, dtype='float64').reshape(nlev, N)[order]
+    RH = np.clip(np.asarray(RH_in, dtype='float64').reshape(nlev, N)[order], 0.5, 100.0)
+    ps = np.asarray(psfc, dtype='float64').reshape(N)
+    P = np.repeat(p[:, None], N, axis=1)
+    above = P <= ps[None, :] + 100.0
+    e = RH / 100.0 * _svp_pa(T)
+    r = _mix_ratio(P, e)
+    Td = _dewpoint_K(T, RH)
+    th_e = np.where(above, _theta_e_K(T, P, r, _tlcl_K(T, Td)), np.nan)
+    cols = np.arange(N)
+    in_mu = above & (P >= ps[None, :] - 30000.0)
+    k_mu = np.argmax(np.where(in_mu, th_e, -np.inf), axis=0)
+    T0, r0, p0 = T[k_mu, cols], r[k_mu, cols], P[k_mu, cols]
+    Td0 = _dewpoint_from_r_K(p0, r0, T_cap=T0)
+    Tlcl = _tlcl_K(T0, Td0)
+    th0 = T0 * (100000.0 / p0) ** 0.2854
+    p_lcl = p0 * (Tlcl / T0) ** (1.0 / 0.2854)
+    k500 = int(np.argmin(np.abs(p - 50000.0)))
+    T500 = T[k500]
+    p500 = np.full(N, p[k500])
+    Tp_wet = _pseudo_T(_theta_e_K(T0, p0, r0, Tlcl), p500, T500)
+    Tp_dry = th0 * (p[k500] / 100000.0) ** 0.2854
+    Tp = np.where(p_lcl >= p[k500], Tp_wet, Tp_dry)   # LCL below 500 -> moist
+    li = np.where(p0 > 52000.0, T500 - Tp, np.nan)
+    return li.reshape(ny, nx)
+
+
+# --- SUPERCELL / SIG-TORNADO COMPOSITES -----------------------------
+# Bunkers ID storm motion + storm-relative helicity feed the SPC-style
+# composite parameters (Thompson et al. 2003/2012). Validated against
+# MetPy (bunkers_storm_motion / storm_relative_helicity /
+# significant_tornado / supercell_composite) in test_composites.py.
+def _layer_mean_wind(Zm, U, V, z_bot, z_top):
+    """Depth-weighted (trapezoidal) mean wind between two per-column height
+    surfaces (m MSL); segment endpoints are interpolated, below-ground NaN
+    levels are skipped. Returns (u_mean, v_mean), NaN where no overlap."""
+    nlev, N = Zm.shape
+    su = np.zeros(N); sv = np.zeros(N); sw = np.zeros(N)
+    for k in range(nlev - 1):
+        z0, z1 = Zm[k], Zm[k + 1]
+        seg = (np.isfinite(z0) & np.isfinite(z1) & (z1 > z0)
+               & np.isfinite(z_bot) & np.isfinite(z_top))
+        lo = np.maximum(z0, z_bot)
+        hi = np.minimum(z1, z_top)
+        w = np.where(seg & (hi > lo), hi - lo, 0.0)
+        if not (w > 0).any():
+            continue
+        f0 = np.where(seg, (lo - z0) / np.maximum(z1 - z0, 1.0), 0.0)
+        f1 = np.where(seg, (hi - z0) / np.maximum(z1 - z0, 1.0), 0.0)
+        u_lo = U[k] + f0 * (U[k + 1] - U[k]); u_hi = U[k] + f1 * (U[k + 1] - U[k])
+        v_lo = V[k] + f0 * (V[k + 1] - V[k]); v_hi = V[k] + f1 * (V[k + 1] - V[k])
+        su += np.where(w > 0, 0.5 * (u_lo + u_hi) * w, 0.0)
+        sv += np.where(w > 0, 0.5 * (v_lo + v_hi) * w, 0.0)
+        sw += w
+    return (np.where(sw > 0, su / np.maximum(sw, 1e-6), np.nan),
+            np.where(sw > 0, sv / np.maximum(sw, 1e-6), np.nan))
+
+
+def _srh_layer(Zm, U, V, z_bot, z_top, cu, cv):
+    """Storm-relative helicity (m^2/s^2) between two per-column height
+    surfaces (m MSL) for storm motion (cu, cv) — MetPy's discrete form
+    with interpolated layer endpoints. NaN where the layer is empty."""
+    nlev, N = Zm.shape
+    srh = np.zeros(N)
+    any_seg = np.zeros(N, dtype=bool)
+    for k in range(nlev - 1):
+        z0, z1 = Zm[k], Zm[k + 1]
+        seg = (np.isfinite(z0) & np.isfinite(z1) & (z1 > z0)
+               & np.isfinite(z_bot) & np.isfinite(z_top))
+        lo = np.maximum(z0, z_bot)
+        hi = np.minimum(z1, z_top)
+        use = seg & (hi > lo)
+        if not use.any():
+            continue
+        f0 = (lo - z0) / np.maximum(z1 - z0, 1.0)
+        f1 = (hi - z0) / np.maximum(z1 - z0, 1.0)
+        u0 = U[k] + f0 * (U[k + 1] - U[k]); u1 = U[k] + f1 * (U[k + 1] - U[k])
+        v0 = V[k] + f0 * (V[k + 1] - V[k]); v1 = V[k] + f1 * (V[k + 1] - V[k])
+        term = (u1 - cu) * (v0 - cv) - (u0 - cu) * (v1 - cv)
+        srh[use] += term[use]
+        any_seg |= use
+    return np.where(any_seg, srh, np.nan)
+
+
+def compute_composites(p_lev, T_in, RH_in, Z_in, psfc, U_in, V_in, lat=None):
+    """SPC-style supercell/tornado composite parameters, vectorized.
+
+    Returns dict of (ny, nx) grids:
+      scp     : effective-layer Supercell Composite, Bunkers right-mover
+                (MUCAPE/1000 · ESRH/50 · EBWD-term · min(1, -40/MUCIN))
+      scplm   : same for the left-mover (ESRH w.r.t. LM motion, sign
+                flipped so favorable anticyclonic SRH counts positive)
+      sigtor  : effective-layer Significant Tornado Parameter (Thompson
+                2012: MLCAPE/1500 · LCL · ESRH/150 · EBWD · CIN terms;
+                zeroed where the effective inflow base is off the ground)
+      sigtorf : fixed-layer STP (Thompson 2003: SBCAPE/1500 · LCL ·
+                0-1 km SRH/150 · 0-6 km shear term, no CIN weight)
+      + ingredients (rm_u/rm_v/lm_u/lm_v, srh1, esrh, ebwd, sbcape,
+      sblcl_agl, mlcape, mlcin, mllcl_agl, mucape, mucin) for tests.
+
+    lat makes the kinematics hemisphere-aware: south of the equator the
+    Bunkers deviation and the favorable-SRH sign flip, so 'scp' reads as
+    the dynamically dominant (cyclonic) mover there and 'scplm' its
+    mirror. EBWD-term clips: 0 below 10 m/s, capped at 1 above 20 m/s
+    (SCP) / 0 below 12.5 m/s, capped at 1.5 above 30 m/s (STP)."""
+    s = _eff_layer_scan(p_lev, T_in, RH_in, Z_in, psfc)
+    ny, nx = s['shape']
+    P, T, r, Zm = s['P'], s['T'], s['r'], s['Zm']
+    Tv_env, above, ps = s['Tv_env'], s['above'], s['ps']
+    cols, k_low = s['cols'], s['k_low']
+    N = ps.size
+    _p, _ps, (U, V) = _sorted_stack(p_lev, psfc, U_in, V_in)
+    hemi = (np.where(np.asarray(lat, dtype='float64').reshape(-1) >= 0, 1.0, -1.0)
+            if lat is not None else np.ones(N))
+
+    # --- Bunkers ID storm motion (0-6 km mean wind ± 7.5 m/s across the
+    # 0-6 km shear vector; deviation sign flips in the SH) --------------
+    z_sfc = Zm[k_low, cols]
+    u_sfc, v_sfc = U[k_low, cols], V[k_low, cols]
+    u6, v6 = _interp_uv_at_z(z_sfc + 6000.0, Zm, U, V)
+    um, vm = _layer_mean_wind(Zm, U, V, z_sfc, z_sfc + 6000.0)
+    su, sv = u6 - u_sfc, v6 - v_sfc
+    smag = np.maximum(np.hypot(su, sv), 1e-6)
+    du, dv = 7.5 * hemi * sv / smag, -7.5 * hemi * su / smag
+    rm_u, rm_v = um + du, vm + dv
+    lm_u, lm_v = um - du, vm - dv
+
+    # --- Helicity ------------------------------------------------------
+    srh1 = _srh_layer(Zm, U, V, z_sfc, z_sfc + 1000.0, rm_u, rm_v)
+    esrh = _srh_layer(Zm, U, V, s['eff_base_z'], s['eff_top_z'], rm_u, rm_v)
+    esrh_lm = _srh_layer(Zm, U, V, s['eff_base_z'], s['eff_top_z'], lm_u, lm_v)
+
+    # --- Effective bulk shear (base -> 50% of MU-parcel EL depth) -------
+    good = (np.isfinite(s['eff_base_z']) & np.isfinite(s['mu_el_z'])
+            & (s['mu_el_z'] > s['eff_base_z'] + 500.0))
+    zb = np.where(good, s['eff_base_z'], np.nan)
+    zt = np.where(good, s['eff_base_z'] + 0.5 * (s['mu_el_z'] - s['eff_base_z']), np.nan)
+    ub, vb = _interp_uv_at_z(zb, Zm, U, V)
+    ut, vt = _interp_uv_at_z(zt, Zm, U, V)
+    ebwd = np.where(good, np.hypot(ut - ub, vt - vb), 0.0)
+
+    # --- SB / ML parcels (CAPE, CIN, LCL height AGL) --------------------
+    T0 = T[k_low, cols]; r0 = r[k_low, cols]; p0 = P[k_low, cols]
+    z0 = np.where(np.isfinite(z_sfc), z_sfc, 0.0)
+    sbcape, _sbcin, _n, _l, _e = _ascent_profile(T0, r0, p0, z0, P, T, Tv_env, Zm)
+    sblcl = np.maximum(T0 - _tlcl_K(T0, _dewpoint_from_r_K(p0, r0, T_cap=T0)),
+                       0.0) * (_CP_D / G)
+    in_ml = above & (P >= ps[None, :] - 10000.0)
+    theta_all = T * (100000.0 / P) ** 0.2854
+    nml = np.maximum(in_ml.sum(axis=0), 1)
+    th_ml = np.where(in_ml, theta_all, 0.0).sum(axis=0) / nml
+    r_ml = np.where(in_ml, r, 0.0).sum(axis=0) / nml
+    T0m = th_ml * (ps / 100000.0) ** 0.2854
+    mlcape, mlcin, _n, _l, _e = _ascent_profile(T0m, r_ml, ps.copy(), z0,
+                                                P, T, Tv_env, Zm)
+    mllcl = np.maximum(T0m - _tlcl_K(T0m, _dewpoint_from_r_K(ps, r_ml, T_cap=T0m)),
+                       0.0) * (_CP_D / G)
+
+    # --- SPC term clipping + products -----------------------------------
+    mucape = np.nan_to_num(s['mucape'], nan=0.0)
+    mucin = np.nan_to_num(s['mucin'], nan=0.0)
+    esrh_rm_fav = np.maximum(hemi * np.nan_to_num(esrh, nan=0.0), 0.0)
+    esrh_lm_fav = np.maximum(-hemi * np.nan_to_num(esrh_lm, nan=0.0), 0.0)
+    srh1_fav = np.maximum(hemi * np.nan_to_num(srh1, nan=0.0), 0.0)
+    ebwd_scp = np.where(ebwd < 10.0, 0.0, np.clip(ebwd / 20.0, 0.0, 1.0))
+    ebwd_stp = np.where(ebwd < 12.5, 0.0, np.clip(ebwd / 20.0, 0.0, 1.5))
+    bwd6 = np.nan_to_num(np.hypot(su, sv), nan=0.0)
+    bwd6_t = np.where(bwd6 < 12.5, 0.0, np.clip(bwd6 / 20.0, 0.0, 1.5))
+    cin_w = np.where(mucin >= -40.0, 1.0, -40.0 / np.minimum(mucin, -1e-6))
+    scp_base = mucape / 1000.0 * ebwd_scp * cin_w
+    scp = scp_base * esrh_rm_fav / 50.0
+    scplm = scp_base * esrh_lm_fav / 50.0
+
+    lcl_t_ml = np.clip((2000.0 - mllcl) / 1000.0, 0.0, 1.0)
+    cin_t_ml = np.clip((200.0 + mlcin) / 150.0, 0.0, 1.0)
+    sfc_based = (s['k_base'] >= 0) & (s['k_base'] == k_low)
+    sigtor = np.where(sfc_based,
+                      mlcape / 1500.0 * lcl_t_ml * esrh_rm_fav / 150.0
+                      * ebwd_stp * cin_t_ml, 0.0)
+    lcl_t_sb = np.clip((2000.0 - sblcl) / 1000.0, 0.0, 1.0)
+    sigtorf = sbcape / 1500.0 * lcl_t_sb * srh1_fav / 150.0 * bwd6_t
+
+    out = {'scp': scp, 'scplm': scplm, 'sigtor': sigtor, 'sigtorf': sigtorf,
+           'rm_u': rm_u, 'rm_v': rm_v, 'lm_u': lm_u, 'lm_v': lm_v,
+           'srh1': srh1, 'esrh': esrh, 'ebwd': ebwd,
+           'sbcape': sbcape, 'sblcl_agl': sblcl,
+           'mlcape': mlcape, 'mlcin': mlcin, 'mllcl_agl': mllcl,
+           'mucape': mucape, 'mucin': mucin}
+    return {k: np.nan_to_num(v, nan=0.0).reshape(ny, nx)
+            if k in ('scp', 'scplm', 'sigtor', 'sigtorf')
+            else v.reshape(ny, nx) for k, v in out.items()}
+
+
+RAP_CATALOG = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml'
+GFS_CATALOG = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+
+
+def _maybe_normalize_lons(lon, lat, fields, extent):
+    """GFS-style regular grids serve 0-360 longitudes; wrap/sort them for
+    negative-convention extents (same rules as fetch_gfs_pwat). Curvilinear
+    grids (RAP Lambert) are left untouched — sorting columns would scramble
+    them; their lon values are already -180..180."""
+    regular = np.allclose(lon[0, :], lon[-1, :], atol=1e-3)
+    if not regular:
+        return lon, lat, fields
+    if extent[0] < 0:
+        lon = np.where(lon > 180, lon - 360, lon)
+        if not np.all(np.diff(lon[0, :]) > 0):
+            order = np.argsort(lon[0, :])
+            lon = lon[:, order]
+            lat = lat[:, order]
+            fields = [f[..., order] if f is not None else None for f in fields]
+    return lon, lat, fields
+
+
+def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
+    """Model-native CAPE/CIN grids: surface (SB) + every pressure-difference
+    layer the feed carries (RAP: 255-0 mb only; GFS: 90/180/255-0 mb).
+    Returns {'lon','lat','sbcape','sbcin', 'layers': {depth_pa: (cape, cin)}}
+    or None. valid_dt -> forecast step off the latest run (GFS adapters)."""
+    logging.info("Fetching model CAPE/CIN layers"
+                 + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else "") + "...")
+    try:
+        import re as _re
+        if valid_dt is None and ANALYSIS_DT is not None:
+            valid_dt = ANALYSIS_DT   # --past archive hour via the Best series
+            ncss = _tds_subset(catalog)
+            ds_name = ''
+        else:
+            ds0 = TDSCatalog(catalog).datasets[0]
+            ncss = ds0.subset()
+            ds_name = ds0.name
+        q = ncss.query()
+        q.lonlat_box(north=extent[3] + 1, south=extent[2] - 1,
+                     east=extent[1] + 1, west=extent[0] - 1)
+        q.accept('netcdf4')
+        q.add_lonlat(True)
+        q.variables('Convective_available_potential_energy_surface',
+                    'Convective_available_potential_energy_pressure_difference_layer',
+                    'Convective_inhibition_surface',
+                    'Convective_inhibition_pressure_difference_layer')
+        if valid_dt is not None:
+            q.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+        else:
+            m = _re.search(r'(\d{8})_(\d{4})', ds_name)
+            if m:
+                q.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        data = ncss.get_data(q)
+
+        def grab(name):
+            if name not in data.variables:
+                return None
+            v = np.ma.filled(data.variables[name][:], np.nan).squeeze()
+            return v
+
+        lat = grab('lat') if 'lat' in data.variables else grab('latitude')
+        lon = grab('lon') if 'lon' in data.variables else grab('longitude')
+        sb = grab('Convective_available_potential_energy_surface')
+        sbcin = grab('Convective_inhibition_surface')
+        if lat.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+
+        layers = {}
+        lv = 'Convective_available_potential_energy_pressure_difference_layer'
+        cv = 'Convective_inhibition_pressure_difference_layer'
+        if lv in data.variables:
+            var = data.variables[lv]
+            cvar = data.variables.get(cv)
+            layer_dim = next((d for d in var.dimensions if 'layer' in d.lower()), None)
+            coord = data.variables[layer_dim] if layer_dim else None
+            raw = np.ma.filled(var[:], np.nan)
+            craw = np.ma.filled(cvar[:], np.nan) if cvar is not None else None
+            while raw.ndim > 3:                    # drop time
+                raw = raw[0]
+                craw = craw[0] if craw is not None else None
+            if raw.ndim == 2:                      # single layer squeezed
+                raw = raw[None]
+                craw = craw[None] if craw is not None else None
+            depths = []
+            if coord is not None:
+                b = getattr(coord, 'bounds', None)
+                if b and b in data.variables:
+                    bb = np.ma.filled(data.variables[b][:], np.nan)
+                    depths = [int(abs(bb[i, 0] - bb[i, 1])) for i in range(bb.shape[0])]
+                else:                              # midpoint -> depth = 2x
+                    depths = [int(2 * v) for v in np.atleast_1d(coord[:])]
+            for i, d in enumerate(depths[:raw.shape[0]]):
+                layers[d] = (raw[i], craw[i] if craw is not None else None)
+
+        fields = [sb, sbcin] + [g for pair in layers.values() for g in pair]
+        lon, lat, fields = _maybe_normalize_lons(lon, lat, fields, extent)
+        sb, sbcin = fields[0], fields[1]
+        it = iter(fields[2:])
+        layers = {d: (next(it), next(it)) for d in layers}
+        return {'lon': lon, 'lat': lat, 'sbcape': sb, 'sbcin': sbcin,
+                'layers': layers}
+    except Exception as e:
+        logging.error(f"CAPE layer fetch failed: {e}")
+        return None
+
+
+def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
+                        want_thermo=True, want_winds=False):
+    """Isobaric profiles + surface pressure for the parcel/shear engines, on
+    a strided grid (13-km RAP / 0.25° GFS is overkill for these displays;
+    stride=2 halves each dimension). want_thermo pulls T/RH (parcel engine),
+    want_winds pulls u/v (shear engine) — kept separate because HRRR's
+    NOAAPort feed has no isobaric RH, so the shear-only fetch must be able
+    to skip thermo. Level sets can differ per variable (feeds vary), so
+    they're intersected. Returns dict(p, T, RH, Z, U, V, psfc, lon, lat);
+    unrequested stacks come back None."""
+    logging.info("Fetching isobaric profile stack ("
+                 + ("T/RH/" if want_thermo else "") + ("u/v/" if want_winds else "")
+                 + "Z + psfc)"
+                 + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else "") + "...")
+    try:
+        import re as _re
+        if valid_dt is None and ANALYSIS_DT is not None:
+            valid_dt = ANALYSIS_DT   # --past archive hour via the Best series
+            ncss = _tds_subset(catalog)
+            ds_name = ''
+        else:
+            ds0 = TDSCatalog(catalog).datasets[0]
+            ncss = ds0.subset()
+            ds_name = ds0.name
+        q = ncss.query()
+        q.lonlat_box(north=extent[3] + 1, south=extent[2] - 1,
+                     east=extent[1] + 1, west=extent[0] - 1)
+        q.accept('netcdf4')
+        q.add_lonlat(True)
+        want = {'Z': 'Geopotential_height_isobaric'}
+        if want_thermo:
+            want['T'] = 'Temperature_isobaric'
+            want['RH'] = 'Relative_humidity_isobaric'
+        if want_winds:
+            want['U'] = 'u-component_of_wind_isobaric'
+            want['V'] = 'v-component_of_wind_isobaric'
+        q.variables('Pressure_surface', *want.values())
+        if stride and stride > 1:
+            q.add_query_parameter(horizStride=int(stride))
+        if valid_dt is not None:
+            q.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+        else:
+            m = _re.search(r'(\d{8})_(\d{4})', ds_name)
+            if m:
+                q.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        data = ncss.get_data(q)
+
+        def coord_of(vname):
+            v = data.variables[vname]
+            iso = next(d for d in v.dimensions if 'isobaric' in d.lower())
+            return np.atleast_1d(np.ma.filled(data.variables[iso][:], np.nan)), v
+
+        # Pa vs hPa guard
+        def to_pa(p):
+            return p * 100.0 if np.nanmax(p) < 2000 else p
+
+        coords = {k: coord_of(v) for k, v in want.items()}
+        plevs = {k: to_pa(pv) for k, (pv, _v) in coords.items()}
+        common = None
+        for pv in plevs.values():
+            s = set(np.round(pv, 0))
+            common = s if common is None else common & s
+        common = sorted(common, reverse=True)
+        common = [c for c in common if c >= 10000.0]      # troposphere only
+
+        def stack(k):
+            pv, v = coords[k]
+            idx = [int(np.argmin(np.abs(plevs[k] - c))) for c in common]
+            a = np.ma.filled(v[:], np.nan).squeeze()
+            if a.ndim == 4:
+                a = a[0]
+            return a[idx]
+
+        stacks = {k: stack(k) for k in want}
+        psfc = np.ma.filled(data.variables['Pressure_surface'][:], np.nan).squeeze()
+        lat = np.ma.filled(data.variables['lat' if 'lat' in data.variables
+                                          else 'latitude'][:], np.nan).squeeze()
+        lon = np.ma.filled(data.variables['lon' if 'lon' in data.variables
+                                          else 'longitude'][:], np.nan).squeeze()
+        if lat.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        keys = list(stacks)
+        fields = [stacks[k] for k in keys] + [psfc]
+        lon, lat, fields = _maybe_normalize_lons(lon, lat, fields, extent)
+        stacks = dict(zip(keys, fields[:-1]))
+        return {'p': np.asarray(common, dtype='float64'),
+                'T': stacks.get('T'), 'RH': stacks.get('RH'),
+                'Z': stacks['Z'], 'U': stacks.get('U'), 'V': stacks.get('V'),
+                'psfc': fields[-1], 'lon': lon, 'lat': lat}
+    except Exception as e:
+        logging.error(f"Profile stack fetch failed: {e}")
+        return None
+
+
+# --- CAPE chart styling / renderer ----------------------------------
+def get_cape_cmap():
+    """SPC-mesoanalysis-flavored CAPE ramp: pale green -> green -> yellow ->
+    orange -> red -> magenta -> violet."""
+    anchors = [
+        (0.00, '#d9f0d3'), (0.12, '#8fd08f'), (0.28, '#38a800'),
+        (0.42, '#ffff73'), (0.55, '#ffaa00'), (0.68, '#ff2a00'),
+        (0.82, '#d4009f'), (1.00, '#7a0fbf'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_cape', anchors, N=256)
+
+
+CAPE_KINDS = {
+    'sbcape': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500, 3000,
+                           4000, 5000, 6000, 7000],
+                   label='SBCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+    'mlcape': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500, 3000,
+                           4000, 5000],
+                   label='MLCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+    'mucape': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500, 3000,
+                           4000, 5000, 6000, 7000],
+                   label='MUCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+    'ncape':  dict(levels=[0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40],
+                   label='NCAPE (J/kg/m)', mask=0.05, fmt='%.2f'),
+    'dcape':  dict(levels=[200, 400, 600, 800, 1000, 1200, 1400, 1600, 2000],
+                   label='DCAPE (J/kg)', mask=200.0, fmt='%.0f'),
+    # 0-3 km AGL mixed-layer CAPE ("3CAPE") — low-level buoyancy; values are
+    # an order smaller than full-column CAPE, so its own finer ramp.
+    'cape3':  dict(levels=[25, 50, 100, 150, 200, 250, 300, 400, 500],
+                   label='0-3 km MLCAPE (J/kg)', mask=25.0, fmt='%.0f'),
+    # Supercell/tornado composites ride the same renderer (masked fill on
+    # the SPC-ish ramp); computed by compute_composites.
+    'scp':     dict(levels=[0.5, 1, 2, 4, 6, 8, 12, 16, 20],
+                    label='Right-Moving Supercell Composite (SCP)',
+                    mask=0.5, fmt='%.1f'),
+    'scplm':   dict(levels=[0.5, 1, 2, 4, 6, 8, 12, 16, 20],
+                    label='Left-Moving Supercell Composite (SCP)',
+                    mask=0.5, fmt='%.1f'),
+    'sigtor':  dict(levels=[0.25, 0.5, 1, 2, 3, 4, 6, 8, 10],
+                    label='Effective-Layer Significant Tornado (STP)',
+                    mask=0.25, fmt='%.2f'),
+    'sigtorf': dict(levels=[0.25, 0.5, 1, 2, 3, 4, 6, 8, 10],
+                    label='Fixed-Layer Significant Tornado (STP)',
+                    mask=0.25, fmt='%.2f'),
+    # CAPE + effective-shear combo charts (CAPE fill, EBWD barb overlay).
+    'mueshear': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500,
+                             3000, 4000, 5000, 6000, 7000],
+                     label='MUCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+    'mleshear': dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500,
+                             3000, 4000, 5000],
+                     label='MLCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+    'sbshear':  dict(levels=[100, 250, 500, 750, 1000, 1500, 2000, 2500,
+                             3000, 4000, 5000, 6000, 7000],
+                     label='SBCAPE (J/kg)', mask=100.0, fmt='%.0f'),
+}
+
+
+def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
+                      cin=None, src_line=None, smooth_sigma=1.0,
+                      barbs=None, barb_note=None):
+    """Shared CAPE-family renderer: masked fill on the FrostByte base map,
+    optional CIN overlay (dashed blue -25 / hatched <= -100 J/kg), optional
+    wind/shear barb overlay (barbs=(u_kt, v_kt), grid-aware thinning, with
+    a barb_note legend chip), max-value stamp, glass header + colorbar.
+    Frames to the module EXTENT (sectors and adapters come free)."""
+    if field is None:
+        logging.error(f"{kind} chart aborted: no field.")
+        return None
+    spec = CAPE_KINDS[kind]
+    fld = np.ma.filled(np.asarray(field, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        fld = _nan_gaussian(fld, smooth_sigma)
+    show = np.where(fld >= spec['mask'], fld, np.nan)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf = ax.contourf(grid_x, grid_y, show, levels=spec['levels'],
+                     cmap=get_cape_cmap(), transform=ccrs.PlateCarree(),
+                     extend='max', alpha=0.85, zorder=1.5)
+    cl = ax.contour(grid_x, grid_y, show, levels=spec['levels'][::2],
+                    colors='black', linewidths=0.6, alpha=0.5,
+                    transform=ccrs.PlateCarree(), zorder=2.0)
+
+    if cin is not None:
+        cin_f = _nan_gaussian(np.ma.filled(np.asarray(cin, dtype='float64'),
+                                           np.nan), smooth_sigma)
+        # hatch strong inhibition, dash the -25 rim
+        hf = ax.contourf(grid_x, grid_y, cin_f, levels=[-9999, -100, -25],
+                         colors='none', hatches=['xxx', '..'],
+                         transform=ccrs.PlateCarree(), zorder=2.1)
+        try:
+            hf.set_edgecolor('#1E90FF'); hf.set_linewidth(0.0)
+        except Exception:
+            for c in getattr(hf, 'collections', []):
+                c.set_edgecolor('#1E90FF'); c.set_linewidth(0.0)
+        ccin = ax.contour(grid_x, grid_y, cin_f, levels=[-100, -25],
+                          colors='#1E90FF', linewidths=1.2, linestyles='--',
+                          transform=ccrs.PlateCarree(), zorder=2.2)
+        ccin.set_path_effects([pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
+
+    if barbs is not None:
+        bu, bv = barbs
+        dxg = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
+        skip = max(2, int(round((EXTENT[1] - EXTENT[0]) / 20.0 / max(dxg, 1e-6))))
+        b = ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                     np.ma.masked_invalid(bu[::skip, ::skip]),
+                     np.ma.masked_invalid(bv[::skip, ::skip]),
+                     transform=ccrs.PlateCarree(), length=5.5, color='white',
+                     linewidth=0.7, zorder=2.5)
+        try:
+            b.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'),
+                                pe.Normal()])
+        except Exception:
+            pass
+        if barb_note:
+            ax.text(0.992, 0.012, barb_note, transform=ax.transAxes,
+                    fontsize=9, color='white', fontweight='bold', va='bottom',
+                    ha='right', zorder=10,
+                    path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                                  pe.Normal()],
+                    bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                              boxstyle='round,pad=0.3', alpha=0.85))
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    # max-value stamp (inside the frame)
+    inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+               (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+    vals = np.where(inframe, fld, np.nan)
+    if np.isfinite(vals).any():
+        vmax = float(np.nanmax(vals))
+        note = f"Max: {spec['fmt'] % vmax} {spec['label'].split('(')[1].rstrip(')')}"
+        if src_line:
+            note = f"{src_line}   |   {note}"
+        ax.text(0.008, 0.012, note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, spec['label'])
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def _closest_layer(layers, depth_pa):
+    """Pick the layer whose depth is nearest depth_pa; None if empty."""
+    if not layers:
+        return None, None
+    d = min(layers, key=lambda k: abs(k - depth_pa))
+    return d, layers[d]
+
+
+def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
+                      file_tag=None, model_label='RAP Analysis'):
+    """One entry point for all five CAPE products, reused verbatim by the
+    GFS adapters (catalog/valid_dt/model_label swapped). SB/MU ride the
+    model's own fields; ML/NCAPE/DCAPE come from compute_parcel_fields."""
+    valid = valid_dt or analysis_stamp()
+    if kind in ('sbcape', 'mucape', 'mlcape'):
+        data = fetch_cape_layers(EXTENT, catalog=catalog, valid_dt=valid_dt)
+        if kind in ('sbcape', 'mucape') and not data:
+            return None
+        if kind == 'sbcape':
+            fld, cin = data['sbcape'], data['sbcin']
+            src = f"{model_label.split(' ')[0]} surface-based parcel"
+        elif kind == 'mucape':
+            d, pair = _closest_layer(data['layers'], 25500.0)
+            if pair is None:
+                logging.error("No layer CAPE on this feed for MUCAPE.")
+                return None
+            fld, cin = pair
+            src = (f"{model_label.split(' ')[0]} {int(d/100)}-0 mb layer "
+                   f"(most-unstable parcel)")
+        else:
+            # MLCAPE: use the model's own shallow mixed-layer field when the
+            # feed carries one (GFS: 90-0 mb); RAP's NOAAPort feed has only
+            # 255-0, so fall through to the computed 100-hPa ML parcel.
+            d, pair = _closest_layer(data['layers'] if data else {}, 9000.0)
+            if pair is not None and d <= 12000:
+                fld, cin = pair
+                src = f"{model_label.split(' ')[0]} {int(d/100)}-0 mb mixed layer"
+            else:
+                data = None     # -> computed path below
+        if data is not None:
+            # NOTE: draw_glass_map_header applies sector_title() itself.
+            return render_cape_chart(data['lon'], data['lat'], fld, kind, valid,
+                                     title, file_tag, cin=cin, src_line=src)
+    # computed products
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt)
+    if not prof:
+        return None
+    out = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
+                                prof['Z'], prof['psfc'])
+    src = {'mlcape': 'Computed: 100-hPa mixed-layer parcel · virtual-T corrected',
+           'ncape': 'Computed: MU CAPE / (EL−LFC depth)',
+           'dcape': 'Computed: min θe 700-500 hPa · pseudoadiabatic descent',
+           'cape3': 'Computed: 100-hPa ML parcel · positive area 0-3 km AGL'}[kind]
+    cin = out['mlcin'] if kind == 'mlcape' else None
+    return render_cape_chart(prof['lon'], prof['lat'], out[kind], kind, valid,
+                             title, file_tag, cin=cin, src_line=src)
+
+
+# --- TROPOSPHERIC DUCTING (VHF/UHF radio propagation) ---------------
+def get_tropo_cmap():
+    """Refraction ramp: steel/teal through the superrefraction greens and
+    yellows into hot trapping reds/magenta — reads differently from both
+    the CAPE and shear ramps so the radio product stands on its own."""
+    anchors = [
+        (0.00, '#3d5a80'), (0.14, '#2e8ba8'), (0.28, '#27a884'),
+        (0.42, '#7ec850'), (0.55, '#ffff73'), (0.68, '#ffaa00'),
+        (0.82, '#ff2a00'), (1.00, '#d4009f'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_tropo', anchors, N=256)
+
+
+# Refractivity-lapse bands (DI = -dN/dz, N-units/km). Standard atmosphere
+# sits near 40; 79+ is superrefraction, 157+ traps (duct). Bean & Dutton
+# (1966) thresholds — the same ladder Hepburn-style tropo charts bin on.
+TROPO_SPEC = dict(levels=[55, 70, 79, 100, 120, 140, 157, 200, 260, 330, 420],
+                  label='Refractivity Lapse  −dN/dz (N-units/km)',
+                  mask=55.0, fmt='%.0f', duct=157.0)
+
+
+def compute_ducting_index(p, T, RH, Z, psfc, depth_pa=20000.0):
+    """Max refractivity lapse (-dN/dz, N-units/km) across the boundary-layer
+    isobaric layers: N = 77.6 P/T + 3.73e5 e/T^2 (P, e in hPa; T in K;
+    Bean & Dutton 1966). A layer counts when its bottom level is above
+    ground (P <= psfc + 100, the parcel-engine convention) and within
+    depth_pa (~2 km) of the surface, so terrain columns use their own
+    ladder instead of below-ground fiction. Columns with no qualifying
+    layer come back NaN."""
+    p = np.asarray(p, dtype='float64')
+    nlev = p.size
+    Tc = T - 273.15
+    es = 6.112 * np.exp(17.67 * Tc / (Tc + 243.5))     # Bolton, hPa
+    e = es * np.clip(RH, 0.0, 100.0) / 100.0
+    p3 = p[:, None, None] / 100.0                      # hPa
+    N = 77.6 * p3 / T + 3.73e5 * e / T ** 2
+    di = np.full(psfc.shape, np.nan)
+    for k in range(nlev - 1):                          # k: lower level (p desc)
+        above = p[k] <= psfc + 100.0
+        shallow = p[k] >= psfc - depth_pa
+        dz = (Z[k + 1] - Z[k]) / 1000.0                # km
+        with np.errstate(invalid='ignore', divide='ignore'):
+            lapse = np.where(dz > 0.05, -(N[k + 1] - N[k]) / dz, np.nan)
+        lapse = np.where(above & shallow, lapse, np.nan)
+        di = np.fmax(di, lapse)
+    return di
+
+
+def render_tropo_chart(grid_x, grid_y, field, valid_date, title, file_tag,
+                       src_line=None, smooth_sigma=1.0):
+    """Ducting-index renderer on the FrostByte base map: masked fill,
+    emphasized dashed trapping contour at -157 N/km, max-value stamp,
+    glass header + colorbar. Frames to the module EXTENT (sectors and
+    adapters come free)."""
+    if field is None:
+        logging.error("tropo chart aborted: no field.")
+        return None
+    spec = TROPO_SPEC
+    fld = np.ma.filled(np.asarray(field, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        fld = _nan_gaussian(fld, smooth_sigma)
+    show = np.where(fld >= spec['mask'], fld, np.nan)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf = ax.contourf(grid_x, grid_y, show, levels=spec['levels'],
+                     cmap=get_tropo_cmap(), transform=ccrs.PlateCarree(),
+                     extend='max', alpha=0.85, zorder=1.5)
+    ax.contour(grid_x, grid_y, show, levels=spec['levels'][::2],
+               colors='black', linewidths=0.6, alpha=0.5,
+               transform=ccrs.PlateCarree(), zorder=2.0)
+    # trapping threshold: anything inside this rim bends harder than Earth
+    # curvature — a duct
+    cd = ax.contour(grid_x, grid_y, show, levels=[spec['duct']],
+                    colors='#FF40FF', linewidths=1.6, linestyles='--',
+                    transform=ccrs.PlateCarree(), zorder=2.2)
+    cd.set_path_effects([pe.Stroke(linewidth=2.8, foreground='black'),
+                         pe.Normal()])
+    ax.text(0.992, 0.012, 'magenta dash: trapping (duct) ≥157 N/km',
+            transform=ax.transAxes, fontsize=9, color='white',
+            fontweight='bold', va='bottom', ha='right', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                          pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.3', alpha=0.85))
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+               (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+    vals = np.where(inframe, fld, np.nan)
+    if np.isfinite(vals).any():
+        vmax = float(np.nanmax(vals))
+        note = f"Max: {spec['fmt'] % vmax} N-units/km"
+        if src_line:
+            note = f"{src_line}   |   {note}"
+        ax.text(0.008, 0.012, note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, spec['label'])
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def generate_tropo_map(kind='tropo', catalog=RAP_CATALOG, valid_dt=None,
+                       title=None, file_tag=None, model_label='RAP Analysis'):
+    """Tropospheric ducting index off the isobaric T/RH/Z stack, reused by
+    the forecast engine and GFS adapters (catalog/valid_dt/model_label
+    swapped). HRRR's NOAAPort feed has no isobaric RH — fails cleanly
+    there, same as the parcel products."""
+    valid = valid_dt or analysis_stamp()
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride, want_thermo=True,
+                               want_winds=False)
+    if not prof:
+        return None
+    di = compute_ducting_index(prof['p'], prof['T'], prof['RH'],
+                               prof['Z'], prof['psfc'])
+    src = (f"Computed: max −dN/dz, sfc→~2 km AGL "
+           f"({model_label.split(' ')[0]} isobaric T/RH/Z)")
+    return render_tropo_chart(prof['lon'], prof['lat'], di, valid,
+                              title, file_tag, src_line=src)
+
+
+# --- BULK SHEAR chart styling / renderer ----------------------------
+def get_shear_cmap():
+    """Kinematics ramp for bulk shear: pale steel -> blue -> teal -> green
+    -> yellow -> orange -> red -> magenta (distinct from the CAPE ramp so
+    the two families read differently at a glance)."""
+    anchors = [
+        (0.00, '#d3e3f4'), (0.14, '#8ab6e4'), (0.28, '#3f7fcf'),
+        (0.42, '#2aa198'), (0.55, '#5fc84d'), (0.68, '#ffe066'),
+        (0.80, '#ff9a00'), (0.91, '#ff2a00'), (1.00, '#c800c8'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_shear', anchors, N=256)
+
+
+SHEAR_KINDS = {
+    'eshear': dict(depth=None,
+                   levels=[20, 25, 30, 35, 40, 45, 50, 60, 70, 80],
+                   label='Effective Bulk Shear (kt)', mask=20.0, fmt='%.0f'),
+    'shear1': dict(depth=1000.0,
+                   levels=[10, 15, 20, 25, 30, 35, 40, 45, 50, 60],
+                   label='Sfc-1 km Bulk Shear (kt)', mask=10.0, fmt='%.0f'),
+    'shear3': dict(depth=3000.0,
+                   levels=[15, 20, 25, 30, 35, 40, 45, 50, 60, 70],
+                   label='Sfc-3 km Bulk Shear (kt)', mask=15.0, fmt='%.0f'),
+    'shear6': dict(depth=6000.0,
+                   levels=[20, 25, 30, 35, 40, 45, 50, 60, 70, 80],
+                   label='Sfc-6 km Bulk Shear (kt)', mask=20.0, fmt='%.0f'),
+    'shear8': dict(depth=8000.0,
+                   levels=[25, 30, 35, 40, 45, 50, 60, 70, 80, 90],
+                   label='Sfc-8 km Bulk Shear (kt)', mask=25.0, fmt='%.0f'),
+}
+
+
+def render_shear_chart(grid_x, grid_y, mag_kt, kind, valid_date, title,
+                       file_tag, du_kt=None, dv_kt=None, src_line=None,
+                       smooth_sigma=1.0):
+    """Shared bulk-shear renderer: masked magnitude fill + shear-vector
+    barbs on the FrostByte base map, max-value stamp, glass header +
+    colorbar. Frames to the module EXTENT (sectors and the forecast charts
+    come free) and saves via save_map_buf."""
+    if mag_kt is None:
+        logging.error(f"{kind} chart aborted: no field.")
+        return None
+    spec = SHEAR_KINDS[kind]
+    fld = np.ma.filled(np.asarray(mag_kt, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        fld = _nan_gaussian(fld, smooth_sigma)
+    show = np.where(fld >= spec['mask'], fld, np.nan)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf = ax.contourf(grid_x, grid_y, show, levels=spec['levels'],
+                     cmap=get_shear_cmap(), transform=ccrs.PlateCarree(),
+                     extend='max', alpha=0.85, zorder=1.5)
+    ax.contour(grid_x, grid_y, show, levels=spec['levels'][::2],
+               colors='black', linewidths=0.6, alpha=0.5,
+               transform=ccrs.PlateCarree(), zorder=2.0)
+
+    if du_kt is not None and dv_kt is not None:
+        # Grid-aware thinning (unlike sector_barb_skip, which assumes the
+        # fixed blend-grid res): the shear stack rides each model's native
+        # strided grid (RAP ~0.3°, GFS 0.5°), so aim for ~20 barbs across
+        # the frame whatever the spacing.
+        dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
+        skip = max(1, int(round((EXTENT[1] - EXTENT[0]) / 20.0 / max(dx, 1e-6))))
+        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                 np.ma.masked_invalid(du_kt[::skip, ::skip]),
+                 np.ma.masked_invalid(dv_kt[::skip, ::skip]),
+                 transform=ccrs.PlateCarree(), length=5.5, color='black',
+                 linewidth=0.6, zorder=2.5)
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    # max-value stamp (inside the frame)
+    inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+               (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+    vals = np.where(inframe, fld, np.nan)
+    if np.isfinite(vals).any():
+        vmax = float(np.nanmax(vals))
+        note = f"Max: {spec['fmt'] % vmax} {spec['label'].split('(')[1].rstrip(')')}"
+        if src_line:
+            note = f"{src_line}   |   {note}"
+        ax.text(0.008, 0.012, note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, spec['label'])
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def generate_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
+                       file_tag=None, model_label='RAP Analysis'):
+    """One entry point for the five bulk-shear products (sfc-1/3/6/8 km +
+    SPC effective shear), reused by the forecast charts (catalog/valid_dt/
+    model_label swapped). All come from the isobaric u/v/Z stack; effective
+    shear additionally runs the T/RH parcel scan, which HRRR's NOAAPort
+    feed can't supply (no isobaric RH) — it fails cleanly there."""
+    valid = valid_dt or analysis_stamp()
+    spec = SHEAR_KINDS[kind]
+    # Full-resolution grid on mesoscale sectors (same span test as
+    # blend_grid_res) — the stride-2 stack reads blocky at sector zooms.
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride,
+                               want_thermo=(kind == 'eshear'), want_winds=True)
+    if not prof:
+        return None
+    if kind == 'eshear':
+        du, dv, _eff = compute_effective_shear(prof['p'], prof['T'], prof['RH'],
+                                               prof['Z'], prof['psfc'],
+                                               prof['U'], prof['V'])
+        src = 'Computed: eff. inflow base (CAPE≥100, CIN≥-250) → 50% of MU-parcel EL'
+    else:
+        d = spec['depth']
+        du, dv = compute_bulk_shear(prof['p'], prof['U'], prof['V'], prof['Z'],
+                                    prof['psfc'], [d])[d]
+        src = (f"Computed: lowest model level → +{d / 1000:g} km AGL "
+               f"({model_label.split(' ')[0]} isobaric winds)")
+    mag = np.hypot(du, dv) * MS_TO_KT
+    return render_shear_chart(prof['lon'], prof['lat'], mag, kind, valid,
+                              title, file_tag, du * MS_TO_KT, dv * MS_TO_KT,
+                              src_line=src)
+
+
+# --- MOST-UNSTABLE LIFTED INDEX chart -------------------------------
+def get_li_cmap():
+    """Instability ramp for negative LI: pale yellow at 0 deepening through
+    orange and red to violet at the most unstable values."""
+    anchors = [
+        (0.00, '#7a0fbf'), (0.20, '#d4009f'), (0.45, '#ff2a00'),
+        (0.70, '#ffaa00'), (0.88, '#ffe066'), (1.00, '#fdf5b0'),
+    ]
+    return LinearSegmentedColormap.from_list('frostbyte_li', anchors, N=256)
+
+
+LI_LEVELS = [-14, -12, -10, -8, -6, -4, -2, 0]
+LI_BARB_850 = '#3FD9FF'      # cyan 850 mb barbs
+LI_BARB_500 = '#FFFFFF'      # white 500 mb barbs
+
+
+def render_muli_chart(grid_x, grid_y, li, valid_date, title, file_tag,
+                      u850=None, v850=None, u500=None, v500=None,
+                      src_line=None, smooth_sigma=1.0):
+    """MU Lifted Index renderer: unstable (LI <= 0) fill + interleaved
+    850 mb (cyan) / 500 mb (white) wind barbs on the FrostByte base map.
+    Frames to the module EXTENT (sectors come free)."""
+    if li is None:
+        logging.error("muli chart aborted: no field.")
+        return None
+    fld = np.ma.filled(np.asarray(li, dtype='float64'), np.nan)
+    if smooth_sigma and smooth_sigma > 0:
+        fld = _nan_gaussian(fld, smooth_sigma)
+    show = np.where(fld <= 0.0, fld, np.nan)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    _draw_geo_features(ax)
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+    _tray = add_map_glass_tray(fig, ax)
+
+    cf = ax.contourf(grid_x, grid_y, show, levels=LI_LEVELS,
+                     cmap=get_li_cmap(), transform=ccrs.PlateCarree(),
+                     extend='min', alpha=0.85, zorder=1.5)
+    ax.contour(grid_x, grid_y, show, levels=LI_LEVELS[::2],
+               colors='black', linewidths=0.6, alpha=0.5,
+               transform=ccrs.PlateCarree(), zorder=2.0)
+
+    # Interleaved dual-level barbs (grid-aware thinning, same rule as the
+    # shear renderer); the 500 mb set rides the half-skip offset so the two
+    # levels never overplot at a point.
+    dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
+    skip = max(2, int(round((EXTENT[1] - EXTENT[0]) / 20.0 / max(dx, 1e-6))))
+    off = skip // 2
+    for uu, vv, o, color in ((u850, v850, 0, LI_BARB_850),
+                             (u500, v500, off, LI_BARB_500)):
+        if uu is None or vv is None:
+            continue
+        b = ax.barbs(grid_x[o::skip, o::skip], grid_y[o::skip, o::skip],
+                     np.ma.masked_invalid(uu[o::skip, o::skip]),
+                     np.ma.masked_invalid(vv[o::skip, o::skip]),
+                     transform=ccrs.PlateCarree(), length=5.5, color=color,
+                     linewidth=0.7, zorder=2.5)
+        try:
+            b.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'),
+                                pe.Normal()])
+        except Exception:
+            pass
+
+    reset_label_anchors()
+    draw_major_cities(ax)
+
+    # min-value stamp (most unstable inside the frame) + barb color key
+    inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+               (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+    vals = np.where(inframe, fld, np.nan)
+    if np.isfinite(vals).any():
+        note = f"Min LI: {np.nanmin(vals):.0f} °C"
+        if src_line:
+            note = f"{src_line}   |   {note}"
+        ax.text(0.008, 0.012, note, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+    for i, (txt, color) in enumerate((("500 mb wind", LI_BARB_500),
+                                      ("850 mb wind", LI_BARB_850))):
+        ax.text(0.992, 0.012 + i * 0.034, txt, transform=ax.transAxes,
+                fontsize=9, color=color, fontweight='bold', va='bottom',
+                ha='right', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.3', alpha=0.85))
+
+    draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
+                          x0=0.08, width=0.86, tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    add_clean_colorbar(fig, ax, cf, 'Most-Unstable Lifted Index (°C)')
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{file_tag}_{valid_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    save_map_buf(buf, out_path)
+    return out_path
+
+
+def generate_muli_map(catalog=RAP_CATALOG, valid_dt=None, title=None,
+                      file_tag=None, model_label='RAP Analysis'):
+    """Most-unstable Lifted Index + 850/500 mb winds, all from one
+    isobaric-stack fetch. Same signature family as generate_cape_map /
+    generate_shear_map, so forecast charts or the GFS adapters could reuse
+    it with a catalog swap if ever wanted (needs isobaric T+RH -> not
+    HRRR's NOAAPort feed)."""
+    valid = valid_dt or analysis_stamp()
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride, want_thermo=True, want_winds=True)
+    if not prof:
+        return None
+    li = compute_mu_li(prof['p'], prof['T'], prof['RH'], prof['psfc'])
+    p = prof['p']
+    k850 = int(np.argmin(np.abs(p - 85000.0)))
+    k500 = int(np.argmin(np.abs(p - 50000.0)))
+    # 850 winds are extrapolated fiction under high terrain; blank the barbs
+    # where the surface sits above ~870 hPa.
+    grounded = prof['psfc'] >= 87000.0
+    u850 = np.where(grounded, prof['U'][k850], np.nan) * MS_TO_KT
+    v850 = np.where(grounded, prof['V'][k850], np.nan) * MS_TO_KT
+    u500 = prof['U'][k500] * MS_TO_KT
+    v500 = prof['V'][k500] * MS_TO_KT
+    src = (f"Computed: max-θe parcel in lowest 300 hPa lifted to 500 hPa "
+           f"({model_label.split(' ')[0]} profiles)")
+    return render_muli_chart(prof['lon'], prof['lat'], li, valid, title,
+                             file_tag, u850, v850, u500, v500, src_line=src)
+
+
+COMP_SRC_LINES = {
+    'scp': 'Computed: MUCAPE/1000 · ESRH/50 · EBWD · −40/MUCIN — Bunkers right-mover',
+    'scplm': 'Computed: MUCAPE/1000 · ESRH/50 · EBWD · −40/MUCIN — Bunkers left-mover',
+    'sigtor': 'Computed: eff-layer STP — MLCAPE/1500 · LCL · ESRH/150 · EBWD · CIN (Thompson 2012)',
+    'sigtorf': 'Computed: fixed STP — SBCAPE/1500 · LCL · 0-1 km SRH/150 · 0-6 km shear (Thompson 2003)',
+}
+
+
+def generate_composite_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
+                           file_tag=None, model_label='RAP Analysis'):
+    """Supercell Composite (RM/LM) and Significant Tornado (effective/fixed)
+    maps from one isobaric-stack fetch, rendered with the CAPE-family
+    styling. Same signature family as generate_cape_map, so the forecast
+    charts and GFS adapters reuse it with a catalog swap (needs isobaric
+    T+RH+winds — not HRRR's NOAAPort feed). Hemisphere-aware via lat."""
+    valid = valid_dt or analysis_stamp()
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride, want_thermo=True, want_winds=True)
+    if not prof:
+        return None
+    out = compute_composites(prof['p'], prof['T'], prof['RH'], prof['Z'],
+                             prof['psfc'], prof['U'], prof['V'],
+                             lat=prof['lat'])
+    return render_cape_chart(prof['lon'], prof['lat'], out[kind], kind, valid,
+                             title, file_tag, cin=None,
+                             src_line=COMP_SRC_LINES[kind])
+
+
+def generate_cape_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None,
+                            title=None, file_tag=None,
+                            model_label='RAP Analysis'):
+    """CAPE + bulk-shear combo charts: MUCAPE ('mueshear') or 100-hPa ML
+    CAPE ('mleshear') fill with effective-shear barbs (inflow base → 50%
+    of the MU-parcel EL depth; absent barbs = no effective layer), or the
+    fixed-layer pairing SBCAPE + sfc-6 km shear ('sbshear' — SB parcels
+    belong with fixed layers, hence no eff-shear variant). One isobaric-
+    stack fetch; same signature family as generate_cape_map, reusable by
+    the forecast charts and GFS adapters (needs isobaric T+RH+winds — not
+    HRRR's NOAAPort feed)."""
+    valid = valid_dt or analysis_stamp()
+    stride = 2 if (EXTENT[1] - EXTENT[0]) > 40 else 1
+    prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
+                               stride=stride, want_thermo=True, want_winds=True)
+    if not prof:
+        return None
+    s = _eff_layer_scan(prof['p'], prof['T'], prof['RH'], prof['Z'],
+                        prof['psfc'], scan=(kind != 'sbshear'))
+    ny, nx = s['shape']
+    _p, _ps, (U, V) = _sorted_stack(prof['p'], prof['psfc'],
+                                    prof['U'], prof['V'])
+    P, T, Zm = s['P'], s['T'], s['Zm']
+    cols, k_low = s['cols'], s['k_low']
+    z_sfc = Zm[k_low, cols]
+    z0 = np.where(np.isfinite(z_sfc), z_sfc, 0.0)
+    if kind == 'sbshear':
+        # fixed pairing: SB parcel CAPE + sfc-6 km bulk shear
+        ut, vt = _interp_uv_at_z(z_sfc + 6000.0, Zm, U, V)
+        du = ((ut - U[k_low, cols]) * MS_TO_KT).reshape(ny, nx)
+        dv = ((vt - V[k_low, cols]) * MS_TO_KT).reshape(ny, nx)
+        cape, _c, _n, _l, _e = _ascent_profile(T[k_low, cols], s['r'][k_low, cols],
+                                               P[k_low, cols], z0,
+                                               P, T, s['Tv_env'], Zm)
+        src = 'Computed: SB parcel CAPE fill · barbs = sfc → 6 km AGL bulk shear'
+        note = 'Sfc-6 km Shear (kt)'
+    else:
+        good = (np.isfinite(s['eff_base_z']) & np.isfinite(s['mu_el_z'])
+                & (s['mu_el_z'] > s['eff_base_z'] + 500.0))
+        zb = np.where(good, s['eff_base_z'], np.nan)
+        zt = np.where(good, s['eff_base_z'] + 0.5 * (s['mu_el_z'] - s['eff_base_z']), np.nan)
+        ub, vb = _interp_uv_at_z(zb, Zm, U, V)
+        ut, vt = _interp_uv_at_z(zt, Zm, U, V)
+        du = ((ut - ub) * MS_TO_KT).reshape(ny, nx)
+        dv = ((vt - vb) * MS_TO_KT).reshape(ny, nx)
+        note = 'Eff. Bulk Shear (kt)'
+        if kind == 'mleshear':
+            r, above, ps = s['r'], s['above'], s['ps']
+            in_ml = above & (P >= ps[None, :] - 10000.0)
+            theta_all = T * (100000.0 / P) ** 0.2854
+            nml = np.maximum(in_ml.sum(axis=0), 1)
+            th_ml = np.where(in_ml, theta_all, 0.0).sum(axis=0) / nml
+            r_ml = np.where(in_ml, r, 0.0).sum(axis=0) / nml
+            T0m = th_ml * (ps / 100000.0) ** 0.2854
+            cape, _c, _n, _l, _e = _ascent_profile(T0m, r_ml, ps.copy(), z0,
+                                                   P, T, s['Tv_env'], Zm)
+            src = 'Computed: 100-hPa ML CAPE fill · barbs = eff. inflow base → 50% MU-EL shear'
+        else:
+            cape = np.nan_to_num(s['mucape'], nan=0.0)
+            src = 'Computed: MUCAPE (max-θe parcel) fill · barbs = eff. inflow base → 50% MU-EL shear'
+    return render_cape_chart(prof['lon'], prof['lat'], cape.reshape(ny, nx),
+                             kind, valid, title, file_tag, cin=None,
+                             src_line=src, barbs=(du, dv), barb_note=note)
+
+
+# ====================================================================
+# --- NWS OUTLOOK CHARTS: SPC convective d1-3, WPC excessive rain
+#     (ERO) d1-3, SPC fire weather d1.  CONUS + --sector zooms.
+# ====================================================================
+# Sources (probed 2026-07-14):
+#  * SPC convective: the .lyr.geojson per day carries LABEL/LABEL2 AND the
+#    official fill/stroke hex per feature — colors ride the data.
+#  * WPC ERO: no geojson on wpc.ncep.noaa.gov; served from the NOAA IDP
+#    vector MapServer (hazards/wpc_precip_hazards, layers 0-2 = Day 1-3).
+#    Category = 'dn' 1-4; colors below are the service renderer's own.
+#  * SPC fire: the old day1firewx_cat.lyr.geojson is DEAD (404) — the
+#    fire_weather/SPC_firewx MapServer replaces it. Layer 1 = Day-1 wind/RH
+#    categorical (dn 5/8/10 = Elevated/Critical/Extreme), layer 2 = Day-1
+#    dry thunderstorm (dn 5/8 = Isolated/Scattered), drawn as a hatched
+#    overlay since it legitimately overlaps the wind/RH areas.
+_NOAA_VECTOR = 'https://mapservices.weather.noaa.gov/vector/rest/services'
+
+SPC_CONV_CATS = {   # LABEL -> (long label, fallback fill, rank)
+    'TSTM': ('General Thunderstorms', '#C1E9C1', 1),
+    'MRGL': ('Marginal (1/5)',        '#66A366', 2),
+    'SLGT': ('Slight (2/5)',          '#FFE066', 3),
+    'ENH':  ('Enhanced (3/5)',        '#FFA366', 4),
+    'MDT':  ('Moderate (4/5)',        '#E06666', 5),
+    'HIGH': ('High (5/5)',            '#EE99EE', 6),
+}
+WPC_ERO_CATS = {    # dn -> (label, fill, rank); the service renderer's colors
+    1: ('Marginal (≥5%)',  '#38A800', 1),
+    2: ('Slight (≥15%)',   '#FFFE00', 2),
+    3: ('Moderate (≥40%)', '#F50000', 3),
+    4: ('High (≥70%)',     '#FF69C5', 4),
+}
+SPC_FIRE_CATS = {   # dn -> (label, fill, rank); FrostByte GA-map convention
+    5:  ('Elevated', '#FFB90F', 1),
+    8:  ('Critical', '#FF0000', 2),
+    10: ('Extreme',  '#FF00FF', 3),
+}
+SPC_FIRE_DRYT = {   # dn -> (label, edge color) — hatched overlay, no fill cut
+    5: ('Iso Dry T-storm', '#A0522D'),
+    8: ('Sct Dry T-storm', '#CD853F'),
+}
+# SPC probabilistic hazard outlooks (day{N}otlk_{torn|hail|wind}.lyr.geojson
+# days 1-2; day3otlk_prob = combined any-severe). Probability contours carry
+# their own fill hex like the categorical product; the fallback ladders below
+# are SPC's standard colors. Hatched overlays, fire-chart style: CIG* tornado
+# conditional-intensity groups ride the main file, but SIGN (significant
+# severe) lives in COMPANION files — day{N}otlk_sig{torn|hail|wind|prob} —
+# whose no-area state is one empty-LABEL feature. GOTCHA (2026-07-18): the
+# sig files can run MONTHS stale (last touched 2026-03, around the CIG
+# product change), so their VALID must match the main product's VALID or
+# the overlay is dropped — a stale sig area once painted a phantom hatch
+# over Texas on a Minnesota severe day.
+SPC_PROB_HAZARDS = {   # kind -> (name, prob fallback fills, SIGN legend label)
+    'torn': ('Tornado', {0.02: '#79BA7A', 0.05: '#BD998A', 0.10: '#FFEB7F',
+                         0.15: '#FF7F7F', 0.30: '#FF7FFF', 0.45: '#B08FDF',
+                         0.60: '#7F7FFF'}, 'Sig Tornado (EF2+)'),
+    'hail': ('Hail', {0.05: '#C5A392', 0.15: '#FFEB7F', 0.30: '#FF7F7F',
+                      0.45: '#FF7FFF', 0.60: '#B08FDF'}, 'Sig Hail (≥2 in)'),
+    'wind': ('Wind', {0.05: '#C5A392', 0.15: '#FFEB7F', 0.30: '#FF7F7F',
+                      0.45: '#FF7FFF', 0.60: '#B08FDF'}, 'Sig Wind (≥65 kt)'),
+    'prob': ('Severe Weather', {0.05: '#C5A392', 0.15: '#FFEB7F',
+                                0.30: '#FF7F7F', 0.45: '#FF7FFF',
+                                0.60: '#B08FDF'}, 'Sig Severe (≥10%)'),
+}
+_OUTLOOK_HATCH = True   # --no-hatch / the GUI switch clears this: outlook
+                        # charts then skip every hatched overlay (SIGN, CIG,
+                        # fire dry-thunder, categorical sig-severe).
+_OUTLOOK_CITIES = True  # --no-cities clears this: the SPC-issued outlook
+                        # charts then skip the impacted-cities table under
+                        # the map.
+
+
+def _outlook_json(url):
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def _geojson_polys(geom):
+    """GeoJSON geometry dict -> list of valid shapely Polygons."""
+    if not geom:
+        return []
+    if geom.get('type') == 'Polygon':
+        rings_list = [geom['coordinates']]
+    elif geom.get('type') == 'MultiPolygon':
+        rings_list = geom['coordinates']
+    else:
+        return []
+    polys = []
+    for rings in rings_list:
+        try:
+            p = Polygon(rings[0], rings[1:])
+            if not p.is_valid:
+                p = p.buffer(0)
+            if not p.is_empty:
+                polys.append(p)
+        except Exception:
+            continue
+    return polys
+
+
+def _shapely_to_path(poly):
+    """Shapely Polygon (with holes) -> matplotlib Path."""
+    from matplotlib.path import Path as MplPath
+    verts, codes = [], []
+    for ring in [poly.exterior] + list(poly.interiors):
+        xy = np.asarray(ring.coords)
+        verts.extend(xy)
+        codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * (len(xy) - 2)
+                     + [MplPath.CLOSEPOLY])
+    return MplPath(verts, codes)
+
+
+def _extent_box():
+    """Shapely box of the ACTIVE map frame (module EXTENT — sector-aware)."""
+    from shapely.geometry import box as _box
+    return _box(EXTENT[0], EXTENT[2], EXTENT[1], EXTENT[3])
+
+
+def _exclusive_outlook_bands(by_key, cat_table):
+    """Union each category's polygons and cut every HIGHER-ranked category out
+    of the lower ones (categorical outlooks nest, so a plain alpha fill would
+    stack and muddy). ``by_key`` maps category key -> [shapely polys];
+    ``cat_table`` maps key -> (label, color, rank). Returns [(key, label,
+    color, rank, geom)] sorted low->high rank, empties dropped. Shared by the
+    band painter and the city-impact table so both agree on which single band
+    'owns' any given point."""
+    from shapely.ops import unary_union
+    keys = sorted(by_key, key=lambda k: cat_table[k][2])
+    unions = {}
+    for k in keys:
+        try:
+            unions[k] = unary_union(by_key[k]).buffer(0)
+        except Exception:
+            continue
+    bands = []
+    for i, k in enumerate(keys):
+        area = unions.get(k)
+        if area is None:
+            continue
+        for k2 in keys[i + 1:]:
+            try:
+                area = area.difference(unions[k2])
+            except Exception:
+                pass
+        if area.is_empty:
+            continue
+        label, color, rank = cat_table[k]
+        bands.append((k, label, color, rank, area))
+    return sorted(bands, key=lambda b: b[3])
+
+
+def _draw_outlook_bands(ax, by_key, cat_table, fill_alpha=0.45, frame=None):
+    """Fill each exclusive risk band (see _exclusive_outlook_bands) + solid
+    rim. Returns the list of (rank, label, color) actually drawn, sorted by
+    rank. Bands that never enter the frame (module EXTENT unless a shapely
+    ``frame`` is passed — the CPC insets pass their own panel boxes) are
+    skipped entirely, so each frame's legend contribution only lists
+    categories visible in it."""
+    from matplotlib.patches import PathPatch
+    if frame is None:
+        frame = _extent_box()
+    drawn = []
+    for _k, label, color, rank, area in _exclusive_outlook_bands(by_key, cat_table):
+        if not area.intersects(frame):
+            continue
+        geoms = [area] if area.geom_type == 'Polygon' else list(getattr(area, 'geoms', []))
+        any_drawn = False
+        for g in geoms:
+            if getattr(g, 'is_empty', True) or g.geom_type != 'Polygon':
+                continue
+            ax.add_patch(PathPatch(_shapely_to_path(g), transform=ccrs.PlateCarree(),
+                                   facecolor=mcolors.to_rgba(color, fill_alpha),
+                                   edgecolor=color, linewidth=2.0 if rank >= 3 else 1.5,
+                                   zorder=3.2 + rank * 0.03))
+            any_drawn = True
+        if any_drawn:
+            drawn.append((rank, label, color))
+    return sorted(drawn)
+
+
+# --- SPC-style impacted-cities table (under the SPC outlook charts) --------
+# Mirrors the population-impact listing under SPC's own outlook maps: one row
+# per in-frame risk band, highest first, naming the larger population centers
+# whose HIGHEST category is that band (the exclusive cut means a city inside
+# a Moderate never re-lists under the surrounding Slight). City source is
+# sat.cities filtered to the US entries (the new 'st' state tags), ranked by
+# metro population — so the table names exactly the cities the map labels.
+_CT_LABEL_W = 2.85      # inches: chip + category-label column width
+_CT_LINE_H = 0.245      # inches per wrapped city line
+_CT_CAPTION_H = 0.34    # inches: caption + hairline rule
+_CT_CITY_FS = 10.5      # city-list font size (pt)
+
+
+def _fmt_metro_pop(p):
+    return (f"≈ {p / 1e6:.1f}M metro pop" if p >= 1e6
+            else f"≈ {p / 1e3:.0f}K metro pop")
+
+
+def _city_row(label, color, hits, max_names, hatch=None, ftint=0.0):
+    """One table row: cities ranked by metro population, 'Name ST' formatted
+    (names that already carry their state — 'Portland ME' — aren't doubled)."""
+    hits = sorted(hits, key=lambda c: -c.get('pop', 0))
+    names = []
+    for c in hits[:max_names]:
+        n, st = c['name'], c['st']
+        names.append(n if (n == st or n.endswith(' ' + st)) else f"{n} {st}")
+    return {'label': label, 'color': color, 'hatch': hatch, 'ftint': ftint,
+            'names': names, 'more': max(len(hits) - max_names, 0),
+            'pop': sum(c.get('pop', 0) for c in hits)}
+
+
+def _outlook_city_rows(by_key, cat_table, overlays=None, max_names=12):
+    """Build the impact rows for the active frame, highest risk first. Skips
+    general-thunder (TSTM) like SPC's own impact table — it would list half
+    the country — and the tornado-CIG overlays (they only restate the sig
+    areas); sig-severe + dry-thunder overlays DO contribute rows. Every band
+    that made the map keeps a row even with no metro inside, so the table
+    always mirrors the legend."""
+    try:
+        import sat
+    except Exception as e:
+        logging.warning(f"City table skipped (sat import failed: {e})")
+        return []
+    from shapely.geometry import Point
+    frame = _extent_box()
+    cand = []
+    for c in sat.cities:
+        if not c.get('st'):
+            continue                      # US entries only, SPC-style
+        pt = Point(c['lon'], c['lat'])
+        if frame.covers(pt):
+            cand.append((c, pt))
+    rows = []
+    for key, label, color, _rank, area in reversed(
+            _exclusive_outlook_bands(by_key, cat_table)):
+        if key == 'TSTM' or not area.intersects(frame):
+            continue
+        rows.append(_city_row(label, color,
+                              [c for c, pt in cand if area.covers(pt)],
+                              max_names))
+    for item in (overlays or []):
+        label, color, polys = item[:3]
+        if 'CIG' in str(label):
+            continue
+        inframe = [g for g in polys if g.intersects(frame)]
+        if not inframe:
+            continue
+        rows.append(_city_row(
+            label, color,
+            [c for c, pt in cand if any(g.covers(pt) for g in inframe)],
+            max_names,
+            hatch=item[3] if len(item) > 3 else '//',
+            ftint=item[4] if len(item) > 4 else 0.0))
+    return rows
+
+
+def _layout_city_table(rows):
+    """Pre-measure the impact table (wrap each city list at whole-name
+    boundaries, sum row heights) BEFORE the figure exists, so
+    generate_outlook_map can stretch the canvas by the returned height. The
+    wrap width comes from the drawn map's width, which for the equal-aspect
+    PlateCarree axes is exactly min(box width, box height * extent aspect)
+    of the shared 15.48x9.46in outlook map box."""
+    aspect = (EXTENT[1] - EXTENT[0]) / max(EXTENT[3] - EXTENT[2], 1e-6)
+    map_w = min(15.48, 9.46 * aspect)
+    text_w = max(map_w - _CT_LABEL_W - 0.15, 3.0)
+    chars = max(int(text_w / (_CT_CITY_FS * 0.55 / 72.0)), 28)
+    height = _CT_CAPTION_H
+    for r in rows:
+        toks = list(r['names'])
+        if r['more']:
+            toks.append(f"+{r['more']} more")
+        lines, cur = [], ''
+        for tok in toks:
+            trial = f"{cur}, {tok}" if cur else tok
+            if cur and len(trial) > chars:
+                lines.append(cur + ',')
+                cur = tok
+            else:
+                cur = trial
+        lines.append(cur if cur else 'no major population centers in this area')
+        r['lines'] = lines
+        r['h'] = max(0.44, len(lines) * _CT_LINE_H + 0.06) + 0.12
+        height += r['h']
+    return {'rows': rows, 'height': height + 0.16, 'map_w': map_w}
+
+
+def _draw_outlook_city_table(fig, ax, tbl):
+    """Render the pre-measured impact table into the figure's bottom strip,
+    x-aligned to the drawn map frame (ax position after the equal-aspect
+    settle — the same trick the glass header uses). All figure coords; the
+    post-save row compactor closes whatever gap the map leaves above it."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle
+    fw, fh = fig.get_size_inches()
+    try:
+        ax.apply_aspect()
+        x0 = ax.get_position().x0 * fw
+    except Exception as e:
+        logging.warning(f"City table ax-alignment failed, using margin: {e}")
+        x0 = 0.08 * fw
+    xf, yf = (lambda xi: xi / fw), (lambda yi: yi / fh)
+    y = tbl['height'] + 0.10            # table top edge, inches above bottom
+    fig.text(xf(x0), yf(y), "LARGER POPULATION CENTERS BY RISK AREA",
+             color=GLASS_ACCENT, fontsize=10, fontweight='bold',
+             ha='left', va='top', zorder=33)
+    fig.add_artist(Line2D([xf(x0), xf(x0 + tbl['map_w'])],
+                          [yf(y - _CT_CAPTION_H + 0.10)] * 2,
+                          transform=fig.transFigure, color=GLASS_ACCENT,
+                          alpha=0.45, linewidth=1.0, zorder=33))
+    y -= _CT_CAPTION_H
+    chip_w, chip_h = 0.30, 0.17
+    for r in tbl['rows']:
+        ry = y - 0.02                   # row top
+        if r['hatch']:
+            face = mcolors.to_rgba(r['color'], r['ftint']) if r['ftint'] else 'none'
+            edge = 'black' if r['ftint'] else r['color']
+        else:
+            face = mcolors.to_rgba(r['color'], 0.85)
+            edge = r['color']
+        fig.add_artist(Rectangle((xf(x0), yf(ry - chip_h)), xf(chip_w), yf(chip_h),
+                                 transform=fig.transFigure, facecolor=face,
+                                 edgecolor=edge, hatch=r['hatch'] or None,
+                                 linewidth=1.4, zorder=33))
+        fs = 11.5
+        while fs > 8 and len(r['label']) * fs * 0.62 / 72.0 > _CT_LABEL_W - 0.55:
+            fs -= 1
+        fig.text(xf(x0 + chip_w + 0.12), yf(ry), r['label'], color='white',
+                 fontsize=fs, fontweight='bold', ha='left', va='top', zorder=33,
+                 path_effects=[pe.withStroke(linewidth=2.2, foreground='black')])
+        if r['pop']:
+            fig.text(xf(x0 + chip_w + 0.12), yf(ry - 0.235),
+                     _fmt_metro_pop(r['pop']), color='#9FB6C6', fontsize=9,
+                     ha='left', va='top', zorder=33)
+        fig.text(xf(x0 + _CT_LABEL_W), yf(ry), '\n'.join(r['lines']),
+                 color='#E6EEF4' if r['names'] else '#8A97A3',
+                 fontsize=_CT_CITY_FS,
+                 fontstyle='normal' if r['names'] else 'italic',
+                 ha='left', va='top', zorder=33, linespacing=1.45)
+        y -= r['h']
+
+
+def _fmt_spc_time(s):
+    """'202607141700' -> '17Z 14 Jul'."""
+    try:
+        dt = datetime.strptime(str(s), '%Y%m%d%H%M')
+        return f"{dt:%H}Z {dt.day} {dt:%b}"
+    except Exception:
+        return str(s)
+
+
+def fetch_spc_convective_outlook(day):
+    """SPC Day-N categorical outlook -> (by_key, cat_table, meta_line,
+    raw VALID stamp — the sig-overlay staleness gate keys off it). The
+    geojson's own fill colors override the fallback table so the chart always
+    matches SPC's published palette."""
+    gj = _outlook_json(f"https://www.spc.noaa.gov/products/outlook/day{day}otlk_cat.lyr.geojson")
+    by_key, cat_table, meta, valid_raw = {}, dict(SPC_CONV_CATS), None, None
+    for feat in gj.get('features', []):
+        props = feat.get('properties') or {}
+        label = props.get('LABEL')
+        if label not in SPC_CONV_CATS:
+            continue
+        polys = _geojson_polys(feat.get('geometry'))
+        if not polys:
+            continue
+        by_key.setdefault(label, []).extend(polys)
+        long_lbl, fb_fill, rank = SPC_CONV_CATS[label]
+        cat_table[label] = (props.get('LABEL2') or long_lbl,
+                            props.get('fill') or fb_fill, rank)
+        if meta is None and props.get('VALID'):
+            valid_raw = str(props.get('VALID'))
+            meta = (f"Issued {_fmt_spc_time(props.get('ISSUE'))} · "
+                    f"Valid {_fmt_spc_time(props.get('VALID'))} – "
+                    f"{_fmt_spc_time(props.get('EXPIRE'))}")
+    return by_key, cat_table, meta, valid_raw
+
+
+def _vivid_overlay_color(*candidates):
+    """First candidate color bright enough to read on the dark base map
+    (SPC strokes its overlay features near-black for white paper); white
+    backstop."""
+    for c in candidates:
+        if not c:
+            continue
+        try:
+            r, g, b = mcolors.to_rgb(c)
+        except ValueError:
+            continue
+        if 0.299 * r + 0.587 * g + 0.114 * b >= 0.35:
+            return c
+    return '#FFFFFF'
+
+
+def fetch_spc_prob_outlook(day, hazard):
+    """SPC Day-N probabilistic tornado/hail/wind outlook -> (by_key,
+    cat_table, overlays, meta). Probability contours ride the band stack
+    (the geojson's own fills, ranked by percent); non-numeric features —
+    SIGN (significant severe) and the CIG* tornado conditional-intensity
+    groups — come back as [(label, color, polys)] hatched overlays, the
+    same shape the fire chart's dry-thunder areas use."""
+    hz_name, fallback, sig_label = SPC_PROB_HAZARDS[hazard]
+    gj = _outlook_json("https://www.spc.noaa.gov/products/outlook/"
+                       f"day{day}otlk_{hazard}.lyr.geojson")
+    by_key, cat_table, meta, valid_raw = {}, {}, None, None
+    over_by, over_style = {}, {}
+    for feat in gj.get('features', []):
+        props = feat.get('properties') or {}
+        label = props.get('LABEL')
+        if not label:           # '' = the sig-file style "no areas" feature
+            continue
+        polys = _geojson_polys(feat.get('geometry'))
+        if not polys:
+            continue
+        if meta is None and props.get('VALID'):
+            valid_raw = str(props.get('VALID'))
+            meta = (f"Issued {_fmt_spc_time(props.get('ISSUE'))} · "
+                    f"Valid {_fmt_spc_time(props.get('VALID'))} – "
+                    f"{_fmt_spc_time(props.get('EXPIRE'))}")
+        try:
+            p = float(label)
+        except (TypeError, ValueError):
+            # Overlay styles: SIGN = frosted white + dense hatch; CIG =
+            # opposite-slant hatch + gray wash, so a SIGN∩CIG overlap
+            # reads as crosshatch. Faint face tints keep the regions
+            # legible where the z10 road net chops the hatch lines.
+            if label == 'SIGN':
+                over_style[label] = (sig_label, '#FFFFFF', '///', 0.10)
+            else:               # CIG1-3 today; future labels ride LABEL2
+                name = (props.get('LABEL2') or label).replace(
+                    'Tornado Conditional Intensity Group', 'Tornado CIG')
+                name = name[:-5] if name.endswith(' Risk') else name
+                color = _vivid_overlay_color(props.get('fill'), props.get('stroke'))
+                over_style[label] = (name, color, '\\\\', 0.15)
+            over_by.setdefault(label, []).extend(polys)
+            continue
+        by_key.setdefault(p, []).extend(polys)
+        cat_table[p] = (f"{p * 100:g}%", props.get('fill') or fallback.get(p, '#AAAAAA'),
+                        int(round(p * 100)))
+    if _OUTLOOK_HATCH:
+        for sp in _fetch_spc_sig_polys(day, hazard, valid_raw):
+            over_by.setdefault('SIGN', []).append(sp)
+            over_style.setdefault('SIGN', (sig_label, '#FFFFFF', '///', 0.10))
+    overlays = [(n, c, over_by[k], h, t)
+                for k, (n, c, h, t) in over_style.items()]
+    return by_key, cat_table, overlays, meta
+
+
+def _fetch_spc_sig_polys(day, hazard, expect_valid):
+    """SIGN polygons from the companion day{N}otlk_sig{hazard} file, [] when
+    nothing is significant (its no-area state is one empty-LABEL feature),
+    the file is unavailable, or — the big one — its VALID doesn't match the
+    main product's (the sig files can run months stale; see the family
+    comment above)."""
+    try:
+        gj = _outlook_json("https://www.spc.noaa.gov/products/outlook/"
+                           f"day{day}otlk_sig{hazard}.lyr.geojson")
+    except Exception as e:
+        logging.warning(f"Day-{day} sig{hazard} overlay unavailable: {e}")
+        return []
+    polys = []
+    for feat in gj.get('features', []):
+        props = feat.get('properties') or {}
+        if props.get('LABEL') != 'SIGN':
+            continue
+        sig_valid = str(props.get('VALID') or '')
+        if not expect_valid or sig_valid != str(expect_valid):
+            logging.info(f"Day-{day} sig{hazard} skipped: stale/mismatched "
+                         f"VALID {sig_valid or '?'} (product {expect_valid})")
+            return []
+        polys.extend(_geojson_polys(feat.get('geometry')))
+    return polys
+
+
+def fetch_spc_sig_overlay(day, expect_valid):
+    """Union of the day's significant-severe areas across the sig companion
+    files (d1-2: sigtorn+sighail+sigwind, d3: sigprob) -> one fire-style
+    hatched-overlay entry for the CATEGORICAL charts, TV-graphic style; []
+    when nothing is significant (or the sig files are stale — VALID must
+    match the categorical product's). The per-hazard charts carry their own
+    hazard's SIGN natively instead."""
+    from shapely.ops import unary_union
+    polys = []
+    for hz in (('torn', 'hail', 'wind') if day <= 2 else ('prob',)):
+        polys.extend(_fetch_spc_sig_polys(day, hz, expect_valid))
+    if not polys:
+        return []
+    u = unary_union(polys).buffer(0)
+    geoms = [g for g in (list(getattr(u, 'geoms', [])) or [u])
+             if g.geom_type == 'Polygon']
+    return [('Sig Severe (≥10%)', '#FFFFFF', geoms, '///', 0.10)]
+
+
+def _mapserver_features(service, layer):
+    url = (f"{_NOAA_VECTOR}/{service}/MapServer/{layer}/query"
+           f"?where=1%3D1&outFields=*&outSR=4326&f=geojson")
+    return _outlook_json(url).get('features', [])
+
+
+def fetch_wpc_ero(day):
+    """WPC Day-N Excessive Rainfall Outlook -> (by_key, cat_table, meta_line)."""
+    by_key, meta = {}, None
+    for feat in _mapserver_features('hazards/wpc_precip_hazards', day - 1):
+        props = feat.get('properties') or {}
+        dn = props.get('dn')
+        if dn not in WPC_ERO_CATS:
+            continue
+        polys = _geojson_polys(feat.get('geometry'))
+        if not polys:
+            continue
+        by_key.setdefault(dn, []).extend(polys)
+        if meta is None and props.get('valid_time'):
+            meta = f"Valid {props['valid_time']}"
+            if props.get('issue_time'):
+                meta = f"Issued {props['issue_time']}Z · " + meta
+    return by_key, WPC_ERO_CATS, meta
+
+
+def fetch_spc_fire_outlook():
+    """SPC Day-1 Fire Weather Outlook -> (by_key, cat_table, dryt_geoms, meta).
+    dryt_geoms: [(label, color, [polys])] for the hatched dry-thunder overlay."""
+    by_key, meta = {}, None
+    for feat in _mapserver_features('fire_weather/SPC_firewx', 1):
+        props = feat.get('properties') or {}
+        dn = props.get('dn')
+        if dn not in SPC_FIRE_CATS:
+            continue
+        polys = _geojson_polys(feat.get('geometry'))
+        if not polys:
+            continue
+        by_key.setdefault(dn, []).extend(polys)
+        if meta is None and props.get('valid'):
+            meta = (f"Valid {_fmt_spc_time(props.get('valid'))} – "
+                    f"{_fmt_spc_time(props.get('expire'))}")
+    dryt = []
+    try:
+        dry_by = {}
+        for feat in _mapserver_features('fire_weather/SPC_firewx', 2):
+            props = feat.get('properties') or {}
+            dn = props.get('dn')
+            if dn not in SPC_FIRE_DRYT:
+                continue
+            polys = _geojson_polys(feat.get('geometry'))
+            if polys:
+                dry_by.setdefault(dn, []).extend(polys)
+        for dn in sorted(dry_by):
+            label, color = SPC_FIRE_DRYT[dn]
+            dryt.append((label, color, dry_by[dn]))
+    except Exception as e:
+        logging.warning(f"SPC dry-thunderstorm layer unavailable: {e}")
+    return by_key, SPC_FIRE_CATS, dryt, meta
+
+
+# --- CPC 6-10 / 8-14 day temperature & precipitation outlooks --------
+# Served from the same NOAA IDP vector MapServer as the ERO/fire charts
+# (outlooks/cpc_6_10_day_outlk + cpc_8_14_day_outlk; layer 0 = temp,
+# 1 = precip). Each feature: cat 'Above'|'Below'|'Normal' + prob = the
+# FLOOR of its probability bin (33/40/50/...); Normal rides a flat 36
+# and is one class on the official chart. Bands nest like SPC risk
+# categories, so they go through the same exclusive-cut renderer.
+CPC_SERVICES = {'610': ('6-10 Day', 'outlooks/cpc_6_10_day_outlk'),
+                '814': ('8-14 Day', 'outlooks/cpc_8_14_day_outlk')}
+CPC_LAYERS = {'temp': ('Temperature', 0), 'prcp': ('Precipitation', 1)}
+CPC_PROB_BINS = (33, 40, 50, 60, 70, 80, 90)
+# FrostByte ramps (official CPC hues run washed on the dark base):
+# warm amber->deep red / ice->indigo for temperature, spring->forest
+# green / sand->umber for precipitation, frosted steel for Near Normal.
+CPC_RAMPS = {
+    ('temp', 'Above'): {33: '#FFC978', 40: '#FFA245', 50: '#FF7C2A',
+                        60: '#F2542D', 70: '#D93025', 80: '#B01B20', 90: '#7E0E1D'},
+    ('temp', 'Below'): {33: '#A5D8FF', 40: '#6CB8FF', 50: '#3D93F7',
+                        60: '#2A6FDE', 70: '#2450C4', 80: '#2334A6', 90: '#1D1F7B'},
+    ('prcp', 'Above'): {33: '#B5E8A9', 40: '#7FD47C', 50: '#4BBB55',
+                        60: '#2C9E3E', 70: '#177F2F', 80: '#0B6323', 90: '#054718'},
+    ('prcp', 'Below'): {33: '#F2DFA4', 40: '#E4BE6C', 50: '#D19A44',
+                        60: '#B87730', 70: '#985A24', 80: '#774019', 90: '#552B10'},
+}
+CPC_NORMAL_FILL = '#8E9BA8'
+
+
+def _fmt_epoch_ms(ms, fmt='%d %b %Y'):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime(fmt)
+
+
+def fetch_cpc_outlook(lead, var):
+    """CPC 6-10/8-14 day temp or precip outlook -> (by_key, cat_table, meta).
+    Keys are (cat, prob-bin-floor); ranks order the legend like CPC's own
+    (Above stack low->high chance, Near Normal, Below stack) while keeping
+    higher-probability bands cutting out of the lower ones they nest in."""
+    by_key, cat_table, meta = {}, {}, None
+    for feat in _mapserver_features(CPC_SERVICES[lead][1], CPC_LAYERS[var][1]):
+        props = feat.get('properties') or {}
+        cat = (props.get('cat') or '').title()
+        if cat == 'Normal':
+            key = ('Normal', 0)
+            cat_table[key] = ('Near Normal', CPC_NORMAL_FILL, 1 + len(CPC_PROB_BINS))
+        elif cat in ('Above', 'Below'):
+            try:
+                p = max(b for b in CPC_PROB_BINS if b <= float(props.get('prob')))
+            except (TypeError, ValueError):
+                continue
+            key = (cat, p)
+            hi = 40 if p == 33 else p + 10
+            label = f"{'Likely' if p >= 50 else 'Leaning'} {cat} {p}-{hi}%"
+            rank = CPC_PROB_BINS.index(p) + 1
+            if cat == 'Below':
+                rank += 1 + len(CPC_PROB_BINS) + 1
+            cat_table[key] = (label, CPC_RAMPS[(var, cat)][p], rank)
+        else:
+            continue
+        polys = _geojson_polys(feat.get('geometry'))
+        if not polys:
+            continue
+        by_key.setdefault(key, []).extend(polys)
+        if meta is None and props.get('start_date') and props.get('end_date'):
+            meta = (f"Valid {_fmt_epoch_ms(props['start_date'], '%d %b')} – "
+                    f"{_fmt_epoch_ms(props['end_date'])}")
+            if props.get('fcst_date'):
+                meta = f"Issued {_fmt_epoch_ms(props['fcst_date'])} · " + meta
+    return by_key, cat_table, meta
+
+
+# Official-chart panel trio: a tight mainland-AK box (Lambert conformal —
+# PlateCarree pancakes AK at 60N+), a wide Aleutian strip picking up the
+# rest of the chain through the dateline to Attu (173E), and Hawaii.
+CPC_AK_PROJ = dict(central_longitude=-150, central_latitude=62,
+                   standard_parallels=(55, 65))
+CPC_AK_EXTENT = [-172.5, -129.0, 53.0, 71.8]
+CPC_ALEUT_LL = (166.0, -163.0, 49.5, 55.8)   # lon W (E-hemi), lon E, lat S, lat N
+CPC_HI_EXTENT = [-160.8, -154.5, 18.6, 22.6]
+
+
+def _inset_geo(axi, scale='50m'):
+    """FrostByte cyan-over-halo geography for the small panels — the 110 m
+    default the CONUS base rides turns the Aleutians and Hawaii into
+    scattered blobs (HI gets 10 m; even 50 m is chunky at its size). The
+    axes patch doubles as the ocean fill so no OCEAN feature is needed."""
+    axi.patch.set_facecolor(OCEAN_COLOR)
+    axi.add_feature(cfeature.LAND.with_scale(scale), facecolor=LAND_COLOR, zorder=0)
+    axi.add_feature(cfeature.COASTLINE.with_scale(scale), edgecolor='black',
+                    linewidth=2.4, zorder=2.9)
+    axi.add_feature(cfeature.BORDERS.with_scale(scale), edgecolor='black',
+                    linestyle=':', linewidth=2.4, zorder=2.9)
+    axi.add_feature(cfeature.COASTLINE.with_scale(scale), edgecolor=GLASS_ACCENT,
+                    linewidth=1.1, zorder=3)
+    axi.add_feature(cfeature.BORDERS.with_scale(scale), edgecolor=GLASS_ACCENT,
+                    linestyle=':', linewidth=1.0, zorder=3)
+    axi.add_feature(cfeature.STATES.with_scale(scale), edgecolor=GLASS_ACCENT,
+                    linestyle=':', linewidth=0.8, zorder=3)
+
+
+def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
+    """AK + Aleutian-strip + HI panels on the CPC national charts, official-
+    map style. Parked over the Mexico / e-Pacific dead space, clear of the
+    corner emblem and the issued/valid box; each panel's width follows its
+    own data aspect so the glass rim hugs the map exactly. Band cutting
+    reuses _draw_outlook_bands with a per-panel frame. Returns (drawn,
+    panels_ll): the merged (rank, label, color) list so the legend covers
+    categories visible in ANY frame, and each panel's footprint in the MAIN
+    map's lon/lat (for reference-city suppression). Skipped by the caller
+    in --sector mode."""
+    from shapely.geometry import box as _box
+    ax.apply_aspect()                    # true (aspect-applied) CONUS box
+    pos = ax.get_position()
+    fig_w, fig_h = fig.get_size_inches()
+    map_h_in = pos.height * fig_h
+    drawn = {(r, l): (r, l, c) for r, l, c in drawn_main}
+    panels_ll = []
+
+    def _panel(x0, y0, h, proj, xlim, ylim, frame, tag, scale='50m', tag_size=8):
+        # x0/y0/h are fractions of the CONUS map box.
+        h_in = h * map_h_in
+        w_in = h_in * (xlim[1] - xlim[0]) / (ylim[1] - ylim[0])
+        axi = fig.add_axes([pos.x0 + x0 * pos.width, pos.y0 + y0 * pos.height,
+                            w_in / fig_w, h_in / fig_h], projection=proj)
+        axi.set_xlim(xlim)
+        axi.set_ylim(ylim)
+        _inset_geo(axi, scale)
+        for band in _draw_outlook_bands(axi, by_key, cat_table, frame=frame):
+            drawn[band[:2]] = band
+        sp = axi.spines['geo']
+        sp.set_edgecolor(GLASS_ACCENT)
+        sp.set_linewidth(1.4)
+        sp.set_zorder(10)
+        sp.set_path_effects([pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+        axi.text(0.03, 0.94, tag, transform=axi.transAxes, fontsize=tag_size,
+                 color='white', fontweight='bold', va='top', ha='left', zorder=10,
+                 path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
+        wf = w_in / fig_w / pos.width          # width as a map-box fraction
+        panels_ll.append((EXTENT[0] + x0 * (EXTENT[1] - EXTENT[0]),
+                          EXTENT[0] + (x0 + wf) * (EXTENT[1] - EXTENT[0]),
+                          EXTENT[2] + y0 * (EXTENT[3] - EXTENT[2]),
+                          EXTENT[2] + (y0 + h) * (EXTENT[3] - EXTENT[2])))
+        return axi
+
+    # Mainland Alaska — projected bounding box sampled off the lat/lon quad.
+    aw, ae, as_, an = CPC_AK_EXTENT
+    ak_proj = ccrs.LambertConformal(**CPC_AK_PROJ)
+    grid = np.meshgrid(np.linspace(aw, ae, 60), np.linspace(as_, an, 30))
+    p = ak_proj.transform_points(ccrs.PlateCarree(), grid[0].ravel(), grid[1].ravel())
+    p = p[np.isfinite(p[:, 0]) & np.isfinite(p[:, 1])]
+    ax_ak = _panel(0.075, 0.118, 0.20, ak_proj,
+                   (p[:, 0].min(), p[:, 0].max()), (p[:, 1].min(), p[:, 1].max()),
+                   _box(aw, as_, ae, an), 'ALASKA')
+
+    # Aleutian strip below it — PlateCarree recentered on the dateline.
+    lw, le, ls, ln = CPC_ALEUT_LL
+    ax_al = _panel(0.075, 0.048, 0.058, ccrs.PlateCarree(central_longitude=180.0),
+                   (lw - 180.0, le + 360.0 - 180.0), (ls, ln),
+                   _box(-180, ls, le, ln).union(_box(lw, ls, 180, ln)),
+                   'ALEUTIAN IS.', tag_size=6.5)
+
+    w, e, s, n = CPC_HI_EXTENT
+    x_hi = 0.075 + 0.015 + max(ax_ak.get_position().width,
+                               ax_al.get_position().width) / pos.width
+    _panel(x_hi, 0.048, 0.155, ccrs.PlateCarree(), (w, e), (s, n),
+           _box(w, s, e, n), 'HAWAII', scale='10m')
+    return sorted(drawn.values()), panels_ll
+
+
+def _cities_clear_of_panels(city_list, panels):
+    """Drop reference cities whose dot or label footprint could peek out
+    half-covered from under a CPC inset panel. ``panels`` are (w, e, s, n)
+    boxes in the MAIN map's lon/lat; the label span is estimated generously
+    both ways since near-edge labels flip sides."""
+    kept = []
+    for c in city_list:
+        half = 0.45 * len(c.get('name', '')) + 0.5
+        lo, la = c['lon'], c['lat']
+        if any(lo + half >= pw - 0.5 and lo - half <= pe + 0.5 and
+               la >= ps - 1.2 and la <= pn + 1.2 for pw, pe, ps, pn in panels):
+            continue
+        kept.append(c)
+    return kept
+
+
+def generate_outlook_map(kind, day=1, lead=None, var=None):
+    """Render one outlook chart ('spc' | 'ero' | 'fire' | 'cpc' | a
+    SPC_PROB_HAZARDS key) on the FrostByte CONUS base map. Honors --sector
+    via the module EXTENT + sector_title/sector_filename, and saves through
+    save_map_buf (side-crop + GUI line). 'cpc' takes lead ('610'|'814') +
+    var ('temp'|'prcp'); 'torn'/'hail'/'wind' take day 1-2."""
+    import matplotlib.patches as mpatches
+    from matplotlib.patches import PathPatch
+
+    if kind == 'spc':
+        title = f"SPC Day {day} Convective Outlook"
+        tag = f"spc_day{day}_outlook"
+        by_key, cat_table, meta, _valid = fetch_spc_convective_outlook(day)
+        dryt = fetch_spc_sig_overlay(day, _valid) if _OUTLOOK_HATCH else []
+    elif kind in SPC_PROB_HAZARDS:
+        title = f"SPC Day {day} {SPC_PROB_HAZARDS[kind][0]} Outlook"
+        tag = f"spc_{kind}_day{day}"
+        by_key, cat_table, dryt, meta = fetch_spc_prob_outlook(day, kind)
+    elif kind == 'ero':
+        title = f"WPC Day {day} Excessive Rainfall Outlook"
+        tag = f"wpc_ero_day{day}"
+        by_key, cat_table, meta = fetch_wpc_ero(day)
+        dryt = []
+    elif kind == 'fire':
+        title = f"SPC Day {day} Fire Weather Outlook"
+        tag = f"spc_fire_day{day}"
+        by_key, cat_table, dryt, meta = fetch_spc_fire_outlook()
+    elif kind == 'cpc':
+        title = f"CPC {CPC_SERVICES[lead][0]} {CPC_LAYERS[var][0]} Outlook"
+        tag = f"cpc{lead}_{var}"
+        by_key, cat_table, meta = fetch_cpc_outlook(lead, var)
+        dryt = []
+    else:
+        raise ValueError(f"Unknown outlook kind '{kind}'")
+
+    if not _OUTLOOK_HATCH:
+        dryt = []
+
+    # SPC-style impacted-cities table under the map (the SPC-issued families
+    # only — categorical, prob hazards, fire). Measured BEFORE the figure
+    # exists so the canvas can stretch DOWNWARD by its height: the map keeps
+    # the same 15.48x9.46in box, the table rides the reclaimed strip, and the
+    # post-save row compactor closes the dead gap between them.
+    tbl = None
+    if _OUTLOOK_CITIES and (kind in ('spc', 'fire') or kind in SPC_PROB_HAZARDS):
+        try:
+            city_rows = _outlook_city_rows(by_key, cat_table, dryt)
+            if city_rows:
+                tbl = _layout_city_table(city_rows)
+        except Exception as e:
+            logging.warning(f"Outlook city table skipped: {e}")
+    table_h = tbl['height'] if tbl else 0.0
+
+    run_date = datetime.now(timezone.utc)
+    fig = plt.figure(figsize=(18, 11 + table_h), facecolor=FIG_BG_COLOR)
+    # No colorbar on outlook charts -> let the map use the bottom band the
+    # other products reserve for one (the leftover dead bands are collapsed
+    # by the _crop_sides_and_rows post-save hook below).
+    ax = fig.add_axes([0.08, (0.55 + table_h) / (11 + table_h), 0.86,
+                       9.46 / (11 + table_h)], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+    # Outlook geography in FrostByte cyan over a black halo (the sat.py
+    # look): the translucent risk fills sit ON the map, so the boundaries
+    # must stay legible through them — plain black lines vanish under the
+    # darker fills. Restored in a finally so other products keep their theme.
+    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
+    GEO_HALO = 'black'
+    try:
+        _draw_geo_features(ax)
+    finally:
+        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    drawn = _draw_outlook_bands(ax, by_key, cat_table)
+
+    # CPC national charts carry the official map's AK + Aleutian + HI panels
+    # (the service polygons cover them); sector zooms stay CONUS-only.
+    inset_panels = []
+    if kind == 'cpc' and not SECTOR_KEY:
+        drawn, inset_panels = _add_cpc_insets(fig, ax, by_key, cat_table, drawn)
+
+    # Hatched overlays — fire's dry-thunderstorm areas, the prob charts'
+    # SIGN (significant severe) + tornado CIG areas. They overlap the
+    # filled bands by design, so no exclusive cutting; drawn ABOVE the
+    # tallest band stack (60% prob = z5.0). Skip polygons that never
+    # enter the active frame (sector legends stay honest).
+    # Overlay tuples are (label, color, polys[, hatch[, face tint]]) — the
+    # fire dry-thunder 3-tuples keep their classic '//' no-fill look.
+    # Tinted overlays (SIGN/CIG) hatch in BLACK over their faint wash —
+    # light hatch lines vanished among the white road net (Evan 2026-07-18);
+    # black cuts through the wash + prob fills, SPC-paper style.
+    dry_drawn = []
+    _frame = _extent_box()
+    for item in dryt:
+        label, color, polys = item[:3]
+        hstyle = item[3] if len(item) > 3 else '//'
+        ftint = item[4] if len(item) > 4 else 0.0
+        ok = False
+        for g in polys:
+            if not g.intersects(_frame):
+                continue
+            ax.add_patch(PathPatch(_shapely_to_path(g), transform=ccrs.PlateCarree(),
+                                   facecolor=mcolors.to_rgba(color, ftint) if ftint else 'none',
+                                   edgecolor='black' if ftint else color, hatch=hstyle,
+                                   linewidth=1.8, zorder=5.1))
+            ok = True
+        if ok:
+            dry_drawn.append((label, color, hstyle, ftint))
+
+    draw_interstates_from_shapefile(ax)
+    reset_label_anchors()
+    if inset_panels:
+        # Reference cities whose labels would peek half-covered from under
+        # the AK/HI panels are dropped for this render only (sat.cities is
+        # the overlay's source list; restored like the theme globals above).
+        try:
+            import sat as _sat
+            _prev_cities = _sat.cities
+            _sat.cities = _cities_clear_of_panels(_sat.cities, inset_panels)
+            try:
+                draw_major_cities(ax)
+            finally:
+                _sat.cities = _prev_cities
+        except ImportError:
+            draw_major_cities(ax)
+    else:
+        draw_major_cities(ax)
+
+    # --- Legend: only categories present today ---
+    handles = [mpatches.Patch(facecolor=mcolors.to_rgba(color, 0.45), edgecolor=color,
+                              linewidth=1.6, label=label)
+               for _rank, label, color in drawn]
+    handles += [mpatches.Patch(facecolor=mcolors.to_rgba(color, ftint) if ftint else 'none',
+                               edgecolor='black' if ftint else color, hatch=h,
+                               linewidth=1.6, label=label)
+                for label, color, h, ftint in dry_drawn]
+    if not handles:
+        handles = [mpatches.Patch(facecolor=mcolors.to_rgba('gray', 0.3),
+                                  edgecolor='gray', linewidth=1.5,
+                                  label='No areas outlooked')]
+    if kind == 'cpc':
+        leg_title = "Probability (% Chance)"
+    elif kind in SPC_PROB_HAZARDS:
+        leg_title = f"{SPC_PROB_HAZARDS[kind][0]} Probability"
+    else:
+        leg_title = "Risk Categories"
+    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
+                    edgecolor='black', labelcolor='white', fontsize=10,
+                    title=leg_title, fancybox=True)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    outline_legend(leg)
+    ax.add_artist(leg)
+
+    if meta:
+        ax.text(0.008, 0.012, meta, transform=ax.transAxes, fontsize=8.5,
+                color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                          boxstyle='round,pad=0.35', alpha=0.85))
+
+    if tbl:
+        _draw_outlook_city_table(fig, ax, tbl)
+
+    # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
+    draw_glass_map_header(fig, title,
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"{tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    # No colorbar on this product -> also collapse the vertical dead bands
+    # (between header and map, and below the map) that the shared 18x11
+    # figure leaves around the wide CONUS box. Save/restore around the one
+    # save so sectors/other products keep their own hook.
+    global POST_SAVE_HOOK
+    _prev_hook = POST_SAVE_HOOK
+    POST_SAVE_HOOK = _crop_sides_and_rows
+    try:
+        save_map_buf(buf, out_path)
+    finally:
+        POST_SAVE_HOOK = _prev_hook
+    return out_path
+
+
+def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None):
+    try:
+        heights_dam = hgt / 10.0
+        
+        u_wind_knots = u * 1.94384
+        v_wind_knots = v * 1.94384
+        
+        if variable == 'wind_speed': data = compute_wind_speed(u, v)
+        elif variable == 'vorticity': data = compute_vorticity(u, v, grid_y, grid_x)
+        elif variable == 'relative_humidity': data = rh
+        elif variable == 'temp_advection': data = temperature_advection_khr(temp, u, v, grid_x, grid_y)
+        elif variable == 'moisture_advection': data = moisture_advection_gkghr(temp, rh, u, v, grid_x, grid_y, level)
+        elif variable == 'dewpoint': data = compute_dewpoint(temp, rh)
+        elif variable == 'temperature': data = temp - 273.15
+        elif variable == 'divergence': data = compute_divergence(u, v, grid_y, grid_x)
+        elif variable == 'frontogenesis': data = frontogenesis_700hPa(temp, u, v, grid_y, grid_x, level_pa=level)
+        else: data = np.zeros_like(grid_x)
+
+        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
+        ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+        # 200/300-hPa jet charts: draw political boundaries RED over a black
+        # halo — the same treatment the 500-hPa vort/WV product and sat.py's WV
+        # charts use. The bright cyan->magenta wind fill washes out black/cyan
+        # geography, and nothing else on a jet chart is a red line. Restored in
+        # a finally so a later product in the same process keeps its own theme.
+        global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+        _jet_level = level in (30000, 20000) and variable == 'wind_speed'
+        _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+        if _jet_level and not wv_background:
+            COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'red'
+            GEO_HALO = 'black'
+        try:
+            _draw_geo_features(ax)   # tropical_atl.py dotted-boundary theme (module default)
+        finally:
+            COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+
+        gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
+        gl.top_labels = False; gl.right_labels = False
+        gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+        _tray = add_map_glass_tray(fig, ax)
+
+        reset_label_anchors()
+        draw_interstates_from_shapefile(ax)
+        draw_major_cities(ax)
+
+        if wv_background and wv_composite is not None:
+            # Single near-nadir bird on an SPC sub-sector, the two-bird composite on
+            # full CONUS/adapters -- both arrive here as one lon/lat grid.
+            logging.info(f"Plotting {'single-bird' if SECTOR_KEY is not None else 'composite'} "
+                         f"WV overlay (lon/lat grid)...")
+            comp_lon, comp_lat, comp_wv, _comp_ts = wv_composite
+
+            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
+            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
+            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
+            span = wv_levels.max() - wv_levels.min()
+            nodes = np.flip((wv_levels - wv_levels.min()) / span)
+            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
+            nodes[0] = 0.0; nodes[-1] = 1.0
+            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
+            norm = mcolors.Normalize(vmin=-109, vmax=0)
+
+            # Composite is already a regular lon/lat grid -> a plain PlateCarree
+            # imshow (no geostationary reprojection needed). origin='lower' since
+            # build_composite_grid's latitude axis runs south -> north.
+            comp_extent = [float(comp_lon.min()), float(comp_lon.max()),
+                           float(comp_lat.min()), float(comp_lat.max())]
+            main_cf = ax.imshow(comp_wv, origin='lower', extent=comp_extent,
+                                transform=ccrs.PlateCarree(), cmap=wv_cmap, norm=norm,
+                                zorder=1.5, alpha=0.90, interpolation='nearest')
+
+            cax = fig.add_axes(_cbar_rect_under_map(ax))
+            cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+            cb_ticks = np.sort(wv_levels)
+            cbar.set_ticks(cb_ticks)
+            cbar.ax.set_xticklabels([f"{t:g}" for t in cb_ticks], fontsize=11, fontweight='bold', color='white')
+            for tick in cbar.ax.get_xticklabels(): tick.set_path_effects(TEXT_OUTLINE)
+            glassify_colorbar(fig, cbar)
+
+        elif wv_background and sat_ds is not None and sat_var is not None:
+            logging.info("Plotting true GOES-16 satellite overlay...")
+            sat_proj = sat_var.metpy.cartopy_crs
+            x = sat_ds['x'].values
+            y = sat_ds['y'].values
+            
+            grid_mapping = sat_var.attrs.get('grid_mapping')
+            if grid_mapping and grid_mapping in sat_ds:
+                proj_var = sat_ds[grid_mapping]
+                if getattr(proj_var, 'grid_mapping_name', '') == 'geostationary' and sat_ds['x'].attrs.get('units') == 'rad':
+                    height = getattr(proj_var, 'perspective_point_height', 35786023.0)
+                    x = x * height
+                    y = y * height
+
+            sat_data = sat_var.metpy.magnitude
+            if getattr(sat_var.metpy, 'units', None) == 'K' or np.nanmax(sat_data) > 150:
+                sat_data = sat_data - 273.15
+
+            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
+            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
+            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
+
+            span = wv_levels.max() - wv_levels.min()
+            nodes = np.flip((wv_levels - wv_levels.min()) / span)
+            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
+            nodes[0] = 0.0; nodes[-1] = 1.0
+            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
+            norm = mcolors.Normalize(vmin=-109, vmax=0)
+            
+            # imshow (inverse-warp resampling), NOT pcolormesh. Reprojecting a
+            # geostationary grid onto this PlateCarree axis with pcolormesh makes
+            # cartopy forward-map every quad; for off-nadir / full-disk sources
+            # (e.g. Himawari over the WPac) the cells degenerate and the image
+            # collapses into horizontal smears. imshow warps each output pixel
+            # back into the source instead, which is correct for both GOES
+            # (CONUS, near nadir) and Himawari (full disk). Mirrors sat.py's own
+            # plot_goes, which likewise uses imshow for the regular sat grid.
+            img_extent = [float(np.min(x)), float(np.max(x)),
+                          float(np.min(y)), float(np.max(y))]
+            y_origin = 'upper' if y[0] > y[-1] else 'lower'
+            main_cf = ax.imshow(sat_data, origin=y_origin, extent=img_extent,
+                                transform=sat_proj, cmap=wv_cmap, norm=norm,
+                                zorder=1.5, alpha=0.90, interpolation='nearest',
+                                regrid_shape=2000)
+
+            cax = fig.add_axes(_cbar_rect_under_map(ax))
+            cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+            cb_ticks = np.sort(wv_levels)
+            cbar.set_ticks(cb_ticks)
+            cbar.ax.set_xticklabels([f"{t:g}" for t in cb_ticks], fontsize=11, fontweight='bold', color='white')
+            for tick in cbar.ax.get_xticklabels(): tick.set_path_effects(TEXT_OUTLINE)
+            glassify_colorbar(fig, cbar)
+            
+        elif wv_background and rh is not None:
+            logging.warning("Satellite overlay failed. Falling back to RH simulation...")
+            rh_points = [0, 15, 30, 50, 70, 85, 100]
+            temp_points = [0, -15.5, -30, -47, -75, -100, -109]
+            sim_wv_temp = np.interp(np.clip(rh, 0, 100), rh_points, temp_points)
+
+            wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
+            C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0); C_BLUE = (0.0, 0.0, 1.0)
+            C_WHITE = (1.0, 1.0, 1.0); C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0); C_LB = (0.5, 0.5, 1.0)
+            span = wv_levels.max() - wv_levels.min()
+            nodes = np.flip((wv_levels - wv_levels.min()) / span)
+            node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE, C_GREEN, C_TEAL, C_LB][::-1]
+            nodes[0] = 0.0; nodes[-1] = 1.0
+            wv_cmap = LinearSegmentedColormap.from_list('custom_wv_cmap', list(zip(nodes, node_colors)))
+            norm = mcolors.Normalize(vmin=-109, vmax=0)
+            
+            main_cf = ax.pcolormesh(grid_x, grid_y, sim_wv_temp, cmap=wv_cmap, norm=norm, alpha=0.85, transform=ccrs.PlateCarree(), shading='auto', zorder=1.5)
+
+            cax = fig.add_axes(_cbar_rect_under_map(ax))
+            cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+            cb_ticks = np.sort(wv_levels)
+            cbar.set_ticks(cb_ticks)
+            cbar.ax.set_xticklabels([f"{t:g}" for t in cb_ticks], fontsize=11, fontweight='bold', color='white')
+            for tick in cbar.ax.get_xticklabels(): tick.set_path_effects(TEXT_OUTLINE)
+            glassify_colorbar(fig, cbar)
+        else:
+            if variable in ('temp_advection', 'moisture_advection') and levels is not None:
+                # Smooth continuous wash: pcolormesh (no contour banding) so 0
+                # advection reads as the pale colorbar center and the whole map
+                # is shaded across the full colorbar range.
+                anorm = mcolors.Normalize(vmin=float(np.min(levels)), vmax=float(np.max(levels)))
+                cf = ax.pcolormesh(grid_x, grid_y, data, cmap=cmap, norm=anorm,
+                                   transform=ccrs.PlateCarree(), shading='auto', alpha=0.85, zorder=1.5)
+            else:
+                if levels is None:
+                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), extend='both', alpha=0.85)
+                else:
+                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), levels=levels, extend='both', alpha=0.85)
+                try:
+                    cf.set_edgecolor('face')
+                except Exception:
+                    for _c in getattr(cf, 'collections', []):
+                        _c.set_edgecolor('face')
+            main_cf = cf
+            add_clean_colorbar(fig, ax, main_cf, cb_label)
+
+        if level == 50000: h_levels = np.arange(480, 620, 6)
+        elif level == 30000: h_levels = np.arange(800, 1040, 4)
+        elif level == 20000: h_levels = np.arange(1080, 1300, 6)   # STJ-level chart (Mideast adapter)
+        elif level == 70000: h_levels = np.arange(210, 350, 4)
+        elif level == 85000: h_levels = np.arange(90, 230, 4)
+        elif level == 92500: h_levels = np.arange(30, 122, 3)
+        else: h_levels = None
+
+        if h_levels is not None:
+            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')
+
+        if level in [92500, 85000, 70000, 50000]:
+            temp_c = temp - 273.15
+            draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2)
+
+        # =========================================================
+        # --- DERIVED JET DYNAMICS & SHORTWAVES ---
+        # =========================================================
+        
+        # 1. Low Level Jet (850mb)
+        if level == 85000 and variable == 'wind_speed':
+            wind_kts = compute_wind_speed(u, v)
+            cs_llj = ax.contour(grid_x, grid_y, wind_kts, levels=[45, 55, 65], 
+                                colors=['#FFD700', '#FF8C00', '#FF0000'], linewidths=[2.5, 3.0, 4.0], zorder=4.2)
+            cs_llj.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+            
+            clabels_llj = ax.clabel(cs_llj, fmt='LLJ %d kt', inline=True, inline_spacing=8, fontsize=12)
+            for lbl in clabels_llj:
+                lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                lbl.set_fontweight('bold')
+                lbl.set_color('white')
+
+        # 2. Jet Streaks (300/200 hPa) — per-class isotach ladders
+        # A tropical cyclone carries its own >=90 kt wind ring at 300 hPa, so the
+        # streak contours (and, below, the axis tracer) are gated by two
+        # independent vortex tests before anything is drawn:
+        #   (a) closed-low test — closed height minimum + strong cyclonic vort
+        #       core, the same detector draw_shortwave_axes already uses;
+        #   (b) turning-radius test — >=45 kt flow curving CYCLONICALLY tighter
+        #       than TC_CURV_RADIUS is a vortex ring, not a jet. Direction alone
+        #       ("no easterly jets") is NOT sufficient: an NH TC's southern
+        #       flank blows westerly, so half of every TC ring would survive a
+        #       pure u > 0 filter.
+        tc_zone_300, cyc_curv_300, vortex_cell_300 = None, None, None
+        gw_factor_300, cls_grid_300, t500_c, _tc_centres = None, None, None, []
+        TC_CURV_RADIUS = 800e3        # metres; cyclonic turns tighter than this = vortex
+        # 20000 Pa joins the gate for the Mideast adapter's 200-hPa STJ chart,
+        # with its own threshold column in JET_CLASS_PARAMS (the STJ cores AT
+        # 200 hPa and runs 20-40 kt hotter there; the PFJ/AJ sit above theirs).
+        if level in (30000, 20000) and variable == 'wind_speed':
+            jp = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
+            wind_kts = compute_wind_speed(u, v)
+            # Curvature smoothing sigmas are tuned for the 0.1-deg synoptic
+            # grid; rescale so 0.05-deg sector/sub-domain grids smooth the
+            # same PHYSICAL length instead of half of it.
+            _d_deg = 0.5 * (abs(float(np.nanmean(np.diff(grid_y[:, 0])))) +
+                            abs(float(np.nanmean(np.diff(grid_x[0, :])))))
+            _sig = 0.1 / max(_d_deg, 1e-6)
+            tc_zone_300, _tc_centres = detect_closed_low_zone(grid_x, grid_y, hgt, u, v)
+            cyc_curv_300 = compute_cyclonic_curvature(u, v, grid_y, grid_x,
+                                                      smooth_sigma=1.0 * _sig,
+                                                      kappa_sigma=3.0 * _sig)
+            vortex_cell_300 = tc_zone_300 | ((cyc_curv_300 > 1.0 / TC_CURV_RADIUS) &
+                                             (wind_kts >= 45))
+            for _clon, _clat in _tc_centres:
+                print(f"  🌀 {int(level/100)}-hPa closed low/TC @ ({_clat:.1f}, {_clon:.1f}) — "
+                      f"jet streaks & axes suppressed within 6°")
+            # Sub/super-geostrophic gate scaling: trough bases run subgeo-
+            # strophic (fixed-kt gates under-detect there), ridge crests run
+            # supergeostrophic (over-detect). Scales the DETECTION gates only;
+            # drawn isotach labels stay raw observed knots.
+            gw_factor_300 = gradient_wind_speed_factor(hgt, grid_x, grid_y,
+                                                       cyc_curv_300, wind_kts)
+            if temp_500 is not None:
+                t500_c = temp_500 - 273.15
+                cls_grid_300 = classify_jet_airmass(t500_c, cyc_curv_300,
+                                                    grid_y, hgt, level,
+                                                    wind_kts=wind_kts)
+
+            if cls_grid_300 is not None:
+                # Per-class ladders, drawn in the class color, labelled
+                # "<CLS> <kt> kt". PREDOMINANTLY easterly maxima are masked
+                # out (mirrors the axis tracer's no-backwards-jets gate; a
+                # summer Tropical Easterly Jet max would otherwise draw
+                # streaks with no axis) — but meridional flow where u ~ 0
+                # keeps its streaks (blocking legs are real jets).
+                _u_sign = gaussian_filter(u, sigma=1.0)
+                _v_sign = gaussian_filter(v, sigma=1.0)
+                _easterly = _u_sign <= -0.3 * np.hypot(_u_sign, _v_sign)
+                streak_base = np.where(vortex_cell_300 | _easterly,
+                                       np.nan, wind_kts)
+                for _cid in (JET_AJ, JET_PFJ, JET_STJ):
+                    _lv = jp['streaks'][_cid]
+                    _fld = np.where(cls_grid_300 == _cid, streak_base, np.nan)
+                    if not np.any(np.isfinite(_fld) & (_fld >= _lv[0])):
+                        continue
+                    cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
+                                           colors=[JET_CLASS_COLORS[_cid]] * len(_lv),
+                                           linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
+                                           zorder=4.2)
+                    cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                    clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
+                                               inline=True, inline_spacing=8, fontsize=11)
+                    for lbl in clabels_streak:
+                        lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                        lbl.set_fontweight('bold')
+                        lbl.set_color('white')
+            else:
+                # Legacy single ladder (no 500-hPa temp -> no classification)
+                streak_field = np.where(vortex_cell_300, np.nan, wind_kts)
+                cs_streak = ax.contour(grid_x, grid_y, streak_field, levels=[90, 110, 130, 150],
+                                       colors=['#FF1493', '#00FFFF', '#39FF14', 'white'], linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
+                cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+
+                clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=True, inline_spacing=8, fontsize=12)
+                for lbl in clabels_streak:
+                    lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                    lbl.set_fontweight('bold')
+                    lbl.set_color('white')
+
+        # 3. Jet Axes Tracing (Core Seeding Algorithm)
+        # Classification, per-class thresholds, curvature gates and the
+        # gradient-wind factor all come from the shared block above; this
+        # block only runs when it produced a class grid (wind_speed chart at
+        # 30000/20000 Pa with a 500-hPa temperature fetch).
+        if level in (30000, 20000) and cls_grid_300 is not None:
+            from matplotlib.colors import BoundaryNorm, ListedColormap
+            import matplotlib.lines as mlines
+
+            print("\n" + "="*50)
+            print(" ✈️  SWEATY DEBUGGING: JET AXIS ALGORITHM")
+            print("="*50)
+
+            u_smooth = gaussian_filter(u_wind_knots, sigma=1.0)
+            v_smooth = gaussian_filter(v_wind_knots, sigma=1.0)
+
+            # --- per-class thresholds, gradient-wind scaled ----------------
+            _sel = [cls_grid_300 == JET_AJ, cls_grid_300 == JET_PFJ,
+                    cls_grid_300 == JET_STJ]
+            mask_thr = np.select(_sel, [float(jp['mask'][JET_AJ]),
+                                        float(jp['mask'][JET_PFJ]),
+                                        float(jp['mask'][JET_STJ])])
+            core_thr = np.select(_sel, [float(jp['core'][JET_AJ]),
+                                        float(jp['core'][JET_PFJ]),
+                                        float(jp['core'][JET_STJ])])
+            mask_eff = mask_thr * gw_factor_300
+            core_eff = core_thr * gw_factor_300
+
+            jet_mask = wind_kts >= mask_eff
+            _n_jet = int(jet_mask.sum())
+            if _n_jet:
+                for _cid in (JET_STJ, JET_PFJ, JET_AJ):
+                    _n = int((jet_mask & (cls_grid_300 == _cid)).sum())
+                    print(f"  {JET_CLASS_NAMES[_cid]:>3}: {100.0 * _n / _n_jet:3.0f}% of "
+                          f"jet-grade cells (floor {jp['mask'][_cid]} kt · "
+                          f"jet-max core {jp['core'][_cid]} kt)")
+            print(f"• Gradient-wind gate scaling: x{float(np.nanmin(gw_factor_300)):.2f} "
+                  f"(subgeostrophic trough relief) to x{float(np.nanmax(gw_factor_300)):.2f} "
+                  f"(supergeostrophic ridge penalty)")
+
+            # --- TC firewall + trace mask ---------------------------------
+            # NaN-ing the flow field INSIDE the vortex matters as much as the
+            # seed gate: streamplot integrates 'both' directions, so a legit
+            # jet streamline that brushes a TC would otherwise get captured
+            # and loop the closed circulation. The trace floor is the
+            # per-class membership floor RELAXED 15%: streamplot terminates a
+            # trajectory one cell before NaN, so hard per-class floors would
+            # truncate an axis exactly at STJ/PFJ hand-off boundaries — the
+            # phasing zones the axes exist to show. The gradient-wind factor
+            # entering the TRACE floor is clamped at 1.0: the 1.15 ridge
+            # penalty would cancel the relax exactly where jets naturally
+            # sag (ridge apexes between streaks) and snap every STJ axis —
+            # detection stays supergeostrophic-aware, continuity doesn't pay.
+            trace_ok = (wind_kts >= mask_thr * np.minimum(gw_factor_300, 1.0)
+                        * 0.85) & (~vortex_cell_300)
+            u_jet = np.where(trace_ok, u_smooth, np.nan)
+            v_jet = np.where(trace_ok, v_smooth, np.nan)
+
+            # --- color field from class sentinels --------------------------
+            # classify_jet_airmass already applied the thermal boundaries
+            # (-16/-34 C), the |lat| gates, the STJ height floor, and BOTH
+            # curvature demotions (STJ = anticyclonic-only, AJ = cyclonic-
+            # only; each demotes to PFJ). Sentinels per class keep the
+            # streamline coloring crisp: AJ -40, PFJ -20, STJ 0, and a
+            # confirmed STJ/PFJ superposition paints +20 near its core.
+            jet_color_field = np.select(_sel, [-40.0, -20.0, 0.0])
+
+            print("• Scanning for jet maxes (per-class core floors, "
+                  "gradient-wind scaled, 2.5° neighborhood)...")
+            cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
+                                     cls_grid_300, core_eff, vortex_cell_300,
+                                     _tc_centres, t500_c, level,
+                                     gw_factor=gw_factor_300)
+
+            for c in cores:
+                if c['superposed']:
+                    _dlon_s = (grid_x - c['lon']) * np.cos(np.deg2rad(grid_y))
+                    _dd_s = np.hypot(_dlon_s, grid_y - c['lat'])
+                    jet_color_field[(_dd_s <= 3.0) &
+                                    (wind_kts >= jp['mask'][JET_PFJ])] = 20.0
+
+            # Cap the dynamic linewidth so the fixed 5-pt black halo always
+            # survives (the ME 200-hPa STJ tops 200 kt -> lw 6.7 uncapped).
+            lw_dynamic = np.minimum(wind_kts / 30.0, 4.5)
+
+            cmap_jets = ListedColormap([JET_CLASS_COLORS[JET_AJ],
+                                        JET_CLASS_COLORS[JET_PFJ],
+                                        JET_CLASS_COLORS[JET_STJ],
+                                        JET_SUP_COLOR])
+            bounds = [-80, -34, -16, 5, 40]
+            norm_jets = BoundaryNorm(bounds, cmap_jets.N)
+
+            x_1d = grid_x[0, :]
+            y_1d = grid_y[:, 0]
+
+            # One streamplot call PER seed: every call gets a fresh density
+            # occupancy grid, so parallel STJ/PFJ axes 3-6° apart BOTH render
+            # (a single call would suppress the second line as too close).
+            # The flip side: integration_direction='both' traces the WHOLE
+            # jet from any seed, so two same-class maxes far apart along ONE
+            # jet would stack duplicate axes. Draw strongest-first and skip a
+            # seed within 2° of an already-traced SAME-class trajectory —
+            # different classes are never suppressed (that's the split-flow
+            # case the per-seed calls exist for). Its jet-max star stays.
+            drawn_paths = {cid: np.empty((0, 2)) for cid in
+                           (JET_AJ, JET_PFJ, JET_STJ)}
+            for c in sorted(cores, key=lambda k: -k['kt']):
+                prev = drawn_paths[c['cls']]
+                if prev.size:
+                    _dlon_p = (prev[:, 0] - c['lon']) * np.cos(np.deg2rad(c['lat']))
+                    if float(np.min(np.hypot(_dlon_p, prev[:, 1] - c['lat']))) < 2.0:
+                        print(f"  ↩ {JET_CLASS_NAMES[c['cls']]} {c['kt']:.0f} kt at "
+                              f"({c['lat']:.1f}, {c['lon']:.1f}): same-class axis already "
+                              f"traced through here — marker kept, duplicate line skipped")
+                        continue
+                # Clamp the seed just inside the MAP FRAME: cartopy's
+                # streamplot regrids the vector field to the axes extent, so
+                # a seed in the 0.5° data fringe outside the frame raises
+                # "Starting point outside of data boundaries" — which the
+                # outer try/except would turn into a blank map. A fringe
+                # core's axis still traces from the frame edge along the
+                # whole jet (integration_direction='both').
+                _sx = float(np.clip(c['lon'], EXTENT[0] + _d_deg,
+                                    EXTENT[1] - _d_deg))
+                _sy = float(np.clip(c['lat'], EXTENT[2] + _d_deg,
+                                    EXTENT[3] - _d_deg))
+                strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
+                                     color=jet_color_field, cmap=cmap_jets, norm=norm_jets,
+                                     linewidth=lw_dynamic, arrowsize=3.0,
+                                     start_points=[(_sx, _sy)], density=2.0,
+                                     integration_direction='both',
+                                     zorder=4.5, transform=ccrs.PlateCarree())
+                strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                _segs = strm.lines.get_segments()
+                if _segs:
+                    drawn_paths[c['cls']] = np.vstack([prev] + _segs)
+            if cores:
+                for patch in ax.patches:
+                    if type(patch) == matplotlib.patches.FancyArrowPatch:
+                        patch.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+                        patch.set_zorder(4.6)
+
+            # --- jet max markers -------------------------------------------
+            # Stars stay at the true core; the "STJ 113 kt" tag is placed via
+            # place_map_label so it edge-flips inside the frame and dodges the
+            # city labels drawn earlier (and other stamps) instead of piling
+            # on top of them. reach scales with the domain so global adapter
+            # tags don't crowd the star.
+            _stamp_reach = max(0.4, 0.012 * (EXTENT[1] - EXTENT[0]))
+            # Register every star position first so a tag can't sit on a
+            # neighbouring core's star (same rule as the city dots).
+            register_label_anchors((c['lon'], c['lat']) for c in cores)
+            for c in cores:
+                _col = JET_SUP_COLOR if c['superposed'] else JET_CLASS_COLORS[c['cls']]
+                _tag = 'SUP' if c['superposed'] else JET_CLASS_NAMES[c['cls']]
+                ax.plot(c['lon'], c['lat'], marker='*', markersize=17,
+                        color=_col, markeredgecolor='black', markeredgewidth=1.5,
+                        zorder=5.2, transform=ccrs.PlateCarree(), clip_on=True)
+                place_map_label(ax, c['lon'], c['lat'], f"{_tag} {c['kt']:.0f} kt",
+                                color=_col, fontsize=10, reach=_stamp_reach,
+                                zorder=5.3)
+
+            # Legend entries only for classes actually PRESENT in-frame at
+            # jet grade (the AJ, gated to |lat|>=50, is structurally
+            # unreachable inside the CONUS/AU/ME frames — a permanent AJ
+            # entry there advertises a class that can never plot).
+            _fx = [pe.Stroke(linewidth=4, foreground='black'), pe.Normal()]
+            _inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
+                        (grid_y >= EXTENT[2]) & (grid_y <= EXTENT[3]))
+            handles = []
+            _cls_labels = (
+                (JET_STJ, f"STJ ≥{jp['mask'][JET_STJ]} kt · anticyclonic only"),
+                (JET_PFJ, f"PFJ ≥{jp['mask'][JET_PFJ]} kt · both curvatures"),
+                (JET_AJ,  f"AJ ≥{jp['mask'][JET_AJ]} kt · cyclonic only"),
+            )
+            for _cid, _lbl in _cls_labels:
+                if (jet_mask & (cls_grid_300 == _cid) & _inframe).any():
+                    handles.append(mlines.Line2D([], [], color=JET_CLASS_COLORS[_cid],
+                                                 lw=3, label=_lbl, path_effects=_fx))
+            if any(c['superposed'] for c in cores):
+                handles.append(mlines.Line2D([], [], color=JET_SUP_COLOR, lw=3,
+                                             label='STJ/PFJ superposed (shared energy)',
+                                             path_effects=_fx))
+            if cores:
+                handles.append(mlines.Line2D([], [], color='white', marker='*',
+                                             markersize=12, lw=0,
+                                             markeredgecolor='black',
+                                             label='Jet max (kt)', path_effects=_fx))
+
+            if handles:
+                leg_jets = ax.legend(handles=handles, loc='lower right',
+                                     facecolor=LAND_COLOR, edgecolor='black', labelcolor='white',
+                                     fontsize=10, title="Jet Stream Cores", fancybox=True)
+                leg_jets.get_title().set_color('white')
+                leg_jets.get_title().set_fontweight('bold')
+                outline_legend(leg_jets)
+                ax.add_artist(leg_jets)
+
+            print("="*50 + "\n")
+
+        # 4. Shortwave Troughs & Ridges (Orthogonal Kinematics, v=0 method)
+        if level in [50000, 70000]:
+            draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable)
+
+        # =========================================================
+
+        if plot_vort_max and variable == 'vorticity':
+            from scipy.ndimage import maximum_filter
+            vort_max = maximum_filter(data, size=15)
+            local_max = (data == vort_max) & (data > 10)
+            y_idx, x_idx = np.where(local_max)
+            
+            for i in range(len(y_idx)):
+                lon_val = grid_x[y_idx[i], x_idx[i]]
+                lat_val = grid_y[y_idx[i], x_idx[i]]
+                
+                if (EXTENT[0] <= lon_val <= EXTENT[1]) and (EXTENT[2] <= lat_val <= EXTENT[3]):
+                    ax.plot(lon_val, lat_val, 'X',
+                            color='yellow', markersize=14, markeredgecolor='black', 
+                            markeredgewidth=2, zorder=6, transform=ccrs.PlateCarree(), clip_on=True)
+                    ax.text(lon_val + 0.4, lat_val + 0.4,
+                            f"{data[y_idx[i], x_idx[i]]:.0f}", color='yellow', fontsize=10,
+                            fontweight='bold', path_effects=TEXT_OUTLINE, zorder=7, 
+                            transform=ccrs.PlateCarree(), clip_on=True)
+
+        skip = sector_barb_skip(24 if not plot_vort_max else 16)
+        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip], u_wind_knots[::skip, ::skip], v_wind_knots[::skip, ::skip], 
+                 transform=ccrs.PlateCarree(), length=6, color='black', zorder=4)
+
+        draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
+                              x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+        plt.close(fig)
+        buf.seek(0)
+        return buf
+    except Exception as e:
+        logging.error(f"Upper Air Generation Error: {e}", exc_info=True)
+        return None
+    
+# ====================================================================
+# 7. UNIFIED PIPELINE RUNNERS
+# ====================================================================
+
+def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, file_tag=None, run_date=None):
+    """RAP-only pipeline with actual GOES-16 overlay integration.
+
+    ``run_date`` (optional): stamp for the header + filename. Defaults to now
+    (analysis). Forecast adapters (WPac/AU --fhr, forecast_maps.py) pass the
+    forecast VALID time here so the map header and filename reflect it."""
+    if run_date is None:
+        run_date = analysis_stamp()
+    
+    grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(level, EXTENT)
+    
+    sat_ds, sat_var, wv_composite = None, None, None
+    if wv_background:
+        if SECTOR_KEY is not None:
+            # SPC sub-sector: a single near-nadir bird (GOES-West for the 3 western
+            # sectors, GOES-East for the rest) reprojected to PlateCarree, INSTEAD of
+            # the two-bird composite -- one clean shot with no seam over a box small
+            # enough that one bird sees all of it well.
+            _bird = _SPC_SECTOR_BIRD.get(SECTOR_KEY, 'goes_east')
+            wv_composite = fetch_goes_wv_single(EXTENT, _bird)
+        else:
+            # Full CONUS (or an adapter region): the GOES East+West composite --
+            # nadir-quality coast to coast, since no single bird images all of CONUS well.
+            wv_composite = fetch_composite_wv(EXTENT)
+        # Either way, fall back to the single GOES-East fetch, then the RH simulation.
+        if wv_composite is None:
+            sat_ds, sat_var = fetch_goes_ch9()
+
+    if grid_x is not None:
+        # WV products (every region -- CONUS + all adapters route through here):
+        # draw geography RED over a black halo. The usual theme colors disappear
+        # into the WV palette -- its cold end IS teal/light-blue (kills the
+        # adapters' cyan), most of the map is blue (kills black), and white
+        # reads as height contours. Nothing else on a WV chart is a red line.
+        # Set/restore around the render only, so every other product keeps its
+        # region's theme.
+        global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+        _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+        if wv_background:
+            COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'red'
+            GEO_HALO = 'black'
+        try:
+            buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
+                                         level, variable, cmap, title, cb_label, levels,
+                                         wv_background=wv_background, plot_vort_max=plot_vort_max,
+                                         sat_ds=sat_ds, sat_var=sat_var, wv_composite=wv_composite)
+        finally:
+            if wv_background:
+                COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+        if buf:
+            os.makedirs(OUTPUT_DIR, exist_ok=True)
+            stem = file_tag if file_tag else variable
+            filename = sector_filename(f"{stem}_{int(level/100)}mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+            out_path = os.path.join(OUTPUT_DIR, filename)
+            with open(out_path, 'wb') as f: 
+                f.write(buf.getbuffer())
+            logging.info(f"✅ Generated {filename}")
+            # Optional per-adapter post-processing (e.g. Mideast side-crop). Runs
+            # BEFORE the 'Saved' line so the GUI never previews an un-cropped file.
+            if callable(POST_SAVE_HOOK):
+                try:
+                    POST_SAVE_HOOK(out_path)
+                except Exception as _e:
+                    logging.warning(f"POST_SAVE_HOOK failed on {filename}: {_e}")
+            # Full-path line so the GUI's DYNAMIC preview regex ('✅ ... Saved:
+            # <path>.png') resolves the file. A bare 'Generated <filename>' does
+            # not exist relative to the GUI's CWD (the PNG lives in OUTPUT_DIR).
+            print(f"✅ Saved: {out_path}", flush=True)
+
+def run_wind300():
+    logging.info("Starting 300mb pipeline with Dual-Level Jet Axis fetch...")
+    
+    # Standard 300mb fetch
+    grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(30000, EXTENT)
+    
+    # Dual-fetch: Get 500mb solely for the Jet Axes thermal masking
+    _, _, _, _, _, temp_500, _ = blend_upper_air_models(50000, EXTENT)
+    
+    if grid_x is not None:
+        run_date = analysis_stamp()
+        buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, 
+                                     30000, 'wind_speed', 'cool', 
+                                     'RAP Analysis: 300-hPa Jet Stream, Streaks & Axes', 
+                                     'Wind Speed (knots)', np.arange(20, 201, 10),
+                                     temp_500=temp_500)
+        if buf:
+            filename = sector_filename(f"wind_speed_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+            save_map_buf(buf, os.path.join(OUTPUT_DIR, filename))
+
+def run_wind200():
+    logging.info("Starting 200mb pipeline with Dual-Level Jet Axis fetch...")
+
+    # Standard 200mb fetch (the level where the subtropical/polar jet cores peak)
+    grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(20000, EXTENT)
+
+    # Dual-fetch: Get 500mb solely for the Jet Axes thermal masking
+    _, _, _, _, _, temp_500, _ = blend_upper_air_models(50000, EXTENT)
+
+    if grid_x is not None:
+        run_date = analysis_stamp()
+        buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
+                                     20000, 'wind_speed', 'cool',
+                                     'RAP Analysis: 200-hPa Jet Stream, Streaks & Axes',
+                                     'Wind Speed (knots)', np.arange(20, 231, 10),
+                                     temp_500=temp_500)
+        if buf:
+            filename = sector_filename(f"wind_speed_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+            save_map_buf(buf, os.path.join(OUTPUT_DIR, filename))
+
+def run_wind500():
+    run_upper_air_pipeline(50000, 'wind_speed', 'YlOrBr', 'RAP Analysis: 500-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 181, 10))
+
+def run_vort500():
+    run_upper_air_pipeline(50000, 'vorticity', 'seismic', 'RAP Analysis: 500-hPa Relative Vorticity and Heights', 'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41), plot_vort_max=True)
+
+def run_temp500():
+    run_upper_air_pipeline(50000, 'temperature', 'RdYlBu_r', 'RAP Analysis: 500-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-54, 7, 3))
+
+def run_temp700():
+    run_upper_air_pipeline(70000, 'temperature', 'RdYlBu_r', 'RAP Analysis: 700-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-33, 22, 3))
+
+def run_temp850():
+    run_upper_air_pipeline(85000, 'temperature', 'RdYlBu_r', 'RAP Analysis: 850-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-27, 31, 3))
+
+def run_500wv():
+    run_upper_air_pipeline(50000, 'vorticity', 'RdBu_r',
+                           'RAP 500mb Analysis — Water Vapor / Heights / Vort Max',
+                           'Vorticity (10⁻⁵ s⁻¹)', np.linspace(-25, 25, 51),
+                           wv_background=True, plot_vort_max=True, file_tag='vorticity_wv')
+
+
+def _fetch_precip_rate_ncss(catalog_url, extent, fhr_hook=None):
+    """Surface precip RATE in mm/hr over `extent` from any TDS NCSS dataset.
+    Prefers an instantaneous Precipitation_rate variable (kg m-2 s-1 -> x3600);
+    falls back to a 1-hr (then any) precipitation Accumulation, whose mm over
+    the interval reads as ~mm/hr. `fhr_hook(query)` lets adapters inject their
+    forecast-hour selection so --fhr charts get precip at the VALID time.
+    Returns (lon2d, lat2d, rate_mmhr) or None -- callers treat None as
+    'no precip layer', never an error."""
+    try:
+        ds = _tds_subset(catalog_url)
+        avail = set(ds.variables)
+        var, scale = None, 3600.0
+        if 'Precipitation_rate_surface' in avail:
+            var = 'Precipitation_rate_surface'
+        else:
+            var = next((v for v in sorted(avail) if v.startswith('Precipitation_rate')), None)
+        if var is None:
+            var = next((v for v in sorted(avail)
+                        if 'precipitation' in v.lower() and '1hr_Accumulation' in v), None) \
+                  or next((v for v in sorted(avail)
+                           if 'precipitation' in v.lower() and 'Accumulation' in v), None)
+            scale = 1.0
+        if var is None:
+            logging.info("Precip layer: dataset has no precipitation variable; skipping.")
+            return None
+        q = ds.query()
+        q.lonlat_box(north=extent[3] + 2, south=extent[2] - 2,
+                     east=extent[1] + 2, west=extent[0] - 2)
+        q.accept('netcdf4'); q.add_lonlat(True); q.variables(var)
+        if fhr_hook:
+            fhr_hook(q)
+        else:
+            _apply_analysis_time(q)
+        data = ds.get_data(q)
+        v = np.ma.filled(np.squeeze(data.variables[var][:]), np.nan).astype('float64')
+        if v.ndim == 3:
+            v = v[0]
+        lon = data.variables['lon' if 'lon' in data.variables else 'longitude'][:]
+        lat = data.variables['lat' if 'lat' in data.variables else 'latitude'][:]
+        lon = np.ma.filled(np.squeeze(lon), np.nan).astype('float64')
+        lat = np.ma.filled(np.squeeze(lat), np.nan).astype('float64')
+        lon = np.where(lon > 180.0, lon - 360.0, lon)   # GFS serves 0-360 (see adapters)
+        if lon.ndim == 1:
+            lon2d, lat2d = np.meshgrid(lon, lat)
+        else:
+            lon2d, lat2d = lon, lat
+        logging.info(f"Precip layer: {var} fetched ({v.shape}).")
+        return lon2d, lat2d, v * scale
+    except Exception as e:
+        logging.warning(f"Precip layer unavailable ({e}).")
+        return None
+
+
+def fetch_precip_rate(extent):
+    """Default (CONUS) precip source for the thickness chart: RAP surface rate.
+    Regional adapters repoint this name at their own model in their patch
+    block, e.g.
+        wm.fetch_precip_rate = lambda ext: wm._fetch_precip_rate_ncss(
+            GFS_CATALOG, ext, _apply_fhr)
+    run_thickness_pipeline resolves it from wm's globals at call time."""
+    return _fetch_precip_rate_ncss(
+        'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml',
+        extent)
+
+
+def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
+    """MSLP & 1000–500 hPa thickness — the classic rain/snow-line panel.
+
+    Dual-level fetch through blend_upper_air_models (both calls resolve
+    fetch_upper_air_model from module globals, so every regional adapter's
+    model patch applies automatically — RAP here, GFS in the adapters):
+    thickness = (Z500 − Z1000)/10 dam. MSLP is approximated from the 1000 hPa
+    height (p ≈ 1000 + Z1000/8 hPa, the standard ~8 m-per-hPa near-surface
+    conversion) so the product needs NO per-region surface fetch and no
+    satellite imagery — one data path for every region.
+
+    Rendering follows the classic convention: thickness fill anchored on
+    540 dam (blue = cold/snow side everywhere on Earth), dashed thickness
+    contours blue below / red above, with three accented reference lines —
+    528 (purple, deep-cold/reliable-snow), 540 (bold blue, rain/snow line)
+    and 570 (orange, warm-side airmass edge) — plus a small key, and the
+    house white isobars (draw_isobars) on top. Called directly by the
+    regional adapters' run_thickness() with their own title/file_tag/time."""
+    if run_date is None:
+        run_date = analysis_stamp()
+    if title is None:
+        title = 'RAP Analysis: MSLP & 1000–500 hPa Thickness'
+
+    grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, EXTENT)
+    _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, EXTENT)
+    if grid_x is None or hgt500 is None or hgt1000 is None:
+        logging.error("Thickness: upper-air fetch failed (need BOTH 500 and 1000 hPa heights).")
+        return
+
+    thk = gaussian_filter((np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)  # dam
+    mslp = 1000.0 + np.asarray(hgt1000) / 8.0                                            # hPa
+
+    # 850 mb flow: barbs crossing the thickness isopleths read directly as
+    # warm/cold advection (thickness lines are column isotherms). Optional --
+    # a failed fetch just drops the barbs, never the chart.
+    u850 = v850 = None
+    try:
+        _g8x, _g8y, _h8, u850, v850, _t8, _r8 = blend_upper_air_models(85000, EXTENT)
+    except Exception as _e:
+        logging.warning(f"Thickness: 850 mb winds unavailable ({_e}).")
+
+    # Precip-rate layer: where the weather actually is (essential in summer,
+    # when the thickness field itself is nearly flat). Adapter-patchable.
+    precip = None
+    try:
+        precip = fetch_precip_rate(EXTENT)
+    except Exception as _e:
+        logging.warning(f"Thickness: precip layer unavailable ({_e}).")
+
+    try:
+        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
+        ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+        _draw_geo_features(ax)
+
+        gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
+        gl.top_labels = False; gl.right_labels = False
+        gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+        _tray = add_map_glass_tray(fig, ax)
+
+        draw_interstates_from_shapefile(ax)
+        draw_major_cities(ax)
+
+        # Fill: anchored at 540 dam so blue always reads "cold sector", with a
+        # range wide enough for arctic CONUS outbreaks (~480) through the deep
+        # tropics (~595) without per-region tuning.
+        fill_levels = np.arange(474, 601, 3)
+        norm = mcolors.TwoSlopeNorm(vmin=474, vcenter=540, vmax=600)
+        cf = ax.contourf(grid_x, grid_y, thk, levels=fill_levels, cmap='RdYlBu_r',
+                         norm=norm, alpha=0.60, zorder=1.2, extend='both',
+                         transform=ccrs.PlateCarree())
+
+        # Precip rate over the thickness fill, under the contour lines. Masked
+        # below 0.2 mm/hr so dry air keeps the thickness coloring.
+        pf = None
+        p_levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+        if precip is not None:
+            plon, plat, prate = precip
+            pr = np.ma.masked_invalid(np.ma.masked_less(prate, 0.2))
+            if pr.count() > 0:
+                p_cmap = mcolors.ListedColormap(['#9BE29B', '#4FCB4F', '#1FA81F',
+                                                 '#F7F754', '#F7B32B', '#EE5A2A',
+                                                 '#C21F1F'])
+                p_cmap.set_over('#7A0F0F')
+                p_norm = mcolors.BoundaryNorm(p_levels, p_cmap.N)
+                pf = ax.contourf(plon, plat, pr, levels=p_levels, cmap=p_cmap,
+                                 norm=p_norm, alpha=0.9, zorder=1.6, extend='max',
+                                 transform=ccrs.PlateCarree())
+
+        # Classic dashed thickness lines, 6 dam apart: blue cold of 540, red
+        # warm of it. Three reference lines are pulled out of the generic sets
+        # and drawn bold in their own colors — the canonical trio a forecaster
+        # eyeballs first: 528 (deep-cold core; snow accumulates at low
+        # elevation / sea level), 540 (the classic rain/snow line), and 570
+        # (warm-side airmass boundary; ~poleward edge of the warm sector).
+        _accent = {528, 540, 570}
+        blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
+        red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
+        line_specs = [
+            (blue_bg, '#2E7DFF', 1.6),   # ordinary cold-side lines
+            (red_bg,  '#FF4536', 1.6),   # ordinary warm-side lines
+            ([528],   '#B84DFF', 3.0),   # purple: deep-cold / reliable-snow line
+            ([540],   '#2E7DFF', 3.4),   # blue (bold): classic rain/snow line
+            ([570],   '#FF8C1A', 3.0),   # orange: warm-side airmass boundary
+        ]
+        for lv, color, lw in line_specs:
+            cs = ax.contour(grid_x, grid_y, thk, levels=lv, colors=color,
+                            linewidths=lw, linestyles='dashed', zorder=2.2,
+                            transform=ccrs.PlateCarree())
+            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.6, foreground='black'), pe.Normal()])
+            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=10, fontsize=10)
+            for lb in labels:
+                lb.set_fontweight('bold')
+                lb.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+
+        # Compact key for the three accented reference lines (self-documents
+        # the color code without the reader needing to know the convention).
+        try:
+            from matplotlib.lines import Line2D
+            _thk_key = [
+                Line2D([0], [0], color='#B84DFF', lw=3.0, ls='--',
+                       label='528 — cold core (snow sticks at low elev.)'),
+                Line2D([0], [0], color='#2E7DFF', lw=3.4, ls='--',
+                       label='540 — rain/snow line'),
+                Line2D([0], [0], color='#FF8C1A', lw=3.0, ls='--',
+                       label='570 — warm-side airmass edge'),
+            ]
+            leg = ax.legend(handles=_thk_key, loc='upper left', fontsize=9,
+                            framealpha=0.35, facecolor='black', edgecolor='white',
+                            labelcolor='white', borderpad=0.6, handlelength=2.4)
+            leg.set_zorder(20)  # above the reference city names (z 12)
+            for _lt in leg.get_texts():
+                _lt.set_path_effects(TEXT_OUTLINE)
+        except Exception as _e:
+            logging.warning(f"Thickness: reference-line key skipped ({_e}).")
+
+        # House white isobars over the top (draw_isobars smooths internally).
+        draw_isobars(ax, grid_x, grid_y, mslp, np.arange(940, 1081, 4), fmt='%d mb')
+
+        # H/L pressure centers straight from the field: local extrema of the
+        # SAME smoothed surface draw_isobars contours, so the symbols always sit
+        # inside their own closed isobars. Field-derived (not WPC) so it works
+        # in every basin; dedupe keeps plateau ties from stacking symbols.
+        try:
+            from scipy.ndimage import minimum_filter, maximum_filter
+            ps = gaussian_filter(mslp, sigma=3.0)
+            nb = int(max(25, min(75, min(ps.shape) // 3)) // 2 * 2 + 1)
+            edge = 12
+            placed = []
+            for flag, color, filt in (('L', '#FF4536', minimum_filter(ps, size=nb)),
+                                      ('H', '#2E7DFF', maximum_filter(ps, size=nb))):
+                yy, xx = np.where(ps == filt)
+                for y, x in zip(yy, xx):
+                    if not (edge <= y < ps.shape[0] - edge and edge <= x < ps.shape[1] - edge):
+                        continue
+                    if any(abs(y - py) < nb // 2 and abs(x - px) < nb // 2 for py, px in placed):
+                        continue
+                    placed.append((y, x))
+                    ax.text(grid_x[y, x], grid_y[y, x], flag, color=color, fontsize=26,
+                            fontweight='bold', ha='center', va='center', zorder=6,
+                            path_effects=TEXT_OUTLINE, transform=ccrs.PlateCarree(),
+                            clip_on=True)
+                    ax.text(grid_x[y, x], grid_y[y, x] - 0.8, f"{ps[y, x]:.0f}",
+                            color='white', fontsize=10, fontweight='bold', ha='center',
+                            va='top', zorder=6, path_effects=TEXT_OUTLINE,
+                            transform=ccrs.PlateCarree(), clip_on=True)
+        except Exception as _e:
+            logging.warning(f"Thickness: H/L markers skipped ({_e}).")
+
+        # 850 mb barbs; per-barb hemisphere flip so SH domains (and domains
+        # straddling the equator, e.g. WPac) follow the local convention.
+        if u850 is not None and v850 is not None:
+            skip = sector_barb_skip(24)
+            uk, vk = np.asarray(u850) * 1.94384, np.asarray(v850) * 1.94384
+            ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                     uk[::skip, ::skip], vk[::skip, ::skip],
+                     transform=ccrs.PlateCarree(), length=6, color='black', zorder=4,
+                     flip_barb=(grid_y[::skip, ::skip] < 0))
+            ax.text(0.988, 0.018, 'barbs: 850 mb wind (kt)', transform=ax.transAxes,
+                    ha='right', va='bottom', color='white', fontsize=10,
+                    fontweight='bold', path_effects=TEXT_OUTLINE, zorder=10)
+
+        if pf is not None:
+            # Twin under-map bars: thickness left, precip right (same rect
+            # geometry as add_clean_colorbar, split ~60/36).
+            try:
+                ax.apply_aspect()
+            except Exception:
+                pass
+            pos = ax.get_position()
+            _x0, _w = pos.x0 + 0.004, pos.width - 0.008
+            cb1 = fig.colorbar(cf, cax=fig.add_axes([_x0, 0.095, _w * 0.56, 0.025]),
+                               orientation='horizontal', extend='both')
+            cb1.set_label('1000–500 hPa Thickness (dam)', fontsize=13,
+                          fontweight='bold', color='white', labelpad=10)
+            cb2 = fig.colorbar(pf, cax=fig.add_axes([_x0 + _w * 0.64, 0.095, _w * 0.36, 0.025]),
+                               orientation='horizontal', extend='max')
+            cb2.set_label('Precip Rate (mm/hr)', fontsize=13,
+                          fontweight='bold', color='white', labelpad=10)
+            cb2.set_ticks(p_levels)
+            cb2.ax.set_xticklabels(['0.2', '0.5', '1', '2', '4', '8', '16', '32'])
+            for cb in (cb1, cb2):
+                cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+                cb.ax.tick_params(axis='x', length=0, colors='white')
+                for tl in cb.ax.get_xticklabels():
+                    tl.set_fontsize(10); tl.set_fontweight('bold'); tl.set_color('white')
+                    tl.set_path_effects(TEXT_OUTLINE)
+                try:
+                    glassify_colorbar(fig, cb)
+                except Exception:
+                    pass
+        else:
+            add_clean_colorbar(fig, ax, cf, '1000–500 hPa Thickness (dam)')
+
+        draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
+                              x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
+        out_path = os.path.join(OUTPUT_DIR, filename)
+        plt.savefig(out_path, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        if callable(POST_SAVE_HOOK):
+            try:
+                POST_SAVE_HOOK(out_path)
+            except Exception as _e:
+                logging.warning(f"POST_SAVE_HOOK failed on {filename}: {_e}")
+        logging.info(f"✅ Generated {filename}")
+        print(f"✅ Saved: {out_path}", flush=True)
+    except Exception as e:
+        logging.error(f"Thickness map generation error: {e}", exc_info=True)
+
+
+def run_thickness():
+    run_thickness_pipeline()
+
+
+def run_rh925():
+    run_upper_air_pipeline(92500, 'relative_humidity', 'BuGn', 'RAP Analysis: 925-hPa Relative Humidity and Heights', 'Relative Humidity (%)', np.arange(10, 101, 5))
+
+def run_rh850():
+    run_upper_air_pipeline(85000, 'relative_humidity', 'BuGn', 'RAP Analysis: 850-hPa Relative Humidity and Heights', 'Relative Humidity (%)', np.arange(10, 101, 5))
+
+def run_rh700():
+    run_upper_air_pipeline(70000, 'relative_humidity', 'BuGn', 'RAP Analysis: 700-hPa Relative Humidity and Heights', 'Relative Humidity (%)', np.arange(10, 101, 5))
+
+def run_rh500():
+    run_upper_air_pipeline(50000, 'relative_humidity', 'BuGn', 'RAP Analysis: 500-hPa Relative Humidity and Heights', 'Relative Humidity (%)', np.arange(10, 101, 5))
+
+def run_rh300():
+    run_upper_air_pipeline(30000, 'relative_humidity', 'BuGn', 'RAP Analysis: 300-hPa Relative Humidity and Heights', 'Relative Humidity (%)', np.arange(10, 101, 5))
+
+def run_fronto700():
+    run_upper_air_pipeline(70000, 'frontogenesis', 'RdBu_r', 'RAP Analysis: 700-hPa Frontogenesis and Heights', 'Frontogenesis (K/100km/3hr)', np.linspace(-6, 6, 41))
+
+def run_wind850():
+    run_upper_air_pipeline(85000, 'wind_speed', 'YlOrBr', 'RAP Analysis: 850-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 141, 10))
+
+def run_dew850():
+    run_upper_air_pipeline(85000, 'dewpoint', 'BuGn', 'RAP Analysis: 850-hPa Dewpoint and Heights', 'Dewpoint (°C)', np.arange(-40, 31, 2))
+
+def run_mAdv850():
+    run_upper_air_pipeline(85000, 'moisture_advection', 'BrBG', 'RAP Analysis: 850-hPa Moisture Advection and Heights', 'Moisture Advection (g/kg/hr)', np.arange(-3, 3.01, 0.2))
+
+def run_tAdv850():
+    run_upper_air_pipeline(85000, 'temp_advection', 'RdBu_r', 'RAP Analysis: 850-hPa Temperature Advection and Heights', 'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+# --- 925 hPa suite (same params as the forecast_maps.py versions) ---
+def run_wind925():
+    run_upper_air_pipeline(92500, 'wind_speed', 'YlOrBr', 'RAP Analysis: 925-hPa Wind Speeds and Heights', 'Wind Speed (knots)', np.arange(20, 121, 10))
+
+def run_dew925():
+    run_upper_air_pipeline(92500, 'dewpoint', 'BuGn', 'RAP Analysis: 925-hPa Dewpoint and Heights', 'Dewpoint (°C)', np.arange(-30, 33, 2))
+
+def run_tAdv925():
+    run_upper_air_pipeline(92500, 'temp_advection', 'RdBu_r', 'RAP Analysis: 925-hPa Temperature Advection and Heights', 'Temperature Advection (K/hour)', np.arange(-3, 3.01, 0.25))
+
+def run_mAdv925():
+    run_upper_air_pipeline(92500, 'moisture_advection', 'BrBG', 'RAP Analysis: 925-hPa Moisture Advection and Heights', 'Moisture Advection (g/kg/hr)', np.arange(-4, 4.01, 0.25))
+
+def run_divcon300():
+    run_upper_air_pipeline(30000, 'divergence', 'RdBu_r', 'RAP Analysis: 300-hPa Divergence and Heights', 'Divergence ($10^{-5}$ s$^{-1}$)', np.linspace(-15, 15, 31))
+
+def run_mslp():
+    generate_mslp_temp_map()
+
+def run_pwat():
+    generate_pwat_map()
+
+def run_surfrh():
+    generate_surface_rh_map()
+
+def run_surfdew():
+    generate_surface_dewpoint_map()
+
+# --- CAPE suite (CONUS RAP analysis + --sector) ---------------------
+def run_sbcape():
+    generate_cape_map('sbcape', title='RAP Analysis: Surface-Based CAPE & CIN',
+                      file_tag='sbcape')
+
+def run_mlcape():
+    generate_cape_map('mlcape', title='RAP Analysis: 100-mb Mixed-Layer CAPE & CIN',
+                      file_tag='mlcape')
+
+def run_mucape():
+    generate_cape_map('mucape', title='RAP Analysis: Most-Unstable CAPE & CIN',
+                      file_tag='mucape')
+
+def run_ncape():
+    generate_cape_map('ncape', title='RAP Analysis: Normalized CAPE (MU)',
+                      file_tag='ncape')
+
+def run_dcape():
+    generate_cape_map('dcape', title='RAP Analysis: Downdraft CAPE',
+                      file_tag='dcape')
+
+def run_cape3():
+    generate_cape_map('cape3', title='RAP Analysis: 0-3 km Mixed-Layer CAPE',
+                      file_tag='cape3')
+
+# --- Radio propagation (CONUS RAP analysis + --sector) ---------------
+def run_tropo():
+    generate_tropo_map(title='RAP Analysis: Tropospheric Ducting — '
+                             'VHF/UHF Radio Propagation',
+                       file_tag='tropo')
+
+# --- Bulk shear suite (CONUS RAP analysis + --sector) ----------------
+def run_eshear():
+    generate_shear_map('eshear', title='RAP Analysis: Effective Bulk Shear',
+                       file_tag='eshear')
+
+def run_shear1():
+    generate_shear_map('shear1', title='RAP Analysis: Sfc-1 km Bulk Shear',
+                       file_tag='shear1')
+
+def run_shear3():
+    generate_shear_map('shear3', title='RAP Analysis: Sfc-3 km Bulk Shear',
+                       file_tag='shear3')
+
+def run_shear6():
+    generate_shear_map('shear6', title='RAP Analysis: Sfc-6 km Bulk Shear',
+                       file_tag='shear6')
+
+def run_shear8():
+    generate_shear_map('shear8', title='RAP Analysis: Sfc-8 km Bulk Shear',
+                       file_tag='shear8')
+
+def run_muli():
+    generate_muli_map(title='RAP Analysis: Most-Unstable Lifted Index & 850/500 mb Winds',
+                      file_tag='muli')
+
+# --- Supercell / sig-tornado composites (CONUS RAP + --sector) -------
+def run_scp():
+    generate_composite_map('scp', title='RAP Analysis: Supercell Composite (Right-Moving)',
+                           file_tag='scp')
+
+def run_scplm():
+    generate_composite_map('scplm', title='RAP Analysis: Supercell Composite (Left-Moving)',
+                           file_tag='scplm')
+
+def run_sigtor():
+    generate_composite_map('sigtor', title='RAP Analysis: Significant Tornado Parameter (Effective Layer)',
+                           file_tag='sigtor')
+
+def run_sigtorf():
+    generate_composite_map('sigtorf', title='RAP Analysis: Significant Tornado Parameter (Fixed Layer)',
+                           file_tag='sigtorf')
+
+def run_mueshear():
+    generate_cape_shear_map('mueshear', title='RAP Analysis: MUCAPE & Effective Bulk Shear',
+                            file_tag='mueshear')
+
+def run_mleshear():
+    generate_cape_shear_map('mleshear', title='RAP Analysis: ML CAPE & Effective Bulk Shear',
+                            file_tag='mleshear')
+
+def run_sbshear():
+    generate_cape_shear_map('sbshear', title='RAP Analysis: SBCAPE & Sfc-6 km Bulk Shear',
+                            file_tag='sbshear')
+
+# --- NWS outlook products (CONUS + --sector) ------------------------
+def run_spc1(): generate_outlook_map('spc', 1)
+def run_spc2(): generate_outlook_map('spc', 2)
+def run_spc3(): generate_outlook_map('spc', 3)
+def run_ero1(): generate_outlook_map('ero', 1)
+def run_ero2(): generate_outlook_map('ero', 2)
+def run_ero3(): generate_outlook_map('ero', 3)
+def run_fire1(): generate_outlook_map('fire', 1)
+def run_prob3(): generate_outlook_map('prob', 3)
+def run_torn1(): generate_outlook_map('torn', 1)
+def run_torn2(): generate_outlook_map('torn', 2)
+def run_hail1(): generate_outlook_map('hail', 1)
+def run_hail2(): generate_outlook_map('hail', 2)
+def run_wind1(): generate_outlook_map('wind', 1)
+def run_wind2(): generate_outlook_map('wind', 2)
+def run_cpc610t(): generate_outlook_map('cpc', lead='610', var='temp')
+def run_cpc610p(): generate_outlook_map('cpc', lead='610', var='prcp')
+def run_cpc814t(): generate_outlook_map('cpc', lead='814', var='temp')
+def run_cpc814p(): generate_outlook_map('cpc', lead='814', var='prcp')
+
+# ====================================================================
+# SCRIPT ENTRY POINT
+# ====================================================================
+
+# ---- past-hour animation plumbing (COD-mesoanalysis-style scrolling) ----
+_PAST_MAX = 72   # UCAR keeps ~2-3 days of RAP/HRRR/RTMA; beyond this the Best
+                 # series would silently snap to its oldest hour
+
+
+def _parse_past_spec(spec):
+    """--past hours-ago spec -> list of ints, OLDEST FIRST (so animations
+    play forward in time). '6' -> [6]; '24-0/3' (either bound order; step
+    defaults to 1) -> [24, 21, ..., 0]. Clamped to 0.._PAST_MAX."""
+    spec = str(spec).strip()
+    m = re.match(r'^(\d+)\s*-\s*(\d+)(?:\s*/\s*(\d+))?$', spec)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        step = int(m.group(3) or 1) or 1
+        lo, hi = min(a, b), max(a, b)
+        hours = list(range(hi, lo - 1, -step))
+    elif spec.isdigit():
+        hours = [int(spec)]
+    else:
+        raise ValueError(f"--past wants 'H' or 'A-B/S' hours ago (got '{spec}')")
+    clamped = sorted({min(max(h, 0), _PAST_MAX) for h in hours}, reverse=True)
+    if clamped != hours:
+        logging.warning(f"--past clamped to 0-{_PAST_MAX} h ago (UCAR archive depth).")
+    return clamped
+
+
+def _find_ffmpeg():
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _finish_animation(frames_dir, frames, fps):
+    """Encode the MP4 (when ffmpeg is available) and print the ANIM_* manifest
+    sat.py / forecast_maps.py emit, so the GUI hands the frames to its
+    in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
+    mp4_path = ""
+    exe = _find_ffmpeg()
+    if not exe:
+        print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
+              "pip install imageio-ffmpeg", flush=True)
+    else:
+        mp4_path = os.path.join(frames_dir, "anim.mp4")
+        try:
+            h0, w0 = plt.imread(frames[0]).shape[:2]
+            w0 -= w0 % 2
+            h0 -= h0 % 2
+            vf = (f"scale={w0}:{h0}:force_original_aspect_ratio=decrease,"
+                  f"pad={w0}:{h0}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+        except Exception:
+            vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        cmd = [exe, "-y", "-framerate", str(fps),
+               "-i", os.path.join(frames_dir, "frame_%03d.png"),
+               "-vf", vf, "-c:v", "libx264", "-crf", "18",
+               "-pix_fmt", "yuv420p", mp4_path]
+        try:
+            import subprocess as _sp
+            _sp.run(cmd, check=True, capture_output=True, text=True)
+        except Exception as e:
+            err = (getattr(e, 'stderr', '') or str(e)).strip()[-300:]
+            print(f"ANIM_MP4_NOTE ffmpeg failed: {err}", flush=True)
+            mp4_path = ""
+    print(f"ANIM_FRAMES_DIR {os.path.abspath(frames_dir)}")
+    print(f"ANIM_FRAME_COUNT {len(frames)}")
+    print(f"ANIM_FPS {fps}")
+    print(f"ANIM_MP4 {mp4_path or 'NONE'}", flush=True)
+
+
+# Products that only exist as a CURRENT issuance — there is no archived-hour
+# form to scroll through, so --past refuses them instead of re-rendering the
+# same current chart under misleading past-hour labels.
+_CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
+                 'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
+                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Frostbyte CONUS Map Generator")
+    subparsers = parser.add_subparsers(dest='command', required=True, help='Map type target')
+
+    # Shared --sector option: SPC mesoanalysis-style regional zooms.
+    sector_parent = argparse.ArgumentParser(add_help=False)
+    sector_parent.add_argument('--sector', choices=sorted(SPC_SECTORS), default=None, metavar='KEY',
+                               help='SPC mesoscale sector: ' +
+                                    ', '.join(f"{k}={v[0]}" for k, v in SPC_SECTORS.items()))
+    sector_parent.add_argument('--past', default=None, metavar='SPEC',
+                               help="render ARCHIVED analysis hours (COD-style "
+                                    "time scroll off UCAR's Best time series, "
+                                    f"~last {_PAST_MAX} h): '6' = one chart 6 h "
+                                    "ago; '24-0/3' = every 3rd hour from 24 h "
+                                    "ago to now (use with --animate)")
+    sector_parent.add_argument('--animate', action='store_true',
+                               help="render the --past range as animation "
+                                    "frames, emit the ANIM_* manifest for the "
+                                    "GUI flip-player, and encode an MP4 when "
+                                    "ffmpeg is available")
+    sector_parent.add_argument('--fps', default='8', metavar='N',
+                               help='animation playback rate (with --animate)')
+
+    # Surface analysis: NDBC buoy (water) and METAR (land) obs are both
+    # assimilated into the grids by default (live-obs only, so --past skips
+    # them regardless). --no-buoys / --no-metars turn each ingestion off
+    # entirely; --buoy-plots additionally draws the classic buoy station
+    # plots on top (METARs are always masked — no plot path).
+    for _name, _help in (('mslp', 'MSLP with clean 2mb surface temperature configuration'),
+                         ('tempgrad', 'MSLP with surface temperature gradient')):
+        _p = subparsers.add_parser(_name, parents=[sector_parent], help=_help)
+        _p.add_argument('--no-buoys', action='store_true',
+                        help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
+        _p.add_argument('--no-metars', action='store_true',
+                        help='ignore METAR land obs entirely (pure model blend)')
+        _p.add_argument('--buoy-plots', action='store_true',
+                        help='also draw the individual buoy station plots '
+                             '(obs are assimilated into the contours either way)')
+    subparsers.add_parser('wind300', parents=[sector_parent], help='300 hPa Wind Speed')
+    subparsers.add_parser('wind200', parents=[sector_parent], help='200 hPa Wind Speed / Jet')
+    subparsers.add_parser('wind500', parents=[sector_parent], help='500 hPa Wind Speed')
+    subparsers.add_parser('500wv', parents=[sector_parent], help='500mb Water Vapor + Heights + Vort Max')
+    subparsers.add_parser('vort500', parents=[sector_parent], help='500 hPa Relative Vorticity')
+    subparsers.add_parser('temp500', parents=[sector_parent], help='500 hPa Temperature')
+    subparsers.add_parser('temp700', parents=[sector_parent], help='700 hPa Temperature')
+    subparsers.add_parser('temp850', parents=[sector_parent], help='850 hPa Temperature')
+    subparsers.add_parser('rh925', parents=[sector_parent], help='925 hPa Relative Humidity')
+    subparsers.add_parser('rh850', parents=[sector_parent], help='850 hPa Relative Humidity')
+    subparsers.add_parser('rh700', parents=[sector_parent], help='700 hPa Relative Humidity')
+    subparsers.add_parser('rh500', parents=[sector_parent], help='500 hPa Relative Humidity')
+    subparsers.add_parser('rh300', parents=[sector_parent], help='300 hPa Relative Humidity')
+    subparsers.add_parser('fronto700', parents=[sector_parent], help='700 hPa Frontogenesis')
+    subparsers.add_parser('wind850', parents=[sector_parent], help='850 hPa Wind Speed')
+    subparsers.add_parser('dew850', parents=[sector_parent], help='850 hPa Dewpoint')
+    subparsers.add_parser('mAdv850', parents=[sector_parent], help='850 hPa Moisture Advection')
+    subparsers.add_parser('tAdv850', parents=[sector_parent], help='850 hPa Temperature Advection')
+    subparsers.add_parser('wind925', parents=[sector_parent], help='925 hPa Wind Speed')
+    subparsers.add_parser('dew925', parents=[sector_parent], help='925 hPa Dewpoint')
+    subparsers.add_parser('tAdv925', parents=[sector_parent], help='925 hPa Temperature Advection')
+    subparsers.add_parser('mAdv925', parents=[sector_parent], help='925 hPa Moisture Advection')
+    subparsers.add_parser('divcon300', parents=[sector_parent], help='300 hPa Divergence/Convergence')
+    subparsers.add_parser('thickness', parents=[sector_parent], help='MSLP & 1000-500 hPa Thickness')
+    subparsers.add_parser('pwat', parents=[sector_parent], help='Precipitable Water (HRRR>RAP>GFS blend + GOES-19 TPW correction)')
+    # surfrh/surfdew ride the same buoy+METAR-corrected blend as mslp;
+    # --no-buoys / --no-metars opt out the same way (buoy station plots stay
+    # an mslp/tempgrad-only extra).
+    for _name, _help in (('surfrh', 'Surface 2 m Relative Humidity (RAP/HRRR/RTMA blend)'),
+                         ('surfdew', 'Surface 2 m Dewpoint (RAP/HRRR/RTMA blend)')):
+        _p = subparsers.add_parser(_name, parents=[sector_parent], help=_help)
+        _p.add_argument('--no-buoys', action='store_true',
+                        help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
+        _p.add_argument('--no-metars', action='store_true',
+                        help='ignore METAR land obs entirely (pure model blend)')
+    subparsers.add_parser('dust', parents=[sector_parent], help='Dust / blowing-dust potential (RAP gust + dryness gates)')
+    subparsers.add_parser('haboob', parents=[sector_parent], help='Haboob potential (dust gate near >=35 dBZ storm outflow)')
+    subparsers.add_parser('smoke', parents=[sector_parent], help='HRRR-Smoke near-surface smoke (MASSDEN 8 m, F00)')
+    subparsers.add_parser('smokecol', parents=[sector_parent], help='HRRR-Smoke vertically integrated smoke (COLMD, F00)')
+    # Outlook products additionally take --no-hatch (GUI "Hatch overlays"
+    # switch): skips SIGN / tornado-CIG / dry-thunder hatched overlays.
+    outlook_parent = argparse.ArgumentParser(add_help=False, parents=[sector_parent])
+    outlook_parent.add_argument('--no-hatch', action='store_true',
+                                help='skip the hatched overlays (sig-severe, '
+                                     'tornado CIG, fire dry-thunderstorm)')
+    outlook_parent.add_argument('--no-cities', action='store_true',
+                                help='skip the SPC-style impacted-cities '
+                                     'table under the SPC outlook charts')
+    subparsers.add_parser('spc1', parents=[outlook_parent], help='SPC Day 1 Convective Outlook')
+    subparsers.add_parser('spc2', parents=[outlook_parent], help='SPC Day 2 Convective Outlook')
+    subparsers.add_parser('spc3', parents=[outlook_parent], help='SPC Day 3 Convective Outlook')
+    subparsers.add_parser('ero1', parents=[outlook_parent], help='WPC Day 1 Excessive Rainfall Outlook')
+    subparsers.add_parser('ero2', parents=[outlook_parent], help='WPC Day 2 Excessive Rainfall Outlook')
+    subparsers.add_parser('ero3', parents=[outlook_parent], help='WPC Day 3 Excessive Rainfall Outlook')
+    subparsers.add_parser('fire1', parents=[outlook_parent], help='SPC Day 1 Fire Weather Outlook')
+    subparsers.add_parser('torn1', parents=[outlook_parent], help='SPC Day 1 Tornado Probability Outlook')
+    subparsers.add_parser('torn2', parents=[outlook_parent], help='SPC Day 2 Tornado Probability Outlook')
+    subparsers.add_parser('hail1', parents=[outlook_parent], help='SPC Day 1 Hail Probability Outlook')
+    subparsers.add_parser('hail2', parents=[outlook_parent], help='SPC Day 2 Hail Probability Outlook')
+    subparsers.add_parser('wind1', parents=[outlook_parent], help='SPC Day 1 Severe Wind Probability Outlook')
+    subparsers.add_parser('wind2', parents=[outlook_parent], help='SPC Day 2 Severe Wind Probability Outlook')
+    subparsers.add_parser('prob3', parents=[outlook_parent], help='SPC Day 3 Severe Weather Probability Outlook')
+    subparsers.add_parser('cpc610t', parents=[outlook_parent], help='CPC 6-10 Day Temperature Outlook')
+    subparsers.add_parser('cpc610p', parents=[outlook_parent], help='CPC 6-10 Day Precipitation Outlook')
+    subparsers.add_parser('cpc814t', parents=[outlook_parent], help='CPC 8-14 Day Temperature Outlook')
+    subparsers.add_parser('cpc814p', parents=[outlook_parent], help='CPC 8-14 Day Precipitation Outlook')
+    subparsers.add_parser('sbcape', parents=[sector_parent], help='Surface-Based CAPE & CIN (RAP)')
+    subparsers.add_parser('mlcape', parents=[sector_parent], help='100-mb Mixed-Layer CAPE & CIN (computed from RAP profiles)')
+    subparsers.add_parser('mucape', parents=[sector_parent], help='Most-Unstable CAPE & CIN (RAP 255-0 mb layer)')
+    subparsers.add_parser('ncape', parents=[sector_parent], help='Normalized CAPE (MU CAPE / LFC-EL depth)')
+    subparsers.add_parser('dcape', parents=[sector_parent], help='Downdraft CAPE (700-500 hPa min theta-e source)')
+    subparsers.add_parser('cape3', parents=[sector_parent], help='0-3 km AGL Mixed-Layer CAPE / "3CAPE" (computed from RAP profiles)')
+    subparsers.add_parser('tropo', parents=[sector_parent], help='Tropospheric ducting index — VHF/UHF radio propagation (refractivity lapse from RAP profiles)')
+    subparsers.add_parser('eshear', parents=[sector_parent], help='Effective bulk shear (inflow base to half the MU-parcel EL depth)')
+    subparsers.add_parser('shear1', parents=[sector_parent], help='Sfc-1 km bulk wind shear')
+    subparsers.add_parser('shear3', parents=[sector_parent], help='Sfc-3 km bulk wind shear')
+    subparsers.add_parser('shear6', parents=[sector_parent], help='Sfc-6 km bulk wind shear')
+    subparsers.add_parser('shear8', parents=[sector_parent], help='Sfc-8 km bulk wind shear')
+    subparsers.add_parser('muli', parents=[sector_parent], help='Most-unstable Lifted Index with 850/500 hPa wind barbs')
+    subparsers.add_parser('scp', parents=[sector_parent], help='Supercell Composite, Bunkers right-mover (effective layer)')
+    subparsers.add_parser('scplm', parents=[sector_parent], help='Supercell Composite, Bunkers left-mover (effective layer)')
+    subparsers.add_parser('sigtor', parents=[sector_parent], help='Significant Tornado Parameter, effective layer (Thompson 2012)')
+    subparsers.add_parser('sigtorf', parents=[sector_parent], help='Significant Tornado Parameter, fixed layer (Thompson 2003)')
+    subparsers.add_parser('mueshear', parents=[sector_parent], help='MUCAPE fill with effective bulk shear barbs')
+    subparsers.add_parser('mleshear', parents=[sector_parent], help='ML CAPE fill with effective bulk shear barbs')
+    subparsers.add_parser('sbshear', parents=[sector_parent], help='SBCAPE fill with sfc-6 km bulk shear barbs')
+
+    if len(sys.argv) == 1:
+        args = parser.parse_args(['mslp'])
+    else:
+        args = parser.parse_args()
+
+    if getattr(args, 'sector', None):
+        apply_sector(args.sector)
+
+    if getattr(args, 'no_hatch', False):
+        global _OUTLOOK_HATCH
+        _OUTLOOK_HATCH = False
+
+    if getattr(args, 'no_cities', False):
+        global _OUTLOOK_CITIES
+        _OUTLOOK_CITIES = False
+
+    if getattr(args, 'no_buoys', False):
+        global _BUOY_OBS
+        _BUOY_OBS = False
+
+    if getattr(args, 'no_metars', False):
+        global _METAR_OBS
+        _METAR_OBS = False
+
+    if getattr(args, 'buoy_plots', False):
+        global _BUOY_PLOTS
+        _BUOY_PLOTS = True
+
+    command_functions = {
+        'wind300': run_wind300,
+        'wind200': run_wind200,
+        'wind500': run_wind500,
+        'vort500': run_vort500,
+        'temp500': run_temp500,
+        'temp700': run_temp700,
+        'temp850': run_temp850,
+        '500wv': run_500wv,
+        'rh925': run_rh925,
+        'rh850': run_rh850,
+        'rh700': run_rh700,
+        'rh500': run_rh500,
+        'rh300': run_rh300,
+        'fronto700': run_fronto700,
+        'wind850': run_wind850,
+        'dew850': run_dew850,
+        'mAdv850': run_mAdv850,
+        'tAdv850': run_tAdv850,
+        'wind925': run_wind925,
+        'dew925': run_dew925,
+        'tAdv925': run_tAdv925,
+        'mAdv925': run_mAdv925,
+        'mslp': run_mslp,
+        'tempgrad': run_mslp,
+        'divcon300': run_divcon300,
+        'thickness': run_thickness,
+        'pwat': run_pwat,
+        'surfrh': run_surfrh,
+        'surfdew': run_surfdew,
+        'dust': run_dust,
+        'haboob': run_haboob,
+        'smoke': run_smoke,
+        'smokecol': run_smokecol,
+        'sbcape': run_sbcape, 'mlcape': run_mlcape, 'mucape': run_mucape,
+        'ncape': run_ncape, 'dcape': run_dcape, 'cape3': run_cape3,
+        'tropo': run_tropo,
+        'eshear': run_eshear, 'shear1': run_shear1, 'shear3': run_shear3,
+        'shear6': run_shear6, 'shear8': run_shear8,
+        'muli': run_muli,
+        'scp': run_scp, 'scplm': run_scplm,
+        'sigtor': run_sigtor, 'sigtorf': run_sigtorf,
+        'mueshear': run_mueshear, 'mleshear': run_mleshear,
+        'sbshear': run_sbshear,
+        'spc1': run_spc1, 'spc2': run_spc2, 'spc3': run_spc3,
+        'ero1': run_ero1, 'ero2': run_ero2, 'ero3': run_ero3,
+        'fire1': run_fire1,
+        'torn1': run_torn1, 'torn2': run_torn2,
+        'hail1': run_hail1, 'hail2': run_hail2,
+        'wind1': run_wind1, 'wind2': run_wind2,
+        'prob3': run_prob3,
+        'cpc610t': run_cpc610t, 'cpc610p': run_cpc610p,
+        'cpc814t': run_cpc814t, 'cpc814p': run_cpc814p,
+    }
+
+    if args.command not in command_functions:
+        logging.error(f"Command '{args.command}' is invalid.")
+        return
+    task = command_functions[args.command]
+
+    # ---- past-hour (archive) handling -------------------------------
+    past_spec = getattr(args, 'past', None)
+    if past_spec is None:
+        task()
+        return
+    if args.command in _CURRENT_ONLY:
+        logging.error(f"'{args.command}' is a current-issuance product (SPC/WPC "
+                      f"outlook) — there are no archived hours to render.")
+        sys.exit(2)
+    try:
+        hours_ago = _parse_past_spec(past_spec)
+    except ValueError as e:
+        logging.error(str(e))
+        sys.exit(2)
+
+    global ANALYSIS_DT
+    top_now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    animate = bool(getattr(args, 'animate', False))
+    try:
+        fps = max(1, int(getattr(args, 'fps', 8) or 8))
+    except (TypeError, ValueError):
+        fps = 8
+
+    if not animate:
+        if len(hours_ago) > 1:
+            logging.error("A --past RANGE needs --animate (a single chart can "
+                          "only show one hour).")
+            sys.exit(2)
+        ANALYSIS_DT = top_now - timedelta(hours=hours_ago[0])
+        logging.info(f"Archive hour: {ANALYSIS_DT:%Y-%m-%d %HZ} "
+                     f"({hours_ago[0]} h ago).")
+        task()
+        return
+
+    if len(hours_ago) < 2:
+        logging.error("--animate needs a RANGE of past hours, e.g. --past 24-0/1.")
+        sys.exit(2)
+    frames_dir = os.path.join(
+        OUTPUT_DIR, f"anim_past_{args.command}_"
+        f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
+    os.makedirs(frames_dir, exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    frames = []
+    for i, h in enumerate(hours_ago):
+        ANALYSIS_DT = top_now - timedelta(hours=h)
+        print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours_ago) - 1, 1):.3f} "
+              f"Rendering {ANALYSIS_DT:%d %b %HZ} ({h} h ago)...", flush=True)
+        print(f"\n===== archive {ANALYSIS_DT:%Y-%m-%d %HZ}  ({h} h ago) =====",
+              flush=True)
+        # NAME + MTIME snapshot (same trick as forecast_maps.py): archive
+        # filenames are hour-stamped and deterministic, so re-runs OVERWRITE;
+        # the mtime comparison catches those as new frames too.
+        before = {fn: os.path.getmtime(os.path.join(OUTPUT_DIR, fn))
+                  for fn in os.listdir(OUTPUT_DIR)}
+        try:
+            task()
+        except Exception as e:
+            logging.error(f"{h} h-ago frame failed: {e}")
+            continue
+
+        def _is_new(fn):
+            if not fn.lower().endswith('.png'):
+                return False
+            try:
+                m = os.path.getmtime(os.path.join(OUTPUT_DIR, fn))
+            except OSError:
+                return False
+            return fn not in before or m > before[fn] + 0.5
+        for fn in sorted(fn for fn in os.listdir(OUTPUT_DIR) if _is_new(fn)):
+            dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+            # MOVE, not copy: past-hour frames live only in the anim folder,
+            # not duplicated as stills across output/.
+            shutil.move(os.path.join(OUTPUT_DIR, fn), dst)
+            frames.append(dst)
+
+    if len(frames) >= 2:
+        print("PROGRESS 0.95 Encoding animation...", flush=True)
+        _finish_animation(frames_dir, frames, fps)
+    else:
+        logging.error("Animation produced fewer than 2 frames; nothing to play.")
+
+if __name__ == "__main__":
+    main()
