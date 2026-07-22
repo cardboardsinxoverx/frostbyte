@@ -77,7 +77,7 @@ folder icon in the Jobs panel) jumps straight there.
 
 | Document | What's in it |
 | --- | --- |
-| **[FrostByte_User_Guide.pdf](FrostByte_User_Guide.pdf)** | Install + getting started **and** the full illustrated, field-by-field tour of every tab, product, and control. |
+| **[FrostByte_User_Guide.pdf](FrostByte_User_Guide.pdf)** | The complete manual: install + getting started, the field-by-field interface tour, **and** a **Product Catalog** documenting every product — grouped by family, each with a GUI screenshot and a real example render. |
 | **[FrostByte-Install-Guide.pdf](FrostByte-Install-Guide.pdf)** | Just the install + first-launch steps (shareable one-pager). |
 | **[README.txt](README.txt)** | Post-install essentials: internet requirement, first-render-is-slow, caching, disk use, troubleshooting. |
 
