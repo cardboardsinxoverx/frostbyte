@@ -47,7 +47,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
-    QDialog, QRadioButton, QButtonGroup,
+    QDialog, QRadioButton, QButtonGroup, QMenu,
 )
 
 from PIL import Image
@@ -198,6 +198,22 @@ def build_stylesheet():
         selection-color: {C('text')};
         border: 1px solid {C('border')};
         outline: none;
+    }}
+
+    QMenu {{
+        background-color: {C('inset')};
+        color: {C('text')};
+        border: 1px solid {C('border')};
+        border-radius: 6px;
+        padding: 4px;
+    }}
+    QMenu::item {{
+        padding: 5px 18px 5px 12px;
+        border-radius: 4px;
+    }}
+    QMenu::item:selected {{
+        background-color: {C('accent')};
+        color: {C('text')};
     }}
 
     QCheckBox {{ background: transparent; color: {C('text')}; spacing: 6px; }}
@@ -1049,6 +1065,27 @@ def _btn(text, on_click, width=None, kind="accent"):
     return b
 
 
+def _menu_btn(text, items, on_pick, width=None, kind="accent"):
+    """A push-button that drops down a menu instead of firing one action.
+
+    `items` is a list of (label, value) pairs; `on_pick(value)` runs when an
+    item is chosen. Styled exactly like a normal _btn so it blends into the
+    card, with the QMenu themed via the app QSS.
+    """
+    b = QPushButton(text)
+    if kind == "outline":
+        b.setObjectName("Outline")
+    menu = QMenu(b)
+    for label, value in items:
+        act = menu.addAction(label)
+        act.triggered.connect(lambda _checked=False, v=value: on_pick(v))
+    b.setMenu(menu)
+    b._fb_menu = menu          # keep a ref so it isn't GC'd
+    if width:
+        b.setMinimumWidth(width)
+    return b
+
+
 def _switch(text, width=None):
     c = QCheckBox(text)
     if width:
@@ -1892,15 +1929,18 @@ class WeatherLauncherApp(QMainWindow):
         g.addWidget(col1, 0, 1)
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
-        # WWAs), driven by the state picked in the States card. Available for the
-        # states that carry the split suite: GA, FL, LA, MS, AL.
+        # WWAs). Each is a drop-down menu-button: pick one of the split-suite
+        # states (GA, FL, AL, MS, LA) and it generates immediately, independent
+        # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
         c2.addWidget(_bold("State Specialty"))
-        spc_b = _btn("SPC Outlook", self.on_generate_state_spc)
-        spc_b.setToolTip("Day-1 SPC convective/fire outlook for the selected state (GA, FL, LA, MS, AL)")
-        wwa_b = _btn("WWA Alerts", self.on_generate_state_wwa)
-        wwa_b.setToolTip("NWS Watches / Warnings / Advisories for the selected state (GA, FL, LA, MS, AL)")
+        spc_b = _menu_btn("SPC Outlook  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_spc)
+        spc_b.setToolTip("Day-1 SPC convective/fire outlook — pick a state (GA, FL, AL, MS, LA)")
+        wwa_b = _menu_btn("WWA Alerts  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_wwa)
+        wwa_b.setToolTip("NWS Watches / Warnings / Advisories — pick a state (GA, FL, AL, MS, LA)")
         c2.addWidget(spc_b)
         c2.addWidget(wwa_b)
         g.addWidget(col2, 0, 2)
@@ -1913,6 +1953,14 @@ class WeatherLauncherApp(QMainWindow):
 
     # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
     _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al"}
+    # Ordered (label, code) pairs for the State Specialty menu-buttons.
+    _SPECIALTY_STATE_ITEMS = [
+        ("Georgia (GA)", "ga"),
+        ("Florida (FL)", "fl"),
+        ("Alabama (AL)", "al"),
+        ("Mississippi (MS)", "ms"),
+        ("Louisiana (LA)", "la"),
+    ]
 
     def on_generate_ndfd_map(self):
         code = self.combo_ndfd.currentText().split()[-1].strip("()").lower()
@@ -1921,15 +1969,15 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._error("Selected NDFD state not configured.")
 
-    def on_generate_state_spc(self):
-        code = self.combo_states.currentText().split()[-1].strip("()").lower()
+    def on_generate_state_spc(self, code):
+        code = code.lower()
         if code in self._SPECIALTY_STATES:
             self.run_simple_script(f"{code}_spc", f"{code}_spc_outlook.png")
         else:
             self._error(f"No SPC outlook map is configured for {code.upper()} yet.")
 
-    def on_generate_state_wwa(self):
-        code = self.combo_states.currentText().split()[-1].strip("()").lower()
+    def on_generate_state_wwa(self, code):
+        code = code.lower()
         if code in self._SPECIALTY_STATES:
             self.run_simple_script(f"{code}_wwa", f"{code}_wwa_alerts.png")
         else:
