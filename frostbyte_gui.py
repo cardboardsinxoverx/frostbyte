@@ -269,6 +269,18 @@ SCRIPT_FILES = {
     "ga_wwa": "state maps/ga_wwa.py",
     "al_wx": "state maps/al_wx.py",
     "fl_wx": "state maps/fl_wx.py",
+    "fl_spc": "state maps/fl_spc.py",
+    "fl_wwa": "state maps/fl_wwa.py",
+    "fl_ndfd_fcst": "state maps/fl_wx_fcst.py",
+    "la_spc": "state maps/la_spc.py",
+    "la_wwa": "state maps/la_wwa.py",
+    "la_ndfd_fcst": "state maps/la_wx_fcst.py",
+    "ms_spc": "state maps/ms_spc.py",
+    "ms_wwa": "state maps/ms_wwa.py",
+    "ms_ndfd_fcst": "state maps/ms_wx_fcst.py",
+    "al_spc": "state maps/al_spc.py",
+    "al_wwa": "state maps/al_wwa.py",
+    "al_ndfd_fcst": "state maps/al_wx_fcst.py",
     "la_wx": "state maps/la_wx.py",
     "ms_wx": "state maps/ms_wx.py",
     "mt_wx": "state maps/mt_wx.py",
@@ -1869,18 +1881,24 @@ class WeatherLauncherApp(QMainWindow):
         col1 = QFrame(); col1.setObjectName("Card")
         c1 = QVBoxLayout(col1)
         c1.addWidget(_bold("NDFD Forecasts"))
-        self.combo_ndfd = _combo(["Georgia (GA)"], default="Georgia (GA)")
+        self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
+                                  "Louisiana (LA)", "Mississippi (MS)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         c1.addWidget(_btn("Generate NDFD Map", self.on_generate_ndfd_map))
         g.addWidget(col1, 0, 1)
 
-        # Georgia single-purpose maps split out of the main GA surface map so it
-        # isn't overloaded: SPC Day-1 convective/fire outlook, and NWS WWAs.
+        # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
+        # WWAs), driven by the state picked in the States card. Available for the
+        # states that carry the split suite: GA, FL, LA, MS, AL.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
-        c2.addWidget(_bold("Georgia Specialty"))
-        c2.addWidget(_btn("GA SPC Outlook", self.on_generate_ga_spc))
-        c2.addWidget(_btn("GA WWA Alerts", self.on_generate_ga_wwa))
+        c2.addWidget(_bold("State Specialty"))
+        spc_b = _btn("SPC Outlook", self.on_generate_state_spc)
+        spc_b.setToolTip("Day-1 SPC convective/fire outlook for the selected state (GA, FL, LA, MS, AL)")
+        wwa_b = _btn("WWA Alerts", self.on_generate_state_wwa)
+        wwa_b.setToolTip("NWS Watches / Warnings / Advisories for the selected state (GA, FL, LA, MS, AL)")
+        c2.addWidget(spc_b)
+        c2.addWidget(wwa_b)
         g.addWidget(col2, 0, 2)
 
         g.setColumnStretch(3, 1)
@@ -1889,18 +1907,29 @@ class WeatherLauncherApp(QMainWindow):
         state = self.combo_states.currentText().split()[-1].strip("()").lower()
         self.run_simple_script(f"{state}_wx", f"{state}_detailed_weather.png")
 
+    # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
+    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al"}
+
     def on_generate_ndfd_map(self):
-        state_str = self.combo_ndfd.currentText()
-        if "Georgia (GA)" in state_str:
-            self.run_simple_script("ga_ndfd_fcst", "ga_forecast_highs.png")
+        code = self.combo_ndfd.currentText().split()[-1].strip("()").lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_ndfd_fcst", f"{code}_forecast_highs.png")
         else:
             self._error("Selected NDFD state not configured.")
 
-    def on_generate_ga_spc(self):
-        self.run_simple_script("ga_spc", "ga_spc_outlook.png")
+    def on_generate_state_spc(self):
+        code = self.combo_states.currentText().split()[-1].strip("()").lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_spc", f"{code}_spc_outlook.png")
+        else:
+            self._error(f"No SPC outlook map is configured for {code.upper()} yet.")
 
-    def on_generate_ga_wwa(self):
-        self.run_simple_script("ga_wwa", "ga_wwa_alerts.png")
+    def on_generate_state_wwa(self):
+        code = self.combo_states.currentText().split()[-1].strip("()").lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_wwa", f"{code}_wwa_alerts.png")
+        else:
+            self._error(f"No WWA map is configured for {code.upper()} yet.")
 
     # ----------------------------------------------------------------------
     # Regional Maps tab (analysis/forecast cards + satellite catalog)

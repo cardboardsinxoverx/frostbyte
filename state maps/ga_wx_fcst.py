@@ -2657,9 +2657,6 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             bx, by = layout_data['pos']
             ha = layout_data['ha']
             
-            leader_line, = ax.plot([lon, bx], [lat, by], color='black', ls=':', lw=1.5, zorder=25, 
-                                   path_effects=[pe.withStroke(linewidth=3, foreground='white', alpha=0.6)])
-            safe_clip(leader_line)
             
             f_cat = calculate_flight_category(sky, pop)
             cat_color = FLIGHT_CATEGORY_COLORS.get(f_cat, "white")
@@ -2725,11 +2722,18 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
 
             master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=7)
 
-            grid_ab = AnnotationBbox(master_packer, (bx, by), xybox=(0,0), xycoords='data', 
-                                     boxcoords='offset points', 
-                                     box_alignment={'left':(0,0.5), 'right':(1,0.5), 'center':(0.5,0.5)}.get(ha, (0.5,0.5)), 
+            # Seed the card adjacent to its station, biased toward the map INTERIOR
+            # (away from the nearest frame edge) so coastal/corner stations put their
+            # card inland and adjacent, never off-map; the placer then nudges it just
+            # off its own dot. No leader line.
+            _e = MAP_EXTENT
+            _fx = (lon - (_e[0] + _e[1]) / 2.0) / (_e[1] - _e[0])
+            _fy = (lat - (_e[2] + _e[3]) / 2.0) / (_e[3] - _e[2])
+            _bax = min(1.0, max(0.0, 0.5 + _fx * 1.6))
+            _bay = min(1.0, max(0.0, 0.5 + _fy * 1.6))
+            grid_ab = AnnotationBbox(master_packer, (bx, by), xybox=(0,0), xycoords='data',
+                                     boxcoords='offset points', box_alignment=(_bax, _bay),
                                      frameon=False, pad=0.0, zorder=26)
-            grid_ab.leader_line = leader_line
             grid_ab.anchor = (lon, lat)   # station for smart placement
             ax.add_artist(grid_ab)
             _collision_items.append({'item': grid_ab, 'fixed': False})
@@ -2739,7 +2743,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         # CITIES['pos'] and is only nudged a small, hard-capped amount to clear
         # overlaps, so a card can never drift into the wrong part of the state.
         place_city_labels(
-            fig, ax, _collision_items, verbose=True, max_shift_frac=0.6,
+            fig, ax, _collision_items, verbose=True, max_shift_frac=0.7,
             reserved_axes_fracs=[(0.0, 0.86, 0.32, 1.0),   # main legend (upper-left)
                                  (0.0, 0.0, 0.22, 0.18)],  # flight rules (lower-left)
         )

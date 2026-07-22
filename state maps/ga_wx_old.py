@@ -604,37 +604,57 @@ def calculate_feels_like(temp_f, dew_f, wind_speed_kts):
 
     return None, None
 
-def determine_headline(alerts, atlanta_temp=None):
-    """Determines the broadcast title and colors based on active threats."""
-    # Defaults (no active priority alert) -> FrostByte cyan banner.
-    title = "Georgia - RTMA - Mesonet Surface Analysis"
-    bg_color = HEADER_ACCENT   # FrostByte cyan
-    text_color = "white"
-    
-    # Extract event types from alerts
-    alert_types = [a.get('event', '') for a in alerts]
-    
-    # Priority 1: Tornado
-    if any("Tornado" in t for t in alert_types):
-        return "TORNADO WARNING", "#CC0000", "white" # Red / White
-        
-    # Priority 2: Severe Thunderstorm
-    if any("Severe Thunderstorm" in t for t in alert_types):
-        return "SEVERE WEATHER ALERT", "#FFEE00", "black" # Yellow / Black
-        
-    # Priority 3: Winter
-    if any(x in str(alert_types) for x in ["Winter Storm", "Ice Storm", "Blizzard"]):
-        return "WINTER STORM MODE", "#8C00FF", "white" # Violet / White
-        
-    # Priority 4: Heat
-    if any("Heat" in t for t in alert_types) or (atlanta_temp and atlanta_temp > 95):
-        return "EXTREME HEAT ALERT", "#FF7B00", "white" # Orange-Red / White
+# Active WWA hazard categories, most-severe -> least. Each entry:
+#   (predicate(event_str), short label for the mixed banner, solo banner text,
+#    background color, text color).  List position == severity rank.
+# A card's banner reflects the MIX of posted categories, colored by the most
+# severe one; a single category keeps its dedicated solo text.
+_HAZARD_CATEGORIES = [
+    (lambda e: "Tornado" in e,                                                          "TORNADO",   "TORNADO WARNING",      "#CC0000", "white"),
+    (lambda e: any(x in e for x in ("Hurricane", "Tropical", "Storm Surge", "Typhoon")), "TROPICAL", "TROPICAL ALERT",       "#00198B", "white"),
+    (lambda e: "Severe Thunderstorm" in e,                                              "SVR STORM", "SEVERE WEATHER ALERT", "#FFEE00", "black"),
+    (lambda e: "Flood" in e,                                                            "FLOOD",     "FLOOD ALERT",          "#00A24B", "white"),
+    (lambda e: any(x in e for x in ("Winter Storm", "Ice Storm", "Blizzard", "Winter Weather", "Freezing Rain", "Sleet")), "WINTER", "WINTER STORM MODE", "#8C00FF", "white"),
+    (lambda e: "Wind" in e,                                                             "WIND",      "HIGH WIND ALERT",      "#A56A00", "white"),
+    (lambda e: "Heat" in e,                                                             "HEAT",      "EXTREME HEAT ALERT",   "#FF7B00", "white"),
+    (lambda e: any(x in e for x in ("Fire", "Red Flag")),                               "FIRE WX",   "FIRE WEATHER ALERT",   "#C0651A", "white"),
+    (lambda e: "Fog" in e,                                                              "FOG",       "DENSE FOG ADVISORY",   "#708090", "white"),
+    (lambda e: any(x in e for x in ("Freeze", "Frost", "Cold")),                        "COLD",      "COLD / FREEZE ALERT",  "#1E5AA8", "white"),
+]
 
-    # Priority 5: Tropical
-    if any("Hurricane" in t for t in alert_types) or any("Tropical" in t for t in alert_types):
-        return "HURRICANE ALERT", "#00198B", "white" # Dark Red / White
-        
-    return title, bg_color, text_color
+
+def determine_headline(alerts, atlanta_temp=None):
+    """Broadcast banner title + colors from the active WWA hazards.
+
+    When several hazard TYPES are posted at once the banner reflects the MIX
+    (e.g. "HEAT · FLOOD · WIND") instead of collapsing to whichever one ranks
+    first, and is colored by the most severe active category. A single active
+    category keeps its dedicated full-text banner. No hazards -> the cyan
+    default (the WWA maps swap in their own "Watches · Warnings · Advisories"
+    title on that signal).
+    """
+    default_title = "Georgia - RTMA - Mesonet Surface Analysis"
+
+    events = [a.get('event', '') for a in alerts]
+    active = [i for i, c in enumerate(_HAZARD_CATEGORIES) if any(c[0](e) for e in events)]
+    if not active and atlanta_temp and atlanta_temp > 95:
+        active = [next(i for i, c in enumerate(_HAZARD_CATEGORIES) if c[1] == "HEAT")]
+
+    if not active:
+        return default_title, HEADER_ACCENT, "white"   # cyan default
+
+    top = _HAZARD_CATEGORIES[active[0]]
+    if len(active) == 1:
+        return top[2], top[3], top[4]                   # solo banner
+
+    # Multiple hazard types active -> list the mix, colored by the most severe.
+    labels = [_HAZARD_CATEGORIES[i][1] for i in active]
+    MAX_SHOWN = 4
+    if len(labels) > MAX_SHOWN:
+        text = " · ".join(labels[:MAX_SHOWN]) + f" +{len(labels) - MAX_SHOWN}"
+    else:
+        text = " · ".join(labels)
+    return text, top[3], top[4]
 
 def create_aggressive_gloss(base_color, n_points=256):
     """
@@ -4499,11 +4519,6 @@ def generate_georgia_weather_map():
         box_x, box_y = layout['pos']
         base_lat, base_lon = data["lat"], data["lon"]
         
-        # 1. Leader Line
-        leader_line, = ax.plot([base_lon, box_x], [base_lat, box_y], color='black', 
-                           ls=':', lw=1.5, zorder=25, 
-                           path_effects=[pe.withStroke(linewidth=3, foreground='white', alpha=0.6)])
-        if clip_patch: leader_line.set_clip_path(clip_patch)
         
         # 2. Station Dot
         f_cat = data.get("flight_cat", "N/A")
@@ -4612,9 +4627,18 @@ def generate_georgia_weather_map():
         # Seed the card at its hand-tuned CUSTOM_LAYOUTS position (box_x, box_y);
         # anchor stays on the station dot so the leader line + the bounded placer
         # know where the town actually is.
-        grid_ab = AnnotationBbox(master_packer, (box_x, box_y), xycoords='data',
+        # Seed the card adjacent to its station, biased toward the map INTERIOR
+        # (away from the nearest frame edge) so coastal/corner stations put their
+        # card inland and adjacent, never off-map; the placer then nudges it just
+        # off its own dot. No leader line.
+        _e = MAP_EXTENT
+        _fx = (base_lon - (_e[0] + _e[1]) / 2.0) / (_e[1] - _e[0])
+        _fy = (base_lat - (_e[2] + _e[3]) / 2.0) / (_e[3] - _e[2])
+        _bax = min(1.0, max(0.0, 0.5 + _fx * 1.6))
+        _bay = min(1.0, max(0.0, 0.5 + _fy * 1.6))
+        grid_ab = AnnotationBbox(master_packer, (base_lon, base_lat), xybox=(0, 0), xycoords='data',
+                                 boxcoords='offset points', box_alignment=(_bax, _bay),
                                  frameon=False, pad=0.0, zorder=26)
-        grid_ab.leader_line = leader_line
         grid_ab.anchor = (base_lon, base_lat)   # station dot = leader-line origin
         ax.add_artist(grid_ab)
         _collision_items.append({'item': grid_ab, 'fixed': False})
@@ -4623,7 +4647,7 @@ def generate_georgia_weather_map():
     # and may only be nudged a small, hard-capped distance to clear overlaps, so a
     # card can never drift into the wrong part of the state (the old two-pass
     # solver + repulsion could fling a south-GA town up to north GA). Single pass.
-    place_city_labels(fig, ax, _collision_items, verbose=True, max_shift_frac=0.6)
+    place_city_labels(fig, ax, _collision_items, verbose=True, max_shift_frac=0.7)
 
     # WWA (Watches/Warnings/Advisories) polygons + the "Active Alerts" legend now
     # live on the dedicated ga_wwa.py map. Alerts are still fetched above so the

@@ -339,10 +339,38 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
 
     # --- FORECAST TRACK -- white centerline + category-colored fix dots ---
     if fc is not None:
-        fx = _to_disp_lon(fc.get('lon', []), basin)
+        fx = np.asarray(_to_disp_lon(fc.get('lon', []), basin), dtype=float)
         fy = np.asarray(fc.get('lat', []), dtype=float)
         fv = np.asarray(fc.get('vmax', np.full(fy.shape, vmax if vmax != 'N/A' else 35.0)),
                         dtype=float)
+        # Taus at/behind the CURRENT fix are trimmed and the fix itself leads the line
+        # (the same splice the cone product applies): at an intermediate advisory the
+        # OFCL's early taus (tau-0/tau-3) sit BEHIND the storm, so the first fix dot
+        # drew behind the storm icon -- the icon looked parked one tau up the line --
+        # and the centerline hooked backward through water already covered.
+        ffh = np.asarray(fc.get('fhr', []), dtype=float)
+        try:
+            _cur_x, _cur_y = float(_to_disp_lon(lon, basin)), float(lat)
+        except (TypeError, ValueError):
+            _cur_x = _cur_y = np.nan
+        if (np.isfinite(_cur_x) and np.isfinite(_cur_y) and fv.shape == fy.shape
+                and ffh.shape == fy.shape and ffh.size and np.isfinite(ffh).all()):
+            _off_h = 0.0
+            _fv_t, _ci_t = fc.get('fix_valid'), fc.get('init')
+            if _fv_t is not None and _ci_t is not None:
+                try:
+                    # Cap at 9 h so a bad timestamp can never trim away the whole forecast.
+                    _off_h = min(9.0, max(0.0, (_fv_t - _ci_t).total_seconds() / 3600.0))
+                except (TypeError, AttributeError):
+                    _off_h = 0.0
+            _keep = ffh > _off_h
+            try:
+                _vm0 = float(vmax) if vmax not in (None, 'N/A') else np.nan
+            except (TypeError, ValueError):
+                _vm0 = np.nan
+            fx = np.concatenate(([_cur_x], fx[_keep]))
+            fy = np.concatenate(([_cur_y], fy[_keep]))
+            fv = np.concatenate(([_vm0 if np.isfinite(_vm0) else 35.0], fv[_keep]))
         ref = float(_to_disp_lon(lon, basin))
         fx = ((fx - ref + 180.0) % 360.0) - 180.0 + ref
         good = np.isfinite(fx) & np.isfinite(fy)

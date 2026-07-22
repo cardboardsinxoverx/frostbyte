@@ -291,9 +291,14 @@ def place_city_labels(
     pad_px=5,                  # min gap enforced between two cards
     max_shift_frac=0.6,        # HARD cap: a card may move at most this × its own
                                # display diagonal away from its hand-tuned spot
-    radius_steps=(0.35, 0.6, 0.85, 1.0),   # nudge radii as fractions of the cap
-    n_directions=16,           # ring resolution
+    # Nudge radii as fractions of the cap. The two fine leading steps matter:
+    # without them the SMALLEST possible move is 0.3*cap, so a card with a
+    # sliver of overlap (e.g. grazing a legend) jumps a huge distance instead
+    # of sliding over by a few pixels.
+    radius_steps=(0.08, 0.16, 0.3, 0.5, 0.7, 0.85, 1.0),
+    n_directions=24,           # ring resolution
     reserved_axes_fracs=None,  # legend corners to avoid (axes-fraction rects)
+    refine_passes=3,           # re-seat passes against the final layout (declump)
     verbose=False,
 ):
     """Deterministic, hard-capped placement for the GA town cards.
@@ -329,18 +334,36 @@ def place_city_labels(
     frame = [fext.x0 + margin_px, fext.y0 + margin_px,
              fext.x1 - margin_px, fext.y1 - margin_px]
 
+    # Clip the allowed frame to the DRAWN MAP data area. Cartopy letterboxes the
+    # geographic map inside the axes rect (dead #333 background fills the slack),
+    # so the axes window extent alone would let a card drift off the map into
+    # that gray margin. Intersecting with the projected data-extent bbox
+    # guarantees every placed card stays over the actual map imagery.
+    try:
+        ext = ax.get_extent()   # (lon_min, lon_max, lat_min, lat_max) in data crs
+        corners = ax.transData.transform([(ext[0], ext[2]), (ext[1], ext[3])])
+        mb = [min(corners[0][0], corners[1][0]), min(corners[0][1], corners[1][1]),
+              max(corners[0][0], corners[1][0]), max(corners[0][1], corners[1][1])]
+        frame = [max(frame[0], mb[0] + margin_px), max(frame[1], mb[1] + margin_px),
+                 min(frame[2], mb[2] - margin_px), min(frame[3], mb[3] - margin_px)]
+    except Exception:
+        pass
+
     # static obstacles: legend corners + every fixed item (station dots, silent labels)
     forbidden = []
+    forbidden_src = []          # parallel labels, only consumed by FB_PLACE_DEBUG
     for (fx0, fy0, fx1, fy1) in reserved_axes_fracs:
         (dx0, dy0) = ax.transAxes.transform((fx0, fy0))
         (dx1, dy1) = ax.transAxes.transform((fx1, fy1))
         forbidden.append([min(dx0, dx1), min(dy0, dy1),
                           max(dx0, dx1), max(dy0, dy1)])
+        forbidden_src.append('reserved-rect')
     for entry in items:
         if entry.get('fixed', False):
             b = _display_box(entry['item'], renderer)
             if b is not None:
                 forbidden.append(b)
+                forbidden_src.append(type(entry['item']).__name__)
 
     # movable cards, each seeded at its preferred (hand-tuned) position. We work
     # in the box's *center* (from its rendered extent), and remember the offset
@@ -384,6 +407,18 @@ def place_city_labels(
                 ang = 2.0 * np.pi * k / n_directions
                 yield m['pref'] + cap * r * np.array([np.cos(ang), np.sin(ang)])
 
+    import os as _os
+    if _os.environ.get('FB_PLACE_DEBUG'):
+        for m in movers:
+            pr = _centered_rect(m['pref'][0], m['pref'][1], m['w'], m['h'])
+            hits = [(round(_overlap_area(pr, f, pad=pad_px)), s)
+                    for f, s in zip(forbidden, forbidden_src)
+                    if _overlap_area(pr, f, pad=pad_px) > 0]
+            hits.sort(reverse=True)
+            inside = _inside(pr, frame)
+            print(f"[place-debug] pref inside_frame={inside} "
+                  f"ov_total={sum(h[0] for h in hits)} hits={hits[:6]}")
+
     placed = list(forbidden)
     for m in movers:
         best, best_key = None, None
@@ -401,6 +436,37 @@ def place_city_labels(
             best = m['pref']
         m['final'] = best
         placed.append(_centered_rect(best[0], best[1], m['w'], m['h']))
+
+    # --- refinement: re-seat each still-overlapping card against the FINAL
+    #     layout so an early, greedily-placed card can't permanently block a
+    #     later one. Only accept a move that STRICTLY reduces its overlap, so
+    #     this always converges (and never makes the map worse). ---
+    for _ in range(max(0, refine_passes)):
+        changed = False
+        for m in movers:
+            obstacles = forbidden + [
+                _centered_rect(o['final'][0], o['final'][1], o['w'], o['h'])
+                for o in movers if o is not m]
+            cur_rect = _centered_rect(m['final'][0], m['final'][1], m['w'], m['h'])
+            cur_ov = sum(_overlap_area(cur_rect, p, pad=pad_px) for p in obstacles)
+            if cur_ov == 0:
+                continue
+            best, best_key = None, None
+            for c in candidates(m):
+                rect = _centered_rect(c[0], c[1], m['w'], m['h'])
+                if not _inside(rect, frame):
+                    continue
+                ov = sum(_overlap_area(rect, p, pad=pad_px) for p in obstacles)
+                key = (ov, float(np.hypot(*(c - m['pref']))))
+                if best_key is None or key < best_key:
+                    best, best_key = c, key
+                if ov == 0 and best_key[1] == 0.0:
+                    break
+            if best is not None and best_key[0] < cur_ov:
+                m['final'] = best
+                changed = True
+        if not changed:
+            break
 
     # write positions back + redraw leader lines from the station dot. m['final']
     # is the desired box CENTER; back out the artist's xy via the stored offset so

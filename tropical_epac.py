@@ -438,6 +438,18 @@ DANGER_ERROR_SCALE = 1.65
 # this is the MINIMUM breathing buffer (degrees) added on the snug side; the other axis is then
 # expanded as needed to keep the rendered image a perfect square.
 CONE_SWATH_BUFFER_DEG = 1.5
+# CYCLE-RECONCILE. The forecast track (a-deck OFCL) and the labels/cone (public advisory +
+# cone KMZ) come from independent NHC feeds that update minutes apart: at cycle roll-over the
+# OFCL can land in aid_public many minutes AFTER the advisory + cone are already posted, so a
+# run in that window plots a track one 6-h cycle behind the "Advisory #N" header -- and the stale
+# track then fails the cone-coverage gate, forcing the lumpy self-drawn envelope. When we detect
+# that lag (a-deck OFCL cycle older than the advisory's driving synoptic cycle) the missing OFCL
+# rows are synthesized straight from the TCM (issued in the same package as the advisory -- see
+# ofcl_atcf_from_tcm); only if the TCM can't supply the cycle do we fall back to re-fetching
+# aid_public with these knobs. Env-overridable; set retries to 0 to disable the re-fetches.
+# FB_SIM_OFCL_LAG=1 drops the current cycle's OFCL rows after fetch to test the TCM fallback.
+FB_ADECK_RETRIES = int(os.environ.get('FB_ADECK_RETRIES', '3'))
+FB_ADECK_RETRY_WAIT_S = float(os.environ.get('FB_ADECK_RETRY_WAIT_S', '25'))
 
 # FrostByte emblem badge (replaces the old drawn FROSTBYTE banner). Point this at
 # your SVG; the loader will also use a same-named .png if present, or fall back to
@@ -2303,6 +2315,103 @@ def parse_nhc_tcm_text(text):
             'name': (name.title() if name else None), 'cls': cls, 'source': 'tcm'}
 
 
+def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
+    """Synthesize a-deck OFCL rows (list of ATCF lines) for the current advisory's
+    cycle from the NHC Forecast/Advisory (TCM) text, or None.
+
+    CYCLE-RECONCILE FALLBACK: the TCM ships in the SAME issuance package as the
+    public advisory, so the instant a TCP exists its official forecast exists too --
+    only the aid_public a-deck mirror lags, sometimes well past the retry window
+    (observed 10+ min on AL022026 adv #10). Splicing these rows into the raw deck
+    lets the whole pipeline "catch up" in one place: track extraction, the OFCL
+    radii harvest, the KMZ cone-coverage gate and the header all advance to the
+    current advisory together, instead of the guard pinning the chart to the
+    previous cycle with a self-drawn envelope.
+
+    Rows mirror NHC's real OFCL block: tau 0 = the synoptic fix (the TCM's
+    'AT DD/HHMMZ CENTER WAS LOCATED' history line), tau ~3 = the advisory-time
+    fix, then the FORECAST/OUTLOOK taus -- one row per 34/50/64-kt threshold where
+    the TCM carries radii (NEQ quadrant order), a single bare row elsewhere. The
+    current-fix radii are written at BOTH tau 0 and the advisory tau, exactly as
+    NHC writes them, so hour-0 wedge lookups (radii[thr][0]) keep resolving.
+    Returns None when the TCM slot is still serving an older advisory (its own
+    driving cycle is compared against `expected_cycle`) or parses thin."""
+    parsed = parse_nhc_tcm_text(tcm_text) if tcm_text else None
+    if parsed is None or len(parsed.get('fhr', [])) < 2:
+        return None
+    m = re.match(r'([A-Za-z]{2})(\d{2})(\d{4})', str(storm_id or ''))
+    if m is None:
+        return None
+    init_dt = parsed.get('init')
+    if init_dt is None:
+        return None
+    # The TCM's own driving cycle, via the same time-3h synoptic floor the TCP-side
+    # oracle uses -- a NEWER advisory than expected is fine (rows are emitted for the
+    # TCM's cycle and still satisfy the freshness check); an older one is the stale
+    # slot of a previous/killed advisory and is rejected.
+    tcm_cycle = synoptic_floor(init_dt - timedelta(hours=3))
+    if tcm_cycle < expected_cycle:
+        return None
+    init_off_h = int(round((init_dt - tcm_cycle).total_seconds() / 3600.0))
+    if not (0 <= init_off_h <= 9):
+        return None
+
+    def _near_dt(dd, hhmm, ref):
+        for mo_off in (0, 1, -1):
+            yr, mo = ref.year, ref.month + mo_off
+            if mo < 1: mo += 12; yr -= 1
+            elif mo > 12: mo -= 12; yr += 1
+            try:
+                cand = datetime(yr, mo, dd, hhmm // 100, hhmm % 100, tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if abs((cand - ref).days) <= 12:
+                return cand
+        return None
+
+    vmax0 = parsed['vmax'][0] if np.isfinite(parsed['vmax'][0]) else 0.0
+    mslp0 = parsed['mslp'][0] if np.isfinite(parsed['mslp'][0]) else 0.0
+    radii = parsed.get('radii') or {}
+    pts = []   # (tau, lat, lon, vmax_kt, mslp_mb, radii_map_or_None)
+    # Synoptic tau-0 fix from the history line (only when it lands exactly on the cycle).
+    if init_off_h > 0:
+        mh = re.search(r'AT\s+(\d{2})/(\d{4})Z\s+CENTER\s+WAS\s+LOCATED\s+NEAR\s+'
+                       r'(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])',
+                       tcm_text.upper())
+        if mh:
+            h_dt = _near_dt(int(mh.group(1)), int(mh.group(2)), init_dt)
+            if h_dt == tcm_cycle:
+                h_la = float(mh.group(3)) * (1 if mh.group(4) == 'N' else -1)
+                h_lo = float(mh.group(5)) * (1 if mh.group(6) == 'E' else -1)
+                pts.append((0, h_la, h_lo, vmax0, mslp0, radii.get(0)))
+    for i, fh in enumerate(parsed['fhr']):
+        fh = int(round(fh))
+        vm = parsed['vmax'][i]
+        pts.append((fh + init_off_h, float(parsed['lat'][i]), float(parsed['lon'][i]),
+                    (vm if np.isfinite(vm) else 0.0),
+                    (mslp0 if fh == 0 else 0.0), radii.get(fh)))
+
+    basin2, num = m.group(1).upper(), m.group(2)
+    dtg = f"{tcm_cycle:%Y%m%d%H}"
+    lines = []
+    for tau, la, lo, vm, mp, rd in pts:
+        lat_s = f"{abs(la) * 10:.0f}{'N' if la >= 0 else 'S'}"
+        lon_e = lo % 360.0
+        lon_s = f"{lon_e * 10:.0f}E" if lon_e <= 180 else f"{(360 - lon_e) * 10:.0f}W"
+        base = (f"{basin2}, {num}, {dtg}, 03, OFCL, {tau:3d}, "
+                f"{lat_s}, {lon_s}, {int(round(vm)):3d}, {int(round(mp)):4d}, XX")
+        emitted = 0
+        for thr in (34, 50, 64):
+            qq = (rd or {}).get(thr)
+            if qq and any(q > 0 for q in qq):
+                lines.append(base + f", {thr:2d}, NEQ, "
+                             + ", ".join(f"{int(round(q)):4d}" for q in qq))
+                emitted += 1
+        if not emitted:
+            lines.append(base)
+    return lines or None
+
+
 async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
     """NHC coastal watches/warnings, drawn under the track (z 3.5-3.8). Two sources:
       1) NWS Alerts API -- live INLAND zone polygons for US territory (the NHC 5-day ZIP
@@ -3206,8 +3315,97 @@ async def fetch_nhc_atcf(storm_id, session):
             except: continue
         return None
 
+    # --- Public-advisory freshness oracle for the cycle-reconcile guard -------------------
+    # Probe the NHC Public Advisory ONCE up front: its issuance time tells us which 6-h OFCL
+    # cycle the CURRENT advisory is built from (advisory time - 3 h, floored to synoptic), so
+    # we can tell whether aid_public's newest OFCL has caught up to it. Skipped for archived-
+    # storm testing (FB_ALLOW_STALE=1), where the "current advisory" is intentionally old/gone.
+    _pub_adv = None
+    _expected_ofcl = None
+    if storm_id[:2].upper() in ('AL', 'EP', 'CP') and os.environ.get('FB_ALLOW_STALE', '') != '1':
+        try:
+            _tcp0 = await asyncio.to_thread(fetch_nhc_tcp, storm_id)
+            _pub_adv = parse_nhc_tcp(_tcp0) if _tcp0 else None
+            if _pub_adv and _pub_adv.get('time'):
+                _expected_ofcl = synoptic_floor(_pub_adv['time'] - timedelta(hours=3))
+                print(f"[DEBUG] Public advisory #{_pub_adv.get('adv_nr')} "
+                      f"({_pub_adv['time']:%d%H%MZ}) -> expects OFCL cycle {_expected_ofcl:%Y%m%d%H}.")
+        except Exception as _pe:
+            print(f"[DEBUG] Reconcile: public-advisory probe skipped ({_pe}).")
+
+    def _latest_ofcl_dtg(_raw):
+        # Cheap raw-text peek at the newest OFCL cycle present, before the full ATCF parse.
+        _d = re.findall(r'(\d{10})\s*,[^,]*,\s*OFCL\s*,', _raw or '')
+        return max(_d) if _d else None
+
     _t0 = time.monotonic()
     atcf_a_data = await asyncio.to_thread(_fetch_adeck, storm_id)
+    # Test hook: pretend aid_public hasn't posted the current advisory's OFCL yet by
+    # dropping those rows from the fetched deck -- exercises the TCM fallback below
+    # against live data. (One-shot filter; a retry re-fetch would restore the rows.)
+    if os.environ.get('FB_SIM_OFCL_LAG', '') == '1' and _expected_ofcl is not None and atcf_a_data:
+        _cyc_s = f"{_expected_ofcl:%Y%m%d%H}"
+        _pre = atcf_a_data.splitlines()
+        _kept = [l for l in _pre if not (re.search(r',\s*OFCL\s*,', l) and _cyc_s in l)]
+        if len(_kept) != len(_pre):
+            atcf_a_data = "\n".join(_kept)
+            print(f"[DEBUG] FB_SIM_OFCL_LAG: dropped {len(_pre) - len(_kept)} OFCL rows at "
+                  f"cycle {_cyc_s} to simulate a trailing aid_public feed.")
+    # RECONCILE: if the freshest OFCL trails the advisory's driving cycle, aid_public simply
+    # hasn't posted the new OFCL yet. The TCM (Forecast/Advisory) is issued in the SAME
+    # package as the public advisory, so first try synthesizing the missing OFCL rows from
+    # it (ofcl_atcf_from_tcm) -- that catches the deck up instantly, with NHC's real
+    # positions/winds/radii. Only when the TCM can't supply the cycle do we fall back to
+    # re-fetching aid_public a few times; _ofcl_lags_advisory records a persistent lag so
+    # the labels get pinned to the cycle we actually plot (see create_plot).
+    _ofcl_lags_advisory = False
+    if _expected_ofcl is not None:
+        _tcm_probed = False
+        for _try in range(FB_ADECK_RETRIES + 1):
+            _have = _latest_ofcl_dtg(atcf_a_data)
+            _have_dt = None
+            if _have:
+                try:
+                    _have_dt = datetime.strptime(_have, '%Y%m%d%H').replace(tzinfo=timezone.utc)
+                except ValueError:
+                    _have_dt = None
+            if _have_dt is not None and _have_dt >= _expected_ofcl:
+                if _try:
+                    print(f"[DEBUG] A-deck OFCL caught up to cycle {_have} after {_try} retr"
+                          f"{'y' if _try == 1 else 'ies'}.")
+                break
+            if not _tcm_probed:
+                _tcm_probed = True
+                _syn = None
+                try:
+                    _tcm_txt0 = await asyncio.to_thread(fetch_nhc_tcm, storm_id)
+                    _syn = ofcl_atcf_from_tcm(_tcm_txt0, storm_id, _expected_ofcl) if _tcm_txt0 else None
+                except Exception as _se:
+                    print(f"[DEBUG] Reconcile: TCM->OFCL synthesis failed "
+                          f"({type(_se).__name__}: {_se}).")
+                if _syn:
+                    atcf_a_data = ((atcf_a_data or '') + '\n' + '\n'.join(_syn)).strip()
+                    print(f"[DEBUG] A-deck OFCL cycle {_have or 'n/a'} trails advisory "
+                          f"#{_pub_adv.get('adv_nr')} (wants {_expected_ofcl:%Y%m%d%H}) -> "
+                          f"spliced {len(_syn)} OFCL rows synthesized from the TCM "
+                          f"(issued with the advisory); skipping aid_public retries.")
+                    break
+                print("[DEBUG] Reconcile: TCM doesn't carry the expected cycle either; "
+                      "falling back to aid_public retries.")
+            if _try >= FB_ADECK_RETRIES:
+                _ofcl_lags_advisory = True
+                print(f"[WARN] A-deck OFCL cycle {_have or 'n/a'} still trails advisory "
+                      f"#{_pub_adv.get('adv_nr')} (wants {_expected_ofcl:%Y%m%d%H}) after "
+                      f"{FB_ADECK_RETRIES} retr{'y' if FB_ADECK_RETRIES == 1 else 'ies'}; "
+                      f"labeling the plotted cycle so the header can't outrun the track.")
+                break
+            print(f"[DEBUG] A-deck OFCL cycle {_have or 'n/a'} trails advisory "
+                  f"#{_pub_adv.get('adv_nr')} (wants {_expected_ofcl:%Y%m%d%H}); re-fetching "
+                  f"aid_public in {FB_ADECK_RETRY_WAIT_S:.0f}s (try {_try + 1}/{FB_ADECK_RETRIES})...")
+            await asyncio.sleep(FB_ADECK_RETRY_WAIT_S)
+            _refetched = await asyncio.to_thread(_fetch_adeck, storm_id)
+            if _refetched:
+                atcf_a_data = _refetched
     print(f"[DEBUG] A-deck phase took {time.monotonic() - _t0:.1f}s")
 
     # Public UCAR a-deck omits the hurricane models for WPac; pull HAFS-A/-B straight from
@@ -3436,6 +3634,12 @@ async def fetch_nhc_atcf(storm_id, session):
                 'fhr': ofcl['fhr'].values, 'vmax': ofcl['vmax'].values,
                 'mslp': ofcl['mslp'].values, 'init': init_dt
             }
+            # Carry the reconcile verdict + the up-front public advisory forward so create_plot
+            # can (a) reuse the advisory it already fetched and (b) pin the header to THIS OFCL
+            # cycle if aid_public never caught up (so the "Advisory #N" label can't outrun it).
+            official_forecast['ofcl_lags_advisory'] = bool(_ofcl_lags_advisory)
+            if _pub_adv is not None:
+                official_forecast['pub_adv'] = _pub_adv
             print(f"[DEBUG] Successfully extracted Official NHC Forecast (OFCL) from A-Deck "
                   f"({len(ofcl)} taus).")
             # OFCL's per-threshold rows carry NHC's REAL quadrant wind radii (rad1..rad4 in
@@ -4601,8 +4805,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _wnr = official_forecast.get('warn_nr')
             if _knr is not None and _wnr is not None and int(_knr) != int(_wnr):
                 _poly_ok = False
-                print(f"[DEBUG] KMZ cone is advisory {_knr:03d} but the warning is NR {_wnr:03d} "
-                      f"-> stale polygon rejected; self-drawing the envelope.")
+                print(f"[DEBUG] KMZ cone is advisory {_knr:03d} but the current advisory is "
+                      f"{_wnr:03d} -> stale polygon rejected; self-drawing the envelope.")
             _tlat = np.asarray(official_forecast.get('lat', []), dtype=float)
             _tlon = np.asarray(official_forecast.get('lon', []), dtype=float)
             if len(_tlat) >= 2:
@@ -4640,16 +4844,16 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 for _poly in _polys:
                     try:
                         _plx, _ply = zip(*_poly)
-                        # JTWC's official track-uncertainty cone (its own layer).
+                        # NHC's official track-uncertainty cone (its own layer).
                         ax.fill(_plx, _ply, color='white', alpha=0.30, transform=ccrs.PlateCarree(),
                                 zorder=4.2, edgecolor='white', linestyle='--', linewidth=1.6, clip_on=True)
                         drew_cone_from_kmz = True
-                        print(f"[DEBUG] JTWC cone polygon: {len(_poly)} pts, "
-                              f"lon {min(_plx):.1f}..{max(_plx):.1f}E, lat {min(_ply):.1f}..{max(_ply):.1f}N")
+                        print(f"[DEBUG] NHC cone polygon: {len(_poly)} pts, "
+                              f"lon {min(_plx):.1f}..{max(_plx):.1f}, lat {min(_ply):.1f}..{max(_ply):.1f}N")
                     except Exception:
                         pass
             if drew_cone_from_kmz:
-                print(f"[DEBUG] Drew JTWC official cone polygon(s) from KMZ.")
+                print(f"[DEBUG] Drew NHC official cone polygon(s) from KMZ.")
 
         # Prefer JTWC's official track (including one parsed from the KMZ) for the centerline,
         # markers, wind radii and labels; fall back to the multi-model consensus only when no
@@ -4666,7 +4870,23 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             fc_vmaxs = np.asarray(cone_fc.get('vmax', np.full(len(fc_fhrs), initial_vmax)), dtype=float)
             fc_mslps = np.asarray(cone_fc.get('mslp', np.full(len(fc_fhrs), float(mslp) if mslp != 'N/A' else 1010)), dtype=float)
             
-            valid_idx = fc_fhrs > 0
+            # The current fix spliced as tau-0 below can be HOURS ahead of this forecast's
+            # synoptic init: at an INTERMEDIATE advisory the storm sits ~6 h past the OFCL
+            # cycle, so early OFCL taus (e.g. tau-3, valid before the current fix) are already
+            # in the PAST. Splicing the current fix then plotting those points hooks the line
+            # BACKWARD to a location the storm has passed. Trim any tau at/behind the fix's lead
+            # time so the line runs cleanly forward. (Full advisory -> offset ~0, nothing extra.)
+            _fix_off_h = 0.0
+            _fv, _ci = cone_fc.get('fix_valid'), cone_fc.get('init')
+            if _fv is not None and _ci is not None:
+                try:
+                    # Cap at 9 h: a real intermediate advisory is at most 6 h past its synoptic
+                    # OFCL cycle, so anything larger is a bad timestamp -- never let it trim away
+                    # the whole forecast.
+                    _fix_off_h = min(9.0, max(0.0, (_fv - _ci).total_seconds() / 3600.0))
+                except (TypeError, AttributeError):
+                    _fix_off_h = 0.0
+            valid_idx = fc_fhrs > _fix_off_h
             fc_lats, fc_lons, fc_fhrs, fc_vmaxs, fc_mslps = fc_lats[valid_idx], fc_lons[valid_idx], fc_fhrs[valid_idx], fc_vmaxs[valid_idx], fc_mslps[valid_idx]
             
             if not np.isnan(lat) and not np.isnan(lon):
@@ -4963,7 +5183,12 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             # collision-aware with the forecast callouts.
             if not np.isnan(lat) and not np.isnan(lon):
                 if isinstance(cone_fc, dict) and cone_fc.get('init') is not None:
-                    _il1 = cone_fc['init'].strftime('%d/%HZ')
+                    # Label the CURRENT fix with its own valid time, not the forecast's synoptic
+                    # init. At an intermediate advisory the fix is ~6 h newer, so 'init' would
+                    # misdate the current position (21/12Z on the 21/18Z fix). fix_valid is set
+                    # when the public advisory stamped this fix (see the override in the caller).
+                    _ifix_dt = cone_fc.get('fix_valid') or cone_fc['init']
+                    _il1 = _ifix_dt.strftime('%d/%HZ')
                 else:
                     _il1 = '0h'
                 _il2 = (f"{abs(lat):.2f}\u00b0{'N' if lat >= 0 else 'S'}  "
@@ -5270,14 +5495,32 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     if show_cone_and_forecast and isinstance(official_forecast, dict) \
             and storm_id[:2].upper() in ('AL', 'EP', 'CP'):
         try:
-            _tcp_txt = await asyncio.to_thread(fetch_nhc_tcp, storm_id)
-            _pub = parse_nhc_tcp(_tcp_txt) if _tcp_txt else None
+            # Reuse the public advisory already fetched for the cycle-reconcile guard, so the
+            # number/time stamped here is the SAME advisory the track was reconciled against;
+            # only fetch afresh if that path didn't run (e.g. track came from TCM/KMZ).
+            _pub = official_forecast.get('pub_adv')
+            if _pub is None:
+                _tcp_txt = await asyncio.to_thread(fetch_nhc_tcp, storm_id)
+                _pub = parse_nhc_tcp(_tcp_txt) if _tcp_txt else None
             if _pub:
                 _pub_nr, _pub_time = _pub.get('adv_nr'), _pub.get('time')
                 if _pub.get('intermediate'):
                     print(f"[DEBUG] Latest public advisory is INTERMEDIATE #{_pub_nr} "
                           f"({_pub_time.strftime('%d%H%MZ') if _pub_time else 'time n/a'}); "
                           f"cone track stays the last synoptic Forecast/Advisory.")
+            # RECONCILE: if the plotted OFCL track trails this advisory's driving cycle (the
+            # retry guard couldn't get aid_public to catch up), do NOT stamp the newer advisory
+            # -- pin the header/valid-time to the cycle we actually plotted. That keeps the
+            # label from outrunning the track, which is exactly what makes the official cone get
+            # rejected and self-drawn. Almost never fires (the retry usually wins).
+            if official_forecast.get('ofcl_lags_advisory'):
+                _init = official_forecast.get('init')
+                if _init is not None and not official_forecast.get('disseminated'):
+                    official_forecast['disseminated'] = _init + timedelta(hours=3)
+                print(f"[WARN] Header reconcile: plotted OFCL cycle trails public advisory "
+                      f"#{_pub_nr}; labeling the plotted cycle"
+                      f"{_init.strftime(' (%d%HZ)') if _init is not None else ''} instead.")
+                _pub_nr = _pub_time = None
         except Exception as _pe:
             print(f"[DEBUG] Public advisory (TCP) fetch/parse skipped: {_pe}")
 
@@ -5305,11 +5548,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _disp = official_forecast.get('disseminated') if official_forecast else None
             if _disp is not None:
                 title_str += f' | Advisory {_disp.strftime("%d%H%MZ")}'
-            _anr = official_forecast.get('adv_nr') if official_forecast else None
-            if _anr is None and official_forecast:
-                _anr = official_forecast.get('cone_adv_nr')
-            if _anr is not None:
-                title_str += f' #{int(_anr)}'
+            # Suppress the advisory NUMBER when the plotted cycle lags the current advisory: any
+            # number on hand (adv_nr/cone_adv_nr) belongs to the NEWER advisory, not the cycle we
+            # drew, so showing it would re-introduce the very mismatch we're reconciling away.
+            if not (official_forecast and official_forecast.get('ofcl_lags_advisory')):
+                _anr = official_forecast.get('adv_nr') if official_forecast else None
+                if _anr is None and official_forecast:
+                    _anr = official_forecast.get('cone_adv_nr')
+                if _anr is not None:
+                    title_str += f' #{int(_anr)}'
     elif _init_cyc_dts:
         _mn, _mx = _init_cyc_dts[0], _init_cyc_dts[-1]
         if _mn == _mx:
@@ -6250,13 +6497,13 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
             _hdr = f"Models initialized {_mn:%Hz}\u2013{_mx:%Hz %b %d %Y}  (mixed cycles)"
         else:
             _hdr = f"Models initialized {_mn:%d/%Hz}\u2013{_mx:%d/%Hz}  {_mx:%b %Y}  (mixed cycles)"
-        # Burg-style relabel when hour 0 is anchored to a newer JTWC warning: these lines
+        # Burg-style relabel when hour 0 is anchored to a newer NHC advisory: these lines
         # are then manufactured interpolated ('-I') aids, and the header says so.
         if _interp_anchor is not None:
             _cyc_s = f"{_mx:%Hz}" if _mn == _mx else f"{_mn:%Hz}\u2013{_mx:%Hz}"
             _hdr = (f"Interpolated model data (early arriving)  \u2014  "
-                    f"hour 0 = JTWC warning {_interp_anchor:%Hz %b %d %Y}")
-            _sub = (f"{_cyc_s} runs time-shifted onto the warning hour; hour-0 pinned to the "
+                    f"hour 0 = NHC advisory {_interp_anchor:%Hz %b %d %Y}")
+            _sub = (f"{_cyc_s} runs time-shifted onto the advisory hour; hour-0 pinned to the "
                     f"official intensity, offset relaxed over {int(OFFSET_DECAY_H)} h "
                     f"(NHC interpolation procedure)")
     elif official_forecast:
@@ -6327,6 +6574,12 @@ async def spaghetti_EPAC(storm_id: str):
                     vmax = float(_pub0['vmax_kt'])
                     if _pub0.get('lat') is not None and _pub0.get('lon') is not None:
                         lat, lon = _pub0['lat'], _pub0['lon']
+                        # Record THIS fix's valid time (the advisory time). At an intermediate
+                        # advisory it runs ~6 h past the synoptic OFCL init, so the cone's
+                        # forecast line can trim OFCL taus now sitting BEHIND the storm instead
+                        # of hooking the line backward to a point it has already passed.
+                        if official_forecast is not None and _pub0.get('time') is not None:
+                            official_forecast['fix_valid'] = _pub0['time']
                     if _pub0.get('mslp') is not None:
                         mslp = _pub0['mslp']
                     if official_forecast is not None:

@@ -621,7 +621,7 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                 _su, _sv = _suv0
                 print(f"[DEBUG] upshear az = "
                       f"{math.degrees(math.atan2(-_sv, -_su)) % 360:.0f}deg "
-                      f"(0=E,90=N); Bavi slot is ~N/NE")
+                      f"(0=E,90=N)")
                 # upshear-quadrant distribution (sizes the sampler fix)
                 _upaz = math.degrees(math.atan2(-_sv, -_su)) % 360.0
                 _qc = min((45, 135, 225, 315),
