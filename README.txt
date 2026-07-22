@@ -138,10 +138,13 @@ accompanying "FrostByte_User_Guide.pdf".
     - NOAA SWPC space-weather data
     - NOAA RTOFS / OISST ocean data; NDBC buoys and METAR observations
 
-  A few optional products (certain European satellite views and some model
-  feeds) can use free provider accounts (e.g. EUMETSAT / Copernicus). These are
-  OPTIONAL — without credentials, those specific products are simply skipped or
-  fall back; the rest of the app is unaffected.
+  A few optional products (the Meteosat / SEVIRI satellite views over Europe,
+  Africa, and the Middle East) can use a free EUMETSAT account. This is OPTIONAL
+  — without credentials those specific products are simply skipped; GOES,
+  Himawari, and the rest of the app are unaffected. For a step-by-step guide to
+  creating the account and finding your key (including the easy-to-miss licence
+  step), see "Getting a free EUMETSAT key" in the Settings section of
+  FrostByte_User_Guide.pdf, then enter the key on the app's Settings tab.
 
   Data providers may occasionally be slow, throttle requests, or have outages.
   When that happens a product may fail or fall back to slightly older data —
