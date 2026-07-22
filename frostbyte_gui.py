@@ -3900,7 +3900,7 @@ class WeatherLauncherApp(QMainWindow):
                 fps = 10
             fps = max(1, min(30, fps))
             safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
-            out_dir = os.path.join("output_sat", f"anim_{region}_{safe_prod}")
+            out_dir = os.path.join(fb_paths.output_dir("sat"), f"anim_{region}_{safe_prod}")
             cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, out_dir,
                    "true" if self.glm_switch.isChecked() else "false",
                    "--frames", str(n), "--fps", str(fps)] + slider_args + mw_args
@@ -3919,7 +3919,7 @@ class WeatherLauncherApp(QMainWindow):
             self._spawn_job(cmd, want_anim=True)
             return
 
-        output_file = "sat_preview.jpg"
+        output_file = os.path.join(fb_paths.CACHE_DIR, "sat_preview.jpg")
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
             cmd.append("true")
@@ -5369,7 +5369,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(OUTPUT_DIR, base_name)
+        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -5385,7 +5385,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(OUTPUT_DIR, base_name)
+        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -5401,7 +5401,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(OUTPUT_DIR, base_name)
+        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -5651,12 +5651,12 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 fps = 8
             fps = max(1, min(30, fps))
-            out_dir = os.path.join("output_sat", f"anim_radar_{tag}_{product}")
+            out_dir = os.path.join(fb_paths.output_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
-            out = os.path.join("outputs", f"radar_mrms_{tag}_{product}.png")
+            out = os.path.join(fb_paths.output_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)

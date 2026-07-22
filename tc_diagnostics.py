@@ -26,6 +26,16 @@ Author: Evan J. Lane / FrostByte
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import re
 import sys
 import math
@@ -57,7 +67,7 @@ SSEC = "https://tropic.ssec.wisc.edu/real-time"
 RAL = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
-OUTPUT_DIR = "output"
+OUTPUT_DIR = fb_paths.output_dir()
 CACHE_DIR = "data"
 
 # =============================================================================

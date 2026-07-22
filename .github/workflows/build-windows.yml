@@ -1,0 +1,58 @@
+name: build-windows
+
+# Builds the Windows .exe installer on a Windows runner (conda-pack can't
+# cross-build a win-64 env from Linux). Triggers manually, or on push to the
+# installer-build branch while we're iterating.
+on:
+  workflow_dispatch:
+  push:
+    branches: [installer-build]
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the conda env (win-64) from environment.yml
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          environment-name: fb
+
+      - name: Add vendored packages + conda-pack
+        run: |
+          micromamba install -n fb -y conda-pack
+          python -m pip install --no-deps packaging/wheels/*.whl
+
+      - name: Smoke-test the environment
+        run: |
+          python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('libs import OK')"
+          QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "import frostbyte_gui; print('GUI module imports OK')"
+
+      - name: Pack the environment
+        run: conda-pack -p "$MAMBA_ROOT_PREFIX/envs/fb" -o fb-env.tar --format tar --ignore-missing-files --n-threads -1
+
+      - name: Assemble the build tree (env + app + launcher)
+        run: |
+          mkdir -p build/FrostByte/env build/FrostByte/app
+          git archive HEAD | tar -x -C build/FrostByte/app
+          tar -xf fb-env.tar -C build/FrostByte/env
+          cp packaging/windows/launch.bat build/FrostByte/
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build the installer
+        shell: pwsh
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\frostbyte.iss'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FrostByte-Windows-Installer
+          path: dist/FrostByte-*-Setup.exe
+          if-no-files-found: error

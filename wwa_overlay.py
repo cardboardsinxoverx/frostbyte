@@ -140,6 +140,66 @@ def decide_alert_color(event, severity, headline="", description=""):
 
 
 # ---------------------------------------------------------------------------
+# Per-product styling -- mirrors the state WWA maps (state maps/*_wwa.py::
+# _wwa_style) so a hazard reads identically on radar as on the state map:
+#   * Flood family    -> dedicated GREEN shades; hatch GEOMETRY marks flash ('x')
+#     vs. areal/river ('/'), density marks Warning vs. Watch.
+#   * Tornado Warning -> vivid red, split out of the purple 'extreme' tier.
+#   * Tropical (hurricane / tropical storm / storm surge) -> one magenta band.
+#   * Everything else -> its decide_alert_color hue + a Warning/Watch/Advisory
+#     tier hatch (diagonal / cross / dots) so the tier reads at a glance.
+# ---------------------------------------------------------------------------
+FLOOD_STYLES = {
+    "Flash Flood Warning": ("#00441B", "xxx"),
+    "Flood Warning":       ("#006D2C", "///"),
+    "Flash Flood Watch":   ("#238B45", "xx"),
+    "Flood Watch":         ("#41AB5D", "//"),
+    "Flood Advisory":      ("#74C476", ".."),
+}
+TROPICAL_COLOR = "#FF00FF"
+
+
+def _flood_style(event):
+    """(color, hatch) for a flood-family event, else None. Unlisted flood products
+    (Coastal Flood, River Flood, ...) still land green via a warn/watch bucket."""
+    if not event or "Flood" not in event:
+        return None
+    if event in FLOOD_STYLES:
+        return FLOOD_STYLES[event]
+    if "Warning" in event:
+        return ("#006D2C", "///")
+    if "Watch" in event:
+        return ("#41AB5D", "//")
+    return ("#74C476", "..")
+
+
+def _tier_hatch(event):
+    """Product-tier hatch: diagonal = Warning, cross = Watch, dots = Advisory."""
+    e = event or ""
+    if "Warning" in e:
+        return "///"
+    if "Watch" in e:
+        return "xxx"
+    if "Advisory" in e:
+        return ".."
+    return "||"
+
+
+def wwa_style(event, base_color):
+    """Final (color, hatch) for an alert, layered on decide_alert_color."""
+    event = event or ""
+    fstyle = _flood_style(event)
+    if fstyle:
+        return fstyle
+    hatch = _tier_hatch(event)
+    if event == "Tornado Warning":
+        return "#FF0000", hatch
+    if "Hurricane" in event or "Tropical Storm" in event or "Storm Surge" in event:
+        return TROPICAL_COLOR, hatch
+    return base_color, hatch
+
+
+# ---------------------------------------------------------------------------
 # Fetch
 # ---------------------------------------------------------------------------
 def _geojson_rings(geom):
@@ -356,10 +416,10 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
     if not alerts:
         return 0
     stroke = [pe.withStroke(linewidth=4.2, foreground="black")]
-    seen = {}                                       # event -> color, for legend
+    seen = {}                                       # event -> (color, hatch), for legend
     for a in alerts:
-        color = a["color"]
-        seen.setdefault(a["event"], color)
+        color, hatch = wwa_style(a["event"], a["color"])
+        seen.setdefault(a["event"], (color, hatch))
         # Zone-based winter/cold areas are broad, so draw them lighter and
         # thinner -- a backdrop under the tight, bold storm-based warning boxes.
         is_zone = a.get("zone")
@@ -371,7 +431,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
             outline = mpatches.Polygon(
                 ring, closed=True, facecolor="none", edgecolor=color,
-                linewidth=lw, alpha=0.96, zorder=zorder + 0.02,
+                linewidth=lw, alpha=0.96, zorder=zorder + 0.02, hatch=hatch,
                 transform=ccrs.PlateCarree())
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
@@ -381,8 +441,8 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
         ordered = sorted(seen.items(),
                          key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
         handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35),
-                                  edgecolor=c, linewidth=2, label=ev)
-                   for ev, c in ordered[:8]]
+                                  edgecolor=c, linewidth=2, hatch=h, label=ev)
+                   for ev, (c, h) in ordered[:8]]
         extra = len(ordered) - 8
         leg = ax.legend(handles=handles, loc="lower left", fontsize=8,
                         title=f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}",

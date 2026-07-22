@@ -30,6 +30,16 @@ Author: Evan J. Lane / FrostByte
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import io
 import re
 import sys
@@ -934,7 +944,7 @@ def _main(argv=None):
                     help="cron mode: fetch any NEW frame for --products into --out-dir (dedup via --state)")
     ap.add_argument("--products", default="color89,color37,89pct,37V,windspeed",
                     help="comma-separated products for --grab")
-    ap.add_argument("--out-dir", default="output", help="output directory for --grab")
+    ap.add_argument("--out-dir", default=fb_paths.output_dir(), help="output directory for --grab")
     ap.add_argument("--state", default=None, help="JSON dedup-state file for --grab")
     ap.add_argument("--availability", action="store_true", help="list what imagery is available")
     ap.add_argument("--list-products", action="store_true", help="print the sensor guide")

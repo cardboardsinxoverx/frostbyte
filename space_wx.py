@@ -26,6 +26,16 @@ USAGE
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import sys
 import json
 import time
@@ -76,7 +86,7 @@ CACHE_DIR = os.path.join(os.getcwd(), 'cache')
 OVATION_CACHE = os.path.join(CACHE_DIR, 'ovation_latest.json')
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached grid at most this long
 
-OUTPUT_DIR = os.path.join(os.getcwd(), 'output', 'space_wx')
+OUTPUT_DIR = fb_paths.output_dir()
 
 # Equatorward edge of the disc (magnitude, both hemispheres). 40° shows the
 # whole auroral oval plus the mid-latitude "is it visible from here" belt.

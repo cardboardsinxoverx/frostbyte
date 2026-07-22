@@ -28,6 +28,16 @@ from astral import LocationInfo
 from astral.sun import sun
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox, HPacker, TextArea
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import asyncio
@@ -1357,7 +1367,7 @@ async def generate_montana_map():
     
     # --- *** UPDATED: Save to output dir with static name *** ---
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    OUTPUT_DIR = os.path.normpath(os.path.join(script_dir, "..", "output"))
+    OUTPUT_DIR = fb_paths.output_dir()
     
     try:
         if not os.path.exists(OUTPUT_DIR):

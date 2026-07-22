@@ -19,9 +19,11 @@ dependencies:
   - dask
 
   # --- plotting & imagery ---
-  # matplotlib-base (not matplotlib): avoids pulling qt5 as a GUI backend dep,
-  # which would clash with the pip PyQt6 below. PyQt6 still drives qtagg fine.
+  # matplotlib-base (not matplotlib) + pyqt6 both from conda-forge: keep the whole
+  # Qt6 stack conda-managed and consistent. (pip PyQt6 hit a DLL-load conflict with
+  # the conda env on Windows; matplotlib drives its qtagg backend through pyqt6.)
   - matplotlib-base=3.11.*
+  - pyqt6
   - cartopy=0.25.*
   - cmocean
   - pillow
@@ -30,6 +32,7 @@ dependencies:
   - imageio
   - imageio-ffmpeg
   - scikit-image
+  - mplcursors            # skewt.py interactive hover annotations
 
   # --- geospatial ---
   - shapely=2.1.*
@@ -82,7 +85,6 @@ dependencies:
   # --- pip: PyQt6 (self-contained Qt6 wheels) + pure-Python tail + vendored ---
   - pip
   - pip:
-      - PyQt6==6.11.0
       - eumdac==3.1.1
       - ecmwf-opendata==0.3.30
       - cdsapi==0.7.7

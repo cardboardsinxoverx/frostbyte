@@ -3926,9 +3926,9 @@ def add_radar_stack_with_colorbars(fig, ax, clip_patch, extent=None,
 
     # Same four colormaps the main map uses (rain = NWS reflectivity ramp).
     rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
-    fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FFC0CB', '#FF69B4', '#FF1493', '#C71585', '#8B0000'])
-    ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#E6E6FA', '#D8BFD8', '#BA55D3', '#9400D3', '#4B0082'])
-    snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#F0FFFF', '#E0FFFF', '#00BFFF', '#1E90FF', '#0000FF', '#00008B'])
+    fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FF69B4', '#FF1493', '#C71585', '#A80038', '#8B0000'])
+    ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#C77BD6', '#BA55D3', '#9400D3', '#6A0DAD', '#4B0082'])
+    snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#8ECBFF', '#4DA6FF', '#1E90FF', '#1560E0', '#0000CD', '#00008B'])
 
     # Four stacked colorbars down the left margin (mirrors generate_florida_weather_map).
     pos = ax.get_position()
@@ -4355,9 +4355,9 @@ def generate_florida_weather_map():
     # (IR Satellite grayscale colorbar removed entirely.)
 
     rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
-    fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FFC0CB', '#FF69B4', '#FF1493', '#C71585', '#8B0000'])
-    ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#E6E6FA', '#D8BFD8', '#BA55D3', '#9400D3', '#4B0082'])
-    snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#F0FFFF', '#E0FFFF', '#00BFFF', '#1E90FF', '#0000FF', '#00008B'])
+    fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FF69B4', '#FF1493', '#C71585', '#A80038', '#8B0000'])
+    ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#C77BD6', '#BA55D3', '#9400D3', '#6A0DAD', '#4B0082'])
+    snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#8ECBFF', '#4DA6FF', '#1E90FF', '#1560E0', '#0000CD', '#00008B'])
 
     total_h = pos.height; gap = 0.01; bar_h = (total_h - (3 * gap)) / 4; bar_x = 0.02; bar_w = 0.015                
     def add_stacked_cbar(index, cmap_in, norm_in, label):
@@ -4780,7 +4780,7 @@ def generate_florida_weather_map():
     except: 
         PROJECT_ROOT = os.getcwd()
         
-    OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
+    OUTPUT_DIR = fb_paths.output_dir()
     if not os.path.exists(OUTPUT_DIR): 
         os.makedirs(OUTPUT_DIR)
     

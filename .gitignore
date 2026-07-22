@@ -40,6 +40,7 @@ data/
 watch_state/
 *.log
 .watch_*.lock
+.collect_fbyt_verify.lock
 
 # --- Stale duplicate GIS data under "state maps/" (canonical copy is /gis_data) ---
 /state maps/gis_data/

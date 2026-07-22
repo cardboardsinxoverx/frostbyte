@@ -451,7 +451,7 @@ def station_location_label(station_code):
         return ICAO_LOCATIONS[icao]
     return icao if icao else station_code
 
-OUTPUT_DIR = os.path.join(os.getcwd(), 'output')
+OUTPUT_DIR = fb_paths.output_dir()
 
 def parse_bufkit_text(bufkit_text, forecast_hour):
     lines = bufkit_text.splitlines()

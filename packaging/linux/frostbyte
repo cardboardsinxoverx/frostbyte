@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# ============================================================================
+# FrostByte launcher — installed at /opt/frostbyte/frostbyte by the .deb.
+# Starts the GUI from the bundled (relocated) conda env, isolated from any
+# ~/.local packages. Rendered maps + data go to a user-writable folder;
+# fb_paths.py decides where (a visible ~/Documents/FrostByte when installed).
+# ============================================================================
+set -euo pipefail
+
+# Resolve to the install root even when invoked via a /usr/bin/frostbyte symlink.
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"   # /opt/frostbyte
+
+export FROSTBYTE_HOME="$ROOT/app"     # read-only app source + assets
+export PYTHONNOUSERSITE=1             # ignore ~/.local so nothing shadows the bundle
+
+# The GUI launches product scripts by relative name, so run from the app dir.
+cd "$FROSTBYTE_HOME"
+exec "$ROOT/env/bin/python" -s "$FROSTBYTE_HOME/frostbyte_gui.py" "$@"

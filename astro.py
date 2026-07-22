@@ -4615,11 +4615,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             plt.tight_layout()
 
         # --- EXPLICIT DUAL-SAVE LOGIC FOR DYNAMIC TITLING ---
-        os.makedirs('outputs', exist_ok=True)
+        _od = fb_paths.output_dir()
         date_clean = local_time.strftime('%Y%m%d')
         time_clean = local_time.strftime('%H%M')
-        dynamic_filename = f"outputs/astro_{loc_file_slug}_{date_clean}_{time_clean}.png"
-        static_filename = "astro_plot.png"
+        dynamic_filename = os.path.join(_od, f"astro_{loc_file_slug}_{date_clean}_{time_clean}.png")
+        static_filename = os.path.join(_od, "astro_plot.png")
         
         # FrostByte watermark on the dominant (dome) panel.
         if draw_fig_watermark:
@@ -4716,11 +4716,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 # and the header badge already sits top-right.
                 if draw_fig_watermark:
                     draw_fig_watermark(dome_fig, frac=0.12, corner='tl')
-                dome_dynamic = (f"outputs/astro_{loc_file_slug}_"
-                                f"{date_clean}_{time_clean}_polar.png")
+                dome_dynamic = os.path.join(fb_paths.output_dir(),
+                                            f"astro_{loc_file_slug}_{date_clean}_{time_clean}_polar.png")
                 dome_fig.savefig(dome_dynamic, dpi=130,
                                  facecolor=dome_fig.get_facecolor())
-                dome_fig.savefig("astro_polar.png", dpi=130,
+                dome_fig.savefig(os.path.join(fb_paths.output_dir(), "astro_polar.png"), dpi=130,
                                  facecolor=dome_fig.get_facecolor())
                 plt.close(dome_fig)
                 logging.info(f"✅ Generated {dome_dynamic}")
@@ -5170,12 +5170,12 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         buf = io.BytesIO()
         plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
         plt.close(fig)
-        os.makedirs('outputs', exist_ok=True)
-        dyn = os.path.join('outputs', f"astro_sunmap_{when:%Y%m%d_%H%M}Z.png")
+        _od = fb_paths.output_dir()
+        dyn = os.path.join(_od, f"astro_sunmap_{when:%Y%m%d_%H%M}Z.png")
         buf.seek(0)
         wm.save_map_buf(buf, dyn)
         buf.seek(0)
-        wm.save_map_buf(buf, "astro_sunmap.png")
+        wm.save_map_buf(buf, os.path.join(_od, "astro_sunmap.png"))
 
     except (AttributeError, ValueError, TypeError) as e:
         logging.error(f"Error building the sun map: {e}", exc_info=True)

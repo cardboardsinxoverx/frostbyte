@@ -89,6 +89,80 @@ def _watch_style(props):
     return '#FF8C00', 'SPC Watch'
 
 
+# --- Flood-family GREEN palette -------------------------------------------------
+# Every flood WWA renders in a dedicated green family (kept clear of the storm
+# red/gold and winter blue palettes). Within the family the SHADE darkens and the
+# HATCH changes with the product so the four flood tiers never read alike:
+#   hatch GEOMETRY  -> flash ('x') vs. areal / river ('/') flooding
+#   hatch DENSITY + darker shade -> Warning (denser/darker) vs. Watch
+FLOOD_STYLES = {
+    "Flash Flood Warning": ("#00441B", "xxx"),  # darkest green, dense cross  (most urgent)
+    "Flood Warning":       ("#006D2C", "///"),  # deep green,    dense diagonal
+    "Flash Flood Watch":   ("#238B45", "xx"),   # mid green,     sparse cross
+    "Flood Watch":         ("#41AB5D", "//"),   # lighter green, sparse diagonal
+    "Flood Advisory":      ("#74C476", ".."),   # pale green,    dots          (least urgent)
+}
+
+
+def _flood_style(event):
+    """(color, hatch) for a flood-family event, else None for non-flood events.
+
+    Exact products match FLOOD_STYLES; any other flood product (Coastal Flood,
+    River Flood, ...) still lands in the green family via a coarse warn/watch/
+    advisory bucket."""
+    if not event or "Flood" not in event:
+        return None
+    if event in FLOOD_STYLES:
+        return FLOOD_STYLES[event]
+    if "Warning" in event:
+        return ("#006D2C", "///")
+    if "Watch" in event:
+        return ("#41AB5D", "//")
+    return ("#74C476", "..")
+
+
+# Tropical-cyclone wind hazards (hurricane / tropical storm / storm surge) share
+# ONE magenta band; the tier hatch below splits warning vs. watch. Kept clear of
+# the severe-storm reds and the purple "extreme" tier so a tropical product never
+# reads as a thunderstorm.
+TROPICAL_COLOR = "#FF00FF"
+
+
+def _tier_hatch(event):
+    """Product-tier hatch shared by every non-flood event so the tier reads at a
+    glance: diagonal = Warning, cross = Watch, dots = Advisory, sparse = other."""
+    e = event or ""
+    if "Warning" in e:
+        return "///"
+    if "Watch" in e:
+        return "xxx"
+    if "Advisory" in e:
+        return ".."
+    return "||"
+
+
+def _wwa_style(event, base_color):
+    """Final (color, hatch) for an alert polygon, layered on decide_alert_color:
+      * Flood family    -> green shade + flash/areal hatch (FLOOD_STYLES).
+      * Tornado Warning -> its own vivid red, split out of the purple 'extreme'
+        tier it otherwise shares with hurricane / tsunami warnings.
+      * Tropical (hurricane / tropical storm / storm surge) -> one magenta band.
+    Every other event keeps its base color; all non-flood events pick up the
+    Warning/Watch/Advisory tier hatch."""
+    event = event or ""
+    fstyle = _flood_style(event)
+    if fstyle:
+        return fstyle
+    hatch = _tier_hatch(event)
+    if event == "Tornado Warning":
+        return "#FF0000", hatch
+    if event == "Tornado Watch":
+        return "#FFFF00", hatch          # NWS yellow -- splits it from the severe-storm red
+    if "Hurricane" in event or "Tropical Storm" in event or "Storm Surge" in event:
+        return TROPICAL_COLOR, hatch
+    return base_color, hatch
+
+
 def _clip_polygon_to_la(poly_coords, la_poly):
     """Return a list of LA-only exterior rings for one alert polygon, clipped to
     the Louisiana boundary. [] if the polygon doesn't touch LA. This is what keeps
@@ -171,6 +245,9 @@ def generate_la_wwa_map():
         try:
             event_name = alert.get('event', 'Unknown')
             base_color = alert.get('color', '#808080')
+            # Per-product WWA styling (see _wwa_style): flood greens, tornado/tropical
+            # color splits, and a Warning/Watch/Advisory tier hatch for everything else.
+            base_color, hatch = _wwa_style(event_name, base_color)
             drew_any = False
             for poly_coords in alert.get('polygons', []):
                 for fl_ring in _clip_polygon_to_la(poly_coords, la_poly):
@@ -182,7 +259,7 @@ def generate_la_wwa_map():
                     ax.add_patch(p_fill)
                     p_hatch = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
                                                edgecolor=base_color, linewidth=2.5, alpha=0.85,
-                                               hatch='///', zorder=5.01,
+                                               hatch=hatch, zorder=5.01,
                                                transform=ccrs.PlateCarree())
                     ax.add_patch(p_hatch)
                     if clip_patch:
@@ -194,7 +271,7 @@ def generate_la_wwa_map():
                 if event_name not in alert_handles:
                     alert_handles[event_name] = mpatches.Patch(
                         facecolor=mcolors.to_rgba(base_color, 0.3), edgecolor=base_color,
-                        linewidth=2, hatch='///', label=event_name)
+                        linewidth=2, hatch=hatch, label=event_name)
         except Exception as e:
             logging.warning(f"Failed to plot alert polygon: {e}")
     print(f"  {fl_alert_count} alert(s) with Louisiana coverage.")
