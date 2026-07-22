@@ -90,6 +90,13 @@ RH_REF = 50.0                  # rh factor = clip(0.6 + 0.008*RH, 0.70, 1.04); 1
 # the target intensity. DRY_WEIGHT is how much the driest side counts vs the mean.
 DRY_WEIGHT = 0.70              # rh_eff = (1-w)*annulus_mean + w*upshear_quadrant
 DRY_VENT_PENALTY = 0.6         # extra target-intensity multiplier hit when upshear is very dry
+DRY_VENT_RH = 52.0            # upshear-quadrant RH (%) at/below which the vent brake starts to
+                              # engage; both the target penalty and the decay boost ramp linearly
+                              # from ZERO here down to full strength at 0% RH.
+DRY_VENT_MATERIAL_RH = 45.0  # ... and the RH below which that ramp is strong enough to visibly
+                              # (>=1 int-kt) move FBY2 off FBYT. The dry-air self-check keys off
+                              # THIS, not the onset: just under the onset the ramp is ~0 and rounds
+                              # away, so testing "should diverge" at the onset cried false wolf.
 KAPPA_UP_PER_DAY = 0.55        # relaxation rate toward target when strengthening
 KAPPA_DOWN_PER_DAY = 0.90      # ... and when weakening (storms die faster than they build)
 # --- spin-up organization gate (the RI-on-a-weak-invest fix) --------------------------
@@ -520,11 +527,12 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
                 rh = (1.0 - DRY_WEIGHT) * (_ann if np.isfinite(_ann) else RH_REF) \
                     + DRY_WEIGHT * (_up if np.isfinite(_up) else RH_REF)
                 rhf = float(np.clip(0.6 + 0.008 * rh, 0.70, 1.04))
-                # hard ventilation brake: a very dry upshear quadrant (<35%) caps the
+                # hard ventilation brake: a dry upshear quadrant (below DRY_VENT_RH) caps the
                 # target further -- the WISHE feedback can't run when dry air floods the
-                # inflow. Scales smoothly so it only bites on genuine intrusions.
-                if np.isfinite(_up) and _up < 52.0:
-                    rhf *= float(np.clip(DRY_VENT_PENALTY + (1 - DRY_VENT_PENALTY) * (_up / 52.0),
+                # inflow. Scales smoothly (zero at the onset, full at 0% RH) so it only bites
+                # materially on genuine intrusions, not on a marginally-moist 50% quadrant.
+                if np.isfinite(_up) and _up < DRY_VENT_RH:
+                    rhf *= float(np.clip(DRY_VENT_PENALTY + (1 - DRY_VENT_PENALTY) * (_up / DRY_VENT_RH),
                                          DRY_VENT_PENALTY, 1.0))
             else:
                 rh = env.annulus_mean(env.rh600, t + DT_H, la_n, lo_n, 120.0, 420.0)
@@ -538,11 +546,11 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
                 kappa = KAPPA_UP_PER_DAY * _spinup_gain(V)   # organization-gated spin-up
             else:
                 kappa = KAPPA_DOWN_PER_DAY
-            if dry_air_aware and np.isfinite(_up) and _up < 52.0 and v_tgt < V:
+            if dry_air_aware and np.isfinite(_up) and _up < DRY_VENT_RH and v_tgt < V:
                 # Dry air in the upshear inflow doesn't just lower the ceiling, it speeds
                 # the collapse toward it (ventilation flushes the warm core). Boost the
-                # weakening rate up to ~1.8x as the upshear quadrant dries below 52%.
-                kappa *= float(np.clip(1.0 + 0.8 * (52.0 - _up) / 52.0, 1.0, 1.8))
+                # weakening rate up to ~1.8x as the upshear quadrant dries below the onset.
+                kappa *= float(np.clip(1.0 + 0.8 * (DRY_VENT_RH - _up) / DRY_VENT_RH, 1.0, 1.8))
             V += (v_tgt - V) * (1.0 - math.exp(-kappa * DT_H / 24.0))
         V = max(V, V_FLOOR_KT)
         was_land = on_land
@@ -607,7 +615,8 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                                                      float(init['lon']), 60.0, 300.0, upshear_uv=_suv0)
                     _msg += f"; 700mb ann {_a7:.0f}%/up {_u7:.0f}%"
                 print(f"[DEBUG] FBY2 t0 moisture (60-300nm ring): {_msg} "
-                      f"(vent brake fires <45% upshear; rhf caps at RH>=55).")
+                      f"(vent brake engages <{DRY_VENT_RH:.0f}% upshear, materially "
+                      f"<{DRY_VENT_MATERIAL_RH:.0f}%; rhf caps at RH>=55).")
                 las, los = env._ring_pts(float(init['lat']), float(init['lon']),
                                          60.0, 300.0, 48, 6)
                 for _lvl in (700, 600, 500, 300):
@@ -661,18 +670,24 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                         if np.isfinite(_u7) and (not np.isfinite(_uu) or _u7 < _uu):
                             _uu = _u7
                     _scan.append((int(_th), _uu, int(rec['vmax'][_k])))
+                # Count only taus where the brake is MATERIALLY engaged (upshear below
+                # DRY_VENT_MATERIAL_RH). Just under the onset (DRY_VENT_RH) the ramp is ~0 and
+                # rounds away, so keying this self-check off the onset falsely demanded a
+                # divergence the brake was never designed to produce there (a 51% upshear
+                # quadrant is moist -- FBY2==FBYT is the correct answer, not a bug).
                 _fire = [(t, u, v) for (t, u, v) in _scan
-                         if np.isfinite(u) and u < 52.0]
+                         if np.isfinite(u) and u < DRY_VENT_MATERIAL_RH]
                 _live = [x for x in _fire if x[2] > 40]
                 if not _fire:
-                    print("[DEBUG] brake: upshear never <52% over water on track "
-                          "-> FBY2==FBYT is correct (dry air only inland/too late)")
+                    print(f"[DEBUG] brake: upshear never materially dry "
+                          f"(<{DRY_VENT_MATERIAL_RH:.0f}%) over water on track "
+                          f"-> FBY2==FBYT is correct (no dry-air divergence expected)")
                 else:
                     _t, _u, _v = _fire[0]
                     _verdict = ("REAL BUG (should diverge)" if _live
-                                else "brake only fires once storm already <40kt "
+                                else "brake only bites once storm already <40kt "
                                      "-> FBY2==FBYT expected")
-                    print(f"[DEBUG] brake fires (over water) at {len(_fire)} taus "
+                    print(f"[DEBUG] brake materially fires (over water) at {len(_fire)} taus "
                           f"(first f{_t}: up {_u:.0f}%, V {_v}kt); while V>40kt: "
                           f"{len(_live)} taus -> {_verdict}")
             except Exception:

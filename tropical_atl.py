@@ -4945,6 +4945,14 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _jr = (cone_fc.get('radii') if isinstance(cone_fc, dict) else None) \
                   or {34: radii_34, 50: {}, 64: radii_64}
             def _radii_at(thr, fhr, vmx, mslp_pt, ylat, mdir, mspd):
+                # A T-kt wind radius cannot exist where the intensity is below T kt. Real NHC
+                # decks never violate this, but at an intermediate advisory we re-stamp the fix
+                # (and trim the forecast line) to the newer, often-lower public-advisory wind
+                # while still carrying the last synoptic TCM's radii -- which would otherwise
+                # paint a 50-kt ring around a downgraded 45-kt point. estimate_wind_radii already
+                # self-guards (vmax <= threshold -> empty); gate the harvested radii the same way.
+                if np.isfinite(vmx) and float(vmx) < float(thr):
+                    return None
                 q = (_jr.get(thr, {}) or {}).get(int(round(float(fhr))))
                 if q and any(v > 0 for v in q):
                     return q
@@ -5082,17 +5090,28 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     bbox=dict(facecolor=AX_COLOR, alpha=0.85, edgecolor='#00E5FF', pad=4),
                     zorder=13, clip_on=True)
 
-    if 0 in radii_64: plot_wind_field(ax, lon, lat, radii_64[0], 'red', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
-    if 0 in radii_34: plot_wind_field(ax, lon, lat, radii_34[0], 'yellow', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.8)
-    # 50-kt initial wedge: prefer JTWC's tau-0 50-kt radii (attached to the official forecast);
-    # only synthesize when JTWC gave none and the fallback is enabled.
-    _r50_0 = ((official_forecast or {}).get('radii', {}).get(50, {}) or {}).get(0) if isinstance(official_forecast, dict) else None
-    if _r50_0 and any(v > 0 for v in _r50_0):
-        plot_wind_field(ax, lon, lat, _r50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
-    elif SYNTH_RADII_FALLBACK and ((0 in radii_34) or (0 in radii_64)):
-        _m0 = float(mslp) if str(mslp) not in ('N/A', 'nan', 'None') else float('nan')
-        _q50_0 = estimate_wind_radii(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
-        plot_wind_field(ax, lon, lat, _q50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
+    # Physical gate on every hour-0 ring: a T-kt wind radius can't exist where the CURRENT
+    # intensity is below T kt. This matters at an intermediate advisory, where the fix is
+    # re-stamped to the newer public-advisory wind (here 50 -> 45 kt) while the rings still come
+    # from the last synoptic TCM/OFCL. Without the gate the tau-0 50-kt radius the TCM carried
+    # (valid when the fix was analyzed at 50 kt) paints a 50-kt ring around the downgraded 45-kt
+    # center. estimate_wind_radii self-guards; the harvested TCM/OFCL radii do not.
+    _iv0 = initial_vmax if np.isfinite(initial_vmax) else 0.0
+    if _iv0 >= 64 and 0 in radii_64:
+        plot_wind_field(ax, lon, lat, radii_64[0], 'red', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
+    if _iv0 >= 34 and 0 in radii_34:
+        plot_wind_field(ax, lon, lat, radii_34[0], 'yellow', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.8)
+    # 50-kt initial wedge: prefer NHC's tau-0 50-kt radii (attached to the official forecast);
+    # only synthesize when none were given and the fallback is enabled. Both are gated by the
+    # >=50 kt check so a downgraded sub-50-kt fix draws no 50-kt ring.
+    if _iv0 >= 50:
+        _r50_0 = ((official_forecast or {}).get('radii', {}).get(50, {}) or {}).get(0) if isinstance(official_forecast, dict) else None
+        if _r50_0 and any(v > 0 for v in _r50_0):
+            plot_wind_field(ax, lon, lat, _r50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
+        elif SYNTH_RADII_FALLBACK and ((0 in radii_34) or (0 in radii_64)):
+            _m0 = float(mslp) if str(mslp) not in ('N/A', 'nan', 'None') else float('nan')
+            _q50_0 = estimate_wind_radii(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
+            plot_wind_field(ax, lon, lat, _q50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
 
     # All wedges are registered by this point (per-tau cone rings + the hour-0 rings above);
     # draw them now with same-color intersection dimming. On single-point maps (ensemble /
@@ -7120,9 +7139,13 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
             # but they ARE parsed and stashed on official_forecast['radii'][50] -- the same
             # place the cone reads its current-fix 50-kt wedge. Pull the tau-0 set so the
             # marine chart draws the inner 50-kt ring too (was silently missing: a 55-kt
-            # storm has a 50-kt field but no 64-kt, so only the 34-kt showed).
+            # storm has a 50-kt field but no 64-kt, so only the 34-kt showed). Physical gate
+            # (same as the cone): a T-kt ring can't exist below T kt -- at an intermediate
+            # advisory the fix is re-stamped to a lower public-advisory wind while the radii
+            # still come from the last synoptic TCM, so a 45-kt fix would otherwise carry a
+            # leftover 50-kt ring and a "50-kt winds extend..." line.
             _q50 = (((official_forecast or {}).get('radii', {}).get(50, {}) or {}).get(0) or []
-                    if isinstance(official_forecast, dict) else [])
+                    if (isinstance(official_forecast, dict) and current_winds_kt >= 50) else [])
             _r50_max = int(max([v for v in _q50 if v and v > 0], default=0))
             _seas12 = official_forecast.get('seas12') if official_forecast else None
             _seas_max = int(max(_seas12)) if (_seas12 and max(_seas12) > 0) else 0
