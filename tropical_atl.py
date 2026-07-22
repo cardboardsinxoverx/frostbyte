@@ -412,6 +412,62 @@ TRACK_ERROR_NM = {0: 0, 12: 25, 24: 39, 36: 49, 48: 62, 60: 77, 72: 95, 96: 134,
 # The swath's error term -- the LARGER of the official cone's local radius (this advisory's
 # actual uncertainty) and the TRACK_ERROR_NM table -- is scaled by this factor.
 DANGER_ERROR_SCALE = 1.65
+
+# --- Zoomed-in reference detail: county lines + interstates -------------------------------------
+# Both are drawn ONLY when the view is a storm-scale zoom (<= this many degrees of longitude), so
+# basin-wide / ensemble maps stay clean; on those the counties/roads would be an unreadable mat.
+# Kept faint (low alpha, thin lines) so they read as reference under the forecast graphics.
+COUNTY_ROAD_MAX_SPAN = 22.0        # deg lon; above this the layers are skipped entirely
+COUNTY_LINE_COLOR = '#00BFFF'      # same accent as the state lines, but fainter (see alpha below)
+ROAD_COLOR = '#E8A33D'             # muted amber for interstates -- visible on land, not garish
+_US_ROAD_GEOMS = None              # lazy cache: None = untried, [] = tried & unavailable
+def _get_us_road_geoms():
+    """TIGER 2023 US primary roads (Interstates + US/state highways) as a cached geometry list,
+    loaded once on first zoomed-in draw. Most products never zoom in far enough to need it, so it
+    is NOT read at import. Returns [] (and warns once) if the shapefile is missing."""
+    global _US_ROAD_GEOMS
+    if _US_ROAD_GEOMS is None:
+        try:
+            _shp = os.path.join(fb_paths.BASE_DIR, 'shapefiles', 'tl_2023_us_primaryroads.shp')
+            _US_ROAD_GEOMS = list(shpreader.Reader(_shp).geometries())
+            print(f"[DEBUG] Loaded {len(_US_ROAD_GEOMS)} US primary-road geometries "
+                  f"(interstates) for zoomed maps.")
+        except Exception as _re:
+            print(f"[DEBUG] US primary-roads shapefile unavailable ({type(_re).__name__}: {_re}); "
+                  f"interstates off.")
+            _US_ROAD_GEOMS = []
+    return _US_ROAD_GEOMS
+
+def draw_zoom_detail(ax):
+    """County lines + interstates for storm-zoomed maps. No-op when the view is wider than
+    COUNTY_ROAD_MAX_SPAN. Layered as base reference (just above states, under the gridlines and
+    cone fills) so the forecast graphics always sit on top. Both are wrapped: metpy's county
+    shapefile downloads on first use, and either layer is optional."""
+    try:
+        _x0, _x1, _y0, _y1 = ax.get_extent(crs=ccrs.PlateCarree())
+    except Exception:
+        return
+    if abs(_x1 - _x0) > COUNTY_ROAD_MAX_SPAN:
+        return
+    # Counties -- the faintest layer: thin dotted, low alpha, just above the state lines.
+    try:
+        from metpy.plots import USCOUNTIES
+        ax.add_feature(USCOUNTIES.with_scale('20m'), facecolor='none', edgecolor=COUNTY_LINE_COLOR,
+                       linestyle=':', linewidth=0.3, zorder=1.97, alpha=0.28)
+    except Exception as _ce:
+        print(f"[DEBUG] county lines unavailable ({type(_ce).__name__}); skipping.")
+    # Interstates -- bbox-filtered to the view for speed, then a thin black halo under a muted
+    # amber line so they stay legible over land without competing with the cone.
+    _roads = _get_us_road_geoms()
+    if _roads:
+        _vis = [g for g in _roads if g.bounds[2] >= _x0 and g.bounds[0] <= _x1
+                and g.bounds[3] >= _y0 and g.bounds[1] <= _y1]
+        if _vis:
+            ax.add_geometries(_vis, ccrs.PlateCarree(), edgecolor='black', facecolor='none',
+                              linewidth=1.1, zorder=2.04, alpha=0.35)
+            ax.add_geometries(_vis, ccrs.PlateCarree(), edgecolor=ROAD_COLOR, facecolor='none',
+                              linewidth=0.6, zorder=2.05, alpha=0.6)
+
 # On the cone product, after the 34-kt danger swath is drawn the map is refit tightly around it:
 # this is the MINIMUM breathing buffer (degrees) added on the snug side; the other axis is then
 # expanded as needed to keep the rendered image a perfect square.
@@ -550,6 +606,55 @@ GEO_LABELS = [
     ('island', 'Azores',        37.74, -25.67), ('island', 'Bimini',       25.73, -79.30),
 ]
 
+# Secondary (mid-size) coastal + near-coast cities, revealed PROGRESSIVELY as the map zooms in.
+# Each carries a coarse population TIER (thousands) used only as (a) a draw priority and (b) a
+# zoom gate: _city_pop_floor() raises the minimum tier as the view widens, so a basin-wide map
+# stays clean (majors only) while a storm-zoomed cone fills in the local geography. NOT census
+# figures -- metro-scale tiers so the biggest hubs surface first. The existing declutter + the
+# forecast-callout fences in draw_geo_labels still apply, so this can never pile onto the data.
+MINOR_CITIES = [
+    # -- Gulf coast + near-coast inland (TX -> FL panhandle) --
+    ('San Antonio', 29.42, -98.49, 1500), ('Austin', 30.27, -97.74, 1000),
+    ('Galveston', 29.30, -94.80, 130),    ('Beaumont', 30.08, -94.13, 390),
+    ('Lake Charles', 30.23, -93.22, 210), ('Lafayette', 30.22, -92.02, 480),
+    ('Baton Rouge', 30.45, -91.19, 870),  ('Houma', 29.60, -90.72, 200),
+    ('Gulfport', 30.37, -89.09, 300),     ('Biloxi', 30.40, -88.89, 150),
+    ('Hattiesburg', 31.33, -89.29, 170),  ('Jackson', 32.30, -90.18, 590),
+    ('Pensacola', 30.42, -87.22, 510),    ('Fort Walton Bch', 30.42, -86.62, 280),
+    ('Panama City', 30.16, -85.66, 175),  ('Tallahassee', 30.44, -84.28, 385),
+    ('Montgomery', 32.37, -86.30, 375),   ('Birmingham', 33.52, -86.81, 1100),
+    # -- Florida peninsula --
+    ('Gainesville', 29.65, -82.32, 340),  ('Ocala', 29.19, -82.13, 375),
+    ('Orlando', 28.54, -81.38, 2600),     ('St. Petersburg', 27.77, -82.64, 260),
+    ('Clearwater', 27.97, -82.80, 120),   ('Sarasota', 27.34, -82.53, 830),
+    ('Fort Myers', 26.64, -81.87, 790),   ('Naples', 26.14, -81.79, 380),
+    ('Fort Lauderdale', 26.12, -80.14, 1900), ('W. Palm Beach', 26.71, -80.05, 1500),
+    ('Port St. Lucie', 27.27, -80.36, 490),   ('Melbourne', 28.08, -80.61, 620),
+    ('Daytona Beach', 29.21, -81.02, 670),    ('Key Largo', 25.10, -80.44, 30),
+    # -- SE Atlantic (GA/SC/NC) --
+    ('Hilton Head', 32.22, -80.75, 210),  ('Columbia', 34.00, -81.03, 830),
+    ('Myrtle Beach', 33.69, -78.89, 500), ('Jacksonville NC', 34.75, -77.43, 200),
+    ('Morehead City', 34.72, -76.73, 70), ('Raleigh', 35.78, -78.64, 1400),
+    ('Fayetteville', 35.05, -78.88, 530),
+    # -- Mid-Atlantic / Northeast coast --
+    ('Virginia Beach', 36.85, -75.98, 1800), ('Richmond', 37.54, -77.44, 1300),
+    ('Ocean City MD', 38.34, -75.08, 35),     ('Atlantic City', 39.36, -74.42, 275),
+    ('Cape May', 38.94, -74.90, 30),          ('Providence', 41.82, -71.41, 1600),
+    ('Cape Hatteras', 35.22, -75.63, 20),
+]
+
+def _city_pop_floor(span_x):
+    """Minimum secondary-city TIER (thousands) to show at this view width (deg lon). Wider view
+    -> higher floor -> fewer, bigger cities; a tight storm zoom shows the local towns too. Mirrors
+    the zoom ladder used by sat.py's populated-place overlay, tuned a touch conservative here so
+    the cone stays readable under its callouts."""
+    if span_x >= 45:  return 10_000_000   # basin / continental view: majors only, no minors
+    if span_x >= 28:  return 900
+    if span_x >= 18:  return 450
+    if span_x >= 11:  return 250
+    if span_x >= 6:   return 90
+    return 0                              # tight zoom: every secondary city in view
+
 def draw_geo_labels(ax, zorder=6.2, fence=True):
     """Thin base-map reference layer: country/region names and city/island points, filtered
     to the axes' CURRENT (final) extent and greedily decluttered in axes-fraction space so
@@ -636,6 +741,28 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
                     style=('normal' if _city else 'italic'),
                     ha='left', va='bottom', zorder=zorder,
                     path_effects=thin, clip_on=True)
+
+    # Secondary cities: a progressive zoom-in fill layered on the SAME declutter surface
+    # (placed / fences), so they can never collide with the major cities, the country/island
+    # names, or the forecast callouts. The pop floor thins them out as the view widens, and they
+    # draw a touch smaller than the majors so the hierarchy still reads.
+    _floor = _city_pop_floor(spanx)
+    _msep = MIN_SEP['city']
+    for _name, _la, _lo, _pop in sorted((c for c in MINOR_CITIES if c[3] >= _floor),
+                                        key=lambda c: -c[3]):
+        fx, fy = (_lo - x0) / spanx, (_la - y0) / spany
+        if not (pad < fx < 1 - pad and pad < fy < 1 - pad):
+            continue
+        if any((fx - px) ** 2 + (fy - py) ** 2 < _msep * _msep for px, py in placed):
+            continue
+        if _fenced(fx, fy, _name):
+            continue
+        placed.append((fx, fy))
+        ax.scatter([_lo], [_la], s=8, facecolors='#FFD966', edgecolors='black', linewidths=0.5,
+                   transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
+        ax.text(_lo + 0.006 * spanx, _la + 0.004 * spany, _name, transform=ccrs.PlateCarree(),
+                color=GLASS_ACCENT, fontsize=8.0, fontweight='bold', ha='left', va='bottom',
+                zorder=zorder, path_effects=thin, clip_on=True)
 
 # --- PROJECTION SETUP (GOES-East / GOES-19 @ 75.2W) ---
 map_proj = ccrs.PlateCarree()
@@ -1264,9 +1391,12 @@ def parse_nhc_kmz(kmz_path):
 
     head = raw.lstrip()[:160].replace('\n', ' ')
     print(f"[DEBUG] KML '{kml_files[0]}': {len(raw)} bytes, starts {head!r}")
-    # advisory number embedded in the filename ('wp092026_011adv_CONE.kml') -- used to
-    # reject a CONE_latest.kmz that still serves the PREVIOUS advisory's polygon.
-    _advm = re.search(r'_(\d{2,3})adv', kml_files[0], re.I)
+    # advisory number embedded in the filename ('wp092026_011adv_CONE.kml', or the
+    # intermediate 'al022026_011Aadv_CONE.kml') -- used to reject a CONE_latest.kmz that still
+    # serves the PREVIOUS advisory's polygon. The optional letter is an INTERMEDIATE advisory
+    # (11A); without matching it the number parsed as None and the stale-cone gate silently
+    # disengaged, so the old polygon rode through onto the new advisory's map.
+    _advm = re.search(r'_(\d{2,3})[A-Za-z]?adv', kml_files[0], re.I)
     adv_nr = int(_advm.group(1)) if _advm else None
     low = raw[:600].lower()
     if '<html' in low or '<!doctype html' in low:
@@ -4662,9 +4792,22 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             # at the OLD fix and whose end cap stops short of the new tau-120. Geometric
             # coverage checks can't catch that (the old cone contains most of the new track),
             # so the advisory numbers themselves are compared when both are known.
-            _knr = official_forecast.get('cone_adv_nr')
-            _wnr = official_forecast.get('warn_nr')
-            if _knr is not None and _wnr is not None and int(_knr) != int(_wnr):
+            def _adv_major(_x):
+                # Advisory number as a comparable integer. Accepts an int (12), or a string
+                # that may carry an intermediate letter ('11A' -> 11); None if unknown.
+                if _x is None:
+                    return None
+                _m = re.match(r'\s*(\d+)', str(_x))
+                return int(_m.group(1)) if _m else None
+            _knr = _adv_major(official_forecast.get('cone_adv_nr'))
+            # Current advisory: warn_nr is JTWC-only (None on the NHC path). NHC's freshest
+            # number is the TCP public advisory stashed on official_forecast['pub_adv']; fall
+            # back to the TCM's adv_nr. Compare majors so an INTERMEDIATE current advisory (11A)
+            # correctly keeps its own last full-advisory cone (11) instead of self-drawing.
+            _wnr = _adv_major(official_forecast.get('warn_nr')
+                              or (official_forecast.get('pub_adv') or {}).get('adv_nr')
+                              or official_forecast.get('adv_nr'))
+            if _knr is not None and _wnr is not None and _knr < _wnr:
                 _poly_ok = False
                 print(f"[DEBUG] KMZ cone is advisory {_knr:03d} but the current advisory is "
                       f"{_wnr:03d} -> stale polygon rejected; self-drawing the envelope.")
@@ -4783,15 +4926,19 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _dt = max(1.0, float(_mfhrs[b] - _mfhrs[a]))
                 return calculate_bearing_and_speed(_mlats[a], _mlons[a], _mlats[b], _mlons[b], _dt)
 
-            # Furthest 34-kt wind radius (nm) at each centerline point, using the SAME q34 that
-            # gets drawn as the yellow wedge at that point -> the swath always clears the wedges.
-            def _furthest_34kt(j):
+            # The four 34-kt quadrant radii [NE,SE,SW,NW] (nm) at each centerline point, using the
+            # SAME q34 that gets drawn as the yellow wedge there -> the swath tracks the wedges on
+            # every side (not just the furthest one). Falls back to the motion-asymmetric synthetic
+            # estimate when the deck carried no radii (e.g. a weak tau with none in the ATCF).
+            def _quad_radii_34(j):
                 fhr = float(cone_fhrs[j])
                 q = radii_34.get(fhr) or radii_34.get(int(round(fhr)))
-                if not q:
+                if not q or not any(v > 0 for v in q):
                     _dir, _spd = _motion_at(j)
                     q = estimate_wind_radii(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
-                return max(q) if q else 0.0
+                q = list(q or [0.0, 0.0, 0.0, 0.0])[:4]
+                q += [0.0] * (4 - len(q))
+                return [max(float(v), 0.0) for v in q]
 
             from scipy.interpolate import interp1d
 
@@ -4818,6 +4965,31 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                         la = cone_lats[i] + rd * np.sin(th)
                         _c.append(np.column_stack([lo, la]))
                         _cx.append(cone_lons[i]); _cy.append(cone_lats[i]); _cr.append(rd)
+                return _c, _cx, _cy, _cr
+
+            # ASYMMETRIC analogue of _build_circles for the 34-kt swath: each point's outline is
+            # the per-quadrant wind field (NOT a circle of the single largest radius) grown by an
+            # ISOTROPIC pad. So the low-radius (e.g. poleward) side no longer bulges as far as the
+            # high-radius side that actually carries the wind -- fixing a swath that ballooned
+            # symmetrically off max(q34). Position uncertainty is directionless, so pad is added
+            # equally to every quadrant; where it dominates (far taus / tiny wind field) the shape
+            # goes round on its own. Quadrant radii are blended smoothly around the compass (via a
+            # periodic linear interp of the four values) so the edge doesn't step at 90-deg seams.
+            _SWATH_TH = np.linspace(0, 2 * np.pi, 144)
+            _SWATH_BEAR = (90.0 - np.degrees(_SWATH_TH)) % 360.0   # math angle (CCW/E) -> compass
+            _SWATH_XP = np.array([-45.0, 45.0, 135.0, 225.0, 315.0, 405.0])   # wrapped quad centers
+            def _build_shapes(pad_fn):
+                _c, _cx, _cy, _cr = [], [], [], []
+                for i, fhr in enumerate(cone_fhrs):
+                    if fhr <= 168:
+                        _q = _quad_radii_34(i)                                 # [NE, SE, SW, NW]
+                        _fp = np.array([_q[3], _q[0], _q[1], _q[2], _q[3], _q[0]])   # periodic
+                        r_nm = np.interp(_SWATH_BEAR, _SWATH_XP, _fp) + pad_fn(i, float(fhr))
+                        rd = r_nm / 60.0
+                        lo = cone_lons[i] + rd * np.cos(_SWATH_TH) / np.cos(np.deg2rad(cone_lats[i]))
+                        la = cone_lats[i] + rd * np.sin(_SWATH_TH)
+                        _c.append(np.column_stack([lo, la]))
+                        _cx.append(cone_lons[i]); _cy.append(cone_lats[i]); _cr.append(float(np.mean(rd)))
                 return _c, _cx, _cy, _cr
 
             def _envelope_polys(circles, ccx, ccy, crd):
@@ -4909,8 +5081,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 return DANGER_ERROR_SCALE * max(float(interp_track_err(fhr)),
                                                 _cone_err_by_j.get(i, 0.0))
 
-            circles, ccx, ccy, crd = _build_circles(
-                lambda i, fhr: _furthest_34kt(i) + SWATH_BASE_BUFFER_NM + _pos_err_nm(i, float(fhr)))
+            circles, ccx, ccy, crd = _build_shapes(
+                lambda i, fhr: SWATH_BASE_BUFFER_NM + _pos_err_nm(i, float(fhr)))
 
             def _draw_envelope(xs, ys):
                 if not DRAW_DANGER_SWATH:
@@ -5458,6 +5630,14 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _wwa_drawn = await fetch_and_plot_wwa(ax, storm_id, _adv_s, session, ccrs.PlateCarree())
         except Exception as _we:
             print(f"[DEBUG] watches/warnings layer skipped: {_we}")
+
+    # County lines + interstates, drawn here (not with the base features) so they see the FINAL
+    # extent -- the cone refits its window to the 34-kt swath AFTER the base layer, and the span
+    # gate inside must test the zoomed width, not the wider pre-fit. Self-skips on wide views.
+    try:
+        draw_zoom_detail(ax)
+    except Exception as _zde:
+        print(f"[DEBUG] zoom-detail (counties/interstates) skipped: {_zde}")
 
     # Geographic reference layer (countries / cities / small islands), drawn LAST so it
     # filters against the FINAL extent (the cone refits its window to the 34-kt swath), at a

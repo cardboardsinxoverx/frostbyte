@@ -4197,15 +4197,19 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _dt = max(1.0, float(_mfhrs[b] - _mfhrs[a]))
                 return calculate_bearing_and_speed(_mlats[a], _mlons[a], _mlats[b], _mlons[b], _dt)
 
-            # Furthest 34-kt wind radius (nm) at each centerline point, using the SAME q34 that
-            # gets drawn as the yellow wedge at that point -> the swath always clears the wedges.
-            def _furthest_34kt(j):
+            # The four 34-kt quadrant radii [NE,SE,SW,NW] (nm) at each centerline point, using the
+            # SAME q34 that gets drawn as the yellow wedge there -> the swath tracks the wedges on
+            # every side (not just the furthest one). Falls back to the motion-asymmetric synthetic
+            # estimate when the deck carried no radii (e.g. a weak tau with none in the ATCF).
+            def _quad_radii_34(j):
                 fhr = float(cone_fhrs[j])
                 q = radii_34.get(fhr) or radii_34.get(int(round(fhr)))
-                if not q:
+                if not q or not any(v > 0 for v in q):
                     _dir, _spd = _motion_at(j)
                     q = estimate_wind_radii(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
-                return max(q) if q else 0.0
+                q = list(q or [0.0, 0.0, 0.0, 0.0])[:4]
+                q += [0.0] * (4 - len(q))
+                return [max(float(v), 0.0) for v in q]
 
             from scipy.interpolate import interp1d
 
@@ -4232,6 +4236,31 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                         la = cone_lats[i] + rd * np.sin(th)
                         _c.append(np.column_stack([lo, la]))
                         _cx.append(cone_lons[i]); _cy.append(cone_lats[i]); _cr.append(rd)
+                return _c, _cx, _cy, _cr
+
+            # ASYMMETRIC analogue of _build_circles for the 34-kt swath: each point's outline is
+            # the per-quadrant wind field (NOT a circle of the single largest radius) grown by an
+            # ISOTROPIC pad. So the low-radius (e.g. poleward) side no longer bulges as far as the
+            # high-radius side that actually carries the wind -- fixing a swath that ballooned
+            # symmetrically off max(q34). Position uncertainty is directionless, so pad is added
+            # equally to every quadrant; where it dominates (far taus / tiny wind field) the shape
+            # goes round on its own. Quadrant radii are blended smoothly around the compass (via a
+            # periodic linear interp of the four values) so the edge doesn't step at 90-deg seams.
+            _SWATH_TH = np.linspace(0, 2 * np.pi, 144)
+            _SWATH_BEAR = (90.0 - np.degrees(_SWATH_TH)) % 360.0   # math angle (CCW/E) -> compass
+            _SWATH_XP = np.array([-45.0, 45.0, 135.0, 225.0, 315.0, 405.0])   # wrapped quad centers
+            def _build_shapes(pad_fn):
+                _c, _cx, _cy, _cr = [], [], [], []
+                for i, fhr in enumerate(cone_fhrs):
+                    if fhr <= 168:
+                        _q = _quad_radii_34(i)                                 # [NE, SE, SW, NW]
+                        _fp = np.array([_q[3], _q[0], _q[1], _q[2], _q[3], _q[0]])   # periodic
+                        r_nm = np.interp(_SWATH_BEAR, _SWATH_XP, _fp) + pad_fn(i, float(fhr))
+                        rd = r_nm / 60.0
+                        lo = cone_lons[i] + rd * np.cos(_SWATH_TH) / np.cos(np.deg2rad(cone_lats[i]))
+                        la = cone_lats[i] + rd * np.sin(_SWATH_TH)
+                        _c.append(np.column_stack([lo, la]))
+                        _cx.append(cone_lons[i]); _cy.append(cone_lats[i]); _cr.append(float(np.mean(rd)))
                 return _c, _cx, _cy, _cr
 
             def _envelope_polys(circles, ccx, ccy, crd):
@@ -4323,8 +4352,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 return DANGER_ERROR_SCALE * max(float(interp_track_err(fhr)),
                                                 _cone_err_by_j.get(i, 0.0))
 
-            circles, ccx, ccy, crd = _build_circles(
-                lambda i, fhr: _furthest_34kt(i) + SWATH_BASE_BUFFER_NM + _pos_err_nm(i, float(fhr)))
+            circles, ccx, ccy, crd = _build_shapes(
+                lambda i, fhr: SWATH_BASE_BUFFER_NM + _pos_err_nm(i, float(fhr)))
 
             def _draw_envelope(xs, ys):
                 if not DRAW_DANGER_SWATH:
