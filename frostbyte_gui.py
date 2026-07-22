@@ -42,7 +42,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
                           pyqtSignal)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
-                         QTextCursor, QIcon)
+                         QTextCursor, QIcon, QCursor)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
@@ -1925,7 +1925,12 @@ class WeatherLauncherApp(QMainWindow):
         self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
                                   "Louisiana (LA)", "Mississippi (MS)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
-        c1.addWidget(_btn("Generate NDFD Map", self.on_generate_ndfd_map))
+        nd_row = QHBoxLayout()
+        nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
+        nd_map_b.setToolTip("Pick the state on a map")
+        nd_row.addWidget(nd_map_b)
+        nd_row.addWidget(_btn("Generate NDFD Map", self.on_generate_ndfd_map))
+        c1.addLayout(nd_row)
         g.addWidget(col1, 0, 1)
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
@@ -1943,6 +1948,9 @@ class WeatherLauncherApp(QMainWindow):
         wwa_b.setToolTip("NWS Watches / Warnings / Advisories — pick a state (GA, FL, AL, MS, LA)")
         c2.addWidget(spc_b)
         c2.addWidget(wwa_b)
+        sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
+        sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook or WWA Alerts")
+        c2.addWidget(sp_map_b)
         g.addWidget(col2, 0, 2)
 
         g.setColumnStretch(3, 1)
@@ -4721,6 +4729,34 @@ class WeatherLauncherApp(QMainWindow):
             self.combo_states.setCurrentText(dlg.picked_key)
             if dlg.generate_now:
                 self.on_generate_state_map()
+
+    def on_ndfd_map_pick(self):
+        """NDFD Forecasts card: clickable state polygons."""
+        dlg = StateMapDialog(self, state_labels=[
+            self.combo_ndfd.itemText(i)
+            for i in range(self.combo_ndfd.count())])
+        if dlg.exec() and dlg.picked_key:
+            self.combo_ndfd.setCurrentText(dlg.picked_key)
+            if dlg.generate_now:
+                self.on_generate_ndfd_map()
+
+    def on_specialty_map_pick(self):
+        """State Specialty card: pick a state on the map, then choose which
+        product (SPC outlook or WWA alerts) to generate for it. The card has no
+        combo of its own, so the product is chosen via a small pop-up menu."""
+        dlg = StateMapDialog(self, state_labels=[
+            lbl for lbl, _code in self._SPECIALTY_STATE_ITEMS])
+        if not (dlg.exec() and dlg.picked_key):
+            return
+        code = dlg.picked_key.split()[-1].strip("()").lower()
+        menu = QMenu(self)
+        a_spc = menu.addAction(f"SPC Outlook — {code.upper()}")
+        a_wwa = menu.addAction(f"WWA Alerts — {code.upper()}")
+        chosen = menu.exec(QCursor.pos())
+        if chosen is a_spc:
+            self.on_generate_state_spc(code)
+        elif chosen is a_wwa:
+            self.on_generate_state_wwa(code)
 
     def toggle_skewt_fields(self, choice):
         if choice == "Observed":
