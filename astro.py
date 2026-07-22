@@ -5039,11 +5039,26 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         WORLD = [-180.0, 180.0, -90.0, 90.0]
         wm.EXTENT[:] = list(WORLD)
         fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-        ax = fig.add_axes([0.035, 0.13, 0.93, 0.78], projection=ccrs.PlateCarree())
+        # Inset a touch from the old full-bleed rect: this opens a clean strip of
+        # background beneath the map for the colorbar + twilight key (so they no
+        # longer crowd each other) and leaves side margins for the lat labels.
+        ax = fig.add_axes([0.06, 0.178, 0.88, 0.725], projection=ccrs.PlateCarree())
         ax.set_extent(WORLD, crs=ccrs.PlateCarree())
         # Ocean/land fill (z=0) + coast/border lines (z=3) come from here; the
         # twilight shading below sits BETWEEN them so geography stays legible.
         wm._draw_geo_features(ax)
+
+        # ---- Graticule: 30° lat/lon lines, labelled on the sides (lat) and the
+        #      bottom (lon). Top labels are off (they'd run into the header); the
+        #      colorbar sits in the gap below the bottom lon labels. ------------
+        import matplotlib.ticker as _mticker
+        gl = ax.gridlines(draw_labels=True, linewidth=0.9, color=wm.GRIDLINE_COLOR,
+                          alpha=0.45, linestyle='--', zorder=2.5)
+        gl.top_labels = False
+        gl.xlocator = _mticker.FixedLocator(list(range(-180, 181, 30)))
+        gl.ylocator = _mticker.FixedLocator(list(range(-90, 91, 30)))
+        gl.xlabel_style = wm.LABEL_STYLE
+        gl.ylabel_style = wm.LABEL_STYLE
 
         # ---- Night side: stacked twilight tiers (astro palette) ----------
         # Bands run bottom level up (night, astro, naut, civil); derive the
@@ -5104,19 +5119,33 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         title = "Global Daylight & Twilight"
         subtitle = (f"Where the Sun is up · civil / nautical / astronomical "
                     f"twilight  ·  valid {when:%a %d %b %Y  %H:%M} UTC")
-        wm.draw_glass_map_header(fig, title, subtitle, x0=0.035, width=0.93,
+        wm.draw_glass_map_header(fig, title, subtitle, x0=0.06, width=0.88,
                                  tray=tray, badge_text="FROSTBYTE", ax=ax)
+        _pre_cb_axes = list(fig.axes)
         wm.add_clean_colorbar(fig, ax, day_cf, "Solar altitude on the daylit side (°)")
+        # Lift the colorbar so it sits snug under the map, opening a clean strip
+        # of dark background beneath it for the twilight key (below).
+        for _cba in fig.axes:
+            if _cba not in _pre_cb_axes:
+                _cbp = _cba.get_position()
+                _cba.set_position([_cbp.x0, 0.123, _cbp.width, _cbp.height])
+                break
 
-        # ---- Twilight legend (frosted, matching the dome) ----------------
+        # ---- Twilight key -------------------------------------------------
+        # A centered horizontal strip on the dark background beneath the
+        # colorbar, rather than a corner box on the map. This keeps the key off
+        # the Arctic landmass (it used to cover Alaska) and mirrors the centered
+        # header + colorbar, so the layout stays symmetric.
         handles = [Patch(facecolor=(1.00, 0.86, 0.55), edgecolor='#ffd27f',
                          linewidth=1.2, label="Daylight — Sun above horizon")]
         for _top, _rgb, _a, _lbl in _SUNMAP_NIGHT_TIERS:
             handles.append(Patch(facecolor=_rgb, edgecolor='#33465e',
                                  linewidth=0.8, label=_lbl))
-        leg = ax.legend(handles=handles, loc='upper left', fontsize=9.5,
-                        title="Solar illumination", framealpha=0.9,
-                        borderpad=0.8, labelspacing=0.6, handlelength=1.6)
+        leg = fig.legend(handles=handles, loc='lower center',
+                         bbox_to_anchor=(0.5, 0.004), ncol=len(handles),
+                         fontsize=9.0, title="Solar illumination", framealpha=0.9,
+                         borderpad=0.6, labelspacing=0.5, handlelength=1.5,
+                         handletextpad=0.5, columnspacing=1.5)
         try:
             leg.set_zorder(12)
             leg.get_title().set_color('white')

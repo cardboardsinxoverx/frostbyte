@@ -168,6 +168,15 @@ def load_ant_domains():
             if isinstance(cfg, dict) and cfg.get("extent")}
 
 
+def load_arc_domains():
+    """{code: (name, extent)} from arctic_weather_maps.py DOMAINS."""
+    got = _literal_assigns(os.path.join(HERE, "arctic_weather_maps.py"),
+                           {"DOMAINS"})
+    return {code: (cfg.get("name", code), cfg.get("extent"))
+            for code, cfg in got.get("DOMAINS", {}).items()
+            if isinstance(cfg, dict) and cfg.get("extent")}
+
+
 def build_conus_sector_boxes(sector_labels):
     """Boxes for a CONUS + SPC-sector picker. `sector_labels` is the GUI's
     {combo label: weather_maps --sector key or None-for-CONUS} dict; extents
