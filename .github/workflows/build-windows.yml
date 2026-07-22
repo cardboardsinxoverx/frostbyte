@@ -7,10 +7,6 @@ on:
   workflow_dispatch:
   push:
     branches: [installer-build]
-    paths:
-      - environment.yml
-      - 'packaging/windows/**'
-      - '.github/workflows/build-windows.yml'
 
 jobs:
   windows-installer:
