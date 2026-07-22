@@ -717,26 +717,31 @@ class JobCard(QFrame):
         head.addStretch(1)
 
         # Minimize (collapse) — a blue underscore. Plain ASCII so it renders in
-        # every UI font; the old ▾ glyph fell back to a stray apostrophe.
+        # every UI font. NOTE: padding MUST be zeroed here — the global
+        # QPushButton rule sets padding:6px 12px, which on a 26px-wide fixed
+        # button squeezes the glyph into a ~2px sliver (looked invisible).
         self.toggle_btn = QPushButton("_")
-        self.toggle_btn.setObjectName("Ghost")
-        self.toggle_btn.setStyleSheet(
-            f"background:transparent; color:{C('cyan')}; font-weight:bold; "
-            f"font-size:15px; padding-bottom:6px;")
         self.toggle_btn.setToolTip("Minimize this job's terminal")
         self.toggle_btn.setFixedSize(26, 24)
+        self.toggle_btn.setStyleSheet(
+            "QPushButton {"
+            f"  background:transparent; color:{C('cyan')}; font-weight:bold;"
+            "   font-size:17px; padding:0; padding-bottom:5px; border-radius:5px;"
+            "}"
+            f"QPushButton:hover {{ background:{C('surface_high')}; }}")
         self.toggle_btn.clicked.connect(self._toggle)
         head.addWidget(self.toggle_btn)
         if closable:
-            # Close — a red X. Plain ASCII for the same reason (the old ✕ glyph
-            # was rendering as a bare period on some systems).
+            # Close — a red X. Plain ASCII for the same reason; same padding fix.
             self.close_btn = QPushButton("X")
-            self.close_btn.setObjectName("Danger")
-            self.close_btn.setStyleSheet(
-                f"background:transparent; color:{C('danger')}; font-weight:bold; "
-                f"font-size:14px;")
             self.close_btn.setToolTip("Close / cancel this job")
             self.close_btn.setFixedSize(26, 24)
+            self.close_btn.setStyleSheet(
+                "QPushButton {"
+                f"  background:transparent; color:{C('danger')}; font-weight:bold;"
+                "   font-size:15px; padding:0; border-radius:5px;"
+                "}"
+                f"QPushButton:hover {{ background:{C('danger')}; color:#FFFFFF; }}")
             self.close_btn.clicked.connect(lambda: self.request_close.emit(self))
             head.addWidget(self.close_btn)
         root.addLayout(head)
