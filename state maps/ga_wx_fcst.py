@@ -66,6 +66,16 @@ import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
 from datetime import datetime, timedelta, timezone
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
@@ -250,7 +260,7 @@ NDFD_CATALOG_URL = "https://thredds.ucar.edu/thredds/catalog/grib/NCEP/NDFD/NWS/
 # a weak renderer's black-disc output is rejected; if none work, the header
 # falls back to the drawn "GA / WX" text.
 # ---------------------------------------------------------------------------
-FROSTBYTE_ICON = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons/frostbyte_metoc_icon.svg"
+FROSTBYTE_ICON = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons', 'frostbyte_metoc_icon.svg')
 _ICON_CACHE = {}
 
 
@@ -2095,8 +2105,8 @@ def fetch_and_plot_forecast_pressure(ax, model_data=None, day_offset=1):
     
     # --- CONFIG: ICON PATHS ---
     ICON_PATHS = {
-        'H': "/home/desoxyn/frostbyte/frostbyte_project/icons/high.png",
-        'L': "/home/desoxyn/frostbyte/frostbyte_project/icons/low.png"
+        'H': _os.path.join(fb_paths.BASE_DIR, 'icons', 'high.png'),
+        'L': _os.path.join(fb_paths.BASE_DIR, 'icons', 'low.png')
     }
     ICON_ZOOM = 0.15
 
@@ -2438,7 +2448,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     GLOW_CITIES = ["Atlanta", "Savannah", "Augusta", "Columbus", "Macon"]
     _collision_items = [] 
     
-    ICON_DIR = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons"
+    ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
     CONDITION_TO_FILENAME = {
         'Sunny': 'sunny@2x.png', 'Clear': 'clear@2x.png', 'Moonlight': 'clearn@2x.png',
         'mostly_sunny': 'fair@2x.png', 'Mostly Sunny': 'fair@2x.png',

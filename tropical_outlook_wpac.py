@@ -1,4 +1,14 @@
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import time
 import tempfile
 import logging
@@ -37,7 +47,7 @@ from tropycal import realtime as realtime_obj
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 # Icon directory (re-uses your FrostByte icon set; typhoon.png falls back to hurricane.png)
-icon_dir = '/media/evan/Main/frostbyte/frostbyte_project/icons'
+icon_dir = _os.path.join(fb_paths.BASE_DIR, 'icons')
 
 # ---------------------------------------------------------------------------
 # WEST PACIFIC CONFIG  (JTWC ABPW "180 TO MALAY PENINSULA" box)
@@ -81,7 +91,7 @@ COAST_RES = '10m'
 # FrostByte emblem badge (replaces the old drawn FROSTBYTE banner). Point this at
 # your SVG; the loader also uses a same-named .png if present, and falls back to
 # the drawn banner if neither the icon nor a capable SVG rasterizer is available.
-ICON_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(ICON_DIR, 'frostbyte_metoc_icon.svg')
 BADGE_SIZE = 0.122          # square badge height (figure fraction), matches the title plate
 _ICON_CACHE = {}

@@ -1,4 +1,14 @@
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import logging
 import re
 import textwrap
@@ -64,7 +74,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 # Output directory & Theme Constants
-OUTPUT_DIR = '/media/evan/Main/frostbyte/frostbyte_project/output'
+OUTPUT_DIR = fb_paths.OUTPUT_DIR
 BG_COLOR = '#333333'
 GLASS_ACCENT = '#00BFFF'
 GLASS_FILL = '#222A35'
@@ -422,7 +432,7 @@ FB_ADECK_RETRY_WAIT_S = float(os.environ.get('FB_ADECK_RETRY_WAIT_S', '25'))
 # FrostByte emblem badge (replaces the old drawn FROSTBYTE banner). Point this at
 # your SVG; the loader will also use a same-named .png if present, or fall back to
 # the drawn banner if neither the icon nor an SVG rasterizer is available.
-ICON_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(ICON_DIR, 'frostbyte_metoc_icon.svg')
 BADGE_SIZE_TRACK = 0.082      # square badge height (figure fraction) on the track maps
 BADGE_SIZE_INTENSITY = 0.090  # square badge height on the intensity chart
@@ -3458,7 +3468,12 @@ async def fetch_nhc_atcf(storm_id, session):
                        'ICON': 'Int consensus', 'IVCN': 'Int consensus'}
             _found = {k: v for k, v in _wanted.items() if k in _ids}
             _missing = {k: v for k, v in _wanted.items() if k not in _ids}
-            print(f"[DEBUG] A-deck saved to {_raw_path} ({len(_ids)} tech IDs).")
+            _has_fbyt = 'FBYT' in _ids
+            print("\n" + "=" * 68)
+            print(f"  A-DECK DATA FILE  ->  {_raw_path}")
+            print(f"  Raw ATCF model guidance for {storm_id}: {len(_ids)} tech IDs"
+                  f"{', including FBYT' if _has_fbyt else ''}. Open in any text editor.")
+            print("=" * 68 + "\n")
             print(f"[DEBUG] A-deck tech IDs present: {_ids}")
             print(f"[DEBUG] Key aids FOUND in feed:   {sorted(set(_found.values()))}")
             print(f"[DEBUG] Key aids MISSING in feed: {sorted(set(_missing.values()))}")

@@ -17,6 +17,16 @@ The old pre-theme version of this script is kept as tropical_outlook_epac_legacy
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import logging
 import aiohttp
 import asyncio
@@ -58,7 +68,7 @@ from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SI
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 # Icon directory
-icon_dir = '/media/evan/Main/frostbyte/frostbyte_project/icons'
+icon_dir = _os.path.join(fb_paths.BASE_DIR, 'icons')
 
 # Geostationary projection for GOES-18 / GOES-West (137°W). Used ONLY to warp the
 # GeoColor full-disk jpg fallback onto the PlateCarree map axes; every other

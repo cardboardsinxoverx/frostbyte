@@ -33,6 +33,16 @@ from datetime import datetime, timedelta
 from io import BytesIO
 import logging
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import re 
 from matplotlib.colors import LinearSegmentedColormap 
 import matplotlib.colors as mcolors
@@ -380,7 +390,7 @@ def _moon_phase_name(illum_pct, waning):
 # black-disc output is rejected and the header falls back to the drawn
 # "FROSTBYTE" gel badge instead.
 # ---------------------------------------------------------------------------
-ICON_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(ICON_DIR, 'frostbyte_metoc_icon.svg')
 BADGE_EMBLEM_SCALE = 1.8   # emblem height as a multiple of the header-bar height
 _ICON_CACHE = {}
@@ -809,7 +819,7 @@ try:
     _ASTRO_DIR = os.path.dirname(os.path.abspath(__file__))
 except Exception:
     _ASTRO_DIR = "."
-MOON_TEXTURE_MAP = "/media/evan/Main/frostbyte/frostbyte_project/icons/moon_nearside.png"
+MOON_TEXTURE_MAP = _os.path.join(fb_paths.BASE_DIR, 'icons', 'moon_nearside.png')
 MOON_MAP_PROJECTION = "orthographic"   # 'orthographic' | 'equirectangular'
 MOON_MAP_ROT_DEG = 0.0        # rotate the disc/map (deg) to orient north
 MOON_MAP_LON_OFFSET = 0.0     # equirectangular only: rotate the map in longitude
@@ -902,7 +912,7 @@ SUN_SPOT_DARKNESS = 0.50      # umbra brightness as a fraction of the disc
 # gold disc: 0 = plain disc, 1 = full photo. A missing file falls back to the
 # procedural surface. The bundled 'sun_disk.png' is a cleaned AIA 171A disc.
 try:
-    SUN_TEXTURE_MAP = "/media/evan/Main/frostbyte/frostbyte_project/icons/sun_disk.png"
+    SUN_TEXTURE_MAP = _os.path.join(fb_paths.BASE_DIR, 'icons', 'sun_disk.png')
 except Exception:
     SUN_TEXTURE_MAP = "sun_disk.png"
 SUN_MAP_BLEND = 0.72          # 0 = smooth gold, 1 = full photographic texture
@@ -921,7 +931,7 @@ _SUN_MAP_CACHE = None
 # tune it if the corona looks too big or too small around the black Moon. A
 # missing file silently falls back to the procedural corona.
 try:
-    CORONA_TEXTURE_MAP = "/media/evan/Main/frostbyte/frostbyte_project/icons/corona.png"
+    CORONA_TEXTURE_MAP = _os.path.join(fb_paths.BASE_DIR, 'icons', 'corona.png')
 except Exception:
     CORONA_TEXTURE_MAP = "corona.png"
 CORONA_MAP_DISC_FRAC = 0.17    # disc radius / image half-width in the source photo

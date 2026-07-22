@@ -29,6 +29,16 @@ import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
 from matplotlib.patches import FancyBboxPatch, Patch
 
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
+
 try:
     import airportsdata
 except ImportError:
@@ -184,12 +194,14 @@ def render_windrose(speeds, dirs, *, icao, full_name, clean_start, clean_end,
                     field_label, calm_pct, total_counts=None, bin_width=3,
                     source_tag=None, calm_label="Calm Winds (< 1 kt)",
                     footer_text=None,
-                    file_suffix="", output_dir="/media/evan/Main/frostbyte/frostbyte_project/output"):
+                    file_suffix="", output_dir=None):
     """Render a FrostByte stacked rose from any (speeds, dirs) series in knots.
 
     This is the single drawing routine shared by the ASOS, model, ERA5 and blend
     paths so every source produces an identical-looking rose.
     """
+    if output_dir is None:
+        output_dir = fb_paths.OUTPUT_DIR
     speeds = np.asarray(speeds, dtype=float)
     dirs = np.asarray(dirs, dtype=float)
     if total_counts is None:

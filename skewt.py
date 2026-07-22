@@ -1,5 +1,15 @@
 import datetime
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import pytz
 import requests
 import random
@@ -173,7 +183,7 @@ def draw_glass_header(fig, main_title, sub_title, accent=GLASS_ACCENT):
 # Rasterizes the FrostByte SVG emblem (with a same-named .png / cairosvg /
 # ImageMagick fallback chain) and drops it into the header's top-right corner.
 # =================================================================
-ICON_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(ICON_DIR, 'frostbyte_metoc_icon.svg')
 _ICON_CACHE = {}
 

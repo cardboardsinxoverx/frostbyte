@@ -6,6 +6,16 @@
 #
 from itertools import product
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import sys
 import logging
 from datetime import datetime as dt, timedelta, timezone
@@ -96,7 +106,7 @@ plt.rcParams.update({
 # --- FrostByte emblem badge (SVG -> RGBA), ported from the sounding/tropical plotters.
 # Tries a same-named .png next to the SVG, then cairosvg, then ImageMagick `convert`;
 # each candidate is sanity-checked so a weak rasterizer's black-disc is rejected. ---
-ICON_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(ICON_DIR, 'frostbyte_metoc_icon.svg')
 _ICON_CACHE = {}
 

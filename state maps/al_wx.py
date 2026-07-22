@@ -44,6 +44,16 @@ from matplotlib.offsetbox import (
     OffsetImage, AnnotationBbox, HPacker, VPacker, TextArea, PaddedBox
 )
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import sys
 import tempfile
 import matplotlib.lines as mlines
@@ -712,7 +722,7 @@ def create_aggressive_gloss(base_color, n_points=256):
 # a weak renderer's black-disc output is rejected; if none work, the header
 # falls back to the drawn "GA / WX" text.
 # ---------------------------------------------------------------------------
-FROSTBYTE_ICON = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons/frostbyte_metoc_icon.svg"
+FROSTBYTE_ICON = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons', 'frostbyte_metoc_icon.svg')
 _ICON_CACHE = {}
 
 
@@ -2811,8 +2821,8 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
     # --- CONFIGURATION ---
     # Update these paths if your icons are elsewhere
     ICON_PATHS = {
-        'H': "/media/evan/Main/frostbyte/frostbyte_project/icons/high.png",
-        'L': "/media/evan/Main/frostbyte/frostbyte_project/icons/low.png"
+        'H': _os.path.join(fb_paths.BASE_DIR, 'icons', 'high.png'),
+        'L': _os.path.join(fb_paths.BASE_DIR, 'icons', 'low.png')
     }
     ICON_ZOOM = 0.15 
 
@@ -3960,7 +3970,7 @@ def generate_alabama_weather_map():
     # ==========================================
     # 1. CONFIG: NEW ICON PATH & MAPPING
     # ==========================================
-    ICON_DIR = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons"
+    ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
     
     CONDITION_TO_FILENAME = {
         'Sunny': 'sunny@2x.png',

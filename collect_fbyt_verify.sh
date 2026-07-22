@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# collect_fbyt_verify.sh — cron-driven FBYT model-verification collector.
+#
+# Every synoptic cycle, discover the active storms in every basin and bank, for each:
+#   • the official a-deck snapshot (OFCL + all guidance — the peer benchmark)
+#   • the b-deck / best track (the truth we score FBYT against)
+#   • FBYT's own forecast, run live and written to disk (nothing else saves it)
+# so that later `fbyt_verify.py report` can score FBYT's track/intensity error and
+# tell us where to improve it. All data is derived from public NHC/JTWC decks + GFS,
+# so running this on ONE machine captures the complete verification record.
+#
+# Recommended crontab (10 min after each 6-hourly synoptic cycle posts):
+#   10 1,7,13,19 * * *  /media/evan/Main/frostbyte/frostbyte_project/collect_fbyt_verify.sh >> /media/evan/Main/frostbyte/frostbyte_project/fbyt_verify.log 2>&1
+# Safe to run by hand too:  ./collect_fbyt_verify.sh          (auto-discover)
+#                           ./collect_fbyt_verify.sh AL092026 (explicit ids)
+set -uo pipefail
+
+PROJ="/media/evan/Main/frostbyte/frostbyte_project"
+PY="$PROJ/.venv-1/bin/python3"
+LOG="$PROJ/fbyt_verify.log"
+
+# Explicit ids override auto-discovery:  ./collect_fbyt_verify.sh AL092026 EP062026
+ARGS=("$@")
+
+# --- desktop-notification plumbing (cron has none of this by default) ---
+export DISPLAY="${DISPLAY:-:0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/1000/bus}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+notify() {  # notify "title" "body" — best-effort, never fails the script
+    command -v notify-send >/dev/null 2>&1 && notify-send -u normal "$1" "$2" 2>/dev/null || true
+}
+
+cd "$PROJ" || exit 1
+
+# Don't let a slow FBYT run (GFS fetch) overlap the next cron fire.
+exec 9>"$PROJ/.collect_fbyt_verify.lock"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%d %H:%MZ') another collect run in progress — skipping" >> "$LOG"
+    exit 0
+fi
+
+STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
+echo "==== $STAMP  collect args=[${ARGS[*]:-auto}] ====" >> "$LOG"
+
+# --- kernel-enforced resource ceiling (cgroup v2 scope), same idiom as watch_wpac.sh ---
+# The FBYT step loads a GFS environment (numpy-heavy); cap it so an unattended runaway
+# can't OOM or swap-thrash the desktop. Falls back to running bare if the user systemd
+# bus isn't reachable from this (cron) shell.
+MEM_MAX="${FROSTBYTE_MEM_MAX:-12G}"
+CPU_QUOTA="${FROSTBYTE_CPU_QUOTA:-800%}"
+CAP=()
+if [ -z "${FROSTBYTE_NO_CGROUP:-}" ] && command -v systemd-run >/dev/null 2>&1 \
+   && systemd-run --user --scope --quiet --collect /bin/true >/dev/null 2>&1; then
+    CAP=(systemd-run --user --scope --quiet --collect
+         -p "MemoryMax=$MEM_MAX" -p MemorySwapMax=0 -p "CPUQuota=$CPU_QUOTA" --)
+    echo "  resource cap: MemoryMax=$MEM_MAX MemorySwapMax=0 CPUQuota=$CPU_QUOTA" >> "$LOG"
+else
+    echo "  resource cap unavailable (no user systemd bus) — running uncapped" >> "$LOG"
+fi
+
+"${CAP[@]}" "$PY" fbyt_verify.py collect "${ARGS[@]}" >> "$LOG" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ]; then
+    echo "  collect OK" >> "$LOG"
+    notify "FrostByte verify" "Banked a-deck/b-deck/FBYT for active storm(s)."
+else
+    echo "  collect: no active storms / nothing banked (rc=$RC)" >> "$LOG"
+fi
+exit 0
