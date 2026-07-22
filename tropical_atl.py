@@ -3468,7 +3468,12 @@ async def fetch_nhc_atcf(storm_id, session):
                        'ICON': 'Int consensus', 'IVCN': 'Int consensus'}
             _found = {k: v for k, v in _wanted.items() if k in _ids}
             _missing = {k: v for k, v in _wanted.items() if k not in _ids}
-            print(f"[DEBUG] A-deck saved to {_raw_path} ({len(_ids)} tech IDs).")
+            _has_fbyt = 'FBYT' in _ids
+            print("\n" + "=" * 68)
+            print(f"  A-DECK DATA FILE  ->  {_raw_path}")
+            print(f"  Raw ATCF model guidance for {storm_id}: {len(_ids)} tech IDs"
+                  f"{', including FBYT' if _has_fbyt else ''}. Open in any text editor.")
+            print("=" * 68 + "\n")
             print(f"[DEBUG] A-deck tech IDs present: {_ids}")
             print(f"[DEBUG] Key aids FOUND in feed:   {sorted(set(_found.values()))}")
             print(f"[DEBUG] Key aids MISSING in feed: {sorted(set(_missing.values()))}")

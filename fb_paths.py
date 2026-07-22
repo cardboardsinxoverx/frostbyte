@@ -35,7 +35,38 @@ def _writable_root():
 
 DATA_ROOT = _writable_root()
 
-OUTPUT_DIR = os.environ.get("FROSTBYTE_OUTPUT") or os.path.join(DATA_ROOT, "output")
+
+def _output_root():
+    """Where rendered maps + data files (a-decks, KMZ) go.
+
+    Unlike cache/runtime data, these are the files a USER opens, so on an installed app
+    they must land somewhere a non-technical person can actually find — never a hidden
+    per-user data dir like ~/.local/share or %APPDATA%.
+      1. $FROSTBYTE_OUTPUT wins (explicit override).
+      2. Dev checkout (app dir writable AND no FROSTBYTE_HOME from an installer launcher):
+         keep them in-tree at <app>/output, exactly as before.
+      3. Installed app: a visible "FrostByte" folder in the user's Documents (or the home
+         dir if there's no Documents) — obvious and easy to point a friend to.
+    """
+    env = os.environ.get("FROSTBYTE_OUTPUT")
+    if env:
+        return env
+    _installed = bool(os.environ.get("FROSTBYTE_HOME")) or not os.access(BASE_DIR, os.W_OK)
+    if not _installed:
+        return os.path.join(BASE_DIR, "output")
+    try:
+        from platformdirs import user_documents_dir
+        docs = user_documents_dir()
+    except Exception:
+        docs = ""
+    if not docs or not os.path.isdir(docs):
+        docs = os.path.expanduser("~")
+    return os.path.join(docs, "FrostByte")
+
+
+# Maps/data users open -> visible folder when installed. Cache (large, transient) and
+# runtime data stay in the hidden per-user data dir; only OUTPUT gets surfaced.
+OUTPUT_DIR = _output_root()
 CACHE_DIR = os.environ.get("FROSTBYTE_CACHE") or os.path.join(DATA_ROOT, "cache")
 DATA_DIR = os.path.join(DATA_ROOT, "data")
 

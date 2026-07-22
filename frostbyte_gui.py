@@ -1208,6 +1208,11 @@ class WeatherLauncherApp(QMainWindow):
         jobs_header.addStretch(1)
         # The Interactive toggle lives in the Storm Tracker row (built later in
         # setup_specialty_plots_tab); it's created there and stored on self.
+        # "Open output folder" gives users a one-click path to their saved maps and
+        # a-deck .dat files, wherever fb_paths put them (in-tree in dev, a visible
+        # ~/Documents/FrostByte folder when installed) — no hunting through the OS.
+        jobs_header.addWidget(_btn("📁 Open output folder", self._open_output_folder,
+                                   width=170, kind="outline"))
         jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
                                    width=120, kind="outline"))
         outer.addLayout(jobs_header)
@@ -1706,6 +1711,20 @@ class WeatherLauncherApp(QMainWindow):
         for card in list(self._job_cards):
             if card.closable and card.done:
                 self._remove_job_card(card)
+
+    def _open_output_folder(self):
+        """Open the folder where maps + a-deck .dat files are saved, in the OS file
+        browser. Same cross-platform idiom the guide/anim openers use."""
+        try:
+            os.makedirs(OUTPUT_DIR, exist_ok=True)
+            if sys.platform.startswith("darwin"):
+                subprocess.run(["open", OUTPUT_DIR])
+            elif os.name == "nt":
+                os.startfile(OUTPUT_DIR)  # type: ignore[attr-defined]
+            else:
+                subprocess.run(["xdg-open", OUTPUT_DIR])
+        except Exception as e:
+            print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
 
     def _prune_jobs(self):
         while len(self._job_cards) > self._job_max:
