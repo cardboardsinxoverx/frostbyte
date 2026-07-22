@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FrostByte
+GenericName=Weather Visualization
+Comment=Satellite, radar, tropical cyclone, and forecast weather products
+Exec=/opt/frostbyte/frostbyte
+Icon=/opt/frostbyte/app/icons/app/frostbyte_256.png
+Terminal=false
+Categories=Science;Education;Graphics;
+Keywords=weather;satellite;radar;forecast;meteorology;tropical;

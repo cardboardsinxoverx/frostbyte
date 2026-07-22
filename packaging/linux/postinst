@@ -1,0 +1,20 @@
+#!/bin/sh
+# ============================================================================
+# FrostByte .deb post-install:
+#   1. conda-unpack — rewrites the bundled env's hardcoded build paths to this
+#      machine's /opt/frostbyte/env (required after a conda-pack relocation).
+#   2. refresh the desktop menu database so the launcher icon shows up.
+# ============================================================================
+set -e
+
+if [ -x /opt/frostbyte/env/bin/conda-unpack ]; then
+    /opt/frostbyte/env/bin/conda-unpack || true
+fi
+
+chmod 0755 /opt/frostbyte/frostbyte 2>/dev/null || true
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+fi
+
+exit 0

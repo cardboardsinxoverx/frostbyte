@@ -1,0 +1,12 @@
+Package: frostbyte
+Version: 0.1.0
+Section: science
+Priority: optional
+Architecture: amd64
+Maintainer: cardboardbox <usmclane92@gmail.com>
+Description: FrostByte weather visualization suite
+ Self-contained meteorological visualization app — satellite, radar, tropical
+ cyclone, forecast, and analysis products with a PyQt6 GUI. Bundles its own
+ Python runtime and all scientific libraries (cartopy, metpy, eccodes, ...),
+ so it installs with no system dependencies. Fetches live weather data at
+ runtime, so an internet connection is required to generate products.
