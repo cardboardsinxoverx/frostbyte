@@ -75,7 +75,7 @@ from sector_map import (SatSectorMapDialog, RadarMapDialog, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
                         build_conus_sector_boxes, load_au_domains,
-                        load_ant_domains)
+                        load_ant_domains, load_arc_domains)
 
 
 # ============================================================================
@@ -333,6 +333,9 @@ SCRIPT_FILES = {
     "antarctica_maps": "antarctica_weather_maps.py",
     "antarctica_fcst": "antarctica_forecast_maps.py",
     "antarctica_polar": "antarctica_polar.py",
+    "arctic_maps": "arctic_weather_maps.py",
+    "arctic_fcst": "arctic_forecast_maps.py",
+    "arctic_polar": "arctic_polar.py",
     "space_wx": "space_wx.py",
     "radio_hf": "radio_hf.py",
     "severe14": "severe_outlook.py",
@@ -2290,6 +2293,26 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 0)
+        # ARCTIC — analysis only (0-hr latest run); forecasts live in the
+        # Forecast card. 🗺 opens the clickable domain map, which also carries
+        # the POLAR whole-Arctic pseudo-box (jumps to Specialty → Polar).
+        cell = QHBoxLayout()
+        _arclab = _bold("ARCTIC"); _arclab.setFixedWidth(74); cell.addWidget(_arclab)
+        self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
+        self.arc_domain.setToolTip(
+            "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
+            "use Specialty Plots → Polar (or click 🗺 and pick POLAR).")
+        cell.addWidget(self.arc_domain)
+        arc_map_b = _btn("🗺", self.on_arc_domain_map, width=32, kind="outline")
+        arc_map_b.setToolTip("Pick the Arctic domain on a map — the big "
+                             "POLAR box jumps to the round North-Polar charts")
+        cell.addWidget(arc_map_b)
+        self.arc_map_group, self.arc_map_type, _ = _grouped_picker(
+            _analysis_groups("ARCTIC"))
+        cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 1)
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
 
         # Past-hour animation strip (CONUS row only): COD-mesoanalysis-style
@@ -2345,7 +2368,7 @@ class WeatherLauncherApp(QMainWindow):
         _, fv = _card("Forecast Models")
         top = _hrow(fv); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
-        self.fcst_region = _combo(["CONUS", "ATL", "EU", "WPAC", "AU", "MIDEAST", "ANTARCTICA"], "CONUS", width=96)
+        self.fcst_region = _combo(["CONUS", "ATL", "EU", "WPAC", "AU", "MIDEAST", "ANTARCTICA", "ARCTIC"], "CONUS", width=96)
         top.addWidget(self.fcst_region)
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
@@ -2373,6 +2396,20 @@ class WeatherLauncherApp(QMainWindow):
             "Pick the Antarctic domain on a map — POLAR jumps to the round charts")
         self.fcst_ant_map_b.setVisible(False)
         top.addWidget(self.fcst_ant_map_b)
+        # Arctic sub-domain — only shown when ARCTIC is the forecast region.
+        self.fcst_arc_domain = _combo(
+            ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
+        self.fcst_arc_domain.setToolTip(
+            "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
+            "use Specialty Plots → Polar (analysis + F-hr forecasts).")
+        self.fcst_arc_domain.setVisible(False)
+        top.addWidget(self.fcst_arc_domain)
+        self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
+                                   width=32, kind="outline")
+        self.fcst_arc_map_b.setToolTip(
+            "Pick the Arctic domain on a map — POLAR jumps to the round charts")
+        self.fcst_arc_map_b.setVisible(False)
+        top.addWidget(self.fcst_arc_map_b)
         fcst_map_b = _btn("🗺", self.on_fcst_domain_map, width=32, kind="outline")
         fcst_map_b.setToolTip("Pick the forecast domain on a world map — "
                               "SPC sectors nested in CONUS, city domains in AU")
@@ -3405,6 +3442,20 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
+    def on_run_arctic(self):
+        # Analysis only (0-hr latest run). Arctic forecasts run from the
+        # Forecast card. Mirrors on_run_antarctica (same product set + --itcz).
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(self.arc_map_type.currentText(), "mslp")
+        domain = self.arc_domain.currentText()
+        script_name = SCRIPT_FILES.get("arctic_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand, "--domain", domain]
+        self._maybe_itcz(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
     def on_run_wpac(self):
         # Analysis only (0-hr latest run). WPAC forecasts run from the Forecast card.
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -3464,6 +3515,9 @@ class WeatherLauncherApp(QMainWindow):
         # Forecasts use the analysis adapter at --fhr (like every OCONUS region);
         # the multi-model antarctica_forecast_maps.py companion stays CLI-only.
         "ANTARCTICA": "antarctica_maps",
+        # Same pattern for the Arctic: analysis adapter at --fhr; the multi-model
+        # arctic_forecast_maps.py companion stays CLI-only.
+        "ARCTIC": "arctic_maps",
     }
 
     def _reset_fcst_runs(self):
@@ -3626,6 +3680,9 @@ class WeatherLauncherApp(QMainWindow):
         # Antarctica sub-domain picker only applies to Antarctica.
         self.fcst_ant_domain.setVisible(region == "ANTARCTICA")
         self.fcst_ant_map_b.setVisible(region == "ANTARCTICA")
+        # Arctic sub-domain picker only applies to the Arctic.
+        self.fcst_arc_domain.setVisible(region == "ARCTIC")
+        self.fcst_arc_map_b.setVisible(region == "ARCTIC")
         # The --fronts overlay only exists on the CONUS forecast script.
         self.fcst_fronts.setEnabled(is_conus)
         if not is_conus and self.fcst_fronts.isChecked():
@@ -3716,6 +3773,8 @@ class WeatherLauncherApp(QMainWindow):
                 extra += ["--domain", self.fcst_au_domain.currentText()]
             elif region == "ANTARCTICA":
                 extra += ["--domain", self.fcst_ant_domain.currentText()]
+            elif region == "ARCTIC":
+                extra += ["--domain", self.fcst_arc_domain.currentText()]
             return extra
 
         self._anim_reset()
@@ -4541,6 +4600,19 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=60))
 
+        # --- Polar: Arctic circumpolar overview (arctic_polar.py) ---
+        r = _hrow(polar)
+        r.addWidget(_bold("Arctic Polar"))
+        self.arc_polar_product = _combo(
+            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
+             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
+        r.addWidget(self.arc_polar_product)
+        self.arc_polar_fhr = _entry("F-hr (0=analysis)", width=130); r.addWidget(self.arc_polar_fhr)
+        self.arc_polar_latmin = _entry("Lat edge (dflt 50)", width=140); r.addWidget(self.arc_polar_latmin)
+        self.arc_polar_lon0 = _entry("Lon at top (dflt 0)", width=150); r.addWidget(self.arc_polar_lon0)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_arctic_polar, width=60))
+
         # --- Space & Astro: sun/moon/twilight (astro.py) + SWPC aurora disc
         #     + space-weather charts + HF propagation maps -------------------
         # Astro was merged in here — it's the same sky/space category. Rows run
@@ -4705,6 +4777,29 @@ class WeatherLauncherApp(QMainWindow):
             (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
             if dlg.generate_now:
                 (self.on_run_fcst if fcst else self.on_run_antarctica)()
+
+    def on_arc_domain_map(self, fcst=False):
+        """Arctic rows (analysis + forecast): pick the sector on a map. A
+        full-width POLAR pseudo-box sits behind the sector boxes — clicking it
+        jumps to Specialty Plots → Polar, where the round whole-Arctic charts
+        live (this is THE discoverable path to the polar products)."""
+        boxes = {code: (name, list(ext))
+                 for code, (name, ext) in load_arc_domains().items()}
+        # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
+        # z-orders by 1/area, so it never covers the sector boxes' click targets.
+        boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
+                          "(Specialty → Polar)", [-180.0, 180.0, 50.0, 90.0])
+        dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
+                                 boxes=boxes,
+                                 note="Sectors → arctic charts · POLAR box "
+                                      "→ round North-Polar suite")
+        if dlg.exec() and dlg.picked_key:
+            if dlg.picked_key == "POLAR":
+                self._goto_polar_tab()
+                return
+            (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)
+            if dlg.generate_now:
+                (self.on_run_fcst if fcst else self.on_run_arctic)()
 
     def on_fcst_domain_map(self):
         """Forecast Models card: world domain map. A domain pick sets the
@@ -5402,6 +5497,28 @@ class WeatherLauncherApp(QMainWindow):
         if latmax:
             cmd += ["--latmax", latmax]
         lon0 = self.polar_lon0.text().strip()
+        if lon0:
+            cmd += ["--lon0", lon0]
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_arctic_polar(self):
+        # Standalone NorthPolarStereo circumpolar overview (not a --domain adapter).
+        product = self.arc_polar_product.currentText()
+        script_name = SCRIPT_FILES.get("arctic_polar")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, product]
+        fhr = self.arc_polar_fhr.text().strip()
+        if fhr:
+            if not re.match(r'^\d+$', fhr):
+                self._error("F-hr must be a whole number of hours (0 = analysis).")
+                return
+            cmd += ["--fhr", fhr]
+        latmin = self.arc_polar_latmin.text().strip()
+        if latmin:
+            cmd += ["--latmin", latmin]
+        lon0 = self.arc_polar_lon0.text().strip()
         if lon0:
             cmd += ["--lon0", lon0]
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
