@@ -70,6 +70,39 @@ OUTPUT_DIR = _output_root()
 CACHE_DIR = os.environ.get("FROSTBYTE_CACHE") or os.path.join(DATA_ROOT, "cache")
 DATA_DIR = os.path.join(DATA_ROOT, "data")
 
+
+def output_dir(product=None, when=None):
+    """Dated per-product output folder: ``<OUTPUT_DIR>/<product>/<YYYYMMDD>/``.
+
+    This is where products should write ALL their rendered files, so everything
+    lands under one root, one folder per tool, split by the day it was made.
+    Created on demand.
+
+    * ``product`` defaults to the name of the running script (e.g. ``sat``,
+      ``weather_maps``), so a bare ``fb_paths.output_dir()`` groups a tool's
+      output automatically. Pass a name to override.
+    * ``when`` sets the date (a date/datetime, or a YYYYMMDD string); default is
+      the LOCAL calendar day the file is made.
+    """
+    if product is None:
+        import __main__
+        _f = getattr(__main__, "__file__", None)
+        product = os.path.splitext(os.path.basename(_f))[0] if _f else "misc"
+    if when is None:
+        from datetime import datetime
+        day = datetime.now().strftime("%Y%m%d")          # local calendar day
+    elif hasattr(when, "strftime"):
+        day = when.strftime("%Y%m%d")
+    else:
+        day = str(when)
+    d = os.path.join(OUTPUT_DIR, str(product), day)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
 # --- Convenience asset dirs ------------------------------------------------
 ICONS_DIR = os.path.join(BASE_DIR, "icons")
 EMBLEM_DIR = os.path.join(BASE_DIR, "icons", "new icons")

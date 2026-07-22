@@ -30,6 +30,16 @@ inundation raster and the storm marker share one frame with no dateline fold
 (unlike the shear close-up's per-basin fold).
 """
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import logging
 import zipfile
 from io import BytesIO
@@ -206,7 +216,7 @@ def _footprint_extent(lons, lats, depth, target_aspect=1.55, pad_frac=0.25,
 async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
                              lat=None, lon=None, vmax=None,
                              official_forecast=None, obs_lons=None, obs_lats=None,
-                             output_dir='output', draw_base_features=None,
+                             output_dir=fb_paths.output_dir(), draw_base_features=None,
                              session=None):
     """Render NHC's Peak Storm Surge inundation as its own coastal-framed map.
 

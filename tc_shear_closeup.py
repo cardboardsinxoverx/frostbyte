@@ -28,6 +28,16 @@ as -104..9, the E-Pacific's box as a 180..289 (0-360) grid that must fold to
 folds grid AND storm longitudes into one consistent per-basin display frame.
 """
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import logging
 import numpy as np
 import matplotlib
@@ -197,7 +207,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
                                      lat, lon, vmax,
                                      official_forecast=None, consensus_forecast=None,
                                      obs_lons=None, obs_lats=None,
-                                     output_dir='output', draw_base_features=None,
+                                     output_dir=fb_paths.output_dir(), draw_base_features=None,
                                      session=None):
     """Render a storm-centered deep-layer shear favorability close-up.
 

@@ -73,7 +73,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 # Output directory & Theme Constants
-OUTPUT_DIR = fb_paths.OUTPUT_DIR
+OUTPUT_DIR = fb_paths.output_dir()
 BG_COLOR = '#333333'
 GLASS_ACCENT = '#00BFFF'
 GLASS_FILL = '#222A35'

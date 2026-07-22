@@ -4773,7 +4773,7 @@ def generate_alabama_weather_map():
     except: 
         PROJECT_ROOT = os.getcwd()
         
-    OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
+    OUTPUT_DIR = fb_paths.output_dir()
     if not os.path.exists(OUTPUT_DIR): 
         os.makedirs(OUTPUT_DIR)
     

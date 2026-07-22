@@ -2813,7 +2813,7 @@ if __name__ == "__main__":
                 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
                 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
             except: PROJECT_ROOT = os.getcwd()
-            OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
+            OUTPUT_DIR = fb_paths.output_dir()
             if not os.path.exists(OUTPUT_DIR): os.makedirs(OUTPUT_DIR)
 
             if highs_data.get('temp') is not None:

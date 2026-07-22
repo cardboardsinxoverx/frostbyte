@@ -39,6 +39,16 @@ USAGE
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import io
 import sys
 import json
@@ -67,7 +77,7 @@ _UA = {'User-Agent': 'FrostByte weather graphics (usmclane92@gmail.com)'}
 KC2G_URL = 'https://prop.kc2g.com/renders/current/{stem}-normal-now.geojson'
 DRAP_URL = 'https://services.swpc.noaa.gov/text/drap_global_frequencies.txt'
 
-OUTPUT_DIR = os.path.join(os.getcwd(), 'output', 'radio_hf')
+OUTPUT_DIR = fb_paths.output_dir()
 CACHE_DIR = os.path.join(os.getcwd(), 'cache')
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached feed at most this long
 

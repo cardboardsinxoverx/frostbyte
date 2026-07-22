@@ -123,7 +123,7 @@ LAND_COLOR = '#2B2B2B'
 GRIDLINE_COLOR = '#3932A0'
 TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
-OUTPUT_DIR = os.path.join(os.getcwd(), 'output')
+OUTPUT_DIR = fb_paths.output_dir()
 
 # ====================================================================
 # PAST-HOUR (ARCHIVE) ANALYSIS — COD-mesoanalysis-style time scrolling
