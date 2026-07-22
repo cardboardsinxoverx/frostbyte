@@ -34,6 +34,7 @@ import logging
 import argparse
 import subprocess
 import contextlib
+import threading
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -45,7 +46,10 @@ import xarray as xr
 import matplotlib
 matplotlib.use('Agg')  # headless render; matches sat.py
 import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap, BoundaryNorm
+import matplotlib.patches as mpatches
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import (ListedColormap, BoundaryNorm,
+                               LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -194,6 +198,156 @@ def _product_style(product):
         ticks=_DBZ_BOUNDS[::2], cbar_label='Base Reflectivity (dBZ)',
         mask_below=5.0, extend='max',
     )
+
+
+# ==========================================================================
+# Winterization -- recolor the field by HRRR categorical precip type so a winter
+# storm reads blue/purple/pink instead of green. Mirrors the state maps
+# (state maps/*_wx*.py::add_winterized_mrms_radar): reflectivity splits into
+# rain/snow/ice/frz-rain, each painted with its own ramp. QPE is TINTED the same
+# way over a coarse accumulation scale -- instantaneous ptype across an
+# accumulation window is a first-order "what fell as what" cue, not true snowfall
+# (a proper snow:liquid accumulation product is a later addition).
+# ==========================================================================
+# Winter ramps kept in sync with the state maps (low-dBZ end saturated, not white).
+_WINTER_FZRA = ['#FF69B4', '#FF1493', '#C71585', '#A80038', '#8B0000']
+_WINTER_ICE  = ['#C77BD6', '#BA55D3', '#9400D3', '#6A0DAD', '#4B0082']
+_WINTER_SNOW = ['#8ECBFF', '#4DA6FF', '#1E90FF', '#1560E0', '#0000CD', '#00008B']
+# Legend key (label, representative mid-ramp color) per wintry type.
+_PTYPE_KEY = {'snow': ('Snow', '#1E90FF'), 'ice': ('Sleet', '#9400D3'),
+              'fzra': ('Frz Rain', '#FF1493')}
+
+
+def _winter_cmaps():
+    return (LinearSegmentedColormap.from_list("snow_map", _WINTER_SNOW),
+            LinearSegmentedColormap.from_list("ice", _WINTER_ICE),
+            LinearSegmentedColormap.from_list("fzra", _WINTER_FZRA))
+
+
+def _want_winter(winterize):
+    """True unless winterization is explicitly disabled ('off' / False / None).
+    Default 'auto' and forced 'on' both return True (auto simply falls back to a
+    flat render when no wintry pixels are present in view)."""
+    return winterize not in (None, False, 'off')
+
+
+def fetch_hrrr_ptype(extent, timeout=20):
+    """HRRR categorical precip-type masks over `extent` (lon_min, lon_max, lat_min,
+    lat_max) from UCAR THREDDS (keyless). Returns (lats, lons, snow, ice, fzra) on
+    the HRRR grid, or (None,)*5 on any failure OR if THREDDS doesn't answer within
+    `timeout` seconds. CONUS only.
+
+    siphon exposes no per-request timeout, so a slow/hung THREDDS would otherwise
+    stall every render. The fetch runs in a DAEMON thread and we give up (flat
+    radar) once `timeout` elapses -- the orphaned thread can't block the render or
+    process exit, and its socket dies on its own. Never raises."""
+    result = {'val': (None,) * 5}
+
+    def _do():
+        try:
+            from siphon.catalog import TDSCatalog
+        except Exception as e:
+            log.warning("siphon unavailable (%s); radar not winterized.", e)
+            return
+        try:
+            buf = 0.5
+            cat = TDSCatalog('https://thredds.ucar.edu/thredds/catalog/grib/'
+                             'NCEP/HRRR/CONUS_2p5km/latest.xml')
+            ncss = cat.datasets[0].subset()
+            q = ncss.query()
+            q.lonlat_box(west=extent[0] - buf, east=extent[1] + buf,
+                         south=extent[2] - buf, north=extent[3] + buf)
+            q.accept('netcdf4'); q.add_lonlat(True)
+            want = ["Categorical_snow_surface", "Categorical_ice_pellets_surface",
+                    "Categorical_freezing_rain_surface"]
+            use = [v for v in want if v in set(ncss.variables)]
+            if not use:
+                log.warning("HRRR p-type variables not on server; radar not winterized.")
+                return
+            q.variables(*use)
+            d = ncss.get_data(q)
+            latn = next(v for v in d.variables if 'lat' in v.lower())
+            lonn = next(v for v in d.variables if 'lon' in v.lower())
+            lats = d.variables[latn][:]; lons = d.variables[lonn][:]
+
+            def grid(name):
+                return (d.variables[name][:].squeeze() if name in d.variables
+                        else np.zeros_like(lats))
+            log.info("HRRR p-type fetched for winterization.")
+            result['val'] = (lats, lons, grid("Categorical_snow_surface"),
+                             grid("Categorical_ice_pellets_surface"),
+                             grid("Categorical_freezing_rain_surface"))
+        except Exception as e:
+            log.warning("HRRR p-type fetch failed (%s); radar not winterized.", e)
+
+    t = threading.Thread(target=_do, name="hrrr-ptype", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        log.warning("HRRR p-type fetch exceeded %ss; radar not winterized.", timeout)
+        return (None,) * 5
+    return result['val']
+
+
+def _paint_winterized(ax, sub_lon, sub_lat, sub, product, style, ptype,
+                      zorder=1.5, alpha=0.92):
+    """Paint `sub` (already unit-transformed + masked) split by HRRR precip type:
+    rain keeps the product ramp, snow/ice/frz-rain get the cold palettes. Returns
+    the list of layers actually painted (incl. 'rain'); [] means nothing to draw
+    (no ptype, no echoes, or interp failure) so the caller paints a flat mesh."""
+    if not ptype or ptype[0] is None:
+        return []
+    data2d = np.ma.getdata(sub).astype('float32')
+    valid = (~np.ma.getmaskarray(sub)) & np.isfinite(data2d)
+    if not np.any(valid):
+        return []
+    RLON, RLAT = np.meshgrid(sub_lon, sub_lat)
+    try:
+        from scipy.interpolate import NearestNDInterpolator
+        _, hlon, cat_snow, cat_ice, cat_fzra = ptype
+        HLAT = np.asarray(ptype[0], dtype='float32')
+        HLON = np.asarray(hlon, dtype='float32')
+        HLON = np.where(HLON > 180, HLON - 360, HLON)
+        if HLAT.ndim == 1 and np.asarray(cat_snow).ndim == 2:
+            HLON, HLAT = np.meshgrid(HLON, HLAT)
+        pts = np.column_stack([HLON.ravel(), HLAT.ravel()])
+
+        def _interp(cat):
+            v = np.nan_to_num(np.asarray(cat, dtype='float32').ravel(), nan=0.0)
+            return NearestNDInterpolator(pts, v)(RLON, RLAT)
+        is_snow = _interp(cat_snow) >= 0.5
+        is_ice  = _interp(cat_ice)  >= 0.5
+        is_fzra = _interp(cat_fzra) >= 0.5
+    except Exception as e:
+        log.warning("P-type interpolation failed (%s); flat radar.", e)
+        return []
+
+    snow_cm, ice_cm, fzra_cm = _winter_cmaps()
+    if _is_qpe(product):
+        wn = Normalize(0.01, 3.0)                 # coarse accumulation tint (inches)
+        wint = {'snow': (snow_cm, wn), 'ice': (ice_cm, wn), 'fzra': (fzra_cm, wn)}
+    else:
+        wint = {'snow': (snow_cm, Normalize(5, 50)),
+                'ice':  (ice_cm,  Normalize(10, 60)),
+                'fzra': (fzra_cm, Normalize(10, 60))}
+
+    # Priority on rare overlaps: freezing rain > ice pellets > snow > rain.
+    fz = valid & is_fzra
+    ic = valid & is_ice  & ~fz
+    sn = valid & is_snow & ~fz & ~ic
+    rn = valid & ~fz & ~ic & ~sn
+    layers = [('rain', rn, (style['cmap'], style['norm'])),
+              ('snow', sn, wint['snow']), ('ice', ic, wint['ice']),
+              ('fzra', fz, wint['fzra'])]
+    painted = []
+    for name, mask, (cm, nm) in layers:
+        if not np.any(mask):
+            continue
+        arr = np.ma.masked_where(~mask, data2d)
+        ax.pcolormesh(RLON, RLAT, arr, cmap=cm, norm=nm, transform=ccrs.PlateCarree(),
+                      shading='nearest', zorder=zorder, alpha=alpha)
+        painted.append(name)
+    return painted
 
 
 def add_reflectivity_colorbar(fig, cax, product=DEFAULT_PRODUCT, accent='#00BFFF',
@@ -483,7 +637,7 @@ def crop_region(lon180, lat, data, extent):
 # Render
 # --------------------------------------------------------------------------
 def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT,
-                     wwa=False, wwa_alerts=None):
+                     wwa=False, wwa_alerts=None, winterize='off', ptype=None):
     """Render one already-downloaded MRMS GRIB2 into a themed frame. Shared by the
     single-frame path and the animator (one file -> one PNG).
 
@@ -519,8 +673,19 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     ax.set_facecolor(MAP_BG)
 
-    mesh = ax.pcolormesh(sub_lon, sub_lat, sub, cmap=cmap, norm=norm,
-                         transform=ccrs.PlateCarree(), shading='nearest', zorder=1.5)
+    # Winterize (precip-type recolor) when requested and HRRR ptype covers this
+    # CONUS view. OCONUS domains (Alaska/Hawaii/PR/Guam) have no HRRR, so they
+    # always render flat. If nothing wintry is in view, _paint_winterized returns
+    # [] and we fall back to the flat product mesh.
+    winter_types = []
+    painted = []
+    if _want_winter(winterize) and not _domain:
+        pt = ptype if (ptype and ptype[0] is not None) else fetch_hrrr_ptype(extent)
+        painted = _paint_winterized(ax, sub_lon, sub_lat, sub, product, style, pt)
+        winter_types = [n for n in painted if n != 'rain']
+    if not painted:
+        ax.pcolormesh(sub_lon, sub_lat, sub, cmap=cmap, norm=norm,
+                      transform=ccrs.PlateCarree(), shading='nearest', zorder=1.5)
 
     # FrostByte geography (cyan coastlines/borders/states over dark halo) + frame.
     if _HAVE_THEME:
@@ -559,19 +724,44 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
             log.warning("WWA draw failed: %s", e)
 
     # Slim horizontal colorbar centered under the map (product-specific scale).
+    # Built from a ScalarMappable rather than a mesh so it works whether the frame
+    # was painted as one flat mesh or as several winterized precip-type slices.
+    # In winterized mode this shows the RAIN intensity scale; the precip-type key
+    # (upper right) maps the cold hues to snow/sleet/frz-rain.
     cax = fig.add_axes([0.5 - 0.30, 0.045, 0.60, 0.020])
-    cb = fig.colorbar(mesh, cax=cax, orientation='horizontal',
+    _sm = ScalarMappable(cmap=style['cmap'], norm=style['norm']); _sm.set_array([])
+    cb = fig.colorbar(_sm, cax=cax, orientation='horizontal',
                       boundaries=style['bounds'], ticks=style['ticks'],
                       extend=style['extend'])
     cb.set_label(style['cbar_label'], color='white', fontsize=10)
     cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white', labelsize=8)
     cb.outline.set_edgecolor(GLASS_ACCENT)
 
+    # Precip-type key when winterized (kept alongside the WWA legend, not on top
+    # of it -- re-add the existing legend after ax.legend() steals the slot).
+    if winter_types:
+        handles = [mpatches.Patch(facecolor=c, edgecolor='white', linewidth=0.6,
+                                  label=lbl)
+                   for t, (lbl, c) in _PTYPE_KEY.items() if t in winter_types]
+        prev_leg = ax.get_legend()
+        ptleg = ax.legend(handles=handles, loc='upper right', fontsize=8,
+                          title='Precip type', framealpha=0.82, facecolor='#0b1016',
+                          edgecolor=GLASS_ACCENT, labelcolor='white')
+        if prev_leg is not None:
+            ax.add_artist(prev_leg)
+        if ptleg:
+            ptleg.set_zorder(51)
+            ptleg.get_title().set_color('white')
+            ptleg.get_title().set_fontsize(8)
+            ptleg.get_title().set_fontweight('bold')
+
     # Header.
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
     label = PRODUCT_TITLE.get(product, "Base Reflectivity")
     title_top = f"MRMS {label} — {region.upper()}"
     title_bot = f"{vstr}  ·  {product}  ·  NOAA/MRMS"
+    if winter_types:
+        title_bot += "  ·  winterized (HRRR p-type)"
     if n_wwa:
         title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
     if _HAVE_THEME:
@@ -587,7 +777,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     return out_path
 
 
-def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False):
+def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False, winterize='off'):
     """Fetch the latest MRMS file and render a single frame."""
     product = _resolve_product(product)
     _extent, domain = _region_spec(region)
@@ -595,7 +785,8 @@ def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False):
     valid = _parse_valid_time(fname)
     log.info("Latest %s: %s", product, fname)
     grib_path = download_and_unzip(url)
-    return render_from_grib(grib_path, region, out_path, valid, product, wwa=wwa)
+    return render_from_grib(grib_path, region, out_path, valid, product, wwa=wwa,
+                            winterize=winterize)
 
 
 # --------------------------------------------------------------------------
@@ -639,10 +830,18 @@ def _restore_worker_thread_env(prior):
             os.environ[v] = val
 
 
-def _anim_pool_init():
-    """Runs in each spawn worker: preferred OOM victim (a dead worker just
-    drops the run to the sequential fallback) + a little niceness so the
-    desktop stays responsive."""
+# Winterization ptype for the animation pool: fetched ONCE in the parent and
+# handed to each spawn worker via the pool initializer (not per-payload, which
+# would pickle the HRRR grids N times). None outside winterized animations.
+_WORKER_PTYPE = None
+
+
+def _anim_pool_init(ptype=None):
+    """Runs in each spawn worker: stash the shared HRRR p-type grids, mark self a
+    preferred OOM victim (a dead worker just drops the run to the sequential
+    fallback), and add a little niceness so the desktop stays responsive."""
+    global _WORKER_PTYPE
+    _WORKER_PTYPE = ptype
     try:
         with open("/proc/self/oom_score_adj", "w") as f:
             f.write("500")
@@ -687,14 +886,16 @@ def _render_frame_task(payload):
     try:
         render_from_grib(payload['gpath'], payload['region'], payload['out'],
                          payload['valid'], payload['product'],
-                         wwa=payload['wwa'], wwa_alerts=payload['wwa_alerts'])
+                         wwa=payload['wwa'], wwa_alerts=payload['wwa_alerts'],
+                         winterize=payload.get('winterize', 'off'),
+                         ptype=_WORKER_PTYPE)
         return payload['i'], payload['out'], None
     except Exception as e:
         return payload['i'], None, str(e)
 
 
 def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT_PRODUCT,
-            wwa=False):
+            wwa=False, winterize='off'):
     """Render an N-frame reflectivity loop and (optionally) encode an MP4.
 
     Emits the SAME manifest sat_animate does, so the GUI flip-player picks radar
@@ -719,6 +920,14 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
         except Exception as e:
             log.warning("WWA fetch failed (%s); loop renders without warnings.", e)
             wwa_alerts = []
+
+    # One HRRR p-type fetch for the whole loop too (CONUS only; shared with every
+    # worker via the pool initializer, and with the sequential fallback directly).
+    global _WORKER_PTYPE
+    ptype = None
+    if _want_winter(winterize) and not domain:
+        ptype = fetch_hrrr_ptype(_extent)
+    _WORKER_PTYPE = ptype
 
     run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     base_tag = f"{region}_{run_stamp}"
@@ -751,7 +960,8 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
     payloads = [dict(i=i, gpath=gribs[i][0], valid=gribs[i][1], region=region,
                      region_spec=REGIONS[region],
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
-                     product=product, wwa=wwa, wwa_alerts=wwa_alerts)
+                     product=product, wwa=wwa, wwa_alerts=wwa_alerts,
+                     winterize=winterize)
                 for i in range(n)]
     rendered = {}                       # index -> temp path
     workers = _radar_worker_count(n)
@@ -760,7 +970,7 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
         ctx = multiprocessing.get_context("spawn")
         _blas_prior = _pin_worker_blas_threads(1)
         ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
-                                 initializer=_anim_pool_init)
+                                 initializer=_anim_pool_init, initargs=(ptype,))
         try:
             _emit(0.05, f"Rendering {n} frames on {workers} workers...")
             futs = [ex.submit(_render_frame_task, p) for p in payloads]
@@ -786,7 +996,8 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
             i = p['i']
             try:
                 render_from_grib(p['gpath'], region, p['out'], p['valid'], product,
-                                 wwa=wwa, wwa_alerts=wwa_alerts)
+                                 wwa=wwa, wwa_alerts=wwa_alerts,
+                                 winterize=winterize, ptype=ptype)
                 rendered[i] = p['out']
             except Exception as e:
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -880,6 +1091,16 @@ def main(argv=None):
                               "(default: on)")
     wwa_grp.add_argument('--no-wwa', dest='wwa', action='store_false',
                          help="Disable the NWS warning overlay")
+    win_grp = p.add_mutually_exclusive_group()
+    win_grp.add_argument('--winterize', dest='winterize', action='store_const',
+                         const='on', default='auto',
+                         help="Recolor by HRRR precip type: rain keeps its ramp, "
+                              "snow/sleet/frz-rain get cold palettes; QPE is tinted "
+                              "(default: auto -- winterize only where wintry, CONUS)")
+    win_grp.add_argument('--no-winterize', dest='winterize', action='store_const',
+                         const='off',
+                         help="Always render the raw product ramp (no precip-type "
+                              "recolor), skipping the HRRR p-type fetch")
     args = p.parse_args(argv)
 
     if args.extent is not None:
@@ -899,10 +1120,12 @@ def main(argv=None):
         if args.animate:
             out_dir = args.out or os.path.join('output_sat', f"anim_radar_{args.region}")
             animate(args.region, out_dir, n_frames=args.frames, fps=args.fps,
-                    make_mp4=not args.no_mp4, product=args.product, wwa=args.wwa)
+                    make_mp4=not args.no_mp4, product=args.product, wwa=args.wwa,
+                    winterize=args.winterize)
             return 0
         out = args.out or os.path.join('outputs', f"radar_mrms_{args.region}.png")
-        render_frame(args.region, out, product=args.product, wwa=args.wwa)
+        render_frame(args.region, out, product=args.product, wwa=args.wwa,
+                     winterize=args.winterize)
     except Exception as e:
         log.error("Failed to render MRMS frame: %s", e)
         return 1
