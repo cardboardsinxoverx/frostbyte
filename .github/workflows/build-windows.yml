@@ -33,7 +33,9 @@ jobs:
           python -m pip install --no-deps packaging/wheels/*.whl
 
       - name: Smoke-test the environment
-        run: python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('env imports OK')"
+        run: |
+          python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('libs import OK')"
+          QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "import frostbyte_gui; print('GUI module imports OK')"
 
       - name: Pack the environment
         run: conda-pack -n fb -o fb-env.tar --format tar --ignore-missing-files --n-threads -1
