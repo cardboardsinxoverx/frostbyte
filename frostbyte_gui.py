@@ -283,16 +283,19 @@ SCRIPT_FILES = {
     "al_ndfd_fcst": "state maps/al_wx_fcst.py",
     "la_wx": "state maps/la_wx.py",
     "ms_wx": "state maps/ms_wx.py",
-    "mt_wx": "state maps/mt_wx.py",
-    "tx_wx": "state maps/tx_wx.py",
-    "nc_wx": "state maps/nc_wx.py",
-    "ok_wx": "state maps/ok_wx.py",
-    "mn_wx": "state maps/mn_wx.py",
-    "sc_wx": "state maps/sc_wx.py",
-    "ca_wx": "state maps/ca_wx.py",
-    "tn_wx": "state maps/tn_wx.py",
-    "va_wx": "state maps/va_wx.py",
-    "wv_wx": "state maps/wv_wx.py",
+    # Temporarily disabled — these states have not been updated to the latest
+    # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
+    # once they've been ported.
+    # "mt_wx": "state maps/mt_wx.py",
+    # "tx_wx": "state maps/tx_wx.py",
+    # "nc_wx": "state maps/nc_wx.py",
+    # "ok_wx": "state maps/ok_wx.py",
+    # "mn_wx": "state maps/mn_wx.py",
+    # "sc_wx": "state maps/sc_wx.py",
+    # "ca_wx": "state maps/ca_wx.py",
+    # "tn_wx": "state maps/tn_wx.py",
+    # "va_wx": "state maps/va_wx.py",
+    # "wv_wx": "state maps/wv_wx.py",
     "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
     "awa_wx": "awa_wx.py",
     "atl_maps": "atl_weather_maps.py",
@@ -1863,11 +1866,12 @@ class WeatherLauncherApp(QMainWindow):
         col0 = QFrame(); col0.setObjectName("Card")
         c0 = QVBoxLayout(col0)
         c0.addWidget(_bold("States"))
+        # Only the states updated to the latest version are exposed. The rest
+        # (CA, MN, MT, NC, OK, SC, TN, TX, VA, WV) are temporarily removed until
+        # they're ported — their maps do not match the current suite.
         self.combo_states = _combo(
-            ["Alabama (AL)", "California (CA)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Minnesota (MN)", "Mississippi (MS)", "Montana (MT)",
-             "North Carolina (NC)", "Oklahoma (OK)", "South Carolina (SC)",
-             "Tennessee (TN)", "Texas (TX)", "Virginia (VA)", "West Virginia (WV)"],
+            ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
+             "Louisiana (LA)", "Mississippi (MS)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
