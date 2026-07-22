@@ -29,11 +29,12 @@ jobs:
 
       - name: Add vendored packages + conda-pack
         run: |
-          python -m pip install --no-deps ./SHARPpy ./python-awips
           micromamba install -n fb -y conda-pack
+          ( cd SHARPpy && python -m pip install --no-deps . )
+          ( cd python-awips && python -m pip install --no-deps . )
 
       - name: Pack the environment
-        run: conda-pack -n fb -o fb-env.tar --format tar --ignore-missing-files -j -1
+        run: conda-pack -n fb -o fb-env.tar --format tar --ignore-missing-files --n-threads -1
 
       - name: Assemble the build tree (env + app + launcher)
         run: |
