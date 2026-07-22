@@ -30,8 +30,10 @@ jobs:
       - name: Add vendored packages + conda-pack
         run: |
           micromamba install -n fb -y conda-pack
-          ( cd SHARPpy && python -m pip install --no-deps . )
-          ( cd python-awips && python -m pip install --no-deps . )
+          python -m pip install --no-deps packaging/wheels/*.whl
+
+      - name: Smoke-test the environment
+        run: python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('env imports OK')"
 
       - name: Pack the environment
         run: conda-pack -n fb -o fb-env.tar --format tar --ignore-missing-files --n-threads -1
