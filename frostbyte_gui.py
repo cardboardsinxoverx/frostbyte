@@ -716,15 +716,26 @@ class JobCard(QFrame):
         head.addWidget(self.status_label)
         head.addStretch(1)
 
-        self.toggle_btn = QPushButton("▾")
+        # Minimize (collapse) — a blue underscore. Plain ASCII so it renders in
+        # every UI font; the old ▾ glyph fell back to a stray apostrophe.
+        self.toggle_btn = QPushButton("_")
         self.toggle_btn.setObjectName("Ghost")
+        self.toggle_btn.setStyleSheet(
+            f"background:transparent; color:{C('cyan')}; font-weight:bold; "
+            f"font-size:15px; padding-bottom:6px;")
+        self.toggle_btn.setToolTip("Minimize this job's terminal")
         self.toggle_btn.setFixedSize(26, 24)
         self.toggle_btn.clicked.connect(self._toggle)
         head.addWidget(self.toggle_btn)
         if closable:
-            self.close_btn = QPushButton("✕")
+            # Close — a red X. Plain ASCII for the same reason (the old ✕ glyph
+            # was rendering as a bare period on some systems).
+            self.close_btn = QPushButton("X")
             self.close_btn.setObjectName("Danger")
-            self.close_btn.setStyleSheet(f"background:transparent; color:{C('text_muted')};")
+            self.close_btn.setStyleSheet(
+                f"background:transparent; color:{C('danger')}; font-weight:bold; "
+                f"font-size:14px;")
+            self.close_btn.setToolTip("Close / cancel this job")
             self.close_btn.setFixedSize(26, 24)
             self.close_btn.clicked.connect(lambda: self.request_close.emit(self))
             head.addWidget(self.close_btn)
@@ -774,7 +785,11 @@ class JobCard(QFrame):
     def _toggle(self):
         self._collapsed = not self._collapsed
         self.log.setVisible(not self._collapsed)
-        self.toggle_btn.setText("▸" if self._collapsed else "▾")
+        # Underscore = minimize (expanded); '+' = restore (collapsed). Both ASCII.
+        self.toggle_btn.setText("+" if self._collapsed else "_")
+        self.toggle_btn.setToolTip(
+            "Restore this job's terminal" if self._collapsed
+            else "Minimize this job's terminal")
 
     def mark_done(self, ok):
         self.done = True
