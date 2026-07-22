@@ -883,10 +883,11 @@ def render_dashboard():
             sp.set_color(wm.GLASS_ACCENT); sp.set_linewidth(2.0)
         _stroke_lines(axC2)
         axC.xaxis.set_major_formatter(mdates.DateFormatter('%H:%MZ'))
-        leg = axC.legend(handles=[
+        leg = axC2.legend(handles=[
             Line2D([0], [0], color='#00E5FF', lw=2.4, label='Speed (km/s)'),
             Line2D([0], [0], color='#ffd700', lw=2.0, label='Bz (nT)')],
             loc='upper left', framealpha=0.9, fontsize=9)
+        leg.set_zorder(20)
         leg.get_frame().set_facecolor(wm.GLASS_FILL)
         leg.get_frame().set_edgecolor(wm.GLASS_ACCENT)
         for tx in leg.get_texts():
