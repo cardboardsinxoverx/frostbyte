@@ -604,6 +604,10 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
         rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi)
         parts = [to_atcf(storm_id, dtg, rec, tech='FBYT')]
         if include_fby2:
+            # Run the dry-air-aware variant up front so the self-check below can compare the
+            # two ACTUAL tracks (does FBY2 diverge?), not just predict from the environment.
+            # It reads identical fields, so the second integration is nearly free.
+            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi)
             try:
                 _suv0 = _shear_vec_kt(env, 0.0, float(init['lat']), float(init['lon']))
                 _a0, _d0, _u0 = _rh_quadrant_min(env, env.rh600, 0.0, float(init['lat']),
@@ -684,15 +688,27 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
                           f"-> FBY2==FBYT is correct (no dry-air divergence expected)")
                 else:
                     _t, _u, _v = _fire[0]
-                    _verdict = ("REAL BUG (should diverge)" if _live
-                                else "brake only bites once storm already <40kt "
-                                     "-> FBY2==FBYT expected")
+                    # VERIFY against the two actual runs rather than assuming. Dry air can only
+                    # weaken, so a real response shows up as FBY2 below FBYT at the peak and/or
+                    # the end (both >= 0). Endpoints often re-converge at the land/floor value,
+                    # so a lower FBY2 PEAK is the signal that the brake actually bit. It is only
+                    # a bug if the storm was materially dry WHILE ALIVE yet FBY2 never budged.
+                    _pk_div = max(rec['vmax']) - max(rec2['vmax'])
+                    _end_div = rec['vmax'][-1] - rec2['vmax'][-1]
+                    _diverged = (_pk_div >= 1) or (_end_div >= 1)
+                    if not _live:
+                        _verdict = ("brake only bites once storm already <40kt "
+                                    "-> FBY2==FBYT expected")
+                    elif _diverged:
+                        _verdict = (f"FBY2 responds (peak -{_pk_div} kt, end -{_end_div} kt) "
+                                    f"-> brake working as intended")
+                    else:
+                        _verdict = "REAL BUG (materially dry while alive but FBY2==FBYT)"
                     print(f"[DEBUG] brake materially fires (over water) at {len(_fire)} taus "
                           f"(first f{_t}: up {_u:.0f}%, V {_v}kt); while V>40kt: "
                           f"{len(_live)} taus -> {_verdict}")
             except Exception:
                 pass
-            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi)
             parts.append(to_atcf(storm_id, dtg, rec2, tech='FBY2'))
             print(f"[DEBUG] FBYT: FBYT end {rec['vmax'][-1]}kt, "
                   f"FBY2 end {rec2['vmax'][-1]}kt "
