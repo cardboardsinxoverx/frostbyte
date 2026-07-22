@@ -19,6 +19,16 @@ Deps: pip install PyQt6   (matplotlib/Pillow already required by the project)
 """
 
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import re
 import sys
 import json
@@ -355,7 +365,7 @@ SCRIPT_FILES = {
     "tc_recon": "tc_recon.py",
 }
 
-OUTPUT_DIR = "/media/evan/Main/frostbyte/frostbyte_project/output"
+OUTPUT_DIR = fb_paths.OUTPUT_DIR
 try:
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 except OSError:

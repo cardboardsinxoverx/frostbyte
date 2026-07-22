@@ -26,6 +26,16 @@ Usage:
 
 import argparse
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import tempfile
 import traceback
 from datetime import datetime, timezone
@@ -78,7 +88,7 @@ plt.rcParams.update({
 })
 pe_stroke = [pe.withStroke(linewidth=2, foreground='black')]
 
-EMBLEM_DIR = '/media/evan/Main/frostbyte/frostbyte_project/icons/new icons'
+EMBLEM_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
 FROSTBYTE_ICON = os.path.join(EMBLEM_DIR, 'frostbyte_metoc_icon.svg')
 _ICON_FALLBACKS = [os.path.join('./icons', 'frostbyte_metoc_icon.svg')]
 _ICON_CACHE = {}

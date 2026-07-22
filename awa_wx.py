@@ -14,6 +14,16 @@ from astral import LocationInfo
 from astral.sun import sun
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox, HPacker, TextArea
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 # import discord # <-- REMOVED
@@ -824,7 +834,7 @@ def generate_wa_weather_map():
         # This is the most likely reason your boundaries are not appearing.
         # If the shapefiles are in the same folder as the script, just use:
         # lga_shpfilename = "AUS_2021_AUST_GDA2020.shp"
-        lga_shpfilename = "/media/desoxyn/Main/AUS_2021_AUST_SHP_GDA2020/AUS_2021_AUST_GDA2020.shp"
+        lga_shpfilename = os.path.join(fb_paths.BASE_DIR, "gis_data", "AUS_2021_AUST_GDA2020.shp")
         
         lga_reader = shpreader.Reader(lga_shpfilename)
         

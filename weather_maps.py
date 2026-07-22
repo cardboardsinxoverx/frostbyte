@@ -11,6 +11,16 @@ and tiered surface dew point contours.
 import logging
 import io
 import os
+
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 import re
 import shutil
 import sys
@@ -437,7 +447,7 @@ def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
 # Each result is sanity-checked, so a weak renderer's black-disc output is
 # rejected and the header falls back to the drawn gel badge instead.
 # ---------------------------------------------------------------------------
-FROSTBYTE_ICON = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons/frostbyte_metoc_icon.svg"
+FROSTBYTE_ICON = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons', 'frostbyte_metoc_icon.svg')
 BADGE_EMBLEM_SCALE = 1.8   # emblem height as a multiple of the header-bar height
 EMBLEM_DRAW_SCALE = 0.72   # shrink ONLY the drawn emblem; layout/anchor stay put
 _ICON_CACHE = {}
@@ -746,7 +756,7 @@ from matplotlib.image import BboxImage
 from matplotlib.transforms import Bbox, TransformedBbox
 from matplotlib.legend_handler import HandlerBase
 
-ICON_DIR = "/media/evan/Main/frostbyte/frostbyte_project/icons/"
+ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons') + _os.sep
 FRONT_ICON_FILES = {
     'cold':       'Cold_front_symbol.png',
     'warm':       'Warm_front_symbol.png',
@@ -1886,8 +1896,8 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     print("\n--- FETCHING PRESSURE CENTERS (WPC) ---")
     
     ICON_PATHS = {
-        'H': "/media/evan/Main/frostbyte/frostbyte_project/icons/high.png",
-        'L': "/media/evan/Main/frostbyte/frostbyte_project/icons/low.png"
+        'H': _os.path.join(fb_paths.BASE_DIR, 'icons', 'high.png'),
+        'L': _os.path.join(fb_paths.BASE_DIR, 'icons', 'low.png')
     }
     
     # --- AI BRAIN RESIZING ADJUSTMENTS ---
