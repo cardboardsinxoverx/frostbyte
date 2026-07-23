@@ -1,0 +1,124 @@
+\chapter{Solar and Lunar Geometry}
+\label{ch:solar}
+
+The astronomy products---the world day/night map, the solar-position panels, and the
+lunar phase glyph---rest on classical spherical astronomy. Ephemeris quantities come
+from \textsc{PyEphem}; FrostByte assembles them into the subsolar point, the
+illuminated hemisphere, and the twilight bands.
+
+\section{The subsolar point}
+\label{sec:solzen}
+
+The point directly beneath the Sun has latitude equal to the solar declination and
+longitude fixed by the Greenwich hour angle. Using the apparent right ascension
+$\alpha_\odot$ and declination $\delta_\odot$, and the Greenwich apparent sidereal time
+(GAST),
+\begin{equation}
+  \phi_{\text{sub}}=\delta_\odot,\qquad
+  \lambda_{\text{sub}}=-\bigl(\text{GAST}-\alpha_\odot\bigr),
+  \label{eq:subsolar}
+\end{equation}
+wrapped to $[-180,180)$. Computing the Sun with refraction disabled makes the subsolar
+point purely geometric; the equation of time and declination are carried implicitly by
+the ephemeris.
+
+\section{The illuminated hemisphere}
+
+Solar altitude on a global grid follows the fundamental relation of spherical
+astronomy, with the hour angle built from the longitude offset from the subsolar
+meridian, $H=\lambda-\lambda_{\text{sub}}$:
+
+\begin{modelbox}[Model — solar altitude grid (\texttt{\_solar\_altitude\_grid})]
+\begin{equation}
+  \sin\alpha = \sin\phi\,\sin\phi_{\text{sub}} + \cos\phi\,\cos\phi_{\text{sub}}\,\cos H.
+  \label{eq:solaltgrid}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The day/night terminator is the great circle $\alpha=0$---the locus $90\degree$ from the
+subsolar point---and the night side is shaded in tiers of the same field
+(Figure~\ref{fig:terminator}). The grid is $0.5\degree$ ($721\times361$).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  % globe
+  \draw[frostblue,line width=1.1pt] (0,0) circle (2.3);
+  % day side (lit) shading -- right hemisphere toward sun
+  \begin{scope}
+    \clip (0,0) circle (2.3);
+    \fill[frostgold!16] (-0.5,-2.4) rectangle (2.4,2.4);
+    \fill[frostnavy!14] (-2.4,-2.4) rectangle (-0.5,2.4);
+    % twilight bands (three thin arcs left of terminator)
+    \foreach \x/\opv/\xtwo in {-0.5/10/-0.85, -0.85/14/-1.2, -1.2/18/-1.55}{
+      \fill[frostnavy!\opv] (\x,-2.4) rectangle (\xtwo,2.4);}
+  \end{scope}
+  % terminator (a tilted great circle projected as an ellipse) at x=-0.5
+  \draw[frostgold!85!black,line width=1.4pt,dashed] (-0.5,-2.245) arc (270:90:0.42 and 2.245);
+  \draw[frostgold!85!black,line width=1.4pt,dashed] (-0.5,2.245) arc (90:-90:0.42 and 2.245);
+  % subsolar point + sun rays
+  \fill[frostgold!90!black] (2.05,0.55) circle (2.4pt) node[right,font=\scriptsize]{subsolar};
+  \foreach \yy in {-1.2,-0.4,0.4,1.2}{
+    \draw[-{Latex[length=1.6mm]},frostgold!70!black,line width=0.6pt] (3.4,\yy)--(2.7,\yy);}
+  \node[font=\scriptsize,frostgold!45!black] at (1.3,-1.7){day};
+  \node[font=\scriptsize,frostslate] at (-1.5,1.6){night};
+  \node[font=\scriptsize,frostslate,rotate=90] at (-0.15,1.35){twilight};
+\end{tikzpicture}
+\caption{Day/night geometry. The terminator is the $\alpha=0$ great circle
+(Eq.~\eqref{eq:solaltgrid}), $90\degree$ from the subsolar point; the night side is
+banded by civil, nautical, and astronomical twilight as $\alpha$ deepens.}
+\label{fig:terminator}
+\end{figure}
+
+\section{Twilight and sun times}
+
+Twilight tiers are defined at geometric solar depressions of $-6\degree$ (civil),
+$-12\degree$ (nautical), and $-18\degree$ (astronomical). Tabulated sunrise and sunset
+times additionally include the ephemeris refraction and solar semidiameter, so the
+conventional $-0.833\degree$ limb-at-horizon time emerges without a hard-coded constant.
+At high latitude the ephemeris raises ``always up''/``never up'' conditions, caught
+individually so a missing tier becomes an informational note (midnight sun, polar night)
+rather than a failure. Solar noon is the transit time; the optimal solar-panel tilt is
+$90\degree$ minus the noon altitude.
+
+\section{Look angles and the Moon}
+
+The elevation angle to a geostationary satellite is
+\begin{equation}
+  \varepsilon=\arctan\!\frac{\cos\Gamma-0.15127}{\sin\Gamma},\qquad
+  \cos\Gamma=\cos\phi\cos(\lambda_{\text{sat}}-\lambda),
+  \label{eq:geolook}
+\end{equation}
+where $0.15127=a/r_{\text{geo}}$ is the ratio of Earth radius to geostationary radius.
+The lunar phase glyph uses the ephemeris illumination fraction $f$ to place the
+terminator as a half-ellipse of horizontal semi-axis $x_t=(1-2f)\sqrt{1-Y^{2}}$: $f=0.5$
+gives a straight terminator (quarter Moon), $f<0.5$ a crescent, $f>0.5$ a gibbous, with
+waxing/waning determined from the fraction of the synodic month elapsed since the last
+new Moon.
+
+\begin{constbox}[Constants — solar/lunar geometry]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Twilight depressions & $-6/-12/-18\degree$ (sunrise $-0.833\degree$ emergent) \\
+Sun-map grid & $0.5\degree$ ($721\times361$), PlateCarree \\
+GEO look ratio & $a/r_{\text{geo}}=0.15127$ \\
+Lunar terminator & $x_t=(1-2f)\sqrt{1-Y^{2}}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The global sun/twilight day-night map (\texttt{astro.py}
+\texttt{sunmap}), the solar-position and sun-times panels, the diurnal Sun/Moon path
+plots, and the lunar phase glyph.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{astro.py}: the subsolar point and altitude grid
+(4955--4989) call \textsc{PyEphem} for the ephemeris and evaluate
+Eqs.~\eqref{eq:subsolar}--\eqref{eq:solaltgrid} in \textsc{NumPy}; the polar-twilight
+guard catches \texttt{AlwaysUpError}/\texttt{NeverUpError} per tier. The Moon's rise/set
+is not computed---only its phase, illumination, and diurnal path.
+\end{implnote}

@@ -1,0 +1,109 @@
+\chapter{Radiometry and Multispectral Composites}
+\label{ch:radiometry}
+
+Satellite products convert calibrated radiances into brightness temperatures,
+reflectances, and multi-band false-colour composites. FrostByte consumes calibrated
+Level-2 imagery where available and hand-computes the radiometry only for the SEVIRI
+raw path.
+
+\section{Brightness temperature}
+
+For the GOES ABI and Himawari AHI the engine ingests Level-2 CMIP/MCMIP products, in
+which emissive bands already arrive as brightness temperature in kelvin and
+reflective bands as top-of-atmosphere reflectance factor; no Planck inversion is
+performed. The SEVIRI raw path, however, receives spectral radiance $L$ and inverts
+the Planck function analytically:
+
+\begin{modelbox}[Model — SEVIRI Planck inversion (\texttt{\_seviri\_planck\_bt\_k})]
+\begin{equation}
+  T_b=\frac{1}{c_a}\left[\frac{c_2\,\nu}{\ln\!\bigl(c_1\nu^{3}/L+1\bigr)}-c_b\right],
+  \qquad c_1=1.19104\times10^{-5},\ c_2=1.43877,
+  \label{eq:planck}
+\end{equation}
+\end{modelbox}
+
+\noindent
+with the wavenumber $\nu$ and band-specific coefficients $(c_a,c_b)$ tabulated per
+channel (e.g.\ IR\,10.8: $\nu=930.659$, $c_a=0.9983$, $c_b=0.627$). Reflective SEVIRI
+bands are converted with the bidirectional relation
+\begin{equation}
+  \rho=\operatorname{clip}\!\left(\frac{\pi L}{E\,\max(\mu_0,0.1)},\,0,\,1.5\right),
+  \label{eq:refl}
+\end{equation}
+where $E$ is the band solar irradiance and $\mu_0=\cos\theta_0$ the cosine of the
+solar-zenith angle (\S\ref{sec:solzen}).
+
+\section{The RGB composite framework}
+
+A false-colour recipe assigns to each of the red, green, and blue channels either a
+single band or a band \emph{difference}, then applies a linear stretch and a gamma.
+For a component with input $x$, lower/upper limits $(\ell,h)$, and gamma $\gamma$,
+
+\begin{modelbox}[Model — RGB component stretch (\texttt{\_stretch\_rgb\_component})]
+\begin{equation}
+  a=\operatorname{clip}\!\Bigl(\frac{x-\ell}{h-\ell},\,0,\,1\Bigr)^{1/\gamma}.
+  \label{eq:rgbstretch}
+\end{equation}
+\end{modelbox}
+
+\noindent
+An inverted stretch ($h<\ell$) makes cold cloud tops bright; reflective inputs are
+$0$--$1$ reflectance and emissive inputs are brightness temperature in kelvin. The
+recipes reproduce the NOAA/EUMETSAT quick-guide ranges. Table~\ref{tab:rgb} lists the
+ABI components.
+
+\begin{table}[t]
+\centering\small
+\renewcommand{\arraystretch}{1.25}
+\caption{Selected ABI RGB recipes, as $(\text{input},\ \ell,\ h,\ \gamma)$. Band
+numbers are ABI channels; a difference is written $i{-}j$.}
+\label{tab:rgb}
+\begin{tabularx}{\textwidth}{@{}l *{3}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+Recipe & Red & Green & Blue \\
+\midrule
+Day Cloud Phase & $(13,\,280.65,\,219.65)$ & $(2,\,0,\,0.78)$ & $(5,\,0.01,\,0.59)$ \\
+Air Mass       & $(8{-}10,\,-26.2,\,0.6)$ & $(12{-}13,\,-43.2,\,6.7)$ & $(8,\,243.9,\,208.5)$ \\
+Dust           & $(15{-}13,\,-4,\,2)$ & $(13{-}11,\,0,\,15,\,\gamma{=}2.5)$ & $(13,\,261,\,289)$ \\
+Night Microphys.& $(15{-}13,\,-6.7,\,2.6)$ & $(13{-}7,\,-3.1,\,5.2)$ & $(13,\,243.55,\,292.65)$ \\
+Day Convection & $(8{-}10,\,-35,\,5)$ & $(7{-}13,\,-5,\,60)$ & $(5{-}2,\,-0.75,\,0.25)$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent
+The physical logic is legible in the numbers: the Air-Mass green
+$12{-}13$ ($9.6{-}10.3\,\si{\micro\meter}$) tracks total-column ozone, its blue an
+inverted $6.2\,\si{\micro\meter}$ water-vapour band so that dry descending
+stratospheric air glows red; the Dust green difference $13{-}11$ carries a
+$\gamma=2.5$ to lift the subtle silicate signal. Parallel recipe tables exist for AHI
+and SEVIRI with the appropriate native band tokens and EUMETSAT ranges.
+
+\section{The sandwich product}
+
+The ``sandwich'' modulates a gamma-stretched visible image by an infrared
+colour-table, so that cold convective tops are tinted while warm/clear scenes stay
+grey. With brightness temperature $T_c$ (\degC) and visible reflectance $v$,
+\begin{equation}
+  w=\operatorname{clip}\!\Bigl(\frac{-20-T_c}{15},\,0,\,1\Bigr),\qquad
+  \text{RGB}=v'\bigl[(1-w)+w\,\vv{C}_{\text{IR}}(T_c)\bigr],
+  \label{eq:sandwich}
+\end{equation}
+where $v'=\bigl(v/v_{95}\bigr)^{0.55}$ is normalized to the $95$th-percentile white
+point and $\vv{C}_{\text{IR}}$ is the house infrared colour map; the IR tint feathers
+in below $-20\,\degC$.
+
+\begin{prodbox}
+\textbf{Products.} The RGB composite codes (Day Cloud Phase, Air Mass, Dust, Night
+Microphysics, Day Convection, Fire, Sandwich) across GOES ABI, Himawari AHI, and
+Meteosat SEVIRI (\texttt{sat.py}); the multi-bird composite mosaics; and the SEVIRI
+raw radiance path. GeoColor true-colour is fetched pre-rendered from CIRA SLIDER and
+is not computed here.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{sat.py} recipe tables at 3988--4112; stretch and
+compose at 4115--4154. The SEVIRI Planck path guards already-kelvin arrays
+($\max\ge200$) and drops non-positive radiances. Reflective composites blend
+per-bird before applying the recipe.
+\end{implnote}

@@ -1,0 +1,109 @@
+\chapter{Environmental Shear and Intensity Estimation}
+\label{ch:shear_intensity}
+
+Two independent estimates of a storm's state feed the tropical suite: the
+environmental deep-layer shear that FBYT ingests, and the satellite/aircraft
+estimates of current intensity used for verification and situational awareness.
+This chapter documents both, plus the reconnaissance decoders behind the recon maps.
+
+\section{Deep-layer shear}
+\label{sec:deepshear}
+
+Tropical-cyclone shear is the vector difference between the $200$ and
+$850\,\si{\hecto\pascal}$ winds. In FBYT it is an annulus mean about the centre
+(inner radius zero, outer $270\,\si{\nmi}$); on the basin shear maps it is a smoothed
+grid field:
+\begin{equation}
+  \vv{S}=\vv{V}_{200}-\vv{V}_{850},\qquad
+  S=\lvert\vv{S}\rvert\times1.94384\ \si{\kt}.
+  \label{eq:deepshear}
+\end{equation}
+The upshear direction $\operatorname{atan2}(-S_v,-S_u)$---opposite the shear
+vector---identifies the quadrant into which dry environmental air is drawn, used by
+the dry-air ventilation brake of \S\ref{ch:fbyt}. A single favourability mapping,
+shared by the basin map, the storm close-up, and the per-storm trend, bins the
+magnitude:
+
+\begin{constbox}[Deep-layer shear favourability (\texttt{\_SHEAR\_BINS})]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+$S\ge27.5\ \si{\kt}$ & very unfavourable \\
+$20.0$--$27.5$ & unfavourable \\
+$12.5$--$20.0$ & neutral \\
+$7.5$--$12.5$ & favourable \\
+$<7.5$ & very favourable \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\section{The Dvorak intensity scale}
+
+Satellite intensity is expressed on the \citet{dvorak1975} Current Intensity (CI)
+number. FrostByte carries the standard CI-to-wind lookup, linearly interpolated,
+matching the CIMSS twin-axis ticks:
+
+\begin{constbox}[Dvorak CI $\leftrightarrow$ $V_{\max}$ (kt)]
+\centering\footnotesize
+\begin{tabular}{@{}l*{9}{c}@{}}
+\toprule
+CI & 2.0 & 3.0 & 4.0 & 4.5 & 5.0 & 6.0 & 7.0 & 7.5 & 8.0\\
+$V_{\max}$ & 30 & 45 & 65 & 77 & 90 & 115 & 140 & 155 & 170\\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\noindent
+The consensus panel overlays four University of Wisconsin--CIMSS estimators against
+best-track truth rather than fusing them algebraically: the Advanced Dvorak
+Technique (ADT, infrared), SATCON (a multi-platform consensus), and the deep-layer
+IR (DPRINT) and microwave (DMINT) estimators. DPRINT and DMINT carry
+$25$--$75\%$ envelopes; the best-track agency is chosen by basin (NHC, CPHC, or
+JTWC).
+
+\section{Reconnaissance decoding}
+
+\paragraph{High-density observations.} The HDOB decoder parses the NHOP
+fixed-format line---time, position, static pressure, geopotential height, a
+dual-purpose group, temperature, dewpoint, and wind---mapping the meteorological
+groups from the end of the token list so an absent group does not misalign the
+fields. Pressures are encoded in tenths of a hectopascal with the thousands digit
+dropped ($\texttt{7544}\to754.4$, $\texttt{0158}\to1015.8$).
+
+\paragraph{The 550-hPa flip.} The fifth group is interpreted according to
+flight-level static pressure: below $550\,\si{\hecto\pascal}$ (i.e.\ at lower
+altitude) it is an extrapolated surface pressure; above it, a $D$-value (geopotential
+height deviation) with the encoding
+\begin{equation}
+  D=\begin{cases} 5000-d, & d\ge5000\\ d, & d<5000\end{cases}\ \si{\meter},
+  \label{eq:dvalue}
+\end{equation}
+so values $\ge5000$ encode negative deviations.
+
+\paragraph{Flight-level to surface wind.} Observed flight-level winds are reduced to
+the $10\,\si{\meter}$ surface wind by the \citet{franklin2003} dropsonde ratios,
+linearly interpolated in static pressure:
+\begin{equation}
+  f_{\text{sfc}}=\operatorname{interp}\!\bigl(p;\,[700,850,925],\,[0.90,0.80,0.75]\bigr),
+  \label{eq:sfcred}
+\end{equation}
+valid for $650\le p\le1020\,\si{\hecto\pascal}$. The dropsonde decoder additionally
+handles the TEMP DROP code, with a ``phantom-level'' guard that decodes a mandatory
+or surface level's data before creating it, so an empty placeholder never becomes a
+spurious level, and reads the mean-boundary-layer, deep-layer-mean, and
+$150\,\si{\meter}$ mean winds from the remarks.
+
+\begin{prodbox}
+\textbf{Products.} The basin shear maps (\texttt{tropical\_shear\_atl/epac/wpac.py}),
+the storm-centred shear close-up (\texttt{tc\_shear\_closeup.py}), the shear-trend
+and intensity-consensus diagnostics (\texttt{tc\_diagnostics.py}), and the aircraft
+reconnaissance maps and dropsonde skew-Ts (\texttt{tc\_recon.py}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} The shear grid (\texttt{fetch\_gfs\_shear},
+\texttt{tropical\_shear\_atl.py}) is shared by the close-up, which fetches the full
+basin box and crops afterward. The consensus estimators are scraped from
+\texttt{tropic.ssec.wisc.edu}; the recon decoders follow the NHOP FCM-P12 and WMO
+TEMP DROP specifications and were validated against live NOAA flights.
+\end{implnote}

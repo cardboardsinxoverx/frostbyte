@@ -1,0 +1,243 @@
+\chapter{Moist Thermodynamic Foundations}
+\label{ch:thermo}
+
+Every convective diagnostic in FrostByte---the CAPE family, the lifted index, the
+composite severe parameters, the skew-$T$ soundings, and the cross-section
+stability fields---rests on a single self-contained thermodynamic core hand-coded
+in \texttt{weather\_maps.py}. Rather than call a library at run time, the analysis
+engine evaluates the classical \citet*{bolton1980} relations directly, so that the
+same parcel is lifted identically whether it feeds a national CAPE map or a single
+point sounding. This chapter derives that core; Chapter~\ref{ch:cape} builds the
+parcel integrals on top of it.
+
+\section{State variables and the equation of state}
+
+Moist air is treated as an ideal gas mixture. With dry-air gas constant
+$R_d=287.04\ \si{\joule\per\kg\per\kelvin}$ and $\varepsilon=R_d/R_v=0.622$, the
+water-vapour mixing ratio $r$ and vapour pressure $e$ are related to total
+pressure $p$ by
+\begin{equation}
+  r \;=\; \varepsilon\,\frac{e}{p-e},
+  \qquad
+  e \;=\; \frac{r\,p}{\varepsilon + r}.
+  \label{eq:mixratio}
+\end{equation}
+The engine clamps the denominator $p-e$ to a floor of \SI{1}{\pascal} to remain
+finite in saturated, low-pressure air. Both forms of \eqref{eq:mixratio} appear
+verbatim in \texttt{\_mix\_ratio} and \texttt{\_dewpoint\_from\_r\_K}.
+
+\section{Saturation vapour pressure}
+
+The saturation vapour pressure over liquid water is the anchor of the moist
+thermodynamics. FrostByte uses Bolton's fit \citep[eq.~10]{bolton1980}, accurate to
+better than \SI{0.3}{\percent} over $-35$ to $+35\,\degC$:
+
+\begin{modelbox}[Model — saturation vapour pressure (\texttt{\_svp\_pa})]
+\begin{equation}
+  e_s(T) \;=\; 611.2\;
+  \exp\!\left(\frac{17.67\,T_{\!c}}{T_{\!c}+243.5}\right)\ \si{\pascal},
+  \qquad T_{\!c}=T-273.15\,\degC .
+  \label{eq:svp}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The identical form (in hectopascals, $6.112\,\mathrm{hPa}$) reappears wherever a
+relative humidity must be converted to a moisture content---inside the moisture
+advection field, the tropospheric-ducting refractivity of
+\S\ref{sec:ducting}, and the cross-section RH reconstruction. It is worth noting
+which fit this is: the coefficients $17.67/243.5$ are Bolton's, \emph{not} the
+Tetens $17.27/237.3$ nor the Magnus--Alduchov values.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.86\textwidth, height=6.2cm,
+  domain=-40:40, samples=120,
+  xlabel={Temperature $T_{\!c}$ \; ($\degC$)},
+  ylabel={$e_s$ \; (hPa)},
+  xlabel style={font=\small}, ylabel style={font=\small},
+  tick label style={font=\footnotesize},
+  grid=both, grid style={frostrule!35, line width=0.3pt},
+  axis line style={frostslate}, every axis label/.style={frostslate},
+  clip=false, ymin=0, ymax=75,
+  ]
+  \addplot[frostblue, line width=1.6pt]
+    {6.112*exp(17.67*x/(x+243.5))};
+  \addplot[frostcyan, only marks, mark=*, mark size=1.4pt, samples=17]
+    {6.112*exp(17.67*x/(x+243.5))};
+  \node[frostslate, anchor=west, font=\small] at (axis cs:-38,58)
+    {$e_s=6.112\,e^{17.67 T_c/(T_c+243.5)}$};
+\end{axis}
+\end{tikzpicture}
+\caption{The Bolton (1980) saturation-vapour-pressure curve, Eq.~\eqref{eq:svp}.
+The near-exponential rise with temperature (a discretized Clausius--Clapeyron
+relation) is the physical origin of the strong temperature sensitivity of
+convective available potential energy.}
+\label{fig:svp}
+\end{figure}
+
+\section{Virtual temperature and buoyancy}
+
+Because water vapour is lighter than dry air, a moist parcel is buoyant relative to
+a dry parcel of the same temperature. FrostByte carries this through the
+\citet{doswell1994} virtual-temperature convention, using the specific-humidity
+form
+\begin{equation}
+  T_v \;=\; T\left(1 + 0.608\,q\right),
+  \qquad q=\frac{r}{1+r},
+  \label{eq:tv}
+\end{equation}
+evaluated inline for both the environment and the lifted parcel. Buoyancy is then
+computed from the \emph{virtual}-temperature difference, which for humid low-level
+parcels can add tens of \si{\joule\per\kg} to CAPE relative to the naive
+temperature difference (Chapter~\ref{ch:cape}).
+
+\section{Potential temperature}
+
+Dry-adiabatic vertical displacements conserve potential temperature. With the
+Poisson exponent $\kappa=R_d/c_p=0.2854$ and reference pressure
+$p_0=\SI{e5}{\pascal}$,
+\begin{equation}
+  \theta \;=\; T\left(\frac{p_0}{p}\right)^{\!\kappa}.
+  \label{eq:theta}
+\end{equation}
+The dry-adiabatic ascent of a parcel from $(\theta_0)$ therefore has temperature
+$T(p)=\theta_0\,(p/p_0)^{\kappa}$, the branch used below the lifting condensation
+level.
+
+\section{The lifting condensation level}
+
+The temperature at which an ascending unsaturated parcel first saturates is given
+by Bolton's empirical LCL relation \citep[eq.~15]{bolton1980}:
+
+\begin{modelbox}[Model — LCL temperature (\texttt{\_tlcl\_K})]
+\begin{equation}
+  T_{\mathrm{LCL}} \;=\;
+  \frac{1}{\dfrac{1}{T_d-56}+\dfrac{\ln(T/T_d)}{800}} \;+\; 56
+  \qquad(\si{\kelvin}).
+  \label{eq:tlcl}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The corresponding LCL pressure follows from dry-adiabatic conservation of $\theta$,
+$p_{\mathrm{LCL}}=p_0\,(T_{\mathrm{LCL}}/T_0)^{1/\kappa}$, and its height above the
+parcel origin from the dry-adiabatic lapse rate $g/c_p$:
+\begin{equation}
+  z_{\mathrm{LCL}} \;=\; z_0 + \max\!\bigl(T_0-T_{\mathrm{LCL}},\,0\bigr)\,
+  \frac{c_p}{g},
+  \qquad \frac{c_p}{g}\approx 102.55\ \si{\meter\per\kelvin}.
+  \label{eq:zlcl}
+\end{equation}
+The LCL height is the raw material of the low-level moisture terms in the
+significant-tornado parameter (\S\ref{sec:stp}).
+
+\section{Equivalent potential temperature}
+
+Above the LCL the parcel follows a pseudoadiabat, conserving equivalent potential
+temperature. FrostByte evaluates Bolton's most accurate closed form
+\citep[eq.~39]{bolton1980}, with the mixing ratio expressed in
+\si{\gram\per\kg} as $r_g=1000\,r$:
+
+\begin{modelbox}[Model — equivalent potential temperature (\texttt{\_theta\_e\_K})]
+\begin{align}
+  \theta_{DL} &\;=\; T\left(\frac{p_0}{p}\right)^{0.2854\,(1-2.8\times10^{-4} r_g)}, \\[2pt]
+  \theta_e &\;=\; \theta_{DL}\,
+  \exp\!\left[\left(\frac{3.376}{T_{\mathrm{LCL}}}-2.54\times10^{-3}\right)
+  r_g\bigl(1+8.1\times10^{-4} r_g\bigr)\right].
+  \label{eq:thetae}
+\end{align}
+\end{modelbox}
+
+\noindent
+The saturated variant sets $r=r_s(T,p)$ and $T_{\mathrm{LCL}}=T$. Because $\theta_e$
+is conserved along the moist adiabat, the entire pseudoadiabatic parcel path is
+recovered by \emph{inverting} \eqref{eq:thetae} at each level---the subject of
+\S\ref{sec:pseudo}. The most-unstable parcel used throughout the CAPE suite is the
+level of maximum $\theta_e$ in the lowest \SI{300}{\hecto\pascal}.
+
+\section{Dewpoint and relative humidity}
+
+Two inversions of the saturation relation are used. Inverting \eqref{eq:svp} for the
+temperature at which a given vapour pressure saturates gives the dewpoint
+\begin{equation}
+  T_d \;=\; \frac{243.5\,\Lambda}{17.67-\Lambda}+273.15,
+  \qquad \Lambda=\ln\!\frac{e}{611.2},
+  \label{eq:dewpoint}
+\end{equation}
+with $e=\tfrac{\mathrm{RH}}{100}e_s(T)$ (relative humidity clamped to $[0.5,100]\%$).
+An equivalent Magnus pairing is used where a two-metre RH is reconstructed from
+temperature and dewpoint,
+\begin{equation}
+  \mathrm{RH}=100\,\exp\!\bigl[\gamma(T_d)-\gamma(T)\bigr],
+  \qquad
+  \gamma(x)=\frac{17.67\,x}{243.5+x},
+  \label{eq:rhmagnus}
+\end{equation}
+the exact inverse of the dewpoint routine so that round-trips are lossless.
+
+\section{Pseudoadiabatic descent and the moist lapse rate}
+\label{sec:pseudo}
+
+Lifting a parcel only requires inverting $\theta_e$; \emph{descending} a saturated
+parcel---needed for downdraft CAPE (\S\ref{sec:dcape})---is more delicate. A Newton
+iteration on \eqref{eq:thetae},
+\begin{equation}
+  T_{n+1}=T_n-\frac{\theta_e(T_n)-\theta_e^{\text{target}}}
+  {\bigl[\theta_e(T_n+\tfrac12)-\theta_e(T_n-\tfrac12)\bigr]},
+  \label{eq:newton}
+\end{equation}
+converges to $<0.05\,\si{\kelvin}$ in six passes for ascent. For a deep warm-moist
+\emph{descent}, however, the Bolton inversion drifts about \SI{1}{\kelvin} too warm
+over \SI{400}{\hecto\pascal}, which biases DCAPE low by roughly a fifth. FrostByte
+therefore integrates the exact pseudoadiabatic lapse-rate ODE instead:
+
+\begin{modelbox}[Model — pseudoadiabatic lapse rate (\texttt{\_moist\_lapse\_dTdp})]
+\begin{equation}
+  \dd{T}{p} \;=\;
+  \frac{R_d T + L_v(T)\,r_s}
+       {\left(c_p + \dfrac{L_v(T)^2\, r_s\,\varepsilon}{R_d T^{2}}\right) p},
+  \qquad L_v(T)=2.501\times10^{6}-2370\,T_{\!c}.
+  \label{eq:moistlapse}
+\end{equation}
+\end{modelbox}
+
+\noindent
+This ODE is advanced with a midpoint (RK2) step, using the temperature-dependent
+latent heat rather than a constant. The distinction matters only for the
+downdraft branch; the ascent branch still uses the fast $\theta_e$ inversion.
+
+\begin{constbox}[Constants — thermodynamic core]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+$R_d=287.04$ & $c_p=1005.7$ & $\varepsilon=0.622$ & $\kappa=0.2854$\\
+$e_{s0}=611.2\,\si{\pascal}$ & $17.67$ & $243.5$ & (Bolton eq.~10)\\
+LCL: $56$, $800$ & \multicolumn{3}{l}{(Bolton eq.~15)}\\
+$\theta_e$: $3.376$ & $2.54\times10^{-3}$ & $8.1\times10^{-4}$ & $2.8\times10^{-4}$ (eq.~39)\\
+$L_v$: $2.501\times10^{6}$ & $2370$ & $c_p/g=102.55\,\si{\meter\per\kelvin}$ & \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products built on this core.} The CAPE family (\texttt{sbcape},
+\texttt{mlcape}, \texttt{mucape}, \texttt{ncape}, \texttt{dcape}, \texttt{cape3}),
+the lifted index, all composite parameters (\texttt{scp}, \texttt{sigtor},
+\texttt{sigtorf}), the effective-inflow layer, moisture advection, and the
+tropospheric-ducting refractivity all evaluate
+Eqs.~\eqref{eq:svp}--\eqref{eq:moistlapse}. The point-sounding tool
+(\texttt{skewt.py}) instead delegates the identical physics to \textsc{MetPy}.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} The core lives in \texttt{weather\_maps.py} lines
+6006--6085; \texttt{forecast\_maps.py} imports it wholesale. \texttt{skewt.py}
+calls \texttt{metpy.calc} equivalents (\texttt{lcl}, \texttt{equivalent\_potential\_}%
+\texttt{temperature}, \texttt{parcel\_profile}) so a single sounding matches MetPy
+to within test tolerance, while the gridded engine keeps the vectorized Bolton
+forms for speed. The pseudoadiabat inversion drift is documented in-source as the
+``Bolton-inversion trap'' and is bypassed only for the DCAPE descent.
+\end{implnote}

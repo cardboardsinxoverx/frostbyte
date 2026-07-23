@@ -1,0 +1,66 @@
+%----------------------------------------------------------------------
+%  Title page — full-bleed TikZ, FrostByte ice/navy motif
+%----------------------------------------------------------------------
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{tikzpicture}[remember picture, overlay]
+  % ---- background gradient ----
+  \fill[frostnavy] (current page.south west) rectangle (current page.north east);
+  \shade[top color=frostnavy, bottom color=frostdeep]
+    (current page.south west) rectangle (current page.north east);
+
+  % ---- faint isobaric contour motif ----
+  \begin{scope}
+    \clip (current page.south west) rectangle (current page.north east);
+    \foreach \k in {-6,-5,...,10}{
+      \draw[frostcyan!22, line width=0.5pt]
+        ($(current page.center)+(-11,\k)$)
+        \foreach \x in {-11,-10.5,...,11}{
+          -- ($(current page.center)+(\x, {\k+0.9*sin(0.5*\x r)+0.35*sin(1.7*\x r+\k)})$)
+        };
+    }
+  \end{scope}
+
+  % ---- 6-fold ice crystal emblem (top) ----
+  \begin{scope}[shift={($(current page.north)+(0,-3.4)$)}, scale=0.95]
+    \foreach \a in {0,60,...,300}{
+      \begin{scope}[rotate=\a]
+        \draw[frostice, line width=1.1pt] (0,0) -- (0,2.1);
+        \draw[frostcyan, line width=0.9pt] (0,1.35) -- ++(28:0.6);
+        \draw[frostcyan, line width=0.9pt] (0,1.35) -- ++(-28:0.6);
+        \draw[frostice, line width=0.8pt] (0,1.75) -- ++(30:0.45);
+        \draw[frostice, line width=0.8pt] (0,1.75) -- ++(-30:0.45);
+      \end{scope}
+    }
+    \fill[frostcyan] (0,0) circle (3.2pt);
+    \fill[frostice] (0,0) circle (1.4pt);
+  \end{scope}
+
+  % ---- title block ----
+  \node[anchor=center] at ($(current page.center)+(0,2.2)$)
+    {\sffamily\bfseries\color{white}\fontsize{58}{58}\selectfont FrostByte};
+  \node[anchor=center] at ($(current page.center)+(0,1.15)$)
+    {\sffamily\color{frostcyan}\Large\scshape Meteorological Product Suite};
+
+  \draw[frostcyan, line width=1.4pt]
+    ($(current page.center)+(-6.2,0.55)$) -- ($(current page.center)+(6.2,0.55)$);
+
+  \node[anchor=center, text width=13cm, align=center] at ($(current page.center)+(0,-0.65)$)
+    {\sffamily\color{frostice}\LARGE Mathematical \& Physical Foundations};
+  \node[anchor=center, text width=14cm, align=center] at ($(current page.center)+(0,-1.7)$)
+    {\itshape\color{frostice!85}\large A rigorous derivation of the governing equations,
+     numerical methods, and physical parameterizations underlying every analysis,
+     forecast, and remote-sensing product.};
+
+  \draw[frostcyan!60, line width=0.8pt]
+    ($(current page.center)+(-4.0,-2.6)$) -- ($(current page.center)+(4.0,-2.6)$);
+
+  % ---- footer meta ----
+  \node[anchor=center] at ($(current page.south)+(0,2.5)$)
+    {\sffamily\color{frostice}\large Technical Reference};
+  \node[anchor=center] at ($(current page.south)+(0,1.85)$)
+    {\sffamily\color{frostrule}\normalsize Volume I \; $\cdot$ \; Edition 2026};
+  \node[anchor=center] at ($(current page.south)+(0,1.15)$)
+    {\sffamily\color{frostrule}\footnotesize Prepared for the FrostByte project \; $\cdot$ \; cardboardbox};
+\end{tikzpicture}
+\end{titlepage}

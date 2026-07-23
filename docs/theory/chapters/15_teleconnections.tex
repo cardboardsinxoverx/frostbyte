@@ -1,0 +1,109 @@
+\chapter{Teleconnection Indices and Anomalies}
+\label{ch:teleconnections}
+
+The climate products track the large-scale modes---the Madden--Julian Oscillation,
+El Ni\~no/Southern Oscillation, and the Northern-Hemisphere teleconnections---and
+render departures of the current forecast from climatology. Most index \emph{values}
+are ingested from operational providers; FrostByte computes the phase-space geometry,
+the event classification, and the anomaly differences.
+
+\section{The Madden--Julian Oscillation}
+
+The MJO is represented in the two-dimensional Real-time Multivariate MJO (RMM)
+phase space of \citet{wheeler2004}. FrostByte ingests the OLR-based MJO index (OMI)
+principal components and maps them to RMM coordinates,
+$\mathrm{RMM1}=\mathrm{PC2}$ and $\mathrm{RMM2}=-\mathrm{PC1}$
+\citep{kiladis2014}. The amplitude and Wheeler--Hendon phase are then
+
+\begin{modelbox}[Model — MJO amplitude and phase (\texttt{\_mjo\_phase})]
+\begin{align}
+  A&=\sqrt{\mathrm{RMM1}^{2}+\mathrm{RMM2}^{2}}, &
+  \Theta&=\operatorname{atan2}(\mathrm{RMM2},\mathrm{RMM1})\bmod360\degree, \\
+  \text{phase}&=\Bigl(\big\lfloor\Theta/45\big\rfloor+4\Bigr)\bmod8\;+\;1\ \in\{1,\dots,8\}.
+  \label{eq:mjo}
+\end{align}
+\end{modelbox}
+
+\noindent
+Each $45\degree$ octant is one phase, geographically anchored (phases 2--3 Indian
+Ocean, 4--5 Maritime Continent, 6--7 West Pacific, 8--1 Western Hemisphere/Africa);
+the unit circle $A=1$ separates an active MJO ($A\ge1$, with $A\ge1.5$ ``strong'')
+from an incoherent one (Figure~\ref{fig:mjo}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.72]
+  \draw[frostrule!50] (-3.4,0)--(3.4,0);
+  \draw[frostrule!50] (0,-3.4)--(0,3.4);
+  \draw[frostblue,line width=1pt] (0,0) circle (1);
+  \draw[frostrule,dashed] (0,0) circle (3);
+  % diagonal octant separators
+  \foreach \a in {45,135,225,315}{\draw[frostrule!50] (\a:1)--(\a:3.4);}
+  % phase numbers at octant centres
+  \foreach \p/\ang in {1/202.5,2/247.5,3/292.5,4/337.5,5/22.5,6/67.5,7/112.5,8/157.5}{
+     \node[frostblue,font=\footnotesize\bfseries] at (\ang:2.15){\p};}
+  % region labels
+  \node[font=\scriptsize,frostslate] at (0,-3.05){Indian Ocean};
+  \node[font=\scriptsize,frostslate,rotate=90] at (3.05,0){Maritime Cont.};
+  \node[font=\scriptsize,frostslate] at (0,3.1){Western Pacific};
+  \node[font=\scriptsize,frostslate,rotate=90] at (-3.05,0){W.Hem/Africa};
+  \node[font=\scriptsize,frostslate] at (0.0,0.0){\,};
+  \node[font=\scriptsize,frostblue] at (0.62,0.5){$A{=}1$};
+  % a sample trajectory
+  \draw[frostgold!85!black,line width=1.4pt,-{Latex[length=2mm]}]
+     (150:1.4) .. controls (110:1.9) and (70:2.2) .. (40:2.6);
+  \fill[frostgold!85!black] (40:2.6) circle (2pt);
+  % axis labels
+  \node[font=\scriptsize,frostslate,anchor=west] at (3.1,-0.35){RMM1};
+  \node[font=\scriptsize,frostslate,anchor=south] at (0.35,3.15){RMM2};
+\end{tikzpicture}
+\caption{The Wheeler--Hendon RMM phase space, Eq.~\eqref{eq:mjo}. Amplitude is the
+radius, phase the octant; a trajectory outside the unit circle ($A>1$) marks a
+coherent, propagating MJO. Axes are $\mathrm{RMM1}=\mathrm{PC2}$,
+$\mathrm{RMM2}=-\mathrm{PC1}$ of the OMI index.}
+\label{fig:mjo}
+\end{figure}
+
+\section{El Ni\~no/Southern Oscillation}
+
+ENSO state is taken from the Oceanic Ni\~no Index (ONI), the three-month running mean
+of the Ni\~no-3.4 sea-surface-temperature anomaly relative to a $1991$--$2020$
+climatology. FrostByte ingests the running-mean value and classifies events by the
+canonical thresholds:
+\begin{equation}
+  \text{ONI}\ge+0.5\,\degC\Rightarrow\text{El Ni\~no},\qquad
+  \text{ONI}\le-0.5\,\degC\Rightarrow\text{La Ni\~na}.
+  \label{eq:oni}
+\end{equation}
+The monthly Ni\~no-3.4 anomaly is plotted alongside, coloured by the same $\pm0.5$
+cutoffs.
+
+\section{Teleconnections and anomalies}
+
+The Arctic Oscillation, North Atlantic Oscillation, and Pacific/North-American
+pattern are ingested as CPC monthly standardized indices and plotted as signed bars;
+no empirical-orthogonal-function computation is done in-repo.
+
+The anomaly maps show the raw departure of the current GFS analysis from the NCEP
+$1991$--$2020$ daily long-term mean, interpolated to the GFS grid and unit-matched:
+\begin{equation}
+  \text{anomaly}=\text{GFS}(f000)-\text{LTM}(\text{day-of-year}),
+  \label{eq:anom}
+\end{equation}
+for $z_{500}$ ($\pm300\,\si{\meter}$), MSLP ($\pm32\,\si{\hecto\pascal}$), and $2$-m
+temperature ($\pm20\,\degC$), on a symmetric diverging scale centred at zero. It is a
+departure, not a standardized $z$-score.
+
+\begin{prodbox}
+\textbf{Products.} The MJO phase diagram, ENSO/ONI time series, and NAO/AO/PNA bars
+(\texttt{climate\_indices.py}); the $z_{500}$/MSLP/$T_{2\text{m}}$ anomaly maps
+(\texttt{anomaly\_maps.py}) in the Climate sub-page.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{climate\_indices.py} ingests OMI, ONI, Ni\~no-3.4,
+and CPC teleconnection ASCII; only the amplitude/phase geometry and the $\pm0.5$
+classification are computed. The anomaly difference (\texttt{anomaly\_maps.py} 213)
+converts units before differencing (Pa$\to$hPa, K$\to$\degC) and prints the
+climatology caveat on the map.
+\end{implnote}

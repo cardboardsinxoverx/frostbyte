@@ -1,0 +1,51 @@
+%----------------------------------------------------------------------
+%  Notation & physical constants
+%----------------------------------------------------------------------
+\chapter*{Notation and Physical Constants}
+\addcontentsline{toc}{chapter}{Notation and Physical Constants}
+\markboth{Notation and Physical Constants}{Notation and Physical Constants}
+
+\noindent
+Symbols follow standard atmospheric-science usage. The table below lists the
+recurring quantities and the exact constants hard-coded in the FrostByte
+sources; chapter-specific notation is introduced where it first appears.
+
+\vspace{8pt}
+{\renewcommand{\arraystretch}{1.28}
+\noindent\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Symbol} & \textbf{Value / units} & \textbf{Meaning} \\
+\midrule
+$g$        & $9.80665\ \si{\meter\per\second\squared}$ & gravitational acceleration \\
+$a$        & $6.371\times10^{6}\ \si{\meter}$ & mean Earth radius \\
+$\Omega$   & $7.292\times10^{-5}\ \si{\per\second}$ & Earth rotation rate \\
+$R_d$      & $287.04\ \si{\joule\per\kg\per\kelvin}$ & specific gas constant, dry air \\
+$c_{p}$    & $1005.7\ \si{\joule\per\kg\per\kelvin}$ & specific heat of dry air, const.\ $p$ \\
+$\varepsilon$ & $0.622$ & ratio $R_d/R_v$ \\
+$\kappa$   & $R_d/c_p = 0.2854$ & Poisson (dry-adiabatic) exponent \\
+$L_v(T)$   & $2.501\times10^{6}-2370\,T_{\!c}\ \si{\joule\per\kg}$ & latent heat of vaporization \\
+$\Gamma$   & $6.5\times10^{-3}\ \si{\kelvin\per\meter}$ & standard tropospheric lapse rate \\
+\midrule
+$p$        & \si{\pascal} & pressure \\
+$T,\ T_{\!c}$ & \si{\kelvin},\ $\degC$ & absolute / Celsius temperature \\
+$T_d$      & \si{\kelvin} & dewpoint temperature \\
+$T_v$      & \si{\kelvin} & virtual temperature \\
+$\theta,\ \theta_e$ & \si{\kelvin} & potential / equivalent potential temperature \\
+$r,\ r_s$  & \si{\kg\per\kg} & mixing ratio / saturation mixing ratio \\
+$e,\ e_s$  & \si{\pascal} & vapor pressure / saturation vapor pressure \\
+$z$        & \si{\meter} & geopotential height \\
+$\vv{V}=(u,v)$ & \si{\meter\per\second} & horizontal wind \\
+$f=2\Omega\sin\phi$ & \si{\per\second} & Coriolis parameter \\
+$\phi,\ \lambda$ & deg & latitude, longitude \\
+$\delta$   & deg & solar declination \\
+$H$        & deg / \si{\meter} & hour angle / satellite geocentric radius \\
+\bottomrule
+\end{tabularx}}
+
+\vspace{10pt}
+\noindent
+A boxed \textbf{Model} states the governing equation set of a product exactly as
+implemented; a \textbf{Constants} box lists the literal numeric parameters; a
+navy \textbf{Products} strip names the modules that consume the result; a light
+\textbf{Implementation} note records library delegations and numerical caveats.
+\cleardoublepage

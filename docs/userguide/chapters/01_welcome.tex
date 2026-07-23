@@ -1,0 +1,67 @@
+\chapter{Welcome}
+\label{ch:welcome}
+
+FrostByte is a desktop weather-visualization studio. It pulls live data straight from
+the operational providers---global and regional forecast models, geostationary and
+polar satellites, radar mosaics, surface and upper-air observations, ocean and space
+data---and renders it into clean, labelled, publication-quality maps and charts on
+your own machine. Nothing is pre-baked on a server: every image is drawn fresh from
+the latest data when you press \uikey{Generate}.
+
+\section{What you can make}
+
+The catalogue is broad. In one window you can produce:
+
+\begin{itemize}
+\item \textbf{Analysis and forecast maps} --- surface and upper-air fields, severe-weather
+      parameters, precipitation, and outlooks, for regions from CONUS to the poles;
+\item \textbf{Satellite and radar} --- multispectral GOES/Himawari/Meteosat imagery and
+      self-rendered MRMS reflectivity and precipitation;
+\item \textbf{Tropical cyclone tools} --- forecast cones, wind shear, ocean heat,
+      intensity guidance, aircraft-reconnaissance decodes, and storm-surge footprints;
+\item \textbf{Soundings and cross-sections} --- skew-$T$ diagrams, vertical cross-sections,
+      and aviation turbulence/icing;
+\item \textbf{Point charts} --- meteograms, GEFS ensemble plumes, and wind roses;
+\item \textbf{Climate, hydrology, snow, polar, space weather, and radio propagation.}
+\end{itemize}
+
+\shot[0.62]{state_ga.png}{A finished product---a Georgia mesonet surface analysis. Every
+map carries a titled header, legend, and the FrostByte emblem, ready to share.}{fig:sample}
+
+\section{Installing}
+
+If FrostByte is already running, skip ahead. Otherwise, the one-click installers and
+step-by-step setup for Windows and Linux live in the companion \emph{FrostByte Install
+Guide}. In short: run the installer, launch the app, and---optionally---add your data
+credentials under \menu{Settings} (Chapter~\ref{ch:settings}) to unlock the imagery and
+AI-briefing features that need them.
+
+\section{The shape of the app}
+
+The whole interface is six tabs across the top, plus a \menu{Jobs} bar that stays
+visible underneath them. You will spend almost all your time in the first three tabs;
+the last three are for viewing, one-off lookups, and configuration.
+
+\begin{findbox}
+\textbf{The six tabs.}\\[3pt]
+\begin{tabularx}{\linewidth}{@{}l>{\color{frostice}}X@{}}
+\menu{State Maps}      & \color{frostice}State-level surface, NDFD forecast, and SPC/WWA specialty maps.\\
+\menu{Regional Maps}   & \color{frostice}The core: analysis \& regional maps, forecast models, satellite, and radar.\\
+\menu{Specialty Plots} & \color{frostice}Tropical, aviation, meteograms, wind rose, polar, space \& astro, climate, hydrology, snow.\\
+\menu{Preview}         & \color{frostice}Where finished results appear---page through them, animate, and export.\\
+\menu{Utilities}       & \color{frostice}Quick text lookups: METAR, TAF, AIRMET/SIGMET, alerts, forecasts, times, unit convert.\\
+\menu{Settings}        & \color{frostice}Data credentials and the AI-briefing key.\\
+\end{tabularx}
+\end{findbox}
+
+\noindent
+The rhythm is always the same: choose a product, set a couple of options, press
+\uikey{Generate}, and read the result in \menu{Preview}. The next chapter walks that
+loop in detail; after that, each chapter takes one product family in turn.
+
+\begin{tipbox}
+\textbf{You don't have to read this cover to cover.} Skim Chapter~\ref{ch:interface}
+once so the controls make sense, then jump to whichever product you need. Every product
+section opens with a \textcolor{frostdeep}{\textbf{navy ``find it'' strip}} telling you
+exactly which tab and card it lives on.
+\end{tipbox}

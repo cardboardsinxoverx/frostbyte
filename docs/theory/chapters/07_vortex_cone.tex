@@ -1,0 +1,154 @@
+\chapter{Vortex Structure and the Forecast Cone}
+\label{ch:vortex}
+
+When an official forecast omits the outer wind field---routine beyond
+\SI{72}{\hour}---FrostByte reconstructs it from a parametric vortex, then wraps the
+track in a probabilistic cone and an asymmetric danger swath. This chapter covers
+the \citet{holland1980} profile, the quadrant wind radii, the cone geometry, and
+the surge footprint.
+
+\section{The Holland vortex}
+
+Holland's model represents the axisymmetric surface wind by a single shape
+parameter $B$. With air density $\rho=1.15\ \si{\kg\per\meter\cubed}$, environmental
+pressure $p_n=1010\ \si{\hecto\pascal}$, central-pressure deficit $\Delta p$, and
+radius of maximum wind $r_m$,
+
+\begin{modelbox}[Model — Holland wind profile (\texttt{estimate\_wind\_radii})]
+\begin{align}
+  B &= \operatorname{clip}\!\Bigl(\frac{V_{\max}^{2}\,\rho\,e}{\Delta p},\;0.8,\;2.5\Bigr),\\[2pt]
+  \dd{p}{r} &= \Delta p\,\frac{B}{r}\Bigl(\frac{r_m}{r}\Bigr)^{\!B}
+     \exp\!\Bigl[-\Bigl(\frac{r_m}{r}\Bigr)^{\!B}\Bigr],\\[2pt]
+  V_{\text{sym}}(r) &= -\frac{fr}{2}+\sqrt{\frac{r}{\rho}\dd{p}{r}+\Bigl(\frac{fr}{2}\Bigr)^{2}},
+  \label{eq:holland}
+\end{align}
+\end{modelbox}
+
+\noindent
+where $f=2\Omega\sin\lvert\phi\rvert$. The profile \eqref{eq:holland} is the
+gradient-wind solution of the radial momentum balance: the pressure gradient peaks
+near $r_m$ and the $\sqrt{\cdot}$ recovers the cyclostrophic-plus-Coriolis wind. The
+radius of maximum wind itself is set by a Willoughby/Vickery-style regression
+\citep{vickery2008} in the pressure deficit (mb) and latitude,
+\begin{equation}
+  r_m=\exp\!\bigl(2.635-5.086\times10^{-5}\,\Delta p^{2}+3.949\times10^{-2}\,\lvert\phi\rvert\bigr)
+  \ \si{\kilo\meter},
+  \label{eq:rmw}
+\end{equation}
+clipped to $5$--$200\,\si{\nmi}$.
+
+\section{Quadrant wind radii}
+
+A moving storm is asymmetric: the forward motion adds to the wind on the
+right-of-track side. FrostByte projects the storm's translation onto each compass
+azimuth and lowers the wind threshold accordingly before solving for the radius:
+\begin{equation}
+  V_{\text{th}}^{\text{eff}}(\psi)=V_{\text{th}}-c\,\sin(\psi-\psi_c),
+  \qquad
+  V_{\text{sym}}(r)=V_{\text{th}}^{\text{eff}},
+  \label{eq:quadasym}
+\end{equation}
+where $c$ and $\psi_c$ are the motion speed and heading. The equation is root-solved
+for $r$ at each of the four quadrant azimuths $\{45,135,225,315\}\degree$ (NE, SE,
+SW, NW) and for each threshold $V_{\text{th}}\in\{34,50,64\}\,\si{\kt}$, giving the
+quadrant radii of Figure~\ref{fig:windradii}. A threshold exceeding the storm's own
+peak wind returns a null radius.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  \foreach \r/\c/\lab in {2.4/frostcyan/34\,kt, 1.5/frostblue/50\,kt, 0.85/frostgold!80!black/64\,kt}{}
+  % 34 kt (largest) asymmetric quadrants
+  \def\NE{2.7} \def\SE{2.3} \def\SW{1.5} \def\NW{1.9}
+  \fill[frostcyan!25]  (0,0) -- (\NE,0) arc (0:90:{\NE} and {\NW}) -- (0,\NW);
+  % Simpler: draw four quadrant wedges with different radii
+  \foreach \q/\rad/\a/\b in {NE/2.7/0/90, NW/1.9/90/180, SW/1.5/180/270, SE/2.3/270/360}{
+     \fill[frostcyan!22] (0,0) -- (\a:\rad) arc (\a:\b:\rad) -- cycle;
+  }
+  \foreach \q/\rad/\a/\b in {NE/1.7/0/90, NW/1.15/90/180, SW/0.9/180/270, SE/1.4/270/360}{
+     \fill[frostblue!30] (0,0) -- (\a:\rad) arc (\a:\b:\rad) -- cycle;
+  }
+  \foreach \q/\rad/\a/\b in {NE/0.9/0/90, NW/0.6/90/180, SW/0.5/180/270, SE/0.75/270/360}{
+     \fill[frostgold!45] (0,0) -- (\a:\rad) arc (\a:\b:\rad) -- cycle;
+  }
+  % axes and labels
+  \draw[frostslate,line width=0.4pt,-{Latex[length=1.6mm]}] (0,0)--(3.2,0) node[right,font=\footnotesize]{E};
+  \draw[frostslate,line width=0.4pt,-{Latex[length=1.6mm]}] (0,0)--(0,3.0) node[above,font=\footnotesize]{N};
+  \draw[frostslate,line width=0.4pt] (0,0)--(-2.2,0);
+  \draw[frostslate,line width=0.4pt] (0,0)--(0,-2.6);
+  % motion arrow (toward NW, storm moving)
+  \draw[-{Latex[length=2.6mm]},frostrule!50!frostslate,line width=1.4pt,dashed] (0,0)--(140:1.6)
+     node[above left,font=\footnotesize]{motion $c$};
+  \node[font=\footnotesize,frostcyan!60!black] at (2.15,2.15){34};
+  \node[font=\footnotesize,frostblue] at (1.2,1.2){50};
+  \node[font=\footnotesize,frostgold!45!black] at (0.55,0.55){64};
+  \fill[black] (0,0) circle (1.2pt);
+\end{tikzpicture}
+\caption{Quadrant wind-radii ``pac-man'' for the $34$/$50$/$64\,\si{\kt}$ wind
+fields. Each quadrant radius is solved independently from
+Eq.~\eqref{eq:quadasym}; forward motion enlarges the right-of-track (here,
+right-of-NW) quadrants.}
+\label{fig:windradii}
+\end{figure}
+
+\section{The forecast cone}
+
+The track-forecast cone is the swept union of uncertainty circles whose radii are
+the National Hurricane Center's official two-thirds-probability track errors,
+interpolated in forecast hour $\tau$:
+\begin{equation}
+  R(\tau)\in\{25,39,49,62,77,95,134,200,266,332\}\ \si{\nmi},
+  \label{eq:conerad}
+\end{equation}
+at $\tau=\{12,24,36,48,60,72,96,120,144,168\}\,\si{\hour}$ respectively.
+Consecutive circles are joined by their convex-hull ``capsules'' and dissolved into
+a single polygon; a longitude scaling $1/\cos\phi$ keeps the circles round on the
+map projection.
+
+\section{The asymmetric danger swath}
+
+Distinct from the track cone, the danger swath outlines where damaging
+$34\,\si{\kt}$ winds may reach. At each forecast point the per-quadrant
+$34\,\si{\kt}$ radii are interpolated smoothly around the compass and padded
+\emph{isotropically} by the position uncertainty:
+\begin{equation}
+  r_{\text{swath}}(\psi)=r_{34}(\psi)+15\,\si{\nmi}+1.65\,R_{\text{err}}(\tau),
+  \label{eq:swath}
+\end{equation}
+so the swath is a wind footprint, not a circle of the maximum radius.
+
+\section{Storm surge}
+
+The surge product does not model water heights; it renders the NHC Peak Storm Surge
+inundation raster---water depth in feet above ground---as filled contours at
+$\{0,3,6,9,12,18\}\,\si{\feet}$ (with a finite $100\,\si{\feet}$ ceiling bin). The
+map auto-frames on the significant-inundation footprint. Very large rasters are
+decimated on read to a maximum dimension to stay within memory.
+
+\begin{constbox}[Constants — vortex and cone]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+$\rho=1.15\ \si{\kg\per\meter\cubed}$ & $p_n=1010\ \si{\hecto\pascal}$ \\
+$B\in[0.8,2.5]$ & $r_m\in[5,200]\ \si{\nmi}$ \\
+Quadrant azimuths & $45/135/225/315\degree$ (NE/SE/SW/NW) \\
+Swath buffer & $15\ \si{\nmi}+1.65\,R_{\text{err}}$ \\
+Surge bins & $0,3,6,9,12,18\ \si{\feet}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The Atlantic/East-Pacific/West-Pacific cone maps
+(\texttt{tropical\_atl.py} and basin siblings), the $34\,\si{\kt}$ danger swath, the
+synthesized wind-radii beyond \SI{72}{\hour}, and the storm-surge overlay
+(\texttt{tc\_surge.py}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{estimate\_wind\_radii} (\texttt{tropical\_atl.py}
+2003) root-solves \eqref{eq:quadasym} with \texttt{scipy.optimize.brentq} over
+$[1.01\,r_m,\,2000\,\si{\kilo\meter}]$; the cone polygon uses \textsc{Shapely}
+unions. Official quadrant radii are used verbatim when published and only
+synthesized to fill gaps.
+\end{implnote}

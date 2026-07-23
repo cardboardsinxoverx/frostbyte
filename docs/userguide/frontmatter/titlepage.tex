@@ -1,0 +1,45 @@
+%----------------------------------------------------------------------
+%  User-guide title page — logo emblem on the ice/navy motif
+%----------------------------------------------------------------------
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{tikzpicture}[remember picture, overlay]
+  \shade[top color=frostnavy, bottom color=frostdeep]
+    (current page.south west) rectangle (current page.north east);
+
+  % faint isobar motif
+  \begin{scope}
+    \clip (current page.south west) rectangle (current page.north east);
+    \foreach \k in {-6,-5,...,10}{
+      \draw[frostcyan!20, line width=0.5pt]
+        ($(current page.center)+(-11,\k)$)
+        \foreach \x in {-11,-10.5,...,11}{
+          -- ($(current page.center)+(\x, {\k+0.85*sin(0.5*\x r)+0.3*sin(1.7*\x r+\k)})$)};
+    }
+  \end{scope}
+
+  % logo emblem
+  \node[anchor=center] at ($(current page.north)+(0,-4.6)$)
+    {\includegraphics[width=4.6cm]{img/logo.png}};
+
+  % title
+  \node[anchor=center] at ($(current page.center)+(0,2.4)$)
+    {\sffamily\bfseries\color{white}\fontsize{52}{52}\selectfont FrostByte};
+  \node[anchor=center] at ($(current page.center)+(0,1.4)$)
+    {\sffamily\color{frostcyan}\Large\scshape User Guide};
+  \draw[frostcyan, line width=1.3pt]
+    ($(current page.center)+(-5.6,0.85)$) -- ($(current page.center)+(5.6,0.85)$);
+  \node[anchor=center, text width=13cm, align=center] at ($(current page.center)+(0,-0.1)$)
+    {\itshape\color{frostice!90}\large Finding your way around the interface, and a
+     walkthrough of every product---from your first map to storm-surge footprints,
+     ensemble plumes, and the aurora oval.};
+
+  % footer
+  \node[anchor=center] at ($(current page.south)+(0,2.4)$)
+    {\sffamily\color{frostice}\large Getting Started \& Product Reference};
+  \node[anchor=center] at ($(current page.south)+(0,1.75)$)
+    {\sffamily\color{frostrule}\normalsize Version 1.1 \; $\cdot$ \; Edition 2026};
+  \node[anchor=center] at ($(current page.south)+(0,1.1)$)
+    {\sffamily\color{frostrule}\footnotesize FrostByte project \; $\cdot$ \; cardboardbox};
+\end{tikzpicture}
+\end{titlepage}

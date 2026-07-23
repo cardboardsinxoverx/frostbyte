@@ -1,0 +1,54 @@
+%----------------------------------------------------------------------
+%  Colophon / abstract
+%----------------------------------------------------------------------
+\thispagestyle{empty}
+\vspace*{\fill}
+\begin{center}
+{\sffamily\bfseries\color{frostdeep}\Large About This Document}\\[2pt]
+{\color{frostcyan}\rule{0.5\textwidth}{1pt}}
+\end{center}
+\vspace{6pt}
+
+\noindent
+This reference documents the mathematical and physical basis of the FrostByte
+meteorological product suite. Every governing equation, numerical scheme, and
+empirical parameterization presented here is transcribed \emph{directly from the
+production source code}: the constants, thresholds, and functional forms below
+are those actually evaluated at run time, not idealized textbook analogues.
+Where a quantity is delegated to an external library (\textsc{MetPy},
+\textsc{SciPy}, \textsc{PyEphem}, \textsc{pyproj}) or ingested pre-computed from
+an operational data provider, this is stated explicitly so the reader can trace
+each number to its origin.
+
+\vspace{10pt}
+\noindent
+The material is organized by \emph{scientific domain} rather than by source file.
+A single derivation—say, the virtual-temperature parcel buoyancy integral—often
+underlies a dozen distinct products; presenting the physics once, then naming the
+products that consume it, keeps the treatment rigorous without repetition. Each
+chapter closes by cross-referencing the specific modules that implement it.
+
+\vspace{16pt}
+\begin{center}
+\begin{tcolorbox}[enhanced, width=0.86\textwidth, colback=frostmist,
+  colframe=frostblue, arc=3pt, boxrule=0.8pt, left=12pt,right=12pt,top=10pt,bottom=10pt]
+\small
+\setlength{\parindent}{0pt}
+{\sffamily\bfseries\color{frostdeep}Conventions.}\\[3pt]
+Pressure $p$ in \si{\pascal} unless noted; temperature $T$ in \si{\kelvin};
+mixing ratio $r$ in \si{\kg\per\kg} (or \si{\gram\per\kg} where flagged);
+wind in \si{\meter\per\second} internally, knots for display
+($1\,\si{\meter\per\second}=1.94384\,\text{kt}$). Geopotential height $z$ in
+metres. The rotation rate is
+$\Omega=7.292\times10^{-5}\,\si{\per\second}$, mean Earth radius
+$a=6.371\times10^{6}\,\si{\meter}$, and gravity
+$g=9.80665\,\si{\meter\per\second\squared}$.
+\end{tcolorbox}
+\end{center}
+
+\vspace*{\fill}
+\begin{center}
+{\footnotesize\sffamily\color{frostslate}
+FrostByte Technical Reference \; $\cdot$ \; Volume I \; $\cdot$ \; Typeset in Xe\LaTeX{} with Tectonic}
+\end{center}
+\clearpage
