@@ -1020,7 +1020,15 @@ def fetch_adt_scenes(ids):
             except Exception:
                 return None
         ci = _n(2)
-        if ci is None:
+        # The ADT list writes CI=0.0 / Vmax=0.0 / adjT=0.0 (scene N/A) as its "no
+        # fix this frame" sentinel -- bad image, data gap, or no classifiable
+        # scene. Dvorak CI is floored at 1.0, so a sub-1.0 value is never a real
+        # estimate; drop the record. Left in, _n() passes the finite 0.0 through
+        # and the CI/adjT lines plot AT 0.0, i.e. spike straight down to the y=1
+        # floor and back (same failure as a missing ob plotted as a real 0 --
+        # cf. the meteogram, where missing METAR temp/dewpoint are coerced to NaN
+        # and dropped rather than drawn). Dropping keeps the trend continuous.
+        if ci is None or ci < 1.0:
             continue
         m = re.search(r"\b(EYE|PINHLE|MEYE|LGEYE|CRVBND|IRRCDO|UNIFRM|EMBC|CDO|SHEAR)\b", ln)
         recs.append({"t": t, "ci": ci, "adjT": _n(6), "vmax": _n(4),
