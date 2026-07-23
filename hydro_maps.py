@@ -50,8 +50,15 @@ from gfswave_maps import (
 )
 
 log = logging.getLogger("hydro")
-OUTPUT_DIR = "output"
-CACHE_DIR = os.path.join("cache", "hydro")
+# Cache + output under the user-writable dirs (fb_paths) so they work in a
+# read-only installed app; a dev checkout resolves them back in-tree.
+try:
+    import fb_paths
+    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "hydro")
+except Exception:
+    OUTPUT_DIR = "output"
+    CACHE_DIR = os.path.join("cache", "hydro")
 _HDRS = {'User-Agent': 'FrostByte-Hydro/1.0'}
 NWPS = "https://api.water.noaa.gov/nwps/v1/gauges"
 

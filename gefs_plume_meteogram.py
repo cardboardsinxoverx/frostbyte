@@ -55,8 +55,15 @@ except Exception:                                             # noqa: BLE001
 
 log = logging.getLogger("gefs_plume")
 
-OUTPUT_DIR = "output"
-CACHE_DIR = os.path.join("cache", "gefs_plume")
+# Cache + output under the user-writable dirs (fb_paths) so they work in a
+# read-only installed app; a dev checkout resolves them back in-tree.
+try:
+    import fb_paths
+    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "gefs_plume")
+except Exception:
+    OUTPUT_DIR = "output"
+    CACHE_DIR = os.path.join("cache", "gefs_plume")
 KT = gs.KT
 
 # idx (VAR, LEVEL) -> our field name. All confirmed present in pgrb2a.
