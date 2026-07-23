@@ -1439,7 +1439,7 @@ class WeatherLauncherApp(QMainWindow):
         self._anim_box = QSize(0, 0)
         self._anim_idx = 0
         self._anim_playing = False
-        self._anim_fps = 10
+        self._anim_fps = 5
         self._anim_mp4 = ""
         self._anim_mp4_note = ""
         self._anim_dir = ""
@@ -1591,11 +1591,11 @@ class WeatherLauncherApp(QMainWindow):
         acl.addWidget(QLabel("Speed"))
         self.fps_slider = QSlider(Qt.Orientation.Horizontal)
         self.fps_slider.setRange(1, 30)
-        self.fps_slider.setValue(10)
+        self.fps_slider.setValue(5)
         self.fps_slider.setFixedWidth(92)
         self.fps_slider.valueChanged.connect(self._anim_set_fps)
         acl.addWidget(self.fps_slider)
-        self.fps_label = QLabel("10 fps")
+        self.fps_label = QLabel("5 fps")
         self.fps_label.setFixedWidth(52)
         acl.addWidget(self.fps_label)
         self.mp4_btn = _btn("Open MP4", self._anim_open_mp4, width=90, kind="outline")
@@ -3306,7 +3306,7 @@ class WeatherLauncherApp(QMainWindow):
         af.addWidget(QLabel("Frames"))
         self.sat_frames = _entry(width=52, text="12"); af.addWidget(self.sat_frames)
         af.addWidget(QLabel("FPS"))
-        self.sat_fps = _entry(width=46, text="10"); af.addWidget(self.sat_fps)
+        self.sat_fps = _entry(width=46, text="5"); af.addWidget(self.sat_fps)
         note = QLabel("(full-res loop + MP4 auto-saved)"); note.setObjectName("Muted")
         af.addWidget(note); af.addStretch(1)
 
@@ -3364,7 +3364,7 @@ class WeatherLauncherApp(QMainWindow):
         r2.addWidget(QLabel("Frames"))
         self.radar_frames = _entry(width=52, text="12"); r2.addWidget(self.radar_frames)
         r2.addWidget(QLabel("FPS"))
-        self.radar_fps = _entry(width=46, text="8"); r2.addWidget(self.radar_fps)
+        self.radar_fps = _entry(width=46, text="5"); r2.addWidget(self.radar_fps)
         note = QLabel("(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
         note.setObjectName("Muted"); r2.addWidget(note); r2.addStretch(1)
 
@@ -4275,7 +4275,7 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 fps = int(self.sat_fps.text())
             except (ValueError, TypeError):
-                fps = 10
+                fps = 5
             fps = max(1, min(30, fps))
             safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
             out_dir = os.path.join(fb_paths.output_dir("sat"), f"anim_{region}_{safe_prod}")
@@ -6379,7 +6379,7 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 fps = int(self.radar_fps.text())
             except (ValueError, TypeError):
-                fps = 8
+                fps = 5
             fps = max(1, min(30, fps))
             out_dir = os.path.join(fb_paths.output_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
             cmd = [sys.executable, script, region, "--product", product, *extra,
