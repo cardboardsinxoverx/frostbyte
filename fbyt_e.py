@@ -36,10 +36,12 @@ STEP_H    = 12                                   # ECMWF fc frame spacing we pul
 UV_LEVELS = tuple(STEER_LEVELS)                  # wind levels the beta-advection steering uses
 RH_LEVELS = (600, 700, 500, 300)                 # matches fbyt.from_gfs
 HALF_DEG  = 27.5                                 # box half-width, same as fbyt.from_gfs
-# open-data mirrors, tried in order for EACH request: the ECMWF portal first (it honours
-# multi-range = one GET per frame), then the AWS / Google buckets (single-range, but NOT
-# behind the portal's 500-simultaneous-connection throttle, so they ride out a 429).
-SOURCES   = ('ecmwf', 'aws', 'google')
+# open-data mirrors, tried in order for EACH request. The AWS/Google buckets are NOT behind
+# the portal's 500-simultaneous-connection throttle and (benchmarked 2026-07-23) transfer the
+# same bytes at least as fast -- Google actually beat the portal (~4.8s vs ~7.2s/frame) -- so
+# we hit the buckets FIRST and keep the ECMWF portal only as a last-resort fallback. This
+# makes a portal throttle a non-event we skip rather than a 429 we have to ride out.
+SOURCES   = ('google', 'aws', 'ecmwf')
 _PER_DL_TIMEOUT_S = 45.0                          # hard wall-clock cap on one retrieve (outer guard)
 _READ_TIMEOUT_S   = 20.0                          # socket read timeout -> a stalled transfer raises
 _MAX_TRIES        = 2                              # 429/5xx: one retry then give up (client default 500)
@@ -308,8 +310,10 @@ def fetch_fbyt_e_atcf(storm_id, init, budget_s=240.0):
             return ''
         dtg = str(init.get('dtg') or f"{datetime.now(timezone.utc):%Y%m%d%H}")
         rec = run_model(env, init, verbose=False, mpi_coeffs=mpi_coeffs_for_basin(storm_id))
+        _elat, _elon = rec['lat'][-1], rec['lon'][-1]
         print(f"[DEBUG] FBYT-e: integrated to {rec['fhr'][-1]}h; "
-              f"end {rec['lat'][-1]:.1f}N {rec['lon'][-1]:.1f}E {rec['vmax'][-1]}kt.")
+              f"end {abs(_elat):.1f}{'N' if _elat >= 0 else 'S'} "
+              f"{abs(_elon):.1f}{'E' if _elon >= 0 else 'W'} {rec['vmax'][-1]}kt.")
         return to_atcf(storm_id, dtg, rec, tech=TECH_ID)
     except Exception as e:                        # noqa: BLE001
         print(f"[DEBUG] FBYT-e failed ({type(e).__name__}: {e}); continuing without it.")
