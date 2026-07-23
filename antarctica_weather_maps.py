@@ -514,6 +514,8 @@ def fetch_gfs_surface(extent):
         g_sp = regrid(sp_pa / 100.0, 2.0) if sp_pa is not None else None
 
         logging.info("GFS surface fields regridded to 0.1 deg.")
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = wm.blend_icon_surface(
+            grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent)
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, g_elev, g_sp
     except Exception as e:
         logging.error(f"GFS surface fetch failed: {e}")
@@ -1655,6 +1657,7 @@ def main():
     for i, h in enumerate(hours):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
         if len(hours) > 1:
             print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
                   f"Rendering F{h:03d}...", flush=True)

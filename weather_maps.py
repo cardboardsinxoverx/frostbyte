@@ -247,24 +247,31 @@ def _flush_geo_sidecar(path):
 
 
 def _crop_sides(path, tol=12, pad_px=10, flush=True):
-    """Trim the dark figure-background bands from the LEFT and RIGHT of a saved
-    PNG (port of the Mideast adapter's cropper). SPC --sector domains are
-    squarer than the shared 18x11 figure, so cartopy's equal-aspect shrink
-    centres the map and leaves wide background margins on both sides. Only
-    whole columns that are ENTIRELY background (within `tol`, sampled from the
-    top-left corner) are dropped, so the widest drawn element -- map frame,
-    header bar or colorbar, all flush via the header's ax auto-fit -- sets the
-    crop and can never be clipped. CONUS renders are side-flush already, so
-    this is a no-op there. Re-maps the pending georeference fractions across the
-    trim, then (when `flush`) writes the sidecar for this map."""
+    """Trim the figure-background bands from the LEFT and RIGHT of a saved PNG.
+    SPC --sector domains (and some OCONUS extents) are squarer than the shared
+    18x11 figure, so cartopy's equal-aspect shrink centres the map and leaves
+    wide background margins on both sides.
+
+    Detection keys on DRAWN CONTENT — saturated map fills, bright header /
+    colorbar / axis labels, the cyan frame — rather than matching a flat
+    background colour. That stays correct under the anti-tamper textured
+    background (fb_watermark's gradient + grain + microtext), whose side bands
+    are low-saturation and dim and which defeated the old corner-match test
+    (it saw the texture as 'not background' and never cropped). The widest
+    drawn element (map frame / header / colorbar, all flush via the header ax
+    auto-fit) sets the crop, so nothing drawn is ever clipped. CONUS full
+    renders span the width already -> effectively a no-op. Re-maps the pending
+    georeference fractions across the trim, then (when `flush`) writes the
+    sidecar for this map."""
     global _PENDING_GEO
     try:
         from PIL import Image
         im = Image.open(path).convert('RGB')
-        a = np.asarray(im)
-        bg = a[0, 0].astype(np.int16)
-        col_is_bg = (np.abs(a.astype(np.int16) - bg).max(axis=2) <= tol).all(axis=0)
-        cols = np.where(~col_is_bg)[0]
+        a = np.asarray(im).astype(np.int16)
+        sat = a.max(axis=2) - a.min(axis=2)          # colourfulness
+        bright = a.max(axis=2)                        # luminance proxy
+        content_col = ((sat > 50) | (bright > 140)).any(axis=0)
+        cols = np.where(content_col)[0]
         if cols.size:
             orig_w = a.shape[1]
             left = max(int(cols[0]) - pad_px, 0)
@@ -4349,6 +4356,378 @@ def fetch_nam3k_upper(level, extent):
                 pass
 
 
+# --- ICON (DWD) high-res tier for the OCONUS adapters ---------------------
+# The OCONUS adapters are GFS-only (0.25 deg ~25 km). ICON blends a higher-res
+# tier over that GFS base:
+#   * ICON global  — icosahedral (unstructured) ~13 km, POLE-SAFE (quasi-uniform
+#     to +/-89.9 deg, no lat-lon singularity) — the only source that covers
+#     WPac / AU / Arctic / Antarctica better than GFS. The grib carries NO
+#     lat/lon, so the cell centres come from the one-time CLAT/CLON coordinate
+#     files (cached for the process).
+#   * ICON-EU      — regular lat-lon 6.5 km over the Europe box (carries its own
+#     lat/lon), used where the chart sits inside that domain.
+# Both are DWD open-data grib2.bz2. Returned as SCATTERED points subset to the
+# chart extent, in the fetch_upper_air_model dict shape, so _interp_upper_to_grid
+# triangulates them exactly like RAP/NAM. Blended by blend_upper_air_models.
+_ICON_DIR = 'https://opendata.dwd.de/weather/nwp/{model}/grib/{hh:02d}/{var}/'
+_ICON_EU_BOX = (-23.5, 62.5, 29.0, 70.5)      # ICON-EU regular-grid domain
+_ICON_GLOBAL_CYCLES = (0, 6, 12, 18)
+_ICON_EU_CYCLES = (0, 3, 6, 9, 12, 15, 18, 21)
+_ICON_MAX_FHR = 180
+_ICON_BLEND = True
+_ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
+_icon_coord_cache = {}       # 'global' -> (clat_deg, clon_deg)
+_icon_run_cache = {}         # (model, target hour) -> (cycle_dt, fhr) | None
+
+
+def _icon_url(model, run_dt, fhr, var_dir, var_up, level_mb=None):
+    grid = 'regular-lat-lon' if model == 'icon-eu' else 'icosahedral'
+    prefix = 'icon-eu_europe' if model == 'icon-eu' else 'icon_global'
+    lvl = 'pressure-level' if level_mb is not None else 'single-level'
+    lev = f"_{level_mb}" if level_mb is not None else ""
+    fname = (f"{prefix}_{grid}_{lvl}_{run_dt:%Y%m%d%H}_{fhr:03d}{lev}_{var_up}"
+             f".grib2.bz2")
+    return _ICON_DIR.format(model=model, hh=run_dt.hour, var=var_dir) + fname
+
+
+def _icon_download(url):
+    """Download a DWD .grib2.bz2, decompress to a temp .grib2, return the path
+    (or None on 404 / failure)."""
+    import bz2 as _bz2
+    import tempfile
+    try:
+        r = requests.get(url, timeout=150)
+        if r.status_code != 200 or not r.content:
+            return None
+        raw = _bz2.decompress(r.content)
+    except Exception:
+        return None
+    tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+    tf.write(raw); tf.close()
+    return tf.name
+
+
+def _icon_decode(path, want_coords):
+    """1-D values (+ lat/lon in degrees when want_coords) from a single-message
+    ICON grib. Regular grids carry lat/lon; the icosahedral global does not, so
+    want_coords=False there and the cached CLAT/CLON are used instead."""
+    import eccodes as ec
+    with open(path, 'rb') as fh:
+        gid = ec.codes_grib_new_from_file(fh)
+        try:
+            v = np.asarray(ec.codes_get_array(gid, 'values'), dtype='float64')
+            try:
+                mv = float(ec.codes_get(gid, 'missingValue')); v[v == mv] = np.nan
+            except Exception:
+                pass
+            v[np.abs(v) > 1e14] = np.nan
+            lat = lon = None
+            if want_coords:
+                lat = np.asarray(ec.codes_get_array(gid, 'latitudes'), 'float64')
+                lon = np.asarray(ec.codes_get_array(gid, 'longitudes'), 'float64')
+            return v, lat, lon
+        finally:
+            ec.codes_release(gid)
+
+
+def _icon_global_coords():
+    """Cell-centre (lat, lon) in degrees for the ICON global icosahedral mesh,
+    from the DWD time-invariant CLAT/CLON files. Fetched once (the grid never
+    changes) and cached for the process. None on failure -> global ICON off."""
+    if 'global' in _icon_coord_cache:
+        return _icon_coord_cache['global']
+    coords = None
+    target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+    run = _icon_resolve('icon', target)
+    if run is not None:
+        cyc, _ = run
+        paths = []
+        try:
+            out = []
+            for var in ('clat', 'clon'):
+                url = (_ICON_DIR.format(model='icon', hh=cyc.hour, var=var)
+                       + f"icon_global_icosahedral_time-invariant_{cyc:%Y%m%d%H}"
+                       f"_{var.upper()}.grib2.bz2")
+                p = _icon_download(url)
+                if p is None:
+                    raise RuntimeError(f"{var} unavailable")
+                paths.append(p)
+                out.append(_icon_decode(p, want_coords=False)[0])
+            clat, clon = out
+            clon = np.where(clon > 180, clon - 360, clon)
+            coords = (clat, clon)
+            logging.info(f"ICON global mesh coords cached ({clat.size} cells).")
+        except Exception as e:
+            logging.warning(f"ICON global coord fetch failed ({e}); global ICON off.")
+        finally:
+            for p in paths:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    _icon_coord_cache['global'] = coords
+    return coords
+
+
+def _icon_resolve(model, target_dt):
+    """(cycle_dt, fhr) whose valid hour == target_dt for `model` ('icon' or
+    'icon-eu'): newest cycle <= target with fhr in [0, _ICON_MAX_FHR] whose FI
+    500 file is posted (HEAD probe). None if nothing reachable."""
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+    key = (model, target_dt.replace(minute=0, second=0, microsecond=0))
+    if key in _icon_run_cache:
+        return _icon_run_cache[key]
+    cycles = _ICON_EU_CYCLES if model == 'icon-eu' else _ICON_GLOBAL_CYCLES
+    result = None
+    base = key[1]
+    for back_h in range(0, 30):
+        cyc = base - timedelta(hours=back_h)
+        if cyc.hour not in cycles:
+            continue
+        fhr = int(round((base - cyc).total_seconds() / 3600.0))
+        if not (0 <= fhr <= _ICON_MAX_FHR):
+            continue
+        url = _icon_url(model, cyc, fhr, 'fi', 'FI', 500)
+        try:
+            if requests.head(url, timeout=15, allow_redirects=True).status_code == 200:
+                result = (cyc, fhr)
+                break
+        except Exception:
+            continue
+    _icon_run_cache[key] = result
+    return result
+
+
+def fetch_icon_upper(level_pa, extent):
+    """ICON high-res upper-air at `level_pa` over `extent`, valid at the chart
+    time, as scattered points in the fetch_upper_air_model dict shape. Uses
+    ICON-EU (6.5 km) when the extent sits inside the Europe box, else the
+    pole-safe ICON global (13 km). None on any failure (caller keeps GFS)."""
+    if not _ICON_BLEND:
+        return None
+    model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
+    target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+    run = _icon_resolve(model, target)
+    if run is None:
+        logging.info(f"ICON ({model}): no reachable cycle; GFS-only.")
+        return None
+    cyc, fhr = run
+    mb = int(level_pa / 100)
+    want = (('fi', 'FI'), ('t', 'T'), ('u', 'U'), ('v', 'V'), ('relhum', 'RELHUM'))
+    is_global = (model == 'icon')
+    coords = _icon_global_coords() if is_global else None
+    if is_global and coords is None:
+        return None
+    logging.info(f"Fetching {model.upper()} {mb} hPa ({cyc:%Y-%m-%d %HZ} "
+                 f"F{fhr:03d})...")
+    raw = {}
+    lat = lon = None
+    try:
+        for var_dir, var_up in want:
+            p = _icon_download(_icon_url(model, cyc, fhr, var_dir, var_up, mb))
+            if p is None:
+                if var_up in ('FI', 'T'):
+                    logging.warning(f"ICON {model} missing {var_up}; GFS-only.")
+                    return None
+                raw[var_up] = None
+                continue
+            try:
+                vals, la, lo = _icon_decode(p, want_coords=not is_global)
+            finally:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            raw[var_up] = vals
+            if not is_global and lat is None:
+                lat, lon = la, np.where(lo > 180, lo - 360, lo)
+        if is_global:
+            lat, lon = coords
+    except Exception as e:
+        logging.warning(f"ICON {model} fetch failed ({e}); GFS-only.")
+        return None
+    # Subset the scattered points to the chart extent (+1 deg pad) BEFORE the
+    # triangulation — a global field is 2.9M cells; the regional slice is ~100k.
+    # Decimate huge slices (dense 6.5 km ICON-EU) to keep the Delaunay light —
+    # the display mesh is only 0.1 deg, so ~220k points is already plenty.
+    xmin, xmax, ymin, ymax = extent
+    idx = np.where((lon >= xmin - 1) & (lon <= xmax + 1)
+                   & (lat >= ymin - 1) & (lat <= ymax + 1))[0]
+    if idx.size == 0:
+        return None
+    if idx.size > 260000:
+        idx = idx[::int(np.ceil(idx.size / 220000.0))]
+
+    def sub(name, lo_lim, hi_lim):
+        a = raw.get(name)
+        if a is None:
+            return None
+        a = a[idx].astype('float64')
+        a[(a < lo_lim) | (a > hi_lim)] = np.nan
+        return a
+
+    hgt = sub('FI', -8000, 340000)
+    if hgt is not None:
+        hgt = hgt / 9.80665                    # geopotential (m2/s2) -> height (m)
+    return {
+        'lat': lat[idx], 'lon': lon[idx],
+        'hgt': hgt,
+        'temp': sub('T', 150, 340),
+        'u': sub('U', -200, 200),
+        'v': sub('V', -200, 200),
+        'rh': sub('RELHUM', 0, 105),
+    }
+
+
+def _extent_in_icon_eu(extent):
+    """True when `extent` sits (mostly) inside the ICON-EU regular-grid domain,
+    so the 6.5 km EU feed is preferable to 13 km global for that chart."""
+    xmin, xmax, ymin, ymax = extent
+    ex0, ex1, ey0, ey1 = _ICON_EU_BOX
+    # overlap fraction of the chart extent that falls inside the EU box
+    ox = max(0.0, min(xmax, ex1) - max(xmin, ex0))
+    oy = max(0.0, min(ymax, ey1) - max(ymin, ey0))
+    area = max(1e-6, (xmax - xmin) * (ymax - ymin))
+    return (ox * oy) / area >= 0.9
+
+
+def fetch_icon_surface(extent):
+    """ICON high-res 2 m T/Td, 10 m wind and MSLP over `extent`, valid at the
+    chart time, as scattered points already in the adapter surface units
+    (degF, knots, hPa). ICON-EU (6.5 km) over Europe, pole-safe ICON global
+    (13 km) elsewhere. None on any failure so the caller keeps its GFS grids."""
+    if not _ICON_BLEND:
+        return None
+    model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
+    target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
+    run = _icon_resolve(model, target)
+    if run is None:
+        return None
+    cyc, fhr = run
+    is_global = (model == 'icon')
+    coords = _icon_global_coords() if is_global else None
+    if is_global and coords is None:
+        return None
+    logging.info(f"Fetching {model.upper()} surface ({cyc:%Y-%m-%d %HZ} "
+                 f"F{fhr:03d})...")
+    want = (('t_2m', 'T_2M'), ('td_2m', 'TD_2M'), ('u_10m', 'U_10M'),
+            ('v_10m', 'V_10M'), ('pmsl', 'PMSL'))
+    raw = {}
+    lat = lon = None
+    try:
+        for var_dir, var_up in want:
+            p = _icon_download(_icon_url(model, cyc, fhr, var_dir, var_up))
+            if p is None:
+                raw[var_up] = None
+                if var_up in ('T_2M', 'PMSL'):
+                    logging.warning(f"ICON {model} missing {var_up}; GFS-only "
+                                    f"surface.")
+                    return None
+                continue
+            try:
+                vals, la, lo = _icon_decode(p, want_coords=not is_global)
+            finally:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            raw[var_up] = vals
+            if not is_global and lat is None:
+                lat, lon = la, np.where(lo > 180, lo - 360, lo)
+        if is_global:
+            lat, lon = coords
+    except Exception as e:
+        logging.warning(f"ICON {model} surface fetch failed ({e}); GFS-only.")
+        return None
+    xmin, xmax, ymin, ymax = extent
+    idx = np.where((lon >= xmin - 1) & (lon <= xmax + 1)
+                   & (lat >= ymin - 1) & (lat <= ymax + 1))[0]
+    if idx.size == 0:
+        return None
+    if idx.size > 260000:
+        idx = idx[::int(np.ceil(idx.size / 220000.0))]
+
+    def g(name, lo_lim, hi_lim):
+        a = raw.get(name)
+        if a is None:
+            return None
+        a = a[idx].astype('float64')
+        a[(a < lo_lim) | (a > hi_lim)] = np.nan
+        return a
+
+    t_k = g('T_2M', 150, 340)
+    td_k = g('TD_2M', 150, 340)
+    u = g('U_10M', -150, 150)
+    v = g('V_10M', -150, 150)
+    p = g('PMSL', 87000, 109000)
+    return {
+        'lat': lat[idx], 'lon': lon[idx],
+        'temp_f': (t_k - 273.15) * 9 / 5 + 32 if t_k is not None else None,
+        'dp_f': (td_k - 273.15) * 9 / 5 + 32 if td_k is not None else None,
+        'u_kt': u * 1.94384 if u is not None else None,
+        'v_kt': v * 1.94384 if v is not None else None,
+        'mslp_hpa': p / 100.0 if p is not None else None,
+    }
+
+
+def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
+    """Blend the ICON high-res surface tier over an adapter's GFS surface grids,
+    feathered where ICON covers (so an ICON-EU domain edge fades to GFS). Same
+    (grid_y, grid_x, temp, dp, u, v, mslp) 7-tuple back; a no-op returning the
+    inputs unchanged when ICON is off / unavailable. The OCONUS adapters call
+    this from fetch_gfs_surface so mslp/surfrh/surfdew all get the tier."""
+    if not _ICON_BLEND or g_temp is None:
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    icon = fetch_icon_surface(extent)
+    if not icon or icon.get('temp_f') is None:
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    from scipy.spatial import Delaunay
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+    from scipy.ndimage import binary_erosion
+    lon, lat = icon['lon'], icon['lat']
+    valid = np.isfinite(lon) & np.isfinite(lat) & np.isfinite(icon['temp_f'])
+    if valid.sum() < 50:
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    pts = np.column_stack((lon[valid], lat[valid]))
+    try:
+        tri = Delaunay(pts)
+    except Exception:
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+
+    def interp(field):
+        v = field[valid]
+        r = LinearNDInterpolator(tri, v)(grid_x, grid_y)
+        cov = ~np.isnan(r)
+        if np.any(~cov):
+            r[~cov] = NearestNDInterpolator(pts, v)(grid_x[~cov], grid_y[~cov])
+        return gaussian_filter(r, sigma=1.0), cov
+
+    it, cov = interp(icon['temp_f'])
+    res = blend_grid_res()
+    er = binary_erosion(cov, iterations=max(2, int(round(0.4 / res))),
+                        border_value=0)
+    if not np.any(er):
+        return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+    w = np.clip(gaussian_filter(er.astype(np.float32),
+                                sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
+
+    def mix(icon_field, gfs_field):
+        if icon_field is None or gfs_field is None:
+            return gfs_field
+        ig, _ = interp(icon_field)
+        return w * ig + (1.0 - w) * gfs_field
+
+    g_temp = w * it + (1.0 - w) * g_temp
+    g_dp = mix(icon['dp_f'], g_dp)
+    g_u = mix(icon['u_kt'], g_u)
+    g_v = mix(icon['v_kt'], g_v)
+    g_p = mix(icon['mslp_hpa'], g_p)
+    logging.info(f"Blended ICON surface over GFS "
+                 f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full ICON).")
+    return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
+
+
 # ====================================================================
 # 4. BLENDERS
 # ====================================================================
@@ -4676,52 +5055,63 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
 
 
 def blend_upper_air_models(level, extent):
-    """RAP base + NAM 3 km high-res tier. The NAM nest is blended in only where
-    it truly has data (its hull eroded a hair to drop the noisy limited-area
-    edge ring), feathered to RAP across the seam — so no skewed nest contours
-    survive over Mexico / the oceans. --no-nam, a NAM miss, or a NAM-poor
-    archive hour all fall back to plain RAP. Returns
-    (grid_x, grid_y, hgt, u, v, temp, rh) or a 7-tuple of None on RAP failure."""
+    """Base analysis + a higher-res tier, blended only where the tier truly has
+    data (its hull eroded a hair to drop the noisy edge ring) and feathered to
+    the base across the seam, so no skewed limited-area contours survive:
+
+      * native CONUS  -> RAP base + NAM 3 km nest tier
+      * OCONUS adapter -> GFS base + ICON tier (ICON-EU 6.5 km over Europe,
+        pole-safe ICON global 13 km elsewhere)
+
+    The base fetch is `fetch_upper_air_model` (patched to GFS by the adapters);
+    the tier is chosen off that same identity. --no-nam / --no-icon, a fetch
+    miss, or vanished coverage all fall back to the plain base. Returns
+    (grid_x, grid_y, hgt, u, v, temp, rh) or a 7-tuple of None on base failure."""
     global _UA_SOURCE_TAG
     res = blend_grid_res()
     grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
     grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
     grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
 
-    logging.info("Fetching and processing RAP upper-air data...")
-    rap_i = _interp_upper_to_grid(fetch_upper_air_model(level), grid_x, grid_y)
-    if rap_i is None:
-        logging.error("No valid RAP upper-air data available")
+    native = fetch_upper_air_model is _NATIVE_UA_FETCH
+    base_tag = 'RAP' if native else 'GFS'
+    logging.info(f"Fetching and processing {base_tag} upper-air data...")
+    base_i = _interp_upper_to_grid(fetch_upper_air_model(level), grid_x, grid_y)
+    if base_i is None:
+        logging.error(f"No valid {base_tag} upper-air data available")
         return None, None, None, None, None, None, None
-    hgt, u, v, temp, rh, _ = rap_i
-    _UA_SOURCE_TAG = 'RAP'
+    hgt, u, v, temp, rh, _ = base_i
+    _UA_SOURCE_TAG = base_tag
 
-    # Blend the NAM 3 km nest only for the native RAP CONUS analysis — never
-    # when an OCONUS adapter or forecast_maps has patched the base fetcher.
-    nam = (fetch_nam3k_upper(level, extent)
-           if fetch_upper_air_model is _NATIVE_UA_FETCH else None)
-    nam_i = _interp_upper_to_grid(nam, grid_x, grid_y) if nam else None
-    if nam_i is not None:
+    # High-res tier: NAM nest for the native CONUS analysis, ICON for the OCONUS
+    # adapters. Both return scattered points that _interp_upper_to_grid handles.
+    if native:
+        tier, tier_tag = fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'
+    else:
+        tier = fetch_icon_upper(level, extent)
+        tier_tag = ('ICON-EU/GFS' if _extent_in_icon_eu(extent) else 'ICON/GFS')
+    tier_i = _interp_upper_to_grid(tier, grid_x, grid_y) if tier else None
+    if tier_i is not None:
         from scipy.ndimage import binary_erosion
-        nh, nu, nv, nt, nr, cov = nam_i
-        # Erode the nest coverage inward to drop its noisy edge ring, then
-        # feather the NAM->RAP seam into a 0..1 weight.
+        nh, nu, nv, nt, nr, cov = tier_i
+        # Erode the tier coverage inward to drop its noisy edge ring, then
+        # feather the tier->base seam into a 0..1 weight.
         er_it = max(2, int(round(0.4 / res)))
         cov_er = binary_erosion(cov, iterations=er_it, border_value=0)
         if np.any(cov_er):
             w = np.clip(gaussian_filter(cov_er.astype(np.float32),
                                         sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
 
-            def mix(a_nam, a_rap):
-                return w * a_nam + (1.0 - w) * a_rap
+            def mix(a_tier, a_base):
+                return w * a_tier + (1.0 - w) * a_base
 
             hgt, u, v = mix(nh, hgt), mix(nu, u), mix(nv, v)
             temp, rh = mix(nt, temp), mix(nr, rh)
-            _UA_SOURCE_TAG = 'NAM 3 km/RAP'
-            logging.info(f"Blended NAM 3 km nest over RAP "
-                         f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full NAM).")
+            _UA_SOURCE_TAG = tier_tag
+            logging.info(f"Blended {tier_tag} "
+                         f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full tier).")
         else:
-            logging.info("NAM nest coverage vanished after erosion; RAP-only.")
+            logging.info(f"Tier coverage vanished after erosion; {base_tag}-only.")
     logging.info("Upper-air data processed successfully")
     return grid_x, grid_y, hgt, u, v, temp, rh
     
@@ -9061,10 +9451,13 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
 
 def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None):
     try:
-        # Stamp the actual source into the CONUS titles when the NAM nest was
-        # blended in (adapter titles don't say 'RAP', so they're untouched).
-        if _UA_SOURCE_TAG and _UA_SOURCE_TAG != 'RAP' and 'RAP' in title:
-            title = title.replace('RAP', _UA_SOURCE_TAG, 1)
+        # Stamp the actual source into the title when a high-res tier was
+        # blended in ('NAM 3 km/RAP', 'ICON/GFS', ...): replace the base model
+        # name (the token after the slash) with the full tag.
+        if _UA_SOURCE_TAG and '/' in _UA_SOURCE_TAG:
+            _base = _UA_SOURCE_TAG.split('/')[-1]
+            if _base in title:
+                title = title.replace(_base, _UA_SOURCE_TAG, 1)
         heights_dam = hgt / 10.0
         
         u_wind_knots = u * 1.94384
