@@ -78,15 +78,27 @@ SND_NODATA = -9999
 SND_LON_MIN, SND_LON_MAX = -124.733333333328, -66.9416666666640
 SND_LAT_MIN, SND_LAT_MAX = 24.9499999999990, 52.8749999999979
 
-# Regions — all inside the SNODAS masked footprint (CONUS). Snow-relevant zooms.
+# Regions. `src` picks the ANALYSIS source: 'snodas' = NOHRSC SNODAS 1 km
+# (CONUS only), 'gfs' = global GFS snow depth/SWE (everything else). The GFS
+# snowfall FORECAST works for every region regardless of `src`. The CONUS
+# extents sit inside the SNODAS masked footprint; the others mirror the
+# matching FrostByte regional weather-map products.
 REGIONS = {
-    'conus':     dict(extent=[-125, -66.5, 24.5, 53],  name='CONUS'),
-    'west':      dict(extent=[-125, -102, 31, 49.5],   name='Western U.S.'),
-    'rockies':   dict(extent=[-116, -104, 35.5, 49],   name='Rockies'),
-    'sierra':    dict(extent=[-124.5, -117, 35, 42.5], name='Sierra / California'),
-    'cascades':  dict(extent=[-125, -116.5, 41, 49],   name='Pacific NW / Cascades'),
-    'midwest':   dict(extent=[-98, -80, 40, 49.5],     name='Upper Midwest / Great Lakes'),
-    'northeast': dict(extent=[-82, -66.5, 39.5, 47.5], name='Northeast'),
+    # --- CONUS (SNODAS 1 km analysis) ---
+    'conus':     dict(extent=[-125, -66.5, 24.5, 53],  name='CONUS', src='snodas'),
+    'west':      dict(extent=[-125, -102, 31, 49.5],   name='Western U.S.', src='snodas'),
+    'rockies':   dict(extent=[-116, -104, 35.5, 49],   name='Rockies', src='snodas'),
+    'sierra':    dict(extent=[-124.5, -117, 35, 42.5], name='Sierra / California', src='snodas'),
+    'cascades':  dict(extent=[-125, -116.5, 41, 49],   name='Pacific NW / Cascades', src='snodas'),
+    'midwest':   dict(extent=[-98, -80, 40, 49.5],     name='Upper Midwest / Great Lakes', src='snodas'),
+    'northeast': dict(extent=[-82, -66.5, 39.5, 47.5], name='Northeast', src='snodas'),
+    # --- Rest of world (global GFS analysis; mirrors the regional map products) ---
+    'europe':    dict(extent=[-25, 45, 35, 71],   name='Europe', src='gfs'),
+    'mideast':   dict(extent=[22, 68, 8, 44],      name='Middle East', src='gfs'),
+    'centasia':  dict(extent=[62, 105, 25, 48],    name='Himalaya / Central Asia', src='gfs'),
+    'australia': dict(extent=[110, 179, -48, -9],  name='SE Australia / New Zealand', src='gfs'),
+    'greenland': dict(extent=[-75, -5, 58, 84],    name='Greenland / Arctic', src='gfs'),
+    'nhemis':    dict(extent=[-170, 179, 20, 82],  name='Northern Hemisphere', src='gfs'),
 }
 
 
@@ -208,7 +220,7 @@ SWE_COLORS = ['#e8f6ff', '#c4e8fb', '#95d3f2', '#66b8e6', '#4497d8',
 # ===========================================================================
 # BASE MAP
 # ===========================================================================
-def _base_map(extent):
+def _base_map(extent, us_overlay=True):
     fig, ax, geom = _ocean_figure(extent)
     ax.add_feature(cfeature.OCEAN.with_scale('50m'), facecolor='#1a2733', zorder=0.4)
     ax.add_feature(cfeature.LAND.with_scale('50m'), facecolor='#232a33', zorder=0.5)
@@ -228,12 +240,14 @@ def _base_map(extent):
     gl.ylabel_style = {'size': 9, 'color': 'white', 'path_effects': _TEXT_OUTLINE}
     # Shared US reference overlay — primary roads, population-decluttered city
     # dots + labels, and Interstate shields — the same layer the satellite,
-    # radar and analysis maps carry. Self-filters to the extent; non-fatal.
-    try:
-        import sat
-        sat.draw_us_overlays(ax, tuple(extent), roads=True)
-    except Exception as e:                           # noqa: BLE001
-        log.info("US reference overlay unavailable: %s", e)
+    # radar and analysis maps carry. US only (draws nothing abroad), so skip it
+    # for the international regions. Self-filters to the extent; non-fatal.
+    if us_overlay:
+        try:
+            import sat
+            sat.draw_us_overlays(ax, tuple(extent), roads=True)
+        except Exception as e:                       # noqa: BLE001
+            log.info("US reference overlay unavailable: %s", e)
     return fig, ax, geom
 
 
@@ -248,15 +262,11 @@ def _cover_stats(grid, threshold=0.1):
 
 
 # ===========================================================================
-# SNODAS ANALYSIS PRODUCTS
+# SNOW ANALYSIS PRODUCTS  (SNODAS 1 km over CONUS, global GFS elsewhere)
 # ===========================================================================
-def _render_snodas(product, region, output):
+def _render_analysis(product, region, output):
     r = REGIONS[region]
     extent = r['extent']
-    grid, day = fetch_snodas(product)
-    sub, imx = _crop(grid, extent)
-    print("PROGRESS 0.85 rendering", flush=True)
-
     if product == 'snowdepth':
         levels, colors = DEPTH_LEVELS, DEPTH_COLORS
         label, unit_title = 'Snow depth (in)', 'Snow Depth'
@@ -264,32 +274,48 @@ def _render_snodas(product, region, output):
         levels, colors = SWE_LEVELS, SWE_COLORS
         label, unit_title = 'Snow water equivalent (in)', 'Snow Water Equivalent'
     cmap, norm = _snow_cmap(levels, colors)
+    fig, ax, geom = _base_map(extent, us_overlay=(r.get('src') != 'gfs'))
+    ticks = list(levels)
 
-    fig, ax, geom = _base_map(extent)
-    im = ax.imshow(sub, extent=imx, origin='upper', transform=ccrs.PlateCarree(),
-                   cmap=cmap, norm=norm, interpolation='nearest', zorder=3)
+    if r.get('src') == 'gfs':
+        lon2d, lat2d, depth_in, swe_in, run = _gfs_snow_analysis(region)
+        field = depth_in if product == 'snowdepth' else swe_in
+        print("PROGRESS 0.85 rendering", flush=True)
+        field = np.where(field >= levels[0], field, np.nan)
+        im = ax.pcolormesh(lon2d, lat2d, field, cmap=cmap, norm=norm,
+                           transform=ccrs.PlateCarree(), zorder=3, shading='nearest')
+        cover, mx = _cover_stats(field)
+        src_line = f"NOAA GFS 0.25° snow analysis  ·  {run:%d %b %Y %HZ} run"
+        src_bit = "src: NOAA GFS"
+    else:
+        grid, day = fetch_snodas(product)
+        sub, imx = _crop(grid, extent)
+        print("PROGRESS 0.85 rendering", flush=True)
+        im = ax.imshow(sub, extent=imx, origin='upper', transform=ccrs.PlateCarree(),
+                       cmap=cmap, norm=norm, interpolation='nearest', zorder=3)
+        cover, mx = _cover_stats(sub)
+        src_line = (f"NOAA NOHRSC Snow Data Assimilation System  ·  "
+                    f"valid {day:%d %b %Y}")
+        src_bit = "src: NOAA SNODAS"
+
     ax.set_extent(extent, crs=ccrs.PlateCarree())
-    ticks = [lv for lv in levels]
     _glass_cbar(fig, geom, im, 0.12, 0.76, label, ticks=ticks,
                 ticklabels=[f"{t:g}" for t in ticks], extend='max')
-
-    cover, mx = _cover_stats(sub)
     cover_str = f"{cover:.1f}" if cover < 10 else f"{cover:.0f}"
-    main = (f"SNODAS {unit_title} — {r['name']}\n"
-            f"NOAA NOHRSC Snow Data Assimilation System  ·  valid {day:%d %b %Y}")
-    bits = [f"snow cover {cover_str}% of area", f"deepest {mx:.0f} in",
-            "src: NOAA SNODAS"]
+    prefix = "SNODAS" if r.get('src') != 'gfs' else "GFS"
+    main = f"{prefix} {unit_title} — {r['name']}\n{src_line}"
+    bits = [f"snow cover {cover_str}% of area", f"deepest {mx:.0f} in", src_bit]
     return _finish(fig, ax, geom, main, bits, output)
 
 
 def render_snowdepth(region='conus', output=None):
-    return _render_snodas('snowdepth', region,
-                          output or os.path.join(OUTPUT_DIR, f"snow_snowdepth_{region}.png"))
+    return _render_analysis('snowdepth', region,
+                            output or os.path.join(OUTPUT_DIR, f"snow_snowdepth_{region}.png"))
 
 
 def render_swe(region='conus', output=None):
-    return _render_snodas('swe', region,
-                          output or os.path.join(OUTPUT_DIR, f"snow_swe_{region}.png"))
+    return _render_analysis('swe', region,
+                            output or os.path.join(OUTPUT_DIR, f"snow_swe_{region}.png"))
 
 
 # ===========================================================================
@@ -424,6 +450,76 @@ def _read_gfs_step(path):
     return lon2d, lat2d, np.nan_to_num(apcp, nan=0.0), tmax, csnow
 
 
+def _gfs_snow_analysis(region):
+    """Global GFS f000 snow-depth + SWE analysis over a region box — the non-CONUS
+    counterpart to SNODAS. SNOD is metres, WEASD is kg/m² (= mm); both to inches,
+    with the same ice/firn ceiling as SNODAS so runaway ice-sheet values (Greenland,
+    high Asia) don't blow up the scale. Returns (lon2d, lat2d, depth_in, swe_in,
+    run)."""
+    import eccodes as ec
+    box = REGIONS[region]['extent']
+    run = _gfs_resolve_cycle()
+    hh = run.hour
+    params = {
+        'file': f"gfs.t{hh:02d}z.pgrb2.0p25.f000",
+        'dir': f"/gfs.{run:%Y%m%d}/{hh:02d}/atmos",
+        'var_SNOD': 'on', 'var_WEASD': 'on', 'lev_surface': 'on',
+        'subregion': '', 'leftlon': box[0], 'rightlon': box[1],
+        'toplat': box[3], 'bottomlat': box[2],
+    }
+    path = None
+    for t in range(3):
+        try:
+            rr = requests.get(GFS_CGI, params=params, headers=_HDRS, timeout=180)
+            if rr.status_code == 200 and rr.content.startswith(b'GRIB'):
+                import tempfile
+                tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+                tf.write(rr.content)
+                tf.close()
+                path = tf.name
+                break
+        except Exception:                            # noqa: BLE001
+            pass
+        time.sleep(2.0 * (t + 1))
+    if path is None:
+        raise RuntimeError("GFS snow-analysis grib-filter failed")
+    lon2d = lat2d = snod = weasd = None
+    try:
+        with open(path, 'rb') as f:
+            while True:
+                gid = ec.codes_grib_new_from_file(f)
+                if gid is None:
+                    break
+                try:
+                    sn = ec.codes_get(gid, 'shortName')
+                    ni, nj = ec.codes_get(gid, 'Ni'), ec.codes_get(gid, 'Nj')
+                    vals = np.asarray(ec.codes_get_array(gid, 'values'),
+                                      dtype='float64').reshape(nj, ni)
+                    vals[np.abs(vals) > 1e15] = np.nan
+                    if lon2d is None:
+                        lon2d = ec.codes_get_array(gid, 'longitudes').reshape(nj, ni)
+                        lat2d = ec.codes_get_array(gid, 'latitudes').reshape(nj, ni)
+                    if sn in ('sde', 'snod'):
+                        snod = vals
+                    elif sn in ('sdwe', 'weasd'):
+                        weasd = vals
+                finally:
+                    ec.codes_release(gid)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if snod is None and weasd is None:
+        raise RuntimeError("GFS snow analysis returned no SNOD/WEASD")
+    lon2d = ((lon2d + 180.0) % 360.0) - 180.0
+    depth_in = (snod if snod is not None else np.zeros_like(weasd)) * 39.3701  # m→in
+    swe_in = (weasd if weasd is not None else np.zeros_like(snod)) / MM_PER_IN  # mm→in
+    depth_in[depth_in > _SND_CEIL_IN['snowdepth']] = np.nan
+    swe_in[swe_in > _SND_CEIL_IN['swe']] = np.nan
+    return lon2d, lat2d, depth_in, swe_in, run
+
+
 def accumulate_snowfall(region, hours, run=None):
     """Fetch GFS 6-hourly to `hours` and accumulate forecast snowfall two ways:
     Kuchera-ratio and flat 10:1. Per 6 h step, the fresh liquid (0->t total
@@ -487,7 +583,7 @@ def _render_snowfall(kind, region, hours, output):
     print("PROGRESS 0.9 rendering", flush=True)
 
     cmap, norm = _snow_cmap(SNOWFALL_LEVELS, SNOWFALL_COLORS)
-    fig, ax, geom = _base_map(extent)
+    fig, ax, geom = _base_map(extent, us_overlay=(r.get('src') != 'gfs'))
     field = np.where(field >= SNOWFALL_LEVELS[0], field, np.nan)
     mesh = ax.pcolormesh(lon2d, lat2d, field, cmap=cmap, norm=norm,
                          transform=ccrs.PlateCarree(), zorder=3, shading='nearest')

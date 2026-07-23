@@ -5257,8 +5257,11 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.snow_product)
         self.snow_region = _combo(
             ["CONUS", "Western U.S.", "Rockies", "Sierra / California",
-             "Pacific NW / Cascades", "Upper Midwest / Great Lakes", "Northeast"],
-            "CONUS", width=200)
+             "Pacific NW / Cascades", "Upper Midwest / Great Lakes", "Northeast",
+             "Europe", "Middle East", "Himalaya / Central Asia",
+             "SE Australia / New Zealand", "Greenland / Arctic",
+             "Northern Hemisphere"],
+            "CONUS", width=210)
         r.addWidget(self.snow_region)
         r.addWidget(QLabel("forecast length:"))
         self.snow_hours = _combo(["24 h", "48 h", "72 h", "96 h", "120 h"],
@@ -6135,8 +6138,12 @@ class WeatherLauncherApp(QMainWindow):
                 "Snowfall — 10:1 (GFS)": "snow10"}[self.snow_product.currentText()]
         region = {"CONUS": "conus", "Western U.S.": "west", "Rockies": "rockies",
                   "Sierra / California": "sierra", "Pacific NW / Cascades": "cascades",
-                  "Upper Midwest / Great Lakes": "midwest",
-                  "Northeast": "northeast"}[self.snow_region.currentText()]
+                  "Upper Midwest / Great Lakes": "midwest", "Northeast": "northeast",
+                  "Europe": "europe", "Middle East": "mideast",
+                  "Himalaya / Central Asia": "centasia",
+                  "SE Australia / New Zealand": "australia",
+                  "Greenland / Arctic": "greenland",
+                  "Northern Hemisphere": "nhemis"}[self.snow_region.currentText()]
         script = SCRIPT_FILES.get("snow_maps")
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
