@@ -354,6 +354,7 @@ SCRIPT_FILES = {
     "atl_sst_currents": "atl_sst_currents.py",
     "epac_sst_currents": "epac_sst_currents.py",
     "wpac_sst_currents": "wpac_sst_currents.py",
+    "gfswave_maps": "gfswave_maps.py",
     "skewt": "skewt.py",
     "astro": "astro.py",
     "windrose": "windrose.py",
@@ -364,6 +365,10 @@ SCRIPT_FILES = {
     "main_cli": "frostbyte.py",
     "fcst_meteogram": "forecast_meteogram.py",
     "obs_meteogram": "obs_meteogram.py",
+    "gefs_plume": "gefs_plume_meteogram.py",
+    "climate_indices": "climate_indices.py",
+    "anomaly_maps": "anomaly_maps.py",
+    "hydro_maps": "hydro_maps.py",
     "tc_diag": "tc_diagnostics.py",
     "tc_recon": "tc_recon.py",
 }
@@ -4324,7 +4329,7 @@ class WeatherLauncherApp(QMainWindow):
         self.specialty_subtabs = sub   # _goto_polar_tab jumps here
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
-                     "Polar", "Space & Astro"):
+                     "Polar", "Space & Astro", "Climate", "Hydrology"):
             sp = QWidget()
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
@@ -4535,6 +4540,28 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_sst_currents, width=60))
 
+        # Ocean waves & swell — NOAA GFS-Wave (public WAVEWATCH III). One global
+        # download serves every region (cached like RTOFS). fhr=0 is the analysis
+        # nowcast; a forecast hour steps the same file. "Point forecast" uses the
+        # lat/lon box and ignores the region.
+        r = _hrow(trop)
+        r.addWidget(_bold("Waves / Swell"))
+        self.wave_product = _combo(
+            ["Sig wave height", "Primary swell", "Wind-sea", "Swell trains",
+             "Point forecast"], "Sig wave height", width=140)
+        r.addWidget(self.wave_product)
+        self.wave_region = _combo(
+            ["Global", "Atlantic", "E. Pacific", "W. Pacific", "US East",
+             "US West", "Mideast"], "Atlantic", width=105)
+        r.addWidget(self.wave_region)
+        self.wave_fhr = _entry("fhr / hours", width=78, text="0")
+        r.addWidget(self.wave_fhr)
+        self.wave_pt = _entry("lat/lon (point)", width=110)
+        r.addWidget(self.wave_pt)
+        gl = QLabel("GFS-Wave / WW3"); gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_gfswave, width=60))
+
         r = _hrow(trop)
         r.addWidget(_bold("Meso Model"))
         self.meso_storm = _entry("TC (09W, WP092026)", width=130); r.addWidget(self.meso_storm)
@@ -4588,6 +4615,19 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_fcst_meteogram, width=60))
+
+        # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
+        # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
+        # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
+        r = _hrow(met)
+        r.addWidget(_bold("Ens Plume"))
+        self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.gefs_plume_loc, 1)
+        self.gefs_plume_hours = _entry("fhr spec (def: 0-240/6)", width=140)
+        r.addWidget(self.gefs_plume_hours)
+        gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_gefs_plume, width=60))
 
         # --- Windrose ---
         wind = sub_pages["Windrose"]
@@ -4677,6 +4717,54 @@ class WeatherLauncherApp(QMainWindow):
                            "bands = HF band conditions"))
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_space_wx_chart, width=60))
+
+        # --- Climate & Teleconnections (the slow modes that steer weeks-seasons)
+        clim = sub_pages["Climate"]
+        r = _hrow(clim)
+        r.addWidget(_bold("Climate / Teleconnections"))
+        self.climate_product = _combo(
+            ["MJO phase diagram", "ENSO monitor", "Teleconnections (AO/NAO/PNA)"],
+            "MJO phase diagram", width=245)
+        r.addWidget(self.climate_product)
+        self.climate_days = _entry("MJO days (dflt 60)", width=150)
+        r.addWidget(self.climate_days)
+        gl = QLabel("MJO (OMI) · ENSO/ONI · AO/NAO/PNA — CPC/NOAA indices")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_climate, width=60))
+
+        # Departure-from-normal maps: GFS analysis − NCEP 1991-2020 daily LTM.
+        r = _hrow(clim)
+        r.addWidget(_bold("Anomaly maps"))
+        self.anomaly_product = _combo(
+            ["500-hPa height", "2-m temperature", "MSLP"],
+            "500-hPa height", width=160)
+        r.addWidget(self.anomaly_product)
+        self.anomaly_region = _combo(
+            ["Global", "N. Hemisphere", "S. Hemisphere", "CONUS", "Europe"],
+            "Global", width=140)
+        r.addWidget(self.anomaly_region)
+        gl = QLabel("departure from 1991–2020 daily normal")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_anomaly, width=60))
+
+        # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
+        hyd = sub_pages["Hydrology"]
+        r = _hrow(hyd)
+        r.addWidget(_bold("River Flood / Streamflow"))
+        self.hydro_product = _combo(
+            ["Flood status (observed)", "Flood outlook (forecast)", "Streamflow"],
+            "Flood status (observed)", width=200)
+        r.addWidget(self.hydro_product)
+        self.hydro_region = _combo(
+            ["CONUS", "Northeast", "Southeast", "Midwest / Ohio Valley",
+             "Southern Plains", "West"], "CONUS", width=170)
+        r.addWidget(self.hydro_region)
+        gl = QLabel("NOAA NWM / NWPS gauges — first run fetches ~12k (≈40 s)")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx)
@@ -5425,6 +5513,39 @@ class WeatherLauncherApp(QMainWindow):
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
+    def on_run_gfswave(self):
+        _prod = {"Sig wave height": "htsgw", "Primary swell": "swell",
+                 "Wind-sea": "windsea", "Swell trains": "swelltrains",
+                 "Point forecast": "point"}[self.wave_product.currentText()]
+        _region = {"Global": "global", "Atlantic": "atlantic", "E. Pacific": "epac",
+                   "W. Pacific": "wpac", "US East": "useast", "US West": "uswest",
+                   "Mideast": "mideast"}[self.wave_region.currentText()]
+        script_name = SCRIPT_FILES.get("gfswave_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        out_dir = fb_paths.output_dir("gfswave_maps")
+        if _prod == "point":
+            # lat/lon from the point field ("34.0/-73.0", "34,-73", "34 -73").
+            parts = [p for p in re.split(r'[,/\s]+', self.wave_pt.text().strip()) if p]
+            if len(parts) != 2:
+                self._error("Point forecast needs lat/lon, e.g. 34.0/-73.0")
+                return
+            output_name = os.path.join(out_dir, "gfswave_point.png")
+            cmd = [sys.executable, script_name, "point", output_name,
+                   "--lat", parts[0], "--lon", parts[1]]
+            # The fhr field doubles as the forecast-hour spec for a point run when
+            # it looks like one (e.g. 0-120/6); a bare "0" falls back to the default.
+            hspec = self.wave_fhr.text().strip()
+            if any(c in hspec for c in '-,') :
+                cmd += ["--hours", hspec]
+        else:
+            fhr = (self.wave_fhr.text().strip() or "0").split('-')[0].split(',')[0]
+            output_name = os.path.join(out_dir, f"gfswave_{_prod}_{_region}.png")
+            cmd = [sys.executable, script_name, _prod, output_name,
+                   "--region", _region, "--fhr", fhr]
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
     def on_run_meteogram(self):
         icao = self.meteogram_icao.text().strip()
         hours = self.meteogram_hours.text().strip() or "0"
@@ -5443,6 +5564,65 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, SCRIPT_FILES["fcst_meteogram"], loc]
         if hours.isdigit():
             cmd.extend(["--hoursforward", hours])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_gefs_plume(self):
+        loc = self.gefs_plume_loc.text().strip()
+        hours = self.gefs_plume_hours.text().strip()
+        if not loc:
+            self._error("Valid ICAO or lat/lon required (e.g., KATL or 34.1/-84.8).")
+            return
+        cmd = [sys.executable, SCRIPT_FILES["gefs_plume"], loc]
+        if hours:
+            cmd.extend(["--hours", hours])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_climate(self):
+        prod = {"MJO phase diagram": "mjo", "ENSO monitor": "enso",
+                "Teleconnections (AO/NAO/PNA)": "teleconnections"}[
+                    self.climate_product.currentText()]
+        script = SCRIPT_FILES.get("climate_indices")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        out = os.path.join(fb_paths.output_dir("climate_indices"), f"climate_{prod}.png")
+        cmd = [sys.executable, script, prod, out]
+        if prod == "mjo":
+            days = self.climate_days.text().strip()
+            if days.isdigit():
+                cmd.extend(["--days", days])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_anomaly(self):
+        prod = {"500-hPa height": "z500", "2-m temperature": "t2m",
+                "MSLP": "mslp"}[self.anomaly_product.currentText()]
+        region = {"Global": "global", "N. Hemisphere": "nhem",
+                  "S. Hemisphere": "shem", "CONUS": "conus",
+                  "Europe": "europe"}[self.anomaly_region.currentText()]
+        script = SCRIPT_FILES.get("anomaly_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        out = os.path.join(fb_paths.output_dir("anomaly_maps"),
+                           f"anomaly_{prod}_{region}.png")
+        cmd = [sys.executable, script, prod, out, "--region", region]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_hydro(self):
+        prod = {"Flood status (observed)": "floodstatus",
+                "Flood outlook (forecast)": "floodoutlook",
+                "Streamflow": "streamflow"}[self.hydro_product.currentText()]
+        region = {"CONUS": "conus", "Northeast": "northeast",
+                  "Southeast": "southeast", "Midwest / Ohio Valley": "midwest",
+                  "Southern Plains": "splains", "West": "west"}[
+                      self.hydro_region.currentText()]
+        script = SCRIPT_FILES.get("hydro_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        out = os.path.join(fb_paths.output_dir("hydro_maps"),
+                           f"hydro_{prod}_{region}.png")
+        cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_astro(self):
