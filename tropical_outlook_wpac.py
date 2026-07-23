@@ -354,15 +354,30 @@ async def fetch_abpw_disturbances(session):
                 continue
             if 'AREA OF CONVECTION' not in it and 'INVEST' not in it:
                 continue
-            # Drop cancelled/dead invests. When JTWC downgrades a disturbance it
-            # keeps the numbered item (so it still says "AREA OF CONVECTION (INVEST
-            # 98W)") but flags it "HAS DISSIPATED" / "NO LONGER SUSPECT". Without
-            # this guard the item has no LOW/MEDIUM/HIGH rating, defaults to LOW,
-            # and a canned invest keeps plotting as a yellow ring.
-            if 'DISSIPATED' in it or 'NO LONGER SUSPECT' in it or 'NO LONGER A SUSPECT' in it:
+            # Drop invests that are no longer a live suspect area. Two cases, and
+            # in BOTH the item still says "AREA OF CONVECTION (INVEST NNW)" with no
+            # LOW/MEDIUM/HIGH rating -> it would default to LOW and keep plotting a
+            # canned yellow ring unless we catch it here:
+            #   * Cancelled/dissipated: JTWC keeps the item but flags it
+            #     "HAS DISSIPATED" / "NO LONGER SUSPECT".
+            #   * Promoted to a warning: once the invest is upgraded to a numbered
+            #     TC the item reads "(INVEST 92W) PREVIOUSLY LOCATED NEAR ... IS NOW
+            #     THE SUBJECT OF A TROPICAL CYCLONE WARNING". The system is now drawn
+            #     from the active-storm feed (e.g. the TD 11W badge); a number-based
+            #     dedupe can't match it because the ATCF number changes on upgrade
+            #     (92W -> 11W), so left in it plots a stale LOW ring right beside its
+            #     own upgraded self.
+            dead = ('DISSIPATED' in it or 'NO LONGER SUSPECT' in it
+                    or 'NO LONGER A SUSPECT' in it)
+            promoted = ('SUBJECT OF A TROPICAL CYCLONE WARNING' in it
+                        or 'SUBJECT OF A WARNING' in it
+                        or 'UPGRADED TO' in it or 'REDESIGNATED' in it
+                        or 'HAS BECOME A TROPICAL' in it)
+            if dead or promoted:
                 mdead = re.search(r'INVEST\s+(\d{2}\s*[WCE])', it)
-                logging.info(f"ABPW: skipping dissipated/cancelled disturbance"
-                             f"{' ' + mdead.group(1).replace(' ', '') if mdead else ''}.")
+                tag = ' ' + mdead.group(1).replace(' ', '') if mdead else ''
+                logging.info(f"ABPW: skipping {'promoted' if promoted else 'dissipated/cancelled'}"
+                             f" disturbance{tag}.")
                 continue
 
             # Invest ID (optional — early disturbances may be un-numbered)
@@ -587,8 +602,55 @@ async def tropical_outlook_WPAC(output_path):
                 ax.annotate(_lat_txt(la), (px1, y[m][jr]), xytext=(7, 0),
                             ha='left', va='center', **lab_kw)
 
+            # --- ACTIVE STORMS (Tropycal, west_pacific) ---
+            # Fetch up-front (before the invest rings) so a warned, numbered TC can
+            # supersede any stale ABPW invest ring at the same spot. When JTWC
+            # upgrades an invest it assigns a NEW ATCF number (92W -> TD 11W), so a
+            # number-based dedupe can never match; a positional check does. The ABPW
+            # parser already drops the invest once the bulletin says "SUBJECT OF A
+            # TROPICAL CYCLONE WARNING", but this is the belt-and-suspenders layer
+            # for wording it doesn't catch.
+            active_storms = []
+            rt = None
+            try:
+                rt = realtime_obj.Realtime(jtwc=True)   # <-- WITHOUT jtwc=True the
+                # realtime feed only loads NHC (Atlantic/E-Pac) storms, so the
+                # west_pacific list is ALWAYS empty and no WPac badge ever plots.
+                active_storms = rt.list_active_storms(basin='west_pacific')
+            except Exception as e:
+                logging.error(f"Tropycal active-storm fetch failed: {e}")
+
+            # Positions (0-360 E) of warned, NUMBERED cyclones (invests excluded).
+            active_tc_fixes = []
+            for storm_id in active_storms:
+                try:
+                    s = rt.get_storm(storm_id)
+                    sid = str(getattr(s, 'id', storm_id) or storm_id)
+                    m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', sid)
+                    snum = int(m.group(1)) if m else None
+                    if bool(getattr(s, 'invest', False)) or (snum is not None and snum >= 90):
+                        continue
+                    slat = _last_finite(getattr(s, 'lat', None))
+                    slon = _last_finite(getattr(s, 'lon', None))
+                    if slat is None or slon is None:
+                        continue
+                    active_tc_fixes.append(((slon + 360) % 360, slat))
+                except Exception:
+                    continue
+
+            def _superseded_by_tc(d):
+                """A ring within ~5 deg of a warned numbered TC is that TC in its
+                pre-upgrade invest guise -> don't also draw the invest ring."""
+                dlon = (d['lon'] + 360) % 360
+                return any(abs(dlon - flon) <= 5.0 and abs(d['lat'] - flat) <= 5.0
+                           for flon, flat in active_tc_fixes)
+
             # --- INVEST CIRCLES (JTWC LOW/MEDIUM/HIGH tropical + cyan subtropical) ---
             for d in disturbances:
+                if _superseded_by_tc(d):
+                    logging.info(f"ABPW ring {d.get('invest_id') or '(unnumbered)'} superseded "
+                                 f"by a nearby warned TC; skipping ring.")
+                    continue
                 subt = d.get('subtropical', False)
                 color = SUBTROPICAL_COLOR if subt else get_color_from_potential(d['potential'])
                 ring = Circle((d['lon'], d['lat']), radius=2.3, transform=ccrs.PlateCarree(),
@@ -604,16 +666,6 @@ async def tropical_outlook_WPAC(output_path):
                 ax.text(d['lon'], d['lat'] + 3.0, label, transform=ccrs.PlateCarree(),
                         color=color, fontsize=13, fontweight='bold', ha='center', va='center',
                         zorder=7, path_effects=text_outline)
-
-            # --- ACTIVE STORMS (Tropycal, west_pacific) ---
-            active_storms = []
-            try:
-                rt = realtime_obj.Realtime(jtwc=True)   # <-- WITHOUT jtwc=True the
-                # realtime feed only loads NHC (Atlantic/E-Pac) storms, so the
-                # west_pacific list is ALWAYS empty and no WPac badge ever plots.
-                active_storms = rt.list_active_storms(basin='west_pacific')
-            except Exception as e:
-                logging.error(f"Tropycal active-storm fetch failed: {e}")
 
             for storm_id in active_storms:
                 try:
