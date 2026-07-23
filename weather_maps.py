@@ -987,8 +987,62 @@ def compute_vorticity(u, v, lat, lon):
     if dx.ndim == 2: v_x[:, 1:-1] = (v[:, 2:] - v[:, :-2]) / (2 * dx[:, 1:-1])
     else: v_x[:, 1:-1] = (v[:, 2:] - v[:, :-2]) / (2 * dx[:, None])
     u_y[1:-1, :] = (u[2:, :] - u[:-2, :]) / (2 * dy)
-    
+
     return (v_x - u_y) * 1e5
+
+
+def polar_vorticity(lon2d, lat2d, u, v, proj, ngrid=420):
+    """Relative vorticity (x1e-5 s^-1, matching compute_vorticity) computed on a
+    regular POLAR-STEREOGRAPHIC grid instead of lat/lon.
+
+    On a lat/lon grid the meridians converge to a point at the pole, so the
+    east-west spacing dx = R.cos(lat).dlon -> 0 and finite-difference vorticity
+    blows up into a radial 'spoke'. The stereographic projection is CONFORMAL,
+    so its grid axes stay locally orthogonal in earth space and its spacing
+    stays finite through the pole; taking the curl there (with the earth-scale
+    measured numerically from a meridian step) gives the true vorticity across
+    the whole disc, pole included. The field is sampled back to the input
+    lon/lat points so the existing plot path is unchanged. Falls back to NaN
+    (caller can substitute compute_vorticity) if the resample fails."""
+    from scipy.interpolate import griddata
+    pc = ccrs.PlateCarree()
+    lon2d = np.asarray(lon2d, float); lat2d = np.asarray(lat2d, float)
+    u = np.asarray(u, float); v = np.asarray(v, float)
+    P = proj.transform_points(pc, lon2d, lat2d)
+    X, Y = P[..., 0], P[..., 1]
+    eps = 1e-3
+    Pn = proj.transform_points(pc, lon2d, lat2d + eps)   # geographic-north step
+    Pe = proj.transform_points(pc, lon2d + eps, lat2d)   # geographic-east step
+    nx, ny = Pn[..., 0] - X, Pn[..., 1] - Y
+    ex, ey = Pe[..., 0] - X, Pe[..., 1] - Y
+    nl = np.hypot(nx, ny); el = np.hypot(ex, ey)
+    nl_s = np.where(nl > 0, nl, np.nan); el_s = np.where(el > 0, el, np.nan)
+    # earth metres per map metre (isotropic on a conformal map): a meridian step
+    # is R.eps_rad on earth and `nl` on the map, both finite through the pole.
+    scale = (EARTH_RADIUS * np.deg2rad(eps)) / nl_s
+    # wind projected onto the map +X / +Y axes (earth-relative m/s)
+    Wx = u * (ex / el_s) + v * (nx / nl_s)
+    Wy = u * (ey / el_s) + v * (ny / nl_s)
+    good = (np.isfinite(X) & np.isfinite(Y) & np.isfinite(Wx)
+            & np.isfinite(Wy) & np.isfinite(scale))
+    if good.sum() < 100:
+        return np.full_like(u, np.nan)
+    pts = np.column_stack((X[good], Y[good]))
+    xs = np.linspace(np.nanmin(X[good]), np.nanmax(X[good]), ngrid)
+    ys = np.linspace(np.nanmin(Y[good]), np.nanmax(Y[good]), ngrid)
+    GX, GY = np.meshgrid(xs, ys)
+    gWx = griddata(pts, Wx[good], (GX, GY), method='linear')
+    gWy = griddata(pts, Wy[good], (GX, GY), method='linear')
+    gS = griddata(pts, scale[good], (GX, GY), method='linear')
+    dxm = xs[1] - xs[0]; dym = ys[1] - ys[0]        # uniform MAP spacings (m)
+    zeta = (np.gradient(gWy, dxm, axis=1) - np.gradient(gWx, dym, axis=0)) / gS
+    gpts = np.column_stack((GX.ravel(), GY.ravel()))
+    zr = zeta.ravel(); ok = np.isfinite(zr)
+    if ok.sum() < 100:
+        return np.full_like(u, np.nan)
+    out = griddata(gpts[ok], zr[ok], (X, Y), method='linear')
+    return out * 1e5
+
 
 def compute_advection(phi, u, v, lat, lon):
     lat_rad = np.deg2rad(lat)

@@ -671,26 +671,21 @@ def render_z500(lat_min, lon0, valid_dt):
     if not d:
         logging.error("z500 fetch failed."); return
     lon, lat, hgt, u, v = d['lon'], d['lat'], d['hgt'], d['u'], d['v']
-    # compute_vorticity leaves NaN wherever it can't centre-difference: the pole
-    # rows AND the first/last longitude COLUMNS. Zeroing the columns would paint
-    # a fabricated calm stripe down the ±180 meridian that smoothing then smears
-    # — so compute on a cyclically PADDED grid and slice the pads off: the ±180
-    # columns get real derivatives, and only the true pole singularity remains
-    # for nan_to_num. (A NaN hole is what once carved the radial spoke.)
-    k = 4
-    lonp = np.concatenate([lon[:, -k:] - 360.0, lon, lon[:, :k] + 360.0], axis=1)
-    latp = np.concatenate([lat[:, -k:], lat, lat[:, :k]], axis=1)
-    up = np.concatenate([u[:, -k:], u, u[:, :k]], axis=1)
-    vp = np.concatenate([v[:, -k:], v, v[:, :k]], axis=1)
-    # NOTE: compute_vorticity already returns display units (×10⁻⁵ s⁻¹ — the
-    # ×1e5 is inside it). An extra ×1e5 here once saturated the whole fill into
-    # binary red/blue and printed million-scale vort-max values.
-    vort = wm.compute_vorticity(up, vp, latp, lonp)[:, k:-k]
+    # Vorticity on the polar-stereographic PLANE: the pole is a regular interior
+    # point there, so the lat/lon meridian-convergence singularity — the radial
+    # spoke the old cyclic-pad curl + 6-deg pole taper fought — never forms, and
+    # real vorticity now extends cleanly through the pole. NH: cyclonic = +zeta
+    # (reds = cyclones). Falls back to the lat/lon curl if the resample fails.
+    _vproj = ccrs.NorthPolarStereo(central_longitude=lon0)
+    vort = wm.polar_vorticity(lon, lat, u, v, _vproj)
+    if vort is None or not np.isfinite(vort).any():
+        k = 4
+        lonp = np.concatenate([lon[:, -k:] - 360.0, lon, lon[:, :k] + 360.0], axis=1)
+        latp = np.concatenate([lat[:, -k:], lat, lat[:, :k]], axis=1)
+        up = np.concatenate([u[:, -k:], u, u[:, :k]], axis=1)
+        vp = np.concatenate([v[:, -k:], v, v[:, :k]], axis=1)
+        vort = wm.compute_vorticity(up, vp, latp, lonp)[:, k:-k]
     vort = np.nan_to_num(vort, nan=0.0, posinf=0.0, neginf=0.0)
-    # Taper the innermost ~6° to zero: the dx→0 singularity paints a meaningless
-    # radial pinwheel around the pole (a 3° taper still let spray reach ~82°N;
-    # finite-difference vorticity is numerically junk that close to the pole).
-    vort *= np.clip((90.0 - np.asarray(lat)) / 6.0, 0.0, 1.0)
     vs = gaussian_filter(vort, sigma=3.2, mode=_SMODE)   # unclipped — marker source
     vfill = np.clip(vs, -20.0, 20.0)                     # clipped — fill only
     lon_c, lat_c, vfill_c, hgt_c, vs_c = _cyclic(lon, lat, vfill, hgt, vs)
