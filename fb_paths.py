@@ -11,6 +11,76 @@ installed app the app dir is read-only, so they fall back to the OS per-user
 data dir. All are overridable via environment variables.
 """
 import os
+import sys
+
+
+# --- Cross-OS stdio encoding -----------------------------------------------
+def _harden_stdio():
+    """Force UTF-8 on stdout/stderr. Windows consoles and pipes default to the
+    legacy cp1252 ('charmap') encoding, which CAN'T encode the emoji products
+    print in status lines — a bare `print("🚀…")` raises UnicodeEncodeError and
+    kills the render before it saves — and it mangles Latin-1 glyphs (× -> �).
+    The installed launcher already sets PYTHONUTF8/PYTHONIOENCODING; this is the
+    belt-and-suspenders so any product is safe however it's started (dev shell,
+    cron, a future launcher). No-op when stdio is already UTF-8 (e.g. Linux)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if (stream is not None and hasattr(stream, "reconfigure")
+                    and (getattr(stream, "encoding", "") or "").lower()
+                    not in ("utf-8", "utf8")):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass   # never let stdio hardening break a product
+
+
+_harden_stdio()
+
+
+# --- eccodes definitions: point cfgrib at the bundled grib tables -----------
+def _harden_eccodes():
+    """Make cfgrib/eccodes find its definitions in the installed app.
+
+    conda-forge's eccodes is compiled with a build-time PLACEHOLDER prefix
+    (``/home/conda/feedstock_root/build_artifacts/eccodes_.../share/eccodes/
+    definitions``). conda's activation scripts normally export
+    ``ECCODES_DEFINITION_PATH`` to the real location, but the installed app
+    launches the bundled interpreter directly WITHOUT running ``conda
+    activate`` — so the var is unset and eccodes falls back to that placeholder
+    path, which doesn't exist on the user's machine. The first grib read then
+    aborts the ENTIRE process (SIGABRT, exit -6):
+
+        ECCODES ERROR : Unable to find boot.def ...
+        ecCodes assertion failed: `0' in grib_context.cc
+
+    This is why a grib product (e.g. gfswave_maps' ECMWF-Wave fallback) works
+    from a dev shell — where the env is activated — but crashes in the .deb.
+    Setting the var to the definitions bundled alongside this interpreter, before
+    eccodes' context initializes, fixes it. No-op when it's already set (dev
+    shell / user override) or when no bundled tables are found (system python
+    with its own correctly-pathed eccodes). Because the GUI imports fb_paths and
+    spawns each product as a subprocess, setting it here also propagates to every
+    child via the inherited environment."""
+    if os.environ.get("ECCODES_DEFINITION_PATH"):
+        return  # already set (activated env, or explicit user override) — respect it
+    # Candidate roots: <prefix>/share (Linux/mac conda) and <prefix>/Library/share
+    # (Windows conda). Check both sys.prefix and the interpreter's parent, since a
+    # relocated/embedded env can disagree.
+    roots = []
+    for base in (sys.prefix, os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))):
+        roots.append(os.path.join(base, "share", "eccodes"))
+        roots.append(os.path.join(base, "Library", "share", "eccodes"))
+    for eccodes_root in roots:
+        defs = os.path.join(eccodes_root, "definitions")
+        if os.path.isfile(os.path.join(defs, "boot.def")):
+            os.environ["ECCODES_DEFINITION_PATH"] = defs
+            samples = os.path.join(eccodes_root, "samples")
+            if os.path.isdir(samples):
+                os.environ.setdefault("ECCODES_SAMPLES_PATH", samples)
+            return
+
+
+_harden_eccodes()
+
 
 # --- Base dir: read-only assets --------------------------------------------
 BASE_DIR = os.environ.get("FROSTBYTE_HOME") or os.path.dirname(os.path.abspath(__file__))

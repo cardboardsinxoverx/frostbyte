@@ -4203,6 +4203,87 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
             'mslp': mean_mslp, 'init': init_dt}
 
 
+# Raw ensemble-member ATCF IDs -> excluded from the cone-intensity consensus. These are the
+# faint spaghetti on the intensity chart, NOT the main model lines; averaging them would re-
+# inject the coarse under-deepening bias. Mirrors the member patterns in the model-parsing block.
+# Used as a safety net inside intensity_main_population; the primary scope gate is
+# _intensity_chart_scope (defined by the intensity chart, near _intensity_family).
+_ENS_MEMBER_ID_RE = re.compile(
+    r'^(?:GE|AP|CP|CC|EP|EE|NP|NC)\d{2}$|^F0[0-4]\d$|^G0[0-4]\d$|^FE[0-3]\d$|^CHP\d$')
+
+
+def intensity_main_population(intensity_tracks, fhr_targets):
+    """Shared MAIN-model intensity population, aligned to fhr_targets. This is the SINGLE source of
+    truth for both the consensus cone's intensity AND the intensity chart's Consensus(Mean)/IQR, so
+    the two can never disagree -- both run the identical _intensity_chart_scope gate:
+      * ensemble-member clouds are excluded (GEFS/GEPS/EPS/NAVGEM-ens + DeepMind FGN + GenCast +
+        FBYT-ens members) -- they're the faint spaghetti, not guidance lines, and a 50-member
+        ensemble (FGN) would otherwise outvote every deterministic model 50:1 and hijack the mean;
+      * the coarse globals + their ensemble means are excluded (hurricane-scale scope), except the
+        interp-set keepers (GFS/ECMWF), matching the bold lines actually drawn on the chart;
+      * the FBYT family (baseline / -dry / -e / ens-mean) is COLLAPSED to ONE representative line
+        (its per-hour mean) so frostbyte's own aid gets a single vote, not four.
+    Returns (stack, names): stack is (n_aids, len(fhr_targets)) with NaN outside each aid's range;
+    names is the aligned list of contributing labels. Returns (None, []) if the population is empty."""
+    if not intensity_tracks:
+        return None, []
+    # SAME scope as the plotted chart lines -> the cone and the white dash are one population.
+    scoped = _intensity_chart_scope(intensity_tracks, hurricane_only=True)
+    if not scoped:
+        return None, []
+    fhr_targets = np.asarray(fhr_targets, dtype=float)
+
+    def _interp_row(_tr):
+        fh = np.asarray(_tr.get('fhr', []), dtype=float)
+        vm = np.asarray(_tr.get('vmax', []), dtype=float)
+        good = np.isfinite(fh) & np.isfinite(vm) & (vm > 0.0)
+        if int(good.sum()) < 3:
+            return None
+        o = np.argsort(fh[good])
+        return np.interp(fhr_targets, fh[good][o], vm[good][o], left=np.nan, right=np.nan)
+
+    rows, used, fbyt_rows, fbyt_names = [], [], [], []
+    for _name, _tr in scoped.items():
+        _nm = str(_name).strip()
+        if _ENS_MEMBER_ID_RE.match(_nm):    # safety net (any raw member the scope didn't drop)
+            continue
+        _row = _interp_row(_tr)
+        if _row is None:
+            continue
+        if _nm.upper().startswith('FBYT'):   # collapse the whole FBYT family to one line
+            fbyt_rows.append(_row)
+            fbyt_names.append(_nm)
+        else:
+            rows.append(_row)
+            used.append(_nm)
+    if fbyt_rows:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            rows.append(np.nanmean(np.vstack(fbyt_rows), axis=0))
+        used.append(f"FBYT*(mean of {len(fbyt_names)})")
+    if not rows:
+        return None, []
+    return np.vstack(rows), used
+
+
+def intensity_consensus_vmax(intensity_tracks, fhr_targets, min_support=2):
+    """Consensus-cone INTENSITY (kt) at fhr_targets: the per-hour MEAN of the shared MAIN-model
+    population (intensity_main_population). The cone's SHAPE/POSITION stays the TRACK-guidance mean
+    (build_consensus_forecast); only its winds come from here, because the track-member vmax mean is
+    dominated by coarse globals that under-deepen. Returns an array aligned to fhr_targets (NaN where
+    fewer than min_support aids contribute), or None if the population is too thin.  (Swap
+    nanmean->nanmedian if a lone hot hurricane run ever over-inflates the trace.)"""
+    stack, used = intensity_main_population(intensity_tracks, fhr_targets)
+    if stack is None or stack.shape[0] < min_support:
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        mean = np.nanmean(stack, axis=0)
+    support = np.sum(np.isfinite(stack), axis=0)
+    print(f"[DEBUG] Cone intensity population ({len(used)} aids, FBYT collapsed): {sorted(used)}")
+    return np.where(support >= min_support, mean, np.nan)
+
+
 # Central-pressure sourcing. JTWC does not forecast MSLP (OFCL rows carry 0 at every tau),
 # so we synthesize a trace. Global models (GFS/ECMWF/CMC/NAVGEM/UKMET) are DELIBERATELY not
 # eligible: their ~15-25 km grids can't resolve a TC eyewall, so they chronically under-deepen
@@ -6250,38 +6331,51 @@ def _intensity_family(key):
     return None
 
 
+# --- Intensity-chart SCOPE (shared) --------------------------------------------------------
+# One definition of "which aids belong on the intensity chart", used for BOTH the plotted lines
+# AND the Consensus(Mean)/IQR + cone intensity, so the white dash is exactly the mean of the bold
+# lines shown and the cone can never disagree with the chart. Hurricane-scale intensity aids only:
+# coarse globals + their ensembles get their own track products and mostly add noise here.
+_INTENSITY_GLOBAL_NAMES = {'GFS', 'ECMWF', 'UKMET', 'CMC', 'NAVGEM', 'JMA-GSM',
+                           'GFS ens mean', 'ECMWF ens mean', 'CMC ens mean', 'NAVGEM ens mean',
+                           'AIFS', 'GraphCast', 'Pangu', 'FourCastNet'}
+_INTENSITY_GLOBAL_FAMILIES = {'GEFS', 'GEPS', 'NAVGEM-ens', 'EPS'}
+# AVNI/EMXI exception: the interpolated GFS/ECMWF are core members of the classic '-I' intensity
+# set, so those deterministic lines stay even though the other coarse globals are dropped.
+_INTENSITY_INTERP_KEEP = {'GFS', 'ECMWF', 'ECMWF ens mean'}
+_INTENSITY_EXCLUDE_NAMES = {'GenCast'}   # track-only aid (weak intensity), mean line kept off
+# Member-cloud IDs kept off the intensity chart entirely: GenCast G0xx, FBYT-ens FE3x, and the
+# DeepMind FGN TC-ensemble members F0xx. The FGN members were previously shown here; Evan moved
+# them to the TRACK product only (2026-07-22) -- the DeepMind MEAN line ('DeepMind') still stays.
+_INTENSITY_MEMBER_EXCLUDE_RE = re.compile(r'(?:G0[0-4]|FE[0-3]|F0[0-4])\d')
+
+
+def _intensity_chart_scope(tracks, hurricane_only=True):
+    """Filter a track dict to the intensity chart's displayed aids. Drops GenCast + the member
+    clouds kept off the panel (GenCast / FBYT-ens / DeepMind-FGN members), and -- when
+    hurricane_only -- the coarse globals and their ensembles except the interp-set keepers."""
+    out = {k: v for k, v in tracks.items()
+           if str(k) not in _INTENSITY_EXCLUDE_NAMES
+           and not _INTENSITY_MEMBER_EXCLUDE_RE.fullmatch(str(k).strip())}
+    if hurricane_only:
+        out = {k: v for k, v in out.items()
+               if k in _INTENSITY_INTERP_KEEP
+               or (k not in _INTENSITY_GLOBAL_NAMES
+                   and _intensity_family(k) not in _INTENSITY_GLOBAL_FAMILIES)}
+    return out
+
+
 async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax, mslp, official_forecast=None, output_dir=OUTPUT_DIR):
     os.makedirs(output_dir, exist_ok=True)
-    # --- Chart scope: hurricane-scale intensity guidance only -----------------------------
-    # Coarse global models and their ensembles structurally can't resolve an intense TC core
-    # (even with the AH pressure lift they mostly add noise here), and they all get their own
-    # dedicated track products anyway. This keeps the chart to aids built FOR TC intensity:
-    # HAFS-A/B, COAMPS-TC, CHIPS (+ its CHP2-7 variants), HWRF/HMON if they ever reappear,
-    # SHIPS/LGEM/intensity consensus, and the DeepMind TC ensemble. Set False to revert.
-    HURRICANE_MODELS_ONLY = True
-    _GLOBAL_NAMES = {'GFS', 'ECMWF', 'UKMET', 'CMC', 'NAVGEM', 'JMA-GSM',
-                     'GFS ens mean', 'ECMWF ens mean', 'CMC ens mean', 'NAVGEM ens mean',
-                     'AIFS', 'GraphCast', 'Pangu', 'FourCastNet'}
-    _GLOBAL_FAMILIES = {'GEFS', 'GEPS', 'NAVGEM-ens', 'EPS'}
-    # AVNI exception: the interpolated GFS is a core member of the classic '-I' intensity
-    # set (AVNI/HFAI/CTCI/GDMI on Burg/NHC-style charts), so the GFS deterministic line is
-    # kept on this chart even though the other coarse globals are excluded.
-    _INTERP_SET_KEEP = {'GFS', 'ECMWF', 'ECMWF ens mean'}
-    # GenCast is a TRACK-ONLY aid in FrostByte (its mean rides the track map + its own
-    # ensemble chart); its intensity is its weak suit, so the mean 'GenCast' and every
-    # G0xx member are kept off this panel regardless of the scope toggle.
-    _INTENSITY_EXCLUDE = {'GenCast'}
-    tracks = {k: v for k, v in tracks.items()
-              if str(k) not in _INTENSITY_EXCLUDE
-              and not re.fullmatch(r'(G0[0-4]|FE[0-3])\d', str(k).strip())}
-    if HURRICANE_MODELS_ONLY:
-        _before = len(tracks)
-        tracks = {k: v for k, v in tracks.items()
-                  if k in _INTERP_SET_KEEP
-                  or (k not in _GLOBAL_NAMES and _intensity_family(k) not in _GLOBAL_FAMILIES)}
-        if len(tracks) != _before:
-            print(f"[DEBUG] Intensity chart: hurricane-scale scope kept {len(tracks)}/{_before} "
-                  f"aids (global models/ensembles excluded).")
+    # --- Chart scope: hurricane-scale intensity guidance only (shared _intensity_chart_scope) ---
+    # Coarse global models and their ensembles structurally can't resolve an intense TC core and
+    # get their own dedicated track products; the DeepMind FGN ensemble MEMBERS are track-only now.
+    # The SAME scope drives the Consensus(Mean)/IQR + cone below, so they always agree.
+    _before = len(tracks)
+    tracks = _intensity_chart_scope(tracks, hurricane_only=True)
+    if len(tracks) != _before:
+        print(f"[DEBUG] Intensity chart: scope kept {len(tracks)}/{_before} aids "
+              f"(globals/ensembles + FGN/GenCast/FBYT-ens members excluded).")
     fig = plt.figure(figsize=(12, 9), facecolor=BG_COLOR)
     ax = fig.add_subplot(1, 1, 1)
     ax.set_facecolor(AX_COLOR)
@@ -6546,15 +6640,11 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
 
     if tracks:
         common_fhrs = np.arange(0, 169, 6)
-        all_vmax = np.full((len(tracks), len(common_fhrs)), np.nan)
-        for i, (model, track) in enumerate(tracks.items()):
-            if str(model) in _skipped_no_vmax:
-                continue   # row stays NaN -> excluded from consensus/IQR
-            _is_main = _style.get(model) is None
-            plot_fhr, plot_vmax = _prep_trace(track, 'offset' if _is_main else MEMBER_SNAP, member=not _is_main)
-            if plot_fhr.size == 0:
-                continue
-            all_vmax[i] = np.interp(common_fhrs, plot_fhr, plot_vmax, left=np.nan, right=np.nan)
+        # Consensus/IQR over the SHARED MAIN-model population (intensity_main_population) -- the SAME
+        # aids that drive the cone intensity, FBYT collapsed to one vote, so the white dash and the
+        # cone can never disagree. `tracks` is already scope-filtered to the main lines above.
+        _cstack, _cnames = intensity_main_population(tracks, common_fhrs)
+        all_vmax = _cstack if _cstack is not None else np.full((1, len(common_fhrs)), np.nan)
             
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
@@ -7195,6 +7285,32 @@ async def spaghetti_EPAC(storm_id: str):
                 if consensus_forecast is not None and not _forecast_has_track(official_forecast):
                     _npts = int(np.count_nonzero(np.asarray(consensus_forecast['fhr']) > 0))
                     print(f"[DEBUG] NHC official forecast unavailable -> built {_npts}-pt multi-model consensus cone centerline from {len(_all_members)} members.")
+                    # Re-source the cone's INTENSITY from the intensity guidance. The centerline
+                    # POSITION stays the track-member mean, but its vmax would otherwise be the mean
+                    # of coarse TRACK models that under-deepen -> the cone read far too weak. Overwrite
+                    # vmax with the (mean) main-model intensity consensus where available, keep the
+                    # observed t=0 analysis, and re-derive MSLP from the new winds so the centerline
+                    # colors, wind-radii wedges, callouts and peak-intensity text stay self-consistent.
+                    try:
+                        _cf_fhr = np.asarray(consensus_forecast['fhr'], dtype=float)
+                        _icv = intensity_consensus_vmax(intensity_tracks, _cf_fhr)
+                        if _icv is not None:
+                            _v = np.asarray(consensus_forecast['vmax'], dtype=float).copy()
+                            _use = np.isfinite(_icv) & (_cf_fhr > 0)   # keep observed analysis at t=0
+                            _v[_use] = _icv[_use]
+                            consensus_forecast['vmax'] = _v
+                            _p = pmin_from_vmax_ah(_v)                  # winds -> basin wind-pressure
+                            if _cf_fhr.size and _cf_fhr[0] == 0:
+                                _p0 = np.asarray(consensus_forecast['mslp'], dtype=float)[0]
+                                if np.isfinite(_p0):
+                                    _p[0] = _p0                        # preserve observed t=0 MSLP
+                            consensus_forecast['mslp'] = _p
+                            _fwd = _v[_cf_fhr > 0]
+                            _pk = int(np.nanmax(_fwd)) if _fwd.size and np.any(np.isfinite(_fwd)) else 0
+                            print(f"[DEBUG] Consensus cone intensity re-sourced from the intensity "
+                                  f"guidance (mean of main intensity-chart aids): peak {_pk} kt.")
+                    except Exception as _e:
+                        print(f"[DEBUG] Cone intensity re-source failed ({_e}); keeping track-mean vmax.")
             except Exception as _e:
                 print(f"[DEBUG] Consensus cone build failed: {_e}")
                 consensus_forecast = None

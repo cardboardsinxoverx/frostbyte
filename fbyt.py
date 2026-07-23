@@ -76,13 +76,23 @@ SHEAR_PENALTY_KT_PER_KT = 1.1  # (retired) old LINEAR target loss per kt of 850-
 # Shear now brakes the target MULTIPLICATIVELY and NONLINEARLY, and a weak/forming vortex is
 # far more shear-vulnerable than a mature one. The old `- 1.1*shr` term barely dented a warm-SST
 # MPI (~150 kt), so FBYT ballooned marginal systems (97W: 25 -> 104 kt / 940 hPa while GFS/ECMWF
-# dissipated it). Calibrated (validated vs Bavi WP092026, a real 25->155 kt RI): a sustained
-# low-shear column (<=6 kt) keeps the factor ~0.9-1.0 so genuine RI is preserved, while a
-# 15-21 kt column (97W's medium range) drops it to ~0.35-0.5 and the storm weakens.
-SHEAR_KNEE_KT      = 4.0       # shear below this does ~nothing
-SHEAR_SCALE_KT     = 20.0      # nonlinear e-folding-ish scale
+# dissipated it).
+# RECALIBRATED 2026-07-22 (softened the moderate-shear cliff). The prior knee=4/scale=20/
+# floor=0.12 curve, compounded by the weak-storm multiplier below, floored the ceiling at just
+# ~15 kt of deep-layer shear for a forming storm -- so a MODERATE, routine-development shear
+# value crushed the target below the storm's own intensity and it decayed. Proof it was
+# mis-scaled: FBYT-e (fbyt_e.py) runs this SAME run_model/_shear_factor on the ECMWF environment
+# and spun WP922026 to 84 kt, while the GFS run stalled at 30 kt -- a normal few-kt GFS-vs-ECMWF
+# shear disagreement, amplified by the cliff into a develop/don't-develop bifurcation, when
+# HFAI/GDMI/multi-model consensus all took it to 55-59+ kt. New curve lets a developing storm
+# still intensify through 12-18 kt shear (WP922026 GFS now peaks ~77 kt, matching FBYT-e and the
+# guidance envelope) while genuinely hostile shear (25-40 kt) still hard-caps to the floor. Bavi's
+# low-shear RI regime (<=8 kt -> ~1.0) is unchanged, and the weak-invest RI guard is the
+# independent SPINUP_* gate (low-shear case), not this brake -- so AL91 stays protected.
+SHEAR_KNEE_KT      = 8.0       # shear below this does ~nothing (was 4; 4-8 kt is benign)
+SHEAR_SCALE_KT     = 26.0      # nonlinear e-folding-ish scale (was 20; gentler in the mid-range)
 SHEAR_EXP          = 1.5       # >1 => concave: moderate/high shear bites progressively harder
-SHEAR_FACTOR_FLOOR = 0.12      # never zero the ceiling out entirely
+SHEAR_FACTOR_FLOOR = 0.15      # never zero the ceiling out entirely (was 0.12)
 RH_REF = 50.0                  # rh factor = clip(0.6 + 0.008*RH, 0.70, 1.04); 1.0 at RH=50
 # --- dry-air-aware (FBY2) knobs: OFF by default so baseline FBYT is byte-identical ------
 # The moisture predictor blends the annulus mean with the driest/upshear quadrant, so an
@@ -452,10 +462,12 @@ def _spinup_gain(v_kt):
 
 def _shear_factor(shr_kt, v_kt):
     """Multiplicative shear brake on the target intensity, in [SHEAR_FACTOR_FLOOR, 1].
-    Nonlinear in shear and scaled by storm strength: a weak/forming vortex loses far more of
-    its ceiling per kt of shear than a mature one (strength multiplier ~1.5x at 25 kt, ~0.9x
-    at 120 kt). Replaces the old weak linear `- 1.1*shr` penalty."""
-    mult = float(np.clip(1.7 - 0.007 * v_kt, 0.85, 1.7))       # V=25->1.53, V=120->0.86
+    Nonlinear in shear and scaled by storm strength: a weak/forming vortex loses more of its
+    ceiling per kt of shear than a mature one. The strength multiplier was softened alongside
+    the knee/scale (see the SHEAR_* block) -- the old 1.7-0.007V (1.53x at 25 kt) inflated a
+    routine 15 kt of shear into an effective ~23 kt and drove the ceiling to the floor, killing
+    development the rest of the guidance carried through. Now ~1.23x at 25 kt, ~0.95x at 120."""
+    mult = float(np.clip(1.35 - 0.005 * v_kt, 0.85, 1.35))     # V=25->1.23, V=120->0.75->clip 0.85
     se = max(shr_kt * mult - SHEAR_KNEE_KT, 0.0)
     return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, SHEAR_FACTOR_FLOOR, 1.0))
 
