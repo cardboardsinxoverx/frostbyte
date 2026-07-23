@@ -4218,6 +4218,137 @@ def fetch_upper_air_model(level):
         logging.error(f"RAP fetch failed at {level} Pa: {e}")
         return None
 
+
+# Reference to the native RAP CONUS fetcher. The OCONUS adapters and
+# forecast_maps.py monkeypatch `fetch_upper_air_model` to their own GFS/NAM/HRRR
+# fetch; blend_upper_air_models blends the NAM 3 km nest ONLY when this name is
+# still the native RAP one, so the NAM tier never fires on an overseas region or
+# a forecast model (where a CONUS nest would be wrong or just a wasted fetch).
+_NATIVE_UA_FETCH = fetch_upper_air_model
+
+
+# --- NAM 3 km CONUS nest upper-air (NOMADS grib filter) --------------------
+# UCAR THREDDS does not carry the 3 km nest, so — like the HRRR-Smoke path — it
+# comes from the NOMADS filter CGI (server-side var/level/box subset), decoded
+# with _read_grib_msgs_small. blend_upper_air_models blends it as the high-res
+# tier OVER RAP, feathered to RAP beyond the nest's CONUS domain so the
+# limited-area edges (Mexico / the oceans) never reach the chart. Live uses the
+# newest cycle+fhr that lands on 'now'; --past uses the cycle+fhr that lands on
+# ANALYSIS_DT (NOMADS keeps the last few days, matching the --past window).
+_NAM3K_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_nam_conusnest.pl'
+_NAM3K_PUB = 'https://nomads.ncep.noaa.gov/pub/data/nccf/com/nam/prod/nam.{ymd}/'
+_NAM3K_FILE = 'nam.t{hh:02d}z.conusnest.hiresf{fhr:02d}.tm00.grib2'
+_NAM3K_CYCLES = (0, 6, 12, 18)
+_NAM3K_MAX_FHR = 60
+_NAM3K_STRIDE = 3          # ~9 km — plenty for the 0.1°/0.05° display mesh
+_NAM_BLEND = True          # --no-nam turns the high-res tier off
+_nam3k_run_cache = {}      # target top-of-hour -> (cycle_dt, fhr) | None
+
+
+def _nam3k_resolve(target_dt):
+    """(cycle_dt, fhr) for the NAM nest run that lands on target_dt: the newest
+    cycle <= target with fhr = whole hours to target in [0, 60] whose file is
+    actually posted (HEAD the tiny .idx). None if nothing reachable (NOMADS
+    keeps only the last few days) -> caller falls back to RAP-only."""
+    key = target_dt.replace(minute=0, second=0, microsecond=0)
+    if key.tzinfo is None:
+        key = key.replace(tzinfo=timezone.utc)
+    if key in _nam3k_run_cache:
+        return _nam3k_run_cache[key]
+    result = None
+    for back in range(0, 4):                 # up to ~3 days back (NOMADS depth)
+        day = key - timedelta(days=back)
+        for hh in sorted(_NAM3K_CYCLES, reverse=True):
+            cycle = day.replace(hour=hh)
+            if cycle > key:
+                continue
+            fhr = int(round((key - cycle).total_seconds() / 3600.0))
+            if not (0 <= fhr <= _NAM3K_MAX_FHR):
+                continue
+            url = (_NAM3K_PUB.format(ymd=cycle.strftime('%Y%m%d'))
+                   + _NAM3K_FILE.format(hh=hh, fhr=fhr) + '.idx')
+            try:
+                if requests.head(url, timeout=15,
+                                 allow_redirects=True).status_code == 200:
+                    result = (cycle, fhr)
+                    break
+            except Exception:
+                continue
+        if result:
+            break
+    _nam3k_run_cache[key] = result
+    return result
+
+
+def fetch_nam3k_upper(level, extent):
+    """NAM 3 km CONUS nest isobaric fields (HGT/TMP/RH/UGRD/VGRD) at `level` Pa
+    over `extent`, valid at the analysis/archive hour, as a dict shaped like
+    fetch_upper_air_model (2-D lat/lon, so no regular-grid assumption). None on
+    any failure so the caller simply keeps RAP-only."""
+    if not _NAM_BLEND:
+        return None
+    target = ANALYSIS_DT if ANALYSIS_DT is not None else datetime.now(timezone.utc)
+    run = _nam3k_resolve(target)
+    if run is None:
+        logging.info("NAM nest: no reachable cycle for this hour; RAP-only.")
+        return None
+    cycle, fhr = run
+    mb = int(level / 100)
+    params = {
+        'file': _NAM3K_FILE.format(hh=cycle.hour, fhr=fhr),
+        'dir': f"/nam.{cycle:%Y%m%d}",
+        'subregion': '',
+        'leftlon': extent[0] - 1.0, 'rightlon': extent[1] + 1.0,
+        'toplat': extent[3] + 1.0, 'bottomlat': extent[2] - 1.0,
+        f'lev_{mb}_mb': 'on',
+        'var_HGT': 'on', 'var_TMP': 'on', 'var_RH': 'on',
+        'var_UGRD': 'on', 'var_VGRD': 'on',
+    }
+    logging.info(f"Fetching NAM 3 km nest {mb} hPa "
+                 f"({cycle:%Y-%m-%d %HZ} F{fhr:03d})...")
+    import tempfile
+    path = None
+    try:
+        r = requests.get(_NAM3K_CGI, params=params, timeout=180)
+        r.raise_for_status()
+        if not r.content.startswith(b'GRIB'):
+            logging.warning("NAM nest filter returned non-GRIB; RAP-only.")
+            return None
+        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+        tf.write(r.content); tf.close(); path = tf.name
+        msgs = _read_grib_msgs_small(path)
+        if 'gh' not in msgs:
+            logging.warning("NAM nest reply missing geopotential height; RAP-only.")
+            return None
+        s = _NAM3K_STRIDE
+
+        def clamp(name, lo, hi):
+            if name not in msgs:
+                return None
+            v = np.asarray(msgs[name][0], dtype='float64')[::s, ::s]
+            v[(v < lo) | (v > hi)] = np.nan
+            return v
+
+        _, la, lo = msgs['gh']
+        return {
+            'lat': la[::s, ::s], 'lon': lo[::s, ::s],
+            'hgt': clamp('gh', -800, 35000),
+            'temp': clamp('t', 150, 340),
+            'rh': clamp('r', 0, 105),
+            'u': clamp('u', -200, 200),
+            'v': clamp('v', -200, 200),
+        }
+    except Exception as e:
+        logging.warning(f"NAM nest fetch failed ({e}); RAP-only.")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 # ====================================================================
 # 4. BLENDERS
 # ====================================================================
@@ -4487,85 +4618,112 @@ def apply_goes_tpw_correction(grid_x, grid_y, pwat_mm, goes, gain=0.8, clamp_mm=
         logging.error(f"GOES TPW correction failed (using pure model blend): {e}")
         return pwat_mm, None
 
-def blend_upper_air_models(level, extent):
-    """RAP only. Optimized with Delaunay Caching and Mask Stripping."""
+_UA_SOURCE_TAG = 'RAP'   # 'RAP' or 'NAM 3 km/RAP' — stamped into UA map titles
+
+
+def _interp_upper_to_grid(model, grid_x, grid_y):
+    """Interpolate a fetched upper-air dict (native 2-D lat/lon points) onto the
+    display grid. Returns (hgt, u, v, temp, rh, coverage) where `coverage` is
+    the boolean mask of cells INSIDE the model's data hull (LinearND-valid,
+    before any nearest-neighbour backfill) — the key to blending a limited-area
+    model (the NAM nest) only where it actually has data. None on failure.
+
+    One Delaunay triangulation + KD-tree is built and shared across all five
+    fields (griddata would silently redo them per variable)."""
     from scipy.spatial import Delaunay
     from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
-    
-    logging.info("Fetching and processing RAP Upper-Air data...")
-    rap = fetch_upper_air_model(level)
+    if not model or model.get('hgt') is None:
+        return None
 
-    if not rap or rap.get('hgt') is None:
+    def strip(a):
+        return None if a is None else np.ma.filled(np.asarray(a).flatten(), np.nan)
+
+    try:
+        lon = strip(model['lon']); lon = np.where(lon > 180, lon - 360, lon)
+        lat = strip(model['lat'])
+        hgt_raw = strip(model['hgt']); temp_raw = strip(model['temp'])
+        valid = ((~np.isnan(hgt_raw)) & (~np.isnan(temp_raw))
+                 & (~np.isnan(lon)) & (~np.isnan(lat)))
+        if not np.any(valid):
+            return None
+        pts = np.column_stack((lon[valid], lat[valid]))
+        hgts, temps = hgt_raw[valid], temp_raw[valid]
+        us, vs = strip(model['u'])[valid], strip(model['v'])[valid]
+        rhs = (strip(model['rh'])[valid] if model.get('rh') is not None
+               else np.zeros_like(hgts))
+        tri = Delaunay(pts)
+
+        def interp(vals, sigma):
+            lin = LinearNDInterpolator(tri, vals)
+            r = lin(grid_x, grid_y)
+            cov = ~np.isnan(r)
+            if np.any(~cov):
+                # backfill outside the hull so the field is defined everywhere;
+                # `cov` still records where the model truly reached
+                near = NearestNDInterpolator(pts, vals)
+                r[~cov] = near(grid_x[~cov], grid_y[~cov])
+            return gaussian_filter(r, sigma=sigma), cov
+
+        hgt_g, cov = interp(hgts, 2.0)
+        u_g, _ = interp(us, 1.5)
+        v_g, _ = interp(vs, 1.5)
+        temp_g, _ = interp(temps, 1.5)
+        rh_g, _ = interp(rhs, 1.5)
+        return hgt_g, u_g, v_g, temp_g, rh_g, cov
+    except Exception as e:
+        logging.error(f"Upper-air interpolation failed: {e}")
+        return None
+
+
+def blend_upper_air_models(level, extent):
+    """RAP base + NAM 3 km high-res tier. The NAM nest is blended in only where
+    it truly has data (its hull eroded a hair to drop the noisy limited-area
+    edge ring), feathered to RAP across the seam — so no skewed nest contours
+    survive over Mexico / the oceans. --no-nam, a NAM miss, or a NAM-poor
+    archive hour all fall back to plain RAP. Returns
+    (grid_x, grid_y, hgt, u, v, temp, rh) or a 7-tuple of None on RAP failure."""
+    global _UA_SOURCE_TAG
+    res = blend_grid_res()
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+
+    logging.info("Fetching and processing RAP upper-air data...")
+    rap_i = _interp_upper_to_grid(fetch_upper_air_model(level), grid_x, grid_y)
+    if rap_i is None:
         logging.error("No valid RAP upper-air data available")
         return None, None, None, None, None, None, None
+    hgt, u, v, temp, rh, _ = rap_i
+    _UA_SOURCE_TAG = 'RAP'
 
-    res = blend_grid_res()
-    grid_lon = np.arange(extent[0]-0.5, extent[1]+0.5, res)
-    grid_lat = np.arange(extent[2]-0.5, extent[3]+0.5, res)
-    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
-    
-    def strip_mask(arr):
-        """Safely flattens and removes SciPy-breaking MaskedArray wrappers."""
-        if arr is None: return None
-        return np.ma.filled(arr.flatten(), np.nan)
-    
-    try:
-        # Unmask the coordinates
-        lon = strip_mask(rap['lon'])
-        lon = np.where(lon > 180, lon - 360, lon)
-        lat = strip_mask(rap['lat'])
-        
-        # Unmask the core filtering variables
-        hgt_raw = strip_mask(rap['hgt'])
-        temp_raw = strip_mask(rap['temp'])
-        
-        valid = (~np.isnan(hgt_raw)) & (~np.isnan(temp_raw)) & (~np.isnan(lon)) & (~np.isnan(lat))
-        
-        if not np.any(valid):
-            logging.error("No valid points in RAP data")
-            return None, None, None, None, None, None, None
-        
-        # pts is now guaranteed to be a standard np.ndarray
-        pts = np.column_stack((lon[valid], lat[valid]))
-        
-        hgts = hgt_raw[valid]
-        temps = temp_raw[valid]
-        us = strip_mask(rap['u'])[valid]
-        vs = strip_mask(rap['v'])[valid]
-        
-        if rap.get('rh') is not None:
-            rhs = strip_mask(rap['rh'])[valid]
+    # Blend the NAM 3 km nest only for the native RAP CONUS analysis — never
+    # when an OCONUS adapter or forecast_maps has patched the base fetcher.
+    nam = (fetch_nam3k_upper(level, extent)
+           if fetch_upper_air_model is _NATIVE_UA_FETCH else None)
+    nam_i = _interp_upper_to_grid(nam, grid_x, grid_y) if nam else None
+    if nam_i is not None:
+        from scipy.ndimage import binary_erosion
+        nh, nu, nv, nt, nr, cov = nam_i
+        # Erode the nest coverage inward to drop its noisy edge ring, then
+        # feather the NAM->RAP seam into a 0..1 weight.
+        er_it = max(2, int(round(0.4 / res)))
+        cov_er = binary_erosion(cov, iterations=er_it, border_value=0)
+        if np.any(cov_er):
+            w = np.clip(gaussian_filter(cov_er.astype(np.float32),
+                                        sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
+
+            def mix(a_nam, a_rap):
+                return w * a_nam + (1.0 - w) * a_rap
+
+            hgt, u, v = mix(nh, hgt), mix(nu, u), mix(nv, v)
+            temp, rh = mix(nt, temp), mix(nr, rh)
+            _UA_SOURCE_TAG = 'NAM 3 km/RAP'
+            logging.info(f"Blended NAM 3 km nest over RAP "
+                         f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full NAM).")
         else:
-            rhs = np.zeros_like(hgts)
-        
-        logging.info("Building Delaunay Triangulation geometry (Caching for speed)...")
-        # This will now succeed without the masked array ValueError
-        tri = Delaunay(pts)
-        
-        def interp_fast(vals, sigma=1.5):
-            lin = LinearNDInterpolator(tri, vals)
-            res = lin(grid_x, grid_y)
-            
-            mask = np.isnan(res)
-            if np.any(mask):
-                near = NearestNDInterpolator(pts, vals)
-                res[mask] = near(grid_x[mask], grid_y[mask])
-                
-            return gaussian_filter(res, sigma=sigma)
-        
-        logging.info("Applying cached interpolations to variables...")
-        hgt_grid = interp_fast(hgts, 2.0)
-        u_grid = interp_fast(us, 1.5)
-        v_grid = interp_fast(vs, 1.5)
-        temp_grid = interp_fast(temps, 1.5)
-        rh_grid = interp_fast(rhs, 1.5)
-        
-        logging.info("RAP upper-air data processed successfully")
-        return grid_x, grid_y, hgt_grid, u_grid, v_grid, temp_grid, rh_grid
-        
-    except Exception as e:
-        logging.error(f"RAP Upper-Air processing failed: {e}")
-        return None, None, None, None, None, None, None
+            logging.info("NAM nest coverage vanished after erosion; RAP-only.")
+    logging.info("Upper-air data processed successfully")
+    return grid_x, grid_y, hgt, u, v, temp, rh
     
 # ==========================================
 # --- NAVY / MARINE MODULE ---
@@ -8903,6 +9061,10 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
 
 def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level, variable, cmap, title, cb_label, levels=None, wv_background=False, plot_vort_max=False, sat_ds=None, sat_var=None, temp_500=None, wv_composite=None):
     try:
+        # Stamp the actual source into the CONUS titles when the NAM nest was
+        # blended in (adapter titles don't say 'RAP', so they're untouched).
+        if _UA_SOURCE_TAG and _UA_SOURCE_TAG != 'RAP' and 'RAP' in title:
+            title = title.replace('RAP', _UA_SOURCE_TAG, 1)
         heights_dam = hgt / 10.0
         
         u_wind_knots = u * 1.94384
@@ -10312,6 +10474,9 @@ def main():
                                     "ffmpeg is available")
     sector_parent.add_argument('--fps', default='8', metavar='N',
                                help='animation playback rate (with --animate)')
+    sector_parent.add_argument('--no-nam', action='store_true',
+                               help='upper-air maps: skip the NAM 3 km nest '
+                                    'high-res tier and render pure RAP')
 
     # Surface analysis: NDBC buoy (water) and METAR (land) obs are both
     # assimilated into the grids by default (live-obs only, so --past skips
@@ -10434,6 +10599,10 @@ def main():
     if getattr(args, 'no_cities', False):
         global _OUTLOOK_CITIES
         _OUTLOOK_CITIES = False
+
+    if getattr(args, 'no_nam', False):
+        global _NAM_BLEND
+        _NAM_BLEND = False
 
     if getattr(args, 'no_buoys', False):
         global _BUOY_OBS
