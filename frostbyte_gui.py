@@ -449,7 +449,12 @@ class ScriptRunner(QObject):
             self.sig_log.emit("FrostByte Terminal > " + " ".join(self.command) + "\n")
             self.sig_log.emit("=" * 60 + "\n")
 
-            child_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+            # PYTHONUTF8/IOENCODING: products print emoji in status lines; on a
+            # Windows console (cp1252) that raises UnicodeEncodeError and kills
+            # the render before it saves. Force UTF-8 stdout regardless of how
+            # the GUI itself was launched. No-op on Linux (already UTF-8).
+            child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
+                         "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
             # Wrap in a resource-capped cgroup scope so the whole job tree (this
             # script + every frame-pool worker) shares one hard MemoryMax and can
             # never OOM the desktop; no-op if scopes are unavailable. `--scope`

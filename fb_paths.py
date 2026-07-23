@@ -11,6 +11,30 @@ installed app the app dir is read-only, so they fall back to the OS per-user
 data dir. All are overridable via environment variables.
 """
 import os
+import sys
+
+
+# --- Cross-OS stdio encoding -----------------------------------------------
+def _harden_stdio():
+    """Force UTF-8 on stdout/stderr. Windows consoles and pipes default to the
+    legacy cp1252 ('charmap') encoding, which CAN'T encode the emoji products
+    print in status lines — a bare `print("🚀…")` raises UnicodeEncodeError and
+    kills the render before it saves — and it mangles Latin-1 glyphs (× -> �).
+    The installed launcher already sets PYTHONUTF8/PYTHONIOENCODING; this is the
+    belt-and-suspenders so any product is safe however it's started (dev shell,
+    cron, a future launcher). No-op when stdio is already UTF-8 (e.g. Linux)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if (stream is not None and hasattr(stream, "reconfigure")
+                    and (getattr(stream, "encoding", "") or "").lower()
+                    not in ("utf-8", "utf8")):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass   # never let stdio hardening break a product
+
+
+_harden_stdio()
+
 
 # --- Base dir: read-only assets --------------------------------------------
 BASE_DIR = os.environ.get("FROSTBYTE_HOME") or os.path.dirname(os.path.abspath(__file__))
