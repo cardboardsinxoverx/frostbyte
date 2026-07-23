@@ -2767,6 +2767,15 @@ class WeatherLauncherApp(QMainWindow):
                                     "fire dry-thunderstorm areas. Off renders "
                                     "the plain probability/category fills.")
         pastrow.addWidget(self.conus_hatch)
+        # WWA chart only: underlay live MRMS base reflectivity beneath the
+        # hazards. Off by default (clean base); on appends --radar to `wwa`.
+        self.conus_wwa_radar = _switch("WWA radar")
+        self.conus_wwa_radar.setToolTip("Watches/Warnings/Advisories chart "
+                                        "only: underlay live MRMS base "
+                                        "reflectivity beneath the hazard "
+                                        "polygons. Ignored by every other "
+                                        "product.")
+        pastrow.addWidget(self.conus_wwa_radar)
         # Monsoonal trough / ITCZ axis on the tropical basins' surface analysis
         # (ATL / WPAC / AU / MIDEAST mslp). Off by default; on appends --itcz.
         self.regional_itcz = _switch("ITCZ / monsoon trough")
@@ -3814,6 +3823,10 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_hatch", None) is not None
                 and not self.conus_hatch.isChecked()):
             cmd += ["--no-hatch"]
+        if (subcommand == "wwa"
+                and getattr(self, "conus_wwa_radar", None) is not None
+                and self.conus_wwa_radar.isChecked()):
+            cmd += ["--radar"]
         # Past-hour archive animation (weather_maps.py --past ... --animate).
         if getattr(self, "conus_anim", None) is not None and self.conus_anim.isChecked():
             if subcommand in self._OUTLOOK_CODES or subcommand == "wwa":
