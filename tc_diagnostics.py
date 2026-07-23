@@ -1118,7 +1118,14 @@ def plot_dvorak(ids, out_path):
     ax.set_xlabel("Date (UTC)", weight="bold",
                   color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax.xaxis_date()
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
+    # Tick at each synoptic 00Z/12Z and label the date WITH the Zulu hour. The
+    # old "%b-%d" formatter, paired with the auto-locator's 12-hourly ticks,
+    # printed the same day twice in a row (Jul-20, Jul-20, ...); showing the
+    # hour makes every tick unique and keeps the axis explicitly in UTC.
+    ax.xaxis.set_major_locator(mdates.HourLocator(byhour=(0, 12)))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d %HZ"))
+    for lb in ax.get_xticklabels():
+        lb.set_rotation(30); lb.set_ha("right"); lb.set_rotation_mode("anchor")
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
 
     # Right axis = MSW (kt) via the Dvorak table: ticks at 0.5-CI steps, labeled in kt.
