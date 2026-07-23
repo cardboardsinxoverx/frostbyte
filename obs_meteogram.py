@@ -848,9 +848,9 @@ def generate_meteogram(icao, hoursback):
             x1=axs[0].get_position().x1
         )
 
-        os.makedirs('outputs', exist_ok=True)
+        os.makedirs(fb_paths.OUTPUT_DIR, exist_ok=True)
         filename = f'meteogram_{icao}_{utc_time.strftime("%Y%m%d_%H%M")}.png'
-        out_path = os.path.join('outputs', filename)
+        out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
 
         # FrostByte watermark, bottom-left of the panel stack's lowest panel.
         if draw_map_watermark:

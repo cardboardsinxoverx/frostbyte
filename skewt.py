@@ -451,7 +451,10 @@ def station_location_label(station_code):
         return ICAO_LOCATIONS[icao]
     return icao if icao else station_code
 
-OUTPUT_DIR = fb_paths.output_dir()
+# NOTE: the per-run output dir is resolved at SAVE time in generate_skewt_plot
+# with an explicit 'skewt' product — the GUI imports this module and runs it
+# in-process, so fb_paths.output_dir()'s __main__ inference would otherwise
+# file the PNG under a frostbyte_gui/ folder instead of skewt/.
 
 def parse_bufkit_text(bufkit_text, forecast_hour):
     lines = bufkit_text.splitlines()
@@ -3159,9 +3162,10 @@ async def generate_skewt_plot(args):
         # match the saved layout instead of clipping the overhang.
         reframe_to_content(fig)
 
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_dir = fb_paths.output_dir('skewt')   # explicit product -> skewt/<date>/
+        os.makedirs(out_dir, exist_ok=True)
         clean_title = title.replace(' ', '_').replace('-', '_').replace(':', '')
-        out_path = os.path.join(OUTPUT_DIR, f"skewt_{clean_title}.png")
+        out_path = os.path.join(out_dir, f"skewt_{clean_title}.png")
 
         try:
             fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')

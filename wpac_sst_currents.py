@@ -27,6 +27,7 @@ import os
 import sys
 import time
 import logging
+import fb_paths
 import numpy as np
 import xarray as xr
 import matplotlib
@@ -261,19 +262,26 @@ def sst_currents_WPAC(output_path):
         bits.append(f"OISST analysis {oisst_date}")
     if lats is not None:
         try:
-            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join('cache', 'rtofs_today.nc'))) / 3600
+            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join(fb_paths.CACHE_DIR, 'rtofs_today.nc'))) / 3600
             bits.append(f"RTOFS nowcast ({rtofs_age_h:.0f} h old)")
         except OSError:
             bits.append("RTOFS nowcast")
     bits.append(f"Plotted {now_utc.strftime('%d/%H%MZ')} ({now.strftime('%I:%M %p %a %b %d %Y')})")
     valid_str = "   |   ".join(bits)
 
-    title_y = ax_y0 + ax_h + (top_margin_in / 2.5) / fig_height
+    # Size the title plate + emblem to FIT the top margin so they clear the map
+    # frame; the old fixed fractions sat ~3 px inside the cyan border and
+    # overflowed on tall regions (same fix as gfswave_maps._finish).
+    top_margin = 1.0 - (ax_y0 + ax_h)
+    _band_gap = min(0.012, top_margin * 0.12)
     plate_x = ax_x0 - 0.006
-    plate_h = 0.115
-    t_main = fig.text(ax_x0 + 0.005, title_y + 0.024, title_main, fontsize=14, fontweight='bold',
+    plate_h = min(0.115, top_margin - 2 * _band_gap)
+    plate_bottom = (ax_y0 + ax_h) + _band_gap
+    _main_y = plate_bottom + 0.70 * plate_h
+    _valid_y = plate_bottom + 0.24 * plate_h
+    t_main = fig.text(ax_x0 + 0.005, _main_y, title_main, fontsize=14, fontweight='bold',
                       color='white', va='center', ha='left', path_effects=text_outline, zorder=9)
-    t_valid = fig.text(ax_x0 + 0.005, title_y - 0.032, valid_str, fontsize=11, fontweight='bold',
+    t_valid = fig.text(ax_x0 + 0.005, _valid_y, valid_str, fontsize=11, fontweight='bold',
                        color=GLASS_ACCENT, va='center', ha='left', path_effects=text_outline, zorder=9)
     # Auto-fit the plate to the wider text block: the valid line grows with the
     # OISST date / RTOFS age / plotted stamps and overflowed the old fixed box.
@@ -288,20 +296,23 @@ def sst_currents_WPAC(output_path):
     # 0.022 pad: the text extent excludes the outline stroke, and the plate's
     # rounded corner curves inward right where the last glyph lands.
     plate_w = min(text_right + 0.022, (ax_x0 + ax_w) - 0.13) - plate_x
-    fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
+    fig.add_artist(FancyBboxPatch((plate_x, plate_bottom), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
                    zorder=8, mutation_aspect=0.5))
 
-    band_bottom = title_y - plate_h / 2
     right_edge = ax_x0 + ax_w
-    badge_left = draw_frostbyte_icon(fig, right_edge, band_bottom, BADGE_SIZE)
-    credit_cy = band_bottom + BADGE_SIZE / 2.0
+    badge_h = min(BADGE_SIZE, top_margin - 2 * _band_gap)
+    badge_bottom = (ax_y0 + ax_h) + (top_margin - badge_h) / 2.0
+    badge_left = draw_frostbyte_icon(fig, right_edge, badge_bottom, badge_h)
+    credit_cy = badge_bottom + badge_h / 2.0
     if badge_left is None:
-        banner_w, banner_h = 0.115, 0.052
+        banner_w = 0.115
+        banner_h = min(0.052, top_margin - 2 * _band_gap)
         badge_left = right_edge - banner_w
-        credit_cy = band_bottom + banner_h / 2.0
-        bx = fig.add_axes([badge_left, band_bottom, banner_w, banner_h], zorder=12)
+        banner_bottom = (ax_y0 + ax_h) + (top_margin - banner_h) / 2.0
+        credit_cy = banner_bottom + banner_h / 2.0
+        bx = fig.add_axes([badge_left, banner_bottom, banner_w, banner_h], zorder=12)
         base = np.array(mcolors.to_rgb(GLASS_ACCENT))
         grad = np.empty((128, 1, 3))
         for i in range(128):

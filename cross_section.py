@@ -17,6 +17,7 @@ import sys
 import shutil
 import subprocess
 import logging
+import fb_paths
 import argparse
 import pandas as pd
 import matplotlib
@@ -769,12 +770,12 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
         plt.close(fig)
         return frame_path
 
-    os.makedirs('outputs', exist_ok=True)
+    os.makedirs(fb_paths.OUTPUT_DIR, exist_ok=True)
 
     timestamp_str = valid_time.strftime("%Y%m%d_%H%M")
 
     base_name = os.path.splitext(os.path.basename(output_file))[0]
-    final_output_path = os.path.join('outputs', f"{base_name}_{coord_tag(waypoints)}_{timestamp_str}.png")
+    final_output_path = os.path.join(fb_paths.OUTPUT_DIR, f"{base_name}_{coord_tag(waypoints)}_{timestamp_str}.png")
 
     plt.savefig(final_output_path, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
     logger.info(f"✅ Cross-section plot saved to: {final_output_path}")
@@ -967,7 +968,7 @@ if __name__ == "__main__":
         logger.error("Fewer than 2 animation frames fall inside the dataset's time range.")
         sys.exit(1)
 
-    frames_dir = os.path.join('outputs',
+    frames_dir = os.path.join(fb_paths.OUTPUT_DIR,
                               f"xsect_anim_{coord_tag(waypoints)}_{target_time:%Y%m%d_%H%M}_{model_key}")
     os.makedirs(frames_dir, exist_ok=True)
     for old in os.listdir(frames_dir):

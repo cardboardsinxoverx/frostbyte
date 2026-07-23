@@ -1341,7 +1341,7 @@ def kmz_official_forecast(parsed, initial_vmax, init_dt=None):
 def fetch_ocean_currents(extent):
     print("\n[DEBUG] --- MARINE DATA FETCH (RTOFS Direct Download with Cache) ---")
     import time
-    cache_dir = "cache"
+    cache_dir = fb_paths.CACHE_DIR
     os.makedirs(cache_dir, exist_ok=True)
     temp_file = os.path.join(cache_dir, "rtofs_today.nc")
     download_needed = True

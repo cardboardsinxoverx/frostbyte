@@ -48,8 +48,15 @@ from gfswave_maps import (
 )
 
 log = logging.getLogger("anomaly")
-OUTPUT_DIR = "output"
-CACHE_DIR = os.path.join("cache", "anomaly")
+# Cache + output under the user-writable dirs (fb_paths) so they work in a
+# read-only installed app; a dev checkout resolves them back in-tree.
+try:
+    import fb_paths
+    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "anomaly")
+except Exception:
+    OUTPUT_DIR = "output"
+    CACHE_DIR = os.path.join("cache", "anomaly")
 _HDRS = {'User-Agent': 'FrostByte-Anomaly/1.0'}
 
 NOMADS = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p50.pl"

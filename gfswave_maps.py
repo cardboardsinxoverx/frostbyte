@@ -88,8 +88,13 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # NOMADS throttles bare/absent user-agents first; identify the fetcher.
 _HDRS = {'User-Agent': 'FrostByte-Marine/1.0 (GFS-Wave)'}
 _M_TO_FT = 3.28084
-CACHE_DIR = 'cache'
-OUTPUT_DIR = 'output'
+# Cache + default output go to the user-writable dirs (fb_paths) so they work
+# in a read-only installed app; a dev checkout resolves them back in-tree.
+try:
+    CACHE_DIR = fb_paths.CACHE_DIR
+    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+except (NameError, AttributeError):
+    CACHE_DIR, OUTPUT_DIR = 'cache', 'output'
 
 # --- FrostByte glass theme accents (shared across the suite) ---
 GLASS_ACCENT = '#00BFFF'
