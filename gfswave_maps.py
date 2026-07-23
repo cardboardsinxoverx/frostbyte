@@ -419,6 +419,10 @@ def _draw_land(ax):
                    edgecolor=GLASS_ACCENT, zorder=4.5)
     ax.add_feature(cfeature.BORDERS.with_scale('10m'), linewidth=0.8,
                    edgecolor=GLASS_ACCENT, alpha=0.85, zorder=4.5)
+    # State / province lines (Natural Earth 10m admin-1; 50m drops MX/Cuba/
+    # Caribbean). Thinner + dimmer than national borders so they stay subordinate.
+    ax.add_feature(cfeature.STATES.with_scale('10m'), linewidth=0.4,
+                   edgecolor=GLASS_ACCENT, alpha=0.55, zorder=4.4)
     gl = ax.gridlines(draw_labels=True, alpha=0.45, color='#8FA6FF',
                       linestyle=(0, (4, 4)), linewidth=0.6, zorder=5,
                       path_effects=_LINE_OUTLINE)
@@ -432,10 +436,15 @@ def _glass_cbar(fig, geom, mappable, x_frac, w_frac, title, ticks=None,
     """One glass-panel horizontal colorbar in the bottom margin. x_frac/w_frac
     are fractions of the map-axes width (like wpac_sst_currents._glass_bar)."""
     x0, w, fig_h = geom['x0'], geom['w'], geom['fig_h']
-    panel_y, panel_h = 0.30 / fig_h, 0.90 / fig_h
+    # Panel is tall enough to hold the title + bar + BOTH tick-label rows
+    # (number over its metric value) with margin — a shorter panel let the
+    # bottom "(0.0m)…(12.2m)" row cross the rounded cyan border.
+    panel_y, panel_h = 0.14 / fig_h, 1.16 / fig_h
     cax_y, cax_h = 0.65 / fig_h, 0.19 / fig_h
-    fig.add_artist(FancyBboxPatch((x0 + (x_frac - 0.017) * w, panel_y),
-                   (w_frac + 0.034) * w, panel_h,
+    # Pad the panel well past the bar on both sides so the outer tick labels
+    # ((0.0m) / (12.2m)) clear the rounded glass border instead of jamming it.
+    fig.add_artist(FancyBboxPatch((x0 + (x_frac - 0.030) * w, panel_y),
+                   (w_frac + 0.060) * w, panel_h,
                    boxstyle="round,pad=0,rounding_size=0.008",
                    transform=fig.transFigure, facecolor=GLASS_FILL, alpha=0.85,
                    edgecolor=GLASS_ACCENT, linewidth=1.5, zorder=30.5,
@@ -474,12 +483,23 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     valid_bits.append(f"Plotted {now_utc:%d/%H%MZ} ({now:%I:%M %p %a %b %d %Y})")
     valid_str = "   |   ".join(valid_bits)
 
-    title_y = y0 + h + (1.6 / 2.5) / fig_h
-    plate_x, plate_h = x0 - 0.006, 0.115
-    t_main = fig.text(x0 + 0.005, title_y + 0.024, title_main, fontsize=14,
+    # Top-margin furniture (title plate + emblem). The layout is fraction-of-
+    # figure and fig height varies with each region's aspect, so size the plate
+    # and emblem to FIT the margin above the map and centre them — fixed
+    # fractions overflowed into the map on tall regions (useast/uswest) and sat
+    # ~3 px inside the cyan frame even on the Atlantic.
+    top_margin = 1.0 - (y0 + h)                       # free height above the map
+    gap = min(0.012, top_margin * 0.12)               # clearance from the frame
+    plate_h = min(0.115, top_margin - 2 * gap)
+    plate_x = x0 - 0.006
+    plate_bottom = (y0 + h) + gap                     # plate bottom clears the frame
+    plate_top = plate_bottom + plate_h
+    main_y = plate_top - 0.30 * plate_h               # two-line title, upper
+    valid_y = plate_bottom + 0.24 * plate_h           # cycle/valid line, lower
+    t_main = fig.text(x0 + 0.005, main_y, title_main, fontsize=14,
                       fontweight='bold', color='white', va='center', ha='left',
                       path_effects=_TEXT_OUTLINE, zorder=9)
-    t_valid = fig.text(x0 + 0.005, title_y - 0.032, valid_str, fontsize=11,
+    t_valid = fig.text(x0 + 0.005, valid_y, valid_str, fontsize=11,
                        fontweight='bold', color=GLASS_ACCENT, va='center',
                        ha='left', path_effects=_TEXT_OUTLINE, zorder=9)
     try:
@@ -499,23 +519,26 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     _fit(t_valid)
     text_right = max(t.get_window_extent(renderer=rend).x1
                      for t in (t_main, t_valid)) / fig.bbox.width
-    plate_w = min(text_right, max_right) + 0.02 - plate_x
-    fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
+    plate_w = min(text_right, max_right) + 0.022 - plate_x
+    fig.add_artist(FancyBboxPatch((plate_x, plate_bottom), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT,
                    linewidth=2.0, zorder=8, mutation_aspect=0.5))
 
-    band_bottom = title_y - plate_h / 2
+    # Emblem: never taller than the margin, vertically centred in it, so it
+    # clears the map frame with even gaps top and bottom on every region.
+    badge_h = min(BADGE_SIZE, top_margin - 2 * gap)
+    badge_bottom = (y0 + h) + (top_margin - badge_h) / 2.0
     right_edge = x0 + w
     badge_left = None
     if draw_frostbyte_icon is not None:
         try:
-            badge_left = draw_frostbyte_icon(fig, right_edge, band_bottom, BADGE_SIZE)
+            badge_left = draw_frostbyte_icon(fig, right_edge, badge_bottom, badge_h)
         except Exception:                                     # noqa: BLE001
             badge_left = None
     if badge_left is None:
         badge_left = right_edge - 0.115
-    fig.text(badge_left - 0.006, band_bottom + BADGE_SIZE / 2.0,
+    fig.text(badge_left - 0.006, badge_bottom + badge_h / 2.0,
              "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
              color='#9AA0A6', zorder=13)
 
