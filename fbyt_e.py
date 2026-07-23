@@ -20,6 +20,7 @@ ECMWF open-data specifics (verified live 2026-07-13):
   * Deps:  pip install ecmwf-opendata eccodes  (already required by ecmwf_od.py).
 """
 import os
+import contextlib
 import tempfile
 import time
 import threading
@@ -32,12 +33,68 @@ from fbyt import (Environment, run_model, to_atcf, STEER_LEVELS, FCST_HOURS, _fm
 
 TECH_ID   = 'FBYE'
 STEP_H    = 12                                   # ECMWF fc frame spacing we pull
+UV_LEVELS = tuple(STEER_LEVELS)                  # wind levels the beta-advection steering uses
 RH_LEVELS = (600, 700, 500, 300)                 # matches fbyt.from_gfs
-PL_LEVELS = sorted(set(STEER_LEVELS) | set(RH_LEVELS), reverse=True)   # one pl request
 HALF_DEG  = 27.5                                 # box half-width, same as fbyt.from_gfs
-SOURCES   = ('ecmwf', 'aws')                     # portal first, AWS mirror fallback
-_PER_DL_TIMEOUT_S = 50.0
+# open-data mirrors, tried in order for EACH request: the ECMWF portal first (it honours
+# multi-range = one GET per frame), then the AWS / Google buckets (single-range, but NOT
+# behind the portal's 500-simultaneous-connection throttle, so they ride out a 429).
+SOURCES   = ('ecmwf', 'aws', 'google')
+_PER_DL_TIMEOUT_S = 45.0                          # hard wall-clock cap on one retrieve (outer guard)
+_READ_TIMEOUT_S   = 20.0                          # socket read timeout -> a stalled transfer raises
+_MAX_TRIES        = 2                              # 429/5xx: one retry then give up (client default 500)
+_RETRY_AFTER_S    = 3                              # ...with a 3 s pause (client default 120 s)
 LOOKBACK_CYCLES = 3                              # walk back this many 00/12z cycles
+
+
+@contextlib.contextmanager
+def _ecmwf_failfast(read_timeout=_READ_TIMEOUT_S, max_tries=_MAX_TRIES, retry_after=_RETRY_AFTER_S):
+    """Force the ecmwf-opendata client to FAIL FAST for the duration of the block.
+
+    Out of the box the client retries a 429/5xx up to 500 times, sleeping 120 s between
+    attempts (the 'Recovering from HTTP error [429] ... Retrying in 120 seconds' spam in
+    the logs). A single throttle event therefore parks the transfer for minutes -- and
+    because our retrieves run in a daemon thread that a join()-timeout can't kill, that
+    parked download keeps running in the background, re-competing for the same throttled
+    portal (you can see an abandoned cycle still downloading concurrently with its
+    successor). We patch the two multiurl entry points the client imported -- ``download``
+    (the data transfer) and ``robust`` (the index HEAD/GET) -- to retry once after a few
+    seconds then raise, and we inject a socket read timeout so a stall can't hang forever.
+    Process-global, but scoped to the ``with`` and restored in ``finally``."""
+    try:
+        from ecmwf.opendata import client as _cm
+    except Exception:                             # noqa: BLE001
+        yield
+        return
+    orig_dl, orig_robust = _cm.download, _cm.robust
+
+    def _dl(urls, target=None, **kw):
+        kw.setdefault('maximum_retries', max_tries)
+        kw.setdefault('retry_after', retry_after)
+        kw.setdefault('timeout', read_timeout)
+        return orig_dl(urls, target=target, **kw)
+
+    def _robust(call):
+        wrapped = orig_robust(call, maximum_tries=max_tries, retry_after=retry_after)
+
+        def _timed(url, *a, **k):
+            k.setdefault('timeout', read_timeout)
+            return wrapped(url, *a, **k)
+        return _timed
+
+    _cm.download, _cm.robust = _dl, _robust
+    try:
+        yield
+    finally:
+        _cm.download, _cm.robust = orig_dl, orig_robust
+
+
+def _safe_unlink(path):
+    try:
+        if path:
+            os.unlink(path)
+    except Exception:                             # noqa: BLE001
+        pass
 
 
 def _newest_00_12z(now):
@@ -76,6 +133,19 @@ def _retrieve(client, cyc, params, step, levelist=None, timeout=_PER_DL_TIMEOUT_
     return tf.name
 
 
+def _retrieve_any(clients, cyc, params, step, levelist=None):
+    """Try each (source_name, client) in turn; return (path, source_name) or (None, None).
+
+    A frame that simply isn't posted yet 404s on EVERY mirror -> (None, None) -> the caller
+    steps back to an older cycle. A frame that is throttled on the portal (429) fails fast
+    there and the next mirror serves it -- so a busy portal no longer nukes the whole run."""
+    for name, client in clients:
+        path = _retrieve(client, cyc, params, step, levelist=levelist)
+        if path is not None:
+            return path, name
+    return None, None
+
+
 def _box(lat, lon, clat, clon):
     """Index arrays for a HALF_DEG box; returns (lat_idx, lon_idx, lat_asc_order)."""
     la_m = np.where((lat >= clat - HALF_DEG) & (lat <= clat + HALF_DEG))[0]
@@ -98,7 +168,13 @@ def _crop(fld2d, la_m, lo_m, asc):
 
 
 def _load_env(clat, clon, t0, budget_s):
-    """Build a fbyt.Environment from the newest posted 00/12z ECMWF HRES cycle."""
+    """Build a fbyt.Environment from the newest posted 00/12z ECMWF HRES cycle.
+
+    Downloads only the GRIB messages the model actually consumes -- winds at UV_LEVELS and
+    RH at RH_LEVELS, split into two range requests so we don't pull the ~5 unused messages
+    the old single u,v,r x (STEER|RH) request dragged along (21 -> 16 fields/frame). ECMWF
+    open-data has no server-side area subsetting, so each field is still global and cropped
+    to the storm box locally -- that spatial overhead is unavoidable on the open portal."""
     try:
         from ecmwf.opendata import Client
         import xarray as xr
@@ -106,78 +182,85 @@ def _load_env(clat, clon, t0, budget_s):
         print(f"[DEBUG] FBYT-e: deps missing ({e}); skipping.")
         return None
 
-    fhrs = list(range(0, FCST_HOURS + 1, STEP_H))
+    # One client per mirror, built once and reused for every frame.
+    clients = []
     for source in SOURCES:
         try:
-            client = Client(source=source, model='ifs', resol='0p25',
-                            infer_stream_keyword=True)
+            clients.append((source, Client(source=source, model='ifs', resol='0p25',
+                                           infer_stream_keyword=True)))
         except Exception as e:                    # noqa: BLE001
-            print(f"[DEBUG] FBYT-e: client({source}) failed ({e}).")
-            continue
+            print(f"[DEBUG] FBYT-e: client({source}) unavailable ({e}); skipping mirror.")
+    if not clients:
+        print("[DEBUG] FBYT-e: no open-data mirror could be constructed.")
+        return None
+    src_names = '+'.join(n for n, _ in clients)
+
+    fhrs = list(range(0, FCST_HOURS + 1, STEP_H))
+    # Fetch the LAST frame first: if +120 h isn't posted on ANY mirror the cycle is
+    # incomplete, and we step back cheaply instead of pulling the earlier frames for nothing.
+    order = [FCST_HOURS] + [h for h in fhrs if h != FCST_HOURS]
+
+    _kw = dict(engine='cfgrib', backend_kwargs=dict(
+        indexpath='', filter_by_keys={'typeOfLevel': 'isobaricInhPa'}))
+
+    with _ecmwf_failfast():
         cyc = _newest_00_12z(datetime.now(timezone.utc))
         for _ in range(LOOKBACK_CYCLES):
             if time.monotonic() - t0 > budget_s:
                 print("[DEBUG] FBYT-e: budget exhausted before a full cycle loaded.")
                 return None
-            print(f"[DEBUG] FBYT-e: probing ECMWF HRES {cyc:%Y%m%d/%Hz} "
-                  f"({source}); pulling {len(fhrs)} frames...")
-            # completeness probe: the +120 h wind file must exist for this cycle
-            probe = _retrieve(client, cyc, ['u', 'v'], FCST_HOURS, levelist=[500])
-            if probe is None:
-                print(f"[DEBUG] FBYT-e: {cyc:%Y%m%d/%Hz} f{FCST_HOURS} not posted; older.")
-                cyc -= timedelta(hours=12)
-                continue
-            try:
-                os.unlink(probe)
-            except Exception:
-                pass
+            print(f"[DEBUG] FBYT-e: probing ECMWF HRES {cyc:%Y%m%d/%Hz} ({src_names}); "
+                  f"pulling {len(fhrs)} frames (uv@{len(UV_LEVELS)}L + rh@{len(RH_LEVELS)}L)...")
 
             box = None
-            u = {int(l): [] for l in STEER_LEVELS}
-            v = {int(l): [] for l in STEER_LEVELS}
-            rh = {int(l): [] for l in RH_LEVELS}
-            sst = land = lat_asc = lon_asc = None
+            la_m = lo_m = lat_asc = lat_axis = lon_asc = None
+            frames = {}                            # fh -> {'u': {lvl: 2d}, 'v': {...}, 'r': {...}}
+            sst = land = None
             ok = True
-            for fh in fhrs:
+            for fh in order:
                 if time.monotonic() - t0 > budget_s:
                     print("[DEBUG] FBYT-e: budget hit mid-fetch; abandoning cycle.")
                     ok = False
                     break
-                pl = _retrieve(client, cyc, ['u', 'v', 'r'], fh, levelist=PL_LEVELS)
-                if pl is None:
-                    print(f"[DEBUG] FBYT-e: f{fh:03d} pl unavailable; abandoning cycle.")
+                uv, _s = _retrieve_any(clients, cyc, ['u', 'v'], fh, levelist=UV_LEVELS)
+                if uv is None:
+                    # unposted on every mirror (older cycle) OR throttled out of the budget
+                    print(f"[DEBUG] FBYT-e: f{fh:03d} winds unavailable on any mirror; older cycle.")
+                    ok = False
+                    break
+                rr, _s = _retrieve_any(clients, cyc, ['r'], fh, levelist=RH_LEVELS)
+                if rr is None:
+                    print(f"[DEBUG] FBYT-e: f{fh:03d} rh unavailable; abandoning cycle.")
+                    _safe_unlink(uv)
                     ok = False
                     break
                 try:
-                    dp = xr.open_dataset(pl, engine='cfgrib', backend_kwargs=dict(
-                        indexpath='', filter_by_keys={'typeOfLevel': 'isobaricInhPa'}))
+                    du = xr.open_dataset(uv, **_kw)
+                    dr = xr.open_dataset(rr, **_kw)
                     if box is None:
-                        latv, lonv = dp['latitude'].values, dp['longitude'].values
+                        latv, lonv = du['latitude'].values, du['longitude'].values
                         b = _box(latv, lonv, clat, clon)
                         if b is None:
                             print("[DEBUG] FBYT-e: storm box empty on ECMWF grid.")
                             ok = False
-                            dp.close()
+                            du.close(); dr.close()
                             break
                         la_m, lo_m, lat_asc = b
                         lon_asc = lonv[lo_m]
                         lat_axis = latv[la_m]
                         lat_axis = lat_axis if lat_asc else lat_axis[::-1]
-                        box = (la_m, lo_m, lat_asc)
-                    for l in STEER_LEVELS:
-                        u[int(l)].append(_crop(dp['u'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc))
-                        v[int(l)].append(_crop(dp['v'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc))
-                    for l in RH_LEVELS:
-                        rh[int(l)].append(_crop(dp['r'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc))
-                    dp.close()
+                        box = True
+                    frames[fh] = {
+                        'u': {int(l): _crop(du['u'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc) for l in STEER_LEVELS},
+                        'v': {int(l): _crop(du['v'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc) for l in STEER_LEVELS},
+                        'r': {int(l): _crop(dr['r'].sel(isobaricInhPa=l).values, la_m, lo_m, lat_asc) for l in RH_LEVELS},
+                    }
+                    du.close(); dr.close()
                 finally:
-                    try:
-                        os.unlink(pl)
-                    except Exception:
-                        pass
+                    _safe_unlink(uv); _safe_unlink(rr)
                 # surface (skt SST proxy + land) once, from the analysis frame
                 if fh == 0:
-                    sf = _retrieve(client, cyc, ['skt', 'lsm'], 0)
+                    sf, _s = _retrieve_any(clients, cyc, ['skt', 'lsm'], 0)
                     if sf is not None:
                         try:
                             dss = xr.open_dataset(sf, engine='cfgrib', backend_kwargs=dict(
@@ -190,10 +273,7 @@ def _load_env(clat, clon, t0, budget_s):
                         except Exception:
                             pass
                         finally:
-                            try:
-                                os.unlink(sf)
-                            except Exception:
-                                pass
+                            _safe_unlink(sf)
                 time.sleep(0.3)
             if not ok:
                 cyc -= timedelta(hours=12)
@@ -203,14 +283,15 @@ def _load_env(clat, clon, t0, budget_s):
                 cyc -= timedelta(hours=12)
                 continue
 
-            U = {l: np.stack(u[l]) for l in u}
-            V = {l: np.stack(v[l]) for l in v}
-            RH = {l: np.stack(rh[l]) for l in rh}
-            env = Environment(np.asarray(fhrs, float), lat_axis, lon_asc,
+            fhs = sorted(frames)
+            U = {l: np.stack([frames[fh]['u'][int(l)] for fh in fhs]) for l in STEER_LEVELS}
+            V = {l: np.stack([frames[fh]['v'][int(l)] for fh in fhs]) for l in STEER_LEVELS}
+            RH = {l: np.stack([frames[fh]['r'][int(l)] for fh in fhs]) for l in RH_LEVELS}
+            env = Environment(np.asarray(fhs, float), lat_axis, lon_asc,
                               U, V, RH[600], sst, land)
             env.rh700, env.rh500, env.rh300 = RH[700], RH[500], RH[300]
-            print(f"[DEBUG] FBYT-e: ECMWF {cyc:%Y%m%d/%Hz} loaded -- {len(fhrs)} frames, "
-                  f"{lat_axis.size}x{lon_asc.size} box ({source}).")
+            print(f"[DEBUG] FBYT-e: ECMWF {cyc:%Y%m%d/%Hz} loaded -- {len(fhs)} frames, "
+                  f"{lat_axis.size}x{lon_asc.size} box ({src_names}).")
             return env
     return None
 
