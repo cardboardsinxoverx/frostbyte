@@ -8,7 +8,13 @@
 set -e
 
 if [ -x /opt/frostbyte/env/bin/conda-unpack ]; then
-    /opt/frostbyte/env/bin/conda-unpack || true
+    # conda-unpack's shebang is `#!/usr/bin/env python`, but a Debian host often
+    # ships only python3 (no bare `python`) and the bundled env is NOT activated,
+    # so calling conda-unpack directly dies with "env: 'python': No such file or
+    # directory" — leaving the env relocated to the build prefix. Invoke it with
+    # the bundled interpreter so it always runs.
+    /opt/frostbyte/env/bin/python /opt/frostbyte/env/bin/conda-unpack \
+        || echo "frostbyte: conda-unpack failed; env paths may be unrelocated" >&2
 fi
 
 chmod 0755 /opt/frostbyte/frostbyte 2>/dev/null || true
