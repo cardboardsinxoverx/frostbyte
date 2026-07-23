@@ -2733,13 +2733,26 @@ class WeatherLauncherApp(QMainWindow):
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
 
         # Past-hour animation strip (CONUS row only): COD-mesoanalysis-style
-        # scroll through ARCHIVED RAP/HRRR/RTMA analyses. Drives
+        # scroll through ARCHIVED RAP/HRRR/RTMA analyses (with archived obs
+        # assimilated — METARs from the IEM archive over land, NDBC realtime2
+        # buoys over water). Drives
         # weather_maps.py --past B-A/step --animate off UCAR's Best time
-        # series (~last 2 days); frames land in the same flip-player/MP4
-        # pipeline as every other animation. Slider units are HOURS AGO:
-        # left handle = newest, right handle = oldest.
+        # series (~last 3 days); frames land in the same flip-player/MP4
+        # pipeline as every other animation. The SPC sector chosen in the
+        # CONUS analysis row above applies here too, so the archive scroll
+        # can zoom to any sub-sector. Slider units are HOURS AGO: left handle
+        # = newest, right handle = oldest.
         pastrow = _hrow(av)
-        pl = _bold("CONUS"); pl.setFixedWidth(54); pastrow.addWidget(pl)
+        # This label mirrors the CONUS sector combo so it is obvious the
+        # archive scroll follows the sector picked above (CONUS = full domain).
+        self.conus_past_label = _bold("CONUS")
+        self.conus_past_label.setFixedWidth(66)
+        self.conus_past_label.setToolTip(
+            "The past-hour archive uses the SPC sector chosen in the CONUS "
+            "analysis row above — pick NW…SE there (or via 🗺) to scroll an "
+            "archived sector zoom instead of the full CONUS.")
+        pastrow.addWidget(self.conus_past_label)
+        self.conus_sector.currentTextChanged.connect(self._sync_past_sector_label)
         aw = QLabel("Past hours (ago)"); aw.setObjectName("Muted")
         pastrow.addWidget(aw)
         self.conus_rng = RangeSlider(0, 48, 1, width=185)
@@ -2755,7 +2768,11 @@ class WeatherLauncherApp(QMainWindow):
         self.conus_anim = _switch("Animate past hrs")
         self.conus_anim.setToolTip("On: the CONUS Generate button renders the "
                                    "selected product at each archived hour in "
-                                   "the window and plays them as a loop/MP4")
+                                   "the window and plays them as a loop/MP4. "
+                                   "Surface analyses assimilate archived obs at "
+                                   "each hour — METARs (IEM) over land, NDBC "
+                                   "buoys over water; the sector picked above "
+                                   "applies to every frame.")
         pastrow.addWidget(self.conus_anim)
         # Outlook hatched overlays (sig-severe ≥10%, tornado CIG, fire
         # dry-thunder). Default on; off passes --no-hatch to weather_maps.py.
@@ -3762,6 +3779,15 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "regional_itcz", None) is not None
                 and self.regional_itcz.isChecked()):
             cmd.append("--itcz")
+
+    def _sync_past_sector_label(self, text):
+        """Mirror the CONUS sector combo onto the past-hours strip label so it
+        is obvious the archive scroll follows whatever sector is picked above
+        (full-domain shows 'CONUS'). Cosmetic only — the actual --sector flag
+        is still read from self.conus_sector in on_run_conus."""
+        lab = getattr(self, "conus_past_label", None)
+        if lab is not None:
+            lab.setText("CONUS" if not text or text == "CONUS" else text)
 
     def on_run_atl(self):
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"

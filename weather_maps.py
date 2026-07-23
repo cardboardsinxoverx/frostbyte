@@ -2174,12 +2174,11 @@ def fetch_buoy_obs(extent, max_age_h=2.0):
     WSPD m/s, ATMP/WTMP/DEWP degC, PRES hPa and already sea-level), so a
     single fetch covers every platform. Stations older than `max_age_h`,
     outside the (slightly inset) extent, or with no atmospheric sensor at
-    all (pure tide/wave gauges) are dropped. Current-obs feed only — under
-    --past it skips itself with a note instead of lying about the hour."""
+    all (pure tide/wave gauges) are dropped. latest_obs.txt is current-only,
+    so under --past the archive hour is served from each station's NDBC
+    realtime2 file via fetch_buoy_obs_past (same dict shape)."""
     if ANALYSIS_DT is not None:
-        logging.info("Buoy obs skipped: latest_obs.txt is current-only, "
-                     "no archive at past hours.")
-        return []
+        return fetch_buoy_obs_past(extent, ANALYSIS_DT)
     logging.info("Fetching NDBC buoy / C-MAN latest obs...")
     try:
         r = requests.get(_BUOY_URL, timeout=15)
@@ -2239,6 +2238,144 @@ def fetch_buoy_obs(extent, max_age_h=2.0):
     return obs
 
 
+# --- Archived-hour buoy source (NDBC realtime2 per-station files) ---------
+# latest_obs.txt is current-only, so --past frames pull historical marine obs
+# from each station's realtime2 file — 45 days of obs at ~10-min cadence, so
+# ONE fetch per station covers the whole --past window AND every animation
+# frame (cached for the run). The station roster + coords come from
+# latest_obs.txt (platform positions are static, so the current roster is
+# fine for archived hours). Returned in the exact shape fetch_buoy_obs
+# produces so the shared QC / Cressman code assimilates them identically.
+_NDBC_REALTIME2 = 'https://www.ndbc.noaa.gov/data/realtime2/{sid}.txt'
+_NDBC_ROSTER_CACHE = {}   # extent -> [(id, lat, lon)]
+_NDBC_PAST_CACHE = {}     # station id -> [(dt, wdir, wspd, pres, atmp, wtmp, dewp)] | None
+
+
+def _ndbc_stations_for_extent(extent):
+    """(id, lat, lon) for every NDBC / C-MAN platform inside `extent`, read
+    from latest_obs.txt (positions are static, so the current roster serves
+    archived hours). Cached per extent (stable across animation frames)."""
+    key = tuple(round(float(v), 3) for v in extent)
+    if key in _NDBC_ROSTER_CACHE:
+        return _NDBC_ROSTER_CACHE[key]
+    xmin, xmax, ymin, ymax = extent
+    pad_x, pad_y = 0.02 * (xmax - xmin), 0.02 * (ymax - ymin)
+    stations = []
+    try:
+        r = requests.get(_BUOY_URL, timeout=15)
+        r.raise_for_status()
+        for line in r.text.splitlines():
+            t = line.split()
+            if not t or t[0].startswith('#') or len(t) < 3:
+                continue
+            try:
+                lat, lon = float(t[1]), float(t[2])
+            except ValueError:
+                continue
+            if (xmin + pad_x <= lon <= xmax - pad_x
+                    and ymin + pad_y <= lat <= ymax - pad_y):
+                stations.append((t[0], lat, lon))
+    except Exception as e:
+        logging.warning(f"NDBC roster fetch failed ({e}); no archived buoys.")
+    _NDBC_ROSTER_CACHE[key] = stations
+    return stations
+
+
+def _fetch_ndbc_realtime2(sid):
+    """Parse one station's realtime2 file into
+    [(dt, wdir, wspd_ms, pres_hpa, atmp_c, wtmp_c, dewp_c)]. Cached per station
+    for the run; None on fetch failure (distinct from an empty [] for a
+    station with no met rows)."""
+    if sid in _NDBC_PAST_CACHE:
+        return _NDBC_PAST_CACHE[sid]
+
+    def num(tok, lo, hi):
+        try:
+            v = float(tok)
+        except ValueError:
+            return None                      # 'MM'
+        return v if lo <= v <= hi else None
+
+    recs = []
+    try:
+        r = requests.get(_NDBC_REALTIME2.format(sid=sid), timeout=20)
+        if r.status_code != 200:
+            _NDBC_PAST_CACHE[sid] = []
+            return []
+        for line in r.text.splitlines():
+            t = line.split()
+            if not t or t[0].startswith('#') or len(t) < 16:
+                continue
+            try:
+                dt = datetime(int(t[0]), int(t[1]), int(t[2]),
+                              int(t[3]), int(t[4]), tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            recs.append((dt,
+                         num(t[5], 0, 360),      # WDIR degT
+                         num(t[6], 0, 105),      # WSPD m/s
+                         num(t[12], 870, 1090),  # PRES hPa (sea level)
+                         num(t[13], -60, 60),    # ATMP degC
+                         num(t[14], -5, 45),     # WTMP degC
+                         num(t[15], -60, 40)))   # DEWP degC
+    except Exception:
+        _NDBC_PAST_CACHE[sid] = None
+        return None
+    _NDBC_PAST_CACHE[sid] = recs
+    return recs
+
+
+def fetch_buoy_obs_past(extent, target_dt, window_min=60):
+    """Historical NDBC buoy / C-MAN obs valid nearest `target_dt` inside
+    `extent`, in the same dict shape as fetch_buoy_obs. Each station's
+    realtime2 file (45-day archive) is fetched once and cached, so an
+    animation reuses it across every frame — only the nearest-ob pick varies.
+    Returns [] on failure so the frame falls back to the pure model blend."""
+    from concurrent.futures import ThreadPoolExecutor
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+    stations = _ndbc_stations_for_extent(extent)
+    if not stations:
+        return []
+    todo = [s for s in stations if s[0] not in _NDBC_PAST_CACHE]
+    if todo:
+        logging.info(f"Fetching archived NDBC obs for {len(todo)} stations "
+                     f"(realtime2 45-day files, cached for the run)...")
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda s: _fetch_ndbc_realtime2(s[0]), todo))
+    now = datetime.now(timezone.utc)
+    tol = window_min * 60.0
+    obs = []
+    for sid, lat, lon in stations:
+        recs = _NDBC_PAST_CACHE.get(sid)
+        if not recs:
+            continue
+        # nearest ob that actually carries a met sensor (skip wave-only rows)
+        met = [rc for rc in recs
+               if (rc[1] is not None and rc[2] is not None)
+               or rc[3] is not None or rc[4] is not None or rc[6] is not None]
+        if not met:
+            continue
+        best = min(met, key=lambda rc: abs((rc[0] - target_dt).total_seconds()))
+        if abs((best[0] - target_dt).total_seconds()) > tol:
+            continue
+        dt, wdir, wspd, pres, atmp, wtmp, dewp = best
+        wind_ok = wdir is not None and wspd is not None
+        obs.append({
+            'id': sid, 'lat': lat, 'lon': lon,
+            'age_h': (now - dt).total_seconds() / 3600.0,
+            'wdir': wdir if wind_ok else None,
+            'wspd_kt': wspd * _MS_TO_KT if wind_ok else None,
+            'pres': pres,
+            'atmp_f': atmp * 1.8 + 32.0 if atmp is not None else None,
+            'dewp_f': dewp * 1.8 + 32.0 if dewp is not None else None,
+            'wtmp_f': wtmp * 1.8 + 32.0 if wtmp is not None else None,
+        })
+    logging.info(f"NDBC archive: {len(obs)} marine stations near "
+                 f"{target_dt:%Y-%m-%d %HZ} (±{window_min} min).")
+    return obs
+
+
 def _thin_buoy_obs(obs, sep_x, sep_y):
     """Greedy min-separation thin so coastal station strings don't stack
     station plots on top of each other. Richer platforms win a slot first
@@ -2255,13 +2392,26 @@ def _thin_buoy_obs(obs, sep_x, sep_y):
     return kept
 
 
+_WATER_WEIGHT_CACHE = {}   # (bounds, shape) -> water-weight grid (or None)
+
+
 def _water_weight(grid_y, grid_x):
     """0..1 water weight on the blend grid (1 = open water, 0 = land),
     Natural Earth 50m land minus lakes, coastline softened one cell. Buoy
     corrections are scaled by this so a marine increment can bend offshore
     isobars without touching the land analysis, where RTMA is already
     obs-rich and a lake-moderated temperature would be a lie. Returns None
-    (→ corrections skip themselves) if shapely/NE data are unavailable."""
+    (→ corrections skip themselves) if shapely/NE data are unavailable.
+
+    Cached by grid bounds+shape: --past animations regenerate an identical
+    grid every frame, and the shapely land/lake union + point-in-polygon is
+    the expensive part, so the first frame builds it and the rest reuse it."""
+    ck = (round(float(grid_x.min()), 4), round(float(grid_x.max()), 4),
+          round(float(grid_y.min()), 4), round(float(grid_y.max()), 4),
+          tuple(grid_x.shape))
+    if ck in _WATER_WEIGHT_CACHE:
+        return _WATER_WEIGHT_CACHE[ck]
+    result = None
     try:
         import shapely
         from shapely.geometry import box as _sbox
@@ -2277,11 +2427,13 @@ def _water_weight(grid_y, grid_x):
         on_land = shapely.contains_xy(land, grid_x.ravel(), grid_y.ravel())
         in_lake = shapely.contains_xy(lakes, grid_x.ravel(), grid_y.ravel())
         water = ((~on_land) | in_lake).reshape(grid_x.shape).astype(np.float32)
-        return np.clip(gaussian_filter(water, sigma=1.0), 0.0, 1.0)
+        result = np.clip(gaussian_filter(water, sigma=1.0), 0.0, 1.0)
     except Exception as e:
         logging.warning(f"Water mask unavailable ({e}); buoy corrections "
                         f"will be skipped.")
-        return None
+        result = None
+    _WATER_WEIGHT_CACHE[ck] = result
+    return result
 
 
 def qc_buoy_obs(obs, grid_y, grid_x, g_temp, g_dp, g_p, w_water,
@@ -2432,8 +2584,9 @@ def ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None, extent=None
     mslp/tempgrad surface analysis and the surfrh/surfdew products so all
     three carry identical obs-corrected offshore fields. Returns the QC'd
     obs list for optional station plotting; [] when ingestion is disabled
-    (--no-buoys), archived (--past), or anything fails — the chart then
-    renders the pure model blend exactly as before.
+    (--no-buoys) or anything fails — the chart then renders the pure model
+    blend exactly as before. Under --past the obs come from the NDBC
+    realtime2 archive (fetch_buoy_obs delegates).
 
     `w_water` may be supplied by ingest_surface_obs so the (moderately
     expensive) Natural-Earth water mask is built once and shared with the
@@ -2560,12 +2713,11 @@ def fetch_metar_obs(extent, max_age_h=2.0):
     honest SLPxxx reduction, used only ≤ _METAR_MSLP_MAX_ELEV_M — above that
     it is dropped rather than derived from the altimeter). Wind is parsed
     for completeness but not assimilated (the surface blend keeps its model
-    wind, exactly as with the buoys). Current-obs feed only — under --past
-    it skips itself instead of lying about the hour."""
+    wind, exactly as with the buoys). The AWC decoded cache is current-only,
+    so under --past the archive hour is served from the IEM ASOS archive via
+    fetch_metar_obs_past (same dict shape, assimilated identically)."""
     if ANALYSIS_DT is not None:
-        logging.info("METAR obs skipped: the decoded cache is current-only, "
-                     "no archive at past hours.")
-        return []
+        return fetch_metar_obs_past(extent, ANALYSIS_DT)
     import csv
     import gzip
     logging.info("Fetching AWC decoded METAR cache...")
@@ -2673,29 +2825,197 @@ def fetch_metar_obs(extent, max_age_h=2.0):
     # ICAO stations abroad send only the QNH altimeter, so `sea_level_pressure_mb`
     # is empty for them and MSLP assimilation would starve outside the US. Fill
     # it by reducing the altimeter to MSLP with the station's actual 2 m temp
-    # (MetPy), for the low-elevation stations only (≤ _METAR_MSLP_MAX_ELEV_M,
-    # where the reduction is trustworthy) that have a temp but no reported SLP.
-    need = [o for o in obs if o['pres'] is None
-            and o['_altim_inhg'] is not None and o['atmp_f'] is not None]
-    if need:
-        try:
-            a = np.array([o['_altim_inhg'] for o in need]) * units.inHg
-            h = np.array([o['_elev_m'] for o in need]) * units.m
-            t = np.array([(o['atmp_f'] - 32.0) / 1.8 for o in need]) * units.degC
-            slp = mpcalc.altimeter_to_sea_level_pressure(a, h, t).to('hPa').magnitude
-            n_der = 0
-            for o, s in zip(need, np.atleast_1d(slp)):
-                if np.isfinite(s) and 870.0 <= s <= 1090.0:
-                    o['pres'] = float(s)
-                    n_der += 1
-            if n_der:
-                logging.info(f"METAR: derived MSLP from altimeter for {n_der} "
-                             f"stations without a reported SLP remark.")
-        except Exception as e:
-            logging.warning(f"METAR altimeter→MSLP reduction skipped ({e}).")
+    # (MetPy), for the low-elevation stations only (shared with the --past path).
+    _derive_mslp_from_altimeter(obs)
     for o in obs:                                          # drop scratch keys
         o.pop('_altim_inhg', None); o.pop('_elev_m', None)
     logging.info(f"AWC METAR cache: {len(obs)} fresh land stations in extent.")
+    return obs
+
+
+def _derive_mslp_from_altimeter(obs):
+    """Fill each ob's missing reported SLP by reducing its QNH altimeter to
+    MSLP with the station's own 2 m temp (MetPy), for the low-elevation
+    stations only (≤ _METAR_MSLP_MAX_ELEV_M, where the reduction is
+    trustworthy) that carry the scratch keys '_altim_inhg' / '_elev_m'.
+    Mutates `obs` in place; a no-op for obs that already have a reported
+    'pres' or lack an altimeter/temp. Shared by the live AWC-cache path and
+    the archived IEM path so both derive MSLP identically."""
+    need = [o for o in obs if o.get('pres') is None
+            and o.get('_altim_inhg') is not None and o.get('atmp_f') is not None]
+    if not need:
+        return
+    try:
+        a = np.array([o['_altim_inhg'] for o in need]) * units.inHg
+        h = np.array([o['_elev_m'] for o in need]) * units.m
+        t = np.array([(o['atmp_f'] - 32.0) / 1.8 for o in need]) * units.degC
+        slp = mpcalc.altimeter_to_sea_level_pressure(a, h, t).to('hPa').magnitude
+        n_der = 0
+        for o, s in zip(need, np.atleast_1d(slp)):
+            if np.isfinite(s) and 870.0 <= s <= 1090.0:
+                o['pres'] = float(s)
+                n_der += 1
+        if n_der:
+            logging.info(f"METAR: derived MSLP from altimeter for {n_der} "
+                         f"stations without a reported SLP remark.")
+    except Exception as e:
+        logging.warning(f"METAR altimeter→MSLP reduction skipped ({e}).")
+
+
+# --- Archived-hour METAR source (IEM ASOS archive) ------------------------
+# The live AWC decoded cache is current-only, so --past frames pull historical
+# obs from the Iowa State (IEM) ASOS archive instead — the same archive
+# windrose.py uses. IEM rate-limits *concurrent* requests (429), but accepts
+# every intersecting state network in ONE request, so the whole map area is a
+# single call per archive hour. Returned in the exact shape fetch_metar_obs
+# produces, so the shared QC / Cressman / altimeter→MSLP code assimilates them
+# into the past frames identically to the live obs.
+_IEM_ASOS_URL = 'https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py'
+_IEM_NET_CACHE = {}    # extent -> [state network codes]  (stable across frames)
+_IEM_PAST_CACHE = {}   # (nets, 10-min bucket, window) -> obs list
+
+
+def _iem_networks_for_extent(extent):
+    """US state ASOS network codes (e.g. 'TX_ASOS') whose state polygon
+    intersects `extent`, read from the bundled Natural Earth admin-1 layer.
+    IEM's per-state _ASOS network folds in that state's AWOS sites too, so
+    this covers the whole surface network. Any station inside the extent
+    belongs to a state whose polygon intersects it, so selecting every
+    intersecting state's network captures them all (harmless over-selection
+    at most — obs are bbox-filtered downstream). Cached per extent."""
+    key = tuple(round(float(v), 3) for v in extent)
+    if key in _IEM_NET_CACHE:
+        return _IEM_NET_CACHE[key]
+    nets = []
+    try:
+        import cartopy.io.shapereader as shpreader
+        from shapely.geometry import box as _sbox
+        xmin, xmax, ymin, ymax = extent
+        bx = _sbox(xmin, ymin, xmax, ymax)
+        shp = shpreader.natural_earth(resolution='50m', category='cultural',
+                                      name='admin_1_states_provinces_lakes')
+        found = set()
+        for rec in shpreader.Reader(shp).records():
+            a = rec.attributes
+            if a.get('admin') != 'United States of America':
+                continue
+            post = (a.get('postal') or '').strip()
+            if len(post) == 2 and rec.geometry.intersects(bx):
+                found.add(f"{post}_ASOS")
+        nets = sorted(found)
+    except Exception as e:
+        logging.warning(f"IEM network lookup failed ({e}); no archived METARs.")
+    _IEM_NET_CACHE[key] = nets
+    return nets
+
+
+def fetch_metar_obs_past(extent, target_dt, window_min=45):
+    """Historical METAR surface obs valid nearest `target_dt` inside `extent`,
+    in the same dict shape as fetch_metar_obs. Source: the IEM ASOS archive —
+    all intersecting state networks in one rate-limit-safe request, a narrow
+    ±window_min around the archive hour, keeping each station's single closest
+    ob. MSLP is the reported SLP where present, else reduced from the QNH
+    altimeter (low elevations only), exactly like the live path. Returns [] on
+    any failure so the frame falls back to the pure RAP/HRRR/RTMA blend."""
+    import csv as _csv
+    nets = _iem_networks_for_extent(extent)
+    if not nets:
+        return []
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+    ckey = (tuple(nets), int(target_dt.timestamp()) // 600, window_min)
+    if ckey in _IEM_PAST_CACHE:
+        return [dict(o) for o in _IEM_PAST_CACHE[ckey]]
+    win = timedelta(minutes=window_min)
+    s, e = target_dt - win, target_dt + win
+    params = {
+        'network': nets, 'data': ['tmpf', 'dwpf', 'mslp', 'alti'],
+        'tz': 'UTC', 'format': 'comma', 'latlon': 'yes', 'elev': 'yes',
+        'missing': 'M',
+        'year1': s.year, 'month1': s.month, 'day1': s.day,
+        'hour1': s.hour, 'minute1': s.minute,
+        'year2': e.year, 'month2': e.month, 'day2': e.day,
+        'hour2': e.hour, 'minute2': e.minute,
+    }
+    logging.info(f"Fetching archived METARs from IEM ({len(nets)} state "
+                 f"networks) near {target_dt:%Y-%m-%d %HZ}...")
+    try:
+        r = requests.get(_IEM_ASOS_URL, params=params, timeout=120)
+        r.raise_for_status()
+        rows = [x for x in _csv.reader(io.StringIO(r.text))
+                if x and not x[0].startswith('#')]
+    except Exception as ex:
+        logging.warning(f"IEM archive fetch failed ({ex}); frame renders "
+                        f"without METAR obs.")
+        return []
+    if len(rows) < 2:
+        logging.info("IEM archive returned no rows for this hour.")
+        _IEM_PAST_CACHE[ckey] = []
+        return []
+    hdr = rows[0]
+    idx = {name: i for i, name in enumerate(hdr)}
+    need_cols = ('station', 'valid', 'lon', 'lat', 'elevation',
+                 'tmpf', 'dwpf', 'mslp', 'alti')
+    if any(c not in idx for c in need_cols):
+        logging.warning("IEM archive: unexpected columns; skipping METAR obs.")
+        return []
+    xmin, xmax, ymin, ymax = extent
+    pad_x, pad_y = 0.02 * (xmax - xmin), 0.02 * (ymax - ymin)
+    now = datetime.now(timezone.utc)
+
+    def fnum(tok, lo, hi):
+        try:
+            v = float(tok)
+        except (TypeError, ValueError):
+            return None
+        return v if lo <= v <= hi else None
+
+    best = {}   # station id -> (|Δt| seconds, ob dict)  — keep the closest ob
+    for row in rows[1:]:
+        if len(row) <= idx['alti']:
+            continue
+        lat = fnum(row[idx['lat']], ymin, ymax)
+        lon = fnum(row[idx['lon']], xmin, xmax)
+        if lat is None or lon is None:
+            continue
+        if not (xmin + pad_x <= lon <= xmax - pad_x
+                and ymin + pad_y <= lat <= ymax - pad_y):
+            continue
+        try:
+            vdt = datetime.strptime(
+                row[idx['valid']], '%Y-%m-%d %H:%M').replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        atmp = fnum(row[idx['tmpf']], -80, 140)            # °F, directly measured
+        dewp = fnum(row[idx['dwpf']], -80, 100)            # °F
+        elev = fnum(row[idx['elevation']], -500, 6000)     # metres
+        low_enough = elev is not None and elev <= _METAR_MSLP_MAX_ELEV_M
+        pres = fnum(row[idx['mslp']], 870, 1090)           # hPa, reported SLP
+        if pres is not None and not low_enough:
+            pres = None                                    # unreliable aloft
+        altim = fnum(row[idx['alti']], 25.0, 33.0)         # inHg (QNH)
+        if atmp is None and dewp is None and pres is None and altim is None:
+            continue                                       # nothing assimilable
+        stid = row[idx['station']]
+        dsec = abs((vdt - target_dt).total_seconds())
+        prev = best.get(stid)
+        if prev is not None and prev[0] <= dsec:
+            continue
+        best[stid] = (dsec, {
+            'id': stid, 'lat': lat, 'lon': lon,
+            'age_h': (now - vdt).total_seconds() / 3600.0,
+            'wdir': None, 'wspd_kt': None, 'pres': pres,
+            'atmp_f': atmp, 'dewp_f': dewp, 'wtmp_f': None,
+            '_altim_inhg': altim if low_enough else None,
+            '_elev_m': elev,
+        })
+    obs = [rec for _, rec in best.values()]
+    _derive_mslp_from_altimeter(obs)
+    for o in obs:
+        o.pop('_altim_inhg', None); o.pop('_elev_m', None)
+    logging.info(f"IEM archive METARs: {len(obs)} stations near "
+                 f"{target_dt:%Y-%m-%d %HZ} (±{window_min} min).")
+    _IEM_PAST_CACHE[ckey] = [dict(o) for o in obs]
     return obs
 
 
@@ -2705,9 +3025,10 @@ def ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p, w_water=None, extent=Non
     weight (1 − water), with a tighter Cressman footprint than the buoys
     (sigma 45 km / cutoff 150 km) because the land network is dense and we
     want to sharpen mesoscale gradients, not smear them. Returns the QC'd
-    obs list (never plotted — always masked); [] when disabled (--no-metars),
-    archived (--past), or anything fails, so the chart falls back to the pure
-    blend exactly as before. `w_water` is shared from ingest_surface_obs."""
+    obs list (never plotted — always masked); [] when disabled (--no-metars)
+    or anything fails, so the chart falls back to the pure blend exactly as
+    before. Under --past the obs come from the IEM archive (fetch_metar_obs
+    delegates); `w_water` is shared from ingest_surface_obs."""
     if not _METAR_OBS:
         return []
     try:
@@ -2756,13 +3077,13 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     All the adapter extents share the feeds' -180..180 longitude convention
     (positive-east ≤ 180, straddling 0, or negative), none cross the dateline,
     so the plain bbox filter is correct without any longitude wrapping."""
-    # Build the (moderately expensive) water mask once and share it; both
-    # passes fall back to computing their own if this is None. _water_weight
-    # is internally defensive — it returns None rather than raising. Skip it
-    # entirely under --past (ANALYSIS_DT set): both feeds are current-only and
-    # early-return [], so building the mask would just be wasted work on every
-    # archived-hour / animation frame.
-    build_mask = (ANALYSIS_DT is None) and (_BUOY_OBS or _METAR_OBS)
+    # Build the (moderately expensive, now cached) water mask once and share
+    # it; both passes fall back to computing their own if this is None.
+    # _water_weight is internally defensive — it returns None rather than
+    # raising. Both feeds now have archives (METAR → IEM, buoy → NDBC
+    # realtime2), so the mask is needed whenever either ingestion is on,
+    # live or --past.
+    build_mask = _METAR_OBS or _BUOY_OBS
     w_water = _water_weight(grid_y, grid_x) if build_mask else None
     buoy_obs = ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p,
                                w_water=w_water, extent=extent)
