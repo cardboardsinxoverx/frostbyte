@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 
 from PyQt6.QtCore import Qt, QRectF, QPointF, QObject, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QCursor,
@@ -304,11 +305,19 @@ def _render_basemap(png_path, extent, ppd):
     plt.close(fig)
 
 
-def basemap_pixmap(extent, ppd):
-    path = _basemap_path(extent, ppd)
+def _ensure_basemap_png(path, extent, ppd):
+    """Render the basemap PNG to `path` if it isn't cached yet, and return the
+    path. Pure file/matplotlib/cartopy work — NO Qt — so it is safe to call
+    from a worker thread (the first render of a given extent can trigger a
+    cartopy Natural Earth shapefile download over the network, which must never
+    block the GUI thread)."""
     if not os.path.exists(path):
         _render_basemap(path, extent, ppd)
-    return QPixmap(path)
+    return path
+
+
+def basemap_pixmap(extent, ppd):
+    return QPixmap(_ensure_basemap_png(_basemap_path(extent, ppd), extent, ppd))
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +498,13 @@ class _MesoSignals(QObject):
     ready = pyqtSignal(str, object)
 
 
+class _BasemapSignals(QObject):
+    """Carries the off-thread basemap-render result back to the GUI thread.
+    `ready` payload is the rendered PNG path; `failed` carries an error string."""
+    ready = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+
 def fmt_extent(e):
     def lon(v): return f"{abs(v):g}°{'W' if v < 0 else 'E'}"
     def lat(v): return f"{abs(v):g}°{'S' if v < 0 else 'N'}"
@@ -503,17 +519,42 @@ class MapPanel:
                  title=None):
         self.extent, self.ppd = extent, ppd
         self.x0, self.y0 = origin
-        pm = basemap_pixmap(extent, ppd)
-        self.pix = scene.addPixmap(pm)
-        self.pix.setPos(self.x0, self.y0)
-        self.pix.setZValue(-1e9)
+        self.scene = scene
+        self.owner = owner
+        self.pix = None
+        self._loading = None
+        self._loader = None
+        # Callers build MapPanel as a local and discard it once __init__
+        # returns; with the async load below the panel must outlive that to
+        # receive the render signal, so pin it to the owner dialog.
+        if owner is not None:
+            try:
+                owner._live_map_panels.append(self)
+            except AttributeError:
+                owner._live_map_panels = [self]
+        # Geometry is a pure function of extent+ppd (the PNG is rendered at
+        # exactly `ppd` px/deg with zero margins), so panel size and every
+        # pos_for()/rect_for() transform are known WITHOUT the pixmap. That lets
+        # us place the dots/boxes and fit the view immediately and load only the
+        # background image asynchronously — the first render of an extent can hit
+        # a cartopy shapefile download, which used to freeze the GUI thread.
+        lon0, lon1, lat0, lat1 = extent
+        self.width = max(1, round((lon1 - lon0) * ppd))
+        self.height = max(1, round((lat1 - lat0) * ppd))
+
+        # Ocean-coloured placeholder so the scene has real bounds (fit_all works)
+        # before the map paints in.
+        self._bg = scene.addRect(
+            QRectF(self.x0, self.y0, self.width, self.height),
+            QPen(Qt.PenStyle.NoPen), QBrush(QColor(PAL["m_ocean"])))
+        self._bg.setZValue(-1.1e9)
+
         frame = QGraphicsRectItem(QRectF(self.x0, self.y0,
-                                         pm.width(), pm.height()))
+                                         self.width, self.height))
         fpen = QPen(QColor(PAL["border"])); fpen.setCosmetic(True)
         frame.setPen(fpen)
         frame.setZValue(-1e8)
         scene.addItem(frame)
-        self.width, self.height = pm.width(), pm.height()
         if title:
             t = QGraphicsSimpleTextItem(title)
             t.setBrush(QBrush(QColor(PAL["muted"])))
@@ -523,6 +564,64 @@ class MapPanel:
         for key, (label, box) in boxes.items():
             scene.addItem(SectorBoxItem(key, label, box,
                                         self.rect_for(box), owner))
+
+        path = _basemap_path(extent, ppd)
+        if os.path.exists(path):
+            # Warm cache (the common case, always true for a returning user):
+            # load synchronously — it's a cheap local PNG read, no freeze.
+            self._place_pixmap(path)
+        else:
+            # Cold cache: render off-thread so a shapefile download can't hang
+            # the UI. A centred "Loading map…" note shows meanwhile.
+            self._loading = QGraphicsSimpleTextItem("Loading map…")
+            lf = QFont(); lf.setPointSizeF(11); self._loading.setFont(lf)
+            self._loading.setBrush(QBrush(QColor(PAL["muted"])))
+            self._center_loading()
+            self._loading.setZValue(-1e7)
+            scene.addItem(self._loading)
+            self._loader = _BasemapSignals(owner if isinstance(owner, QObject)
+                                           else None)
+            self._loader.ready.connect(self._place_pixmap)
+            self._loader.failed.connect(self._on_load_failed)
+            loader, e2, p2 = self._loader, extent, ppd
+
+            def _work():
+                try:
+                    _ensure_basemap_png(path, e2, p2)
+                    loader.ready.emit(path)
+                except Exception as exc:            # offline / cartopy failure
+                    loader.failed.emit(str(exc))
+            threading.Thread(target=_work, daemon=True).start()
+
+    def _center_loading(self):
+        if self._loading is None:
+            return
+        br = self._loading.boundingRect()
+        self._loading.setPos(self.x0 + self.width / 2 - br.width() / 2,
+                             self.y0 + self.height / 2 - br.height() / 2)
+
+    def _place_pixmap(self, path):
+        """GUI-thread slot: turn the rendered PNG into the scene background.
+        QPixmap must be built on the GUI thread, so this never runs in _work."""
+        pm = QPixmap(path)
+        if pm.isNull():
+            self._on_load_failed("empty basemap")
+            return
+        self.pix = self.scene.addPixmap(pm)
+        self.pix.setPos(self.x0, self.y0)
+        self.pix.setZValue(-1e9)           # above the bg placeholder, below all
+        self.width, self.height = pm.width(), pm.height()
+        if self._loading is not None:
+            self.scene.removeItem(self._loading)
+            self._loading = None
+
+    def _on_load_failed(self, _msg):
+        # Leave the ocean placeholder up — every dot/box is still selectable,
+        # the map just has no coastlines this session.
+        if self._loading is not None:
+            self._loading.setText("Map background unavailable (offline?) — "
+                                  "sites are still selectable")
+            self._center_loading()
 
     def rect_for(self, e):
         lon0, lon1, lat0, lat1 = self.extent
