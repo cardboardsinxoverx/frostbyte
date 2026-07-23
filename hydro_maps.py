@@ -28,6 +28,7 @@ USAGE:  python3 hydro_maps.py <floodstatus|floodoutlook|streamflow> --region <na
         python3 hydro_maps.py regions
 """
 import os
+import re
 import sys
 import json
 import math
@@ -350,11 +351,13 @@ def render_gauge(lat, lon, output=None):
     from forecast_meteogram import (draw_frostbyte_header, GLASS_ACCENT,
                                     FIG_BG_COLOR, TEXT_OUTLINE, style_legend)
     fig = plt.figure(figsize=(16, 8), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.07, 0.09, 0.9, 0.78])
+    ax = fig.add_axes([0.07, 0.09, 0.9, 0.76])
     ax.set_facecolor('#20262F')
     for sp in ax.spines.values():
         sp.set_color(GLASS_ACCENT)
-    ax.tick_params(colors=GLASS_ACCENT, labelsize=9)
+    # Tick marks/spines cyan, but tick NUMBERS white (suite convention — matches
+    # the lat/lon labels on the map products). labelcolor survives redraws.
+    ax.tick_params(colors=GLASS_ACCENT, labelcolor='white', labelsize=9)
     ax.grid(True, color='#3A4450', linewidth=0.6, alpha=0.7)
 
     allv = [v for v in (vo + vf)]
@@ -386,10 +389,10 @@ def render_gauge(lat, lon, output=None):
     ax.xaxis.set_major_formatter(mdates.DateFormatter('%a\n%m/%d'))
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=12))
     for lb in ax.get_xticklabels():
-        lb.set_color(GLASS_ACCENT)
+        lb.set_color('white')
         lb.set_path_effects(TEXT_OUTLINE)
     for lb in ax.get_yticklabels():
-        lb.set_color(GLASS_ACCENT)
+        lb.set_color('white')
         lb.set_path_effects(TEXT_OUTLINE)
     leg = ax.legend(loc='upper left', fontsize=10)
     style_legend(leg)
@@ -403,8 +406,13 @@ def render_gauge(lat, lon, output=None):
     gname = (meta.get('name') or lid).strip()
     locbits = " ".join(b for b in (_abbr(meta.get('state')), _abbr(meta.get('wfo'))) if b)
     title = f"River Hydrograph — {gname}  ({lid})"
-    draw_frostbyte_header(fig, title, x0=0.07, x1=0.97, band_bottom=0.955)
-    fig.text(0.07, 0.938,
+    # This is a short (8-in-tall) figure, so the header badge/plate — which size
+    # as a fraction of figure HEIGHT — must be scaled up to stay proportional to
+    # the wide product (the default 0.042/0.030 render ~half-size here). Emblem
+    # centred on a taller glass plate, matching the map products.
+    draw_frostbyte_header(fig, title, x0=0.07, x1=0.97, band_bottom=0.90,
+                          plate_h=0.075, badge_size=0.11, badge_align='center')
+    fig.text(0.07, 0.877,
              f"NOAA NWPS / National Water Model   ·   {locbits}   ·   current "
              f"{pname.lower()} {cur:.1f} {punits} ({str(ocat).replace('_', ' ')})"
              f"   ·   nearest gauge to {lat:.2f}, {lon:.2f} ({dist:.2f}°)   ·   "
@@ -429,6 +437,34 @@ _PRODUCTS = {
 }
 
 
+def _parse_location(loc_input):
+    """'lat/lon', 'lat, lon', or an ICAO code -> (lat, lon). Mirrors the
+    meteogram/plume parser so the GUI 'River gauge' button accepts the same
+    input the click-to-inspect menu passes as --lat/--lon."""
+    loc_input = loc_input.strip()
+    if '/' in loc_input:
+        lat_str, lon_str = loc_input.split('/', 1)
+        return round(float(lat_str), 4), round(float(lon_str), 4)
+    parts = [p for p in re.split(r'[,\s]+', loc_input) if p]
+    if len(parts) == 2:
+        try:
+            return round(float(parts[0]), 4), round(float(parts[1]), 4)
+        except ValueError:
+            pass
+    icao = loc_input.upper()
+    if len(icao) == 3:
+        icao = 'K' + icao
+    try:
+        import airportsdata
+    except Exception:
+        raise SystemExit("airportsdata not installed; use lat/lon instead.")
+    airports = airportsdata.load('ICAO')
+    if icao not in airports:
+        raise SystemExit(f"Unknown ICAO code: {icao}")
+    a = airports[icao]
+    return round(a['lat'], 4), round(a['lon'], 4)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="FrostByte NWM/NWPS river flood & streamflow maps.")
     p.add_argument('product', choices=list(_PRODUCTS) + ['gauge', 'regions'])
@@ -436,15 +472,21 @@ def main(argv=None):
     p.add_argument('--region', default='conus', choices=list(REGIONS))
     p.add_argument('--lat', type=float, default=None, help="latitude (gauge product)")
     p.add_argument('--lon', type=float, default=None, help="longitude (gauge product)")
+    p.add_argument('--loc', default=None,
+                   help="ICAO or lat/lon for gauge product (e.g. KATL or 34.1/-84.8)")
     args = p.parse_args(argv)
     if args.product == 'regions':
         for k, v in REGIONS.items():
             print(f"  {k:10s} {str(v['extent']):26s} {v['name']}")
         return
     if args.product == 'gauge':
-        if args.lat is None or args.lon is None:
-            p.error("gauge needs --lat and --lon")
-        render_gauge(args.lat, args.lon, output=args.output)
+        if args.loc:
+            lat, lon = _parse_location(args.loc)
+        elif args.lat is not None and args.lon is not None:
+            lat, lon = args.lat, args.lon
+        else:
+            p.error("gauge needs --loc (ICAO or lat/lon) or --lat and --lon")
+        render_gauge(lat, lon, output=args.output)
         return
     _PRODUCTS[args.product](region=args.region, output=args.output)
 

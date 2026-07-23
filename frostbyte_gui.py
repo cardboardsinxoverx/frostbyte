@@ -5299,6 +5299,18 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
 
+        # Single-station hydrograph: type an ICAO / lat-lon and get the nearest
+        # NWPS gauge's stage trace + flood-category bands (the same 'gauge'
+        # product the click-to-inspect "River gauge here" menu produces).
+        r = _hrow(hyd)
+        r.addWidget(_bold("Single River Gauge"))
+        self.hydro_gauge_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.hydro_gauge_loc, 1)
+        gl = QLabel("nearest gauge → stage hydrograph w/ flood thresholds")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
+
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
         snow = sub_pages["Snow"]
         r = _hrow(snow)
@@ -6182,6 +6194,18 @@ class WeatherLauncherApp(QMainWindow):
         out = os.path.join(fb_paths.output_dir("hydro_maps"),
                            f"hydro_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_hydro_gauge(self):
+        loc = self.hydro_gauge_loc.text().strip()
+        if not loc:
+            self._error("Valid ICAO or lat/lon required (e.g., KATL or 34.1/-84.8).")
+            return
+        script = SCRIPT_FILES.get("hydro_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        cmd = [sys.executable, script, "gauge", "--loc", loc]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_snow(self):
