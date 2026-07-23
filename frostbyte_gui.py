@@ -237,6 +237,14 @@ def build_stylesheet():
         border: 1px solid {C('cyan')};
     }}
     QCheckBox:disabled {{ color: {C('text_faint')}; }}
+    /* Grey the pill itself when disabled (a context-disabled toggle like the
+       outlook-only Hatching switch must not sit bright-cyan while grayed). The
+       :checked:disabled rule wins over :checked above via higher specificity. */
+    QCheckBox::indicator:disabled,
+    QCheckBox::indicator:checked:disabled {{
+        background-color: {C('border_muted')};
+        border: 1px solid {C('border')};
+    }}
 
     QProgressBar {{
         background-color: {C('inset')};
@@ -264,7 +272,11 @@ def build_stylesheet():
     }}
     QTabBar::tab {{
         background-color: {C('inset')};
-        color: {C('text_muted')};
+        /* No `color:` here on purpose — a QSS color on QTabBar::tab overrides
+           QTabBar.setTabTextColor(), which would silently kill the Preview
+           tab's "new imagery" cyan flash. The muted base color for unselected
+           tabs is instead set programmatically (see _init_tab_text_colors);
+           the :selected / :hover states below still theme their own text. */
         padding: 7px 14px;
         margin-right: 2px;
         border-top-left-radius: 6px;
@@ -1516,6 +1528,7 @@ class WeatherLauncherApp(QMainWindow):
         self._set_jobs_collapsed(self._jobs_collapsed, save=False)
 
         self.setStyleSheet(build_stylesheet())
+        self._init_tab_text_colors()
 
         self.setup_state_maps_tab()
         self.setup_regional_maps_tab()
@@ -1560,6 +1573,15 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world "
                                      "file (for QGIS / Google Earth)")
         self.deck_gis_btn.setEnabled(False)
+        # Opens the file browser at the exact per-product/date subfolder holding
+        # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
+        # itself where the OS supports it — no more hunting from the root.
+        self.deck_folder_btn = _btn("📁 Folder", self._open_current_result_folder,
+                                    width=84, kind="outline")
+        self.deck_folder_btn.setToolTip("Open the folder for this result — the "
+                                        "specific product/date subfolder, with "
+                                        "the file selected")
+        self.deck_folder_btn.setEnabled(False)
         self.deck_close_btn = _btn("✕ this", self._result_remove_current,
                                    width=66, kind="outline")
         self.deck_close_btn.setToolTip("Remove the slide currently on screen")
@@ -1572,6 +1594,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addSpacing(8)
         dbl.addWidget(self.deck_title, 1)
         dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
         dbl.addWidget(self.deck_clear_btn)
         self._deck_bar = deck_bar
@@ -1926,7 +1949,8 @@ class WeatherLauncherApp(QMainWindow):
             self.deck_counter.setText("0 / 0")
             self.deck_title.setText("")
             for b in (self.deck_prev_btn, self.deck_next_btn,
-                      self.deck_close_btn, self.deck_clear_btn):
+                      self.deck_close_btn, self.deck_clear_btn,
+                      self.deck_folder_btn):
                 b.setEnabled(False)
             self._set_deck_badge(False)
             return
@@ -1935,6 +1959,9 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_next_btn.setEnabled(i < n - 1)
         self.deck_close_btn.setEnabled(True)
         self.deck_clear_btn.setEnabled(True)
+        # Folder button is live whenever the slide on screen is backed by a
+        # real file (images + animations; text results have none).
+        self.deck_folder_btn.setEnabled(bool(self._current_result_path()))
         self.deck_title.setText(self._results[i].get("title", "") if 0 <= i < n else "")
         # Badge when newer slides exist to the right of the one on screen.
         self._set_deck_badge(0 <= i < n - 1)
@@ -1944,6 +1971,19 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_counter.setStyleSheet(f"color:{col}; font-weight:600;")
         self.deck_next_btn.setToolTip("Newer result available →" if on
                                       else "Next result (newer)")
+
+    def _init_tab_text_colors(self):
+        """Set the muted base color for every tab label programmatically.
+
+        The QSS deliberately omits `color:` on QTabBar::tab so that
+        setTabTextColor() actually takes effect (a stylesheet color would
+        override it and kill the Preview flash). That means we have to supply
+        the unselected tabs' muted color ourselves here; the :selected /
+        :hover QSS states still recolor their own text when active."""
+        bar = self.tabs.tabBar()
+        muted = QColor(C("text_muted"))
+        for i in range(self.tabs.count()):
+            bar.setTabTextColor(i, muted)
 
     def flash_preview_tab(self, pulses=6):
         """Pulse the Preview tab label cyan when new imagery lands."""
@@ -2117,6 +2157,70 @@ class WeatherLauncherApp(QMainWindow):
                 subprocess.run(["xdg-open", OUTPUT_DIR])
         except Exception as e:
             print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
+
+    def _current_result_path(self):
+        """Filesystem path backing the slide currently on screen, or None.
+
+        Images resolve to the PNG; animations to the saved MP4 (or the frames
+        dir if no MP4); text results have no file."""
+        if not (0 <= self._result_idx < len(self._results)):
+            return None
+        d = self._results[self._result_idx]
+        kind = d.get("kind")
+        if kind == "image":
+            return d.get("path") or None
+        if kind == "anim":
+            return d.get("mp4") or d.get("dir") or None
+        return None
+
+    def _open_current_result_folder(self):
+        """Reveal the on-screen result's file in the OS browser — i.e. its
+        specific …/output/<product>/<YYYYMMDD>/ subfolder, not the root. Falls
+        back to the output root for a text slide or a missing file."""
+        path = self._current_result_path()
+        if path and os.path.exists(path):
+            self._reveal_in_file_browser(path)
+        else:
+            self._open_output_folder()
+
+    def _reveal_in_file_browser(self, path):
+        """Open the OS file browser at `path`'s containing folder, selecting the
+        file itself where the platform supports it (Finder -R / Explorer
+        /select / freedesktop ShowItems); otherwise just open the folder."""
+        path = os.path.abspath(path)
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        is_file = os.path.isfile(path)
+        try:
+            if sys.platform.startswith("darwin"):
+                subprocess.run(["open", "-R", path] if is_file else ["open", folder])
+            elif os.name == "nt":
+                if is_file:
+                    subprocess.run(["explorer", f"/select,{os.path.normpath(path)}"])
+                else:
+                    os.startfile(folder)  # type: ignore[attr-defined]
+            else:
+                # Linux: the freedesktop "show items" call opens the folder with
+                # the file selected in most managers (Nautilus, Dolphin, Nemo…);
+                # fall back to opening the plain folder if the bus call fails.
+                revealed = False
+                if is_file:
+                    try:
+                        subprocess.run(
+                            ["dbus-send", "--session", "--print-reply",
+                             "--dest=org.freedesktop.FileManager1",
+                             "--type=method_call",
+                             "/org/freedesktop/FileManager1",
+                             "org.freedesktop.FileManager1.ShowItems",
+                             f"array:string:file://{path}", "string:"],
+                            check=True, timeout=5,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        revealed = True
+                    except Exception:
+                        revealed = False
+                if not revealed:
+                    subprocess.run(["xdg-open", folder])
+        except Exception as e:
+            print(f"[GUI] could not reveal {path}: {e}")
 
     def _open_doc(self, path, human_name):
         """Open a bundled documentation PDF in the OS viewer. Same cross-platform
@@ -2624,21 +2728,43 @@ class WeatherLauncherApp(QMainWindow):
             lab = _bold(text); lab.setFixedWidth(54)
             row_layout.addWidget(lab)
 
+        # Regions are grouped into geographic category sections (Americas /
+        # Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar); each section
+        # header (below) spans both grid columns, with its two regions on the
+        # row beneath it. RTAG_W is a single label width shared by every
+        # region tag so the tags line up down both columns.
+        RTAG_W = 78
+
+        def _rtag(row_layout, text):
+            lab = _bold(text); lab.setFixedWidth(RTAG_W)
+            row_layout.addWidget(lab)
+
+        def _section(row, text):
+            """Category divider spanning both grid columns."""
+            lab = QLabel(text)
+            lab.setStyleSheet(
+                f"color:{C('cyan')}; font-size:10px; font-weight:bold; "
+                f"letter-spacing:1px; padding:9px 2px 3px 2px; "
+                f"border-bottom:1px solid {C('border')};")
+            grid.addWidget(lab, row, 0, 1, 2)
+
         # Each region row: [tag] [region-specific combos] [group] [product].
         # The group/product pair replaces the old single 250-px combo (the
         # flat menus outgrew one dropdown); on_run_* handlers still read
         # only self.<region>_map_type.currentText(), so they're untouched.
-        # ATL
-        cell = QHBoxLayout(); _tag(cell, "ATL")
+        # Grid placement is by category section — see _section() calls below.
+        # ATL — Americas / Atlantic section, right column.
+        cell = QHBoxLayout(); _rtag(cell, "ATL")
         self.atl_map_group, self.atl_map_type, _ = _grouped_picker(
             _analysis_groups("ATL"))
         cell.addWidget(self.atl_map_group); cell.addWidget(self.atl_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_atl, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 0, 0)
-        # CONUS — sector combo (SPC mesoanalysis zooms); carries the
-        # CONUS-engine-only products (925 mb, shear, outlooks).
-        cell = QHBoxLayout(); _tag(cell, "CONUS")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
+        # CONUS — Americas / Atlantic section, left column. Sector combo (SPC
+        # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
+        # shear, outlooks).
+        cell = QHBoxLayout(); _rtag(cell, "CONUS")
         self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
         cell.addWidget(self.conus_sector)
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
@@ -2649,9 +2775,10 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 0, 1)
-        # AU — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "AU")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
+        # AU — Asia-Pacific section, right column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "AU")
         self.au_domain = _combo(["AU", "SY", "ME", "BN", "AD", "PH", "DN", "R"], "AU", width=65)
         cell.addWidget(self.au_domain)
         au_map_b = _btn("🗺", self.on_au_domain_map, width=32, kind="outline")
@@ -2662,39 +2789,40 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.au_map_group); cell.addWidget(self.au_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_au, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
-        # WPAC — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "WPAC")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 5, 1)
+        # WPAC — Asia-Pacific section, left column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "WPAC")
         self.wpac_map_group, self.wpac_map_type, _ = _grouped_picker(
             _analysis_groups("WPAC"))
         cell.addWidget(self.wpac_map_group); cell.addWidget(self.wpac_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_wpac, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
-        # EU — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "EU")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 5, 0)
+        # EU — Europe·Africa·Mideast section, left column. Analysis only (0-hr
+        # latest run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "EU")
         self.eu_map_group, self.eu_map_type, _ = _grouped_picker(
             _analysis_groups("EU"))
         cell.addWidget(self.eu_map_group); cell.addWidget(self.eu_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_eu, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 2, 0)
-        # MIDEAST — analysis only; forecasts live in the Forecast card. Tag label
-        # is inlined (not _tag) because "MIDEAST" needs a few px more than 54.
-        # Carries two region-only products (200 mb STJ jet, dust/shamal).
-        cell = QHBoxLayout()
-        _melab = _bold("MIDEAST"); _melab.setFixedWidth(62); cell.addWidget(_melab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 0)
+        # MIDEAST — Europe·Africa·Mideast section, right column. Analysis only;
+        # forecasts live in the Forecast card. Carries two region-only products
+        # (200 mb STJ jet, dust/shamal).
+        cell = QHBoxLayout(); _rtag(cell, "MIDEAST")
         self.mideast_map_group, self.mideast_map_type, _ = _grouped_picker(
             _analysis_groups("MIDEAST"))
         cell.addWidget(self.mideast_map_group); cell.addWidget(self.mideast_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_mideast, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 2, 1)
-        # ANTARCTICA — analysis only (0-hr latest run); forecasts live in the
-        # Forecast card. 🗺 opens the clickable domain map, which also carries
-        # the POLAR whole-continent pseudo-box (jumps to Specialty → Polar).
-        cell = QHBoxLayout()
-        _antlab = _bold("ANTARCTICA"); _antlab.setFixedWidth(74); cell.addWidget(_antlab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 1)
+        # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card. 🗺 opens the clickable
+        # domain map, which also carries the POLAR whole-continent pseudo-box
+        # (jumps to Specialty → Polar).
+        cell = QHBoxLayout(); _rtag(cell, "ANTARCTICA")
         self.ant_domain = _combo(["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=65)
         self.ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
@@ -2709,12 +2837,12 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.ant_map_group); cell.addWidget(self.ant_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 0)
-        # ARCTIC — analysis only (0-hr latest run); forecasts live in the
-        # Forecast card. 🗺 opens the clickable domain map, which also carries
-        # the POLAR whole-Arctic pseudo-box (jumps to Specialty → Polar).
-        cell = QHBoxLayout()
-        _arclab = _bold("ARCTIC"); _arclab.setFixedWidth(74); cell.addWidget(_arclab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 7, 1)
+        # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
+        # forecasts live in the Forecast card. 🗺 opens the clickable domain
+        # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
+        # Specialty → Polar).
+        cell = QHBoxLayout(); _rtag(cell, "ARCTIC")
         self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
         self.arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
@@ -2729,7 +2857,13 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 1)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 7, 0)
+        # Category dividers (each spans both columns) — the two regions on the
+        # row directly beneath each header belong to that section.
+        _section(0, "AMERICAS · ATLANTIC")
+        _section(2, "EUROPE · AFRICA · MIDEAST")
+        _section(4, "ASIA-PACIFIC")
+        _section(6, "POLAR")
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
 
         # Past-hour animation strip (CONUS row only): COD-mesoanalysis-style
@@ -2774,16 +2908,32 @@ class WeatherLauncherApp(QMainWindow):
                                    "buoys over water; the sector picked above "
                                    "applies to every frame.")
         pastrow.addWidget(self.conus_anim)
+        pastrow.addStretch(1)
+
+        # ---- Overlays row: product-specific map overlays layered on top of the
+        # analysis / outlook products, independent of the archive animation
+        # above. Each toggle names the product family it applies to.
+        overlayrow = _hrow(av)
+        _ovl_lab = _bold("Overlays")
+        _ovl_lab.setFixedWidth(66)
+        _ovl_lab.setToolTip("Optional map overlays for specific products — "
+                            "each is ignored by products it doesn't apply to.")
+        overlayrow.addWidget(_ovl_lab)
         # Outlook hatched overlays (sig-severe ≥10%, tornado CIG, fire
         # dry-thunder). Default on; off passes --no-hatch to weather_maps.py.
-        self.conus_hatch = _switch("Hatch overlays")
+        # The label spells out the scope — hatching applies ONLY to the SPC /
+        # WPC outlook charts, not to any other product; grouping it as a bare
+        # "overlay" made it read as if it hatched everything.
+        self.conus_hatch = _switch("Hatching (SPC/WPC outlooks)")
         self.conus_hatch.setChecked(True)
-        self.conus_hatch.setToolTip("Outlook charts: draw the hatched "
-                                    "overlays — significant-severe (≥10%), "
-                                    "tornado conditional-intensity groups, "
-                                    "fire dry-thunderstorm areas. Off renders "
-                                    "the plain probability/category fills.")
-        pastrow.addWidget(self.conus_hatch)
+        self.conus_hatch.setToolTip("SPC / WPC OUTLOOK charts only: draw the "
+                                    "hatched overlays — significant-severe "
+                                    "(≥10%), tornado conditional-intensity "
+                                    "groups, fire dry-thunderstorm areas. Off "
+                                    "renders the plain probability/category "
+                                    "fills. Ignored by every non-outlook "
+                                    "product.")
+        overlayrow.addWidget(self.conus_hatch)
         # WWA chart only: underlay live MRMS base reflectivity beneath the
         # hazards. Off by default (clean base); on appends --radar to `wwa`.
         self.conus_wwa_radar = _switch("WWA radar")
@@ -2792,7 +2942,7 @@ class WeatherLauncherApp(QMainWindow):
                                         "reflectivity beneath the hazard "
                                         "polygons. Ignored by every other "
                                         "product.")
-        pastrow.addWidget(self.conus_wwa_radar)
+        overlayrow.addWidget(self.conus_wwa_radar)
         # Monsoonal trough / ITCZ axis on the tropical basins' surface analysis
         # (ATL / WPAC / AU / MIDEAST mslp). Off by default; on appends --itcz.
         self.regional_itcz = _switch("ITCZ / monsoon trough")
@@ -2803,15 +2953,25 @@ class WeatherLauncherApp(QMainWindow):
                                       "the WMO double-dash symbol. Draws only "
                                       "where a coherent axis exists, so it's "
                                       "silent when there isn't one.")
-        pastrow.addWidget(self.regional_itcz)
-        pastrow.addStretch(1)
+        overlayrow.addWidget(self.regional_itcz)
+        overlayrow.addStretch(1)
+        # Hatching only affects SPC/WPC outlook charts — gray the toggle out
+        # until one is the current CONUS selection. The group combo repopulates
+        # the product combo with signals blocked, so we must watch BOTH combos.
+        self.conus_map_group.currentTextChanged.connect(
+            lambda _t: self._sync_hatch_enabled())
+        self.conus_map_type.currentTextChanged.connect(
+            lambda _t: self._sync_hatch_enabled())
+        self._sync_hatch_enabled()   # initial state (default product isn't an outlook)
 
         # ---- Card 2: Forecast Models ----
         # Per-region grouped product menus come from _fcst_groups() above.
         _, fv = _card("Forecast Models")
         top = _hrow(fv); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
-        self.fcst_region = _combo(["CONUS", "ATL", "EU", "WPAC", "AU", "MIDEAST", "ANTARCTICA", "ARCTIC"], "CONUS", width=96)
+        # Region order mirrors the analysis card's category sections:
+        # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
+        self.fcst_region = _combo(["CONUS", "ATL", "EU", "MIDEAST", "WPAC", "AU", "ARCTIC", "ANTARCTICA"], "CONUS", width=96)
         top.addWidget(self.fcst_region)
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
@@ -3788,6 +3948,19 @@ class WeatherLauncherApp(QMainWindow):
         lab = getattr(self, "conus_past_label", None)
         if lab is not None:
             lab.setText("CONUS" if not text or text == "CONUS" else text)
+
+    def _sync_hatch_enabled(self):
+        """Enable the Hatching toggle only when an SPC/WPC outlook — the only
+        products that draw hatched overlays — is the current CONUS selection;
+        gray it out otherwise so it can't read as if it hatches every product.
+        Purely a UI affordance: on_run_conus still reads .isChecked() (a
+        disabled checkbox keeps its state), and it only appends --no-hatch for
+        outlook products anyway."""
+        hatch = getattr(self, "conus_hatch", None)
+        if hatch is None:
+            return
+        prod = self.conus_map_type.currentText()
+        hatch.setEnabled(prod.startswith(("SPC ", "WPC ")))
 
     def on_run_atl(self):
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -6289,7 +6462,11 @@ class WeatherLauncherApp(QMainWindow):
             cmd.append("--interactive")
         if self.astro_light.isChecked():
             cmd.append("--light")
-        self._spawn_job(cmd, "astro_plot.png")
+        # astro.py writes to a dated dir (output/astro/<YYYYMMDD>/) and logs the
+        # real path via "✅ Generated <path>". Scrape THAT from the log rather
+        # than a bare "astro_plot.png" basename, which resolves against the CWD
+        # and silently previews a stale root-level file (the old KVPC default).
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
@@ -6310,7 +6487,9 @@ class WeatherLauncherApp(QMainWindow):
                 self._error("Time must be HH:MM (UTC).")
                 return
             cmd.append(time_str)
-        self._spawn_job(cmd, "astro_sunmap.png")
+        # Same dated-dir story as on_run_astro: scrape the real saved path from
+        # the "✅ Saved: <path>" log line instead of a bare basename in the CWD.
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_antarctica_polar(self):
         # Standalone SouthPolarStereo circumpolar overview (not a --domain adapter).
