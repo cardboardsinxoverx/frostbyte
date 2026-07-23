@@ -3467,6 +3467,24 @@ async def fetch_nhc_atcf(storm_id, session):
             else:
                 print(f"[DEBUG] FBYT merge: house aid produced nothing "
                       f"({time.monotonic() - _tf:.1f}s).")
+            # FBYT-e: the SAME house model, but its steering/intensity environment is the
+            # ECMWF HRES (open-data) instead of GFS -- a genuinely independent deterministic
+            # house aid (fbyt_e.py -> tech FBYE). Best-effort like every merge here.
+            _tfE = time.monotonic()
+            try:
+                from fbyt_e import fetch_fbyt_e_atcf as _fbyt_e_fetch
+                fbyt_e_txt = await asyncio.to_thread(_fbyt_e_fetch, storm_id, _fb_init)
+                if fbyt_e_txt:
+                    atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_e_txt).strip()
+                    print(f"[DEBUG] FBYT-e merge: +{len(fbyt_e_txt.splitlines())} ECMWF-driven "
+                          f"house-aid lines ({time.monotonic() - _tfE:.0f}s).")
+                else:
+                    print(f"[DEBUG] FBYT-e merge: nothing this cycle "
+                          f"({time.monotonic() - _tfE:.0f}s).")
+            except ImportError:
+                print("[DEBUG] FBYT-e merge: fbyt_e.py not present; skipping.")
+            except Exception as _fee2:
+                print(f"[DEBUG] FBYT-e merge failed ({type(_fee2).__name__}: {_fee2}); continuing.")
             # FBYT-ens: the house aid re-run through each GEFS member's atmosphere.
             _tfe = time.monotonic()
             try:
@@ -3592,6 +3610,7 @@ async def fetch_nhc_atcf(storm_id, session):
                        'AVNO': 'GFS', 'HWRF': 'HWRF', 'HMON': 'HMON', 'ECMF': 'ECMWF',
                        'CTCX': 'COAMPS-TC', 'CTCI': 'COAMPS-TC(int)',
                        'COTC': 'COAMPS-TC(NAVGEM)', 'FBYT': 'FBYT (house)',
+                       'FBYE': 'FBYT-e',
                        'GDMN': 'DeepMind', 'GDMI': 'DeepMind(int)', 'GNCM': 'GenCast',
                        'FBY2': 'FBYT-dry', 'FEMN': 'FBYT ens mean',
                        'DSHP': 'Decay-SHIPS', 'SHIP': 'SHIPS', 'LGEM': 'LGEM',
@@ -6141,6 +6160,7 @@ INTENSITY_MAIN_COLORS = {
     'UKMET': '#22D3EE', 'ECMWF': '#FFE14D', 'GFS': '#3B82F6', 'JMA-GSM': '#A0FF4D',
     'COAMPS-TC': '#FF6EC7',
     'FBYT': '#8B5CF6',                # FrostByte house aid (fbyt.py)
+    'FBYT-e': '#F97316',              # ECMWF-driven FBYT (fbyt_e.py, FBYE)
     'FBYT-dry': '#C77DFF',            # dry-air-aware FBYT (FBY2)
     'FBYT ens mean': '#C4B5FD',       # GEFS-driven FBYT ensemble mean
     'GenCast': '#00C2A8',             # DeepMind GenCast ensemble mean (track-map only)
@@ -6770,6 +6790,8 @@ async def spaghetti_ATL(storm_id: str):
                     # FBYT: the FrostByte house aid (fbyt.py) -- beta-advection track on
                     # GFS steering + LGEM-style intensity. Spliced in fetch_nhc_atcf.
                     'FBYT':        ['FBYT'],
+                    # FBYT-e: same house model on the ECMWF HRES environment (fbyt_e.py).
+                    'FBYT-e':      ['FBYE'],
                     'FBYT ens mean': ['FEMN'],   # GEFS-driven FBYT ensemble mean
                     # FBY2: dry-air-aware FBYT (upshear-quadrant RH). Parallel candidate
                     # run beside FBYT so the b-deck grades the moisture upgrade head-to-head.
