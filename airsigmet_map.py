@@ -625,10 +625,10 @@ def generate_map(region='conus', hazard='all', out_path=None):
 
     # Output
     if out_path is None:
-        os.makedirs('outputs', exist_ok=True)
+        os.makedirs(fb_paths.OUTPUT_DIR, exist_ok=True)
         stamp = now.strftime('%Y%m%d_%H%M%SZ')
         hz = 'all' if hazard == 'all' else hazard
-        out_path = os.path.join('outputs', f"airsigmet_{region}_{hz}_{stamp}.png")
+        out_path = os.path.join(fb_paths.OUTPUT_DIR, f"airsigmet_{region}_{hz}_{stamp}.png")
     else:
         d = os.path.dirname(out_path)
         if d:

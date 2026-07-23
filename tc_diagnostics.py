@@ -68,7 +68,7 @@ RAL = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 UA = {"User-Agent": "Mozilla/5.0 FrostByte/1.0"}
 OUTPUT_DIR = fb_paths.output_dir()
-CACHE_DIR = "data"
+CACHE_DIR = fb_paths.CACHE_DIR
 
 # =============================================================================
 #  FrostByte theme -- reuse forecast_meteogram's helpers; fall back to a local

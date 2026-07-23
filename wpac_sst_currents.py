@@ -27,6 +27,7 @@ import os
 import sys
 import time
 import logging
+import fb_paths
 import numpy as np
 import xarray as xr
 import matplotlib
@@ -261,7 +262,7 @@ def sst_currents_WPAC(output_path):
         bits.append(f"OISST analysis {oisst_date}")
     if lats is not None:
         try:
-            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join('cache', 'rtofs_today.nc'))) / 3600
+            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join(fb_paths.CACHE_DIR, 'rtofs_today.nc'))) / 3600
             bits.append(f"RTOFS nowcast ({rtofs_age_h:.0f} h old)")
         except OSError:
             bits.append("RTOFS nowcast")

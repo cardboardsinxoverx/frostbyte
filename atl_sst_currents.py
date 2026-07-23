@@ -26,6 +26,7 @@ import os
 import sys
 import time
 import logging
+import fb_paths
 import math  # noqa: F401  (parity with sibling scripts)
 import requests
 import numpy as np
@@ -70,7 +71,7 @@ def fetch_ocean_currents(extent):
     tropical_outlook_atl.py). Returns (lats, lons, w_temp_K, w_u, w_v, salinity)
     with land masked to NaN, or six Nones. Cached 12 h in cache/rtofs_today.nc."""
     print("\n--- MARINE DATA FETCH (RTOFS Direct Download with Cache) ---")
-    cache_dir = "cache"
+    cache_dir = fb_paths.CACHE_DIR
     os.makedirs(cache_dir, exist_ok=True)
     temp_file = os.path.join(cache_dir, "rtofs_today.nc")
     download_needed = True
@@ -415,7 +416,7 @@ def sst_currents_ATL(output_path):
         bits.append(f"OISST analysis {oisst_date}")
     if lats is not None:
         try:
-            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join('cache', 'rtofs_today.nc'))) / 3600
+            rtofs_age_h = (time.time() - os.path.getmtime(os.path.join(fb_paths.CACHE_DIR, 'rtofs_today.nc'))) / 3600
             bits.append(f"RTOFS nowcast ({rtofs_age_h:.0f} h old)")
         except OSError:
             bits.append("RTOFS nowcast")
