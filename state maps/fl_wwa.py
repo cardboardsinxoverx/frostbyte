@@ -16,7 +16,6 @@ import logging
 
 # Make sibling modules (fl_wx, smart_placement) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 import fl_wx as base
 from fl_wx import (build_fl_base_map, load_nws_zone_lookup, get_nws_alerts,
                        decide_alert_color, determine_headline, save_frostbyte_figure,

@@ -4,6 +4,11 @@ import aiohttp
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 import matplotlib.pyplot as plt
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 from matplotlib.patches import Polygon, FancyArrowPatch
@@ -666,6 +671,8 @@ async def seven_day_outlook_EPAC(output_path):
                 logging.warning(f"Logo icon not found: {logo_path}")
 
             # Save image
+            if draw_dynamic_background:
+                draw_dynamic_background(fig, panels=None)
             plt.savefig(output_path, bbox_inches='tight', dpi=150, facecolor='lightsteelblue')
             plt.close()
 

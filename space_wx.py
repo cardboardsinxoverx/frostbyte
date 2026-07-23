@@ -308,7 +308,7 @@ def _cbar(fig, ax, cf, label, ticks=None):
     pos = ax.get_position()
     cax = fig.add_axes([pos.x0, 0.042, pos.width, 0.020])
     cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extendfrac=0.012)
-    cb.set_label(label, fontsize=13, fontweight='bold', color='white', labelpad=8)
+    cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT, labelpad=8, path_effects=wm.TEXT_OUTLINE)
     cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
     if ticks is not None:
         vmin, vmax = cf.get_clim()
@@ -838,7 +838,7 @@ def render_dashboard():
     else:
         _panel_title(axA, "GOES X-ray Flux (0.1–0.8 nm)")
         _no_data(axA)
-    axA.set_ylabel('Flux (W m$^{-2}$)', fontweight='bold')
+    axA.set_ylabel('Flux (W m$^{-2}$)', fontweight='bold', color='#00BFFF', path_effects=_PE)
     _stroke_lines(axA)
 
     # ---- Panel B: Planetary Kp (estimated + 3-day forecast) ----
@@ -872,7 +872,7 @@ def render_dashboard():
     else:
         _panel_title(axB, "Planetary K-index")
         _no_data(axB)
-    axB.set_ylabel('Kp', fontweight='bold')
+    axB.set_ylabel('Kp', fontweight='bold', color='#00BFFF', path_effects=_PE)
 
     # ---- Panel C: Solar wind speed (left) + Bz (right) ----
     axC = fig.add_axes([0.07, 0.265, 0.86, 0.150])
@@ -906,7 +906,7 @@ def render_dashboard():
     else:
         _panel_title(axC, "Propagated Solar Wind")
         _no_data(axC)
-        axC.set_ylabel('Speed (km s$^{-1}$)', fontweight='bold')
+        axC.set_ylabel('Speed (km s$^{-1}$)', fontweight='bold', color='#00BFFF', path_effects=_PE)
     _stroke_lines(axC)
 
     # ---- Panel D: >=10 MeV integral protons ----
@@ -924,8 +924,8 @@ def render_dashboard():
     else:
         _panel_title(axD, "GOES Integral Protons (≥10 MeV)")
         _no_data(axD)
-    axD.set_ylabel('Flux (pfu)', fontweight='bold')
-    axD.set_xlabel('Time (UTC)', fontweight='bold')
+    axD.set_ylabel('Flux (pfu)', fontweight='bold', color='#00BFFF', path_effects=_PE)
+    axD.set_xlabel('Time (UTC)', fontweight='bold', color='#00BFFF', path_effects=_PE)
     _stroke_lines(axD)
 
     # Ghost emblem on the bottom panel; header runs with ax=None (no double stamp).

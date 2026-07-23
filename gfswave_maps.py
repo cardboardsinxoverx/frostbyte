@@ -872,7 +872,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
              path_effects=_LINE_OUTLINE)
     axh.plot(T, SW_H, color='#8f6fff', lw=2.0, label='Total swell', zorder=3)
     axh.plot(T, WS_H, color='#f59e2b', lw=2.0, label='Wind-sea', zorder=3)
-    axh.set_ylabel('Wave height (ft)', color='white', fontsize=11, fontweight='bold')
+    axh.set_ylabel('Wave height (ft)', color=GLASS_ACCENT, fontsize=11, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axh.legend(loc='upper left', facecolor='#20262F', edgecolor=GLASS_ACCENT,
                labelcolor='white', fontsize=9, framealpha=0.85)
     axm = axh.twinx()
@@ -884,7 +885,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
     axp.plot(T, PER, color='#4fcf6a', lw=2.4, label='Primary period', zorder=4,
              path_effects=_LINE_OUTLINE)
     axp.plot(T, WSPER, color='#f2892b', lw=1.8, label='Wind-sea period', zorder=3)
-    axp.set_ylabel('Period (s)', color='white', fontsize=11, fontweight='bold')
+    axp.set_ylabel('Period (s)', color=GLASS_ACCENT, fontsize=11, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axp.legend(loc='upper left', facecolor='#20262F', edgecolor=GLASS_ACCENT,
                labelcolor='white', fontsize=9, framealpha=0.85)
 
@@ -898,7 +900,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
                    path_effects=_LINE_OUTLINE)
     axd.set_ylim(-1.4, 1.4)
     axd.set_yticks([])
-    axd.set_ylabel('Swell\ndirection', color='white', fontsize=10, fontweight='bold')
+    axd.set_ylabel('Swell\ndirection', color=GLASS_ACCENT, fontsize=10, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axd.text(0.995, 0.86, 'arrow = travel dir · colour = period',
              transform=axd.transAxes, ha='right', va='top', color='#9AA0A6', fontsize=8)
     axd.xaxis.set_major_formatter(mdates.DateFormatter('%a\n%d/%HZ'))

@@ -2442,7 +2442,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
 
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)
@@ -3721,7 +3721,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
 
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)
@@ -4195,7 +4195,7 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
     from matplotlib.patches import Rectangle
 
     def _style_cbar(cb, label):
-        cb.set_label(label, color='white', path_effects=text_outline,
+        cb.set_label(label, color=GLASS_ACCENT, path_effects=text_outline,
                      weight='bold', fontsize=10)
         cb.ax.tick_params(labelcolor='white', labelsize=9)
         cb.outline.set_edgecolor(GLASS_ACCENT)
@@ -5012,7 +5012,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         if cbar_ticks is not None:
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)

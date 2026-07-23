@@ -663,8 +663,10 @@ def plot_consensus(ids, out_path, metric="vmax"):
                 path_effects=[pe.withStroke(linewidth=5, foreground="black")])
 
     ax.set_ylabel("Minimum Central Pressure (hPa)" if is_mslp
-                  else "Maximum Sustained Wind (kt)", weight="bold")
-    ax.set_xlabel("Date (UTC)", weight="bold")
+                  else "Maximum Sustained Wind (kt)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
     for lb in ax.get_xticklabels():
@@ -913,9 +915,12 @@ def plot_shear(ids, out_path, hoursfwd=0):
         ax.plot(mdates.date2num(datetime.now(UTC)), snap["vmag_kt"], marker="*",
                 ms=19, color="#FF3DFF", mec="white", mew=1.1, zorder=8)
 
-    ax.set_ylabel("Vertical Wind Shear (kt)", weight="bold")
-    ax2.set_ylabel("Best-Track Intensity (kt)", weight="bold", color="white")
-    ax.set_xlabel("Date (UTC)", weight="bold")
+    ax.set_ylabel("Vertical Wind Shear (kt)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax2.set_ylabel("Best-Track Intensity (kt)", weight="bold",
+                   color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax.xaxis_date()
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
@@ -1100,8 +1105,10 @@ def plot_dvorak(ids, out_path):
 
     ax.set_ylim(1, 9)
     ax.set_yticks(range(1, 10))
-    ax.set_ylabel("Dvorak  T# / CI#", weight="bold")
-    ax.set_xlabel("Date (UTC)", weight="bold")
+    ax.set_ylabel("Dvorak  T# / CI#", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax.xaxis_date()
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
@@ -1111,7 +1118,8 @@ def plot_dvorak(ids, out_path):
     ci2 = np.arange(1.5, 9.001, 0.5)
     ax2.set_yticks(ci2)
     ax2.set_yticklabels([str(int(round(_ci_to_kt(c)))) for c in ci2])
-    ax2.set_ylabel("MSW (kt, Dvorak scale)", weight="bold", color="white")
+    ax2.set_ylabel("MSW (kt, Dvorak scale)", weight="bold",
+                   color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax2.tick_params(colors="white")
 
     xs = [mdates.date2num(r["t"]) for r in (adt or aidt)]

@@ -13,6 +13,12 @@ import numpy as np
 import requests
 import io
 import os
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import textwrap
 import math
 import re
@@ -844,6 +850,8 @@ def draw_full_graphic():
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     path = os.path.join(OUTPUT_DIR, f"jax_7day_MIRROR_{datetime.now():%Y-%m-%d_%H%M%S}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(path, dpi=130, facecolor=FIG_BG_COLOR, bbox_inches='tight')
     print(f"Saved: {path}")
     plt.close()

@@ -580,7 +580,7 @@ def _cbar(fig, ax, cf, label, ticks=None):
     pos = ax.get_position()
     cax = fig.add_axes([pos.x0, 0.042, pos.width, 0.020])
     cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extendfrac=0.012)
-    cb.set_label(label, fontsize=13, fontweight='bold', color='white', labelpad=8)
+    cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT, labelpad=8, path_effects=wm.TEXT_OUTLINE)
     cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
     if ticks is not None:
         vmin, vmax = cf.get_clim()

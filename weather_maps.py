@@ -4813,7 +4813,7 @@ def add_clean_colorbar(fig, ax, cf, label):
         cax = fig.add_axes([cb_x0, 0.095, cb_width, 0.025])
         cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extend='both', extendfrac=0.012)
         
-        cb.set_label(label, fontsize=13, fontweight='bold', color='white', labelpad=10)
+        cb.set_label(label, fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
         cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
         
         if 'Temperature Advection' in label: ticks = np.arange(-3, 3.1, 1)
@@ -5945,7 +5945,8 @@ def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
                       extendfrac=0.012)
     cb.set_label('Near-Surface Smoke (µg/m³)' if kind == 'sfc'
                  else 'Vertically Integrated Smoke (mg/m²)',
-                 fontsize=13, fontweight='bold', color='white', labelpad=10)
+                 fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10,
+                 path_effects=TEXT_OUTLINE)
     cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
     cb.set_ticks(_SMOKE_BOUNDS)
     cb.ax.set_xticklabels([f'{t:g}' for t in _SMOKE_BOUNDS])
@@ -8653,7 +8654,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
             cax = fig.add_axes(_cbar_rect_under_map(ax))
             cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
-            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
             cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
             cb_ticks = np.sort(wv_levels)
             cbar.set_ticks(cb_ticks)
@@ -8708,7 +8709,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
             cax = fig.add_axes(_cbar_rect_under_map(ax))
             cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
-            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
             cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
             cb_ticks = np.sort(wv_levels)
             cbar.set_ticks(cb_ticks)
@@ -8736,7 +8737,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
             cax = fig.add_axes(_cbar_rect_under_map(ax))
             cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
-            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color='white', labelpad=10)
+            cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
             cbar.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
             cb_ticks = np.sort(wv_levels)
             cbar.set_ticks(cb_ticks)
@@ -9521,11 +9522,13 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             cb1 = fig.colorbar(cf, cax=fig.add_axes([_x0, 0.095, _w * 0.56, 0.025]),
                                orientation='horizontal', extend='both')
             cb1.set_label('1000–500 hPa Thickness (dam)', fontsize=13,
-                          fontweight='bold', color='white', labelpad=10)
+                          fontweight='bold', color=GLASS_ACCENT, labelpad=10,
+                          path_effects=TEXT_OUTLINE)
             cb2 = fig.colorbar(pf, cax=fig.add_axes([_x0 + _w * 0.64, 0.095, _w * 0.36, 0.025]),
                                orientation='horizontal', extend='max')
             cb2.set_label('Precip Rate (mm/hr)', fontsize=13,
-                          fontweight='bold', color='white', labelpad=10)
+                          fontweight='bold', color=GLASS_ACCENT, labelpad=10,
+                          path_effects=TEXT_OUTLINE)
             cb2.set_ticks(p_levels)
             cb2.ax.set_xticklabels(['0.2', '0.5', '1', '2', '4', '8', '16', '32'])
             for cb in (cb1, cb2):

@@ -53,6 +53,10 @@ from datetime import datetime as dt, timedelta, timezone
 import numpy as np
 
 import matplotlib
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -574,6 +578,8 @@ def plot_tcweb_product(pil_img, record, storm, output_path_preview,
         _fallback_header(ax, title_top, title_bottom)
 
     fig.canvas.draw()
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     logging.info(f"Saving tcweb preview to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), dpi=200)
     if output_path_archive:

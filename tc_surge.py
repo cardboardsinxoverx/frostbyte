@@ -460,7 +460,7 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
     cb.outline.set_edgecolor(GLASS_ACCENT)
     cb.outline.set_linewidth(1.4)
     cax.set_xlabel('Peak Storm Surge Inundation (ft above ground level)  ·  red bin: >18 ft',
-                   fontsize=9.5, fontweight='bold', color='white', labelpad=4)
+                   fontsize=9.5, fontweight='bold', color=GLASS_ACCENT, labelpad=4)
     cax.xaxis.label.set_path_effects(legend_outline)
 
     # Data-credit byline + creator credit.

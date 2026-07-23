@@ -69,6 +69,10 @@ from matplotlib.lines import Line2D
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import requests
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1604,7 +1608,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         _mp = ax.get_position()
         cax = fig.add_axes([_mp.x1 + 0.012, _mp.y0, 0.018, _mp.height])
         cb = fig.colorbar(pm, cax=cax, ticks=cb_ticks)
-        cb.set_label(cb_label, color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        cb.set_label(cb_label, color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         cb.ax.tick_params(labelcolor='white', labelsize=9)
         try:
             cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(2.0)
@@ -1620,6 +1624,8 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
         f"{storm_id}_{model}{'_parent' if domain == 'parent' else ''}"
         f"_{product}_f{tau:03d}_{cycle:%Y%m%d%H}.png")
     os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     fig.savefig(out, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"[DEBUG] Mesoscale frame saved to: {out}")
@@ -1695,15 +1701,15 @@ def _render_xsect(fields, storm_id, name, md, pd_, cycle, tau, valid,
     ax.invert_yaxis(); ax.set_yscale('log')
     ax.set_yticks([1000, 850, 700, 500, 400, 300, 200, 150])
     ax.get_yaxis().set_major_formatter(plt.ScalarFormatter())
-    ax.set_ylabel('Pressure (hPa)', color='white', weight='bold')
-    ax.set_xlabel('Longitude (\u00b0E)', color='white', weight='bold')
+    ax.set_ylabel('Pressure (hPa)', color='#00BFFF', weight='bold', path_effects=TEXT_OUTLINE)
+    ax.set_xlabel('Longitude (\u00b0E)', color='#00BFFF', weight='bold', path_effects=TEXT_OUTLINE)
     ax.tick_params(colors='white')
     for s in ax.spines.values():
         s.set_edgecolor(GLASS_ACCENT); s.set_linewidth(2.0)
     _mp = ax.get_position()
     cax = fig.add_axes([_mp.x1 + 0.012, _mp.y0, 0.018, _mp.height])
     cb = fig.colorbar(pm, cax=cax)
-    cb.set_label('RH (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+    cb.set_label('RH (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
     cb.ax.tick_params(labelcolor='white', labelsize=9)
     try:
         cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(2.0)
@@ -1716,6 +1722,8 @@ def _render_xsect(fields, storm_id, name, md, pd_, cycle, tau, valid,
     out = save_to or os.path.join(output_dir,
         f"{storm_id}_{'hfsa' if md['label']=='HAFS-A' else md['label'].lower()}_xsect_f{tau:03d}_{cycle:%Y%m%d%H}.png")
     os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     fig.savefig(out, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"[DEBUG] Mesoscale frame saved to: {out}")

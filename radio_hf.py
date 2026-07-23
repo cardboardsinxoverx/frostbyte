@@ -69,6 +69,11 @@ from matplotlib.colors import LinearSegmentedColormap
 import requests
 
 import weather_maps as wm
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
@@ -401,6 +406,8 @@ def _render_global(gx, gy, fld, *, cmap, levels, label, title, subtitle,
         wm.add_clean_colorbar(fig, ax, cf, label)
 
     buf = io.BytesIO()
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)

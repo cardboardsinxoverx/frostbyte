@@ -75,6 +75,10 @@ from siphon.catalog import TDSCatalog
 
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -1203,6 +1207,8 @@ def run_mslp():
         wm.OUTPUT_DIR,
         wm.sector_filename(
             f"fcst_{MODEL}_mslp_temp_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     if callable(wm.POST_SAVE_HOOK):
@@ -2360,8 +2366,8 @@ def _glass_cbar(fig, ax, mappable, label, ticks=None, ticklabels=None,
     cax = fig.add_axes([pos.x0 + 0.004, 0.095, pos.width - 0.008, 0.025])
     cb = fig.colorbar(mappable, cax=cax, orientation='horizontal',
                       extend=extend, extendfrac=0.012)
-    cb.set_label(label, fontsize=13, fontweight='bold', color='white',
-                 labelpad=10)
+    cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT,
+                 labelpad=10, path_effects=wm.TEXT_OUTLINE)
     cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
     if ticks is not None:
         cb.set_ticks(list(ticks))
@@ -2398,6 +2404,8 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
     wm.draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
                              x0=0.08, width=0.86, tray=tray,
                              badge_text="FROSTBYTE", ax=ax)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
     plt.close(fig)

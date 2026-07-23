@@ -32,6 +32,11 @@ import requests
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 log = logging.getLogger("auto_briefing")
 try:
@@ -298,6 +303,8 @@ def render_card(d, brief, output):
         y -= dy * 0.9
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(output, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Saved: {output}", flush=True)

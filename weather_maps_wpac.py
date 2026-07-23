@@ -76,6 +76,10 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -1064,6 +1068,8 @@ def run_mslp():
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(
         wm.OUTPUT_DIR, f"wpac_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands (near-square sub-domains centre

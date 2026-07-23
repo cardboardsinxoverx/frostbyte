@@ -5591,7 +5591,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         sm = plt.cm.ScalarMappable(cmap=gefs_cmap, norm=gefs_norm)
         sm.set_array([])
         cbar = fig.colorbar(sm, cax=lcax, orientation='vertical', extend='both')
-        cbar.set_label('Minimum MSLP (mb)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Minimum MSLP (mb)', color=GLASS_ACCENT, weight='bold', path_effects=text_outline)
         cbar.ax.yaxis.set_ticks_position('left')
         cbar.ax.yaxis.set_label_position('left')
         _style_colorbar_frame(cbar)
@@ -5605,7 +5605,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         cax = fig.add_axes([cax_x0, cax_y0, cax_w, cax_h])
         cbar = fig.colorbar(strm.lines, cax=cax, orientation='vertical', extend='both')
         _style_colorbar_frame(cbar)
-        cbar.set_label('Ocean Current Temp (°C)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Ocean Current Temp (°C)', color=GLASS_ACCENT, weight='bold', path_effects=text_outline)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         for t in cbar.ax.get_yticklabels():
             t.set_path_effects(text_outline)
@@ -6266,8 +6266,8 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     for cat, y_pos in {'Cat 5': 137, 'Cat 4': 113, 'Cat 3': 96, 'Cat 2': 83, 'Cat 1': 64, 'TS': 34}.items(): ax.text(2, y_pos + 1, cat, color='white', va='bottom', ha='left', fontsize=10, fontweight='bold', path_effects=pe_stroke, clip_on=True)
         
     ax.set_xlim(0, 168)
-    ax.set_xlabel('Forecast Hour', fontsize=12, color='white', fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
-    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color='white', fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
+    ax.set_xlabel('Forecast Hour', fontsize=12, color=GLASS_ACCENT, fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
+    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color=GLASS_ACCENT, fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
     ax.tick_params(axis='both', colors='white')
     for label in ax.get_xticklabels() + ax.get_yticklabels(): label.set_color('white'); label.set_path_effects(pe_stroke)
     for spine in ax.spines.values(): spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
@@ -7677,7 +7677,7 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
                     # Spell the valid time out on the bar: the analysis cycle can trail the
                     # storm's latest fix by a few hours.
                     _cb_lbl += f', valid {_wave_valid:%H%MZ %a %b %d}'
-                cb.set_label(_cb_lbl, color='white', fontsize=10, fontweight='bold', labelpad=6)
+                cb.set_label(_cb_lbl, color=GLASS_ACCENT, fontsize=10, fontweight='bold', labelpad=6, path_effects=_txt_pe)
                 cb.ax.xaxis.label.set_path_effects(_txt_pe)
             else:
                 fig.text(ax_x0 + ax_w / 2.0, 0.60 / fig_height, 'Wave data unavailable',

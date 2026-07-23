@@ -42,6 +42,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import matplotlib.patheffects as pe
 
 # GEFS byte-range primitives — reused verbatim (see module docstring).
 import gefs_severe as gs
@@ -52,6 +53,10 @@ from forecast_meteogram import (
     GLASS_ACCENT, GLASS_FILL, FIG_BG_COLOR, TEXT_OUTLINE,
     draw_frostbyte_header, style_legend,
 )
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 try:
     import airportsdata
 except Exception:                                             # noqa: BLE001
@@ -395,7 +400,8 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
                     linestyle=(0, (1, 1.5)), zorder=0.5, label='Normal mean')
         _plume_panel(ax, times, series[key], control_idx, colors[key],
                      fill_lo_hi=(key != "Cumulative precip (in)"))
-        ax.set_ylabel(key, color='white', fontsize=11, fontweight='bold')
+        ax.set_ylabel(key, color='#00BFFF', fontsize=11, fontweight='bold',
+                      path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
         if i == 0:
             leg = ax.legend(loc='upper left', fontsize=9, ncol=3)
             style_legend(leg)
@@ -427,6 +433,8 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
         output = os.path.join(OUTPUT_DIR, f"gefs_plume_{tag}.png")
     base, ext = os.path.splitext(output)
     final = f"{base}_{P['cycle']:%Y%m%d%H}Z{ext or '.png'}"
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=axes)
     plt.savefig(final, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Saved: {final}")

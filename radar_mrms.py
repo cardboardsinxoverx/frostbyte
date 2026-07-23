@@ -47,7 +47,12 @@ import matplotlib
 matplotlib.use('Agg')  # headless render; matches sat.py
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import matplotlib.patheffects as pe
 from matplotlib.cm import ScalarMappable
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 from matplotlib.colors import (ListedColormap, BoundaryNorm,
                                LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
@@ -733,7 +738,8 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     cb = fig.colorbar(_sm, cax=cax, orientation='horizontal',
                       boundaries=style['bounds'], ticks=style['ticks'],
                       extend=style['extend'])
-    cb.set_label(style['cbar_label'], color='white', fontsize=10)
+    cb.set_label(style['cbar_label'], color=GLASS_ACCENT, fontsize=10,
+                 path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
     cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white', labelsize=8)
     cb.outline.set_edgecolor(GLASS_ACCENT)
 
@@ -770,6 +776,8 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         fig.suptitle(title_top + "\n" + title_bot, color='white')
 
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     fig.savefig(out_path, dpi=140, facecolor='black', bbox_inches='tight',
                 pad_inches=0.15)
     plt.close(fig)

@@ -76,6 +76,12 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 # --- end FrostByte paths ---
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
@@ -2591,7 +2597,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         y_pos = pos.y0 + (index * (bar_h + gap))
         cax = fig.add_axes([bar_x, y_pos, bar_w, bar_h])
         cb = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap_in, norm=norm_in), cax=cax, orientation='vertical', extend='max')
-        cb.set_label(label, fontsize=8, color='white', fontweight='bold', path_effects=text_outline)
+        cb.set_label(label, fontsize=8, color='#00BFFF', fontweight='bold', path_effects=text_outline)
         cax.yaxis.set_tick_params(color='white', labelcolor='white', labelsize=7)
         for l in cax.yaxis.get_ticklabels(): l.set_path_effects(text_outline)
     add_stacked_cbar(0, rain_cmap, Normalize(5,80), 'Rain')
@@ -2602,7 +2608,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     right_x = pos.x1 + 0.01
     cax_temp = fig.add_axes([right_x, pos.y0, 0.02 * _wf, pos.height])
     cbar = fig.colorbar(plt.cm.ScalarMappable(cmap=temp_cmap, norm=temp_norm), cax=cax_temp, orientation='vertical', extend='both')
-    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
     cbar.set_ticks(np.arange(-100, 131, 10))
     cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
     for l in cbar.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
@@ -2778,6 +2784,8 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     fig.text(0.99, 0.006, "created by: Evan J. Lane",
              ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)
     buf = io.BytesIO()
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(buf, format='png', dpi=300, facecolor=FIG_BG_COLOR)
     buf.seek(0); plt.close(fig)
     return buf

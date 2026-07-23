@@ -23,6 +23,12 @@ import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
 from datetime import datetime, timedelta, timezone
 import os
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
@@ -1562,7 +1568,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
                 sm = plt.cm.ScalarMappable(cmap=plt.cm.gray_r, norm=Normalize(vmin=np.nanmin(tb_c), vmax=np.nanmax(tb_c)))
                 sm.set_array([])
                 cbar_bt = fig.colorbar(sm, cax=cax_bt, orientation='horizontal', extend='both')
-                cbar_bt.set_label('IR Brightness Temp (°C)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+                cbar_bt.set_label('IR Brightness Temp (°C)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
                 for label in cbar_bt.ax.get_xticklabels():
                     label.set_path_effects(text_outline)
                     label.set_color('white')
@@ -1575,7 +1581,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
                 right_x = pos.x1 + cbar_pad + cbar_width + 0.01
                 cax_bt = fig.add_axes([right_x, pos.y0, cbar_width, pos.height])
                 cbar_bt = fig.colorbar(plt.cm.ScalarMappable(cmap=plt.cm.gray_r, norm=Normalize(vmin=np.nanmin(tb_c), vmax=np.nanmax(tb_c))), cax=cax_bt, orientation='vertical', extend='both')
-                cbar_bt.set_label('IR Brightness Temp (°C)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+                cbar_bt.set_label('IR Brightness Temp (°C)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
                 for l in cbar_bt.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
         else:
             logging.info("No 'tb' key present in nam_overlays; skipping TB overlay.")
@@ -1604,14 +1610,14 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         cax_radar = fig.add_axes([left_x, pos.y0, cbar_width, pos.height])
         cbar_radar = fig.colorbar(plt.cm.ScalarMappable(cmap=ctables.registry.get_colortable('NWSReflectivity'), norm=Normalize(vmin=5, vmax=80)), cax=cax_radar, orientation='vertical', extend='max')
         cax_radar.yaxis.set_ticks_position('left'); cax_radar.yaxis.set_label_position('left')
-        cbar_radar.set_label('Reflectivity (dBZ)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+        cbar_radar.set_label('Reflectivity (dBZ)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
         for l in cbar_radar.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
 
         # 2. TEMP (Right Gutter) - align to exact map height (match ga_wx.py)
         right_x = pos.x1 + cbar_pad
         cax_temp = fig.add_axes([right_x, pos.y0, cbar_width, pos.height])
         cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax_temp, extend='both', orientation='vertical')
-        cb.set_label('Temperature (°F)', color='white', fontweight='bold', fontsize=12, path_effects=text_outline)
+        cb.set_label('Temperature (°F)', color='#00BFFF', fontweight='bold', fontsize=12, path_effects=text_outline)
         cax_temp.yaxis.set_tick_params(color='white', labelcolor='white')
         for l in cb.ax.yaxis.get_ticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
 
@@ -1761,6 +1767,8 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
     buf = io.BytesIO()
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(buf, format='png', dpi=300, facecolor=FIG_BG_COLOR)
     buf.seek(0)
     plt.close(fig)

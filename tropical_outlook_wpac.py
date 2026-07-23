@@ -23,6 +23,11 @@ try:
     from fb_watermark import draw_map_watermark
 except Exception:
     draw_map_watermark = None
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.colors as mcolors
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -831,6 +836,8 @@ async def tropical_outlook_WPAC(output_path):
             # FrostByte watermark, bottom-left inside the map frame.
             if draw_map_watermark:
                 draw_map_watermark(ax)
+            if draw_dynamic_background:
+                draw_dynamic_background(fig, panels=None)
             plt.savefig(final_output_path, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
             plt.close()
             print(f"✅ Generated {final_output_path}")

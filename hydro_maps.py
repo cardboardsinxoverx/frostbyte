@@ -46,6 +46,10 @@ import matplotlib.dates as mdates
 from matplotlib.lines import Line2D
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 from gfswave_maps import (
     _ocean_figure, _finish, _TEXT_OUTLINE, _LINE_OUTLINE, GLASS_ACCENT,
@@ -410,6 +414,8 @@ def render_gauge(lat, lon, output=None):
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = output or os.path.join(OUTPUT_DIR, f"hydro_gauge_{lid}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Saved: {out}", flush=True)

@@ -38,6 +38,10 @@ try:
     from fb_watermark import draw_map_watermark
 except Exception:
     draw_map_watermark = None
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 from matplotlib.patches import Patch, FancyBboxPatch
 from PIL import Image as PILImage
 from matplotlib.ticker import FormatStrFormatter
@@ -264,11 +268,17 @@ def draw_title_plate(fig, x0, y0, h, main_text, accent_text=None,
 
 
 def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
-                          plate_h=0.030, badge_size=0.042):
-    """Tropical_wpac-style header band: blue-glass title plate (left, bottom-
-    aligned with the emblem) + FrostByte emblem badge with byline (right).
+                          plate_h=0.030, badge_size=0.042, badge_align='bottom'):
+    """Tropical_wpac-style header band: blue-glass title plate (left) + FrostByte
+    emblem badge with byline (right). `badge_align` controls the emblem's
+    vertical placement relative to the title plate: 'bottom' (default, shares the
+    plate's bottom edge — legacy behaviour for the rest of the suite) or 'center'
+    (emblem vertically centred on the plate, so a larger badge stays balanced).
     Falls back to the legacy drawn gradient banner if the emblem is missing."""
-    icon_left = draw_frostbyte_icon(fig, x1, band_bottom, badge_size)
+    badge_bottom = band_bottom
+    if badge_align == 'center':
+        badge_bottom = band_bottom + plate_h / 2.0 - badge_size / 2.0
+    icon_left = draw_frostbyte_icon(fig, x1, badge_bottom, badge_size)
     if icon_left is None:  # emblem unavailable -> legacy gradient banner
         banner_w = 0.105
         icon_left = x1 - banner_w
@@ -480,7 +490,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     axs[0].plot(df['time'], df['wet_bulb'], label='Wet Bulb (°F)', linewidth=3, linestyle='dotted', color='#4D96FF')
     axs[0].plot(df['time'], df['heat_index'], label='Heat Index (°F)', linestyle='--', color='#C780FA')
     axs[0].plot(df['time'], df['wind_chill'], label='Wind Chill (°F)', linestyle='--', color='cyan')
-    axs[0].set_ylabel('Temperature (°F)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+    axs[0].set_ylabel('Temperature (°F)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
     legend0 = axs[0].legend(loc='upper left', fontsize=10, frameon=True, title='Temperature / Dewpoint')
     style_legend(legend0)
 
@@ -524,7 +534,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
                             weight='bold', path_effects=TEXT_OUTLINE)
         
         cbar = fig.colorbar(scatter, cax=cax)
-        cbar.set_label('Wind Speed (knots)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        cbar.set_label('Wind Speed (knots)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         cbar.ax.tick_params(colors='white')
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(2.0)
@@ -535,7 +545,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
         axs[1].set_yticks([0, 90, 180, 270, 360])
         axs[1].set_yticklabels(['N', 'E', 'S', 'W', 'N'])
         axs[1].set_ylim(0, 360)
-        axs[1].set_ylabel('Wind Direction (°)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[1].set_ylabel('Wind Direction (°)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         legend1 = axs[1].legend(loc='upper left', fontsize=10, frameon=True, title='Wind')
         style_legend(legend1)
 
@@ -543,7 +553,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     if not df['probabilityOfPrecipitation'].isnull().all():
         axs[2].fill_between(df['time'], 0, df['probabilityOfPrecipitation'], color='#4D96FF', alpha=0.4)
         axs[2].plot(df['time'], df['probabilityOfPrecipitation'], color='#4D96FF', linewidth=2, label='Precip Probability (%)')
-        axs[2].set_ylabel('Precip Prob (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[2].set_ylabel('Precip Prob (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         axs[2].set_ylim(0, 100)
         legend2 = axs[2].legend(loc='upper left', fontsize=10, frameon=True, title='PoP')
         style_legend(legend2)
@@ -554,7 +564,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     if not df['skyCover'].isnull().all():
         axs[3].fill_between(df['time'], 0, df['skyCover'], color='#8D9EFF', alpha=0.4)
         axs[3].plot(df['time'], df['skyCover'], color='#8D9EFF', linewidth=2, label='Sky Cover (%)')
-        axs[3].set_ylabel('Sky Cover (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[3].set_ylabel('Sky Cover (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         axs[3].set_ylim(0, 100)
         legend3 = axs[3].legend(loc='upper left', fontsize=10, frameon=True, title='Cloud Cover')
         style_legend(legend3)
@@ -563,7 +573,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     if not df['precip_in'].isnull().all():
         bar_width = timedelta(hours=0.8)
         axs[4].bar(df['time'], df['precip_in'], width=bar_width, color='#6BCB77', zorder=2, label='QPF (Rain/Liquid)')
-        axs[4].set_ylabel('Precipitation (in)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[4].set_ylabel('Precipitation (in)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         axs[4].set_ylim(bottom=0)
         legend4 = axs[4].legend(loc='upper left', fontsize=10, frameon=True, title='Forecast Precipitation Amount')
         style_legend(legend4)
@@ -575,7 +585,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
         rh_upper = np.minimum(100, rh_array + 5)
         axs[5].fill_between(df['time'], rh_lower, rh_upper, color='#4D96FF', alpha=0.3)
         axs[5].plot(df['time'], rh_array, color='#4D96FF', label='Relative Humidity (%)', linewidth=2)
-        axs[5].set_ylabel('Relative Humidity (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[5].set_ylabel('Relative Humidity (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         legend5 = axs[5].legend(loc='upper left', fontsize=10, frameon=True, title='Relative Humidity')
         style_legend(legend5)
         axs[5].set_ylim(0, 100)
@@ -658,6 +668,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     filename = f'fcst_meteogram_{lat}_{lon}_{utc_time.strftime("%Y%m%d_%H%M")}.png'
     out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
     
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=axs)    # graph → texture panels
     # FrostByte watermark, bottom-left of the panel stack's lowest panel.
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
