@@ -1147,20 +1147,25 @@ def plot_dvorak(ids, out_path):
         for sp in a.spines.values():
             sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
 
+    # --- COMBINED LEGEND: one box, top-left. Both groups -- the intensity
+    # curves, then the ADT scene-type color key -- stacked in a single frame,
+    # separated by bold, handle-less header rows (was two separate legends).
     scene_h = [Line2D([0], [0], color=c, lw=3.2, label=lab) for lab, c in _SCENE_LEGEND]
     scene_h.append(Line2D([0], [0], color="#9AA0A6", lw=2.4, ls=(0, (4, 3)), label="Land"))
     other_h = [Line2D([0], [0], color="#00E5FF", lw=1.4, label="ADT T# Adj"),
                Line2D([0], [0], color="#B24BF3", lw=2.0, label="AiDT"),
                Line2D([0], [0], color="white", lw=2.4, label="Best Track")]
-    leg1 = ax2.legend(handles=scene_h, loc="lower right", title="ADT Scene Types",
-                      framealpha=0.9, fontsize=8.5)
-    leg1.get_title().set_color("white")
-    style_legend(leg1); ax2.add_artist(leg1)
-    leg2 = ax2.legend(handles=other_h, loc="upper left", title="Other Intensities",
-                      framealpha=0.9, fontsize=8.5)
-    leg2.get_title().set_color("white")
-    style_legend(leg2)
-    _finalize_plot([ax, ax2], [ax], [leg1, leg2])
+    _HDRS = ("Other Intensities", "ADT Scene Types")
+    def _hdr(text):                        # blank-handle row used as a group header
+        return Line2D([], [], linestyle="none", marker="none", label=text)
+    handles = [_hdr(_HDRS[0]), *other_h, _hdr(_HDRS[1]), *scene_h]
+    leg = ax2.legend(handles=handles, loc="upper left", framealpha=0.9,
+                     fontsize=8.5, labelspacing=0.4, borderpad=0.8)
+    style_legend(leg)
+    for t in leg.get_texts():              # bold the two group headers
+        if t.get_text() in _HDRS:
+            t.set_fontweight("bold")
+    _finalize_plot([ax, ax2], [ax], [leg])
 
     title = f"Dvorak Intensity Trend  —  {name} ({ids['short']}, {ids['year']})"
     try:
