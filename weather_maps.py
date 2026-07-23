@@ -11,6 +11,7 @@ and tiered surface dew point contours.
 import logging
 import io
 import os
+import json
 
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -179,7 +180,73 @@ def _apply_analysis_time(query):
 # the shared pipeline, out of the adapter's reach.
 POST_SAVE_HOOK = None    # -> _crop_sides after its definition below
 
-def _crop_sides(path, tol=12, pad_px=10):
+# Georeference sidecar: the main map axes' pixel box + PlateCarree extent, so
+# the GUI can turn a click on a saved map into a lat/lon and GIS-export it.
+# `_stash_geo` captures it from the header while the figure is still OPEN (most
+# products close the figure before save_map_buf runs the hook, so a post-hoc
+# read off gcf() would find nothing); the post-save hook adjusts it for any
+# side-crop and flushes it to `<png>.geo.json`.
+# The pending geo holds the map's corner positions as FIGURE FRACTIONS (x to the
+# right, y UP) plus the PlateCarree extent — deliberately dpi- and size-agnostic,
+# since buf-saved maps use the default dpi (not 150) and vary in pixel size. The
+# fractions are converted to pixels against the ACTUAL saved image at flush time.
+_PENDING_GEO = None
+
+
+def _stash_geo(fig, ax=None):
+    """Capture the drawn-map corner fractions + extent for the current map into
+    the module-level pending slot. PlateCarree axes only (linear px<->lon/lat);
+    the corners come from the data->display transform (after a draw, so cartopy's
+    equal-aspect letterboxing is applied), expressed as figure fractions. When
+    `ax` isn't supplied (most header calls don't pass it), the main map is found
+    as the largest-area PlateCarree axes on the figure (skips locator insets /
+    non-geo colorbar axes). Always sets or clears the slot, so no stale geo can
+    leak onto the next map."""
+    global _PENDING_GEO
+    _PENDING_GEO = None
+    try:
+        if not isinstance(getattr(ax, 'projection', None), ccrs.PlateCarree):
+            geo = [a for a in fig.axes
+                   if isinstance(getattr(a, 'projection', None), ccrs.PlateCarree)]
+            if not geo:
+                return
+            ax = max(geo, key=lambda a: a.get_position().width * a.get_position().height)
+        west, east, south, north = ax.get_extent(ccrs.PlateCarree())
+        fig.canvas.draw()                            # finalize aspect/transform
+        inv = fig.transFigure.inverted()
+        nw = inv.transform(ax.transData.transform((west, north)))   # figure frac
+        se = inv.transform(ax.transData.transform((east, south)))
+        _PENDING_GEO = {
+            'frac': [float(nw[0]), float(nw[1]), float(se[0]), float(se[1])],
+            'extent': [float(west), float(east), float(south), float(north)],
+            'proj': 'platecarree',
+        }
+    except Exception:                                # noqa: BLE001
+        _PENDING_GEO = None
+
+
+def _flush_geo_sidecar(path):
+    """Convert the pending map-corner fractions to pixels against the ACTUAL
+    saved image and write `<path>.geo.json`, then clear the slot."""
+    global _PENDING_GEO
+    g, _PENDING_GEO = _PENDING_GEO, None
+    if not g:
+        return
+    try:
+        from PIL import Image
+        W, H = Image.open(path).size
+        fx0, fy0, fx1, fy1 = g['frac']
+        axes_px = [fx0 * W, (1.0 - fy0) * H, fx1 * W, (1.0 - fy1) * H]
+        meta = {'image_w': int(W), 'image_h': int(H),
+                'axes_px': [round(float(v), 1) for v in axes_px],
+                'extent': g['extent'], 'proj': 'platecarree'}
+        with open(path + '.geo.json', 'w') as f:
+            json.dump(meta, f)
+    except Exception:                                # noqa: BLE001
+        pass
+
+
+def _crop_sides(path, tol=12, pad_px=10, flush=True):
     """Trim the dark figure-background bands from the LEFT and RIGHT of a saved
     PNG (port of the Mideast adapter's cropper). SPC --sector domains are
     squarer than the shared 18x11 figure, so cartopy's equal-aspect shrink
@@ -188,7 +255,9 @@ def _crop_sides(path, tol=12, pad_px=10):
     top-left corner) are dropped, so the widest drawn element -- map frame,
     header bar or colorbar, all flush via the header's ax auto-fit -- sets the
     crop and can never be clipped. CONUS renders are side-flush already, so
-    this is a no-op there."""
+    this is a no-op there. Re-maps the pending georeference fractions across the
+    trim, then (when `flush`) writes the sidecar for this map."""
+    global _PENDING_GEO
     try:
         from PIL import Image
         im = Image.open(path).convert('RGB')
@@ -196,15 +265,23 @@ def _crop_sides(path, tol=12, pad_px=10):
         bg = a[0, 0].astype(np.int16)
         col_is_bg = (np.abs(a.astype(np.int16) - bg).max(axis=2) <= tol).all(axis=0)
         cols = np.where(~col_is_bg)[0]
-        if cols.size == 0:
-            return
-        left = max(int(cols[0]) - pad_px, 0)
-        right = min(int(cols[-1]) + 1 + pad_px, a.shape[1])
-        if left <= 0 and right >= a.shape[1]:
-            return                      # nothing to trim
-        im.crop((left, 0, right, a.shape[0])).save(path)
+        if cols.size:
+            orig_w = a.shape[1]
+            left = max(int(cols[0]) - pad_px, 0)
+            right = min(int(cols[-1]) + 1 + pad_px, orig_w)
+            if not (left <= 0 and right >= orig_w):
+                im.crop((left, 0, right, a.shape[0])).save(path)
+                if _PENDING_GEO:                     # re-map x fractions to crop
+                    new_w = right - left
+                    fx0, fy0, fx1, fy1 = _PENDING_GEO['frac']
+                    _PENDING_GEO['frac'] = [(fx0 * orig_w - left) / new_w, fy0,
+                                            (fx1 * orig_w - left) / new_w, fy1]
     except Exception as e:
         logging.warning(f"Side-crop skipped for {os.path.basename(path)}: {e}")
+    if flush:
+        _flush_geo_sidecar(path)
+    else:
+        _PENDING_GEO = None
 
 
 def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
@@ -242,8 +319,10 @@ def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
 
 def _crop_sides_and_rows(path):
     """Post-save hook for colorbar-less products (outlooks): trim side bands
-    AND collapse the vertical dead bands. Each step no-ops when clean."""
-    _crop_sides(path)
+    AND collapse the vertical dead bands. Each step no-ops when clean. No
+    georeference sidecar here — the row-compaction would invalidate its y box,
+    and the categorical outlooks aren't point/GIS-export targets anyway."""
+    _crop_sides(path, flush=False)
     _compact_rows(path)
 
 
@@ -704,6 +783,11 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
         bs = 13 if bn <= 9 else (11 if bn <= 13 else 9)
         fig.text(icon_x0 + icon_w / 2, icon_cy, badge_text, color='white', fontsize=bs, fontweight='bold',
                  ha='center', va='center', zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
+
+    # Capture this map's georeference (click-inspect + GIS export) while the
+    # figure is open; the post-save hook flushes it, adjusted for any side-crop.
+    # `ax` may be None here — _stash_geo then finds the main map on the figure.
+    _stash_geo(fig, ax)
 
 
 def glassify_colorbar(fig, cb, pad=0.010, bottom_pad=0.024):

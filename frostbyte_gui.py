@@ -369,6 +369,9 @@ SCRIPT_FILES = {
     "climate_indices": "climate_indices.py",
     "anomaly_maps": "anomaly_maps.py",
     "hydro_maps": "hydro_maps.py",
+    "snow_maps": "snow_maps.py",
+    "gis_export": "gis_export.py",
+    "auto_briefing": "auto_briefing.py",
     "tc_diag": "tc_diagnostics.py",
     "tc_recon": "tc_recon.py",
 }
@@ -924,10 +927,29 @@ class PreviewLabel(QLabel):
         self.setStyleSheet(f"color:{C('text_muted')};")
         self._src = None            # full-res QPixmap for static previews
         self.on_resized = None      # app hook: animation refit scheduling
+        self.on_map_click = None    # app hook: (fx, fy) fractional src coords
 
     def set_source(self, pix):
         self._src = pix
         self._rescale()
+
+    def mousePressEvent(self, ev):
+        """Map a click on the displayed (letter-boxed, aspect-fit) pixmap back to
+        fractional source-image coordinates and hand them to the app hook, so a
+        georeferenced map can be click-inspected. Ignored for animation frames /
+        text previews (no tracked source)."""
+        if self._src is not None and self.on_map_click is not None:
+            sw, sh = self._src.width(), self._src.height()
+            lw, lh = self.width(), self.height()
+            if sw and sh and lw and lh:
+                scale = min(lw / sw, lh / sh)
+                dw, dh = sw * scale, sh * scale
+                ox, oy = (lw - dw) / 2.0, (lh - dh) / 2.0
+                pos = ev.position()
+                x, y = pos.x() - ox, pos.y() - oy
+                if 0 <= x <= dw and 0 <= y <= dh:
+                    self.on_map_click(x / dw, y / dh)
+        super().mousePressEvent(ev)
 
     def clear_source(self, text=""):
         self._src = None
@@ -1139,6 +1161,214 @@ def _switch(text, width=None):
 # ============================================================================
 # Main window
 # ============================================================================
+class AddWatchDialog(QDialog):
+    """Save a location watch at a clicked lat/lon: name + up to 3 threshold
+    rules + a forecast window. Rules fire desktop notifications when the cron
+    checker (watch_locations.sh) sees them cross."""
+    OPS = [">", "<", ">=", "<="]
+
+    def __init__(self, lat, lon, parent=None):
+        super().__init__(parent)
+        self.lat, self.lon = lat, lon
+        self.setWindowTitle("Add location watch")
+        self.resize(560, 360)
+        import location_watch as lw
+        self._lw = lw
+        g = QGridLayout(self)
+        hemi = (f"{abs(lat):.3f}°{'N' if lat >= 0 else 'S'}, "
+                f"{abs(lon):.3f}°{'E' if lon >= 0 else 'W'}")
+        row = 0
+        title = QLabel(f"Watch a point forecast at  {hemi}")
+        title.setStyleSheet(f"color:{C('cyan')}; font-weight:bold;")
+        g.addWidget(title, row, 0, 1, 4); row += 1
+        g.addWidget(QLabel("Name"), row, 0)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("e.g. Home, Cabin, Airport")
+        g.addWidget(self.name_edit, row, 1, 1, 3); row += 1
+        g.addWidget(QLabel("Forecast window (hours)"), row, 0)
+        self.hours_edit = QLineEdit("48")
+        self.hours_edit.setFixedWidth(70)
+        g.addWidget(self.hours_edit, row, 1); row += 1
+        g.addWidget(QLabel("Notify me when…"), row, 0, 1, 4); row += 1
+
+        var_items = ["— (unused)"] + [f"{lab}" for (lab, _u, _f) in lw.VARS.values()]
+        self._var_keys = [None] + list(lw.VARS.keys())
+        self._units = [""] + [u for (_l, u, _f) in lw.VARS.values()]
+        self.rule_rows = []
+        for _ in range(3):
+            var_cb = _combo(var_items, width=150)
+            op_cb = _combo(self.OPS, width=60)
+            val_edit = QLineEdit(); val_edit.setFixedWidth(80)
+            unit_lbl = QLabel("")
+            var_cb.currentIndexChanged.connect(
+                lambda idx, u=unit_lbl: u.setText(self._units[idx] if 0 <= idx < len(self._units) else ""))
+            g.addWidget(var_cb, row, 0); g.addWidget(op_cb, row, 1)
+            g.addWidget(val_edit, row, 2); g.addWidget(unit_lbl, row, 3)
+            self.rule_rows.append((var_cb, op_cb, val_edit)); row += 1
+
+        btns = QHBoxLayout()
+        btns.addWidget(_btn("Manage existing…", self._manage, width=130, kind="outline"))
+        btns.addStretch(1)
+        btns.addWidget(_btn("Cancel", self.reject, width=80, kind="outline"))
+        btns.addWidget(_btn("Save watch", self._save, width=110))
+        g.addLayout(btns, row, 0, 1, 4)
+
+    def _save(self):
+        name = self.name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Add watch", "Please give the watch a name.")
+            return
+        try:
+            hours = max(1, min(156, int(self.hours_edit.text().strip() or "48")))
+        except ValueError:
+            QMessageBox.warning(self, "Add watch", "Hours must be a whole number.")
+            return
+        rules = []
+        for var_cb, op_cb, val_edit in self.rule_rows:
+            idx = var_cb.currentIndex()
+            key = self._var_keys[idx] if 0 <= idx < len(self._var_keys) else None
+            if not key:
+                continue
+            txt = val_edit.text().strip()
+            if not txt:
+                continue
+            try:
+                rules.append((key, op_cb.currentText(), float(txt)))
+            except ValueError:
+                QMessageBox.warning(self, "Add watch",
+                                    f"'{txt}' isn't a number for {var_cb.currentText()}.")
+                return
+        if not rules:
+            QMessageBox.warning(self, "Add watch", "Add at least one threshold rule.")
+            return
+        w = self._lw.add_watch(name, self.lat, self.lon, rules, hours)
+        QMessageBox.information(
+            self, "Watch saved",
+            f"Watching '{w['name']}' at {w['lat']:.3f}, {w['lon']:.3f} with "
+            f"{len(w['rules'])} rule(s).\n\nEnable hourly checks under "
+            f"“Manage existing…” to get desktop alerts.")
+        self.accept()
+
+    def _manage(self):
+        ManageWatchesDialog(self).exec()
+
+
+class ManageWatchesDialog(QDialog):
+    """List / remove saved watches, run a check now, and enable or disable the
+    hourly cron that fires notifications."""
+    CRON_MARK = "watch_locations.sh"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Location watches")
+        self.resize(640, 440)
+        import location_watch as lw
+        self._lw = lw
+        self._script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "watch_locations.sh")
+        v = QVBoxLayout(self)
+        self._list_area = QScrollArea(); self._list_area.setWidgetResizable(True)
+        self._list_area.setObjectName("Inset")
+        v.addWidget(self._list_area, 1)
+        self._cron_lbl = QLabel("")
+        self._cron_lbl.setObjectName("Muted")
+        v.addWidget(self._cron_lbl)
+        row = QHBoxLayout()
+        row.addWidget(_btn("Check now", self._check_now, width=100, kind="outline"))
+        row.addStretch(1)
+        self._cron_btn = _btn("Enable hourly alerts", self._toggle_cron, width=170)
+        row.addWidget(self._cron_btn)
+        row.addWidget(_btn("Close", self.accept, width=80, kind="outline"))
+        v.addLayout(row)
+        self._refresh()
+
+    def _refresh(self):
+        inner = QWidget(); il = QVBoxLayout(inner)
+        il.setContentsMargins(6, 6, 6, 6); il.setSpacing(6)
+        il.setAlignment(Qt.AlignmentFlag.AlignTop)
+        watches = self._lw.list_watches()
+        if not watches:
+            il.addWidget(QLabel("No watches yet — click a map and choose "
+                                "“Watch this location…”."))
+        for w in watches:
+            roww = QFrame(); roww.setObjectName("Inset")
+            hl = QHBoxLayout(roww); hl.setContentsMargins(8, 4, 8, 4)
+            rules = ", ".join(self._lw._rule_label(r) for r in w["rules"])
+            lbl = QLabel(f"<b>{w['name']}</b>  ({w['lat']:.2f}, {w['lon']:.2f}, "
+                         f"{w['hours']} h)<br><span style='color:#8a94a6'>{rules}</span>")
+            hl.addWidget(lbl, 1)
+            hl.addWidget(_btn("Remove", lambda _=False, wid=w["id"]: self._remove(wid),
+                              width=80, kind="outline"))
+            il.addWidget(roww)
+        self._list_area.setWidget(inner)
+        self._update_cron_state()
+
+    def _remove(self, wid):
+        self._lw.remove_watch(wid)
+        self._refresh()
+
+    def _check_now(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(self._script),
+                                              "location_watch.py"), "check"],
+                capture_output=True, text=True, timeout=120)
+            out = (res.stdout or "").strip() or "(no watches)"
+        except Exception as e:                       # noqa: BLE001
+            out = f"check failed: {e}"
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Watch check", out)
+
+    # --- cron install/remove (user-initiated persistent config) ---
+    def _cron_installed(self):
+        try:
+            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+            return self.CRON_MARK in (cur.stdout or "")
+        except Exception:                            # noqa: BLE001
+            return False
+
+    def _update_cron_state(self):
+        on = self._cron_installed()
+        self._cron_btn.setText("Disable hourly alerts" if on else "Enable hourly alerts")
+        self._cron_lbl.setText(
+            "Hourly background checks are ON — desktop alerts will fire when a "
+            "rule crosses." if on else
+            "Background checks are OFF. Enable to get desktop alerts hourly "
+            "(installs a cron job running watch_locations.sh).")
+
+    def _toggle_cron(self):
+        on = self._cron_installed()
+        line = f"0 * * * * {self._script}"
+        if on:
+            if QMessageBox.question(self, "Disable alerts",
+                                    "Remove the hourly watch cron job?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+                kept = [ln for ln in (cur.stdout or "").splitlines()
+                        if self.CRON_MARK not in ln]
+                subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True)
+            except Exception as e:                   # noqa: BLE001
+                QMessageBox.warning(self, "Cron", f"Could not update crontab:\n{e}")
+        else:
+            if QMessageBox.question(
+                    self, "Enable alerts",
+                    f"Install this hourly cron job?\n\n{line}") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+                existing = (cur.stdout or "") if cur.returncode == 0 else ""
+                new = existing.rstrip("\n") + ("\n" if existing.strip() else "") + line + "\n"
+                subprocess.run(["crontab", "-"], input=new, text=True)
+            except Exception as e:                   # noqa: BLE001
+                QMessageBox.warning(self, "Cron", f"Could not update crontab:\n{e}")
+        self._update_cron_state()
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -1311,6 +1541,11 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_next_btn.setToolTip("Next result (newer)")
         self.deck_title = QLabel("")
         self.deck_title.setStyleSheet(f"color:{C('text_muted')};")
+        self.deck_gis_btn = _btn("⤓ GIS", self.on_export_gis, width=66,
+                                 kind="outline")
+        self.deck_gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world "
+                                     "file (for QGIS / Google Earth)")
+        self.deck_gis_btn.setEnabled(False)
         self.deck_close_btn = _btn("✕ this", self._result_remove_current,
                                    width=66, kind="outline")
         self.deck_close_btn.setToolTip("Remove the slide currently on screen")
@@ -1322,6 +1557,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_next_btn)
         dbl.addSpacing(8)
         dbl.addWidget(self.deck_title, 1)
+        dbl.addWidget(self.deck_gis_btn)
         dbl.addWidget(self.deck_close_btn)
         dbl.addWidget(self.deck_clear_btn)
         self._deck_bar = deck_bar
@@ -1329,6 +1565,7 @@ class WeatherLauncherApp(QMainWindow):
 
         self.preview_label = PreviewLabel("Map preview will appear here")
         self.preview_label.on_resized = self._anim_schedule_refit
+        self.preview_label.on_map_click = self._on_preview_map_click
         fl.addWidget(self.preview_label, 1)
 
         # Animation control bar (hidden until a loop loads).
@@ -1531,6 +1768,114 @@ class WeatherLauncherApp(QMainWindow):
                 return
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.set_source(pix)
+        # Enable click-to-inspect + GIS export when this map carries a
+        # georeference sidecar.
+        self._preview_geo_path = path
+        clickable = bool(path) and os.path.exists(path + ".geo.json")
+        self.preview_label.setCursor(
+            Qt.CursorShape.PointingHandCursor if clickable
+            else Qt.CursorShape.ArrowCursor)
+        self.preview_label.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+        if hasattr(self, "deck_gis_btn"):
+            self.deck_gis_btn.setEnabled(clickable)
+
+    def _on_preview_map_click(self, fx, fy):
+        """A click on the preview at fractional source coords (fx, fy). If the
+        shown map has a georeference sidecar and the click landed inside the map
+        axes (not the margins/colorbar), convert to lat/lon and offer point
+        products there."""
+        path = getattr(self, "_preview_geo_path", None)
+        if not path:
+            return
+        side = path + ".geo.json"
+        if not os.path.exists(side):
+            return
+        try:
+            with open(side) as f:
+                meta = json.load(f)
+            W, H = meta["image_w"], meta["image_h"]
+            l, t, r, b = meta["axes_px"]
+            px, py = fx * W, fy * H
+            if not (l <= px <= r and t <= py <= b):
+                return                                  # clicked outside the map
+            west, east, south, north = meta["extent"]
+            lon = west + (px - l) / (r - l) * (east - west)
+            lat = north - (py - t) / (b - t) * (north - south)
+            lon = ((lon + 180.0) % 360.0) - 180.0       # fold to -180..180
+        except Exception:
+            return
+        self._show_point_inspect_menu(lat, lon)
+
+    def on_export_gis(self):
+        """Export the map currently on the preview to GeoTIFF + KMZ + world file
+        (into a 'gis' folder beside the source PNG)."""
+        path = getattr(self, "_preview_geo_path", None)
+        if not path or not os.path.exists(path + ".geo.json"):
+            self._error("This map isn't georeferenced — GIS export is only "
+                        "available for maps that carry a location sidecar.")
+            return
+        script = SCRIPT_FILES.get("gis_export")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        outdir = os.path.join(os.path.dirname(path) or ".", "gis")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            import subprocess
+            res = subprocess.run([sys.executable, script, path, "--outdir", outdir],
+                                 capture_output=True, text=True, timeout=180)
+        except Exception as e:                                # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._error(f"GIS export failed to run: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        if res.returncode == 0:
+            saved = [ln for ln in res.stdout.splitlines() if ln.startswith("✅")]
+            self._info("GIS export complete",
+                       "\n".join(saved) + f"\n\nFolder:\n{outdir}")
+        else:
+            self._error("GIS export failed:\n"
+                        + (res.stderr or res.stdout or "unknown error")[-600:])
+
+    def _show_point_inspect_menu(self, lat, lon):
+        """Context menu of point products at a clicked lat/lon (both the plume
+        and the forecast meteogram take a lat/lon location string)."""
+        loc = f"{lat:.3f}/{lon:.3f}"
+        hemi = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}, "
+                f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+        m = QMenu(self)
+        head = m.addAction(f"\U0001F4CD {hemi}")
+        head.setEnabled(False)
+        m.addSeparator()
+        a_plume = m.addAction("\U0001F4C8  GEFS ensemble plume here")
+        a_meteo = m.addAction("\U0001F321  Forecast meteogram here")
+        a_gauge = m.addAction("\U0001F30A  River gauge here")
+        a_brief = m.addAction("\U0001F4CB  Weather briefing here")
+        m.addSeparator()
+        a_watch = m.addAction("\U0001F514  Watch this location…")
+        a_copy = m.addAction("\U0001F4CD  Copy lat, lon")
+        chosen = m.exec(QCursor.pos())
+        if chosen is None:
+            return
+        if chosen == a_plume:
+            self._spawn_job([sys.executable, SCRIPT_FILES["gefs_plume"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_meteo:
+            self._spawn_job([sys.executable, SCRIPT_FILES["fcst_meteogram"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_gauge:
+            self._spawn_job([sys.executable, SCRIPT_FILES["hydro_maps"], "gauge",
+                             "--lat", f"{lat:.4f}", "--lon", f"{lon:.4f}"],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_brief:
+            self._spawn_job([sys.executable, SCRIPT_FILES["auto_briefing"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_watch:
+            AddWatchDialog(lat, lon, self).exec()
+        elif chosen == a_copy:
+            QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
 
     def _render_text(self, desc):
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -4334,7 +4679,7 @@ class WeatherLauncherApp(QMainWindow):
         self.specialty_subtabs = sub   # _goto_polar_tab jumps here
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
-                     "Polar", "Space & Astro", "Climate", "Hydrology"):
+                     "Polar", "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
@@ -4770,6 +5115,29 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
+
+        # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
+        snow = sub_pages["Snow"]
+        r = _hrow(snow)
+        r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
+        self.snow_product = _combo(
+            ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
+             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)"],
+            "Snow depth (SNODAS)", width=210)
+        r.addWidget(self.snow_product)
+        self.snow_region = _combo(
+            ["CONUS", "Western U.S.", "Rockies", "Sierra / California",
+             "Pacific NW / Cascades", "Upper Midwest / Great Lakes", "Northeast"],
+            "CONUS", width=200)
+        r.addWidget(self.snow_region)
+        r.addWidget(QLabel("forecast length:"))
+        self.snow_hours = _combo(["24 h", "48 h", "72 h", "96 h", "120 h"],
+                                 "72 h", width=80)
+        r.addWidget(self.snow_hours)
+        gl = QLabel("SNODAS = analysis (today) · GFS Kuchera/10:1 = forecast accum")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_snow, width=60))
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx)
@@ -5628,6 +5996,26 @@ class WeatherLauncherApp(QMainWindow):
         out = os.path.join(fb_paths.output_dir("hydro_maps"),
                            f"hydro_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_snow(self):
+        prod = {"Snow depth (SNODAS)": "snowdepth",
+                "Snow water equiv (SNODAS)": "swe",
+                "Snowfall — Kuchera (GFS)": "snowfall",
+                "Snowfall — 10:1 (GFS)": "snow10"}[self.snow_product.currentText()]
+        region = {"CONUS": "conus", "Western U.S.": "west", "Rockies": "rockies",
+                  "Sierra / California": "sierra", "Pacific NW / Cascades": "cascades",
+                  "Upper Midwest / Great Lakes": "midwest",
+                  "Northeast": "northeast"}[self.snow_region.currentText()]
+        script = SCRIPT_FILES.get("snow_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        out = os.path.join(fb_paths.output_dir("snow_maps"),
+                           f"snow_{prod}_{region}.png")
+        cmd = [sys.executable, script, prod, out, "--region", region]
+        if prod in ("snowfall", "snow10"):
+            cmd += ["--hours", self.snow_hours.currentText().split()[0]]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_astro(self):

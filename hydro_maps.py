@@ -30,6 +30,7 @@ USAGE:  python3 hydro_maps.py <floodstatus|floodoutlook|streamflow> --region <na
 import os
 import sys
 import json
+import math
 import time
 import logging
 import argparse
@@ -41,6 +42,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+import matplotlib.dates as mdates
 from matplotlib.lines import Line2D
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -270,6 +272,150 @@ def render_streamflow(region='conus', output=None):
                    output or os.path.join(OUTPUT_DIR, f"hydro_streamflow_{region}.png"))
 
 
+# ===========================================================================
+# POINT HYDROGRAPH  (nearest NWPS gauge to a clicked lat/lon)
+# ===========================================================================
+NWPS_GAUGE = "https://api.water.noaa.gov/nwps/v1/gauges"
+# Flood-category threshold line colors (match the map legend CATS).
+_CAT_ORDER = [('major', '#e040fb'), ('moderate', '#f44336'),
+              ('minor', '#ff9800'), ('action', '#ffd54f')]
+
+
+def _nearest_gauge(lat, lon, max_deg=1.5):
+    """Nearest NWPS gauge to (lat, lon) from the cached CONUS set, within
+    `max_deg` (great-circle-ish, longitude scaled by cos-lat). Raises if none."""
+    gauges = fetch_gauges()
+    clat = math.cos(math.radians(lat))
+    best, bestd = None, 1e9
+    for g in gauges:
+        d = math.hypot(g['lat'] - lat, (g['lon'] - lon) * clat)
+        if d < bestd:
+            best, bestd = g, d
+    if best is None or bestd > max_deg:
+        raise RuntimeError(f"No river gauge within {max_deg}° of "
+                           f"{lat:.2f},{lon:.2f} (nearest {bestd:.2f}°).")
+    return best, bestd
+
+
+def _parse_series(sec):
+    """NWPS stageflow section -> (times[datetime], primary[float], name, units).
+    Drops missing (< -900) points."""
+    name = (sec.get('primaryName') or 'Stage').strip() or 'Stage'
+    units = (sec.get('primaryUnits') or 'ft').strip() or 'ft'
+    ts, vs = [], []
+    for p in sec.get('data', []) or []:
+        try:
+            v = float(p.get('primary'))
+        except (TypeError, ValueError):
+            continue
+        if v < -900:
+            continue
+        try:
+            t = datetime.fromisoformat(p['validTime'].replace('Z', '+00:00'))
+        except Exception:                            # noqa: BLE001
+            continue
+        ts.append(t)
+        vs.append(v)
+    return ts, vs, name, units
+
+
+def render_gauge(lat, lon, output=None):
+    """River hydrograph (observed + NWM/RFC forecast) for the NWPS gauge nearest
+    a clicked lat/lon, with flood-category threshold bands — the point companion
+    to the flood maps."""
+    g, dist = _nearest_gauge(lat, lon)
+    lid = g['lid']
+    log.info("Nearest gauge to %.3f,%.3f = %s (%.2f°)", lat, lon, lid, dist)
+    meta = requests.get(f"{NWPS_GAUGE}/{lid}", headers=_HDRS, timeout=45).json()
+    sf = requests.get(f"{NWPS_GAUGE}/{lid}/stageflow", headers=_HDRS, timeout=45).json()
+    to, vo, pname, punits = _parse_series(sf.get('observed', {}) or {})
+    tf, vf, _fn, _fu = _parse_series(sf.get('forecast', {}) or {})
+    if not to and not vf:
+        raise RuntimeError(f"Gauge {lid} has no stage/flow time series.")
+
+    # Category thresholds in the primary metric (stage or flow).
+    flood = meta.get('flood', {}) or {}
+    cats = flood.get('categories', {}) or {}
+    metric = 'flow' if pname.lower().startswith('flow') else 'stage'
+    thr = {}
+    for cat, _c in _CAT_ORDER:
+        v = (cats.get(cat, {}) or {}).get(metric)
+        if isinstance(v, (int, float)) and v > -900:
+            thr[cat] = float(v)
+
+    from forecast_meteogram import (draw_frostbyte_header, GLASS_ACCENT,
+                                    FIG_BG_COLOR, TEXT_OUTLINE, style_legend)
+    fig = plt.figure(figsize=(16, 8), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.07, 0.09, 0.9, 0.78])
+    ax.set_facecolor('#20262F')
+    for sp in ax.spines.values():
+        sp.set_color(GLASS_ACCENT)
+    ax.tick_params(colors=GLASS_ACCENT, labelsize=9)
+    ax.grid(True, color='#3A4450', linewidth=0.6, alpha=0.7)
+
+    allv = [v for v in (vo + vf)]
+    ymin, ymax = (min(allv), max(allv)) if allv else (0, 1)
+    # Category bands (shaded from each threshold up to the next / top).
+    ordered = sorted(thr.items(), key=lambda kv: kv[1])
+    band_col = dict(_CAT_ORDER)
+    top = max(ymax, max(thr.values()) if thr else ymax) * 1.08 + 1e-6
+    for i, (cat, lev) in enumerate(ordered):
+        hi = ordered[i + 1][1] if i + 1 < len(ordered) else top
+        ax.axhspan(lev, hi, color=band_col[cat], alpha=0.13, zorder=0)
+        ax.axhline(lev, color=band_col[cat], lw=1.2, ls='--', alpha=0.9, zorder=1)
+        ax.text(0.004, lev, f" {cat.title()} ({lev:g})", transform=ax.get_yaxis_transform(),
+                color=band_col[cat], fontsize=9, fontweight='bold', va='bottom',
+                ha='left', path_effects=TEXT_OUTLINE, zorder=6)
+
+    if to:
+        ax.plot(to, vo, color='#00BFFF', lw=2.4, zorder=4, label='Observed',
+                path_effects=TEXT_OUTLINE)
+        ax.scatter([to[-1]], [vo[-1]], s=45, color='white', edgecolor='#00BFFF',
+                   zorder=5, linewidths=1.5)
+    if tf:
+        ax.plot(tf, vf, color='#ffb74d', lw=2.4, ls=(0, (6, 2)), zorder=4,
+                label='Forecast (NWM/RFC)', path_effects=TEXT_OUTLINE)
+    now = datetime.now(timezone.utc)
+    ax.axvline(now, color='white', lw=1.0, alpha=0.5, ls=':', zorder=2)
+    ax.set_ylabel(f"{pname} ({punits})", color=GLASS_ACCENT, fontsize=12,
+                  fontweight='bold', path_effects=TEXT_OUTLINE)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%a\n%m/%d'))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=12))
+    for lb in ax.get_xticklabels():
+        lb.set_color(GLASS_ACCENT)
+        lb.set_path_effects(TEXT_OUTLINE)
+    for lb in ax.get_yticklabels():
+        lb.set_color(GLASS_ACCENT)
+        lb.set_path_effects(TEXT_OUTLINE)
+    leg = ax.legend(loc='upper left', fontsize=10)
+    style_legend(leg)
+
+    cur = vo[-1] if vo else (vf[0] if vf else float('nan'))
+    ocat = (meta.get('status', {}) or {}).get('observed', {}).get('floodCategory') \
+        or g.get('obs_cat') or 'n/a'
+
+    def _abbr(x):                                    # wfo/state come as dicts
+        return (x.get('abbreviation') or x.get('name') or '') if isinstance(x, dict) else (x or '')
+    gname = (meta.get('name') or lid).strip()
+    locbits = " ".join(b for b in (_abbr(meta.get('state')), _abbr(meta.get('wfo'))) if b)
+    title = f"River Hydrograph — {gname}  ({lid})"
+    draw_frostbyte_header(fig, title, x0=0.07, x1=0.97, band_bottom=0.955)
+    fig.text(0.07, 0.938,
+             f"NOAA NWPS / National Water Model   ·   {locbits}   ·   current "
+             f"{pname.lower()} {cur:.1f} {punits} ({str(ocat).replace('_', ' ')})"
+             f"   ·   nearest gauge to {lat:.2f}, {lon:.2f} ({dist:.2f}°)   ·   "
+             f"dashed = flood categories",
+             fontsize=10, color=GLASS_ACCENT, fontweight='bold',
+             path_effects=TEXT_OUTLINE, ha='left', va='center')
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    out = output or os.path.join(OUTPUT_DIR, f"hydro_gauge_{lid}.png")
+    plt.savefig(out, dpi=140, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"✅ Saved: {out}", flush=True)
+    return out
+
+
 _PRODUCTS = {
     'floodstatus': render_floodstatus,
     'floodoutlook': render_floodoutlook,
@@ -279,13 +425,20 @@ _PRODUCTS = {
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="FrostByte NWM/NWPS river flood & streamflow maps.")
-    p.add_argument('product', choices=list(_PRODUCTS) + ['regions'])
+    p.add_argument('product', choices=list(_PRODUCTS) + ['gauge', 'regions'])
     p.add_argument('output', nargs='?', default=None)
     p.add_argument('--region', default='conus', choices=list(REGIONS))
+    p.add_argument('--lat', type=float, default=None, help="latitude (gauge product)")
+    p.add_argument('--lon', type=float, default=None, help="longitude (gauge product)")
     args = p.parse_args(argv)
     if args.product == 'regions':
         for k, v in REGIONS.items():
             print(f"  {k:10s} {str(v['extent']):26s} {v['name']}")
+        return
+    if args.product == 'gauge':
+        if args.lat is None or args.lon is None:
+            p.error("gauge needs --lat and --lon")
+        render_gauge(args.lat, args.lon, output=args.output)
         return
     _PRODUCTS[args.product](region=args.region, output=args.output)
 

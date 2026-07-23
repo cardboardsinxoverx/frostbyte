@@ -44,6 +44,7 @@ USAGE:
 """
 import os
 import sys
+import json
 import time
 import math
 import logging
@@ -472,6 +473,29 @@ def _glass_cbar(fig, geom, mappable, x_frac, w_frac, title, ticks=None,
     return cb
 
 
+def _write_geo_sidecar(png_path, geom, west, east, south, north, dpi=150):
+    """Write a `<png>.geo.json` sidecar so the GUI can turn a click on this
+    saved map into a lat/lon: it records the map-axes pixel box within the image
+    and the PlateCarree extent. Non-fatal — a missing sidecar just means the
+    image isn't click-inspectable. All _finish products are PlateCarree, so the
+    pixel<->degree mapping inside the axes box is linear."""
+    try:
+        W, H = geom['fig_w'] * dpi, geom['fig_h'] * dpi
+        x0, y0, w, h = geom['x0'], geom['y0'], geom['w'], geom['h']
+        meta = {
+            'image_w': round(W), 'image_h': round(H),
+            # left, top, right, bottom in image pixels (y increases downward)
+            'axes_px': [round(x0 * W, 1), round((1.0 - (y0 + h)) * H, 1),
+                        round((x0 + w) * W, 1), round((1.0 - y0) * H, 1)],
+            'extent': [float(west), float(east), float(south), float(north)],
+            'proj': 'platecarree',
+        }
+        with open(png_path + '.geo.json', 'w') as f:
+            json.dump(meta, f)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
 def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     """Cyan frame + glass title plate + FrostByte badge + watermark; save
     timestamped like the outlooks. Returns the final path."""
@@ -558,6 +582,7 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     ext = ext or '.png'
     final = f"{base}_{now_utc:%Y_%m_%d_%H%MZ}{ext}"
     plt.savefig(final, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
+    _write_geo_sidecar(final, geom, mx0, mx1, my0, my1)
     plt.close(fig)
     print(f"✅ Saved: {final}")
     return final
