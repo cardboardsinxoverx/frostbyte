@@ -71,6 +71,8 @@ except Exception:
 import matplotlib.patches as mpatches
 import asyncio 
 import aiohttp 
+import ssl        # certifi CA bundle for aiohttp (Windows system store is sparse)
+import certifi
 import matplotlib.patheffects as pe 
 from scipy.interpolate import griddata 
 from scipy.ndimage import gaussian_filter
@@ -1454,7 +1456,9 @@ async def get_all_florida_weather_data_iem():
     
     logging.info(f"Starting multi-state fetch for: {states}")
     
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(
+                ssl=ssl.create_default_context(cafile=certifi.where()))) as session:
         # 1. Create a task for every state
         tasks = [fetch_state_data(session, state) for state in states]
         
