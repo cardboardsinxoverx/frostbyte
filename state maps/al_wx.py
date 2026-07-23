@@ -162,7 +162,7 @@ except NameError:
     logging.warning("__file__ not defined. Using current working directory for cache.")
     SCRIPT_DIR = os.getcwd()
     
-CACHE_DIR = os.path.join(SCRIPT_DIR, ".wx_cache")
+CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "state_maps")
 ALERT_CACHE_DURATION = 120  # 2 minutes for alerts
 
 # Create cache directory if it doesn't exist
@@ -3764,7 +3764,7 @@ def save_frostbyte_figure(fig, stem, dpi=300):
         root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
     except Exception:
         root = os.getcwd()
-    outdir = os.path.join(root, "output")
+    outdir = fb_paths.output_dir()
     if not os.path.exists(outdir):
         os.makedirs(outdir)
     ts = datetime.now().strftime('%Y-%m-%d_%H%M%S')
@@ -3786,10 +3786,12 @@ def save_frostbyte_figure(fig, stem, dpi=300):
     with open(os.path.join(outdir, f"{stem}_{ts}.png"), 'wb') as f:
         f.write(buf.getbuffer())
     buf.seek(0)
-    with open(os.path.join(root, f"{stem}.png"), 'wb') as f:
+    stable = os.path.join(fb_paths.OUTPUT_DIR, f"{stem}.png")
+    with open(stable, 'wb') as f:
         f.write(buf.getbuffer())
     plt.close(fig)
-    logging.info(f"Saved {stem}.png (+ output/{stem}_{ts}.png)")
+    print(f"✅ Saved: {stable}", flush=True)
+    logging.info(f"Saved {stable} (+ {stem}_{ts}.png)")
 
 
 def add_winterized_mrms_radar(ax, extent, clip_patch, ptype, cmaps,
@@ -4808,8 +4810,10 @@ def generate_alabama_weather_map():
     with open(os.path.join(OUTPUT_DIR, f"al_hrrr_weather_{timestamp}.png"), 'wb') as f: 
         f.write(buf.getbuffer())
     buf.seek(0)
-    with open(os.path.join(PROJECT_ROOT, "al_detailed_weather.png"), 'wb') as f: 
+    _stable = os.path.join(fb_paths.OUTPUT_DIR, "al_detailed_weather.png")
+    with open(_stable, 'wb') as f:
         f.write(buf.getbuffer())
+    print(f"✅ Saved: {_stable}", flush=True)
 
     # ==========================================
     # 8. STATUS DASHBOARD SUMMARY

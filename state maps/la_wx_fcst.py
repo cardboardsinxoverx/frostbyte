@@ -153,7 +153,7 @@ except NameError:
     logging.warning("__file__ not defined. Using current working directory for cache.")
     SCRIPT_DIR = os.getcwd()
     
-CACHE_DIR = os.path.join(SCRIPT_DIR, ".wx_cache")
+CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "state_maps")
 
 try:
     if not os.path.exists(CACHE_DIR):
@@ -2808,14 +2808,17 @@ if __name__ == "__main__":
                 # FIX: Removed the undefined hrrr_data argument
                 buf = plot_forecast_map("Today's Highs", highs_data, nam_day, radar_day_str, "highs.png", target_dt=day_time)
                 with open(os.path.join(OUTPUT_DIR, f"la_forecast_highs_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "la_forecast_highs.png"), 'wb') as f: f.write(buf.getbuffer())
+                _hi = os.path.join(fb_paths.OUTPUT_DIR, "la_forecast_highs.png")
+                with open(_hi, 'wb') as f: f.write(buf.getbuffer())
+                print(f"✅ Saved: {_hi}", flush=True)
                 logging.info("Highs map saved.")
                 
             if lows_data.get('temp') is not None:
                 # FIX: Removed the undefined hrrr_data argument
                 buf = plot_forecast_map("Tonight's Lows", lows_data, nam_night, radar_night_str, "lows.png", target_dt=night_time)
                 with open(os.path.join(OUTPUT_DIR, f"la_forecast_lows_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "la_forecast_lows.png"), 'wb') as f: f.write(buf.getbuffer())
+                _lo = os.path.join(fb_paths.OUTPUT_DIR, "la_forecast_lows.png")
+                with open(_lo, 'wb') as f: f.write(buf.getbuffer())
                 logging.info("Lows map saved.")
         else:
             logging.error("NDFD Data Fetch failed. Maps not generated.")

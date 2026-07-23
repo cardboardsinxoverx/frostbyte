@@ -7713,6 +7713,8 @@ _OUTLOOK_HATCH = True   # --no-hatch / the GUI switch clears this: outlook
 _OUTLOOK_CITIES = True  # --no-cities clears this: the SPC-issued outlook
                         # charts then skip the impacted-cities table under
                         # the map.
+_WWA_RADAR = False      # --radar sets this: the CONUS/sector WWA product then
+                        # underlays live MRMS reflectivity beneath the hazards.
 
 
 def _outlook_json(url):
@@ -9710,6 +9712,158 @@ def run_sbshear():
     generate_cape_shear_map('sbshear', title='RAP Analysis: SBCAPE & Sfc-6 km Bulk Shear',
                             file_tag='sbshear')
 
+def generate_wwa_map(radar=False):
+    """Render the CONUS (or --sector) Watches / Warnings / Advisories chart on
+    the FrostByte base map: live NWS WWA polygons (storm-based + winter zones)
+    + SPC watches + SPC Mesoscale Discussions, drawn by the shared wwa_overlay
+    module. Current-issuance only. `radar=True` underlays live MRMS base
+    reflectivity beneath the hazards. Honors --sector via the module EXTENT and
+    saves through save_map_buf (side/row crop + the GUI '✅ Saved:' line)."""
+    import matplotlib.patches as mpatches
+    try:
+        import wwa_overlay as _wwa
+    except Exception as e:
+        logging.error(f"WWA product unavailable (wwa_overlay import failed: {e})")
+        return None
+
+    run_date = datetime.now(timezone.utc)
+    extent = tuple(EXTENT)                          # (lon_min, lon_max, lat_min, lat_max)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+    # Cyan geography over a black halo (the sat.py / outlook look) so boundaries
+    # stay legible under the translucent hazard fills. Restored in a finally so
+    # a later product in the same process keeps its own theme.
+    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
+    GEO_HALO = 'black'
+    try:
+        _draw_geo_features(ax)
+    finally:
+        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+
+    # County boundaries -- watches/warnings/advisories are largely county-based,
+    # so the WWA chart carries them as a faint dotted-cyan reference layer (above
+    # the optional radar underlay at z2, below the roads/cities/hazards). US-only
+    # (metpy USCOUNTIES): coarse '20m' set on the wide CONUS view, detailed '5m'
+    # on a --sector zoom. First use fetches + caches the shapefile; never fatal.
+    try:
+        from metpy.plots import USCOUNTIES
+        _cty_scale = '20m' if (EXTENT[1] - EXTENT[0]) > 40 else '5m'
+        ax.add_feature(USCOUNTIES.with_scale(_cty_scale), facecolor='none',
+                       edgecolor=GLASS_ACCENT, linestyle=':', linewidth=0.3,
+                       alpha=0.28, zorder=3.0)
+    except Exception as _ce:
+        logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    # Optional live MRMS reflectivity UNDER the hazards (zorder 2 << WWA 6). The
+    # overlay never raises -- a radar hiccup can't blank the hazard chart.
+    radar_valid = None
+    if radar:
+        try:
+            import radar_mrms
+            radar_valid = radar_mrms.overlay_reflectivity(ax, extent, zorder=2.0,
+                                                          alpha=0.85)
+        except Exception as e:
+            logging.warning(f"WWA radar underlay skipped: {e}")
+
+    # --- NWS Watches / Warnings / Advisories (storm-based polygons + winter
+    #     zone-based areas), drawn WITHOUT their own legend so it can be merged
+    #     with the SPC entries into one combined legend below. ---
+    try:
+        alerts, valid = _wwa.fetch_alerts(extent, winter=True)
+    except Exception as e:
+        logging.warning(f"WWA alert fetch failed: {e}")
+        alerts, valid = [], None
+    try:
+        _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
+    except Exception as e:
+        logging.warning(f"WWA alert draw failed: {e}")
+    a_handles, a_extra = _wwa.alert_legend_handles(alerts)
+
+    # --- SPC watches + Mesoscale Discussions ---
+    try:
+        spc = _wwa.draw_spc_overlays(ax, extent)
+    except Exception as e:
+        logging.warning(f"SPC watch/MD overlay skipped: {e}")
+        spc = {'watches': 0, 'mds': 0, 'handles': []}
+
+    draw_interstates_from_shapefile(ax)
+    draw_major_cities(ax)
+
+    # --- One combined 'Active Hazards' legend (NWS families, then SPC watch/MD).
+    #     'No active ...' banner when the whole domain is clear. ---
+    handles = a_handles + spc['handles']
+    if handles:
+        title = "Active Hazards" + (f"  (+{a_extra} more)" if a_extra else "")
+    else:
+        handles = [mpatches.Patch(facecolor=mcolors.to_rgba('#006400', 0.4),
+                                  edgecolor='#00B000', linewidth=1.6,
+                                  label='No active WWA / watches / MDs')]
+        title = "Active Hazards"
+    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
+                    edgecolor='black', labelcolor='white', fontsize=9,
+                    title=title, fancybox=True,
+                    ncol=2 if len(handles) > 8 else 1, columnspacing=0.8,
+                    handletextpad=0.4)
+    leg.set_zorder(50)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    outline_legend(leg)
+    ax.add_artist(leg)
+
+    # Source / valid-time stamp, bottom-left.
+    stamps = []
+    if valid: stamps.append(f"NWS alerts {valid}")
+    if radar_valid is not None:
+        stamps.append(f"MRMS {radar_valid:%H:%MZ}")
+    stamps.append("SPC watches/MDs via IEM")
+    ax.text(0.008, 0.012, "   ·   ".join(stamps), transform=ax.transAxes,
+            fontsize=8.5, color='white', fontweight='bold', va='bottom', ha='left',
+            zorder=10, path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
+                                     pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.35', alpha=0.85))
+
+    # NOTE: draw_glass_map_header applies sector_title() itself -- pass raw
+    # ('CONUS' -> the sector label on a --sector render).
+    draw_glass_map_header(fig, "CONUS Watches, Warnings & Advisories",
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"wwa_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    # Collapse the vertical dead bands the shared 18x11 figure leaves around the
+    # wide CONUS box (no colorbar on this product), same as the outlook charts.
+    global POST_SAVE_HOOK
+    _prev_hook = POST_SAVE_HOOK
+    POST_SAVE_HOOK = _crop_sides_and_rows
+    try:
+        save_map_buf(buf, out_path)
+    finally:
+        POST_SAVE_HOOK = _prev_hook
+    logging.info(f"WWA chart: {len(alerts)} NWS alert(s), {spc['watches']} SPC "
+                 f"watch(es), {spc['mds']} mesoscale discussion(s).")
+    return out_path
+
+
+def run_wwa(): generate_wwa_map(radar=_WWA_RADAR)
+
+
 # --- NWS outlook products (CONUS + --sector) ------------------------
 def run_spc1(): generate_outlook_map('spc', 1)
 def run_spc2(): generate_outlook_map('spc', 2)
@@ -9812,7 +9966,7 @@ def _finish_animation(frames_dir, frames, fps):
 # same current chart under misleading past-hour labels.
 _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
-                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p'}
+                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa'}
 
 
 def main():
@@ -9919,6 +10073,10 @@ def main():
     subparsers.add_parser('cpc610p', parents=[outlook_parent], help='CPC 6-10 Day Precipitation Outlook')
     subparsers.add_parser('cpc814t', parents=[outlook_parent], help='CPC 8-14 Day Temperature Outlook')
     subparsers.add_parser('cpc814p', parents=[outlook_parent], help='CPC 8-14 Day Precipitation Outlook')
+    _wwa_p = subparsers.add_parser('wwa', parents=[sector_parent],
+                                   help='Watches/Warnings/Advisories + SPC watches + Mesoscale Discussions (CONUS + --sector)')
+    _wwa_p.add_argument('--radar', action='store_true',
+                        help='underlay live MRMS base reflectivity beneath the hazards')
     subparsers.add_parser('sbcape', parents=[sector_parent], help='Surface-Based CAPE & CIN (RAP)')
     subparsers.add_parser('mlcape', parents=[sector_parent], help='100-mb Mixed-Layer CAPE & CIN (computed from RAP profiles)')
     subparsers.add_parser('mucape', parents=[sector_parent], help='Most-Unstable CAPE & CIN (RAP 255-0 mb layer)')
@@ -9967,6 +10125,10 @@ def main():
     if getattr(args, 'buoy_plots', False):
         global _BUOY_PLOTS
         _BUOY_PLOTS = True
+
+    if getattr(args, 'radar', False):
+        global _WWA_RADAR
+        _WWA_RADAR = True
 
     command_functions = {
         'wind300': run_wind300,
@@ -10021,6 +10183,7 @@ def main():
         'prob3': run_prob3,
         'cpc610t': run_cpc610t, 'cpc610p': run_cpc610p,
         'cpc814t': run_cpc814t, 'cpc814p': run_cpc814p,
+        'wwa': run_wwa,
     }
 
     if args.command not in command_functions:

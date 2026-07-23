@@ -200,6 +200,60 @@ def wwa_style(event, base_color):
 
 
 # ---------------------------------------------------------------------------
+# SPC products (keyless, from IEM -- the same host the METAR/radar feeds use):
+# Mesoscale Discussions carry polygon geometry; watches are parallelogram boxes.
+# Ported from the state WWA maps (state maps/*_wwa.py) so the CONUS/sector WWA
+# product can carry them too -- here EXTENT-FILTERED but UNCLIPPED (the state
+# maps clip each polygon to their state; a CONUS/sector chart keeps the whole
+# polygon of anything that touches the view).
+# ---------------------------------------------------------------------------
+SPC_MCD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
+SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
+MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
+
+
+def fetch_spc_mcds(timeout=15):
+    """Active SPC Mesoscale Discussions (GeoJSON polygon features) from IEM.
+    Returns [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(SPC_MCD_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC MCD fetch failed: %s", e)
+    return []
+
+
+def fetch_spc_watches(timeout=15):
+    """Active SPC watches (parallelogram GeoJSON features) from IEM. [] on error.
+    WFO county-based watches already arrive via the NWS alerts feed; this adds the
+    SPC-issued watch OUTLINE (the classic tornado/severe box)."""
+    try:
+        r = requests.get(SPC_WATCH_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC watch fetch failed: %s", e)
+    return []
+
+
+def _watch_style(props):
+    """(color, legend label) for an SPC watch, robust to the exact schema:
+    prefer a 'type' field (TOR/SVR), else scan the properties for keywords."""
+    t = str(props.get("type", "")).upper()
+    if t == "TOR" or "TORNADO" in t:
+        return "#FF0000", "Tornado Watch (SPC)"
+    if t == "SVR" or "SEVERE" in t:
+        return "#FF9900", "Svr T-storm Watch (SPC)"
+    blob = " ".join(str(v) for v in props.values()).upper()
+    if "TORNADO" in blob:
+        return "#FF0000", "Tornado Watch (SPC)"
+    if "SEVERE" in blob or "SVR" in blob:
+        return "#FF9900", "Svr T-storm Watch (SPC)"
+    return "#FF8C00", "SPC Watch"
+
+
+# ---------------------------------------------------------------------------
 # Fetch
 # ---------------------------------------------------------------------------
 def _geojson_rings(geom):
@@ -407,6 +461,21 @@ def fetch_alerts(extent, timeout=15, winter=True):
 # ---------------------------------------------------------------------------
 # Draw
 # ---------------------------------------------------------------------------
+def alert_legend_handles(alerts, limit=8):
+    """Ordered (most-severe-first) legend Patches for pre-fetched `alerts`, plus
+    the count of events beyond `limit`. Shared by draw_alerts' own legend and by
+    callers that build ONE combined legend (e.g. the CONUS WWA product, which
+    merges these with the SPC watch/MD handles)."""
+    seen = {}
+    for a in alerts:
+        seen.setdefault(a["event"], wwa_style(a["event"], a["color"]))
+    ordered = sorted(seen.items(), key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
+    handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35), edgecolor=c,
+                              linewidth=2, hatch=h, label=ev)
+               for ev, (c, h) in ordered[:limit]]
+    return handles, max(0, len(ordered) - limit)
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF"):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
@@ -437,13 +506,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             ax.add_patch(outline)
 
     if legend and seen:
-        # Most-severe events first in the legend, capped so it never sprawls.
-        ordered = sorted(seen.items(),
-                         key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
-        handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35),
-                                  edgecolor=c, linewidth=2, hatch=h, label=ev)
-                   for ev, (c, h) in ordered[:8]]
-        extra = len(ordered) - 8
+        handles, extra = alert_legend_handles(alerts)
         leg = ax.legend(handles=handles, loc="lower left", fontsize=8,
                         title=f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}",
                         framealpha=0.82, facecolor="#0b1016", edgecolor=accent,
@@ -473,3 +536,84 @@ def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
         return 0, valid
     log.info("WWA overlay: %d active hazard polygon(s) drawn.", n)
     return n, valid
+
+
+# ---------------------------------------------------------------------------
+# SPC watches + Mesoscale Discussions -- draw (for the CONUS/sector WWA product)
+# ---------------------------------------------------------------------------
+def draw_spc_overlays(ax, extent, *, watch_zorder=6.2, md_zorder=6.4,
+                      label_mds=True):
+    """Fetch + draw active SPC watches (parallelogram outlines) and Mesoscale
+    Discussions (dashed violet polygons with 'MD ###' tags) onto PlateCarree
+    axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
+    clipped -- a polygon that touches the view is drawn whole. Returns
+    {'watches': n, 'mds': n, 'handles': [Patch, ...]} so the caller can fold the
+    legend entries into one combined 'Active Hazards' legend. Never raises: on
+    any failure it logs and returns what it managed to draw."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}                                    # label -> Patch (dedup)
+
+    # --- SPC watches (parallelogram boxes) ---
+    n_watch = 0
+    for feat in fetch_spc_watches():
+        props = feat.get("properties", {}) or {}
+        color, label = _watch_style(props)
+        drew = False
+        for ring in _geojson_rings(feat.get("geometry")):
+            if len(ring) < 3 or not _ring_hits_extent(ring, extent):
+                continue
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=color, edgecolor="none",
+                alpha=0.08, zorder=watch_zorder, transform=ccrs.PlateCarree()))
+            box = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=color,
+                linewidth=2.8, alpha=0.95, zorder=watch_zorder + 0.02,
+                transform=ccrs.PlateCarree())
+            box.set_path_effects(stroke)
+            ax.add_patch(box)
+            drew = True
+        if drew:
+            n_watch += 1
+            handles.setdefault(label, mpatches.Patch(
+                facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
+                linewidth=2.2, label=label))
+
+    # --- SPC Mesoscale Discussions (dashed violet polygons + 'MD ###' tags) ---
+    n_md = 0
+    for feat in fetch_spc_mcds():
+        props = feat.get("properties", {}) or {}
+        num = props.get("num", "")
+        rings = [r for r in _geojson_rings(feat.get("geometry"))
+                 if len(r) >= 3 and _ring_hits_extent(r, extent)]
+        if not rings:
+            continue
+        for ring in rings:
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=MD_COLOR, edgecolor="none",
+                alpha=0.05, zorder=md_zorder, transform=ccrs.PlateCarree()))
+            out = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=MD_COLOR,
+                linewidth=2.2, linestyle="--", alpha=0.95,
+                zorder=md_zorder + 0.02, transform=ccrs.PlateCarree())
+            out.set_path_effects(stroke)
+            ax.add_patch(out)
+        # One 'MD ###' tag per discussion, at the centroid of its largest piece.
+        if label_mds and num != "":
+            try:
+                cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
+                ax.text(cen.x, cen.y, f"MD {num}", ha="center", va="center",
+                        fontsize=8, fontweight="bold", color="white",
+                        zorder=md_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
+                                  edgecolor="white", linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+            except Exception:
+                pass
+        n_md += 1
+        handles.setdefault("SPC Mesoscale Discussion", mpatches.Patch(
+            facecolor=mcolors.to_rgba(MD_COLOR, 0.10), edgecolor=MD_COLOR,
+            linewidth=2.0, linestyle="--", label="SPC Mesoscale Discussion"))
+
+    log.info("SPC overlays: %d watch(es), %d mesoscale discussion(s) in view.",
+             n_watch, n_md)
+    return {"watches": n_watch, "mds": n_md, "handles": list(handles.values())}

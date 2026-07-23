@@ -985,6 +985,12 @@ NTMICRO_GUIDE_PDF = os.path.join(GUIDES_DIR, "ntmicro_guide.pdf")
 NTMICRO_GUIDE_PAGES = [os.path.join(GUIDES_DIR, f"ntmicro_guide_p{n}.png")
                        for n in range(1, 5)]
 
+# Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
+# _open_theory). Built with Tectonic from docs/userguide and docs/theory.
+DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+USER_GUIDE_PDF = os.path.join(DOCS_DIR, "userguide", "frostbyte_userguide.pdf")
+THEORY_PDF = os.path.join(DOCS_DIR, "theory", "frostbyte_theory.pdf")
+
 
 class NtMicroGuideDialog(QDialog):
     PAGE_W = 1120           # display width of each page image
@@ -1481,6 +1487,11 @@ class WeatherLauncherApp(QMainWindow):
                                    width=170, kind="outline"))
         jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
                                    width=120, kind="outline"))
+        # Bundled documentation — always one click away on every tab.
+        jobs_header.addWidget(_btn("📕 User Guide", self._open_user_guide,
+                                   width=120, kind="outline"))
+        jobs_header.addWidget(_btn("📐 Theory & Math", self._open_theory,
+                                   width=140, kind="outline"))
         outer.addLayout(jobs_header)
 
         self._jobs_scroll = QScrollArea()
@@ -2107,6 +2118,31 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
 
+    def _open_doc(self, path, human_name):
+        """Open a bundled documentation PDF in the OS viewer. Same cross-platform
+        idiom as _open_output_folder, with a friendly guard if it isn't built."""
+        if not os.path.exists(path):
+            self._info(f"{human_name} not found",
+                       f"Couldn't find the {human_name}:\n\n{path}\n\n"
+                       "It may not have been built or installed yet. The PDFs are "
+                       "generated with Tectonic from docs/userguide and docs/theory.")
+            return
+        try:
+            if sys.platform.startswith("darwin"):
+                subprocess.run(["open", path])
+            elif os.name == "nt":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.run(["xdg-open", path])
+        except Exception as e:
+            print(f"[GUI] could not open {human_name} {path}: {e}")
+
+    def _open_user_guide(self):
+        self._open_doc(USER_GUIDE_PDF, "User Guide")
+
+    def _open_theory(self):
+        self._open_doc(THEORY_PDF, "Theory reference")
+
     def _prune_jobs(self):
         while len(self._job_cards) > self._job_max:
             victim = next((c for c in self._job_cards if c.closable and c.done), None)
@@ -2367,7 +2403,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def on_generate_state_map(self):
         state = self.combo_states.currentText().split()[-1].strip("()").lower()
-        self.run_simple_script(f"{state}_wx", f"{state}_detailed_weather.png")
+        self.run_simple_script(f"{state}_wx", "DYNAMIC_CONUS")
 
     # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
     _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al"}
@@ -2383,21 +2419,21 @@ class WeatherLauncherApp(QMainWindow):
     def on_generate_ndfd_map(self):
         code = self.combo_ndfd.currentText().split()[-1].strip("()").lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_ndfd_fcst", f"{code}_forecast_highs.png")
+            self.run_simple_script(f"{code}_ndfd_fcst", "DYNAMIC_CONUS")
         else:
             self._error("Selected NDFD state not configured.")
 
     def on_generate_state_spc(self, code):
         code = code.lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_spc", f"{code}_spc_outlook.png")
+            self.run_simple_script(f"{code}_spc", "DYNAMIC_CONUS")
         else:
             self._error(f"No SPC outlook map is configured for {code.upper()} yet.")
 
     def on_generate_state_wwa(self, code):
         code = code.lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_wwa", f"{code}_wwa_alerts.png")
+            self.run_simple_script(f"{code}_wwa", "DYNAMIC_CONUS")
         else:
             self._error(f"No WWA map is configured for {code.upper()} yet.")
 
@@ -2529,6 +2565,9 @@ class WeatherLauncherApp(QMainWindow):
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
+                # NWS Watches/Warnings/Advisories + SPC watches + Mesoscale
+                # Discussions (weather_maps.py wwa; CONUS + --sector zooms).
+                groups["Hazards (WWA)"] = ["Watches / Warnings / Advisories + MDs"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
@@ -3689,6 +3728,7 @@ class WeatherLauncherApp(QMainWindow):
         "CPC 6-10 Day Precip Outlook": "cpc610p",
         "CPC 8-14 Day Temp Outlook": "cpc814t",
         "CPC 8-14 Day Precip Outlook": "cpc814p",
+        "Watches / Warnings / Advisories + MDs": "wwa",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -3776,9 +3816,9 @@ class WeatherLauncherApp(QMainWindow):
             cmd += ["--no-hatch"]
         # Past-hour archive animation (weather_maps.py --past ... --animate).
         if getattr(self, "conus_anim", None) is not None and self.conus_anim.isChecked():
-            if subcommand in self._OUTLOOK_CODES:
-                self._error("Outlook charts are current-issuance only — there "
-                            "are no archived hours to animate.")
+            if subcommand in self._OUTLOOK_CODES or subcommand == "wwa":
+                self._error("Outlook / WWA charts are current-issuance only — "
+                            "there are no archived hours to animate.")
                 return
             a, b = self.conus_rng.get()
             if b <= a:
