@@ -52,6 +52,14 @@ import tempfile
 import urllib.request
 from datetime import datetime, timezone, timedelta
 
+# Import fb_paths BEFORE xarray/cfgrib so eccodes gets pointed at the bundled
+# grib definitions (installed app has no `conda activate` to set the path, and
+# our transitive pull-in via tropical_outlook_wpac is behind a try/except).
+try:
+    import fb_paths  # noqa: F401  (side effect: hardens stdio + eccodes path)
+except Exception:                                             # noqa: BLE001
+    pass
+
 import numpy as np
 import xarray as xr
 import matplotlib
