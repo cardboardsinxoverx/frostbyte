@@ -42,6 +42,7 @@ jobs:
           git archive HEAD | tar -x -C build/FrostByte/app
           tar -xf fb-env.tar -C build/FrostByte/env
           cp packaging/windows/launch.bat build/FrostByte/
+          cp packaging/windows/finalize_env.bat build/FrostByte/
 
       - name: Install Inno Setup
         shell: pwsh
