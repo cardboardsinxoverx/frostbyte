@@ -1044,6 +1044,51 @@ def polar_vorticity(lon2d, lat2d, u, v, proj, ngrid=420):
     return out * 1e5
 
 
+def icon_polar_upper(gfs, level, extent, res=0.15):
+    """Rebuild a round-polar isobaric field dict onto a finer regular cap grid,
+    ICON global (13 km) primary + GFS (25 km) fallback, so the hemispheric disc
+    carries ICON's higher-res heights/wind/temp (and the stereo vorticity picks
+    up the finer wind). Returns `gfs` unchanged if ICON is unavailable, so the
+    caller degrades to plain GFS. `extent` is the cap box (w, e, s, n)."""
+    icon = fetch_icon_upper(level, extent)
+    if not icon or icon.get('hgt') is None:
+        return gfs
+    from scipy.interpolate import griddata
+    xmin, xmax, ymin, ymax = extent
+    # Keep the grid a hair off the exact pole: a lat=+/-90 row collapses every
+    # longitude to one point, which makes cartopy's contour geometry throw
+    # ("LinearRing not closed"). The disc centre is filled by the projection.
+    ymin = max(ymin, -89.85); ymax = min(ymax, 89.85)
+    GX, GY = np.meshgrid(np.arange(xmin, xmax + res, res),
+                         np.arange(ymin, ymax + res, res))
+
+    def interp(plon, plat, vals):
+        plon = np.asarray(plon).ravel(); plat = np.asarray(plat).ravel()
+        vals = np.asarray(vals).ravel()
+        m = np.isfinite(plon) & np.isfinite(plat) & np.isfinite(vals)
+        if m.sum() < 50:
+            return None
+        return griddata(np.column_stack((plon[m], plat[m])), vals[m],
+                        (GX, GY), method='linear')
+
+    glon = np.where(np.asarray(gfs['lon']) > 180, np.asarray(gfs['lon']) - 360,
+                    np.asarray(gfs['lon']))
+    out = {'lon': GX, 'lat': GY}
+    for key in ('hgt', 'u', 'v', 'temp', 'rh'):
+        iv, gv = icon.get(key), gfs.get(key)
+        ig = interp(icon['lon'], icon['lat'], iv) if iv is not None else None
+        gg = interp(glon, gfs['lat'], gv) if gv is not None else None
+        if ig is None:
+            out[key] = gg
+        elif gg is None:
+            out[key] = ig
+        else:
+            out[key] = np.where(np.isfinite(ig), ig, gg)   # ICON primary
+    logging.info(f"Polar isobaric rebuilt on {res}deg ICON/GFS grid "
+                 f"({GX.size} pts).")
+    return out
+
+
 def compute_advection(phi, u, v, lat, lon):
     lat_rad = np.deg2rad(lat)
     dlon, dlat = get_dlon_dlat(lat, lon)

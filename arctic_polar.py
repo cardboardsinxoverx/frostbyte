@@ -195,6 +195,9 @@ def _fetch_isobaric(lat_min, level, valid_dt=None, want_thermo=False):
     lon2d, lat2d, hgt, u, v, temp, rh = _dedupe_seam(lon2d, lat2d, hgt, u, v, temp, rh)
     out = {'lon': lon2d, 'lat': lat2d, 'hgt': hgt, 'u': u, 'v': v,
            'temp': temp, 'rh': rh}
+    # Blend the pole-safe ICON global (13 km) high-res tier over GFS on a finer
+    # cap grid; no-op back to GFS if ICON is unavailable.
+    out = wm.icon_polar_upper(out, level, [w, e, s, n])
     _CACHE[key] = out
     return out
 
