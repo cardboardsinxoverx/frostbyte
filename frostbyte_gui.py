@@ -1388,6 +1388,9 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_key = ""
         self.eumetsat_secret = ""
         self.eumetsat_regions = set()
+        # Anthropic bring-your-own-key (optional) for AI weather briefings.
+        self.anthropic_key = ""
+        self.briefing_model = "claude-opus-4-8"
         self._load_settings()
 
         central = QWidget()
@@ -4557,11 +4560,17 @@ class WeatherLauncherApp(QMainWindow):
             data = {}
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
+        self.anthropic_key = str(data.get("anthropic_key", "") or "")
+        self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-4-8")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
         if self.eumetsat_key:
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
             os.environ["EUMETSAT_SECRET"] = self.eumetsat_secret
+        # Spawned briefing jobs inherit these from the GUI environment.
+        if self.anthropic_key:
+            os.environ["ANTHROPIC_API_KEY"] = self.anthropic_key
+        os.environ["FROSTBYTE_BRIEFING_MODEL"] = self.briefing_model
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
@@ -4655,6 +4664,59 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(footer)
 
         lay.addWidget(frame)
+
+        # --- Anthropic API key (optional) for AI weather briefings ---
+        aframe = QFrame(); aframe.setObjectName("Surface")
+        aframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        av = QVBoxLayout(aframe); av.setContentsMargins(12, 12, 12, 12)
+        atitle = QLabel("Anthropic API key  —  AI weather briefings (optional)")
+        atitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        av.addWidget(atitle)
+        adesc = QLabel(
+            "Optional. Enables the AI-written briefing (click any map → “Weather "
+            "briefing here”). Without a key, briefings still work from a built-in "
+            "template — this just upgrades the wording to a forecaster-style write-up.\n"
+            "Get a personal key at https://platform.claude.com  →  API keys "
+            "(usage-billed: a briefing is ~a few cents on Opus, well under a cent on "
+            "Haiku). This is a developer API key, NOT a Claude Pro/Max subscription.")
+        adesc.setObjectName("Muted")
+        av.addWidget(adesc)
+
+        arow = _hrow(av)
+        alab = QLabel("API Key"); alab.setFixedWidth(120); arow.addWidget(alab)
+        self.settings_anthropic_entry = _entry(width=420, password=True)
+        self.settings_anthropic_entry.setPlaceholderText("sk-ant-...")
+        arow.addWidget(self.settings_anthropic_entry, 1)
+
+        arow = _hrow(av)
+        alab = QLabel("Briefing model"); alab.setFixedWidth(120); arow.addWidget(alab)
+        self.settings_model_combo = _combo(list(self._BRIEFING_MODELS),
+                                           width=260)
+        arow.addWidget(self.settings_model_combo)
+        mhint = QLabel("Opus = best · Haiku = cheapest")
+        mhint.setObjectName("Muted"); arow.addWidget(mhint)
+        arow.addStretch(1)
+
+        abtns = _hrow(av)
+        abtns.addWidget(_btn("Save", self._save_anthropic_key, width=90))
+        aclr = _btn("Clear", self._clear_anthropic_key, width=90)
+        aclr.setStyleSheet(f"background:{C('surface_high')};")
+        abtns.addWidget(aclr)
+        abtns.addStretch(1)
+        self._anthropic_shown = False
+        abtns.addWidget(_btn("Show key", self._toggle_anthropic_visibility,
+                             width=110, kind="outline"))
+
+        self.anthropic_status_label = QLabel("")
+        av.addWidget(self.anthropic_status_label)
+        afooter = QLabel("Stored locally in plain text in your user config folder; it is "
+                         "your personal key and is never bundled with the app. Each user "
+                         "supplies their own — do not share your key.")
+        afooter.setObjectName("Faint")
+        av.addWidget(afooter)
+        lay.addWidget(aframe)
+
         lay.addStretch(1)
 
         if self.eumetsat_key:
@@ -4662,11 +4724,79 @@ class WeatherLauncherApp(QMainWindow):
         if self.eumetsat_secret:
             self.settings_secret_entry.setText(self.eumetsat_secret)
         self._update_eum_status()
+        if self.anthropic_key:
+            self.settings_anthropic_entry.setText(self.anthropic_key)
+        # Select the saved model (fall back to the first option).
+        for disp, mid in self._BRIEFING_MODELS.items():
+            if mid == self.briefing_model:
+                self.settings_model_combo.setCurrentText(disp)
+                break
+        self._update_anthropic_status()
 
     def _toggle_secret_visibility(self):
         self._secret_shown = not getattr(self, "_secret_shown", False)
         self.settings_secret_entry.setEchoMode(
             QLineEdit.EchoMode.Normal if self._secret_shown else QLineEdit.EchoMode.Password)
+
+    # ----------------------------------------------------------------------
+    # Anthropic API key (optional) — AI weather briefings
+    # ----------------------------------------------------------------------
+    _BRIEFING_MODELS = {
+        "Claude Opus 4.8 (best)": "claude-opus-4-8",
+        "Claude Sonnet 5 (balanced)": "claude-sonnet-5",
+        "Claude Haiku 4.5 (cheapest)": "claude-haiku-4-5",
+    }
+
+    def _has_anthropic_key(self):
+        return bool(self.anthropic_key)
+
+    def _save_anthropic_key(self):
+        key = self.settings_anthropic_entry.text().strip()
+        model = self._BRIEFING_MODELS.get(self.settings_model_combo.currentText(),
+                                          "claude-opus-4-8")
+        self.anthropic_key = key
+        self.briefing_model = model
+        if key:
+            os.environ["ANTHROPIC_API_KEY"] = key
+        else:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        os.environ["FROSTBYTE_BRIEFING_MODEL"] = model
+        try:
+            self._update_config(anthropic_key=key, briefing_model=model)
+            self._update_anthropic_status()
+            self._info("Settings saved",
+                       f"Anthropic key saved to:\n{self._config_path()}\n\n"
+                       f"AI briefings are now "
+                       f"{'enabled — click a map → Weather briefing here.' if key else 'off (template briefings still work).'}")
+        except Exception as e:                       # noqa: BLE001
+            self._error(f"Could not write settings:\n{e}", title="Save failed")
+
+    def _clear_anthropic_key(self):
+        self.anthropic_key = ""
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        self.settings_anthropic_entry.clear()
+        try:
+            self._update_config(anthropic_key="")
+        except Exception:                            # noqa: BLE001
+            pass
+        self._update_anthropic_status()
+
+    def _update_anthropic_status(self):
+        if not hasattr(self, "anthropic_status_label"):
+            return
+        if self._has_anthropic_key():
+            self.anthropic_status_label.setText(
+                f"Anthropic: ✓ key set — AI briefings enabled ({self.briefing_model})")
+            self.anthropic_status_label.setStyleSheet(f"color:{C('success')};")
+        else:
+            self.anthropic_status_label.setText(
+                "Anthropic: no key — briefings use the built-in template")
+            self.anthropic_status_label.setStyleSheet(f"color:{C('warning')};")
+
+    def _toggle_anthropic_visibility(self):
+        self._anthropic_shown = not getattr(self, "_anthropic_shown", False)
+        self.settings_anthropic_entry.setEchoMode(
+            QLineEdit.EchoMode.Normal if self._anthropic_shown else QLineEdit.EchoMode.Password)
 
     # ----------------------------------------------------------------------
     # Specialty Plots tab (sub-tabs)
