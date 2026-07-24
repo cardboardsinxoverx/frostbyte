@@ -145,6 +145,15 @@ def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
         if getattr(fig, '_fb_dynbg_done', False):
             return None                      # already drawn on this figure
         fig._fb_dynbg_done = True
+        # Match the figure facecolor to the texture's darkest (vignetted-edge)
+        # tone. Under bbox_inches='tight' the pad border sits OUTSIDE this
+        # full-figure texture axes and is painted with the savefig facecolor
+        # (almost every product passes fig.get_facecolor()); a gray figure color
+        # leaves that border as a bare gray ring the anti-tamper overlay can't
+        # reach. Retoning it to the texture's dark edge makes any such ring blend
+        # into the vignette suite-wide with no per-product change. Invisible
+        # in-figure: the zorder=-100 texture axes covers the whole canvas.
+        fig.set_facecolor('#171b26')
         bgax = fig.add_axes([0, 0, 1, 1], zorder=-100)
         bgax.set_navigate(False)
         bgax.set_facecolor('none')

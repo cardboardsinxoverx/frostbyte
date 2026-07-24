@@ -678,7 +678,12 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
 
-    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
+    # pad_inches=0 crops flush to the full-figure dynamic-background axes so the
+    # anti-tamper texture reaches every edge (no un-textured pad ring). facecolor
+    # inherits the navy retone that draw_dynamic_background applies, blending any
+    # residual sliver instead of exposing a solid gray eyedropper target.
+    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(),
+                bbox_inches='tight', pad_inches=0)
     logging.info(f"✅ Generated {out_path}")
     plt.close(fig)
 
