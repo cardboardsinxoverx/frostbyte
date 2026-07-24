@@ -673,6 +673,14 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
 
 def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text="FROSTBYTE", accent=GLASS_ACCENT, ax=None):
     title = sector_title(title)   # --sector localizes every map's title in one place
+    # Relabel an OCONUS surface chart's trailing "(GFS)" when the ICON surface
+    # tier actually blended this render (one-shot flag from blend_icon_surface;
+    # excludes CONUS/EU). UA charts get the parallel relabel in
+    # generate_upper_air_map. Consume the flag so it can't leak to the next map.
+    global _SFC_SOURCE_TAG
+    if _SFC_SOURCE_TAG != 'GFS' and title.rstrip().endswith('(GFS)'):
+        title = title.rstrip()[:-len('(GFS)')].rstrip() + f' ({_SFC_SOURCE_TAG})'
+    _SFC_SOURCE_TAG = 'GFS'
     """Glossy map header in the flat blue-line theme (matching skewt.py): a
     glossy title bar anchored to the map's LEFT edge (title left, valid time
     right), the FrostByte emblem at the top-RIGHT of the frame, and the byline
@@ -4893,6 +4901,11 @@ _ICON_EU_CYCLES = (0, 3, 6, 9, 12, 15, 18, 21)
 _ICON_MAX_FHR = 180
 _ICON_BLEND = True
 _ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
+# One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
+# high-res SURFACE tier actually blended over GFS on the current render (global-
+# ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
+# it to relabel a trailing "(GFS)" surface title. 'GFS' = no blend this render.
+_SFC_SOURCE_TAG = 'GFS'
 _icon_coord_cache = {}       # 'global' -> (clat_deg, clon_deg)
 _icon_run_cache = {}         # (model, target hour) -> (cycle_dt, fhr) | None
 
@@ -5194,6 +5207,8 @@ def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
     (grid_y, grid_x, temp, dp, u, v, mslp) 7-tuple back; a no-op returning the
     inputs unchanged when ICON is off / unavailable. The OCONUS adapters call
     this from fetch_gfs_surface so mslp/surfrh/surfdew all get the tier."""
+    global _SFC_SOURCE_TAG
+    _SFC_SOURCE_TAG = 'GFS'   # reset each render; set to the blend tag only on success
     if not _ICON_BLEND or g_temp is None:
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
     icon = fetch_icon_surface(extent)
@@ -5242,6 +5257,9 @@ def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
     g_p = mix(icon['mslp_hpa'], g_p)
     logging.info(f"Blended ICON surface over GFS "
                  f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full ICON).")
+    # Flag the blend for the surface-title relabel — global-ICON boxes only;
+    # ICON-EU (EU) and CONUS keep their existing "(GFS)"/native labels.
+    _SFC_SOURCE_TAG = 'GFS/ICON Blend' if not _extent_in_icon_eu(extent) else 'GFS'
     return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
 
 
@@ -9985,7 +10003,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         if _UA_SOURCE_TAG and '/' in _UA_SOURCE_TAG:
             _base = _UA_SOURCE_TAG.split('/')[-1]
             if _base in title:
-                title = title.replace(_base, _UA_SOURCE_TAG, 1)
+                # OCONUS global-ICON blend reads "GFS/ICON Blend" (base first);
+                # CONUS (NAM 3 km/RAP) and EU (ICON-EU/GFS) keep their own tag.
+                _disp = 'GFS/ICON Blend' if _UA_SOURCE_TAG == 'ICON/GFS' else _UA_SOURCE_TAG
+                title = title.replace(_base, _disp, 1)
         heights_dam = hgt / 10.0
         
         u_wind_knots = u * 1.94384
