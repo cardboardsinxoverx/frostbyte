@@ -1,0 +1,394 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Standalone Pennsylvania WWA map (NWS Watches / Warnings / Advisories).
+
+Split out of pa_wx.py so the main PA surface map isn't overloaded. Reuses
+the exact FrostByte PA base map via pa_wx.build_pa_base_map and draws ONLY
+the active NWS alert polygons on top. Keeps the reactive header banner (flips to
+"TORNADO WARNING" red mode, etc.) that used to live on the main map.
+
+Run:
+    .venv-1/bin/python pa_wwa.py
+"""
+import os
+import sys
+import logging
+
+# Make sibling modules (pa_wx, smart_placement) importable no matter the CWD.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pa_wx as base
+from pa_wx import (build_pa_base_map, load_nws_zone_lookup, get_nws_alerts,
+                       decide_alert_color, determine_headline, save_frostbyte_figure,
+                       outline_legend, load_json_cache, save_json_cache,
+                       get_pennsylvania_polygon, add_radar_stack_with_colorbars,
+                       ALERT_CACHE_DURATION, HEADER_ACCENT)
+
+import requests
+import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
+import cartopy.crs as ccrs
+from datetime import datetime
+from shapely.geometry import Polygon as ShpPolygon
+
+# SPC products (keyless, from IEM -- same host the METAR/radar feeds use):
+#   Mesoscale Discussions carry polygon geometry; watches are parallelogram boxes.
+SPC_MCD_URL   = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
+SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
+
+
+def _geojson_rings(geom):
+    """Exterior-ring coordinate lists for a GeoJSON Polygon / MultiPolygon."""
+    if not geom:
+        return []
+    t = geom.get('type')
+    c = geom.get('coordinates')
+    if t == 'Polygon' and c:
+        return [c[0]]
+    if t == 'MultiPolygon' and c:
+        return [poly[0] for poly in c if poly]
+    return []
+
+
+def fetch_spc_mcds():
+    """Active SPC Mesoscale Discussions (polygons) from IEM. Returns [] on error."""
+    try:
+        r = requests.get(SPC_MCD_URL, timeout=15)
+        if r.status_code == 200:
+            return r.json().get('features', [])
+    except Exception as e:
+        logging.warning(f"SPC MCD fetch failed: {e}")
+    return []
+
+
+def fetch_spc_watches():
+    """Active SPC watches (parallelogram boxes) from IEM. Returns [] on error."""
+    try:
+        r = requests.get(SPC_WATCH_URL, timeout=15)
+        if r.status_code == 200:
+            return r.json().get('features', [])
+    except Exception as e:
+        logging.warning(f"SPC watch fetch failed: {e}")
+    return []
+
+
+def _watch_style(props):
+    """(color, legend label) for an SPC watch, robust to the exact schema:
+    prefer a 'type' field (TOR/SVR), else scan the properties for keywords."""
+    t = str(props.get('type', '')).upper()
+    if t == 'TOR' or 'TORNADO' in t:
+        return '#FF0000', 'Tornado Watch (SPC)'
+    if t == 'SVR' or 'SEVERE' in t:
+        return '#FF9900', 'Svr T-storm Watch (SPC)'
+    blob = ' '.join(str(v) for v in props.values()).upper()
+    if 'TORNADO' in blob:
+        return '#FF0000', 'Tornado Watch (SPC)'
+    if 'SEVERE' in blob or 'SVR' in blob:
+        return '#FF9900', 'Svr T-storm Watch (SPC)'
+    return '#FF8C00', 'SPC Watch'
+
+
+# --- Flood-family GREEN palette -------------------------------------------------
+# Every flood WWA renders in a dedicated green family (kept clear of the storm
+# red/gold and winter blue palettes). Within the family the SHADE darkens and the
+# HATCH changes with the product so the four flood tiers never read alike:
+#   hatch GEOMETRY  -> flash ('x') vs. areal / river ('/') flooding
+#   hatch DENSITY + darker shade -> Warning (denser/darker) vs. Watch
+FLOOD_STYLES = {
+    "Flash Flood Warning": ("#00441B", "xxx"),  # darkest green, dense cross  (most urgent)
+    "Flood Warning":       ("#006D2C", "///"),  # deep green,    dense diagonal
+    "Flash Flood Watch":   ("#238B45", "xx"),   # mid green,     sparse cross
+    "Flood Watch":         ("#41AB5D", "//"),   # lighter green, sparse diagonal
+    "Flood Advisory":      ("#74C476", ".."),   # pale green,    dots          (least urgent)
+}
+
+
+def _flood_style(event):
+    """(color, hatch) for a flood-family event, else None for non-flood events.
+
+    Exact products match FLOOD_STYLES; any other flood product (Coastal Flood,
+    River Flood, ...) still lands in the green family via a coarse warn/watch/
+    advisory bucket."""
+    if not event or "Flood" not in event:
+        return None
+    if event in FLOOD_STYLES:
+        return FLOOD_STYLES[event]
+    if "Warning" in event:
+        return ("#006D2C", "///")
+    if "Watch" in event:
+        return ("#41AB5D", "//")
+    return ("#74C476", "..")
+
+
+# Tropical-cyclone wind hazards (hurricane / tropical storm / storm surge) share
+# ONE magenta band; the tier hatch below splits warning vs. watch. Kept clear of
+# the severe-storm reds and the purple "extreme" tier so a tropical product never
+# reads as a thunderstorm.
+TROPICAL_COLOR = "#FF00FF"
+
+
+def _tier_hatch(event):
+    """Product-tier hatch shared by every non-flood event so the tier reads at a
+    glance: diagonal = Warning, cross = Watch, dots = Advisory, sparse = other."""
+    e = event or ""
+    if "Warning" in e:
+        return "///"
+    if "Watch" in e:
+        return "xxx"
+    if "Advisory" in e:
+        return ".."
+    return "||"
+
+
+def _wwa_style(event, base_color):
+    """Final (color, hatch) for an alert polygon, layered on decide_alert_color:
+      * Flood family    -> green shade + flash/areal hatch (FLOOD_STYLES).
+      * Tornado Warning -> its own vivid red, split out of the purple 'extreme'
+        tier it otherwise shares with hurricane / tsunami warnings.
+      * Tropical (hurricane / tropical storm / storm surge) -> one magenta band.
+    Every other event keeps its base color; all non-flood events pick up the
+    Warning/Watch/Advisory tier hatch."""
+    event = event or ""
+    fstyle = _flood_style(event)
+    if fstyle:
+        return fstyle
+    hatch = _tier_hatch(event)
+    if event == "Tornado Warning":
+        return "#FF0000", hatch
+    if event == "Tornado Watch":
+        return "#FFFF00", hatch          # NWS yellow -- splits it from the severe-storm red
+    if "Hurricane" in event or "Tropical Storm" in event or "Storm Surge" in event:
+        return TROPICAL_COLOR, hatch
+    return base_color, hatch
+
+
+def _clip_polygon_to_pa(poly_coords, al_poly):
+    """Return a list of PA-only exterior rings for one alert polygon, clipped to
+    the Pennsylvania boundary. [] if the polygon doesn't touch AL. This is what keeps
+    multi-state alerts (issued for PA + neighbors) from bleeding across the border
+    on the WWA map -- only the Pennsylvania slice is drawn."""
+    if al_poly is None:
+        return [poly_coords]
+    try:
+        p = ShpPolygon(poly_coords)
+        if not p.is_valid:
+            p = p.buffer(0)
+        inter = p.intersection(al_poly)
+        if inter.is_empty:
+            return []
+        if inter.geom_type == 'Polygon':
+            geoms = [inter]
+        elif inter.geom_type in ('MultiPolygon', 'GeometryCollection'):
+            geoms = list(inter.geoms)
+        else:
+            geoms = []
+        return [list(g.exterior.coords) for g in geoms
+                if getattr(g, 'geom_type', '') == 'Polygon' and not g.is_empty]
+    except Exception:
+        return [poly_coords]
+
+
+def generate_pa_wwa_map():
+    print("\n" + "=" * 40)
+    print(" ⚠  PENNSYLVANIA WATCHES / WARNINGS / ADVISORIES MAP ")
+    print("=" * 40)
+
+    now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
+
+    # --- Fetch alerts first. SHORT 2-min cache (ALERT_CACHE_DURATION), NOT the
+    #     1-hour CACHE_DURATION_SECONDS: warnings are short-fused, so this map must
+    #     stay near-live or it'll show expired warnings / miss brand-new ones. ---
+    print("• Fetching NWS alerts...", flush=True)
+    nws_zone_lookup = load_nws_zone_lookup(state="PA")
+    cached_alerts = load_json_cache("alerts_pa_cache.json", ALERT_CACHE_DURATION)
+    alerts = cached_alerts if cached_alerts else get_nws_alerts('PA', nws_zone_lookup)
+    if alerts and not cached_alerts:
+        save_json_cache("alerts_pa_cache.json", alerts)
+    # Recompute display colors on every render (incl. cache-loaded) so color
+    # tweaks aren't frozen into the (2-min) cache.
+    for a in alerts:
+        a['color'] = decide_alert_color(a.get('event', ''), a.get('severity', ''),
+                                        a.get('headline', ''))
+    print(f"  {len(alerts)} active alert polygons.")
+
+    # --- Reactive banner (same logic the main map used to carry) ---
+    head_title, head_bg, head_text = determine_headline(alerts, None)
+    if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> WWA title
+        head_title = "Pennsylvania · Watches · Warnings · Advisories"
+
+    print("• Building FrostByte PA base map...", flush=True)
+    fig, ax, clip_patch = build_pa_base_map(
+        head_title, f"NWS Active Alerts · Generated: {now}",
+        header_bg=head_bg, header_text=head_text, right_badge="WWA")
+
+    # --- Live radar + left-margin reflectivity colorbars (the same winterized
+    #     MRMS stack the main PA surface map carries). Radar paints at zorder 3.5:
+    #     UNDER the non-PA gray veil AND under the alert polygons (zorder 5+), so
+    #     it shows what's actually falling without ever upstaging the hazards. The
+    #     four colorbars (Rain / Frz Rain / Ice-Sleet / Snow) go down the left
+    #     margin, outside the map frame, clear of the "Active Hazards" legend. ---
+    print("• Overlaying MRMS radar + colorbars...", flush=True)
+    radar_valid = add_radar_stack_with_colorbars(fig, ax, clip_patch)
+    print(f"  radar valid {radar_valid} UTC." if radar_valid
+          else "  radar: no echoes / unavailable.")
+
+    # --- Plot alert polygons, CLIPPED TO PENNSYLVANIA (fill + hatched border). Only
+    #     the PA slice of any multi-state alert is drawn, so no other states'
+    #     WWAs appear. Opacity is bumped vs. the old main-map overlay since alerts
+    #     are the whole point of this map. ---
+    print("• Plotting alert polygons (PA-clipped)...", flush=True)
+    al_poly = get_pennsylvania_polygon()
+    alert_handles = {}
+    fl_alert_count = 0
+    for alert in alerts:
+        try:
+            event_name = alert.get('event', 'Unknown')
+            base_color = alert.get('color', '#808080')
+            # Per-product WWA styling (see _wwa_style): flood greens, tornado/tropical
+            # color splits, and a Warning/Watch/Advisory tier hatch for everything else.
+            base_color, hatch = _wwa_style(event_name, base_color)
+            drew_any = False
+            for poly_coords in alert.get('polygons', []):
+                for fl_ring in _clip_polygon_to_pa(poly_coords, al_poly):
+                    if len(fl_ring) < 3:
+                        continue
+                    p_fill = mpatches.Polygon(fl_ring, closed=True, facecolor=base_color,
+                                              edgecolor='none', alpha=0.22, zorder=5,
+                                              transform=ccrs.PlateCarree())
+                    ax.add_patch(p_fill)
+                    p_hatch = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
+                                               edgecolor=base_color, linewidth=2.5, alpha=0.85,
+                                               hatch=hatch, zorder=5.01,
+                                               transform=ccrs.PlateCarree())
+                    ax.add_patch(p_hatch)
+                    if clip_patch:
+                        p_fill.set_clip_path(clip_patch)
+                        p_hatch.set_clip_path(clip_patch)
+                    drew_any = True
+            if drew_any:
+                fl_alert_count += 1
+                if event_name not in alert_handles:
+                    alert_handles[event_name] = mpatches.Patch(
+                        facecolor=mcolors.to_rgba(base_color, 0.3), edgecolor=base_color,
+                        linewidth=2, hatch=hatch, label=event_name)
+        except Exception as e:
+            logging.warning(f"Failed to plot alert polygon: {e}")
+    print(f"  {fl_alert_count} alert(s) with Pennsylvania coverage.")
+
+    # --- SPC watches (parallelogram boxes) + Mesoscale Discussions ---
+    # WFO county-based watches already arrive via the NWS alerts feed above; these
+    # add the SPC-issued watch OUTLINE and the mesoscale discussions. Both are
+    # PA-clipped so, like the alerts, no out-of-state area shows on this map.
+    print("• Fetching SPC watches + mesoscale discussions...", flush=True)
+    spc_watches = fetch_spc_watches()
+    spc_mcds = fetch_spc_mcds()
+
+    n_watch = 0
+    for feat in spc_watches:
+        props = feat.get('properties', {}) or {}
+        color, label = _watch_style(props)
+        drew = False
+        for ring in _geojson_rings(feat.get('geometry')):
+            for fl_ring in _clip_polygon_to_pa(ring, al_poly):
+                if len(fl_ring) < 3:
+                    continue
+                fill = mpatches.Polygon(fl_ring, closed=True, facecolor=color,
+                                        edgecolor='none', alpha=0.10, zorder=5.2,
+                                        transform=ccrs.PlateCarree())
+                ax.add_patch(fill)
+                box = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
+                                       edgecolor=color, linewidth=3.0, alpha=0.95,
+                                       zorder=5.25, transform=ccrs.PlateCarree())
+                ax.add_patch(box)
+                if clip_patch:
+                    fill.set_clip_path(clip_patch)
+                    box.set_clip_path(clip_patch)
+                drew = True
+        if drew:
+            n_watch += 1
+            if label not in alert_handles:
+                alert_handles[label] = mpatches.Patch(
+                    facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
+                    linewidth=2.2, label=label)
+    print(f"  {n_watch} SPC watch(es) over PA.")
+
+    n_md = 0
+    MD_COLOR = '#B026FF'   # violet -- distinct from the red/gold/blue alert palette
+    for feat in spc_mcds:
+        props = feat.get('properties', {}) or {}
+        num = props.get('num', '')
+        # Collect all PA-clipped pieces first (a big MD can split into several).
+        fl_rings = []
+        for ring in _geojson_rings(feat.get('geometry')):
+            fl_rings.extend(r for r in _clip_polygon_to_pa(ring, al_poly) if len(r) >= 3)
+        if not fl_rings:
+            continue
+        for fl_ring in fl_rings:
+            fill = mpatches.Polygon(fl_ring, closed=True, facecolor=MD_COLOR,
+                                    edgecolor='none', alpha=0.06, zorder=5.3,
+                                    transform=ccrs.PlateCarree())
+            ax.add_patch(fill)
+            out = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
+                                   edgecolor=MD_COLOR, linewidth=2.2, linestyle='--',
+                                   alpha=0.95, zorder=5.35, transform=ccrs.PlateCarree())
+            ax.add_patch(out)
+            if clip_patch:
+                fill.set_clip_path(clip_patch)
+                out.set_clip_path(clip_patch)
+        # One "MD ###" tag per discussion, at the centroid of its largest PA piece.
+        if num != '':
+            try:
+                cen = ShpPolygon(max(fl_rings, key=lambda r: ShpPolygon(r).area)).centroid
+                ax.text(cen.x, cen.y, f"MD {num}", ha='center', va='center',
+                        fontsize=8, fontweight='bold', color='white', zorder=5.4,
+                        transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
+                                  edgecolor='white', linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5, foreground='black')])
+            except Exception:
+                pass
+        n_md += 1
+        if 'SPC Mesoscale Discussion' not in alert_handles:
+            alert_handles['SPC Mesoscale Discussion'] = mpatches.Patch(
+                facecolor=mcolors.to_rgba(MD_COLOR, 0.10), edgecolor=MD_COLOR,
+                linewidth=2.0, linestyle='--', label='SPC Mesoscale Discussion')
+    print(f"  {n_md} SPC mesoscale discussion(s) over PA.")
+
+    # --- Legend (or an "all clear" banner if nothing is active) ---
+    if alert_handles:
+        sorted_alerts = sorted(alert_handles.values(), key=lambda x: x.get_label())
+        num_cols = 2 if len(sorted_alerts) > 6 else 1
+        leg = ax.legend(handles=sorted_alerts, loc='lower right', bbox_to_anchor=(0.98, 0.02),
+                        title="Active Hazards", fontsize=8.5, facecolor='white',
+                        framealpha=0.9, edgecolor='red', fancybox=True, ncol=num_cols,
+                        columnspacing=0.8, handletextpad=0.3)
+        leg.set_zorder(101)
+        leg.get_title().set_color("red")
+        leg.get_title().set_fontweight("bold")
+        leg.get_title().set_fontsize(11)
+        for t in leg.get_texts():
+            t.set_color("black")
+            t.set_fontweight("bold")
+        outline_legend(leg, accent='red')
+        ax.add_artist(leg)
+    else:
+        ax.text(0.5, 0.5, "No Active Watches,\nWarnings, or Advisories",
+                transform=ax.transAxes, ha='center', va='center', fontsize=20,
+                fontweight='bold', color='white', zorder=100,
+                bbox=dict(boxstyle="round,pad=0.6", facecolor='#006400',
+                          edgecolor='white', linewidth=2, alpha=0.92),
+                path_effects=[pe.withStroke(linewidth=3, foreground='black')])
+
+    print("• Saving...", flush=True)
+    save_frostbyte_figure(fig, "pa_wwa_alerts")
+    print("✅ WWA map complete.\n")
+
+
+if __name__ == "__main__":
+    try:
+        generate_pa_wwa_map()
+    except KeyboardInterrupt:
+        logging.info("WWA map cancelled by user.")
+    except Exception as e:
+        logging.error(f"WWA map failed: {e}", exc_info=True)
+        print(f"--- WWA MAP ERROR: {e} ---")

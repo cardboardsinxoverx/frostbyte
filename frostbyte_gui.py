@@ -647,6 +647,10 @@ SCRIPT_FILES = {
     "al_ndfd_fcst": "state maps/al_wx_fcst.py",
     "la_wx": "state maps/la_wx.py",
     "ms_wx": "state maps/ms_wx.py",
+    "pa_wx": "state maps/pa_wx.py",
+    "pa_spc": "state maps/pa_spc.py",
+    "pa_wwa": "state maps/pa_wwa.py",
+    "pa_ndfd_fcst": "state maps/pa_wx_fcst.py",
     # Temporarily disabled — these states have not been updated to the latest
     # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
     # once they've been ported.
@@ -3356,7 +3360,7 @@ class WeatherLauncherApp(QMainWindow):
         # they're ported — their maps do not match the current suite.
         self.combo_states = _combo(
             ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Mississippi (MS)"],
+             "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
@@ -3373,7 +3377,7 @@ class WeatherLauncherApp(QMainWindow):
             "NDFD Forecasts", "Official National Weather Service forecast — "
             "highs, lows and rain chances for a state."))
         self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-                                  "Louisiana (LA)", "Mississippi (MS)"], default="Georgia (GA)")
+                                  "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
@@ -3412,7 +3416,7 @@ class WeatherLauncherApp(QMainWindow):
         self.run_simple_script(f"{state}_wx", "DYNAMIC_CONUS")
 
     # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
-    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al"}
+    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa"}
     # Ordered (label, code) pairs for the State Specialty menu-buttons.
     _SPECIALTY_STATE_ITEMS = [
         ("Georgia (GA)", "ga"),
@@ -3420,6 +3424,7 @@ class WeatherLauncherApp(QMainWindow):
         ("Alabama (AL)", "al"),
         ("Mississippi (MS)", "ms"),
         ("Louisiana (LA)", "la"),
+        ("Pennsylvania (PA)", "pa"),
     ]
 
     def on_generate_ndfd_map(self):
