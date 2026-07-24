@@ -3740,6 +3740,19 @@ async def fetch_nhc_atcf(storm_id, session):
             _raw_path = os.path.join(OUTPUT_DIR, f'adeck_{storm_id.lower()}.dat')
             with open(_raw_path, 'w') as _fh:
                 _fh.write(atcf_a_data)
+            # Roll a numbered snapshot into the per-storm archive under data/, so the
+            # deck's whole evolution is kept (not just this run's latest) for verification
+            # and replays. Best-effort; a full DATA_DIR must never break the render.
+            try:
+                import fb_adeck_archive
+                _arch = fb_adeck_archive.archive_adeck(atcf_a_data, storm_id)
+                if _arch:
+                    _apath, _created = _arch
+                    print(f"[DEBUG] A-deck archive: "
+                          f"{'+snapshot' if _created else 'unchanged since last run'} "
+                          f"-> {_apath}")
+            except Exception as _ae:
+                print(f"[DEBUG] A-deck archive skipped: {_ae}")
             _ids = sorted(df_a['model'].dropna().astype(str).str.strip().unique())
             _wanted = {'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'HFAI': 'HAFS-A(int)',
                        'HFBI': 'HAFS-B(int)', 'NVGM': 'NAVGEM', 'NVGI': 'NAVGEM(int)',
