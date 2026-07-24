@@ -41,9 +41,72 @@ height contours,
   \label{eq:kappaz}
 \end{equation}
 with $\kappa_z>0$ on height valleys (troughs) and $\kappa_z<0$ on crests (ridges),
-independent of hemisphere. A shortwave axis is traced where $\lvert\kappa_z\rvert$
-exceeds a seed threshold corresponding to a $2500\,\si{\kilo\meter}$ turning radius,
-subject to arc-length ($\ge500\,\si{\kilo\meter}$), area, and trough-depth gates.
+independent of hemisphere. A shortwave axis is a ridge line of $\lvert\kappa_z\rvert$;
+tracing it robustly across a global grid is the subject of the next section.
+
+\section{Shortwave axes on a conformal plane}
+
+Height curvature is a spherical quantity, but the axis-tracing pipeline
+(smoothing, curvature, seeding, arc tracing, flank tests, deduplication, and the
+hand-drawn zig-zag) is far simpler on a flat metric. FrostByte therefore performs
+the entire trace in a \emph{conformal working plane}: the height field is resampled
+onto a regular $\si{\kilo\meter}$ grid in a \verb|ccrs.Stereographic| projection,
+pole-centred when the grid wraps a full $360\degree$ of longitude or reaches
+$\lvert\phi\rvert>82\degree$, and centred on the domain centroid otherwise. Because
+the stereographic projection is conformal, angles---and therefore the \emph{sign}
+and topology of curvature---are preserved; only lengths scale, by the local map
+factor $m(\vv{x})$. Earth-frame curvature and arc length are recovered pointwise,
+\begin{equation}
+  \kappa_{\text{earth}}=m\,\kappa_{\text{plane}},\qquad
+  \ell_{\text{earth}}=\sum_i \frac{\Delta s_i}{m_i},
+  \label{eq:planescale}
+\end{equation}
+with $m$ measured numerically from the projected node spacing. Working in the plane
+removes the polar ``spokes,'' dateline clipping, and duplicate axes that a raw
+$(\lambda,\phi)$ trace produces near the poles and the $\pm180\degree$ seam.
+
+\subsection{Eddy detection on wrapped domains}
+
+Around a polar vortex the closed height contours make $\kappa_z>0$ almost
+\emph{everywhere}, so the full field cannot distinguish a trough from the vortex
+wall. On grids that wrap the globe (or a polar cap) the trace is run instead on the
+\textbf{eddy height} $z'=z-\bar z(\phi)$, the departure from the zonal mean, which
+isolates the migratory waves; sectored domains keep the full field. Smoothing is
+\textsc{NaN}-aware and normalized, $\tilde z=G_\sigma(z\,w)/G_\sigma(w)$ with a
+validity mask $w$, so that filling missing cells before smoothing cannot manufacture
+phantom closed centres or curvature rings along the data boundary.
+
+\subsection{Seeding, tracing, and pruning}
+
+Axes are seeded by non-maximum suppression of $\lvert\kappa_z\rvert$ along the
+direction perpendicular to $\nabla z$---the curvature \emph{spine}---at roughly one
+seed per $400\,\si{\kilo\meter}$ (capped at $64$). Each seed is grown along the spine
+in both directions until the curvature flattens, the arc leaves the data, or it
+orbits a closed centre. The resulting traces are pruned by three geometric rules:
+
+\begin{itemize}
+\item \textbf{Convergence dedup.} Two traces whose closest approach falls below
+  $300\,\si{\kilo\meter}$ are the same axis; ties are broken by depth bin, then by
+  $\int\!\lvert\kappa_z\rvert\,\mathrm{d}\ell$. The two arms of a single axis passing
+  \emph{through} a closed centre (which trace as two segments that both die at the
+  flat core) are re-\textbf{spliced} rather than discarded.
+\item \textbf{Self-scaling end-trim.} Each end is trimmed back to where the curvature
+  falls below $\max\!\bigl(\kappa_0,\,0.25\,P_{80}[\kappa_z]\bigr)$ along that axis.
+  Keying the threshold to the axis's own $80^{\text{th}}$ percentile---rather than a
+  fixed fraction of its peak---keeps a sharp cut-off or tropical core from amputating
+  the gentler synoptic arm attached to it. On wrapped domains a further amplitude gate
+  requires each retained end to carry at least $15\%$ of the axis's eddy amplitude,
+  since $\kappa_z$ alone is blind to how deep the wave actually is.
+\end{itemize}
+
+\begin{implnote}
+\textbf{TC suppression.} A closed low is a curvature maximum too, so on the tropical
+basin maps an optional gate zeroes $\kappa_z$ and blocks seeding within
+$900\,\si{\kilo\meter}$ of any closed low whose smoothed relative vorticity exceeds
+$8\times10^{-5}\,\si{\per\second}$ (cyclonic-positive in both hemispheres). This keeps
+a hurricane's own circulation from spawning a spurious trough axis, and is enabled on
+the Atlantic, West-Pacific, and Australian analyses.
+\end{implnote}
 
 \section{The gradient-wind balance}
 
@@ -123,6 +186,10 @@ monsoon-trough overlay on the tropical basin maps.
 \texttt{curvature}, \texttt{gradient\_wind\_speed\_factor}, \texttt{classify\_jet\_}%
 \texttt{airmass}, \texttt{draw\_shortwave\_axes}, and \texttt{locate\_itcz} in
 \texttt{weather\_maps.py}; validated on solid-body rotation and against \textsc{MetPy}
-advection. Temperature and moisture advection call \textsc{MetPy} at run time with a
-finite-difference fallback.
+advection. The shortwave-axis engine runs its whole pipeline in a
+\texttt{ccrs.Stereographic} working plane and is covered by a synthetic-field test
+suite (\texttt{test\_shortwave\_axes.py}) exercising the polar-vortex eddy, dateline,
+splice, and TC-suppression cases; regional maps invoke it through basin-specific
+\texttt{functools.partial} presets. Temperature and moisture advection call
+\textsc{MetPy} at run time with a finite-difference fallback.
 \end{implnote}
