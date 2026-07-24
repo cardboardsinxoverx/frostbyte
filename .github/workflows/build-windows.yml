@@ -11,6 +11,8 @@ on:
 jobs:
   windows-installer:
     runs-on: windows-latest
+    permissions:
+      contents: write        # needed to publish the installer to a Release
     defaults:
       run:
         shell: bash -el {0}
@@ -52,8 +54,15 @@ jobs:
         shell: pwsh
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\frostbyte.iss'
 
-      - uses: actions/upload-artifact@v4
+      # Publish to a rolling GitHub Release instead of an Actions artifact.
+      # Releases have separate, generous storage, so this never hits the
+      # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
+      # "error if the installer wasn't built" safety.
+      - name: Publish the .exe to the rolling installer release
+        uses: softprops/action-gh-release@v2
         with:
-          name: FrostByte-Windows-Installer
-          path: dist/FrostByte-*-Setup.exe
-          if-no-files-found: error
+          tag_name: installer-latest-windows
+          name: FrostByte Windows installer (latest build)
+          body: Auto-published Windows .exe from the latest installer-build push.
+          files: dist/FrostByte-*-Setup.exe
+          fail_on_unmatched_files: true

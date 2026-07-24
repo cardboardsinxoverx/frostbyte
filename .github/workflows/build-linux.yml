@@ -12,6 +12,8 @@ on:
 jobs:
   linux-installer:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # needed to publish the installer to a Release
     defaults:
       run:
         shell: bash -el {0}
@@ -53,8 +55,15 @@ jobs:
       - name: Build the .deb
         run: bash packaging/linux/build_deb.sh fb-env.tar.gz stage dist
 
-      - uses: actions/upload-artifact@v4
+      # Publish to a rolling GitHub Release instead of an Actions artifact.
+      # Releases have separate, generous storage, so this never hits the
+      # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
+      # "error if the installer wasn't built" safety.
+      - name: Publish the .deb to the rolling installer release
+        uses: softprops/action-gh-release@v2
         with:
-          name: FrostByte-Linux-Installer
-          path: dist/frostbyte_*_amd64.deb
-          if-no-files-found: error
+          tag_name: installer-latest-linux
+          name: FrostByte Linux installer (latest build)
+          body: Auto-published Linux .deb from the latest installer-build push.
+          files: dist/frostbyte_*_amd64.deb
+          fail_on_unmatched_files: true
