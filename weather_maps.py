@@ -5598,6 +5598,27 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
                else np.zeros_like(hgts))
         tri = Delaunay(pts)
 
+        # Coverage by DISTANCE to the nearest native point, not just the
+        # Delaunay CONVEX HULL. A limited-area model on a Lambert-Conformal
+        # grid (the NAM 3 km nest) has curved lat/lon edges and its corners
+        # fall short of the rectangular map box, so its convex hull BRIDGES
+        # those empty corners; LinearNDInterpolator fills the bridge triangles
+        # with stretched values that read as diagonal skewed streaks — and
+        # because they sit INSIDE the hull, the inward erosion downstream never
+        # clears them. Gating coverage on proximity to real data (a few native
+        # spacings) drops the bridges cleanly while keeping the true footprint.
+        from scipy.spatial import cKDTree
+        tree = cKDTree(pts)
+        samp = pts[::max(1, len(pts) // 3000)]
+        dnn, _ = tree.query(samp, k=2)
+        native_sp = (float(np.median(dnn[:, 1])) if dnn.shape[0]
+                     and dnn.shape[1] > 1 else 0.1)
+        disp_sp = float(min(abs(grid_x[0, 1] - grid_x[0, 0]),
+                            abs(grid_y[1, 0] - grid_y[0, 0])))
+        cov_thresh = max(2.5 * native_sp, 1.5 * disp_sp)
+        gd, _ = tree.query(np.column_stack((grid_x.ravel(), grid_y.ravel())))
+        near_native = gd.reshape(grid_x.shape) < cov_thresh
+
         def interp(vals, sigma):
             lin = LinearNDInterpolator(tri, vals)
             r = lin(grid_x, grid_y)
@@ -5610,6 +5631,7 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
             return gaussian_filter(r, sigma=sigma), cov
 
         hgt_g, cov = interp(hgts, 2.0)
+        cov = cov & near_native            # drop convex-hull bridges
         u_g, _ = interp(us, 1.5)
         v_g, _ = interp(vs, 1.5)
         temp_g, _ = interp(temps, 1.5)
