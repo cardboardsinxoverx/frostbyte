@@ -496,9 +496,15 @@ def _write_geo_sidecar(png_path, geom, west, east, south, north, dpi=150):
         pass
 
 
-def _finish(fig, ax, geom, title_main, valid_bits, output_path):
+def _finish(fig, ax, geom, title_main, valid_bits, output_path, byline_below=False):
     """Cyan frame + glass title plate + FrostByte badge + watermark; save
-    timestamped like the outlooks. Returns the final path."""
+    timestamped like the outlooks. Returns the final path.
+
+    `byline_below` (opt-in, off for every existing product) reworks the top
+    furniture so the "created by" credit sits on its own line UNDER the title
+    plate, left-aligned, and the emblem's top edge is flush with the plate's top
+    (instead of the credit riding to the left of a centred emblem, which a wide
+    plate can collide with). Used by the point-locator basemap."""
     # Cyan FrostByte map frame.
     mx0, mx1 = ax.get_xlim()
     my0, my1 = ax.get_ylim()
@@ -519,9 +525,12 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     # ~3 px inside the cyan frame even on the Atlantic.
     top_margin = 1.0 - (y0 + h)                       # free height above the map
     gap = min(0.012, top_margin * 0.12)               # clearance from the frame
-    plate_h = min(0.115, top_margin - 2 * gap)
+    # Optional credit strip reserved UNDER the plate (byline_below); the plate is
+    # lifted to sit above it, and the emblem is top-aligned to the plate below.
+    byline_h = min(0.020, top_margin * 0.14) if byline_below else 0.0
+    plate_h = min(0.115, top_margin - 2 * gap - byline_h)
     plate_x = x0 - 0.006
-    plate_bottom = (y0 + h) + gap                     # plate bottom clears the frame
+    plate_bottom = (y0 + h) + gap + byline_h          # plate bottom clears the strip
     plate_top = plate_bottom + plate_h
     main_y = plate_top - 0.30 * plate_h               # two-line title, upper
     valid_y = plate_bottom + 0.24 * plate_h           # cycle/valid line, lower
@@ -554,10 +563,12 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT,
                    linewidth=2.0, zorder=8, mutation_aspect=0.5))
 
-    # Emblem: never taller than the margin, vertically centred in it, so it
-    # clears the map frame with even gaps top and bottom on every region.
+    # Emblem: never taller than the margin. Default = vertically centred in the
+    # margin (even gaps top and bottom); byline_below = top edge flush with the
+    # plate top so the two line up while the credit moves to its own strip below.
     badge_h = min(BADGE_SIZE, top_margin - 2 * gap)
-    badge_bottom = (y0 + h) + (top_margin - badge_h) / 2.0
+    badge_bottom = (plate_top - badge_h if byline_below
+                    else (y0 + h) + (top_margin - badge_h) / 2.0)
     right_edge = x0 + w
     badge_left = None
     if draw_frostbyte_icon is not None:
@@ -567,9 +578,15 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
             badge_left = None
     if badge_left is None:
         badge_left = right_edge - 0.115
-    fig.text(badge_left - 0.006, badge_bottom + badge_h / 2.0,
-             "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
-             color='#9AA0A6', zorder=13)
+    if byline_below:
+        # Own line under the plate, left-aligned with the title text above it.
+        fig.text(x0 + 0.005, (y0 + h) + gap + byline_h / 2.0,
+                 "created by: Evan J. Lane", ha='left', va='center', fontsize=7,
+                 color='#9AA0A6', zorder=13)
+    else:
+        fig.text(badge_left - 0.006, badge_bottom + badge_h / 2.0,
+                 "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
+                 color='#9AA0A6', zorder=13)
 
     if draw_map_watermark:
         try:
