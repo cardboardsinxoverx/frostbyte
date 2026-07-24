@@ -268,12 +268,15 @@ def draw_title_plate(fig, x0, y0, h, main_text, accent_text=None,
 
 
 def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
-                          plate_h=0.030, badge_size=0.042, badge_align='bottom'):
+                          plate_h=0.030, badge_size=0.042, badge_align='bottom',
+                          main_fontsize=None):
     """Tropical_wpac-style header band: blue-glass title plate (left) + FrostByte
     emblem badge with byline (right). `badge_align` controls the emblem's
     vertical placement relative to the title plate: 'bottom' (default, shares the
     plate's bottom edge — legacy behaviour for the rest of the suite) or 'center'
     (emblem vertically centred on the plate, so a larger badge stays balanced).
+    `main_fontsize` overrides the auto title point-size (used by cards that scale
+    the whole header to the product size); None keeps the length-based default.
     Falls back to the legacy drawn gradient banner if the emblem is missing."""
     badge_bottom = band_bottom
     if badge_align == 'center':
@@ -284,7 +287,8 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
         icon_left = x1 - banner_w
         draw_frostbyte_banner(fig, icon_left, band_bottom, banner_w, plate_h)
     n = len(title)
-    ts = 18 if n <= 60 else (16 if n <= 80 else (14 if n <= 100 else 12))
+    ts = main_fontsize if main_fontsize is not None else \
+        (18 if n <= 60 else (16 if n <= 80 else (14 if n <= 100 else 12)))
     draw_title_plate(fig, x0, band_bottom, plate_h, title, None,
                      main_fontsize=ts, max_w=icon_left - x0 - 0.012)
 # ====================================================================

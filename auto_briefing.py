@@ -281,8 +281,19 @@ def render_card(d, brief, output):
 
     valid = datetime.now(timezone.utc)
     title = f"Weather Briefing — {d['place']}"
+    # Size the header off the product WIDTH (the stable dimension) so the title
+    # bar, emblem, and title text stay proportional to the whole card no matter
+    # how tall the briefing grows. draw_frostbyte_header takes height fractions,
+    # so convert each width-relative target (inches) back to a height fraction.
+    plate_h = (0.037 * W) / H
+    badge_size = (0.055 * W) / H
+    title_fs = 1.9 * W                       # ~25pt at the standard 13-in width
+    if len(title) > 46:                      # taper so a long place can't overrun the plate
+        title_fs *= 46.0 / len(title)
     draw_frostbyte_header(fig, title, x0=0.045, x1=0.955,
-                          band_bottom=1.0 - 0.95 / H)
+                          band_bottom=1.0 - (0.037 * W + 0.55) / H,
+                          plate_h=plate_h, badge_size=badge_size,
+                          badge_align='center', main_fontsize=title_fs)
     src = (f"NWS {d['office'] or ''}  ·  {len(d['periods'])} forecast periods  ·  "
            f"{len(d['alerts'])} active alert(s)  ·  SPC D1: {d['spc_day1'] or 'none'}"
            f"   ·   {brief.get('engine','template')}   ·   "
