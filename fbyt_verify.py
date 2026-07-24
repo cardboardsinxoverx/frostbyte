@@ -27,12 +27,18 @@ LAYOUT   (under $FROSTBYTE_VERIFY_DIR, default fb_paths.DATA_DIR/verify)
     fbyt/<SID>/fbyt.dat                      FBYT+FBY2 rows accumulated across cycles
     manifest.jsonl                           one JSON line appended per collection event
 
+    `report` ALSO merges the render-time fb_adeck_archive snapshots
+    (DATA_DIR/<AL02>/adeck_<sid>_<N>.dat, first-wins vs the banked rows) — that
+    archive is the only place the house aids exist for cycles the cron missed,
+    notably the whole invest phase of a later-renumbered storm.
+
 USAGE
     python3 fbyt_verify.py collect                 # auto-discover active storms, all basins
     python3 fbyt_verify.py collect AL092026 EP062026   # explicit ids
     python3 fbyt_verify.py collect --no-fbyt       # archive decks only (skip the GFS/model run)
     python3 fbyt_verify.py report                  # score everything collected so far
-    python3 fbyt_verify.py report AL092026 --csv errors.csv
+    python3 fbyt_verify.py report AL092026 --csv errors.csv --plot errors.png
+    python3 fbyt_verify.py report AL092026 --tc-only   # NHC-style: TC-state fixes only
     python3 fbyt_verify.py list                    # what's active right now (no writes)
 
 Exit code (collect): 0 if at least one storm was collected, 1 if none.
@@ -40,6 +46,7 @@ Exit code (collect): 0 if at least one storm was collected, 1 if none.
 import os
 import re
 import sys
+import glob
 import gzip
 import json
 import time
@@ -47,6 +54,7 @@ import argparse
 import warnings
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
+from collections import namedtuple
 
 warnings.filterwarnings("ignore")
 
@@ -85,6 +93,20 @@ HEADERS = {
 VERIFY_TAUS = (12, 24, 36, 48, 72, 96, 120)
 NM_PER_DEG = 60.0
 R_EARTH_NM = 3440.065
+
+# FrostByte house aids. These never appear in the public deck — they exist only in
+# the cron-banked fbyt.dat and in the render-time fb_adeck_archive snapshots.
+HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN'}
+
+# BEST states that count as "a tropical (or subtropical) cyclone" for the NHC-style
+# --tc-only gate. TY/ST cover JTWC WPac decks. DB/LO/EX/WV/MD stay out.
+TC_STATES = {'TD', 'TS', 'HU', 'SD', 'SS', 'TY', 'ST'}
+
+# One verified (tech, init, tau) forecast. terr/ierr are the classic unsigned
+# scores; ibias/ate/xte are the signed decomposition (ibias + = too strong;
+# ate + = fast, ahead of the verifying position along observed motion;
+# xte + = right of the observed track). phase = BEST state at init time.
+Rec = namedtuple('Rec', 'tech init tau terr ierr ibias ate xte phase')
 
 
 # ============================ fetching (a-deck / b-deck) ============================
@@ -233,7 +255,8 @@ def _coord(s):
 
 
 def parse_best(text):
-    """BEST lines -> {datetime: (lat, lon, vmax, mslp)} (first row per time; radii dup'd)."""
+    """BEST lines -> {datetime: (lat, lon, vmax, mslp, state)} (first row per time;
+    radii rows dup'd). state is ATCF col 11 (TD/TS/HU/DB/LO/EX/...), '' if absent."""
     rows = {}
     for ln in text.splitlines():
         p = [c.strip() for c in ln.split(',')]
@@ -254,7 +277,8 @@ def parse_best(text):
             pp = float(p[9])
         except Exception:
             pp = np.nan
-        rows[dt] = (la, lo, vv, pp)
+        st = p[10].upper() if len(p) > 10 else ''
+        rows[dt] = (la, lo, vv, pp, st)
     return rows
 
 
@@ -275,12 +299,17 @@ def parse_forecasts(text, techs=None):
         except Exception:
             continue
         la, lo = _coord(p[6]), _coord(p[7])
-        if not (np.isfinite(la) and np.isfinite(lo)):
-            continue
+        if la == 0.0 and lo == 0.0:
+            # ATCF missing-position sentinel: intensity-only aids (IVCN, SHF5, DSHP
+            # in some decks) file rows at 0N 0W. Keep the row for its vmax — scoring
+            # it as a track lands 5000+ nm out in the Gulf of Guinea.
+            la = lo = np.nan
         try:
             vv = float(p[8])
         except Exception:
             vv = np.nan
+        if not (np.isfinite(la) and np.isfinite(lo)) and not (np.isfinite(vv) and vv > 0):
+            continue  # neither a usable position nor a usable intensity
         key = (tech, init)
         out.setdefault(key, {})
         out[key].setdefault(tau, (la, lo, vv))
@@ -322,6 +351,56 @@ def _carq_init(text):
             except Exception:
                 pass
     return out
+
+
+def _archive_snapshot_files(sid):
+    """fb_adeck_archive render-time snapshots for one storm, newest first.
+
+    These decks are assembled at render time by the track scripts and carry the
+    house aids (FBYT/FBY2/FBYE/FEMN) for every cycle a map was drawn — including
+    the whole invest phase, which the 6-hourly cron collector never sees. Layouts
+    handled:
+      • canonical per-storm folder   <base>/AL02/adeck_al022026_N.dat
+      • renumbered storms curated into the invest folder (<base>/AL91/ holding
+        BOTH adeck_al912026_* and adeck_al022026_*). Any folder containing this
+        sid's snapshots is taken whole: one folder is one physical storm, so the
+        co-located invest files are the same system pre-designation.
+      • legacy flat snapshots directly in <base>/ (early WPac wiring). Matched by
+        exact sid only — the base dir mixes storms.
+    """
+    base = os.environ.get("FB_ADECK_ARCHIVE_DIR")
+    if not base:
+        try:
+            import fb_paths
+            base = fb_paths.DATA_DIR
+        except Exception:
+            base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    low = sid.lower()
+    files = set(glob.glob(os.path.join(base, f"adeck_{low}_*.dat")))
+    try:
+        subdirs = [os.path.join(base, d) for d in os.listdir(base)]
+    except OSError:
+        subdirs = []
+    for folder in subdirs:
+        if os.path.isdir(folder) and glob.glob(os.path.join(folder, f"adeck_{low}_*.dat")):
+            files.update(glob.glob(os.path.join(folder, "adeck_*.dat")))
+
+    def _key(p):  # mtime primary (snapshot counters restart across a renumber)
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = 0.0
+        m = re.search(r'_(\d+)\.dat$', p)
+        return (mt, int(m.group(1)) if m else 0)
+    return sorted(files, key=_key, reverse=True)
+
+
+def _merge_forecasts(dst, src):
+    """First-wins merge of parse_forecasts() dicts — never overwrite a banked row."""
+    for key, taus in src.items():
+        d = dst.setdefault(key, {})
+        for tau, v in taus.items():
+            d.setdefault(tau, v)
 
 
 def _fbyt_init_dtgs(path):
@@ -425,7 +504,7 @@ def collect_storm(sid, stamp, do_fbyt=True, include_fby2=True, fbyt_budget=90.0)
         init = None
         if best:
             t_init = max(best)
-            la, lo, vv, pp = best[t_init]
+            la, lo, vv, pp = best[t_init][:4]
             init = {'dtg': f"{t_init:%Y%m%d%H}", 'lat': float(la), 'lon': float(lo),
                     'vmax': float(vv) if np.isfinite(vv) and vv > 0 else 35.0}
             if np.isfinite(pp) and pp > 0:
@@ -505,34 +584,92 @@ def _haversine_nm(lat1, lon1, lat2, lon2):
     return 2 * R_EARTH_NM * np.arcsin(np.sqrt(a))
 
 
-def _score_storm(sid, techs):
-    """Return {tech: {tau: [ (track_err_nm, |vmax_err_kt|), ... ]}} for one storm."""
+def _dlon(d):
+    """Shortest signed longitude difference (dateline-safe for WPac decks)."""
+    return (d + 180.0) % 360.0 - 180.0
+
+
+def _along_cross_nm(best, valid, bla, blo, fla, flo):
+    """Signed along-/cross-track components (nm) of one track error, in the frame
+    of the OBSERVED storm motion at the valid time. along > 0: forecast position is
+    ahead of the verifying fix (fast bias); cross > 0: right of the observed track.
+    Motion comes from the best fixes ±6 h (one-sided at the deck ends); returns
+    (nan, nan) when the storm is quasi-stationary and the frame is undefined."""
+    six = timedelta(hours=6)
+    p0 = best.get(valid - six)
+    p1 = best.get(valid + six)
+    if p0 is None and p1 is None:
+        return np.nan, np.nan
+    a = p0 if p0 is not None else best[valid]
+    b = p1 if p1 is not None else best[valid]
+    coslat = float(np.cos(np.radians(bla)))
+    mx = _dlon(b[1] - a[1]) * coslat * NM_PER_DEG
+    my = (b[0] - a[0]) * NM_PER_DEG
+    norm = float(np.hypot(mx, my))
+    if norm < 1.0:  # < 1 nm over the sampling window: no meaningful heading
+        return np.nan, np.nan
+    ux, uy = mx / norm, my / norm
+    ex = _dlon(flo - blo) * coslat * NM_PER_DEG
+    ey = (fla - bla) * NM_PER_DEG
+    return float(ex * ux + ey * uy), float(ex * uy - ey * ux)
+
+
+def _score_storm(sid, techs, tc_only=False):
+    """Score one storm. Returns [(tech, init, tau, track_err_nm, |vmax_err_kt|), ...].
+
+    Forecast sources, first-wins on (tech, init, tau):
+      1. the cron-banked house capture            verify/fbyt/<SID>/fbyt.dat
+      2. render-time fb_adeck_archive snapshots, newest first — house aids AND
+         peers. This is what backfills the invest phase, where the cron never ran.
+      3. newest verify a-deck snapshot            (peers at anything still missing)
+
+    tc_only applies the NHC verification convention: score only forecasts launched
+    while the system was a TC (init time has a TC-state BEST fix) at valid times
+    where it still was one. Genesis disturbances and remnant lows drop out.
+    """
     low = sid.lower()
     bpath = os.path.join(VERIFY_DIR, "bdeck", sid, f"b{low}.latest.dat")
     if not os.path.exists(bpath):
-        return {}
+        return []
     with open(bpath, 'r', errors='ignore') as fh:
         best = parse_best(fh.read())
     if not best:
-        return {}
+        return []
 
-    # FBYT forecasts from our accumulated capture; other techs from newest a-deck snapshot.
     forecasts = {}
-    fpath = os.path.join(VERIFY_DIR, "fbyt", sid, "fbyt.dat")
-    if os.path.exists(fpath):
-        with open(fpath, 'r', errors='ignore') as fh:
-            forecasts.update(parse_forecasts(fh.read(), techs={'FBYT', 'FBY2'}))
+    fdir = os.path.join(VERIFY_DIR, "fbyt", sid)
+    if os.path.isdir(fdir):
+        # fbyt.dat first (the live capture wins conflicts), then any experiment files —
+        # replay.dat from fbyt_replay.py carries the FBXC/XB../XI.. hindcast variants.
+        fpaths = sorted(glob.glob(os.path.join(fdir, "*.dat")),
+                        key=lambda p: (os.path.basename(p) != 'fbyt.dat', p))
+        for p in fpaths:
+            try:
+                with open(p, 'r', errors='ignore') as fh:
+                    _merge_forecasts(forecasts, parse_forecasts(fh.read(), techs=techs))
+            except OSError:
+                continue
+    for p in _archive_snapshot_files(sid):
+        try:
+            with open(p, 'r', errors='ignore') as fh:
+                _merge_forecasts(forecasts, parse_forecasts(fh.read(), techs=techs))
+        except OSError:
+            continue
     adir = os.path.join(VERIFY_DIR, "adeck", sid)
-    peer = techs - {'FBYT', 'FBY2'}
+    peer = techs - HOUSE_TECHS
     if peer and os.path.isdir(adir):
         snaps = sorted(f for f in os.listdir(adir) if f.endswith('.dat'))
         if snaps:  # newest snapshot carries the fullest accumulated a-deck for this storm
             with open(os.path.join(adir, snaps[-1]), 'r', errors='ignore') as fh:
-                forecasts.update(parse_forecasts(fh.read(), techs=peer))
+                _merge_forecasts(forecasts, parse_forecasts(fh.read(), techs=peer))
 
-    res = {}
+    recs = []
     for (tech, init), taus in forecasts.items():
         if tech not in techs:
+            continue
+        fix0 = best.get(init)
+        phase = fix0[4] if fix0 is not None else ''
+        if tc_only and phase not in TC_STATES:
             continue
         for tau, (la, lo, vv) in taus.items():
             if tau not in VERIFY_TAUS:
@@ -541,16 +678,36 @@ def _score_storm(sid, techs):
             truth = best.get(valid)
             if truth is None:
                 continue
-            bla, blo, bvv, _ = truth
-            terr = float(_haversine_nm(la, lo, bla, blo))
-            ierr = abs(float(vv) - float(bvv)) if np.isfinite(vv) and np.isfinite(bvv) else np.nan
-            res.setdefault(tech, {}).setdefault(tau, []).append((terr, ierr))
-    return res
+            bla, blo, bvv, _bp, bst = truth
+            if tc_only and bst not in TC_STATES:
+                continue
+            if np.isfinite(la) and np.isfinite(lo):
+                terr = float(_haversine_nm(la, lo, bla, blo))
+                ate, xte = _along_cross_nm(best, valid, bla, blo, la, lo)
+            else:
+                terr = ate = xte = np.nan
+            # vmax <= 0 is the ATCF "missing" convention (track-only aids like CLP5)
+            ok_v = np.isfinite(vv) and vv > 0 and np.isfinite(bvv) and bvv > 0
+            ierr = abs(float(vv) - float(bvv)) if ok_v else np.nan
+            ibias = float(vv) - float(bvv) if ok_v else np.nan
+            if np.isfinite(terr) or np.isfinite(ierr):
+                recs.append(Rec(tech, init, tau, terr, ierr, ibias, ate, xte, phase))
+    return recs
+
+
+DEFAULT_TECHS = ['FBYT', 'FBY2', 'FEMN', 'FBYE', 'OFCL', 'OFCI', 'TVCN', 'IVCN',
+                 'AVNO', 'HFSA', 'HFSB', 'HWRF', 'HMON', 'DSHP', 'LGEM', 'CLP5', 'SHF5']
+
+# Aids whose lat/lon rows are just a carrier track (statistical intensity aids ride
+# the CLP5/extrap track) — meaningless in track panels. And track-only baselines
+# whose vmax is 0/absent — meaningless in intensity panels (the vmax<=0 guard in
+# _score_storm already blanks most of these; the sets keep plots uncluttered).
+TRACK_CARRIER = {'DSHP', 'LGEM', 'SHF5', 'IVCN'}
+TRACK_ONLY = {'CLP5', 'XTRP', 'TABS', 'TABM', 'TABD'}
 
 
 def cmd_report(args):
-    techs = {t.upper() for t in (args.techs.split(',') if args.techs else
-                                 ['FBYT', 'FBY2', 'OFCL', 'AVNO', 'HWRF', 'HMON', 'OFCI'])}
+    techs = {t.upper() for t in (args.techs.split(',') if args.techs else DEFAULT_TECHS)}
     if args.storms:
         storms = [s.upper() for s in args.storms]
     else:
@@ -560,63 +717,267 @@ def cmd_report(args):
         print(f"[fbyt_verify] no collected storms under {VERIFY_DIR} yet.")
         return 1
 
-    # Pool errors across all requested storms, per tech per tau.
-    pool = {}
+    # Score each storm; keep per-record keys for the homogeneous comparison and
+    # pool per tech/tau for the classic tables.
+    allrecs, pool = {}, {}
     for sid in storms:
-        for tech, taus in _score_storm(sid, techs).items():
-            for tau, pairs in taus.items():
-                pool.setdefault(tech, {}).setdefault(tau, []).extend(pairs)
+        recs = _score_storm(sid, techs, tc_only=args.tc_only)
+        allrecs[sid] = recs
+        for r in recs:
+            pool.setdefault(r.tech, {}).setdefault(r.tau, []).append(r)
 
     if not pool:
         print("[fbyt_verify] nothing scoreable yet — need matching forecast valid times "
               "and best-track fixes (storms are probably still too young).")
         return 1
 
-    order = [t for t in ('FBYT', 'FBY2', 'OFCL', 'OFCI', 'AVNO', 'HWRF', 'HMON')
-             if t in pool] + [t for t in sorted(pool) if t not in
-                              ('FBYT', 'FBY2', 'OFCL', 'OFCI', 'AVNO', 'HWRF', 'HMON')]
+    pref = [t for t in DEFAULT_TECHS if t in pool]
+    order = pref + [t for t in sorted(pool) if t not in pref]
 
-    print(f"\n[fbyt_verify] verification over {len(storms)} storm(s): {', '.join(storms)}")
+    gate = "  [TC-only: init+valid while TD/TS/HU]" if args.tc_only else ""
+    print(f"\n[fbyt_verify] verification over {len(storms)} storm(s): "
+          f"{', '.join(storms)}{gate}")
     print("Mean track error (nm) — lower is better:")
-    _print_table(pool, order, idx=0)
+    _print_table(pool, order, 'terr')
     print("\nMean intensity error (kt) — lower is better:")
-    _print_table(pool, order, idx=1)
+    _print_table(pool, order, 'ierr')
+    print("\nMean intensity bias (kt) — signed: + too strong / − too weak:")
+    _print_table(pool, order, 'ibias', signed=True)
+    print("\nMean along-track bias (nm) — signed: + fast, ahead / − slow, behind:")
+    _print_table(pool, order, 'ate', signed=True)
+    print("\nMean cross-track bias (nm) — signed: + right of track / − left:")
+    _print_table(pool, order, 'xte', signed=True)
+
+    _print_homogeneous(allrecs, order, base='FBYT')
+    _print_homog_by_tau(allrecs, base='FBYT', vs='OFCL')
+    _print_phase_block(allrecs, tech='FBYT')
 
     if args.csv:
         _write_csv(args.csv, pool, order)
         print(f"\n[fbyt_verify] wrote per-tech/per-tau means to {args.csv}")
+    if args.plot:
+        try:
+            _plot_errors(args.plot, pool, order, storms, args.tc_only)
+            print(f"[fbyt_verify] wrote error-vs-lead plot to {args.plot}")
+        except Exception as e:
+            print(f"[fbyt_verify] plot failed: {type(e).__name__}: {e}")
     return 0
 
 
-def _print_table(pool, order, idx):
-    hdr = "  tech  " + "".join(f"{f'f{t:03d}':>9}" for t in VERIFY_TAUS) + f"{'n':>7}"
+def _index_records(allrecs):
+    """(storm, init, tau) -> {tech: Rec} across every scored storm."""
+    idx = {}
+    for sid, recs in allrecs.items():
+        for r in recs:
+            idx.setdefault((sid, r.init, r.tau), {})[r.tech] = r
+    return idx
+
+
+def _print_homogeneous(allrecs, order, base='FBYT'):
+    """Pairwise base-vs-peer restricted to the COMMON (storm, init, tau) sample.
+
+    The pooled tables above mix samples — OFCL only exists once advisories began,
+    while the house aids cover the invest phase too — so raw row-vs-row reads are
+    unfair. This is the NHC convention: compare only forecasts both aids made and
+    that verified. skill% = (peer − base) / peer × 100; positive means base wins.
+    """
+    idx = _index_records(allrecs)
+    if not any(base in m for m in idx.values()):
+        print(f"\n(no {base} forecasts scored — homogeneous comparison skipped)")
+        return
+    print(f"\nHomogeneous vs {base} (common init+tau sample; "
+          f"skill% > 0 means {base} wins):")
+    hdr = (f"  {'tech':<6}{'n':>5}{base + '-trk':>10}{'peer-trk':>10}{'skill%':>8}"
+           f"{'n':>6}{base + '-int':>10}{'peer-int':>10}{'skill%':>8}")
     print(hdr)
     print("  " + "-" * (len(hdr) - 2))
+    for peer in order:
+        if peer == base:
+            continue
+        tt_b, tt_p, ii_b, ii_p = [], [], [], []
+        for m in idx.values():
+            if base in m and peer in m:
+                rb, rp = m[base], m[peer]
+                if np.isfinite(rb.terr) and np.isfinite(rp.terr):
+                    tt_b.append(rb.terr)
+                    tt_p.append(rp.terr)
+                if np.isfinite(rb.ierr) and np.isfinite(rp.ierr):
+                    ii_b.append(rb.ierr)
+                    ii_p.append(rp.ierr)
+        if not tt_b and not ii_b:
+            continue
+
+        def _blk(b, p):
+            if not b:
+                return f"{'-':>10}{'-':>10}{'-':>8}"
+            mb, mp = np.mean(b), np.mean(p)
+            sk = (mp - mb) / mp * 100.0 if mp > 0 else np.nan
+            return f"{mb:>10.1f}{mp:>10.1f}{sk:>8.1f}"
+
+        print(f"  {peer:<6}{len(tt_b):>5}" + _blk(tt_b, tt_p)
+              + f"{len(ii_b):>6}" + _blk(ii_b, ii_p))
+
+
+def _print_homog_by_tau(allrecs, base='FBYT', vs='OFCL'):
+    """The headline question — 'is FBYT beating OFCL at 48 h?' — needs the
+    homogeneous comparison broken out per lead, not pooled across leads."""
+    idx = _index_records(allrecs)
+    rows = []
+    for tau in VERIFY_TAUS:
+        tt_b, tt_p, ii_b, ii_p = [], [], [], []
+        for (sid, init, t), m in idx.items():
+            if t != tau or base not in m or vs not in m:
+                continue
+            rb, rp = m[base], m[vs]
+            if np.isfinite(rb.terr) and np.isfinite(rp.terr):
+                tt_b.append(rb.terr)
+                tt_p.append(rp.terr)
+            if np.isfinite(rb.ierr) and np.isfinite(rp.ierr):
+                ii_b.append(rb.ierr)
+                ii_p.append(rp.ierr)
+        if tt_b or ii_b:
+            rows.append((tau, tt_b, tt_p, ii_b, ii_p))
+    if not rows:
+        return
+    print(f"\n{base} vs {vs} by lead (homogeneous):")
+    hdr = (f"  {'tau':>5}{'n':>5}{base + '-trk':>10}{vs + '-trk':>10}{'skill%':>8}"
+           f"{'n':>6}{base + '-int':>10}{vs + '-int':>10}{'skill%':>8}")
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+    for tau, tt_b, tt_p, ii_b, ii_p in rows:
+
+        def _blk(b, p):
+            if not b:
+                return f"{'-':>10}{'-':>10}{'-':>8}"
+            mb, mp = np.mean(b), np.mean(p)
+            sk = (mp - mb) / mp * 100.0 if mp > 0 else np.nan
+            return f"{mb:>10.1f}{mp:>10.1f}{sk:>8.1f}"
+
+        print(f"  f{tau:03d}{len(tt_b):>6}" + _blk(tt_b, tt_p)
+              + f"{len(ii_b):>6}" + _blk(ii_b, ii_p))
+
+
+def _plot_errors(path, pool, order, storms, tc_only):
+    """Four-panel verification chart: unsigned mean errors on top (every tech) and
+    the signed bias decomposition below (focus aids only — a 16-line bias panel is
+    unreadable). House aids hot, OFCL dashed white."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    BG, FG, GRID = '#101418', '#d7dde3', '#2a3138'
+    HOT = {'FBYT': ('#00BFFF', 2.8), 'FBY2': ('#7FDBFF', 1.7), 'FEMN': ('#3FA7D6', 1.7),
+           'FBYE': ('#9AD1F5', 1.7), 'OFCL': ('#FFFFFF', 2.2)}
+    FOCUS = set(HOT) | {'AVNO'}
+
+    def _series(tech, field):
+        xs, ys = [], []
+        for tau in VERIFY_TAUS:
+            vals = [v for v in (getattr(r, field) for r in pool.get(tech, {}).get(tau, []))
+                    if np.isfinite(v)]
+            if vals:
+                xs.append(tau)
+                ys.append(float(np.mean(vals)))
+        return xs, ys
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 10.6), facecolor=BG)
+    panels = ((axes[0][0], 'terr', 'mean track error (nm)', TRACK_CARRIER, None),
+              (axes[0][1], 'ierr', 'mean |Vmax error| (kt)', TRACK_ONLY, None),
+              (axes[1][0], 'ibias', 'Vmax bias (kt) — + too strong', TRACK_ONLY, FOCUS),
+              (axes[1][1], 'ate', 'along (solid, + fast) / cross (dotted, + right) '
+                                  'bias (nm)', TRACK_CARRIER, FOCUS))
+    for ax, field, ylab, skip, only in panels:
+        ax.set_facecolor(BG)
+        for tech in order:
+            if tech in skip or (only is not None and tech not in only):
+                continue
+            xs, ys = _series(tech, field)
+            if not xs:
+                continue
+            col, lw = HOT.get(tech, (None, 1.2))
+            ln = ax.plot(xs, ys, marker='o', ms=3.5, lw=lw, color=col,
+                         alpha=1.0 if tech in HOT else 0.65, label=tech,
+                         ls='--' if tech == 'OFCL' else '-')
+            if field == 'ate':  # cross-track rides the same color, dotted
+                xs2, ys2 = _series(tech, 'xte')
+                if xs2:
+                    ax.plot(xs2, ys2, ls=':', lw=max(lw - 0.6, 1.0), marker='o',
+                            ms=2.5, color=ln[0].get_color(), alpha=0.9,
+                            label='_nolegend_')
+        if field in ('ibias', 'ate'):
+            ax.axhline(0.0, color=FG, lw=0.8, alpha=0.5)
+        ax.set_xticks(VERIFY_TAUS)
+        ax.set_xlabel('forecast lead (h)', color='#00BFFF')
+        ax.set_ylabel(ylab, color='#00BFFF')
+        ax.tick_params(colors=FG)
+        ax.grid(color=GRID, lw=0.6)
+        for s in ax.spines.values():
+            s.set_color(GRID)
+        ax.legend(fontsize=7, ncol=2, facecolor=BG, edgecolor=GRID,
+                  labelcolor=FG, loc='best')
+    nfb = max((len(v) for v in pool.get('FBYT', {}).values()), default=0)
+    gate = '  ·  TC-only' if tc_only else ''
+    fig.suptitle(f"FBYT verification — {', '.join(storms)}{gate}  ·  "
+                 f"n(FBYT) ≤ {nfb}/lead", color=FG, fontsize=11)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(path, dpi=150, facecolor=BG, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _print_table(pool, order, field, signed=False, w=6):
+    hdr = "  " + "tech".ljust(w) + "".join(f"{f'f{t:03d}':>9}" for t in VERIFY_TAUS) + f"{'n':>7}"
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+    fmt = '+.1f' if signed else '.1f'
     for tech in order:
-        row = f"  {tech:<6}"
+        row = "  " + tech.ljust(w)
         ntot = 0
         for tau in VERIFY_TAUS:
-            pairs = pool.get(tech, {}).get(tau, [])
-            vals = [p[idx] for p in pairs if np.isfinite(p[idx])]
-            ntot = max(ntot, len(pairs))
-            row += f"{(f'{np.mean(vals):.1f}' if vals else '-'):>9}"
+            recs = pool.get(tech, {}).get(tau, [])
+            vals = [v for v in (getattr(r, field) for r in recs) if np.isfinite(v)]
+            ntot = max(ntot, len(recs))
+            row += f"{(format(np.mean(vals), fmt) if vals else '-'):>9}"
         row += f"{ntot:>7}"
         print(row)
 
 
+def _print_phase_block(allrecs, tech='FBYT'):
+    """Split the house aid's sample by what it was initialized ON — a genesis-stage
+    disturbance (DB/LO/WV...) vs an already-classified TC — to localize where the
+    intensity balloon and track error actually come from. Skipped when the sample
+    is single-phase (e.g. under --tc-only, which drops the genesis class)."""
+    pool = {}
+    for recs in allrecs.values():
+        for r in recs:
+            if r.tech != tech:
+                continue
+            label = f"{tech}/tc-init" if r.phase in TC_STATES else f"{tech}/genesis"
+            pool.setdefault(label, {}).setdefault(r.tau, []).append(r)
+    if len(pool) < 2:
+        return
+    order = [l for l in (f"{tech}/genesis", f"{tech}/tc-init") if l in pool]
+    print(f"\n{tech} by init phase — track error (nm):")
+    _print_table(pool, order, 'terr', w=14)
+    print(f"\n{tech} by init phase — intensity bias (kt, + too strong):")
+    _print_table(pool, order, 'ibias', signed=True, w=14)
+
+
 def _write_csv(path, pool, order):
+    cols = (('terr', 'mean_track_err_nm'), ('ierr', 'mean_intensity_err_kt'),
+            ('ibias', 'mean_vmax_bias_kt'), ('ate', 'mean_along_bias_nm'),
+            ('xte', 'mean_cross_bias_nm'))
     with open(path, 'w') as fh:
-        fh.write("tech,tau,n,mean_track_err_nm,mean_intensity_err_kt\n")
+        fh.write("tech,tau,n," + ",".join(name for _f, name in cols) + "\n")
         for tech in order:
             for tau in VERIFY_TAUS:
-                pairs = pool.get(tech, {}).get(tau, [])
-                if not pairs:
+                recs = pool.get(tech, {}).get(tau, [])
+                if not recs:
                     continue
-                terr = [p[0] for p in pairs if np.isfinite(p[0])]
-                ierr = [p[1] for p in pairs if np.isfinite(p[1])]
-                t_s = f"{np.mean(terr):.2f}" if terr else ""
-                i_s = f"{np.mean(ierr):.2f}" if ierr else ""
-                fh.write(f"{tech},{tau},{len(pairs)},{t_s},{i_s}\n")
+                out = [tech, str(tau), str(len(recs))]
+                for field, _name in cols:
+                    vals = [v for v in (getattr(r, field) for r in recs) if np.isfinite(v)]
+                    out.append(f"{np.mean(vals):.2f}" if vals else "")
+                fh.write(",".join(out) + "\n")
 
 
 def cmd_list(args):
@@ -641,8 +1002,12 @@ def main():
 
     r = sub.add_parser('report', help="score captured forecasts against best track")
     r.add_argument('storms', nargs='*', help="storm ids (default: all collected)")
-    r.add_argument('--techs', help="comma list of tech ids (default: FBYT,FBY2,OFCL,AVNO,HWRF,HMON)")
+    r.add_argument('--techs', help=f"comma list of tech ids (default: {','.join(DEFAULT_TECHS)})")
     r.add_argument('--csv', help="also write per-tech/per-tau means to this CSV")
+    r.add_argument('--plot', help="write a two-panel error-vs-lead PNG here")
+    r.add_argument('--tc-only', action='store_true',
+                   help="NHC convention: only score forecasts whose init AND valid "
+                        "times fall on TC-state best-track fixes (drops genesis/remnant)")
     r.set_defaults(func=cmd_report)
 
     l = sub.add_parser('list', help="show active storms (no writes)")

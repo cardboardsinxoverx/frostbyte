@@ -2608,29 +2608,40 @@ def fetch_ncom_data(extent):
 
             for filename in files_to_try:
                 url = f"{base_url}/{filename}"
-                print(f"• Trying {filename} for {date_str}...", end=" ", flush=True)
+                print(f"• Trying {filename} for {date_str}", flush=True)
 
                 try:
                     head = session.head(url, timeout=10)
                     if head.status_code != 200:
-                        print("Not found.")
+                        print("• Not found.", flush=True)
                         continue
 
-                    print("Downloading...", end=" ", flush=True)
+                    total = int(head.headers.get('Content-Length', 0) or 0)
+                    print(f"• Downloading RTOFS ({total/1e6:.0f} MB)...", flush=True)
                     r = session.get(url, stream=True, timeout=30)
                     if r.status_code == 200:
+                        done = 0
+                        next_mark = 16 * 1024 * 1024
+                        t0 = time.time()
                         with open(temp_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
-                                if chunk: f.write(chunk)
+                                if not chunk: continue
+                                f.write(chunk)
+                                done += len(chunk)
+                                if done >= next_mark:
+                                    next_mark += 16 * 1024 * 1024
+                                    rate = done / max(time.time() - t0, 1e-6) / 1024
+                                    pct = f" ({100*done/total:.0f}%)" if total else ""
+                                    print(f"• RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
                         success = True
-                        print("Done.")
+                        print(f"• RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
                     else:
-                        print("Failed.")
+                        print(f"• Failed (Status: {r.status_code}).", flush=True)
                         continue
 
                 except Exception as e:
-                    print(f"Error ({e}).")
+                    print(f"• Error ({e}).", flush=True)
                     if os.path.exists(temp_file):
                         try: os.remove(temp_file)
                         except: pass

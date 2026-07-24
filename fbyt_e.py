@@ -292,6 +292,7 @@ def _load_env(clat, clon, t0, budget_s):
             env = Environment(np.asarray(fhs, float), lat_axis, lon_asc,
                               U, V, RH[600], sst, land)
             env.rh700, env.rh500, env.rh300 = RH[700], RH[500], RH[300]
+            env.cycle = cyc   # enables opt-in env-lag alignment (run_model env_lag_h='auto')
             print(f"[DEBUG] FBYT-e: ECMWF {cyc:%Y%m%d/%Hz} loaded -- {len(fhs)} frames, "
                   f"{lat_axis.size}x{lon_asc.size} box ({src_names}).")
             return env

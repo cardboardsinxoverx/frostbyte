@@ -52,13 +52,16 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
                           pyqtSignal)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
-                         QTextCursor, QIcon, QCursor)
+                         QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
-    QDialog, QRadioButton, QButtonGroup, QMenu,
+    QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
 )
+
+# Fuzzy scoring for the Ctrl+K product search — stdlib only (no new deps).
+import difflib
 
 from PIL import Image
 
@@ -297,7 +300,330 @@ def build_stylesheet():
         background: {C('cyan')}; width: 14px; margin: -6px 0; border-radius: 7px;
     }}
     QSlider::sub-page:horizontal {{ background: {C('cyan')}; border-radius: 2px; }}
+
+    /* --- Navigation modernization additions (search palette + polish) --- */
+    /* Hover/focus affordances so combos and buttons feel responsive and the
+       keyboard-focused control is always obvious (mirrors QLineEdit:focus). */
+    QComboBox:hover {{ border: 1px solid {C('border_muted')}; }}
+    QComboBox:focus {{ border: 1px solid {C('cyan')}; }}
+    QPushButton:focus {{ border: 1px solid {C('cyan_bright')}; }}
+
+    /* Command palette (Ctrl+K) result list. */
+    QListWidget#Palette {{
+        background-color: {C('inset')};
+        border: 1px solid {C('border')};
+        border-radius: 10px;
+        outline: none;
+        padding: 4px;
+    }}
+    QListWidget#Palette::item {{
+        border-radius: 6px;
+        padding: 2px;
+        margin: 1px 2px;
+    }}
+    QListWidget#Palette::item:selected {{ background-color: {C('accent')}; }}
+    QLineEdit#PaletteSearch {{
+        font-size: 15px;
+        padding: 9px 12px;
+        border: 1px solid {C('border')};
+        border-radius: 8px;
+    }}
+    QLineEdit#PaletteSearch:focus {{ border: 1px solid {C('cyan')}; }}
+    /* Top-of-window global search bar — looks like a search field, acts as the
+       command-palette launcher. */
+    QPushButton#SearchBar {{
+        background-color: {C('inset')};
+        border: 1px solid {C('border')};
+        border-radius: 8px;
+        color: {C('text_faint')};
+        text-align: left;
+        padding: 8px 12px;
+        font-weight: normal;
+    }}
+    QPushButton#SearchBar:hover {{ border: 1px solid {C('cyan')}; color: {C('text_muted')}; }}
+    QPushButton#SearchBar:focus {{ border: 1px solid {C('cyan')}; }}
+    /* Section header accent tick + card-level plain-English hint. */
+    QFrame#AccentTick {{ background-color: {C('cyan')}; border-radius: 1px; }}
+    QLabel#SectionHint {{ color: {C('text_faint')}; font-size: 11px; }}
+    QLabel#HelperStrip {{ color: {C('text_muted')}; font-size: 11px; padding: 2px 4px; }}
     """
+
+
+# ============================================================================
+# Navigation modernization — plain-English glossary, search keywords, and the
+# small helpers behind the Ctrl+K command palette and tooltips. All pure data /
+# stdlib; nothing here touches a widget, so it is safe module-level content.
+#
+# PLAIN_ENGLISH is keyed by the EXACT product-label strings the pickers use, so
+# one dict feeds three consumers: (1) picker tooltips, (2) the helper strip,
+# (3) the search index's keyword expansion (the gloss text is tokenized into
+# searchable words, so a rich sentence like "...muggy, humid, heavy rain..."
+# makes a jargon label findable by everyday words for free).
+# ============================================================================
+PLAIN_ENGLISH = {
+    # ---- Surface ----
+    "Surface Analysis (MSLP)": "The basic surface weather map: air pressure, highs and lows, and fronts right now.",
+    "Surface Forecast (MSLP)": "The forecast surface map: where highs, lows and fronts are expected at a future hour.",
+    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator.",
+    "Precipitable Water (PWAT)": "Total moisture in the air column — high values mean muggy, humid air and heavy-rain or flooding potential.",
+    "Surface 2 m Relative Humidity": "How humid the air is near the ground, as a percentage.",
+    "Surface 2 m Dewpoint": "The near-ground dewpoint — how muggy or dry it feels; higher dewpoint = stickier air.",
+    "Dust / Blowing Dust": "Where blowing dust or dust storms are likely.",
+    "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
+    "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
+    "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
+    "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
+    # ---- Upper air ----
+    "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
+    "925 mb Wind Speed": "Wind speed low in the atmosphere (about 2,500 ft up).",
+    "925 mb Dewpoint": "Low-level moisture just above the surface (about 2,500 ft up).",
+    "925 mb Temp Advection": "Warm or cold air being blown in low in the atmosphere.",
+    "925 mb Moisture Advection": "Moisture being blown in low in the atmosphere — a heavy-rain ingredient.",
+    "850 mb Temperature": "Temperature about 5,000 ft up — a common warm/cold-air-mass gauge.",
+    "850 mb Dewpoint": "Moisture about 5,000 ft up — a key severe-storm and rain ingredient.",
+    "850 mb Wind Speed": "Wind speed about 5,000 ft up (the low-level jet).",
+    "850 mb Relative Humidity": "Humidity about 5,000 ft up.",
+    "850 mb Moisture Advection": "Moisture being carried in about 5,000 ft up — fuels heavy rain and storms.",
+    "850 mb Temp Advection": "Warm or cold air being carried in about 5,000 ft up.",
+    "850 mb Frontogenesis": "Where fronts are strengthening about 5,000 ft up — banded rain/snow zones.",
+    "700 mb Temperature": "Temperature about 10,000 ft up (a cap/lid indicator for storms).",
+    "700 mb Relative Humidity": "Mid-level humidity about 10,000 ft up — cloud and rain layer.",
+    "700 mb Frontogenesis": "Where fronts are strengthening in the mid-levels — heavy banded precip.",
+    "500 mb Temperature": "Temperature halfway up the atmosphere (~18,000 ft) — cold pools aloft mean hail/storms.",
+    "500 mb Wind Speed": "Winds halfway up the atmosphere — the steering flow for storm systems.",
+    "500 mb Relative Vorticity": "Spin in the mid-atmosphere — troughs, ridges and storm-system energy.",
+    "500 mb Water Vapor & Vorticity": "Mid-level moisture and spin together — the satellite water-vapor picture.",
+    "500 mb Relative Humidity": "Humidity halfway up the atmosphere.",
+    "300 mb Wind Speed": "Jet-stream-level winds high up (~30,000 ft) — the jet stream.",
+    "300 mb Divergence/Convergence": "Where air spreads out high up (lift, favors storms) or piles up (sinking).",
+    "300 mb Relative Humidity": "Humidity high in the atmosphere (cirrus level).",
+    "200 mb Wind Speed": "Winds at the very top of the weather layer — the upper jet stream.",
+    # ---- Instability / severe ----
+    "SB CAPE (Surface-Based)": "Thunderstorm fuel for storms rooted at the ground — higher = more explosive potential.",
+    "ML CAPE (Mixed-Layer)": "Thunderstorm fuel using a realistic near-ground air mix — a truer instability gauge.",
+    "MU CAPE (Most-Unstable)": "Thunderstorm fuel for the most unstable air, even if it's elevated.",
+    "0-3 km CAPE (3CAPE)": "Low-level thunderstorm fuel — tied to tornado and updraft strength near the ground.",
+    "Normalized CAPE": "Thunderstorm fuel adjusted for storm depth — 'skinny' vs 'fat' instability.",
+    "Downdraft CAPE (DCAPE)": "How strong thunderstorm downdrafts and damaging wind gusts could be.",
+    "MU Lifted Index + Winds": "A quick stability number (negative = unstable / stormy) with winds.",
+    "Effective Bulk Shear": "How much winds change with height in the storm layer — organizes supercells.",
+    "Sfc-1 km Bulk Shear": "Low-level wind change with height — a tornado ingredient.",
+    "Sfc-3 km Bulk Shear": "Wind change through the lowest 3 km — storm organization.",
+    "Sfc-6 km Bulk Shear": "Wind change through 6 km — the classic supercell shear measure.",
+    "Sfc-8 km Bulk Shear": "Deep-layer wind change through 8 km.",
+    "Supercell Composite (RM)": "A combined index for right-moving supercell thunderstorm potential.",
+    "Supercell Composite (LM)": "A combined index for left-moving supercell thunderstorm potential.",
+    "Sig Tornado (Eff Layer)": "A combined index highlighting significant (strong) tornado potential.",
+    "Sig Tornado (Fixed Layer)": "Significant-tornado index using fixed layers.",
+    "MU CAPE / Eff Shear": "Instability and shear together — a severe-storm ingredients combo.",
+    "ML CAPE / Eff Shear": "Realistic instability and shear together for severe potential.",
+    "SB CAPE / 0-6km Shear": "Surface instability and deep shear — supercell ingredients at a glance.",
+    "Tropo Ducting (VHF/UHF)": "Where the air will bend VHF/UHF radio and TV signals far beyond normal range (ham radio tropo).",
+    # ---- Outlooks ----
+    "SPC Convective Outlook (Day 1)": "Today's official severe-thunderstorm risk map from the Storm Prediction Center.",
+    "SPC Convective Outlook (Day 2)": "Tomorrow's official severe-thunderstorm risk map.",
+    "SPC Convective Outlook (Day 3)": "Day-3 official severe-thunderstorm risk map.",
+    "SPC Tornado Outlook (Day 1)": "Today's official tornado probability map.",
+    "SPC Tornado Outlook (Day 2)": "Tomorrow's official tornado probability map.",
+    "SPC Hail Outlook (Day 1)": "Today's official large-hail probability map.",
+    "SPC Hail Outlook (Day 2)": "Tomorrow's official large-hail probability map.",
+    "SPC Wind Outlook (Day 1)": "Today's official damaging-wind probability map.",
+    "SPC Wind Outlook (Day 2)": "Tomorrow's official damaging-wind probability map.",
+    "SPC Severe Prob (Day 3)": "Day-3 overall severe-weather probability.",
+    "WPC Excessive Rain (Day 1)": "Today's flash-flood / excessive-rainfall risk from the Weather Prediction Center.",
+    "WPC Excessive Rain (Day 2)": "Tomorrow's flash-flood / excessive-rainfall risk.",
+    "WPC Excessive Rain (Day 3)": "Day-3 flash-flood / excessive-rainfall risk.",
+    "SPC Fire Wx Outlook (Day 1)": "Today's wildfire-weather (critical fire danger) risk map.",
+    "CPC 6-10 Day Temp Outlook": "Will days 6-10 lean warmer or colder than normal?",
+    "CPC 6-10 Day Precip Outlook": "Will days 6-10 lean wetter or drier than normal?",
+    "CPC 8-14 Day Temp Outlook": "Will days 8-14 lean warmer or colder than normal?",
+    "CPC 8-14 Day Precip Outlook": "Will days 8-14 lean wetter or drier than normal?",
+    "Watches / Warnings / Advisories + MDs": "Live map of active National Weather Service warnings, watches and advisories.",
+    # ---- 14-day GEFS severe ----
+    "14-Day Severe: Any Severe": "Ensemble chance of any severe weather each day out to 14 days.",
+    "14-Day Severe: Thunderstorms": "Ensemble thunderstorm chances each day out to 14 days.",
+    "14-Day Severe: Tornado": "Ensemble tornado-environment chances out to 14 days.",
+    "14-Day Severe: Hail": "Ensemble large-hail-environment chances out to 14 days.",
+    "14-Day Severe: Damaging Wind": "Ensemble damaging-wind-environment chances out to 14 days.",
+    "14-Day Severe: All Hazards": "All the 14-day severe hazards together.",
+    # ---- Precip & clouds (forecast) ----
+    "MSLP / Thickness / Precip": "Forecast pressure, warm/cold line, and where rain or snow falls.",
+    "Convective Precip & MSLP": "Forecast thunderstorm/shower rainfall with the pressure pattern.",
+    "Total Precip Accumulation": "Total forecast rain/snow added up over the whole forecast.",
+    "6-h Precip Accumulation": "Forecast rain/snow in each 6-hour window.",
+    "12-h Precip Accumulation": "Forecast rain/snow in each 12-hour window.",
+    "24-h Precip Accumulation": "Forecast rain/snow totals each day (24 hours).",
+    "Average Cloud Cover": "Forecast cloudiness — sunny vs overcast.",
+    "Simulated Reflectivity (HRRR/NAM3k)": "What the weather radar is forecast to look like (simulated storms on radar).",
+    "Simulated IR Satellite (HRRR/NAM3k)": "What the infrared satellite is forecast to look like (simulated cloud tops).",
+    "Simulated Mid-Level WV (HRRR)": "Forecast water-vapor satellite view of mid-level moisture.",
+    # ---- Specialty products (palette titles) ----
+    "Radar (Rain & Storms)": "Live weather radar — where rain, snow and thunderstorms are right now.",
+    "Satellite Imagery": "Live satellite views of clouds and storms (visible, infrared, water vapor).",
+    "Lightning (GLM)": "Live satellite-detected lightning flashes.",
+    "Storm Tracker / Hurricanes": "Track a hurricane or tropical storm — forecast cone, model spaghetti and history.",
+    "Tropical Outlook (7-Day)": "Where new tropical storms or hurricanes may form over the next 7 days.",
+    "Tropical Wind Shear": "Wind shear across a hurricane basin — high shear tears storms apart.",
+    "Ocean Temps & Currents (SST)": "Sea-surface temperatures and currents — the warm water that fuels hurricanes.",
+    "Hurricane Diagnostics": "Intensity and shear trend charts for an active tropical cyclone.",
+    "Hurricane Hunter Recon": "Aircraft reconnaissance data and dropsondes from inside a storm.",
+    "Skew-T Sounding": "A vertical profile of the atmosphere at one spot — temperature, moisture and winds with height.",
+    "Cross-Section": "A vertical slice of the atmosphere along a line between points.",
+    "Wind Rose": "How often the wind blows from each direction at a station.",
+    "Meteogram (Observations)": "A timeline of recent observed weather at one station.",
+    "Meteogram (Forecast)": "A timeline of the forecast weather at one point.",
+    "Ensemble Plume (GEFS)": "Many model runs plotted together to show forecast confidence and spread.",
+    "AIRMET / SIGMET (Aviation)": "Aviation hazard advisories — turbulence, icing, thunderstorms for pilots.",
+    "Climate Indices (MJO/ENSO)": "Big-picture climate patterns like El Nino/La Nina, MJO, AO and NAO.",
+    "Anomaly Maps": "How far above or below normal the weather is (departures from average).",
+    "Hydrology / Rivers": "River levels and streamflow — flooding and drought conditions.",
+    "Single River Gauge": "Water level and flow history at one specific river gauge.",
+    "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
+    "Astronomy (Sun & Moon)": "Sunrise, sunset, moon phase, twilight and night-sky info for a location.",
+    "Sun / Day-Night World Map": "A world map showing where it's day and night right now.",
+    "Space Weather / Aurora": "Aurora (northern lights) forecast and solar/geomagnetic conditions.",
+    "Space Weather Dashboard": "Solar wind, Kp index and other space-weather gauges at a glance.",
+    "HF Radio Propagation": "Shortwave/ham-radio propagation — usable frequencies (MUF/foF2) and blackouts.",
+    "Polar Chart (Antarctic)": "Round South-Polar view of Antarctic weather.",
+    "Polar Chart (Arctic)": "Round North-Polar view of Arctic weather.",
+    "Mesoscale (W. Pacific)": "Close-up mesoscale analysis for the West Pacific.",
+    "Ocean Waves (GFS-Wave)": "Ocean wave heights and swell for marine/surf forecasts.",
+    # ---- State maps ----
+    "State Weather Map": "A detailed current-conditions weather map for your state.",
+    "State NDFD Forecast": "The official National Weather Service forecast (highs, lows, rain chances) for your state.",
+    "State Severe Outlook (SPC)": "The Day-1 severe-storm / fire-weather risk for your state.",
+    "State Warnings & Alerts (WWA)": "Active watches, warnings and advisories for your state.",
+    # ---- Utilities ----
+    "Airport Weather (METAR)": "Current airport weather observation in aviation (METAR) format.",
+    "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
+    "State Alerts List": "A text list of active alerts for a state.",
+    "Point Forecast": "The plain forecast for a city, ZIP or coordinates.",
+    "World Times / Clock": "Current time in time zones around the world (and UTC/Zulu).",
+    "Unit Converter": "Convert between weather units (temperature, wind, pressure, distance).",
+}
+
+# Supplemental everyday-word synonyms for products whose slang isn't already in
+# the gloss above. The search index unions these with tokens from the label +
+# gloss, so a beginner can find a jargon product by the word they'd actually type.
+PRODUCT_SYNONYMS = {
+    "Precipitable Water (PWAT)": ["moisture", "humid", "muggy", "tropical moisture", "atmospheric river"],
+    "Surface 2 m Dewpoint": ["muggy", "sticky", "humidity", "comfort"],
+    "1000-500 mb Thickness": ["rain snow line", "snow", "cold air"],
+    "500 mb Relative Vorticity": ["trough", "ridge", "spin", "energy aloft"],
+    "300 mb Wind Speed": ["jet stream", "upper winds"],
+    "200 mb Wind Speed": ["jet stream"],
+    "SB CAPE (Surface-Based)": ["instability", "thunderstorm fuel", "unstable"],
+    "ML CAPE (Mixed-Layer)": ["instability", "unstable"],
+    "MU CAPE (Most-Unstable)": ["instability", "elevated storms"],
+    "Downdraft CAPE (DCAPE)": ["damaging wind", "gusts", "downburst"],
+    "Sig Tornado (Eff Layer)": ["tornado", "twister"],
+    "Effective Bulk Shear": ["supercell", "wind shear"],
+    "SPC Convective Outlook (Day 1)": ["severe", "tornado", "thunderstorm", "risk", "storm chance"],
+    "WPC Excessive Rain (Day 1)": ["flash flood", "flooding", "heavy rain"],
+    "SPC Fire Wx Outlook (Day 1)": ["fire danger", "wildfire", "red flag"],
+    "Watches / Warnings / Advisories + MDs": ["warnings", "alerts", "watch", "tornado warning", "flood warning"],
+    "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad"],
+    "Satellite Imagery": ["satellite", "clouds", "goes", "himawari", "visible", "infrared"],
+    "Storm Tracker / Hurricanes": ["hurricane", "typhoon", "cyclone", "tropical storm", "cone", "spaghetti", "track"],
+    "Tropical Outlook (7-Day)": ["hurricane", "formation", "development", "tropical wave", "invest"],
+    "Ocean Temps & Currents (SST)": ["ocean temperature", "warm water", "sea surface", "gulf stream"],
+    "Skew-T Sounding": ["sounding", "balloon", "profile", "cap", "inversion"],
+    "Ensemble Plume (GEFS)": ["spaghetti", "ensemble", "confidence", "spread"],
+    "AIRMET / SIGMET (Aviation)": ["aviation", "pilot", "turbulence", "icing", "flying"],
+    "Climate Indices (MJO/ENSO)": ["el nino", "la nina", "enso", "mjo", "oscillation", "teleconnection"],
+    "Hydrology / Rivers": ["river", "flood", "streamflow", "drought", "water level"],
+    "Snow (Depth & Water)": ["snow", "snowpack", "snowfall", "winter", "swe"],
+    "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
+    "Sun / Day-Night World Map": ["daylight", "day night", "terminator", "sunrise", "sunset"],
+    "Space Weather / Aurora": ["aurora", "northern lights", "solar storm", "kp", "geomagnetic"],
+    "HF Radio Propagation": ["ham radio", "shortwave", "propagation", "muf", "bands"],
+    "Ocean Waves (GFS-Wave)": ["waves", "swell", "surf", "marine", "seas"],
+    "Airport Weather (METAR)": ["airport", "metar", "aviation", "observation"],
+    "Airport Forecast (TAF)": ["airport", "taf", "aviation", "forecast"],
+    "State NDFD Forecast": ["forecast", "highs", "lows", "temperature", "rain chance", "tomorrow"],
+    "State Weather Map": ["state", "local", "radar", "current conditions"],
+    "State Severe Outlook (SPC)": ["severe", "tornado", "thunderstorm", "storm risk"],
+    "State Warnings & Alerts (WWA)": ["warnings", "alerts", "watch", "advisory"],
+}
+
+# Curated starter set shown in the empty command palette (before typing).
+COMMON_PRODUCTS = [
+    "Radar (Rain & Storms)",
+    "Watches / Warnings / Advisories + MDs",
+    "State Weather Map",
+    "SPC Convective Outlook (Day 1)",
+    "24-h Precip Accumulation",
+    "Surface Analysis (MSLP)",
+    "Precipitable Water (PWAT)",
+    "Storm Tracker / Hurricanes",
+    "Satellite Imagery",
+    "Ocean Waves (GFS-Wave)",
+    "Space Weather / Aurora",
+    "Astronomy (Sun & Moon)",
+]
+
+# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
+TAB_GLYPH = {
+    "State Maps": "🗺", "Regional Maps": "🌎", "Specialty Plots": "📈",
+    "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
+}
+
+_SEARCH_STOP = {"the", "a", "an", "of", "and", "or", "to", "in", "on", "for",
+                "with", "is", "are", "by", "at", "mb", "hpa"}
+
+
+def _tokenize(text):
+    """Lowercase word/number tokens, minus 1-char noise and stopwords."""
+    if not text:
+        return set()
+    return {t for t in re.findall(r"[a-z0-9]+", str(text).lower())
+            if len(t) > 1 and t not in _SEARCH_STOP}
+
+
+def _is_subsequence(sub, s):
+    """True if every char of `sub` appears in order within `s`."""
+    it = iter(s)
+    return all(c in it for c in sub)
+
+
+def _fuzzy_score(query, entry):
+    """Rank a product-index entry against a typed query (stdlib only).
+
+    Signals, strongest first: whole-query substring in the title, exact
+    keyword-token hits, keyword substring hits, subsequence on the title, and a
+    difflib typo-tolerant tiebreaker. Returns a float; callers keep entries
+    above a small floor.
+    """
+    q = query.strip().lower()
+    if not q:
+        return 0.0
+    title = entry["title"].lower()
+    kw = entry["kw"]
+    score = 0.0
+    if q in title:
+        score += 100.0 - title.index(q)
+    for w in (t for t in re.findall(r"[a-z0-9]+", q) if len(t) > 1):
+        if w in kw:
+            score += 40.0
+        elif any(w in k for k in kw):
+            score += 18.0
+        elif _is_subsequence(w, title):
+            score += 8.0
+    score += difflib.SequenceMatcher(None, q, title).ratio() * 20.0
+    return score
+
+
+def _emoji_icon(ch, px=18):
+    """Rasterize an emoji/glyph onto a transparent pixmap for a tab icon."""
+    pm = QPixmap(px, px)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    f = QFont()
+    f.setPixelSize(int(px * 0.86))
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, ch)
+    p.end()
+    return QIcon(pm)
 
 
 # --- Configuration (identical to the CTk version) ---------------------------
@@ -384,6 +710,7 @@ SCRIPT_FILES = {
     "snow_maps": "snow_maps.py",
     "gis_export": "gis_export.py",
     "auto_briefing": "auto_briefing.py",
+    "locator": "locator_map.py",
     "tc_diag": "tc_diagnostics.py",
     "tc_recon": "tc_recon.py",
 }
@@ -1070,6 +1397,35 @@ def _bold(text):
     return lab
 
 
+def _section_header(text, hint=None):
+    """A card/section title with a cyan accent tick and an optional muted
+    plain-English hint line beneath it. Deliberately distinct from the _bold
+    row tags (CONUS / ATL / Skew-T …) so a genuine section title stands apart
+    from the controls under it. Returns a QWidget ready to add to a layout."""
+    w = QWidget()
+    v = QVBoxLayout(w)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(1)
+    top = QHBoxLayout()
+    top.setContentsMargins(0, 0, 0, 0)
+    top.setSpacing(7)
+    tick = QFrame()
+    tick.setObjectName("AccentTick")
+    tick.setFixedSize(3, 15)
+    top.addWidget(tick)
+    lab = QLabel(text)
+    lab.setObjectName("Header")
+    top.addWidget(lab)
+    top.addStretch(1)
+    v.addLayout(top)
+    if hint:
+        h = QLabel(hint)
+        h.setObjectName("SectionHint")
+        h.setWordWrap(True)
+        v.addWidget(h)
+    return w
+
+
 def _combo(values=None, default=None, width=None, editable=False, on_change=None):
     cb = QComboBox()
     cb.setEditable(editable)
@@ -1084,13 +1440,21 @@ def _combo(values=None, default=None, width=None, editable=False, on_change=None
     return cb
 
 
-def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300):
+def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300,
+                    glossary=None):
     """Two-stage product picker: a category combo driving a product combo,
     so long product menus stay short. `groups` is an ordered {category:
     [labels]} dict. Returns (cat_cb, prod_cb, set_groups); call
     set_groups(new_dict) to swap the whole catalog in place (the forecast
     card's region switch). The closed product box stays narrow — the popup
-    list is widened so long labels read in full."""
+    list is widened so long labels read in full.
+
+    `glossary` maps product label -> plain-English sentence; each popup item
+    and the closed box get that sentence as a tooltip so a newcomer can hover
+    a jargon product and learn what it shows. Defaults to the module-wide
+    PLAIN_ENGLISH dict, so none of the ~9 existing call sites need to change;
+    labels absent from the dict simply get no tooltip (same as before)."""
+    gloss = PLAIN_ENGLISH if glossary is None else glossary
     cat = _combo(list(groups), width=group_width)
     prod = _combo(width=item_width)
     prod.view().setMinimumWidth(popup_width)
@@ -1102,11 +1466,18 @@ def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300):
         prod.blockSignals(True)
         prod.clear()
         prod.addItems(items)
+        for i, it in enumerate(items):
+            tip = gloss.get(it, "")
+            if tip:
+                prod.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
         if cur in items:
             prod.setCurrentText(cur)
         prod.blockSignals(False)
+        prod.setToolTip(gloss.get(prod.currentText(), ""))
 
     cat.currentTextChanged.connect(_repop)
+    prod.currentTextChanged.connect(
+        lambda t: prod.setToolTip(gloss.get(t, "")))
 
     def set_groups(new_groups):
         state['groups'] = dict(new_groups)
@@ -1387,6 +1758,170 @@ class ManageWatchesDialog(QDialog):
         self._update_cron_state()
 
 
+class CommandPalette(QDialog):
+    """Ctrl+K global product search.
+
+    A frameless search field over a results list. Typing fuzzy-scores every
+    entry in the app's product index (label + plain-English gloss + everyday
+    synonyms); the empty state shows Recents then a curated Common set. Enter
+    reveals-and-arms the product in its tab (navigates + sets the pickers +
+    flashes it); Ctrl+Enter runs it immediately. The palette itself never runs
+    scripts — it calls back into the owner's `on_choose(entry, launch)`.
+    """
+
+    FLOOR = 12.0            # minimum fuzzy score to show a typed match
+
+    def __init__(self, parent, index, on_choose):
+        super().__init__(parent)
+        self._index = index
+        self._on_choose = on_choose
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.Dialog)
+        self.setModal(True)
+        self.setObjectName("PaletteRoot")
+        self.setMinimumWidth(560)
+
+        root = QFrame(self)
+        root.setObjectName("Card")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(root)
+        v = QVBoxLayout(root)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+
+        self.search = QLineEdit()
+        self.search.setObjectName("PaletteSearch")
+        self.search.setPlaceholderText(
+            "Search maps: try flooding, tornado, muggy, aurora, ham radio…")
+        self.search.setClearButtonEnabled(True)
+        v.addWidget(self.search)
+
+        self.results = QListWidget()
+        self.results.setObjectName("Palette")
+        self.results.setUniformItemSizes(False)
+        self.results.setMinimumHeight(360)
+        v.addWidget(self.results)
+
+        hint = QLabel("Enter — open & set up   •   Ctrl+Enter — run now   •   Esc — close")
+        hint.setObjectName("Faint")
+        v.addWidget(hint)
+
+        self.search.textChanged.connect(self._refilter)
+        self.results.itemActivated.connect(lambda _it: self._choose(False))
+        # Keep typing focus in the search box; route arrows/enter to the list.
+        self.search.installEventFilter(self)
+
+    # -- population --------------------------------------------------------
+    def open_fresh(self):
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._refilter("")
+        self.search.setFocus()
+
+    def _add_header(self, text):
+        it = QListWidgetItem(text)
+        it.setFlags(Qt.ItemFlag.NoItemFlags)      # non-selectable caption
+        f = it.font(); f.setBold(True); f.setPointSizeF(f.pointSizeF() - 0.5)
+        it.setFont(f)
+        it.setForeground(QColor(C("text_faint")))
+        self.results.addItem(it)
+
+    def _add_entry(self, entry):
+        it = QListWidgetItem()
+        it.setData(Qt.ItemDataRole.UserRole, entry)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(1)
+        title = QLabel(entry["title"])
+        title.setStyleSheet(f"color:{C('text')}; font-weight:bold;")
+        sub_txt = entry.get("plain") or entry.get("sub", "")
+        sub = QLabel(f"{entry['sub']}  —  {sub_txt}" if sub_txt else entry["sub"])
+        sub.setStyleSheet(f"color:{C('text_faint')}; font-size:10px;")
+        sub.setWordWrap(False)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+        it.setSizeHint(w.sizeHint())
+        self.results.addItem(it)
+        self.results.setItemWidget(it, w)
+
+    def _first_selectable(self):
+        for i in range(self.results.count()):
+            it = self.results.item(i)
+            if it.flags() & Qt.ItemFlag.ItemIsSelectable:
+                return i
+        return -1
+
+    def _refilter(self, text=""):
+        self.results.clear()
+        q = (text or "").strip()
+        if not q:
+            by_title = {e["title"]: e for e in self._index}
+            recents = [by_title[t] for t in getattr(self.parent(), "_recent_products", [])
+                       if t in by_title]
+            if recents:
+                self._add_header("RECENT")
+                for e in recents[:6]:
+                    self._add_entry(e)
+            self._add_header("COMMON")
+            seen = {e["title"] for e in recents[:6]}
+            for t in COMMON_PRODUCTS:
+                if t in by_title and t not in seen:
+                    self._add_entry(by_title[t])
+        else:
+            scored = [(_fuzzy_score(q, e), e) for e in self._index]
+            scored = [(s, e) for s, e in scored if s >= self.FLOOR]
+            scored.sort(key=lambda se: se[0], reverse=True)
+            if not scored:
+                self._add_header("No matches — try a simpler word (rain, storm, snow, sun)")
+            for _s, e in scored[:30]:
+                self._add_entry(e)
+        idx = self._first_selectable()
+        if idx >= 0:
+            self.results.setCurrentRow(idx)
+
+    # -- interaction -------------------------------------------------------
+    def _move(self, step):
+        n = self.results.count()
+        if not n:
+            return
+        row = self.results.currentRow()
+        for _ in range(n):
+            row = (row + step) % n
+            it = self.results.item(row)
+            if it.flags() & Qt.ItemFlag.ItemIsSelectable:
+                self.results.setCurrentRow(row)
+                return
+
+    def _choose(self, launch):
+        it = self.results.currentItem()
+        if it is None or not (it.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
+        entry = it.data(Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+        self.accept()
+        # Defer so the dialog is fully closed before we drive the main window.
+        QTimer.singleShot(0, lambda: self._on_choose(entry, launch))
+
+    def eventFilter(self, obj, ev):
+        if obj is self.search and ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+                self._move(1 if key == Qt.Key.Key_Down else -1)
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                launch = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                self._choose(launch)
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.reject()
+                return True
+        return super().eventFilter(obj, ev)
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -1416,6 +1951,16 @@ class WeatherLauncherApp(QMainWindow):
         outer = QVBoxLayout(central)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(6)
+
+        # Global product search bar — a click (or Ctrl+K) opens the command
+        # palette that searches every map/plot by plain-English keyword. Sits
+        # above the tabs so it's the first thing a newcomer sees; styled to
+        # read as a search field rather than a button (#SearchBar QSS).
+        self._search_bar = QPushButton("\U0001F50D   Search maps, storms, radar…        Ctrl+K")
+        self._search_bar.setObjectName("SearchBar")
+        self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._search_bar.clicked.connect(self._open_palette)
+        outer.addWidget(self._search_bar)
 
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
@@ -1506,6 +2051,17 @@ class WeatherLauncherApp(QMainWindow):
                                    width=140, kind="outline"))
         outer.addLayout(jobs_header)
 
+        # Always-on plain-English helper strip: shows what the currently
+        # selected analysis/forecast product actually maps to, in one sentence,
+        # so the jargon label above it stops being a mystery. Wired to the
+        # *_map_type combos after the tabs are built (see _install_product_helper).
+        self._pe_helper = QLabel(
+            "Tip: press Ctrl+K (or click the search bar up top) to find any "
+            "map by plain-English name — try “hurricane”, “rain”, or “aurora”.")
+        self._pe_helper.setObjectName("HelperStrip")
+        self._pe_helper.setWordWrap(True)
+        outer.addWidget(self._pe_helper)
+
         self._jobs_scroll = QScrollArea()
         self._jobs_scroll.setWidgetResizable(True)
         self._jobs_scroll.setFixedHeight(230)
@@ -1536,6 +2092,15 @@ class WeatherLauncherApp(QMainWindow):
         self.setup_utilities_tab()
         self.setup_settings_tab()
 
+        # --- Navigation modernization wiring (all widgets now exist) ---------
+        self._palette = None            # lazily built CommandPalette
+        self._product_index = self._build_product_index()
+        self._install_product_helper()
+        self._apply_tab_icons()
+        # Ctrl+K opens the global product search from anywhere in the window.
+        self._palette_sc = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._palette_sc.activated.connect(self._open_palette)
+
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
     # ----------------------------------------------------------------------
@@ -1559,6 +2124,16 @@ class WeatherLauncherApp(QMainWindow):
         dbl = QHBoxLayout(deck_bar)
         dbl.setContentsMargins(6, 3, 6, 3)
         dbl.setSpacing(6)
+        # Always-available clickable basemap: drops a locator into the deck so
+        # you can pick a point (briefing / meteogram / plume / gauge / watch)
+        # WITHOUT having to render a product first just to get a map to click.
+        self.deck_locator_btn = _btn("📍 Pick a point ▾", self._pick_locator_region,
+                                     width=146, kind="outline")
+        self.deck_locator_btn.setToolTip(
+            "Open a clickable basemap (CONUS or World), then click anywhere on it "
+            "to run a point product there (weather briefing, meteogram, GEFS "
+            "plume, river gauge, or watch a location) — no need to make a product "
+            "first")
         self.deck_prev_btn = _btn("‹", self._result_prev, width=34)
         self.deck_prev_btn.setToolTip("Previous result (older)")
         self.deck_counter = QLabel("0 / 0")
@@ -1588,6 +2163,8 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_clear_btn = _btn("Clear all", self._result_clear,
                                    width=80, kind="outline")
         self.deck_clear_btn.setToolTip("Drop every result slide")
+        dbl.addWidget(self.deck_locator_btn)
+        dbl.addSpacing(10)
         dbl.addWidget(self.deck_prev_btn)
         dbl.addWidget(self.deck_counter)
         dbl.addWidget(self.deck_next_btn)
@@ -1914,6 +2491,63 @@ class WeatherLauncherApp(QMainWindow):
         elif chosen == a_copy:
             QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
 
+    def _pick_locator_region(self):
+        """Dropdown for the 'Pick a point' button: CONUS or World. Briefing and
+        river-gauge are US-only (NWS); meteogram and GEFS plume are global, so
+        World is there for picking points overseas."""
+        m = QMenu(self)
+        a_conus = m.addAction("\U0001F1FA\U0001F1F8  CONUS — U.S. (all point products)")
+        a_world = m.addAction("\U0001F30D  World — global (meteogram · GEFS plume)")
+        chosen = m.exec(QCursor.pos())
+        if chosen == a_conus:
+            self._show_locator_map("conus")
+        elif chosen == a_world:
+            self._show_locator_map("world")
+
+    def _show_locator_map(self, region="conus"):
+        """Drop a clickable locator basemap onto the result deck so a point can
+        be picked (briefing / meteogram / plume / gauge / watch) WITHOUT having
+        to render a product first. The basemap is cached per region (in-tree
+        across runs and on self for this session), so it's instant after the
+        first build."""
+        cache = getattr(self, "_locator_png", None)
+        if cache is None:
+            cache = self._locator_png = {}
+        png = cache.get(region)
+        if not (png and os.path.exists(png) and os.path.exists(png + ".geo.json")):
+            script = SCRIPT_FILES.get("locator")
+            if not (script and os.path.exists(script)):
+                self._error(f"Locator script not found: {script}")
+                return
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                import subprocess
+                res = subprocess.run([sys.executable, script, region],
+                                     capture_output=True, text=True, timeout=180)
+            except Exception as e:                            # noqa: BLE001
+                QApplication.restoreOverrideCursor()
+                self._error(f"Couldn't build the locator map: {e}")
+                return
+            QApplication.restoreOverrideCursor()
+            if res.returncode != 0:
+                self._error("Couldn't build the locator map:\n"
+                            + (res.stderr or res.stdout or "unknown error")[-600:])
+                return
+            saved = [ln for ln in res.stdout.splitlines() if "Saved:" in ln]
+            png = saved[-1].split("Saved:", 1)[1].strip() if saved else None
+            if not (png and os.path.exists(png)):
+                self._error("Locator map render produced no file.")
+                return
+            cache[region] = png
+        # Show it now and land on it so the user can click straight away.
+        label = {"conus": "CONUS", "world": "World"}.get(region, region)
+        self._push_result({"kind": "image", "path": png,
+                           "title": f"Point Locator ({label}) — click anywhere "
+                                    "to pick a point"})
+        self._result_idx = len(self._results) - 1
+        self._render_current(flash=False)
+        self._goto_tab("Preview")
+
     def _render_text(self, desc):
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.preview_label.setWordWrap(True)
@@ -2005,6 +2639,248 @@ class WeatherLauncherApp(QMainWindow):
             bar.setTabTextColor(idx, cyan if n % 2 == 0 else base)
             QTimer.singleShot(350, lambda: _tick(n - 1))
         _tick(pulses)
+
+    # ----------------------------------------------------------------------
+    # Global product search (Ctrl+K command palette) + navigation helpers
+    # ----------------------------------------------------------------------
+    def _goto_tab(self, name):
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) == name:
+                self.tabs.setCurrentIndex(i)
+                return
+
+    def _ensure_visible(self, w):
+        """Scroll the enclosing QScrollArea so `w` is on screen."""
+        p = w.parent() if w is not None else None
+        while p is not None:
+            if isinstance(p, QScrollArea):
+                try:
+                    p.ensureWidgetVisible(w, 60, 120)
+                except Exception:
+                    pass
+                return
+            p = p.parent()
+
+    def _flash_widget(self, w, pulses=6):
+        """Pulse a cyan border on a widget to draw the eye to it after a
+        search reveal. Restores the widget's original stylesheet on the last
+        tick (product combos have none, so this reverts to the global QSS)."""
+        if w is None:
+            return
+        saved = w.styleSheet()
+        hi = f"border:2px solid {C('cyan_bright')}; border-radius:6px;"
+
+        def _tick(n):
+            if n <= 0:
+                w.setStyleSheet(saved)
+                return
+            w.setStyleSheet(hi if n % 2 == 0 else saved)
+            QTimer.singleShot(280, lambda: _tick(n - 1))
+        _tick(pulses)
+
+    def _mk_region_reveal(self, gcb, pcb, cat, label, handler):
+        """Reveal closure for a two-stage-picker product: go to Regional Maps,
+        arm the category (repopulates products) then the product, flash it, and
+        optionally launch. Handlers read the combo we just set, so nothing in
+        their signatures changes."""
+        def _rev(launch=False):
+            self._goto_tab("Regional Maps")
+            gcb.setCurrentText(cat)
+            pcb.setCurrentText(label)
+            self._ensure_visible(pcb)
+            self._flash_widget(pcb)
+            if launch:
+                handler()
+        return _rev
+
+    def _mk_fcst_reveal(self, cat, label):
+        def _rev(launch=False):
+            self._goto_tab("Regional Maps")
+            self.fcst_map_group.setCurrentText(cat)
+            self.fcst_map_type.setCurrentText(label)
+            self._ensure_visible(self.fcst_map_type)
+            self._flash_widget(self.fcst_map_type)
+            if launch:
+                self.on_run_fcst()
+        return _rev
+
+    def _mk_simple_reveal(self, tab, anchor=None, run=None):
+        """Reveal closure for a fixed-location product (state maps, specialty
+        plots, utilities): go to its tab, flash its anchor control, and — on a
+        Run-Now (Ctrl+Enter) — call its handler."""
+        def _rev(launch=False):
+            self._goto_tab(tab)
+            if anchor is not None:
+                self._ensure_visible(anchor)
+                self._flash_widget(anchor)
+            if launch and run is not None:
+                run()
+        return _rev
+
+    def _mk_entry(self, title, sub, tab, reveal, plain=None, extra_kw=()):
+        gloss = plain if plain is not None else PLAIN_ENGLISH.get(title, "")
+        kw = _tokenize(title) | _tokenize(gloss) | _tokenize(sub)
+        kw |= _tokenize(" ".join(PRODUCT_SYNONYMS.get(title, [])))
+        for k in extra_kw:
+            kw |= _tokenize(k)
+        return {"title": title, "sub": sub, "tab": tab, "plain": gloss,
+                "kw": kw, "reveal": reveal}
+
+    def _build_product_index(self):
+        """Flat, searchable catalog of every product the palette can reach.
+
+        Hybrid by design: the region/forecast entries are generated live from
+        the actual picker catalogs (so they can never drift from the menus),
+        while the state/specialty/utility entries come from a static table of
+        (title, anchor-widget, handler). Missing widgets/handlers degrade to a
+        navigate-only reveal rather than crashing."""
+        idx = []
+
+        # (1) Region analysis — CONUS carries the superset catalog; arming its
+        # row covers essentially every analysis product a newcomer searches.
+        if getattr(self, "_analysis_groups", None) is not None:
+            gcb, pcb = self.conus_map_group, self.conus_map_type
+            for cat, labels in self._analysis_groups("CONUS").items():
+                for label in labels:
+                    idx.append(self._mk_entry(
+                        label, f"Regional Maps › Analysis (now) › {cat}",
+                        "Regional Maps",
+                        self._mk_region_reveal(gcb, pcb, cat, label,
+                                               self.on_run_conus),
+                        extra_kw=("analysis", "current", "now", "map", "us", "conus")))
+
+        # (2) Forecast — future-hour products (rain totals, clouds, MSLP, …).
+        if getattr(self, "_fcst_groups", None) is not None:
+            for cat, labels in self._fcst_groups("CONUS").items():
+                for label in labels:
+                    idx.append(self._mk_entry(
+                        label, f"Regional Maps › Forecast (future) › {cat}",
+                        "Regional Maps", self._mk_fcst_reveal(cat, label),
+                        extra_kw=("forecast", "future", "model", "gfs", "tomorrow")))
+
+        # (3) Static table: (title, tab, anchor-attr, handler-attr). A handler
+        # of None (or a missing attr) makes the entry reveal-only.
+        def _run_state_spc():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_spc(code)
+
+        def _run_state_wwa():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_wwa(code)
+
+        STATIC = [
+            # State Maps
+            ("State Weather Map", "State Maps", "combo_states", "on_generate_state_map"),
+            ("State NDFD Forecast", "State Maps", "combo_ndfd", "on_generate_ndfd_map"),
+            ("State Severe Outlook (SPC)", "State Maps", "combo_states", _run_state_spc),
+            ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
+            # Regional Maps — satellite / radar / lightning
+            ("Radar (Rain & Storms)", "Regional Maps", "radar_product", "on_run_radar"),
+            ("Satellite Imagery", "Regional Maps", "sat_product", "on_run_sat"),
+            ("Lightning (GLM)", "Regional Maps", "glm_switch", None),
+            # Specialty Plots
+            ("Storm Tracker / Hurricanes", "Specialty Plots", "trop_storm_id", "on_run_tropical"),
+            ("Tropical Outlook (7-Day)", "Specialty Plots", "trop_outlook_basin", "on_run_7day_outlook"),
+            ("Tropical Wind Shear", "Specialty Plots", "shear_basin", "on_run_atl_shear"),
+            ("Ocean Temps & Currents (SST)", "Specialty Plots", "sst_basin", "on_run_sst_currents"),
+            ("Hurricane Diagnostics", "Specialty Plots", "tcdiag_product", "on_run_tc_diag"),
+            ("Hurricane Hunter Recon", "Specialty Plots", "recon_product", "on_run_recon"),
+            ("Skew-T Sounding", "Specialty Plots", "skewt_icao", "on_run_skewt"),
+            ("Cross-Section", "Specialty Plots", "cross_model", "on_run_cross_section"),
+            ("Wind Rose", "Specialty Plots", "windrose_icao", "on_run_windrose"),
+            ("Meteogram (Observations)", "Specialty Plots", "meteogram_icao", "on_run_meteogram"),
+            ("Meteogram (Forecast)", "Specialty Plots", "fcst_meteo_loc", "on_run_fcst_meteogram"),
+            ("Ensemble Plume (GEFS)", "Specialty Plots", "gefs_plume_loc", "on_run_gefs_plume"),
+            ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
+            ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
+            ("Anomaly Maps", "Specialty Plots", "anomaly_product", "on_run_anomaly"),
+            ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
+            ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
+            ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
+            ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
+            ("Sun / Day-Night World Map", "Specialty Plots", "astro_loc", "on_run_sun_map"),
+            ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
+            ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
+            ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
+            ("Polar Chart (Antarctic)", "Specialty Plots", "polar_product", "on_run_antarctica_polar"),
+            ("Polar Chart (Arctic)", "Specialty Plots", "arc_polar_product", "on_run_arctic_polar"),
+            ("Mesoscale (W. Pacific)", "Specialty Plots", "meso_product", "on_run_meso"),
+            ("Ocean Waves (GFS-Wave)", "Specialty Plots", "wave_product", "on_run_gfswave"),
+            # Utilities
+            ("Airport Weather (METAR)", "Utilities", "metar_icao", "on_run_metar"),
+            ("Airport Forecast (TAF)", "Utilities", "taf_icao", "on_run_taf"),
+            ("State Alerts List", "Utilities", None, "on_run_alerts"),
+            ("Point Forecast", "Utilities", None, "on_run_forecast"),
+            ("World Times / Clock", "Utilities", None, "on_run_utc"),
+            ("Unit Converter", "Utilities", None, "on_run_convert"),
+        ]
+        for title, tab, anchor_attr, handler in STATIC:
+            anchor = getattr(self, anchor_attr, None) if anchor_attr else None
+            run = handler if callable(handler) else getattr(self, handler, None) \
+                if handler else None
+            idx.append(self._mk_entry(
+                title, f"{tab} › {'set up & run' if run else 'open'}", tab,
+                self._mk_simple_reveal(tab, anchor, run)))
+        return idx
+
+    def _reveal_entry(self, entry, launch=False):
+        """Palette callback: remember the pick, then reveal/arm (or run) it."""
+        self._push_recent(entry["title"])
+        try:
+            entry["reveal"](launch)
+        except Exception as e:                       # noqa: BLE001
+            self._error(f"Could not open that product:\n{e}")
+
+    def _push_recent(self, title):
+        rp = [t for t in getattr(self, "_recent_products", []) if t != title]
+        rp.insert(0, title)
+        self._recent_products = rp[:8]
+        try:
+            self._update_config(recent_products=self._recent_products)
+        except Exception:
+            pass
+
+    def _open_palette(self):
+        if getattr(self, "_product_index", None) is None:
+            return
+        if self._palette is None:
+            self._palette = CommandPalette(self, self._product_index,
+                                           self._reveal_entry)
+        self._palette.open_fresh()
+        self._palette.adjustSize()
+        pr = self.frameGeometry()
+        pg = self._palette.frameGeometry()
+        x = pr.center().x() - pg.width() // 2
+        y = pr.top() + max(60, pr.height() // 6)
+        self._palette.move(max(0, x), max(0, y))
+        self._palette.exec()
+
+    def _install_product_helper(self):
+        """Wire the always-on plain-English helper strip to every product
+        combo, and seed it with the default CONUS product."""
+        for name in ("conus_map_type", "atl_map_type", "au_map_type",
+                     "wpac_map_type", "eu_map_type", "mideast_map_type",
+                     "ant_map_type", "arc_map_type", "conus_past_type",
+                     "fcst_map_type"):
+            cb = getattr(self, name, None)
+            if cb is not None:
+                cb.currentTextChanged.connect(self._update_product_helper)
+        cb = getattr(self, "conus_map_type", None)
+        if cb is not None:
+            self._update_product_helper(cb.currentText())
+
+    def _update_product_helper(self, text):
+        if not text:
+            return
+        gloss = PLAIN_ENGLISH.get(text, "")
+        self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
+
+    def _apply_tab_icons(self):
+        self.tabs.setIconSize(QSize(16, 16))
+        for i in range(self.tabs.count()):
+            ch = TAB_GLYPH.get(self.tabs.tabText(i))
+            if ch:
+                self.tabs.setTabIcon(i, _emoji_icon(ch, 18))
 
     # ----------------------------------------------------------------------
     # Jobs dock
@@ -2452,7 +3328,9 @@ class WeatherLauncherApp(QMainWindow):
 
         col0 = QFrame(); col0.setObjectName("Card")
         c0 = QVBoxLayout(col0)
-        c0.addWidget(_bold("States"))
+        c0.addWidget(_section_header(
+            "States", "Full current-conditions weather map for a state "
+            "(radar, temps, winds)."))
         # Only the states updated to the latest version are exposed. The rest
         # (CA, MN, MT, NC, OK, SC, TN, TX, VA, WV) are temporarily removed until
         # they're ported — their maps do not match the current suite.
@@ -2471,7 +3349,9 @@ class WeatherLauncherApp(QMainWindow):
 
         col1 = QFrame(); col1.setObjectName("Card")
         c1 = QVBoxLayout(col1)
-        c1.addWidget(_bold("NDFD Forecasts"))
+        c1.addWidget(_section_header(
+            "NDFD Forecasts", "Official National Weather Service forecast — "
+            "highs, lows and rain chances for a state."))
         self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
                                   "Louisiana (LA)", "Mississippi (MS)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
@@ -2489,7 +3369,9 @@ class WeatherLauncherApp(QMainWindow):
         # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
-        c2.addWidget(_bold("State Specialty"))
+        c2.addWidget(_section_header(
+            "State Specialty", "Severe-storm outlook and active watches / "
+            "warnings for a state."))
         spc_b = _menu_btn("SPC Outlook  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_spc)
         spc_b.setToolTip("Day-1 SPC convective/fire outlook — pick a state (GA, FL, AL, MS, LA)")
@@ -2677,6 +3559,7 @@ class WeatherLauncherApp(QMainWindow):
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
             return groups
+        self._analysis_groups = _analysis_groups   # reused by the search index
 
         def _fcst_groups(region):
             """Grouped forecast catalog. CONUS (forecast_maps.py) adds the
@@ -2709,17 +3592,18 @@ class WeatherLauncherApp(QMainWindow):
         self._FCST_MODEL_MAX = {"GFS": 384, "NAM": 84, "NAM 3km": 60,
                                 "HRRR": 48, "ECMWF": 360}
 
-        def _card(title):
+        def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
             v = QVBoxLayout(card)
             v.setContentsMargins(10, 8, 10, 8)
-            hdr = QLabel(title); hdr.setObjectName("Header")
-            v.addWidget(hdr)
+            v.addWidget(_section_header(title, hint))
             lay.addWidget(card)
             return card, v
 
         # ---- Card 1: Analysis & Regional Maps ----
-        _, av = _card("Analysis & Regional Maps")
+        _, av = _card("Analysis & Regional Maps",
+                      "Current-conditions weather maps for any world region — "
+                      "pick a category, then a product, then Generate.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
@@ -2776,6 +3660,11 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
+        # Capture the style-default cell margins so the Archive row below can
+        # match them horizontally (its cell zeroes margins to stay vertically
+        # tight, which otherwise shifts "Archive" left and its Generate right,
+        # breaking alignment with this CONUS row).
+        _analysis_cm = cell.contentsMargins()
         # AU — Asia-Pacific section, right column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "AU")
@@ -2940,7 +3829,10 @@ class WeatherLauncherApp(QMainWindow):
             "step ignored).")
         pastrow.addWidget(past_gen_b)
         pastcell = QVBoxLayout()
-        pastcell.setContentsMargins(0, 0, 0, 0)
+        # Match the analysis cells' horizontal margins so "Archive" lines up
+        # under "CONUS" and the Archive Generate lines up with the CONUS
+        # Generate; keep top/bottom tight so the row stays attached above.
+        pastcell.setContentsMargins(_analysis_cm.left(), 0, _analysis_cm.right(), 0)
         pastcell.setSpacing(2)
         pastcell.addLayout(pastrow)
         pastcell.addLayout(pastsub)
@@ -3003,7 +3895,9 @@ class WeatherLauncherApp(QMainWindow):
 
         # ---- Card 2: Forecast Models ----
         # Per-region grouped product menus come from _fcst_groups() above.
-        _, fv = _card("Forecast Models")
+        _, fv = _card("Forecast Models",
+                      "Future-hour forecasts from GFS/NAM/HRRR/ECMWF — set the "
+                      "region, model and forecast hour, then Generate.")
         top = _hrow(fv); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
         # Region order mirrors the analysis card's category sections:
@@ -4853,6 +5747,10 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-4-8")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Recently launched products (titles), newest first — powers the
+        # command palette's empty-state "Recent" list. Merge-written on launch.
+        rp = data.get("recent_products", [])
+        self._recent_products = [str(x) for x in rp][:8] if isinstance(rp, list) else []
         if self.eumetsat_key:
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
