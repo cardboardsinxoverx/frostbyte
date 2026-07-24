@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FrostByte — How to Interpret Your Stacked Wind Rose</title>
+<style>
+  :root{
+    --bg:#1b1d21; --panel:#23262c; --ink:#d8dee6; --muted:#93a1b0;
+    --cyan:#35c5d8; --bar:#6f6fce; --line:#3a3f4b; --gold:#e0a526; --warn:#e06c5a;
+  }
+  *{box-sizing:border-box;}
+  body{background:var(--bg); color:var(--ink); margin:0;
+       font-family:"Segoe UI",Helvetica,Arial,sans-serif; line-height:1.55;
+       -webkit-font-smoothing:antialiased;}
+  .wrap{max-width:820px; margin:0 auto; padding:40px 34px 60px;}
+  .header{border:1px solid #3b3f7a; border-radius:12px; padding:22px 26px;
+          text-align:center; margin-bottom:30px; background:rgba(111,111,206,.06);}
+  .header h1{color:var(--cyan); font-size:26px; letter-spacing:2px; margin:0;
+             font-weight:800;}
+  .header .sub{color:var(--muted); font-style:italic; margin-top:8px; font-size:15px;}
+  p{text-align:justify; margin:0 0 14px;}
+  h2{color:var(--cyan); font-size:19px; margin:34px 0 12px; padding-left:12px;
+     border-left:4px solid var(--bar);}
+  h3{color:var(--ink); font-size:15px; margin:20px 0 8px;}
+  ul{margin:0 0 14px; padding-left:22px;}
+  li{margin:6px 0; text-align:justify;}
+  strong{color:#fff;}
+  code{font-family:"Cascadia Code",Consolas,monospace; background:#2a2e35;
+       color:#a9e7f2; padding:1px 5px; border-radius:4px; font-size:13px;}
+  table{width:100%; border-collapse:collapse; margin:12px 0 18px; font-size:14px;}
+  th{color:var(--cyan); text-align:left; padding:8px 10px; border-bottom:2px solid var(--line);}
+  td{padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top;}
+  .callout{border:1px solid #3b3f7a; border-radius:10px; padding:14px 18px;
+           margin:18px 0; background:rgba(53,197,216,.05);}
+  .callout h3{color:var(--gold); margin-top:0;}
+  .sw{display:inline-block; width:15px; height:15px; border-radius:3px;
+      vertical-align:middle; margin-right:8px; border:1px solid rgba(255,255,255,.25);}
+  .foot{margin-top:40px; padding-top:14px; border-top:1px solid var(--line);
+        text-align:center; color:var(--muted); font-size:12px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="header">
+  <h1>FROSTBYTE WEATHER INTELLIGENCE</h1>
+  <div class="sub">Meteorological Reference Guide: How to Interpret Your Stacked Wind Rose Diagram</div>
+</div>
+
+<p>A <strong>Wind Rose</strong> is a specialized polar-coordinate plot designed by meteorologists to
+summarize long-term wind speed and directional distributions at a specific geographic point. By
+analyzing a wind rose, pilots, forecasters, and researchers can rapidly assess prevailing wind
+patterns, crosswind hazards, and seasonal variations.</p>
+
+<h2>1. Circular Orientation (Where the Wind Blows FROM)</h2>
+<p>The most fundamental rule of meteorology to remember when reading a wind rose is that
+<strong>wind direction is always defined by where the wind is coming from</strong>, not where it is
+going.</p>
+<ul>
+  <li>The circular outer edge represents the 360-degree compass. <strong>0&deg; (North)</strong> is
+      positioned strictly at the top, <strong>90&deg; (East)</strong> to the right,
+      <strong>180&deg; (South)</strong> at the bottom, and <strong>270&deg; (West)</strong> to the left.</li>
+  <li>The circle is divided into <strong>16 distinct wedge sectors</strong>, each encompassing a span
+      of 22.5 degrees.</li>
+  <li>The length of a colored wedge sticking out along a specific heading indicates the
+      <strong>total percentage of time</strong> that the wind blew from that direction over the queried
+      historical period. Longer bars mean more frequent winds from that heading.</li>
+</ul>
+
+<h2>2. The Concentric Rings (Frequency Percentages)</h2>
+<p>Radiating outward from the center of the plot are concentric circles marked with percentage lines
+(e.g., 10, 20, 30, 40, 50). These concentric gridlines act as a scale for radial length:</p>
+<ul>
+  <li>If a wedge sector extends out exactly to the <strong>20</strong> line, it means that for
+      <strong>20% of all recorded hours</strong> in your dataset, the wind was coming from that specific
+      compass direction.</li>
+  <li>In the FrostByte dark-theme layout, these concentric circles are rendered as
+      <strong>purple dotted lines (<code>#3932A0</code>) outlined in white</strong> to ensure sharp
+      legibility against the dark background.</li>
+</ul>
+
+<h2>3. The Color Blocks (Wind Speed Stacking in Knots)</h2>
+<p>Each wedge is not a single solid color; it is broken up into a <strong>stacked histogram</strong> of
+colored bands. Each color corresponds to a specific wind-speed bracket measured in
+<strong>knots (kt)</strong>. The thickness of an individual color block inside a wedge shows the
+frequency of that specific speed range.</p>
+
+<div class="callout">
+  <h3>Bins are dynamic, not fixed</h3>
+  <p>FrostByte does <strong>not</strong> use a fixed table capped at "28+ knots". The scale is built by
+  <code>build_speed_scale()</code>, which lays down <strong>3-knot bins</strong> (the default
+  <code>--bin-width</code>, adjustable) starting at 1&nbsp;kt and <strong>extends them upward to the
+  actual peak wind</strong> observed in the queried window. Calm, light-wind sites show only a few
+  low-speed colors; a station that gusted to 45&nbsp;kt grows extra bins and colors to reach that
+  peak. The plot prints the peak speed and the number of bins it generated, so the legend always
+  matches the data in front of you rather than a generic ceiling.</p>
+</div>
+
+<p>The base color ladder (used for the lower nine bins; stronger peaks append additional colors above
+it) runs cool-to-hot as the wind strengthens:</p>
+<table>
+  <tr><th>Color</th><th>Wind-Speed Bin</th><th>Color</th><th>Wind-Speed Bin</th></tr>
+  <tr>
+    <td><span class="sw" style="background:#41A344"></span>Green</td><td>1&ndash;3 knots</td>
+    <td><span class="sw" style="background:#FF4D4D"></span>Red</td><td>16&ndash;18 knots</td>
+  </tr>
+  <tr>
+    <td><span class="sw" style="background:#B5ECA6"></span>Light green</td><td>4&ndash;6 knots</td>
+    <td><span class="sw" style="background:#A34A4A"></span>Dark red</td><td>19&ndash;21 knots</td>
+  </tr>
+  <tr>
+    <td><span class="sw" style="background:#D0F2A9"></span>Pale green</td><td>7&ndash;9 knots</td>
+    <td><span class="sw" style="background:#B57474"></span>Rose</td><td>22&ndash;24 knots</td>
+  </tr>
+  <tr>
+    <td><span class="sw" style="background:#FDFB5E"></span>Yellow</td><td>10&ndash;12 knots</td>
+    <td><span class="sw" style="background:#9A429A"></span>Purple</td><td>25&ndash;27 knots</td>
+  </tr>
+  <tr>
+    <td><span class="sw" style="background:#FFB443"></span>Orange</td><td>13&ndash;15 knots</td>
+    <td><span class="sw" style="background:linear-gradient(90deg,#6f4bb0,#3a3f4b)"></span>Added colors</td>
+    <td>28 knots and up (only when winds reach it)</td>
+  </tr>
+</table>
+
+<h2>4. Special Handling of Calm Winds</h2>
+<p>Automated ASOS systems register calm air as 0 knots with a 0-degree direction header. In standard
+plots, dumping those into the 0&deg; bin creates an enormous, misleading spike pointing straight
+North.</p>
+<div class="callout">
+  <h3>How FrostByte Handles Calm Records</h3>
+  <p>To preserve accurate scales, the FrostByte script completely strips out calm records
+  (<strong>&lt;&nbsp;1 knot</strong>) before drawing the directional bars. Instead, the total
+  percentage of calm time is isolated and printed cleanly in a standalone callout box centered at the
+  bottom of the plot:</p>
+  <p><code>Calm Winds (&lt; 1 kt): X.X%</code>. This tells you how often the site experienced completely
+  still air without distorting the directional bars.</p>
+</div>
+
+<h2>5. Quick-Interpretation Strategy</h2>
+<ul>
+  <li><strong>Find the Prevailing Direction:</strong> Scan the plot for the longest overall wedge. That
+      heading is your prevailing wind path.</li>
+  <li><strong>Analyze the Speed Distribution:</strong> Look at the color makeup of that prevailing
+      wedge. If it is mostly green and yellow, the winds are frequent but gentle. If red, purple, or the
+      higher-speed colors appear prominently, that heading regularly delivers high-velocity, stormy
+      winds.</li>
+  <li><strong>Check the peak-bin label:</strong> because the scale is dynamic, always glance at the top
+      bin in the legend &mdash; it tells you the strongest wind in the window, not a fixed 28+ catch-all.</li>
+</ul>
+
+<div class="foot">FrostByte Automated Weather Products &middot; Verification Terminal Reference</div>
+
+</div>
+</body>
+</html>

@@ -1320,15 +1320,12 @@ class PreviewLabel(QLabel):
 
 
 # ============================================================================
-# NtMicroGuideDialog — the "how do I read this?" popup for the Nighttime
-# Microphysics RGB. Shows the pre-rendered guide pages (built by
+# GuideDialog — the shared "how do I read this?" popup for the satellite RGB
+# products. Shows the pre-rendered guide pages (built by make_rgb_guides.py /
 # make_ntmicro_guide.py into GUIDES/) in a scroll view, with an Open-PDF button
-# for the print/share copy.
+# for the print/share copy. Buttons for every guide live on the Guides tab.
 # ============================================================================
 GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
-NTMICRO_GUIDE_PDF = os.path.join(GUIDES_DIR, "ntmicro_guide.pdf")
-NTMICRO_GUIDE_PAGES = [os.path.join(GUIDES_DIR, f"ntmicro_guide_p{n}.png")
-                       for n in range(1, 5)]
 
 # Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
 # _open_theory). Built with Tectonic from docs/userguide and docs/theory.
@@ -1337,20 +1334,68 @@ USER_GUIDE_PDF = os.path.join(DOCS_DIR, "userguide", "frostbyte_userguide.pdf")
 THEORY_PDF = os.path.join(DOCS_DIR, "theory", "frostbyte_theory.pdf")
 
 
-class NtMicroGuideDialog(QDialog):
+def _guide_pages(base):
+    """The four pre-rendered PNG pages for a reading guide (in GUIDES/)."""
+    return [os.path.join(GUIDES_DIR, f"{base}_guide_p{n}.png") for n in range(1, 5)]
+
+
+def _guide_pdf(base):
+    """Print/share PDF for a reading guide. Prefer the copy the user keeps in
+    docs/userguide/; fall back to the make_rgb_guides.py build outputs."""
+    candidates = [
+        os.path.join(DOCS_DIR, "userguide", f"{base}_guide.pdf"),
+        os.path.join(GUIDES_DIR, f"{base}_guide.pdf"),
+        os.path.join(GUIDES_DIR, "RGB sat guides", f"{base}_guide.pdf"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0]
+
+
+# Illustrated reading guides shown on the Guides tab, in the product-menu order
+# (matches the RGB codes 201/202/203/205/206/207). Each entry is
+# (base filename, button + window title, one-line tooltip). The `base` drives
+# both the GUIDES/<base>_guide_p*.png pages and docs/userguide/<base>_guide.pdf.
+RGB_GUIDES = [
+    ("daycloudphase", "Day Cloud Phase RGB",
+     "How to read the Day Cloud Phase RGB — cloud-top phase and height at a glance."),
+    ("ntmicro", "Nighttime Microphysics RGB",
+     "How to read the Nighttime Microphysics RGB — fog, low cloud, convection, "
+     "and the gotchas."),
+    ("fire", "Fire RGB (Day Land Cloud Fire)",
+     "How to read the Fire RGB — active-fire hotspots, smoke, and burn scars."),
+    ("sandwich", "Sandwich (Vis + IR)",
+     "How to read the Sandwich product — visible texture blended with the IR "
+     "cold-cloud tint for storm structure."),
+    ("airmass", "Airmass RGB",
+     "How to read the Airmass RGB — jet streaks, dry stratospheric intrusions, "
+     "and potential vorticity."),
+    ("dust", "Dust RGB (SAL — day & night)",
+     "How to read the Dust RGB — the Saharan Air Layer and blowing dust, day and night."),
+    ("dayconvection", "Day Convection RGB",
+     "How to read the Day Convection RGB — updraft strength, glaciation, and "
+     "severe-storm cues."),
+]
+
+
+class GuideDialog(QDialog):
+    """Illustrated reading-guide popup, shared by every RGB product. Non-modal so
+    it can sit next to a live loop; one cached instance per guide."""
     PAGE_W = 1120           # display width of each page image
 
-    def __init__(self, parent=None):
+    def __init__(self, title, pages, pdf_path, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Nighttime Microphysics RGB — how to read it")
+        self._pdf_path = pdf_path
+        self.setWindowTitle(f"{title} — how to read it")
         self.resize(self.PAGE_W + 60, 860)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         head = QHBoxLayout()
-        title = QLabel("Nighttime Microphysics RGB — reading guide")
-        title.setStyleSheet(f"color:{C('cyan')}; font-weight:bold; font-size:14px;")
-        head.addWidget(title)
+        heading = QLabel(f"{title} — reading guide")
+        heading.setStyleSheet(f"color:{C('cyan')}; font-weight:bold; font-size:14px;")
+        head.addWidget(heading)
         head.addStretch(1)
         head.addWidget(_btn("Open PDF", self._open_pdf, width=100, kind="outline"))
         lay.addLayout(head)
@@ -1362,7 +1407,7 @@ class NtMicroGuideDialog(QDialog):
         il = QVBoxLayout(inner)
         il.setContentsMargins(6, 6, 6, 6)
         il.setSpacing(10)
-        for p in NTMICRO_GUIDE_PAGES:
+        for p in pages:
             pix = QPixmap(p)
             if pix.isNull():
                 continue
@@ -1378,11 +1423,11 @@ class NtMicroGuideDialog(QDialog):
     def _open_pdf(self):
         try:
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", NTMICRO_GUIDE_PDF])
+                subprocess.run(["open", self._pdf_path])
             elif os.name == "nt":
-                os.startfile(NTMICRO_GUIDE_PDF)  # type: ignore[attr-defined]
+                os.startfile(self._pdf_path)  # type: ignore[attr-defined]
             else:
-                subprocess.run(["xdg-open", NTMICRO_GUIDE_PDF])
+                subprocess.run(["xdg-open", self._pdf_path])
         except Exception:
             pass
 
@@ -1985,7 +2030,7 @@ class WeatherLauncherApp(QMainWindow):
         # measures the live pane and it wants to fill every pixel.
         self._tab_pages = {}
         for name in ("State Maps", "Regional Maps", "Specialty Plots",
-                     "Preview", "Utilities", "Settings"):
+                     "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
@@ -2096,6 +2141,7 @@ class WeatherLauncherApp(QMainWindow):
         self.setup_regional_maps_tab()
         self.setup_specialty_plots_tab()
         self.setup_utilities_tab()
+        self.setup_guides_tab()
         self.setup_settings_tab()
 
         # --- Navigation modernization wiring (all widgets now exist) ---------
@@ -2220,49 +2266,31 @@ class WeatherLauncherApp(QMainWindow):
         fl.addWidget(self.anim_controls)
         self.anim_controls.setVisible(False)
 
-        # Floating product-guide button, pinned to the frame's top-right corner
-        # (repositioned in eventFilter whenever the frame resizes).
-        self._ntm_guide_btn = _btn("🌙 NT-Micro guide", self._show_ntmicro_guide,
-                                   width=150, kind="outline")
-        self._ntm_guide_btn.setParent(frame)
-        self._ntm_guide_btn.adjustSize()   # no layout manages it (floating child)
-        self._ntm_guide_btn.setToolTip(
-            "How to read the Nighttime Microphysics RGB — colors, convection, "
-            "fog, and the gotchas (opens the illustrated guide).")
-        self._ntm_guide_dlg = None
-        frame.installEventFilter(self)
-
+        # (The product reading guides used to float here on the preview frame;
+        # they now have their own buttons on the Guides tab — see setup_guides_tab.)
         lay.addWidget(frame, 1)
         self._update_deck_nav()
 
-    def eventFilter(self, obj, ev):
-        # Keep the floating guide button pinned to the preview frame's corner.
-        if (obj is getattr(self, "preview_area", None)
-                and ev.type() == QEvent.Type.Resize):
-            btn = self._ntm_guide_btn
-            # Pin just under the deck nav bar so the two don't overlap.
-            by = 10
-            db = getattr(self, "_deck_bar", None)
-            if db is not None and db.height() > 0:
-                by = db.geometry().bottom() + 6
-            btn.move(obj.width() - btn.width() - 14, by)
-            btn.raise_()
-        return super().eventFilter(obj, ev)
-
-    def _show_ntmicro_guide(self):
-        """Pop the illustrated NT-Micro reading guide (built by
-        make_ntmicro_guide.py). Non-modal so it can sit next to the loop."""
-        if not any(os.path.exists(p) for p in NTMICRO_GUIDE_PAGES):
+    def _show_guide(self, base, title):
+        """Pop an illustrated RGB reading guide (pages built by make_rgb_guides.py /
+        make_ntmicro_guide.py into GUIDES/). Non-modal so it can sit next to a live
+        loop; one cached dialog per guide."""
+        pages = _guide_pages(base)
+        if not any(os.path.exists(p) for p in pages):
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
-                       "    python make_ntmicro_guide.py\n\n"
+                       "    python make_rgb_guides.py\n\n"
                        f"They land in {GUIDES_DIR}.")
             return
-        if self._ntm_guide_dlg is None:
-            self._ntm_guide_dlg = NtMicroGuideDialog(self)
-        self._ntm_guide_dlg.show()
-        self._ntm_guide_dlg.raise_()
-        self._ntm_guide_dlg.activateWindow()
+        dlgs = getattr(self, "_guide_dlgs", None)
+        if dlgs is None:
+            dlgs = self._guide_dlgs = {}
+        dlg = dlgs.get(base)
+        if dlg is None:
+            dlg = dlgs[base] = GuideDialog(title, pages, _guide_pdf(base), self)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _preview_avail(self):
         """Usable (w, h) inside the preview frame; falls back to the window size
@@ -5891,6 +5919,49 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self.eum_status_label.setText("EUMETSAT: no key — SEVIRI (Europe/Africa/Mid-East) gated")
             self.eum_status_label.setStyleSheet(f"color:{C('warning')};")
+
+    def setup_guides_tab(self):
+        """The Guides tab collects the illustrated 'how do I read this?' reference
+        guides for the satellite RGB products. Each button pops a scrollable page
+        view with an Open-PDF button; the guides themselves are built by
+        make_rgb_guides.py. (The User Guide and Theory & Math PDFs keep their own
+        buttons on the Jobs bar, per Evan's request.)"""
+        page = self._tab_pages["Guides"]
+        lay = page.layout()
+
+        card = QFrame(); card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(10, 8, 10, 8)
+        v.addWidget(_section_header(
+            "Satellite RGB Reading Guides",
+            "Illustrated, source-faithful guides to reading each multispectral "
+            "RGB — the recipe, what every color means, and the common gotchas. "
+            "Each opens an in-app page view with an Open-PDF button for the "
+            "print/share copy."))
+
+        grid_w = QWidget()
+        grid = QGridLayout(grid_w)
+        grid.setContentsMargins(0, 6, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        v.addWidget(grid_w)
+
+        # A scannable emoji per guide (falls back to a book for anything new).
+        emoji = {"daycloudphase": "☁", "ntmicro": "🌙", "fire": "🔥",
+                 "sandwich": "🥪", "airmass": "🌀", "dust": "🏜",
+                 "dayconvection": "⛈"}
+        for i, (base, title, tip) in enumerate(RGB_GUIDES):
+            b = _btn(f"{emoji.get(base, '📖')}  {title}",
+                     lambda _=False, base=base, title=title: self._show_guide(base, title),
+                     kind="outline")
+            b.setToolTip(tip)
+            b.setMinimumHeight(38)
+            grid.addWidget(b, i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
 
     def setup_settings_tab(self):
         page = self._tab_pages["Settings"]
