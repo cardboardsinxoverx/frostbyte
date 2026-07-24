@@ -349,9 +349,72 @@ def t6_tc_suppress():
           d_on > 600.0, f"closest approach {d_on:.0f} km")
 
 
+# --------------------------------------------------------------------
+# T7: shortwave length — the longwave high-pass must keep a continental
+# trough's axis to its SHORTWAVE core, not trace it end to end.
+# --------------------------------------------------------------------
+def _arc_km(P):
+    if len(P) < 2:
+        return 0.0
+    cl = np.cos(np.deg2rad(0.5 * (P[1:, 1] + P[:-1, 1])))
+    dxk = (P[1:, 0] - P[:-1, 0]) * 111.32 * cl
+    dyk = (P[1:, 1] - P[:-1, 1]) * 111.32
+    return float(np.sum(np.hypot(dxk, dyk)))
+
+
+def _longest_near(axes_pts, lon0, tol=8.0):
+    best = 0.0
+    for P in axes_pts:
+        if abs(np.median(P[:, 0]) - lon0) < tol:
+            best = max(best, _arc_km(P))
+    return best
+
+
+def t7_shortwave_length():
+    print("\nT7: shortwave length (broad longwave trough + embedded shortwave)")
+    lon = np.arange(-112.0, -52.9, 0.25)
+    lat = np.arange(22.0, 52.01, 0.25)
+    lon2, lat2 = np.meshgrid(lon, lat)
+    # A BROAD continental longwave trough at lon -83, uniform over the whole
+    # latitude range (this is what the raw engine traces end to end), plus a
+    # SHARP shortwave dig embedded in its base near lat 42. Isotropic high-pass
+    # removes the broad trough (wide in the cross-axis direction) and keeps the
+    # sharp shortwave — the drawn axis collapses onto the shortwave.
+    z = 5850.0 - 9.0 * (lat2 - 38.0)
+    z = z - 120.0 * np.exp(-((lon2 + 83.0) / 15.0) ** 2)          # broad longwave
+    z = z - 70.0 * np.exp(-((lon2 + 83.0) / 4.0) ** 2) \
+        * np.exp(-((lat2 - 42.0) / 6.0) ** 2)                     # sharp shortwave
+    # OFF: raw synoptic axes (no longwave removal)
+    fig, ax = sector_axes(extent=[-112, -53, 22, 52])
+    (_, _), T_off, _ = run_engine(ax, lon2, lat2, z, longwave_km=None)
+    plt.close(fig)
+    # ON: shortwave high-pass (engine default)
+    fig, ax = sector_axes(extent=[-112, -53, 22, 52])
+    (_, _), T_on, _ = run_engine(ax, lon2, lat2, z)
+    plt.close(fig)
+    len_off = _longest_near(T_off, -83.0)
+    len_on = _longest_near(T_on, -83.0)
+    # center latitude of the on-domain trough (should collapse toward 42N)
+    clat = np.nan
+    for P in T_on:
+        if abs(np.median(P[:, 0]) + 83.0) < 8.0:
+            clat = float(np.median(P[:, 1]))
+            break
+    check("raw engine traces the whole continental trough (>2200 km)",
+          len_off > 2200.0, f"raw length {len_off:.0f} km")
+    check("high-pass keeps a shortwave trough", len_on > 400.0,
+          f"length {len_on:.0f} km")
+    check("high-pass shortens the trough to <60% of raw",
+          len_on < 0.6 * len_off, f"{len_on:.0f} vs {len_off:.0f} km")
+    check("shortwave collapses onto the dig (lat 42 ± 8)",
+          np.isfinite(clat) and abs(clat - 42.0) < 8.0, f"center {clat:.0f}N")
+    plt.close('all')
+
+
 TESTS = {'t1': t1_nh_wavetrain, 't2': t2_sh_wavetrain,
          't3': t3_polar_wave3, 't4': t4_cutoff_anchor,
-         't5': t5_kwargs_compat, 't6': t6_tc_suppress}
+         't5': t5_kwargs_compat, 't6': t6_tc_suppress,
+         't7': t7_shortwave_length}
 
 if __name__ == '__main__':
     names = [a for a in sys.argv[1:] if a in TESTS] or list(TESTS)

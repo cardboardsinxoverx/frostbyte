@@ -3219,6 +3219,12 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         # generous on purpose: broad planetary ridges turn gently
                         # (radius > 1500 km) yet carry the deepest axes on the map;
                         # the flank-depth gate below does the significance filtering.
+                        longwave_km=1500.0,          # regional high-pass scale: the
+                        # product is SHORTWAVE troughs/ridges, so on a bounded
+                        # (non-wrapping) domain the longwave background (structure
+                        # broader than ~this) is removed before curvature detection
+                        # — otherwise one axis traces the whole continental trough
+                        # end to end. None/0 disables it (raw synoptic axes).
                         trace_step_km=25.0,
                         min_len_km=500.0,
                         min_area_km2=150000.0,
@@ -3489,6 +3495,28 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
         ww = gaussian_filter(w_val, sigma=sig)
         with np.errstate(invalid='ignore', divide='ignore'):
             z_s = np.where(ww > 0.02, zw / np.maximum(ww, 1e-9), np.nan)
+        # HIGH-PASS the detection field on bounded (non-wrapping) domains:
+        # subtract the LONGWAVE background (z heavily smoothed at ~longwave_km)
+        # so only SHORTWAVE perturbations carry curvature. Without it the trace
+        # follows a continental longwave trough from Canada to the Gulf as ONE
+        # axis — but the product is shortwave troughs/ridges: the mobile kinks
+        # embedded in the longwave flow, exactly what the residual field keeps.
+        # Wrapped/polar domains already detect on the zonal-mean eddy (their own
+        # longwave removal) and stay long-wave-rich by design, so skip them.
+        # NaN-aware (same G(z·w)/G(w) trick) so the plane's empty corners and
+        # terrain holes don't bleed a phantom background into the residual.
+        detrended = wraps
+        if not wraps and longwave_km:
+            slong = min(longwave_km * mmed / dstep, pny / 2.2, pnx / 2.2)
+            if slong > sig * 1.5:                # background must be broader
+                fin = np.isfinite(z_s)           #   than the synoptic smooth
+                fw = fin.astype(float)
+                bgw = gaussian_filter(np.where(fin, z_s, 0.0), sigma=slong)
+                bww = gaussian_filter(fw, sigma=slong)
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    bg = np.where(bww > 0.02, bgw / np.maximum(bww, 1e-9), 0.0)
+                z_s = np.where(fin, z_s - bg, np.nan)
+                detrended = True
         zx = np.gradient(z_s, dstep, axis=1)
         zy = np.gradient(z_s, dstep, axis=0)
         zxx = np.gradient(zx, dstep, axis=1)
@@ -3837,13 +3865,16 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 # entire synoptic arm attached to an intense little core.
                 thr_end = max(k0, 0.25 * float(np.nanpercentile(kv, 80.0)))
                 keepm = kv >= thr_end
-                if wraps:
-                    # Eddy-amplitude end-trim: κ alone is BLIND to amplitude
-                    # (near-flat contours wiggle tightly, so weak-gradient
-                    # noise κ matches true-spine κ) and a tail can hook 1000+
-                    # km past the wave envelope. Ends must also carry ≥15% of
-                    # the axis's own eddy amplitude — z_s IS the eddy field
-                    # on wrapped domains.
+                if detrended:
+                    # Perturbation-amplitude end-trim: κ alone is BLIND to
+                    # amplitude (near-flat contours wiggle tightly, so weak-
+                    # gradient noise κ matches true-spine κ) and a tail can
+                    # hook 1000+ km past the wave. Ends must also carry ≥15%
+                    # of the axis's own perturbation amplitude — z_s IS the
+                    # perturbation field on a detrended domain (the zonal-mean
+                    # eddy when wrapped, the longwave high-pass residual
+                    # otherwise), so this is what keeps a shortwave axis to
+                    # its own extent instead of the whole longwave trough.
                     ezl = -sgn * np.asarray(I_zs(Pk), float)
                     with np.errstate(invalid='ignore'):
                         ea = float(np.nanmax(ezl)) if np.isfinite(ezl).any() \
