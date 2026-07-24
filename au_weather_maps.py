@@ -782,8 +782,17 @@ def _apply_region_patches(domain_code):
     # SH flip #1: cyclonic-positive vorticity everywhere in the engine.
     wm.compute_vorticity = _cyclonic_vorticity
 
-    # SH flip #2: hemisphere-correct trough/ridge axes (runs on -v).
-    wm.draw_shortwave_axes = draw_shortwave_axes_sh
+    # Shortwave axes: the engine's plane height-curvature spine method is
+    # hemisphere-independent (κ > 0 = trough in BOTH hemispheres — verified
+    # on SH synthetic waves), so the -v flip fork above is retained as
+    # reference only, mideast-style. The compute_vorticity flip #1 above
+    # must STAY: the engine's PVA branch and the tc_suppress gate both need
+    # cyclonic-POSITIVE vorticity. tc_suppress covers Coral Sea / Top End
+    # TCs poleward of the 18S seed floor.
+    import functools
+    wm.draw_shortwave_axes = functools.partial(wm.draw_shortwave_axes,
+                                               min_seed_lat=18.0,
+                                               tc_suppress=True)
 
 
 # ====================================================================

@@ -485,37 +485,27 @@ def _isotherms(ax, proj, lon, lat, field, levels, cmap, norm, fmt='%d°'):
 
 
 def _shortwave_axes(ax, d, level, max_axes=9):
-    """Engine trough/ridge axes on the disc — the height-curvature spine method
-    (κ > 0 = trough in BOTH hemispheres, so no SH flip needed). Called with
-    variable='height' deliberately: the engine's PVA-shading branch contourfs
-    WITHOUT a transform (a rectangular-sector assumption that draws garbage on
-    a projected axes) and gates on NH-signed vorticity — and the polar charts
-    carry their own fills anyway. Axis LINES draw with transform=PlateCarree,
-    which is exactly right here. max_axes raised from the sector 6: a
-    hemispheric disc legitimately holds more waves than a CONUS box.
-    Known seam nit: the ±180 grid edge counts as a 'domain edge', so an axis
-    crossing the dateline is clipped there (stricter edge depth gate applies).
-    Non-fatal by design — an overlay must never cost the chart.
+    """Engine trough/ridge axes on the disc — the plane height-curvature
+    spine method (κ > 0 = trough in BOTH hemispheres, so no SH flip needed).
+    Called with variable='height' deliberately: the engine's PVA-shading
+    branch contourfs WITHOUT a transform (a rectangular-sector assumption
+    that draws garbage on a projected axes) and gates on NH-signed vorticity
+    — and the polar charts carry their own fills anyway. max_axes raised
+    from the sector 6: a hemispheric disc legitimately holds more waves than
+    a CONUS box. Non-fatal by design — an overlay must never cost the chart.
 
-    TWO grid preps are load-bearing:
-      * lat must be ASCENDING — the engine's _trace builds
-        RegularGridInterpolators, which hard-require ascending axes. Raw GFS
-        rows run north→south; the sector engine never hits this because it
-        regrids onto an ascending arange mesh. Unflipped, every trace dies
-        inside the engine's guarded scope → silently zero axes.
-      * rows poleward of 80°N are dropped: cos(lat)→0 blows up the metric
-        derivatives, and no synoptic wave axis lives there anyway."""
+    The v1 grid preps are gone on purpose: the plane engine sorts lat rows
+    itself, detects on the polar-stereographic plane (the pole is a regular
+    interior point, so no 80° row cull), samples the grid cyclically (an
+    axis crosses the dateline freely — the old 'seam nit'), and detects on
+    the EDDY height so the vortex's own closed-contour curvature can't
+    swallow the wave axes. Pass the grid whole."""
     try:
-        lon_a, lat_a = np.asarray(d['lon']), np.asarray(d['lat'])
-        u_a = np.asarray(d['u'], dtype='float64')
-        v_a = np.asarray(d['v'], dtype='float64')
-        h_a = np.asarray(d['hgt'], dtype='float64')
-        if lat_a[0, 0] > lat_a[-1, 0]:
-            lon_a, lat_a, u_a, v_a, h_a = [np.flip(x, axis=0)
-                                           for x in (lon_a, lat_a, u_a, v_a, h_a)]
-        keep = lat_a[:, 0] <= 80.0
-        return wm.draw_shortwave_axes(ax, lon_a[keep], lat_a[keep],
-                                      u_a[keep], v_a[keep], h_a[keep],
+        return wm.draw_shortwave_axes(ax, np.asarray(d['lon']),
+                                      np.asarray(d['lat']),
+                                      np.asarray(d['u'], dtype='float64'),
+                                      np.asarray(d['v'], dtype='float64'),
+                                      np.asarray(d['hgt'], dtype='float64'),
                                       level, 'height', max_axes=max_axes)
     except Exception as e:
         logging.warning(f"shortwave axes skipped: {e}")

@@ -27,8 +27,8 @@ NORTHERN-HEMISPHERE PHYSICS (the base engine's native convention — no flips)
 ----------------------------------------------------------------------------
 Unlike the Antarctic parent, this adapter runs the CONUS engine's physics
 UNTOUCHED: in the NH, cyclones rotate counter-clockwise so cyclonic relative
-vorticity is already POSITIVE, and the engine's ``draw_shortwave_axes`` v = 0
-scan already carries the NH "dv/dx > 0 = trough" rule. So the two Southern-
+vorticity is already POSITIVE, and the engine's ``draw_shortwave_axes``
+height-curvature spine method is hemisphere-independent. So the two Southern-
 Hemisphere wrappers the Antarctic adapter installs (the -ζ vorticity flip and
 the -v trough scan) are simply NOT applied here, and 10 m barbs draw with the
 NH barb convention.
@@ -577,9 +577,9 @@ def _no_op(*args, **kwargs):
 def _apply_region_patches(domain_code):
     """Point the CONUS engine at the chosen Arctic domain and global data
     sources. Unlike the Antarctic parent, NO hemisphere flips are installed:
-    the base engine's vorticity sign and shortwave-axis v=0 scan are already
-    Northern-Hemisphere correct, so ``wm.compute_vorticity`` and
-    ``wm.draw_shortwave_axes`` are left untouched.
+    the base engine's vorticity sign is already Northern-Hemisphere correct
+    and its height-curvature axis method is hemisphere-independent, so
+    ``wm.compute_vorticity`` and ``wm.draw_shortwave_axes`` are left untouched.
 
     NOTE: wm.EXTENT is *mutated in place* rather than reassigned — several
     places read the module global, and ``add_map_glass_tray`` captured the

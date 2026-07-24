@@ -844,8 +844,13 @@ def _apply_region_patches(domain_code):
     # SH flip #1: cyclonic-positive vorticity everywhere in the engine.
     wm.compute_vorticity = _cyclonic_vorticity
 
-    # SH flip #2: hemisphere-correct trough/ridge axes (runs on -v).
-    wm.draw_shortwave_axes = draw_shortwave_axes_sh
+    # Shortwave axes: the base engine's plane height-curvature spine method
+    # is used UNPATCHED — it is hemisphere-independent (κ > 0 = trough in
+    # BOTH hemispheres) and Southern Ocean cutoffs now ANCHOR axes instead
+    # of being suppressed, so the -v fork above is retained as reference
+    # only, mideast-style. The compute_vorticity flip #1 above must STAY
+    # for the engine's PVA branch (antarctica_polar.py runs the same engine
+    # over the full SH disc via its own wrapper).
 
 
 # ====================================================================

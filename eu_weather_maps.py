@@ -769,8 +769,11 @@ def _apply_region_patches():
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_eu_cities
 
-    # Cutoff-aware shortwave axes for the European longwave pattern.
-    wm.draw_shortwave_axes = draw_shortwave_axes_eu
+    # Shortwave axes: the base engine's plane height-curvature spine method
+    # is used UNPATCHED — cutoff lows now ANCHOR axes instead of being
+    # suppressed (the whole rationale of the v=0 fork above, retained as
+    # reference only, mideast-style), and no seed floor is needed with the
+    # domain's 35N south edge.
 
 
 # ====================================================================

@@ -789,9 +789,17 @@ def _apply_region_patches():
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_wpac_cities
 
-    # TC-aware shortwave axes: don't draw trough/ridge symbols through tropical
-    # cyclones/closed lows, and keep them out of the deep tropics (500/700 mb).
-    wm.draw_shortwave_axes = draw_shortwave_axes_wpac
+    # Shortwave axes: the engine's plane height-curvature spine method
+    # supersedes the v=0 port this module carried (draw_shortwave_axes_wpac
+    # above is retained as reference only, mideast-style). The regional
+    # contract — never draw trough/ridge symbols through typhoons, stay out
+    # of the deep tropics — survives as engine knobs: tc_suppress turns a
+    # TC-strength closed low into a 900-km axis exclusion, min_seed_lat
+    # floors seeds at 18N.
+    import functools
+    wm.draw_shortwave_axes = functools.partial(wm.draw_shortwave_axes,
+                                               min_seed_lat=18.0,
+                                               tc_suppress=True)
 
 
 # ====================================================================

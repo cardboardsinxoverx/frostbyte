@@ -3198,6 +3198,12 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     return buoy_obs
 
 
+# Debug sink for the synthetic-axis test harness: when a test binds this to a
+# list, every KEPT axis appends {'kind': 'TROUGH'|'RIDGE', 'pts': [(lon, lat)...]}
+# — placement is assertable, which the (trough_count, ridge_count) return isn't.
+_AXES_DEBUG_SINK = None
+
+
 def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         # --- Physical scales (km / m / m^-1 — no cell units) ---
                         smooth_km=250.0,
@@ -3210,432 +3216,823 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         min_area_km2=150000.0,
                         max_axes=6,
                         min_seed_lat=None,
-                        min_depth_m=None, debug_rejects=False):
-    """Trough & Ridge axes from the HEIGHT FIELD's contour curvature.
+                        min_depth_m=None, debug_rejects=False,
+                        tc_suppress=False,
+                        tc_vort_thresh=8.0,          # x1e-5 s^-1, compute_vorticity units
+                        tc_exclusion_radius_km=900.0):
+    """Trough & Ridge axes from the HEIGHT FIELD's contour curvature, detected
+    on a CONFORMAL STEREOGRAPHIC WORKING PLANE (the polar_vorticity pattern).
 
-    Replaces the v = 0 kinematic method, whose gates (25 m/s jet proximity,
-    westerly-only, flank |v|, 8° closed-low suppression, 4° latitude span)
-    starved detection to near-zero in weak summer flow, displaced ridge axes
-    off their weak-wind apexes toward the jet, and erased the axis through
-    every cutoff low — the most important trough on the map.
+    v1 ran the whole pipeline in lat/lon degree space with cos-lat patches
+    (cos_mid smoothing/dedup/PCA, degree-stepped traces). Fine mid-latitude,
+    catastrophic on the round polar charts: meridian convergence made the
+    smoothing anisotropic (noisy κ), the cos_mid dedup overestimated east-west
+    separation (duplicate parallel axes survived), a trace that lost the κ
+    spine marched down ±∇z — which on a polar disc points ~equatorward
+    everywhere — drawing dead-straight meridional 'spoke' ridges, the ±180
+    column edge clipped any axis touching the dateline, and rows poleward of
+    80° had to be culled outright. v2 resamples z onto a regular km grid in a
+    stereographic plane (centred on the pole for wrapping/polar domains, on
+    the domain centroid otherwise): the pole is a regular interior point, the
+    dateline seam vanishes (cyclic-padded sampling), Euclidean steps replace
+    every cos-lat correction, and a numerically-measured local map-scale m
+    (plane km per earth km, isotropic because the map is conformal) keeps all
+    km-denominated gates earth-true: κ_earth = κ_plane·m, len_earth = Σseg/m.
 
     Method (Schemm/Rüdisühli/Sprenger 2020-style, numpy/scipy only):
       1. Smooth z at ~smooth_km — the synoptic field the drawn contours show.
-      2. Signed isoline curvature  κ = (zxx·zy² − 2·zx·zy·zxy + zyy·zx²)/|∇z|³
-         with metric (cos-lat) derivatives. Sign convention: κ > 0 on height
-         VALLEYS (troughs), κ < 0 on crests (ridges) — hemisphere-independent
-         (zy enters squared; verified numerically on NH, SH, and 40°-tilted
-         synthetic waves), so the AU/NZ adapter needs no sign flip.
+      2. Signed isoline curvature κ = (zxx·zy² − 2·zx·zy·zxy + zyy·zx²)/|∇z|³
+         on the plane. κ > 0 on height VALLEYS (troughs), κ < 0 on crests
+         (ridges) — hemisphere-independent (zy enters squared).
       3. Closed lows/highs found FIRST by flood-fill closure (connected region
-         within half a contour interval of the extremum, not touching the
-         domain edge). They ANCHOR axes — a trace reaching a closed region is
-         extended to its centre, hand-analysis style — instead of suppressing
-         them.
+         within half a contour interval of the extremum, touching neither the
+         plane edge nor missing data). They ANCHOR axes, hand-analysis style.
       4. ndimage.label the trough/ridge curvature blobs; small blobs dropped
-         by cos-lat-weighted area (edge-touching blobs skip the area gate but
-         face a stricter depth gate — sectors legitimately clip waves).
-      5. One axis per blob: seed at the blob's |κ| maximum (guaranteed on the
-         spine) and integrate ±∇z in trace_step_km steps — on an axis the
-         height gradient points ALONG it — re-centring each step on the local
-         κ ridge. Terminate where |κ| falls below kappa0/2, |∇z| dies, the
-         domain ends, or a matching closed centre is reached.
+         by earth-area (edge-touching blobs skip the area gate but face a
+         stricter depth gate — sectors legitimately clip waves).
+      5. One axis per blob: seed at the blob's |κ| maximum and integrate ±∇z
+         in trace_step_km (earth) steps, re-centring each step on the local κ
+         ridge. Terminate where |κ| falls below kappa0/2, |∇z| dies, the data
+         ends, or a matching closed centre is reached.
       6. Gate by physical significance: arc length ≥ min_len_km AND cross-axis
-         flank amplitude (_flank_depth: the WEAKER flank's height rise/drop
-         sampled ±300/±500 km perpendicular to the axis) ≥ 40% of the map's
-         plotted contour interval — anything deep enough to visibly kink the
-         drawn contours gets an axis; anything shallower would be invisible.
+         flank amplitude (weaker flank, sampled ±300/±500 earth-km
+         perpendicular) ≥ 40% of the plotted contour interval.
       7. Dedup overlapping same-kind axes (keep the deeper), cap at max_axes.
 
-    u/v are accepted for call-site compatibility (and PVA shading) but no
-    longer steer placement: axes land on the height trough the viewer sees,
-    not the actual-wind v=0 line. `level` (Pa) sets the plotted contour
-    interval (60 m at 500 hPa, 40 m at 700 hPa) used by the closure and depth
-    gates. min_seed_lat optionally floors seed latitude (monsoon-trough
-    country on regional adapters). Returns (trough_count, ridge_count)."""
-    from scipy.ndimage import label as ndi_label, minimum_filter, maximum_filter
+    tc_suppress (for the TC-basin adapters): a closed low whose smoothed
+    relative vorticity — via the module-global compute_vorticity, so the
+    SH adapters' cyclonic-positive patch is honoured — reaches tc_vort_thresh
+    is a tropical cyclone, not a shortwave: it neither anchors nor seeds axes,
+    κ is zeroed within tc_exclusion_radius_km of its centre, and traced axes
+    are trimmed at that radius. Default off (CONUS/polar behaviour unchanged).
+
+    u/v are accepted for call-site compatibility (PVA shading + the TC gate)
+    but do not steer placement: axes land on the height trough the viewer
+    sees. `level` (Pa) sets the plotted contour interval (60 m at 500 hPa,
+    40 m at 700 hPa) used by the closure and depth gates. min_seed_lat floors
+    seed |latitude| (monsoon-trough country on regional adapters). Lat rows
+    and lon columns may arrive in either order (sorted internally); NaN holes
+    in hgt (e.g. rh700's high-terrain mask) read as missing data the axes
+    stop at. Returns (trough_count, ridge_count)."""
+    from scipy.ndimage import (label as ndi_label, minimum_filter,
+                               maximum_filter, binary_dilation)
     from scipy.interpolate import RegularGridInterpolator
     import matplotlib.lines as mlines
 
     print("\n" + "=" * 50)
-    print(" 🌀 SHORTWAVE AXES (height-curvature spine method)")
+    print(" 🌀 SHORTWAVE AXES (plane height-curvature spine)")
     print("=" * 50)
 
-    # --- PVA shading (vorticity maps only) — shortwave energy (unchanged) ---
+    # --- PVA shading (vorticity maps only) — shortwave energy (unchanged;
+    #     rectangular lat/lon assumption, so polar callers pass 'height') ---
     if variable == 'vorticity':
-        vort = compute_vorticity(u, v, grid_y, grid_x)
-        vort_adv = compute_advection(vort, u, v, grid_y, grid_x) * 1e4
-        pva = np.where((vort_adv > 2) & (vort > 0), vort_adv, np.nan)
-        if np.nanmax(vort_adv) > 2.0:
-            ax.contourf(grid_x, grid_y, pva, levels=[2, 5, 10, 20],
-                        colors=['#FFFF00', '#FFA500', '#FF0000', '#8B0000'],
-                        alpha=0.35, zorder=3.5)
-            print("  ✅ Plotted PVA shading (Shortwave Energy).")
+        try:
+            vort = compute_vorticity(u, v, grid_y, grid_x)
+            vort_adv = compute_advection(vort, u, v, grid_y, grid_x) * 1e4
+            pva = np.where((vort_adv > 2) & (vort > 0), vort_adv, np.nan)
+            if np.nanmax(vort_adv) > 2.0:
+                ax.contourf(grid_x, grid_y, pva, levels=[2, 5, 10, 20],
+                            colors=['#FFFF00', '#FFA500', '#FF0000', '#8B0000'],
+                            alpha=0.35, zorder=3.5)
+                print("  ✅ Plotted PVA shading (Shortwave Energy).")
+        except Exception as _pe:
+            # same never-cost-the-render contract as the detection scope
+            print(f"  ⚠️ PVA shading skipped ({_pe}).")
+
+    KM_PER_DEG = 111.32
+    pc = ccrs.PlateCarree()
 
     def _detect_axes():
         """Whole detection pipeline in a guarded scope: an overlay must
         never cost the map product itself (generate_upper_air_map catches
         escaped exceptions by DROPPING the entire render)."""
-        # --- Grid geometry (dlat/dlon in degrees; may be 0.1 CONUS or 0.05 sector) ---
-        lat_1d = grid_y[:, 0]
-        lon_1d = grid_x[0, :]
-        dlat = abs(lat_1d[1] - lat_1d[0])
-        dlon = abs(lon_1d[1] - lon_1d[0])
-        ny, nx = hgt.shape
-        KM_PER_DEG = 111.32
-        coslat = np.cos(np.deg2rad(np.clip(lat_1d, -85, 85)))
-        cos_mid = float(np.cos(np.deg2rad(np.mean(lat_1d))))
-        cell_km_y = KM_PER_DEG * dlat
-        cell_km_x_mid = KM_PER_DEG * dlon * cos_mid
+        # === 0. Source grid prep: 1-D ascending axes + matching field flips ===
+        lat_src = np.asarray(grid_y, float)[:, 0]
+        lon_src = np.asarray(grid_x, float)[0, :]
+        flip_lat = lat_src[0] > lat_src[-1]
+        flip_lon = lon_src[0] > lon_src[-1]
+        if flip_lat:
+            lat_src = lat_src[::-1]
+        if flip_lon:
+            lon_src = lon_src[::-1]
+        dlat = float(np.mean(np.diff(lat_src)))
+        dlon = float(np.mean(np.diff(lon_src)))
+        lon_span = float(lon_src[-1] - lon_src[0])
+        wraps = lon_span >= 360.0 - 2.5 * dlon
+        # arange(-180, 180+res) carries ±180 twice — same meridian, drop one
+        drop_dup_col = wraps and lon_span >= 360.0 - 0.5 * dlon
+        if drop_dup_col:
+            lon_src = lon_src[:-1]
+
+        def _prep(a):
+            a = np.asarray(a, float)
+            if flip_lat:
+                a = a[::-1, :]
+            if flip_lon:
+                a = a[:, ::-1]
+            if drop_dup_col:
+                a = a[:, :-1]
+            return a
+
+        z_src = _prep(hgt)
+        if wraps:
+            # Hemispheric (polar-cap) domain: detect on the EDDY height,
+            # z' = z − zonal mean. Around a polar vortex every full-field
+            # contour closes cyclonically, so isoline curvature is κ > 0
+            # over the whole interior — the trough mask degenerates into one
+            # annulus, ridges only survive at the disc rim, and rim-riding
+            # fakes score huge flank depth off the radial vortex gradient.
+            # The eddy field is what a hand analyst reads through the vortex:
+            # its valleys/crests ARE the wave axes, and the axis positions
+            # coincide with the full-field contour kinks the viewer sees.
+            # (Manual row mean: nanmean warns on all-NaN rows, which the
+            # antarctic rh700 plateau mask produces at every lon poleward
+            # of ~75S. All-NaN rows subtract 0 and stay NaN.)
+            zfin = np.isfinite(z_src)
+            cnt = zfin.sum(axis=1, keepdims=True)
+            zsum = np.where(zfin, z_src, 0.0).sum(axis=1, keepdims=True)
+            z_src = z_src - np.where(cnt > 0, zsum / np.maximum(cnt, 1), 0.0)
+
+        vort_src = None
+        if tc_suppress:
+            # module-global lookup on purpose: the SH adapters patch
+            # wm.compute_vorticity cyclonic-positive, and the TC gate must
+            # see cyclones as POSITIVE in both hemispheres. A vorticity
+            # failure degrades to gate-off WITH a warning — silently losing
+            # either the gate or (worse) every axis defeats the knob.
+            try:
+                vort_src = _prep(compute_vorticity(np.asarray(u, float),
+                                                   np.asarray(v, float),
+                                                   grid_y, grid_x))
+                if not np.isfinite(vort_src).any():
+                    print("  ⚠️ tc_suppress: vorticity all-NaN — TC gate OFF "
+                          "(axes may cross tropical cyclones).")
+                    vort_src = None
+            except Exception as _tce:
+                print(f"  ⚠️ tc_suppress: vorticity failed ({_tce}) — TC "
+                      f"gate OFF (axes may cross tropical cyclones).")
+                vort_src = None
+
+        # === 1. Conformal working plane ===
+        lat_c = 0.5 * (lat_src[0] + lat_src[-1])
+        lon_c = 0.5 * (lon_src[0] + lon_src[-1])
+        if wraps or float(np.max(np.abs(lat_src))) > 82.0:
+            # polar / dateline-wrapping domain: centre the plane ON the pole
+            work = ccrs.Stereographic(central_latitude=90.0 if lat_c >= 0
+                                      else -90.0, central_longitude=0.0)
+        else:
+            work = ccrs.Stereographic(
+                central_latitude=float(np.clip(lat_c, -89.0, 89.0)),
+                central_longitude=float(lon_c))
+
+        # === 2. Regular plane grid (km) covering the data ===
+        LO, LA = np.meshgrid(lon_src, lat_src)
+        P = work.transform_points(pc, LO, LA)
+        okP = np.isfinite(P[..., 0]) & np.isfinite(P[..., 1])
+        cell_src_km = KM_PER_DEG * dlat
+        xmin = float(np.min(P[..., 0][okP])) / 1000.0
+        xmax = float(np.max(P[..., 0][okP])) / 1000.0
+        ymin = float(np.min(P[..., 1][okP])) / 1000.0
+        ymax = float(np.max(P[..., 1][okP])) / 1000.0
+        span = max(xmax - xmin, ymax - ymin)
+        dstep = max(cell_src_km, span / 640.0)      # cap the plane ~640²
+        xs = np.arange(xmin, xmax + dstep, dstep)
+        ys = np.arange(ymin, ymax + dstep, dstep)
+        GX, GY = np.meshgrid(xs, ys)
+        pny, pnx = GX.shape
+
+        # plane nodes back to lon/lat (NaN where the node leaves the globe)
+        Q = pc.transform_points(work, GX * 1000.0, GY * 1000.0)
+        plon, plat = Q[..., 0], Q[..., 1]
+        pok = np.isfinite(plon) & np.isfinite(plat)
+
+        # === 3. Sample source fields at plane nodes (seam-free when wrapped) ===
+        if wraps:
+            npad = 4
+            lon_i = np.concatenate([lon_src[-npad:] - 360.0, lon_src,
+                                    lon_src[:npad] + 360.0])
+
+            def _ext(a):
+                return np.concatenate([a[:, -npad:], a, a[:, :npad]], axis=1)
+        else:
+            lon_i = lon_src
+
+            def _ext(a):
+                return a
+
+        def _sample(field):
+            I = RegularGridInterpolator((lat_src, lon_i), _ext(field),
+                                        bounds_error=False, fill_value=np.nan)
+            out = np.full(GX.shape, np.nan)
+            qlon = plon[pok]
+            qlat = plat[pok]
+            if wraps:
+                qlon = lon_src[0] + ((qlon - lon_src[0]) % 360.0)
+                # ICON-regrid cap grids stop at ±89.90 — without this clamp
+                # the plane node AT the pole samples NaN, and that one hole
+                # dilates into a ~100 km κ dead-zone that can reject the
+                # displaced-vortex eddy low's closure (the most common
+                # arctic regime). The field is single-valued at the pole to
+                # within noise, so nearest-row sampling is exact enough.
+                if lat_src[-1] >= 89.0:
+                    qlat = np.minimum(qlat, lat_src[-1])
+                if lat_src[0] <= -89.0:
+                    qlat = np.maximum(qlat, lat_src[0])
+            out[pok] = I(np.column_stack([qlat, qlon]))
+            return out
+
+        z_p = _sample(z_src)
+        valid = np.isfinite(z_p)
+        if valid.sum() < 400:
+            print("  ❌ Too little valid height data on the working plane.")
+            return [], work, 1.0
+
+        # === 4. Local map scale m = plane km per earth km (conformal ⇒
+        #     isotropic), measured numerically like polar_vorticity: an
+        #     eps-degree meridian step is KM_PER_DEG*eps on earth. Stepping
+        #     EQUATORWARD keeps |lat±eps| ≤ 90 at the pole node. ===
+        eps = 1e-3
+        m = np.full(GX.shape, np.nan)
+        latq = plat[pok] - eps * np.where(plat[pok] >= 0.0, 1.0, -1.0)
+        Pn = work.transform_points(pc, plon[pok], latq)
+        m[pok] = np.hypot(Pn[:, 0] / 1000.0 - GX[pok],
+                          Pn[:, 1] / 1000.0 - GY[pok]) / (KM_PER_DEG * eps)
+        mmed = float(np.nanmedian(m[valid]))
+        m = np.where(np.isfinite(m) & (m > 0.05), m, mmed)
+        I_m = RegularGridInterpolator((ys, xs), m, bounds_error=False,
+                                      fill_value=mmed)
 
         # Plotted contour interval (m) — the display-derived significance scale.
         cint = 60.0 if level <= 50000 else 40.0
         # NB: bind a NEW name — rebinding the min_depth_m parameter inside this
         # nested scope would make it local and the read above an UnboundLocalError.
         depth_floor = 0.4 * cint if min_depth_m is None else float(min_depth_m)
+        k0 = kappa0 * 1000.0                 # param is 1/m; plane works in km
 
-        # --- Smoothed height fields (NaN-guarded; sigmas physical, capped so a
-        #     small --sector domain can't be smoothed into a plane) ---
-        z_fill = np.where(np.isfinite(hgt), hgt, np.nanmean(hgt))
-        def _sig(km):
-            sy = km / cell_km_y
-            sx = km / cell_km_x_mid
-            return (min(sy, ny / 8.0), min(sx, nx / 8.0))
-        z_s = gaussian_filter(z_fill, sigma=_sig(smooth_km))
-
-        # --- Metric derivatives & signed contour curvature ---
-        dy_m = 111320.0 * dlat
-        dx_m_row = (111320.0 * dlon * coslat)[:, None]
-        zx = np.gradient(z_s, axis=1) / dx_m_row
-        zy = np.gradient(z_s, axis=0) / dy_m
-        zxx = np.gradient(zx, axis=1) / dx_m_row
-        zyy = np.gradient(zy, axis=0) / dy_m
-        zxy = np.gradient(zx, axis=0) / dy_m
+        # === 5. Smoothed height + signed contour curvature on the plane.
+        #     NORMALIZED (NaN-aware) smoothing: G(z·w)/G(w) with w=valid.
+        #     A plain fill-then-smooth manufactures phantom curvature rings
+        #     and fake closed centres all along the data boundary (the plane
+        #     bbox of a lat/lon quad has big empty corners) — near the edge
+        #     this instead degrades gracefully to a one-sided estimate. ===
+        sig = min(smooth_km * mmed / dstep, pny / 8.0, pnx / 8.0)
+        w_val = valid.astype(float)
+        zw = gaussian_filter(np.where(valid, z_p, 0.0), sigma=sig)
+        ww = gaussian_filter(w_val, sigma=sig)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            z_s = np.where(ww > 0.02, zw / np.maximum(ww, 1e-9), np.nan)
+        zx = np.gradient(z_s, dstep, axis=1)
+        zy = np.gradient(z_s, dstep, axis=0)
+        zxx = np.gradient(zx, dstep, axis=1)
+        zyy = np.gradient(zy, dstep, axis=0)
+        zxy = np.gradient(zx, dstep, axis=0)
         g2 = zx ** 2 + zy ** 2
         gmag = np.sqrt(g2)
-        g_floor = 0.1 * np.nanmedian(gmag)          # self-scaling weak-gradient floor
-        kappa = (zxx * zy ** 2 - 2.0 * zx * zy * zxy + zyy * zx ** 2) \
-            / np.maximum(g2, g_floor ** 2) ** 1.5
-        kappa[gmag < g_floor] = 0.0                  # κ undefined where contours vanish
-        kappa[:2, :] = kappa[-2:, :] = 0.0           # one-sided-gradient guard band
+        g_floor = 0.1 * float(np.nanmedian(gmag[valid]))   # self-scaling
+        with np.errstate(invalid='ignore'):
+            kappa = (zxx * zy ** 2 - 2.0 * zx * zy * zxy + zyy * zx ** 2) \
+                / np.maximum(g2, g_floor ** 2) ** 1.5
+        kappa *= m                            # κ_earth = κ_plane · m  (1/km)
+        kappa[~np.isfinite(kappa)] = 0.0      # NaN halo outside the data
+        with np.errstate(invalid='ignore'):
+            kappa[gmag < g_floor] = 0.0       # κ undefined where contours vanish
+        near_bad = binary_dilation(~valid, iterations=3)
+        kappa[near_bad] = 0.0                 # one-sided-gradient guard band
+        kappa[:2, :] = kappa[-2:, :] = 0.0
         kappa[:, :2] = kappa[:, -2:] = 0.0
 
-        # --- Closed lows / highs by flood-fill closure: connected region within
-        #     ±cint/2 of the extremum that does NOT touch the domain edge. These
-        #     anchor axes; their interiors are excluded from curvature blobs
-        #     (κ is singular around a vortex core). ---
-        ext_win = max(int(round(450.0 / cell_km_y)), 3)
-        closed_regions = []      # (kind, center_lon, center_lat, mask)
+        # TC vorticity on the plane (smoothed ~100 earth-km), for the gate
+        vort_p = None
+        if tc_suppress and vort_src is not None:
+            vort_p = _sample(np.where(np.isfinite(vort_src), vort_src, 0.0))
+            vort_p = gaussian_filter(np.nan_to_num(vort_p),
+                                     sigma=max(100.0 * mmed / dstep, 1.0))
+
+        # === 6. Closed lows / highs by flood-fill closure ===
+        ext_win = max(int(round(450.0 * mmed / dstep)), 3)
+        closed_regions = []      # (kind, cx_km, cy_km, center_lat, mask)
+        tc_centers = []          # (cx_km, cy_km, radius_plane_km)
         closed_mask_any = np.zeros_like(z_s, dtype=bool)
+        edge_zone = np.zeros_like(z_s, dtype=bool)
+        edge_zone[:3, :] = edge_zone[-3:, :] = True
+        edge_zone[:, :3] = edge_zone[:, -3:] = True
+        edge_zone |= binary_dilation(~valid, iterations=3)
         for kind, extremum in (('low', minimum_filter(z_s, size=ext_win)),
                                ('high', maximum_filter(z_s, size=ext_win))):
             # `seen` marks each candidate's own TIED-EXTREMUM plateau, so a flat
-            # region of equal cells can't re-run the flood fill per cell
-            # (quadratic blowup on plateaus) — but it must NOT blanket the whole
-            # flooded region: a weak edge-touching maximum floods everything
-            # higher than itself, which includes every real high on the map.
-            # Candidates are processed deepest-first so dominant centres claim
-            # their interiors (closed_mask_any) before shallower neighbours run.
+            # region of equal cells can't re-run the flood fill per cell —
+            # but it must NOT blanket the whole flooded region (a weak
+            # edge-touching maximum floods every real high on the map).
+            # Deepest-first so dominant centres claim their interiors.
             seen = np.zeros_like(z_s, dtype=bool)
-            cand = np.argwhere((z_s == extremum))
-            order = np.argsort((1 if kind == 'low' else -1) * z_s[cand[:, 0], cand[:, 1]])
+            cand = np.argwhere((z_s == extremum) & valid)
+            order = np.argsort((1 if kind == 'low' else -1)
+                               * z_s[cand[:, 0], cand[:, 1]])
             for j, i in cand[order]:
                 if seen[j, i] or closed_mask_any[j, i]:
                     continue
-                thr = z_s[j, i] + 0.5 * cint if kind == 'low' else z_s[j, i] - 0.5 * cint
+                thr = z_s[j, i] + 0.5 * cint if kind == 'low' \
+                    else z_s[j, i] - 0.5 * cint
                 region = (z_s <= thr) if kind == 'low' else (z_s >= thr)
                 lbl, _n = ndi_label(region)
                 reg = (lbl == lbl[j, i])
                 seen |= reg & (z_s == z_s[j, i])
-                if reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any() or reg[:, -1].any():
-                    continue                          # open wave, not a closed centre
-                closed_regions.append((kind, lon_1d[i], lat_1d[j], reg))
+                if (reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any()
+                        or reg[:, -1].any() or (reg & near_bad).any()):
+                    continue                  # open wave / runs into missing data
+                clat_c = float(plat[j, i])
+                clon_c = float(plon[j, i])
+                if vort_p is not None and kind == 'low' \
+                        and float(np.nanmax(vort_p[reg])) >= tc_vort_thresh:
+                    # tropical cyclone: no anchor, no seeds, κ veto zone
+                    m_c = float(m[j, i])
+                    tc_centers.append((float(GX[j, i]), float(GY[j, i]),
+                                       tc_exclusion_radius_km * m_c))
+                    closed_mask_any |= reg
+                    print(f"  🌀 TC-class low @ ({clat_c:.1f}, {clon_c:.1f}) "
+                          f"— suppressing axes within "
+                          f"{tc_exclusion_radius_km:.0f} km")
+                    continue
+                closed_regions.append((kind, float(GX[j, i]), float(GY[j, i]),
+                                       clat_c, reg))
                 closed_mask_any |= reg
-                print(f"  ⭕ closed {kind:4s} @ ({lat_1d[j]:.1f}N, {abs(lon_1d[i]):.1f}W) "
+                print(f"  ⭕ closed {kind:4s} @ ({clat_c:.1f}N, "
+                      f"{abs(clon_c):.1f}{'E' if clon_c >= 0 else 'W'}) "
                       f"— will anchor axes")
+        for cx, cy, rad in tc_centers:
+            kappa[((GX - cx) ** 2 + (GY - cy) ** 2) <= rad ** 2] = 0.0
 
-        # --- Curvature blobs ---
+        def _tc_trim(pts):
+            """Cut a traced axis where it enters a TC exclusion disc — keep
+            the longest run outside every disc."""
+            if not tc_centers or not pts:
+                return pts
+            Pp = np.asarray(pts)
+            bad = np.zeros(len(Pp), dtype=bool)
+            for cx, cy, rad in tc_centers:
+                bad |= np.hypot(Pp[:, 0] - cx, Pp[:, 1] - cy) < rad
+            if not bad.any():
+                return pts
+            best, run, start = (0, 0), 0, 0
+            for idx in range(len(Pp) + 1):
+                if idx < len(Pp) and not bad[idx]:
+                    if run == 0:
+                        start = idx
+                    run += 1
+                    if run > best[1] - best[0]:
+                        best = (start, start + run)
+                else:
+                    run = 0
+            return [tuple(p) for p in Pp[best[0]:best[1]]]
+
+        # === 7. Curvature blobs → seeds ===
         eight = np.ones((3, 3), dtype=bool)
-        cell_area_km2 = (cell_km_y * KM_PER_DEG * dlon) * coslat[:, None] * np.ones((1, nx))
+        cell_area = (dstep / m) ** 2          # earth km² per plane cell
         seed_lat_ok = np.ones_like(z_s, dtype=bool)
         if min_seed_lat is not None:
-            seed_lat_ok = np.abs(grid_y) >= float(min_seed_lat)
+            with np.errstate(invalid='ignore'):
+                seed_lat_ok = np.abs(np.nan_to_num(plat)) >= float(min_seed_lat)
 
-        axes_found = []          # dicts: kind, pts (lon,lat), depth, length_km, edge
-        kap_pct = np.percentile(np.abs(kappa[kappa != 0]), [50, 90, 99]) if (kappa != 0).any() else [0, 0, 0]
-        print(f"  |κ| percentiles 50/90/99: {kap_pct[0]:.2e}/{kap_pct[1]:.2e}/{kap_pct[2]:.2e} "
-              f"(threshold {kappa0:.2e})")
+        axes_found = []          # dicts: kind, pts (plane km), depth, len
+        nzk = kappa[kappa != 0]
+        kap_pct = np.percentile(np.abs(nzk), [50, 90, 99]) if nzk.size else [0, 0, 0]
+        print(f"  |κ| percentiles 50/90/99: {kap_pct[0]:.2e}/{kap_pct[1]:.2e}/"
+              f"{kap_pct[2]:.2e} (threshold {k0:.2e} /km)")
 
-        # Interpolators (lat ascending, lon ascending) for the trace.
         _rgi = dict(bounds_error=False, fill_value=None)
-        I_zx = RegularGridInterpolator((lat_1d, lon_1d), zx, **_rgi)
-        I_zy = RegularGridInterpolator((lat_1d, lon_1d), zy, **_rgi)
-        I_kap = RegularGridInterpolator((lat_1d, lon_1d), kappa, **_rgi)
-        I_gm = RegularGridInterpolator((lat_1d, lon_1d), gmag, **_rgi)
+        I_zx = RegularGridInterpolator((ys, xs), zx, **_rgi)
+        I_zy = RegularGridInterpolator((ys, xs), zy, **_rgi)
+        I_kap = RegularGridInterpolator((ys, xs), kappa, **_rgi)
+        # NaN (not extrapolation) outside the data: an off-domain flank sample
+        # must not poison the min-flank depth (nanmin falls back to the valid
+        # side); the trace also stops when z_s goes NaN under it.
+        I_zs = RegularGridInterpolator((ys, xs), np.where(valid, z_s, np.nan),
+                                       bounds_error=False, fill_value=np.nan)
+        I_lat = RegularGridInterpolator((ys, xs),
+                                        np.where(np.isfinite(plat), plat, 0.0),
+                                        bounds_error=False, fill_value=0.0)
 
-        def _trace(seed_lat, seed_lon, sgn):
-            """March ±∇z from the seed, re-centring on the κ spine each step.
-            sgn=+1 traces troughs (κ>0), −1 ridges. Returns list of (lon,lat)."""
+        def _trace(seed_x, seed_y, sgn):
+            """March ±∇z from the seed in plane km, re-centring on the κ spine
+            each step. sgn=+1 traces troughs (κ>0), −1 ridges. Steps are
+            trace_step_km EARTH km — scaled to plane km by the local m."""
             branches = []
+            _dbg = os.environ.get('FB_AXES_DEBUG')
             for direction in (+1.0, -1.0):
                 pts = []
                 trail = []            # sparse breadcrumb trail: anti-orbit guard
-                la, lo = float(seed_lat), float(seed_lon)
-                for _step in range(200):
-                    gx_v = float(I_zx([[la, lo]])[0])
-                    gy_v = float(I_zy([[la, lo]])[0])
+                x_, y_ = float(seed_x), float(seed_y)
+                why = 'steps'
+                for _step in range(240):
+                    gx_v = float(I_zx([[y_, x_]])[0])
+                    gy_v = float(I_zy([[y_, x_]])[0])
                     gm = np.hypot(gx_v, gy_v)
-                    if gm < g_floor:                      # flat: closed-centre country
-                        break
-                    # step along ±gradient (km → degrees)
+                    if not np.isfinite(gm) or gm < g_floor:
+                        why = f'flat gm={gm:.3g} floor={g_floor:.3g}'
+                        break                         # flat: closed-centre country
+                    ml = float(I_m([[y_, x_]])[0])
+                    step_p = trace_step_km * ml
                     ux_, uy_ = direction * gx_v / gm, direction * gy_v / gm
-                    cl = max(np.cos(np.deg2rad(la)), 0.1)
-                    lo2 = lo + (trace_step_km * ux_) / (KM_PER_DEG * cl)
-                    la2 = la + (trace_step_km * uy_) / KM_PER_DEG
+                    x2, y2 = x_ + step_p * ux_, y_ + step_p * uy_
                     # re-centre on the κ spine: probe perpendicular offsets
+                    # (one batched interpolator call — this is the hot loop)
                     px_, py_ = -uy_, ux_
-                    best, best_v = (lo2, la2), -np.inf
-                    for off_km in (-30.0, -15.0, 0.0, 15.0, 30.0):
-                        lo3 = lo2 + (off_km * px_) / (KM_PER_DEG * cl)
-                        la3 = la2 + (off_km * py_) / KM_PER_DEG
-                        kv = sgn * float(I_kap([[la3, lo3]])[0])
-                        if kv > best_v:
-                            best_v, best = kv, (lo3, la3)
-                    lo, la = best
-                    if not (lat_1d[0] <= la <= lat_1d[-1] and lon_1d[0] <= lo <= lon_1d[-1]):
+                    offs = np.array([-30.0, -15.0, 0.0, 15.0, 30.0]) * ml
+                    xo = x2 + offs * px_
+                    yo = y2 + offs * py_
+                    kvs = sgn * np.asarray(I_kap(np.column_stack([yo, xo])),
+                                           float)
+                    bi = int(np.nanargmax(np.where(np.isfinite(kvs), kvs,
+                                                   -np.inf)))
+                    best_v = float(kvs[bi]) if np.isfinite(kvs[bi]) else -np.inf
+                    x_, y_ = float(xo[bi]), float(yo[bi])
+                    if not (xs[0] <= x_ <= xs[-1] and ys[0] <= y_ <= ys[-1]):
+                        why = 'bbox'
                         break
-                    if best_v < 0.5 * kappa0:             # spine died out
+                    if not np.isfinite(float(I_zs([[y_, x_]])[0])):
+                        why = 'offdata'
+                        break                         # walked off the data
+                    if best_v < 0.5 * k0:             # spine died out
+                        why = f'weak k/k0={best_v / k0:.2f}'
                         break
-                    # Anti-orbit: around a closed centre the curvature annulus never
-                    # dies, so a trace could circle forever. Stop on re-approach to
-                    # our own path from >= 8 steps back.
+                    # Anti-orbit: around a closed centre the curvature annulus
+                    # never dies; stop on re-approach to our own path.
                     if len(trail) >= 2:
-                        dtr = np.hypot((np.array([t[0] for t in trail[:-1]]) - lo)
-                                       * KM_PER_DEG * cos_mid,
-                                       (np.array([t[1] for t in trail[:-1]]) - la)
-                                       * KM_PER_DEG)
-                        if dtr.min() < 4.0 * trace_step_km:
+                        dtr = np.hypot(np.array([t[0] for t in trail[:-1]]) - x_,
+                                       np.array([t[1] for t in trail[:-1]]) - y_)
+                        if dtr.min() < 4.0 * trace_step_km * ml:
+                            why = 'orbit'
                             break
                     if _step % 8 == 7:
-                        trail.append((lo, la))
-                    pts.append((lo, la))
+                        trail.append((x_, y_))
+                    pts.append((x_, y_))
+                if _dbg:
+                    ll0 = pc.transform_points(work,
+                                              np.array([seed_x * 1000.0]),
+                                              np.array([seed_y * 1000.0]))[0]
+                    print(f"      trace {'+' if direction > 0 else '-'} from "
+                          f"({ll0[1]:.1f}N,{ll0[0]:.1f}E): {len(pts)} steps, "
+                          f"end: {why}")
                 branches.append(pts)
             # up-branch reversed + seed + down-branch = one continuous axis
-            line = branches[0][::-1] + [(float(seed_lon), float(seed_lat))] + branches[1]
-            return line
+            return branches[0][::-1] + [(float(seed_x), float(seed_y))] \
+                + branches[1]
 
         def _arc_km(pts):
+            """Earth arc length: plane segments divided by m at their midpoints."""
             if len(pts) < 2:
                 return 0.0
             p = np.asarray(pts)
-            cl = np.cos(np.deg2rad(0.5 * (p[1:, 1] + p[:-1, 1])))
-            dxk = (p[1:, 0] - p[:-1, 0]) * KM_PER_DEG * cl
-            dyk = (p[1:, 1] - p[:-1, 1]) * KM_PER_DEG
-            return float(np.sum(np.hypot(dxk, dyk)))
-
-        # NaN (not extrapolation) outside the grid: an off-domain flank sample must
-        # not poison the min-flank depth — nanmin falls back to the valid side.
-        I_zs = RegularGridInterpolator((lat_1d, lon_1d), z_s,
-                                       bounds_error=False, fill_value=np.nan)
+            seg = np.hypot(np.diff(p[:, 0]), np.diff(p[:, 1]))
+            mid = 0.5 * (p[1:] + p[:-1])
+            mm = I_m(mid[:, ::-1])
+            return float(np.sum(seg / np.maximum(mm, 0.05)))
 
         def _flank_depth(pts, sgn):
-            """Cross-axis amplitude: how far the height flanks sit above (trough)
-            or below (ridge) the axis, sampled ±300/±500 km perpendicular to the
-            local axis tangent. Unlike a fixed large-scale background difference —
-            which under-measures BROAD ridges/troughs whose own scale approaches
-            the background's — this measures the actual contour kink the axis
-            marks, at any wavelength. Returns the max along the axis (m)."""
+            """Cross-axis amplitude: how far the height flanks sit above
+            (trough) or below (ridge) the axis, sampled ±300/±500 EARTH km
+            perpendicular to the local tangent. The WEAKER flank governs: a
+            real trough (ridge) needs BOTH sides higher (lower); a flank off
+            the data is NaN → nanmin uses the valid side alone."""
             p = np.asarray(pts, float)
             if len(p) < 3:
                 return 0.0
             t = np.gradient(p, axis=0)
-            cl = np.clip(np.cos(np.deg2rad(p[:, 1])), 0.1, None)
-            tx_km = t[:, 0] * cl
-            ty_km = t[:, 1]
-            nrm = np.hypot(tx_km, ty_km)
+            nrm = np.hypot(t[:, 0], t[:, 1])
             ok = nrm > 1e-9
-            nx_, ny_ = np.zeros_like(nrm), np.zeros_like(nrm)
-            nx_[ok] = -ty_km[ok] / nrm[ok]
-            ny_[ok] = tx_km[ok] / nrm[ok]
+            nx_ = np.zeros_like(nrm)
+            ny_ = np.zeros_like(nrm)
+            nx_[ok] = -t[ok, 1] / nrm[ok]
+            ny_[ok] = t[ok, 0] / nrm[ok]
+            ml = np.asarray(I_m(p[:, ::-1]), float)
             z_axis = I_zs(p[:, ::-1])
             best = 0.0
             for off_km in (300.0, 500.0):
-                lo_p = p[:, 0] + off_km * nx_ / (KM_PER_DEG * cl)
-                la_p = p[:, 1] + off_km * ny_ / KM_PER_DEG
-                lo_m = p[:, 0] - off_km * nx_ / (KM_PER_DEG * cl)
-                la_m = p[:, 1] - off_km * ny_ / KM_PER_DEG
-                zp = I_zs(np.column_stack([la_p, lo_p]))
-                zm = I_zs(np.column_stack([la_m, lo_m]))
-                # The WEAKER flank governs: a real trough (ridge) needs BOTH sides
-                # higher (lower). A mean would let an axis skirting a closed high
-                # score its inner flank against the high and cancel to ~zero. A
-                # flank hanging off the grid (edge troughs) is NaN -> nanmin uses
-                # the in-domain side alone rather than inventing terrain.
+                op = off_km * ml
+                zp = I_zs(np.column_stack([p[:, 1] + op * ny_,
+                                           p[:, 0] + op * nx_]))
+                zm = I_zs(np.column_stack([p[:, 1] - op * ny_,
+                                           p[:, 0] - op * nx_]))
+                # fmin is the pairwise nanmin: NaN only when BOTH flanks are
+                # off the data (no all-NaN-slice warnings)
                 with np.errstate(invalid='ignore'):
-                    amp = np.nanmin(np.stack([sgn * (zp - z_axis),
-                                              sgn * (zm - z_axis)]), axis=0)
+                    amp = np.fmin(sgn * (zp - z_axis), sgn * (zm - z_axis))
                 amp = np.where(np.isfinite(amp), amp, 0.0)
                 if ok.any() and np.nanmax(amp[ok]) > best:
                     best = float(np.nanmax(amp[ok]))
             return best
 
         def _closed_center_seeds(kind_want, sgn):
-            """Seed pairs just outside each matching closed centre, offset along the
-            region's PCA major axis. The κ-spine trace can't cross a closed centre
-            (∇z dies there) and orbits its curvature annulus if seeded on it; from
-            a major-axis end, one branch stalls at the centre (→ anchored) and the
-            other walks the crest/valley ARM outward — the axis a hand analyst
-            draws through a closed high or cutoff low."""
+            """Seed pairs just outside each matching closed centre, offset
+            along the region's PCA major axis (plane km — no cos_mid): one
+            branch stalls at the centre (→ anchored), the other walks the
+            crest/valley ARM outward, the axis a hand analyst draws."""
             seeds = []
-            for ckind, clo, cla, reg in closed_regions:
+            for ckind, cx, cy, cla, reg in closed_regions:
                 if ckind != kind_want:
                     continue
-                # min_seed_lat must gate THIS path too: the Mideast adapter's
-                # monsoon-belt floor is defeated if a closed heat low south of it
-                # can still emit seeds (verified leak on synthetic 15N heat low).
+                # min_seed_lat must gate THIS path too (verified leak on a
+                # synthetic 15N heat low in the v1 engine).
                 if min_seed_lat is not None and abs(cla) < float(min_seed_lat):
                     continue
                 jj, ii = np.where(reg)
-                pts_xy = np.column_stack([(lon_1d[ii] - clo) * cos_mid, lat_1d[jj] - cla])
+                pts_xy = np.column_stack([GX[jj, ii] - cx, GY[jj, ii] - cy])
                 if len(pts_xy) < 8:
                     continue
                 cov = np.cov(pts_xy.T)
                 evals, evecs = np.linalg.eigh(cov)
                 major = evecs[:, int(np.argmax(evals))]
-                half_len = 2.0 * np.sqrt(max(evals.max(), 1e-6))   # ~2 sigma in deg
+                half_len = 2.0 * np.sqrt(max(float(evals.max()), 1e-6))
+                m_c = float(I_m([[cy, cx]])[0])
                 for s_dir in (+1.0, -1.0):
-                    slo = clo + s_dir * (half_len + 1.0) * major[0] / max(cos_mid, 0.1)
-                    sla = cla + s_dir * (half_len + 1.0) * major[1]
-                    if lat_1d[0] < sla < lat_1d[-1] and lon_1d[0] < slo < lon_1d[-1]:
-                        seeds.append((sla, slo))
+                    sx = cx + s_dir * (half_len + 110.0 * m_c) * major[0]
+                    sy = cy + s_dir * (half_len + 110.0 * m_c) * major[1]
+                    if xs[0] < sx < xs[-1] and ys[0] < sy < ys[-1]:
+                        seeds.append((sx, sy))
             return seeds
 
         for kind, sgn in (('TROUGH', +1.0), ('RIDGE', -1.0)):
-            mask = (sgn * kappa >= kappa0) & (~closed_mask_any) & seed_lat_ok
+            mask = (sgn * kappa >= k0) & (~closed_mask_any) & seed_lat_ok
             lbl, nblob = ndi_label(mask, structure=eight)
             seed_list = []
-            for b in range(1, nblob + 1):
-                blob = (lbl == b)
-                area = float(np.sum(cell_area_km2[blob]))
-                touches_edge = (blob[:3, :].any() or blob[-3:, :].any()
-                                or blob[:, :3].any() or blob[:, -3:].any())
-                if area < min_area_km2 and not touches_edge:
-                    continue
-                jj, ii = np.where(blob)
-                k_here = sgn * kappa[jj, ii]
-                s = int(np.argmax(k_here))
-                seed_list.append((lat_1d[jj[s]], lon_1d[ii[s]], touches_edge, area))
-            for sla, slo in _closed_center_seeds('low' if kind == 'TROUGH' else 'high', sgn):
-                seed_list.append((sla, slo, False, np.inf))
-            for seed_lat, seed_lon, touches_edge, area in seed_list:
-                pts = _trace(seed_lat, seed_lon, sgn)
+            if nblob:
+                blob_info = {}
+                for b in range(1, nblob + 1):
+                    blob = (lbl == b)
+                    area = float(np.nansum(cell_area[blob]))
+                    touches_edge = bool((blob & edge_zone).any())
+                    if area < min_area_km2 and not touches_edge:
+                        continue
+                    blob_info[b] = (touches_edge, area)
+                # MULTI-SEED ON THE κ SPINE. v1's one-seed-per-blob collapsed
+                # on hemispheric domains: κ clears the threshold over broad
+                # swaths, the blobs percolate into one region, and the single
+                # argmax seed lands on whichever noise pocket is sharpest
+                # (short ripples carry HIGHER κ than deep long waves),
+                # starving every other wave in the blob. But naive 2-D local
+                # maxima seed OFF-spine, and an off-spine trace's uphill
+                # branch fans across the col toward the next wave — the ±30
+                # km re-centring polishes, it cannot pull a seed 1000 km onto
+                # the spine. So: non-max suppression PERPENDICULAR to ∇z (on
+                # an axis ∇z runs along it, so the κ cross-section peaks in
+                # the normal direction) keeps only spine cells, then one seed
+                # per ~400 km of spine. Gates + depth-sort + dedup cull the
+                # extra traces afterwards.
+                from scipy.ndimage import map_coordinates
+                sk = sgn * kappa
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    gsafe = np.maximum(gmag, 1e-9)
+                    nxu = np.where(gmag > g_floor, -zy / gsafe, 0.0)
+                    nyu = np.where(gmag > g_floor, zx / gsafe, 0.0)
+                Jg, Ig = np.mgrid[0:pny, 0:pnx].astype(float)
+                spine = mask.copy()
+                for offc in (1.5, -1.5):
+                    kn = map_coordinates(sk, [Jg + offc * nyu,
+                                              Ig + offc * nxu],
+                                         order=1, mode='nearest')
+                    spine &= (sk >= kn)
+                sk_sp = np.where(spine, sk, -np.inf)
+                seed_sep = max(int(round(400.0 * mmed / dstep)), 3)
+                locmax = np.isfinite(sk_sp) \
+                    & (sk_sp == maximum_filter(sk_sp, size=seed_sep))
+                jj, ii = np.where(locmax)
+                order = np.argsort(-sk[jj, ii])[:64]
+                for oi in order:
+                    j, i = int(jj[oi]), int(ii[oi])
+                    info = blob_info.get(int(lbl[j, i]))
+                    if info is None:
+                        continue
+                    seed_list.append((GX[j, i], GY[j, i], info[0], info[1]))
+            for sx, sy in _closed_center_seeds(
+                    'low' if kind == 'TROUGH' else 'high', sgn):
+                seed_list.append((sx, sy, False, np.inf))
+            if os.environ.get('FB_AXES_DEBUG'):
+                for sx, sy, te, ar in seed_list:
+                    llx = pc.transform_points(work, np.array([sx * 1000.0]),
+                                              np.array([sy * 1000.0]))[0]
+                    kv0 = float(sgn * I_kap([[sy, sx]])[0])
+                    print(f"    seed {kind} ({llx[1]:.1f}N,{llx[0]:.1f}E) "
+                          f"edge={te} k/k0={kv0 / k0:.1f}")
+            for seed_x, seed_y, touches_edge, area in seed_list:
+                pts = _tc_trim(_trace(seed_x, seed_y, sgn))
                 if len(pts) < 3:
                     continue
-                # End-trim: the trace runs out to kappa0/2 so it doesn't fragment
-                # across weak spots, but the drawn ENDPOINTS should stop where the
-                # wave is still meaningfully curved (>= kappa0) — otherwise ridge
-                # tails wander across the col into the next trough's territory.
-                kv = sgn * I_kap(np.asarray(pts)[:, ::-1])
-                strong = np.where(kv >= kappa0)[0]
+                Pk = np.asarray(pts)[:, ::-1]
+                kv = sgn * I_kap(Pk)
+                # End-trim: the trace runs out to kappa0/2 so it doesn't
+                # fragment across weak spots, but the drawn ENDPOINTS stop
+                # where the wave is still meaningfully curved relative to
+                # ITS OWN strength — otherwise tails wander across the col
+                # into the next wave's territory. The 80th PERCENTILE (not
+                # the peak) sets the scale: a cutoff/TC core's κ spike spans
+                # few points, and trimming at peak/4 would amputate the
+                # entire synoptic arm attached to an intense little core.
+                thr_end = max(k0, 0.25 * float(np.nanpercentile(kv, 80.0)))
+                keepm = kv >= thr_end
+                if wraps:
+                    # Eddy-amplitude end-trim: κ alone is BLIND to amplitude
+                    # (near-flat contours wiggle tightly, so weak-gradient
+                    # noise κ matches true-spine κ) and a tail can hook 1000+
+                    # km past the wave envelope. Ends must also carry ≥15% of
+                    # the axis's own eddy amplitude — z_s IS the eddy field
+                    # on wrapped domains.
+                    ezl = -sgn * np.asarray(I_zs(Pk), float)
+                    with np.errstate(invalid='ignore'):
+                        ea = float(np.nanmax(ezl)) if np.isfinite(ezl).any() \
+                            else 0.0
+                    if ea > 0.0:
+                        keepm &= np.where(np.isfinite(ezl),
+                                          ezl >= 0.15 * ea, False)
+                if min_seed_lat is not None:
+                    # The belt floor is a contract on DRAWN PIXELS, not just
+                    # seeds — the v=0 forks hard-clipped every axis point
+                    # equatorward of the floor (the TWD overlay owns the
+                    # tropical belt), and a trace seeded poleward of it can
+                    # otherwise march deep inside.
+                    lat_pts = np.abs(np.asarray(I_lat(Pk), float))
+                    keepm &= lat_pts >= float(min_seed_lat)
+                strong = np.where(keepm)[0]
                 if len(strong) < 3:
                     continue
                 pts = pts[int(strong[0]):int(strong[-1]) + 1]
-                # closed-centre anchoring: extend whichever end reached a matching
-                # closed region to that region's centre (axis drawn INTO the cutoff)
+                # mean spine strength — the dedup tie-breaker: the true axis
+                # rides the κ ridge crest, a parallel fan leg runs on lower κ
+                kbar = float(np.mean(kv[int(strong[0]):int(strong[-1]) + 1]))
+                # closed-centre anchoring: extend whichever end reached a
+                # matching closed region to its centre (axis INTO the cutoff)
                 want = 'low' if kind == 'TROUGH' else 'high'
                 anchored_to = set()
                 for endi in (0, -1):
-                    elo, ela = pts[endi]
-                    for ckind, clo, cla, reg in closed_regions:
+                    ex_, ey_ = pts[endi]
+                    for ckind, cx, cy, cla, reg in closed_regions:
                         if ckind != want:
                             continue
-                        if min_seed_lat is not None and abs(cla) < float(min_seed_lat):
-                            continue                      # don't extend INTO the belt
-                        if (clo, cla) in anchored_to:
-                            continue                      # no hairpins through one centre
-                        dk = np.hypot((elo - clo) * KM_PER_DEG * cos_mid,
-                                      (ela - cla) * KM_PER_DEG)
-                        if dk < 450.0:
-                            anchor = (clo, cla)
-                            pts = ([anchor] + pts) if endi == 0 else (pts + [anchor])
-                            anchored_to.add((clo, cla))
+                        if min_seed_lat is not None \
+                                and abs(cla) < float(min_seed_lat):
+                            continue              # don't extend INTO the belt
+                        if (cx, cy) in anchored_to:
+                            continue              # no hairpins through one centre
+                        m_c = float(I_m([[cy, cx]])[0])
+                        if np.hypot(ex_ - cx, ey_ - cy) < 450.0 * m_c:
+                            anchor = (cx, cy)
+                            pts = ([anchor] + pts) if endi == 0 \
+                                else (pts + [anchor])
+                            anchored_to.add((cx, cy))
                             break
                 length = _arc_km(pts)
                 depth = _flank_depth(pts, sgn)
-                need_depth = depth_floor * (1.2 if (touches_edge and area < min_area_km2) else 1.0)
+                if wraps:
+                    # Broad-wave credit: a ±500 km flank probe under-measures
+                    # a planetary-scale wave (the kink 500 km off a 120°-
+                    # wavelength axis is a fraction of its amplitude). On
+                    # wrapped domains z_s IS the eddy field, so the eddy
+                    # extremum along the axis reads the wave amplitude
+                    # directly — without it, rim-scale noise outranks the
+                    # deepest waves on the map in the dedup/cap sort.
+                    ez = np.asarray(I_zs(np.asarray(pts)[:, ::-1]), float)
+                    if np.isfinite(ez).any():
+                        eddy_amp = float(np.nanmax(-sgn * ez))
+                        if eddy_amp > 0.0:
+                            depth = max(depth, 0.5 * eddy_amp)
+                need_depth = depth_floor * (1.2 if (touches_edge
+                                                    and area < min_area_km2)
+                                            else 1.0)
                 if length < min_len_km or depth < need_depth:
-                    print(f"  ✂️  {kind:6s} ~{abs(np.mean([p[0] for p in pts])):.0f}W "
-                          f"len {length:.0f} km depth {depth:.0f} m — below gates "
+                    mp = np.asarray(pts).mean(axis=0)
+                    ll = pc.transform_points(
+                        work, np.array([mp[0] * 1000.0]),
+                        np.array([mp[1] * 1000.0]))[0]
+                    print(f"  ✂️  {kind:6s} ~{abs(ll[0]):.0f}"
+                          f"{'E' if ll[0] >= 0 else 'W'} len {length:.0f} km "
+                          f"depth {depth:.0f} m — below gates "
                           f"({min_len_km:.0f} km / {need_depth:.0f} m)")
                     if debug_rejects:
-                        Pr = np.asarray(pts)
-                        ax.plot(Pr[:, 0], Pr[:, 1], color='#888888', lw=1.2, ls=':',
-                                zorder=4.7, transform=ccrs.PlateCarree())
+                        Pr = np.asarray(pts) * 1000.0
+                        ax.plot(Pr[:, 0], Pr[:, 1], color='#888888', lw=1.2,
+                                ls=':', zorder=4.7, transform=work)
                         ax.text(Pr[0, 0], Pr[0, 1], f"{kind[0]}{depth:.0f}m",
-                                color='#aaaaaa', fontsize=7, transform=ccrs.PlateCarree())
+                                color='#aaaaaa', fontsize=7, transform=work)
                     continue
                 axes_found.append({'kind': kind, 'pts': pts, 'depth': depth,
-                                   'len': length})
+                                   'len': length, 'kbar': kbar,
+                                   'anchors': anchored_to})
 
-        # --- Dedup overlapping same-kind axes (keep the deeper), cap the count ---
-        axes_found.sort(key=lambda a: -a['depth'])
-        kept = []
+        # --- Dedup overlapping same-kind axes (keep the deeper). Distances
+        #     in EARTH km via the local m — the v1 cos_mid version overstated
+        #     east-west separation near the pole and kept duplicates. ---
+        # Depth in 5-m bins, then ∫κ ds (mean spine κ × length = the wave's
+        # total contour turning): several traces launched down one arm all
+        # touch its closed centre and earn the same depth credit — the
+        # integrated-curvature tie-break keeps the full on-spine arm over
+        # both the short high-κ annulus stub and the long low-κ fan leg
+        # wandering into the next wave's territory.
+        def _splice(A, B, c):
+            """Join two arms through their shared closed centre c: orient A
+            to END at c, B to START at c, drop the duplicated centre point."""
+            A, B = list(A), list(B)
+            if np.hypot(A[0][0] - c[0], A[0][1] - c[1]) \
+                    < np.hypot(A[-1][0] - c[0], A[-1][1] - c[1]):
+                A = A[::-1]
+            if np.hypot(B[-1][0] - c[0], B[-1][1] - c[1]) \
+                    < np.hypot(B[0][0] - c[0], B[0][1] - c[1]):
+                B = B[::-1]
+            if np.hypot(A[-1][0] - B[0][0], A[-1][1] - B[0][1]) < 1e-6:
+                B = B[1:]
+            return A + B
+
+        axes_found.sort(key=lambda a: (-round(a['depth'] / 5.0),
+                                       -a['kbar'] * a['len']))
+        kept_ax = []
         for cand_ax in axes_found:
+            if len(kept_ax) >= max_axes:      # pre-sorted by keep priority
+                break
             dup = False
-            P = np.asarray(cand_ax['pts'])
-            for k_ax in kept:
+            Pq = np.asarray(cand_ax['pts'])
+            mP = np.asarray(I_m(Pq[:, ::-1]), float)
+            for k_ax in kept_ax:
                 if k_ax['kind'] != cand_ax['kind']:
                     continue
-                Q = np.asarray(k_ax['pts'])
-                dx_k = (P[:, None, 0] - Q[None, :, 0]) * KM_PER_DEG * cos_mid
-                dy_k = (P[:, None, 1] - Q[None, :, 1]) * KM_PER_DEG
-                near = (np.hypot(dx_k, dy_k).min(axis=1) < 200.0)
-                if near.mean() > 0.5:
+                Qq = np.asarray(k_ax['pts'])
+                mQ = np.asarray(I_m(Qq[:, ::-1]), float)
+                D = np.hypot(Pq[:, None, 0] - Qq[None, :, 0],
+                             Pq[:, None, 1] - Qq[None, :, 1])
+                # SYMMETRIC overlap: if the bulk of EITHER axis hugs the
+                # other, they are one axis. CONVERGENCE: same-kind traces
+                # whose paths touch (< 300 earth-km at closest approach)
+                # meet at one closed centre — a hand analyst draws ONE axis
+                # through a low/high, and real neighbouring same-kind waves
+                # keep a full wavelength of separation.
+                fP = (D.min(axis=1) / np.maximum(mP, 0.05) < 250.0).mean()
+                fQ = (D.min(axis=0) / np.maximum(mQ, 0.05) < 250.0).mean()
+                overlap = max(fP, fQ) > 0.4
+                converge = float(D.min()) / mmed < 300.0
+                shared = (cand_ax['anchors'] & k_ax['anchors']) \
+                    if (cand_ax.get('anchors') and k_ax.get('anchors')) \
+                    else set()
+                if converge and shared and not overlap:
+                    # The poleward and equatorward ARMS of one wave axis are
+                    # always separate traces (a trace stops at the flat
+                    # closed-centre core), and both carry the centre point —
+                    # dropping one would amputate half of every through-axis.
+                    # Low mutual overlap = genuinely different arms: SPLICE
+                    # them through the centre into the through-axis a hand
+                    # analyst draws. (A fan leg overlaps the kept arm >40%
+                    # and still dies by the overlap rule.)
+                    k_ax['pts'] = _splice(k_ax['pts'], cand_ax['pts'],
+                                          next(iter(shared)))
+                    k_ax['len'] += cand_ax['len']
+                    k_ax['depth'] = max(k_ax['depth'], cand_ax['depth'])
+                    k_ax['anchors'] = k_ax['anchors'] | cand_ax['anchors']
+                    dup = True
+                    break
+                if overlap or converge:
                     dup = True
                     break
             if not dup:
-                kept.append(cand_ax)
-        return kept[:max_axes]
+                kept_ax.append(cand_ax)
+        return kept_ax[:max_axes], work, mmed
 
     try:
-        kept = _detect_axes()
+        kept, work_crs, mmed = _detect_axes()
     except Exception as _e:
         print(f"  ❌ Axis detection failed ({_e}) — no axes drawn.")
-        kept = []
+        kept, work_crs, mmed = [], pc, 1.0
 
-    # --- Zigzag generator for ridge axes ---
-    def make_zigzag(lon_arr, lat_arr, amplitude=0.35, step=0.7):
-        lon_arr = np.asarray(lon_arr, float); lat_arr = np.asarray(lat_arr, float)
-        dx = np.diff(lon_arr); dy = np.diff(lat_arr)
-        dist = np.sqrt(dx ** 2 + dy ** 2)
+    # --- Zigzag generator for ridge axes (plane km — uniform on-earth zigzag;
+    #     the v1 degree-space zigzag shrank toward the pole) ---
+    def make_zigzag(x_arr, y_arr, amplitude, step):
+        x_arr = np.asarray(x_arr, float)
+        y_arr = np.asarray(y_arr, float)
+        dist = np.hypot(np.diff(x_arr), np.diff(y_arr))
         cum = np.concatenate(([0], np.cumsum(dist)))
         if cum[-1] < step * 2:
-            return lon_arr, lat_arr
+            return x_arr, y_arr
         d = np.arange(0, cum[-1], step)
-        # Include the TRUE endpoint: arange stops short of cum[-1] by up to one
-        # step (~0.7°), which drew every ridge visibly short at its far end —
-        # worst exactly when that end is anchored into a closed high's centre.
+        # Include the TRUE endpoint: arange stops short by up to one step,
+        # which drew every ridge visibly short at its far end — worst exactly
+        # when that end is anchored into a closed high's centre.
         if cum[-1] - d[-1] < 0.5 * step:
             d = d[:-1]                    # avoid a cramped final zig
         d = np.append(d, cum[-1])
-        ilon = np.interp(d, cum, lon_arr)
-        ilat = np.interp(d, cum, lat_arr)
-        zlon, zlat = [], []
-        for k in range(len(ilon)):
+        ix = np.interp(d, cum, x_arr)
+        iy = np.interp(d, cum, y_arr)
+        zx_, zy_ = [], []
+        for k in range(len(ix)):
             if k == 0:
-                ddx, ddy = ilon[1] - ilon[0], ilat[1] - ilat[0]
-            elif k == len(ilon) - 1:
-                ddx, ddy = ilon[-1] - ilon[-2], ilat[-1] - ilat[-2]
+                ddx, ddy = ix[1] - ix[0], iy[1] - iy[0]
+            elif k == len(ix) - 1:
+                ddx, ddy = ix[-1] - ix[-2], iy[-1] - iy[-2]
             else:
-                ddx, ddy = ilon[k + 1] - ilon[k - 1], ilat[k + 1] - ilat[k - 1]
-            nrm = np.sqrt(ddx ** 2 + ddy ** 2) or 1
+                ddx, ddy = ix[k + 1] - ix[k - 1], iy[k + 1] - iy[k - 1]
+            nrm = np.hypot(ddx, ddy) or 1
             nx_, ny_ = -ddy / nrm, ddx / nrm
             s = 1 if k % 2 == 0 else -1
             # Pin the endpoints ON the detected axis (no normal displacement)
             # so the drawn ridge starts/ends exactly where the axis does.
-            amp = 0.0 if k in (0, len(ilon) - 1) else amplitude
-            zlon.append(ilon[k] + nx_ * s * amp)
-            zlat.append(ilat[k] + ny_ * s * amp)
-        return np.array(zlon), np.array(zlat)
+            amp = 0.0 if k in (0, len(ix) - 1) else amplitude
+            zx_.append(ix[k] + nx_ * s * amp)
+            zy_.append(iy[k] + ny_ * s * amp)
+        return np.array(zx_), np.array(zy_)
 
     # --- Smooth (decimate + Chaikin) and draw the kept axes ---
     def _chaikin(P, iters=2):
@@ -3652,37 +4049,58 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
     try:
         for ax_d in kept:
             P = np.asarray(ax_d['pts'], float)
-            if len(P) > 8:                      # traced every 25 km; thin to ~75 km
+            if len(P) > 8:                      # traced every 25 km; thin to ~75
                 P = np.vstack([P[::3], P[-1:]])
             P = _chaikin(P)
-            lon_ax, lat_ax = P[:, 0], P[:, 1]
+            Pm = P * 1000.0                     # km → CRS metres for drawing
             if ax_d['kind'] == 'TROUGH':
-                ax.plot(lon_ax, lat_ax, color='black', linewidth=2.5, linestyle='-',
-                        zorder=4.8, transform=ccrs.PlateCarree(),
-                        path_effects=[pe.Stroke(linewidth=6.0, foreground='#4B0082'), pe.Normal()])
+                ax.plot(Pm[:, 0], Pm[:, 1], color='black', linewidth=2.5,
+                        linestyle='-', zorder=4.8, transform=work_crs,
+                        path_effects=[pe.Stroke(linewidth=6.0,
+                                                foreground='#4B0082'),
+                                      pe.Normal()])
                 trough_count += 1
             else:
-                zz_lon, zz_lat = make_zigzag(lon_ax, lat_ax)
-                ax.plot(zz_lon, zz_lat, color='black', linewidth=2.0, linestyle='-',
-                        zorder=4.8, transform=ccrs.PlateCarree(),
-                        path_effects=[pe.Stroke(linewidth=5.0, foreground='#00CED1'), pe.Normal()])
+                zz_x, zz_y = make_zigzag(Pm[:, 0], Pm[:, 1],
+                                         amplitude=36000.0 * mmed,
+                                         step=72000.0 * mmed)
+                ax.plot(zz_x, zz_y, color='black', linewidth=2.0,
+                        linestyle='-', zorder=4.8, transform=work_crs,
+                        path_effects=[pe.Stroke(linewidth=5.0,
+                                                foreground='#00CED1'),
+                                      pe.Normal()])
                 ridge_count += 1
-            print(f"  --> {ax_d['kind']:6s} ~{abs(lon_ax.mean()):.0f}W  "
-                  f"lat {lat_ax.min():.0f}-{lat_ax.max():.0f}N  "
+            ll = pc.transform_points(work_crs, Pm[:, 0], Pm[:, 1])
+            lon_ax, lat_ax = ll[:, 0], ll[:, 1]
+            if _AXES_DEBUG_SINK is not None:
+                _AXES_DEBUG_SINK.append({'kind': ax_d['kind'],
+                                         'pts': list(zip(lon_ax, lat_ax))})
+            mlon = float(np.median(lon_ax))
+            print(f"  --> {ax_d['kind']:6s} ~{abs(mlon):.0f}"
+                  f"{'E' if mlon >= 0 else 'W'}  "
+                  f"lat {np.nanmin(lat_ax):.0f}-{np.nanmax(lat_ax):.0f}  "
                   f"len {ax_d['len']:.0f} km  depth {ax_d['depth']:.0f} m")
-        print(f"\n  ✅ Summary: {trough_count} Trough Axes, {ridge_count} Ridge Axes.")
+        print(f"\n  ✅ Summary: {trough_count} Trough Axes, "
+              f"{ridge_count} Ridge Axes.")
     except Exception as e:
         print(f"  ❌ Axis extraction failed: {e}")
     print("=" * 50 + "\n")
 
     # --- Legend (identical to the CONUS engine) ---
-    trough_line = mlines.Line2D([], [], color='black', lw=2.5, linestyle='-', label='Trough Axis',
-                                path_effects=[pe.Stroke(linewidth=6, foreground='#4B0082'), pe.Normal()])
-    ridge_line = mlines.Line2D([], [], color='black', lw=2.0, linestyle='-', label='Ridge (Zigzag)',
-                               path_effects=[pe.Stroke(linewidth=5, foreground='#00CED1'), pe.Normal()])
+    trough_line = mlines.Line2D([], [], color='black', lw=2.5, linestyle='-',
+                                label='Trough Axis',
+                                path_effects=[pe.Stroke(linewidth=6,
+                                                        foreground='#4B0082'),
+                                              pe.Normal()])
+    ridge_line = mlines.Line2D([], [], color='black', lw=2.0, linestyle='-',
+                               label='Ridge (Zigzag)',
+                               path_effects=[pe.Stroke(linewidth=5,
+                                                       foreground='#00CED1'),
+                                             pe.Normal()])
     leg_waves = ax.legend(handles=[trough_line, ridge_line], loc='lower right',
-                          facecolor=LAND_COLOR, edgecolor='black', labelcolor='white',
-                          fontsize=10, title="Kinematic Axes", fancybox=True)
+                          facecolor=LAND_COLOR, edgecolor='black',
+                          labelcolor='white', fontsize=10,
+                          title="Kinematic Axes", fancybox=True)
     leg_waves.get_title().set_color('white')
     leg_waves.get_title().set_fontweight('bold')
     outline_legend(leg_waves)
@@ -10062,7 +10480,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
             print("="*50 + "\n")
 
-        # 4. Shortwave Troughs & Ridges (Orthogonal Kinematics, v=0 method)
+        # 4. Shortwave Troughs & Ridges (plane height-curvature spine)
         if level in [50000, 70000]:
             draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable)
 

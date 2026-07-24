@@ -957,8 +957,18 @@ def _apply_region_patches():
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_atl_cities
 
-    # TC-aware midlatitude shortwave axes (tropical waves get the TWD overlay).
-    wm.draw_shortwave_axes = draw_shortwave_axes_atl
+    # Shortwave axes: the engine's plane height-curvature spine method
+    # supersedes the v=0 port this module carried (draw_shortwave_axes_atl
+    # above is retained as reference only, mideast-style). The two regional
+    # contracts survive as engine knobs: min_seed_lat keeps axes out of
+    # tropical-wave country (the TWD overlay owns south of 18N), and
+    # tc_suppress vetoes anchoring/axes through hurricanes — a closed low
+    # whose smoothed vorticity core reaches TC strength gets a 900-km
+    # exclusion instead of an axis.
+    import functools
+    wm.draw_shortwave_axes = functools.partial(wm.draw_shortwave_axes,
+                                               min_seed_lat=18.0,
+                                               tc_suppress=True)
 
     # Collapse the vertical letterbox bands the 2.6:1 Atlantic box leaves in the
     # shared 18x11 figure (pipeline products; run_mslp calls it directly).
