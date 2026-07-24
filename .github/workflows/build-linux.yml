@@ -1,13 +1,15 @@
 name: build-linux
 
 # Builds the Linux .deb installer on an Ubuntu runner (conda-pack env + the
-# git-archived app -> dpkg-deb, via packaging/linux/build_deb.sh). Triggers
-# manually, or on push to the installer-build branch while we're iterating.
-# Mirrors build-windows.yml so one push produces both installers.
+# git-archived app -> dpkg-deb, via packaging/linux/build_deb.sh).
+#
+# MANUAL ONLY. The .deb is normally built locally on the dev box to save
+# GitHub Actions minutes (private-repo Actions time is metered; Windows is the
+# expensive one at a 2x multiplier, so only the .exe auto-builds here now — see
+# build-windows.yml). Build the .deb locally with packaging/linux/build_deb_local.sh.
+# This workflow stays as a manual fallback: Actions tab -> build-linux -> Run.
 on:
   workflow_dispatch:
-  push:
-    branches: [installer-build]
 
 jobs:
   linux-installer:
