@@ -2545,13 +2545,17 @@ class WeatherLauncherApp(QMainWindow):
         a_world = m.addAction("\U0001F30D  World — global (meteogram · GEFS plume)")
         m.addSeparator()
         sub = m.addMenu("\U0001F50D  SPC sector (zoom + counties)")
-        sector_actions = {}
+        sub_st = m.addMenu("\U0001F5FA  US state / territory (zoom + counties)")
+        region_actions = {}
         try:
             import locator_map
             for key, name, _ext in locator_map.SPC_SECTORS:
-                sector_actions[sub.addAction(name)] = key
+                region_actions[sub.addAction(name)] = key
+            for key, name, _ext in sorted(locator_map.US_STATES, key=lambda t: t[1]):
+                region_actions[sub_st.addAction(name)] = "st_" + key
         except Exception:                                     # noqa: BLE001
             sub.setEnabled(False)
+            sub_st.setEnabled(False)
         chosen = m.exec(QCursor.pos())
         if chosen is None:
             return
@@ -2559,8 +2563,8 @@ class WeatherLauncherApp(QMainWindow):
             self._show_locator_map("conus")
         elif chosen == a_world:
             self._show_locator_map("world")
-        elif chosen in sector_actions:
-            self._show_locator_map(sector_actions[chosen])
+        elif chosen in region_actions:
+            self._show_locator_map(region_actions[chosen])
 
     def _show_locator_map(self, region="conus"):
         """Drop a clickable locator basemap onto the result deck so a point can

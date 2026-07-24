@@ -44,12 +44,59 @@ SPC_SECTORS = [
     ('se',      'Southeast',         [ -97.25,  -76.50, 24.25, 38.50]),
 ]
 
+# US states + DC + Puerto Rico — the tightest zoom tier, for picking a precise
+# point in one state. Raw bounds from Natural Earth 50m admin_1; keys are the
+# postal code, namespaced 'st_' in REGIONS so Nebraska ('ne') doesn't collide
+# with the SPC Northeast sector. AK/HI/PR overridden to their populated areas
+# (NE bounds sweep in far-western Aleutians / NW Hawaiian atolls).
+US_STATES = [
+    ('al', 'Alabama', [-88.49, -84.92, 30.23, 35.02]),      ('ak', 'Alaska', [-170.0, -129.5, 51.0, 71.5]),
+    ('az', 'Arizona', [-114.84, -109.05, 31.32, 37.0]),     ('ar', 'Arkansas', [-94.62, -89.69, 33.01, 36.5]),
+    ('ca', 'California', [-124.37, -114.13, 32.53, 42.0]),   ('co', 'Colorado', [-109.05, -102.01, 37.0, 41.0]),
+    ('ct', 'Connecticut', [-73.72, -71.8, 40.99, 42.06]),   ('de', 'Delaware', [-75.78, -75.04, 38.45, 39.84]),
+    ('dc', 'District of Columbia', [-77.12, -76.93, 38.81, 39.01]),
+    ('fl', 'Florida', [-87.61, -80.04, 24.54, 31.0]),       ('ga', 'Georgia', [-85.62, -80.87, 30.37, 35.0]),
+    ('hi', 'Hawaii', [-160.6, -154.6, 18.8, 22.4]),         ('id', 'Idaho', [-117.2, -111.05, 42.0, 48.99]),
+    ('il', 'Illinois', [-91.5, -87.04, 36.99, 42.51]),      ('in', 'Indiana', [-88.1, -84.79, 37.79, 41.76]),
+    ('ia', 'Iowa', [-96.63, -90.15, 40.38, 43.5]),          ('ks', 'Kansas', [-102.02, -94.62, 37.0, 40.0]),
+    ('ky', 'Kentucky', [-89.56, -81.97, 36.5, 39.13]),      ('la', 'Louisiana', [-94.04, -88.81, 28.98, 33.02]),
+    ('me', 'Maine', [-71.08, -66.99, 43.07, 47.46]),        ('md', 'Maryland', [-79.49, -75.04, 37.95, 39.72]),
+    ('ma', 'Massachusetts', [-73.51, -69.93, 41.25, 42.88]),('mi', 'Michigan', [-90.41, -82.14, 41.7, 48.3]),
+    ('mn', 'Minnesota', [-97.23, -89.5, 43.5, 49.37]),      ('ms', 'Mississippi', [-91.66, -88.08, 30.19, 35.0]),
+    ('mo', 'Missouri', [-95.77, -89.12, 35.99, 40.62]),     ('mt', 'Montana', [-116.05, -104.0, 44.4, 48.99]),
+    ('ne', 'Nebraska', [-104.03, -95.35, 40.0, 43.0]),      ('nv', 'Nevada', [-120.0, -114.04, 34.99, 42.0]),
+    ('nh', 'New Hampshire', [-72.55, -70.73, 42.7, 45.29]), ('nj', 'New Jersey', [-75.52, -73.91, 38.94, 41.36]),
+    ('nm', 'New Mexico', [-109.05, -103.0, 31.33, 37.0]),   ('ny', 'New York', [-79.76, -71.9, 40.52, 45.01]),
+    ('nc', 'North Carolina', [-84.32, -75.46, 33.88, 36.61]),('nd', 'North Dakota', [-104.03, -96.56, 45.94, 48.99]),
+    ('oh', 'Ohio', [-84.82, -80.52, 38.41, 42.32]),         ('ok', 'Oklahoma', [-103.0, -94.44, 33.65, 37.0]),
+    ('or', 'Oregon', [-124.54, -116.48, 42.0, 46.23]),      ('pa', 'Pennsylvania', [-80.52, -74.7, 39.72, 42.54]),
+    ('ri', 'Rhode Island', [-71.84, -71.23, 41.33, 42.02]), ('sc', 'South Carolina', [-83.36, -78.56, 32.03, 35.21]),
+    ('sd', 'South Dakota', [-104.04, -96.45, 42.51, 45.94]),('tn', 'Tennessee', [-90.29, -81.66, 34.99, 36.69]),
+    ('tx', 'Texas', [-106.67, -93.53, 25.87, 36.5]),        ('ut', 'Utah', [-114.04, -109.05, 37.0, 42.0]),
+    ('vt', 'Vermont', [-73.43, -71.51, 42.73, 45.01]),      ('va', 'Virginia', [-83.67, -75.23, 36.55, 39.45]),
+    ('wa', 'Washington', [-124.71, -116.9, 45.59, 48.99]),  ('wv', 'West Virginia', [-82.62, -77.73, 37.21, 40.65]),
+    ('wi', 'Wisconsin', [-92.9, -86.26, 42.49, 47.31]),     ('wy', 'Wyoming', [-111.05, -104.02, 41.0, 45.0]),
+    ('pr', 'Puerto Rico', [-67.3, -65.2, 17.86, 18.55]),
+]
+
+
+def _pad_extent(ext, frac=0.06, floor=0.35):
+    """Grow a raw state box by a proportional margin (min `floor` deg) so the
+    state doesn't sit edge-to-edge and points near its border stay clickable."""
+    w, e, s, n = ext
+    dx = max(floor, (e - w) * frac)
+    dy = max(floor, (n - s) * frac)
+    return [round(w - dx, 2), round(e + dx, 2), round(s - dy, 2), round(n + dy, 2)]
+
+
 REGIONS = {
     'conus': dict(extent=[-125, -66, 23, 50],  name='CONUS', scale='50m', counties='20m'),
     'world': dict(extent=[-180, 180, -60, 78], name='World', scale='110m', counties=None),
 }
 for _k, _name, _ext in SPC_SECTORS:                          # US-scale zooms: finer counties
     REGIONS[_k] = dict(extent=_ext, name=_name, scale='50m', counties='5m')
+for _k, _name, _ext in US_STATES:                            # tightest tier: padded, county detail
+    REGIONS['st_' + _k] = dict(extent=_pad_extent(_ext), name=_name, scale='50m', counties='5m')
 
 try:
     import fb_paths
