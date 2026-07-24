@@ -1657,6 +1657,61 @@ def estimate_wind_radii(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, moti
         quad_radii_nm.append(max(r_nm, 0.0))
     return quad_radii_nm
 
+def estimate_wind_radii_climo(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, motion_speed_kt):
+    """Climatological first-guess quadrant wind radii (nm; NE, SE, SW, NW).
+
+    A modified-Rankine wind profile V(r) = Vmax*(Rmw/r)^x anchored on the Knaff et al. (2016)
+    climatological radius-of-maximum-wind, with a wavenumber-1 storm-motion asymmetry laid on
+    top. This is the class of statistical model NHC/JTWC first-guess a wind field with before
+    aircraft/scatterometer fixes exist. It is the fallback used ONLY where the multi-model
+    radii consensus (real HAFS/HWRF/HMON/COAMPS-TC radii) leaves a tau/threshold empty.
+
+    Chosen over the Holland gradient-wind solver (estimate_wind_radii, still used to size the
+    cone swath) because that solver's B saturates when only vmax is known and collapses the
+    50/64-kt rings to a thin sliver -- exactly the void this fills. Like the Holland version it
+    keeps FREE intensity scaling (no radius cap) and runs longer to the right of motion.
+
+    mslp_mb is accepted for a drop-in signature match with estimate_wind_radii but unused: the
+    climatology is keyed on vmax + latitude, which is all a consensus point reliably carries."""
+    if (not np.isfinite(vmax_kt)) or vmax_kt <= V_th_kt:
+        return [0.0, 0.0, 0.0, 0.0]
+    V_th_kt = float(V_th_kt)
+    lat = abs(float(lat_deg)) if np.isfinite(lat_deg) else 15.0
+    # Knaff et al. (2016) climatological RMW (km) from vmax (kt) and latitude, clipped to a
+    # sane 6-150 nm so a degenerate fit at the extremes can't produce a zero/huge eye.
+    rmw_km = (218.3784 - 1.2014 * vmax_kt + (vmax_kt / 10.9844) ** 2
+              - (vmax_kt / 35.3052) ** 3 - 145.509 * np.cos(np.deg2rad(lat)))
+    rmw_nm = float(np.clip(rmw_km / 1.852, 6.0, 150.0))
+    x = 0.5   # canonical modified-Rankine outer-wind decay exponent
+    # Symmetric radius where the mean wind falls to the threshold: r = Rmw*(Vmax/Vth)^(1/x).
+    r_sym_nm = rmw_nm * (vmax_kt / V_th_kt) ** (1.0 / x)
+    has_motion = (motion_dir_deg is not None) and (motion_speed_kt is not None) and (motion_speed_kt > 0)
+    # ~0.6 of the translation speed projects onto the surface wind (Schwerdt-style), added
+    # vectorially -> largest to the RIGHT of motion, smallest to the left.
+    asym_kt = 0.6 * float(motion_speed_kt) if has_motion else 0.0
+    quad_azims = [45, 135, 225, 315]   # NE, SE, SW, NW
+    out = []
+    for az in quad_azims:
+        shift = asym_kt * np.sin(np.deg2rad(az - motion_dir_deg)) if has_motion else 0.0
+        V_eff = V_th_kt - shift
+        if V_eff <= 1.0:
+            r_nm = r_sym_nm * 1.6
+        else:
+            r_nm = rmw_nm * (vmax_kt / V_eff) ** (1.0 / x)
+        out.append(max(float(r_nm), 0.0))
+    return out
+
+def _nest_quads(outer, inner):
+    """Clamp an inner (stronger-wind) quad-radius list so it never exceeds the outer
+    (weaker-wind) one, per quadrant. Physically R64 <= R50 <= R34; the multi-model radii
+    consensus can mix a model-mean outer radius with a climatological inner one (or vice
+    versa) at a given point, which would otherwise draw a stronger-wind ring poking OUTSIDE a
+    weaker-wind ring. No-ops on None/empty (plot_wind_field then skips it)."""
+    if not inner or not outer:
+        return inner
+    return [min(float(i), float(o)) if (o and o > 0) else float(i)
+            for i, o in zip(inner, outer)]
+
 def _wind_field_outline(center_lon, center_lat, quad_radii):
     """The hard-quadrant 'pac-man' outline (NE/SE/SW/NW each at its own radius) as closed
     lon/lat arrays. Split out of plot_wind_field so the dimming pass can rebuild geometry."""
@@ -3446,6 +3501,62 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
     return {'lat': mean_lat, 'lon': mean_lon, 'fhr': fhr, 'vmax': mean_vmax,
             'mslp': mean_mslp, 'init': init_dt}
 
+# A-deck tech IDs whose rows carry trustworthy vortex-scale quadrant wind radii. These are the
+# same vortex-resolving hurricane models FrostByte already trusts for MSLP (MSLP_MODEL_DONORS):
+# HAFS-A/-B, HWRF, HMON, COAMPS-TC -- and their 6-h interpolated 'early' siblings. The global
+# and ensemble members (GFS/ECMWF/GEFS/EPS...) do not resolve an eyewall and either omit radii
+# or report unreliable ones, so they are deliberately excluded from the radii mean.
+RADII_DONOR_TECH_IDS = ('HFSA', 'HFAI', 'HFSB', 'HFBI', 'HWRF', 'HWFI',
+                        'HMON', 'HMNI', 'CTCX', 'CTCI', 'COTC', 'COTI')
+
+def build_consensus_radii(df_a, std_hours):
+    """Multi-model quadrant wind-radii consensus (nm; NE, SE, SW, NW) at the cone's std taus.
+
+    Averages the real rad1..rad4 the vortex-resolving hurricane models publish in the a-deck
+    (see RADII_DONOR_TECH_IDS) per quadrant / tau / threshold, so the consensus cone's wedges
+    are a genuine multi-model wind field rather than a single parametric guess. Returns a
+    threshold-major dict {34:{tau:[NE,SE,SW,NW]}, 50:{...}, 64:{...}} shaped exactly like
+    official_forecast['radii'], so it drops straight into the cone's _radii_at lookup. Taus /
+    thresholds no donor model covers are simply absent -> the caller's climatological estimator
+    (estimate_wind_radii_climo) fills them at draw time.
+
+    Only each donor's freshest cycle is used, and a quadrant a model reports as 0 (no wind that
+    far in that direction) is treated as missing rather than averaged in as a hard zero."""
+    need = ('model', 'fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date')
+    if df_a is None or len(df_a) == 0 or any(c not in getattr(df_a, 'columns', []) for c in need):
+        return {}
+    d = df_a[df_a['model'].astype(str).str.strip().isin(RADII_DONOR_TECH_IDS)].copy()
+    if d.empty:
+        return {}
+    for _c in ('fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date'):
+        d[_c] = pd.to_numeric(d[_c], errors='coerce')
+    # Keep only each donor model's newest init so a stale earlier cycle can't skew the mean.
+    d = d[d['date'] == d.groupby(d['model'].astype(str).str.strip())['date'].transform('max')]
+    std = {int(round(float(h))) for h in np.asarray(std_hours, dtype=float) if np.isfinite(h)}
+    accum = {34: {}, 50: {}, 64: {}}   # thr -> tau -> list of per-model [NE,SE,SW,NW]
+    for _, r in d.iterrows():
+        thr, tau = r['rad'], r['fhr']
+        if thr not in (34.0, 50.0, 64.0) or not np.isfinite(tau):
+            continue
+        tau = int(round(float(tau)))
+        if tau not in std:
+            continue
+        quads = [r['rad1'], r['rad2'], r['rad3'], r['rad4']]
+        quads = [float(q) if np.isfinite(q) else 0.0 for q in quads]
+        if any(q > 0 for q in quads):
+            accum[int(thr)].setdefault(tau, []).append(quads)
+    out = {34: {}, 50: {}, 64: {}}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        for thr, taus in accum.items():
+            for tau, stack in taus.items():
+                arr = np.asarray(stack, dtype=float)          # (n_models, 4)
+                arr = np.where(arr > 0, arr, np.nan)          # 0 = quadrant not reported
+                q = np.nanmean(arr, axis=0)
+                out[thr][tau] = [float(v) if np.isfinite(v) else 0.0 for v in q]
+    return {k: v for k, v in out.items() if v}
+
+
 
 # Raw ensemble-member ATCF IDs -> excluded from the cone-intensity consensus. These are the
 # faint spaghetti on the intensity chart, NOT the main model lines; averaging them would re-
@@ -4151,8 +4262,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _q0 = (_oradii0.get(_thr, {}) or {}).get(0)
         if _q0 and any(v > 0 for v in _q0):
             _dst[0] = _q0
-    if SYNTH_RADII_FALLBACK and 0 not in radii_34 and not np.isnan(lat): radii_34[0] = estimate_wind_radii(34, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
-    if SYNTH_RADII_FALLBACK and 0 not in radii_64 and not np.isnan(lat): radii_64[0] = estimate_wind_radii(64, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
+    if SYNTH_RADII_FALLBACK and 0 not in radii_34 and not np.isnan(lat): radii_34[0] = estimate_wind_radii_climo(34, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
+    if SYNTH_RADII_FALLBACK and 0 not in radii_64 and not np.isnan(lat): radii_64[0] = estimate_wind_radii_climo(64, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
 
     if len(obs_lats) > 0 and len(obs_lons) > 0:
         if obs_lats[-1] != lat or obs_lons[-1] != lon:
@@ -4308,10 +4419,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             # estimate when the deck carried no radii (e.g. a weak tau with none in the ATCF).
             def _quad_radii_34(j):
                 fhr = float(cone_fhrs[j])
-                q = radii_34.get(fhr) or radii_34.get(int(round(fhr)))
+                # Same 34-kt source the yellow wedges use: the cone's OWN radii -- official
+                # a-deck/TCM values, or the multi-model consensus harvested from the vortex
+                # models -- then the climatological estimate. So the danger swath hugs the union
+                # of the wedges instead of a divergent Holland envelope. (On a consensus cone
+                # cone_fc['radii'][34] is build_consensus_radii's output; on an official cone it
+                # is radii_34, so both branches collapse to the same dict when present.)
+                _src34 = (cone_fc.get('radii', {}) if isinstance(cone_fc, dict) else {}).get(34) or radii_34
+                q = _src34.get(fhr) or _src34.get(int(round(fhr)))
                 if not q or not any(v > 0 for v in q):
                     _dir, _spd = _motion_at(j)
-                    q = estimate_wind_radii(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
+                    q = estimate_wind_radii_climo(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
                 q = list(q or [0.0, 0.0, 0.0, 0.0])[:4]
                 q += [0.0] * (4 - len(q))
                 return [max(float(v), 0.0) for v in q]
@@ -4512,7 +4630,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 if q and any(v > 0 for v in q):
                     return q
                 if SYNTH_RADII_FALLBACK:
-                    return estimate_wind_radii(thr, vmx, mslp_pt, ylat, mdir, mspd)
+                    return estimate_wind_radii_climo(thr, vmx, mslp_pt, ylat, mdir, mspd)
                 return None
 
             _last_fc_i = len(fc_fhrs) - 1
@@ -4529,6 +4647,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     q34 = _radii_at(34, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
                     q50 = _radii_at(50, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
                     q64 = _radii_at(64, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
+                    # A point can mix sources -- model-consensus R34 with a climatological R50/R64
+                    # (or vice versa) -- so enforce R64 <= R50 <= R34 per quadrant before drawing.
+                    q50 = _nest_quads(q34, q50)
+                    q64 = _nest_quads(q50, q64)
                     # Three nested JTWC wind-radii boundaries at each point: 34 kt (yellow, outer),
                     # 50 kt (orange, middle), 64 kt (red, inner). Draw largest first so the tighter,
                     # stronger-wind envelopes stack on top. plot_wind_field no-ops on None/empty.
@@ -4649,7 +4771,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         plot_wind_field(ax, lon, lat, _r50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
     elif SYNTH_RADII_FALLBACK and ((0 in radii_34) or (0 in radii_64)):
         _m0 = float(mslp) if str(mslp) not in ('N/A', 'nan', 'None') else float('nan')
-        _q50_0 = estimate_wind_radii(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
+        _q50_0 = estimate_wind_radii_climo(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
+        _q50_0 = _nest_quads(radii_34.get(0), _q50_0)   # keep the 50-kt ring inside the 34-kt one
         plot_wind_field(ax, lon, lat, _q50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
 
     # All wedges are registered by this point (per-tau cone rings + the hour-0 rings above);
@@ -6305,6 +6428,24 @@ async def spaghetti_WPAC(storm_id: str):
                                   f"guidance (mean of main intensity-chart aids): peak {_pk} kt.")
                     except Exception as _e:
                         print(f"[DEBUG] Cone intensity re-source failed ({_e}); keeping track-mean vmax.")
+
+                    # Multi-model wind-radii consensus: average the REAL quadrant radii the
+                    # vortex-resolving hurricane models (HAFS-A/-B, HWRF, HMON, COAMPS-TC) publish
+                    # in the a-deck onto the cone, so the 34/50/64-kt wedges are a genuine model
+                    # consensus. Taus/thresholds no donor covers fall through to the
+                    # climatological estimator at draw time (estimate_wind_radii_climo).
+                    try:
+                        _cr = build_consensus_radii(df, np.asarray(consensus_forecast['fhr'], dtype=float))
+                        if _cr:
+                            consensus_forecast['radii'] = _cr
+                            print(f"[DEBUG] Multi-model wind-radii consensus attached: "
+                                  f"34kt@{len(_cr.get(34, {}))} taus, 50kt@{len(_cr.get(50, {}))}, "
+                                  f"64kt@{len(_cr.get(64, {}))} (donor: HAFS/HWRF/HMON/COAMPS-TC).")
+                        else:
+                            print("[DEBUG] No donor-model wind radii in deck -> consensus wedges "
+                                  "use the climatological estimator.")
+                    except Exception as _e:
+                        print(f"[DEBUG] Consensus wind-radii build failed ({_e}); using climatology.")
             except Exception as _e:
                 print(f"[DEBUG] Consensus cone build failed: {_e}")
                 consensus_forecast = None
