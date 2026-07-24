@@ -348,7 +348,15 @@ def _fetch_active_features(events=None, timeout=15):
     no filter it returns the whole national feed, which fetch_alerts partitions
     into polygon- and zone-based alerts so both share this single download.
     Raises on network error -- callers wrap this."""
-    params = {"status": "actual", "message_type": "alert"}
+    # status=actual drops test/exercise/system/draft alerts. We deliberately do
+    # NOT filter message_type: /alerts/active returns the CURRENT in-effect alert,
+    # and one that was later updated/expanded carries messageType=Update (or
+    # Correction), not Alert. Filtering message_type=alert silently dropped every
+    # such updated WWA -- e.g. a Flood Watch that Peachtree City expanded went
+    # missing on the regional/radar overlays while the state map (unfiltered)
+    # still showed it, so the two never matched. A cancelled alert is not active,
+    # so it can't slip through here.
+    params = {"status": "actual"}
     if events:
         params["event"] = ",".join(events)
     r = requests.get(ALERTS_URL, params=params, timeout=timeout,
