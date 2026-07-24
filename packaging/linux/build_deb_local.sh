@@ -89,6 +89,7 @@ run conda-pack -p "$PREFIX" -o fb-env.tar.gz --format tar.gz \
 # --- 4. stage the app (git archive, same as CI) -----------------------------
 echo "[4/5] staging the app (git archive HEAD)..."
 rm -rf stage && mkdir -p stage dist
+rm -f dist/frostbyte_*_amd64.deb        # clear old versions so the wildcard is unambiguous
 git archive HEAD | tar -x -C stage
 
 # --- 5. assemble the .deb ---------------------------------------------------

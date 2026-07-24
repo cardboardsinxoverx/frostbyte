@@ -85,6 +85,8 @@ Invoke-InEnv conda-pack -p $Prefix -o fb-env.tar --format tar --ignore-missing-f
 Write-Host "[4/5] assembling build tree..."
 Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force build\FrostByte\env, build\FrostByte\app, dist | Out-Null
+# Clear old installers so the FrostByte-*-Setup.exe wildcard is unambiguous.
+Remove-Item -Force dist\FrostByte-*-Setup.exe -ErrorAction SilentlyContinue
 # Use a temp tar file (NOT a PowerShell pipe — PS mangles binary streams).
 git archive -o app.tar HEAD
 tar -xf app.tar -C build\FrostByte\app
