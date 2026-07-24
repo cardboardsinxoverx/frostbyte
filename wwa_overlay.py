@@ -277,6 +277,13 @@ SPC_MCD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
 SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
 MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
 
+# WPC Mesoscale Precipitation Discussions -- the heavy-rain / flash-flood
+# counterpart to the SPC MCDs, from the same IEM host. Drawn as dashed teal
+# polygons with 'MPD ###' tags; teal reads as "water" and stays clear of the
+# violet MCDs, the flood-green WWAs, and the cyan geography.
+WPC_MPD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/wpc_mpd.geojson"
+MPD_COLOR = "#00E5B4"   # aqua-teal
+
 
 def fetch_spc_mcds(timeout=15):
     """Active SPC Mesoscale Discussions (GeoJSON polygon features) from IEM.
@@ -287,6 +294,19 @@ def fetch_spc_mcds(timeout=15):
             return r.json().get("features", [])
     except Exception as e:
         log.warning("SPC MCD fetch failed: %s", e)
+    return []
+
+
+def fetch_wpc_mpds(timeout=15):
+    """Active WPC Mesoscale Precipitation Discussions (GeoJSON polygon features)
+    from IEM -- the heavy-rain / flash-flood counterpart to the SPC MCDs. Returns
+    [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(WPC_MPD_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("WPC MPD fetch failed: %s", e)
     return []
 
 
@@ -659,21 +679,20 @@ def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
 
 
 # ---------------------------------------------------------------------------
-# SPC watches + Mesoscale Discussions -- draw (for the CONUS/sector WWA product)
+# SPC watches + Mesoscale Discussions -- draw. Watches belong on the CONUS/sector
+# WWA product (they're official hazard products). The Mesoscale Discussions (SPC
+# MCDs + WPC MPDs) are drawn on the dedicated Mesoscale Discussions chart instead
+# (draw_spc_mcds + draw_wpc_mpds) so the hazard maps stay uncluttered.
 # ---------------------------------------------------------------------------
-def draw_spc_overlays(ax, extent, *, watch_zorder=6.2, md_zorder=6.4,
-                      label_mds=True):
-    """Fetch + draw active SPC watches (parallelogram outlines) and Mesoscale
-    Discussions (dashed violet polygons with 'MD ###' tags) onto PlateCarree
+def draw_spc_watches(ax, extent, *, watch_zorder=6.2):
+    """Fetch + draw active SPC watches (parallelogram outlines) onto PlateCarree
     axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
-    clipped -- a polygon that touches the view is drawn whole. Returns
-    {'watches': n, 'mds': n, 'handles': [Patch, ...]} so the caller can fold the
-    legend entries into one combined 'Active Hazards' legend. Never raises: on
-    any failure it logs and returns what it managed to draw."""
+    clipped -- a box that touches the view is drawn whole. Returns
+    {'watches': n, 'handles': [Patch, ...]} so the caller can fold the legend
+    entries into a combined 'Active Hazards' legend. Never raises: on any failure
+    it logs and returns what it managed to draw."""
     stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
     handles = {}                                    # label -> Patch (dedup)
-
-    # --- SPC watches (parallelogram boxes) ---
     n_watch = 0
     for feat in fetch_spc_watches():
         props = feat.get("properties", {}) or {}
@@ -697,8 +716,18 @@ def draw_spc_overlays(ax, extent, *, watch_zorder=6.2, md_zorder=6.4,
             handles.setdefault(label, mpatches.Patch(
                 facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
                 linewidth=2.2, label=label))
+    log.info("SPC watches: %d in view.", n_watch)
+    return {"watches": n_watch, "handles": list(handles.values())}
 
-    # --- SPC Mesoscale Discussions (dashed violet polygons + 'MD ###' tags) ---
+
+def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
+    """Fetch + draw active SPC Mesoscale Discussions (dashed violet polygons with
+    'MD ###' tags) onto PlateCarree axis `ax`, filtered to `extent` but NOT
+    clipped. The severe-convective counterpart to the teal WPC MPDs; both are the
+    content of the dedicated Mesoscale Discussions chart. Returns
+    {'mds': n, 'handles': [Patch, ...]}. Never raises."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}
     n_md = 0
     for feat in fetch_spc_mcds():
         props = feat.get("properties", {}) or {}
@@ -733,7 +762,164 @@ def draw_spc_overlays(ax, extent, *, watch_zorder=6.2, md_zorder=6.4,
         handles.setdefault("SPC Mesoscale Discussion", mpatches.Patch(
             facecolor=mcolors.to_rgba(MD_COLOR, 0.10), edgecolor=MD_COLOR,
             linewidth=2.0, linestyle="--", label="SPC Mesoscale Discussion"))
+    log.info("SPC MCD overlay: %d mesoscale discussion(s) in view.", n_md)
+    return {"mds": n_md, "handles": list(handles.values())}
 
-    log.info("SPC overlays: %d watch(es), %d mesoscale discussion(s) in view.",
-             n_watch, n_md)
-    return {"watches": n_watch, "mds": n_md, "handles": list(handles.values())}
+
+def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
+    """Fetch + draw active WPC Mesoscale Precipitation Discussions (dashed teal
+    polygons with 'MPD ###' tags) onto PlateCarree axis `ax`, filtered to `extent`
+    (lon_min, lon_max, lat_min, lat_max) but NOT clipped -- a polygon that touches
+    the view is drawn whole. These are WPC's heavy-rain / flash-flood counterpart
+    to the violet SPC MCDs. Returns {'mpds': n, 'handles': [Patch, ...]} so the
+    caller can fold the legend entry into one combined 'Active Hazards' legend.
+    Never raises: on any failure it logs and returns what it managed to draw."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}
+    n_mpd = 0
+    for feat in fetch_wpc_mpds():
+        props = feat.get("properties", {}) or {}
+        num = props.get("num", "")
+        rings = [r for r in _geojson_rings(feat.get("geometry"))
+                 if len(r) >= 3 and _ring_hits_extent(r, extent)]
+        if not rings:
+            continue
+        for ring in rings:
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=MPD_COLOR, edgecolor="none",
+                alpha=0.05, zorder=mpd_zorder, transform=ccrs.PlateCarree()))
+            out = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=MPD_COLOR,
+                linewidth=2.2, linestyle="--", alpha=0.95,
+                zorder=mpd_zorder + 0.02, transform=ccrs.PlateCarree())
+            out.set_path_effects(stroke)
+            ax.add_patch(out)
+        # One 'MPD ###' tag per discussion, at the centroid of its largest piece.
+        if label_mpds and num != "":
+            try:
+                cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
+                ax.text(cen.x, cen.y, f"MPD {num}", ha="center", va="center",
+                        fontsize=8, fontweight="bold", color="white",
+                        zorder=mpd_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MPD_COLOR,
+                                  edgecolor="white", linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+            except Exception:
+                pass
+        n_mpd += 1
+        handles.setdefault("WPC Mesoscale Precip Disc.", mpatches.Patch(
+            facecolor=mcolors.to_rgba(MPD_COLOR, 0.10), edgecolor=MPD_COLOR,
+            linewidth=2.0, linestyle="--", label="WPC Mesoscale Precip Disc."))
+
+    log.info("WPC MPD overlay: %d mesoscale precip discussion(s) in view.", n_mpd)
+    return {"mpds": n_mpd, "handles": list(handles.values())}
+
+
+# ---------------------------------------------------------------------------
+# Mesoscale-discussion TEXT -- fetch the raw product narrative (IEM nwstext) and
+# distill a compact terminal summary (number, issuing center, valid window,
+# 'Concerning', and the SUMMARY paragraph). The GeoJSON feeds carry only
+# metadata, so the narrative needs one extra GET per discussion. Best-effort:
+# these never raise, so a text hiccup can't blank the map that called them.
+# ---------------------------------------------------------------------------
+IEM_TEXT_URL = "https://mesonet.agron.iastate.edu/api/1/nwstext/{pid}"
+
+
+def _feature_product_id(props):
+    """The IEM text-product id for a discussion feature, across schema variants."""
+    for k in ("product_id", "prod_id", "productid", "product"):
+        v = props.get(k)
+        if v:
+            return str(v)
+    return ""
+
+
+def fetch_product_text(product_id, timeout=15):
+    """Raw NWS text-product body for `product_id` (IEM nwstext API), or '' on any
+    error / empty id. Pure network read -- never raises."""
+    if not product_id:
+        return ""
+    try:
+        r = requests.get(IEM_TEXT_URL.format(pid=product_id), timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.text or ""
+    except Exception as e:
+        log.debug("product-text fetch failed for %s: %s", product_id, e)
+    return ""
+
+
+def _extract_summary(text):
+    """The 'SUMMARY...' paragraph of a mesoscale discussion, whitespace-collapsed,
+    or '' if none. Stops at the next blank line or the following '...' heading
+    (e.g. 'DISCUSSION...')."""
+    if not text:
+        return ""
+    import re
+    m = re.search(r"SUMMARY\.\.\.(.*?)(?:\n\s*\n|\n[A-Z][A-Z ]+\.\.\.)", text,
+                  re.S | re.I)
+    if not m:
+        return ""
+    return " ".join(m.group(1).split())
+
+
+def _fmt_z(iso):
+    """'HH:MMZ' from an ISO8601 UTC timestamp, or '' if unparseable."""
+    if not iso:
+        return ""
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        return datetime.fromisoformat(s).astimezone(timezone.utc).strftime("%H:%MZ")
+    except Exception:
+        return ""
+
+
+def discussion_summaries(extent, *, fetch_text=True):
+    """Active SPC MCDs + WPC MPDs intersecting `extent`, as compact summary dicts
+    (ordered SPC then WPC) for the terminal / a chart panel:
+        {kind, center, num, issued, expires, concerning, summary}
+    `kind` is 'SPC MCD' or 'WPC MPD'. With fetch_text=False the SUMMARY paragraph
+    is skipped (no per-discussion text GET). Never raises."""
+    out = []
+    for kind, center, feats in (
+            ("SPC MCD", "SPC", fetch_spc_mcds()),
+            ("WPC MPD", "WPC", fetch_wpc_mpds())):
+        for feat in feats:
+            rings = [r for r in _geojson_rings(feat.get("geometry"))
+                     if len(r) >= 3 and _ring_hits_extent(r, extent)]
+            if not rings:
+                continue
+            p = feat.get("properties", {}) or {}
+            summary = ""
+            if fetch_text:
+                summary = _extract_summary(fetch_product_text(_feature_product_id(p)))
+            out.append({
+                "kind": kind, "center": center,
+                "num": p.get("num", ""),
+                "issued": _fmt_z(p.get("issue")),
+                "expires": _fmt_z(p.get("expire")),
+                "concerning": " ".join(str(p.get("concerning") or "").split()),
+                "summary": summary,
+            })
+    return out
+
+
+def print_discussion_summaries(extent, *, printer=print, fetch_text=True):
+    """Print a compact terminal summary block for every active SPC MCD / WPC MPD
+    intersecting `extent`. Returns the number printed. Never raises."""
+    try:
+        items = discussion_summaries(extent, fetch_text=fetch_text)
+    except Exception as e:
+        log.warning("Discussion summary skipped (%s)", e)
+        return 0
+    if not items:
+        printer("  (no active SPC/WPC mesoscale discussions in view)")
+        return 0
+    for d in items:
+        valid = f"{d['issued']} - {d['expires']}".strip(" -")
+        printer(f"  ▶ {d['kind']} #{d['num']}   valid {valid}".rstrip())
+        if d["concerning"]:
+            printer(f"      Concerning: {d['concerning']}")
+        if d["summary"]:
+            printer(f"      Summary: {d['summary']}")
+    return len(items)

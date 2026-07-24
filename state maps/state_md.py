@@ -1,0 +1,257 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Shared state-level Mesoscale Discussions map (SPC MCDs + WPC MPDs).
+
+Frame-on-state: an SPC/WPC mesoscale discussion is usually bigger than one state,
+so the WHOLE polygon is drawn (its extent reads), but everything OUTSIDE the
+state is DIMMED to a faint outline over the base map's grayed non-state land, and
+the IN-STATE slice is redrawn bright (bold dashed + fill + 'MD ###' / 'MPD ###'
+tag). One implementation; the per-state entry points are the thin ga_md.py /
+al_md.py / ... wrappers that just call generate_state_md('ga').
+
+The discussion polygons + colors come from the shared wwa_overlay module (single
+source of truth, same feeds as the CONUS `md` chart). The full multi-paragraph
+SUMMARY of each in-view discussion is printed to the terminal.
+
+Run (usually via a wrapper):
+    .venv-1/bin/python state_md.py ga
+"""
+import os
+import sys
+import logging
+import importlib
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)                        # sibling state base modules
+sys.path.insert(0, os.path.dirname(HERE))       # project root -> wwa_overlay
+
+import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
+import cartopy.crs as ccrs
+from shapely.geometry import Polygon as ShpPolygon
+
+import wwa_overlay as _wwa
+
+# state code -> (base module, base-map builder, state-polygon getter, full name)
+_STATES = {
+    "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",      "Georgia"),
+    "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",      "Alabama"),
+    "fl": ("fl_wx",     "build_fl_base_map", "get_florida_polygon",      "Florida"),
+    "la": ("la_wx",     "build_la_base_map", "get_louisiana_polygon",    "Louisiana"),
+    "ms": ("ms_wx",     "build_ms_base_map", "get_mississippi_polygon",  "Mississippi"),
+    "pa": ("pa_wx",     "build_pa_base_map", "get_pennsylvania_polygon", "Pennsylvania"),
+}
+
+
+def _clip_to_state(poly_coords, state_poly):
+    """In-state exterior rings of one polygon, clipped to the state boundary; []
+    if it doesn't touch the state (mirrors the state _wwa maps' clip)."""
+    if state_poly is None:
+        return [poly_coords]
+    try:
+        p = ShpPolygon(poly_coords)
+        if not p.is_valid:
+            p = p.buffer(0)
+        inter = p.intersection(state_poly)
+        if inter.is_empty:
+            return []
+        if inter.geom_type == "Polygon":
+            geoms = [inter]
+        elif inter.geom_type in ("MultiPolygon", "GeometryCollection"):
+            geoms = list(inter.geoms)
+        else:
+            geoms = []
+        return [list(g.exterior.coords) for g in geoms
+                if getattr(g, "geom_type", "") == "Polygon" and not g.is_empty]
+    except Exception:
+        return [poly_coords]
+
+
+# The state base maps dim everything OUTSIDE the state with a "spotlight" veil at
+# zorder 6.5 (add_non_<st>_veil). To make the out-of-state extent read, the whole
+# discussion is drawn ABOVE that veil (else it's washed out and looks clipped to
+# the state); reference cities/labels sit at zorder 20+, so these stay under them.
+_TINT_Z = 6.58          # faint whole-polygon tint (out-of-state reads dimly)
+_IN_FILL_Z = 6.72       # opaque in-state fill
+_IN_HATCH_Z = 6.73      # in-state hatch
+_LINE_Z = 6.75          # the TRUE discussion boundary (dashed)
+_TAG_Z = 6.80
+_HATCH = "///"          # in-state emphasis texture
+
+
+def _draw_frame_on_state(ax, clip_patch, rings, state_poly, color, tag, extent):
+    """Frame-on-state draw of ONE discussion, ABOVE the non-state veil:
+      * a faint tint over the WHOLE polygon so its out-of-state extent reads dimly
+        over the grayed neighboring states;
+      * the IN-STATE slice emphasized with an OPAQUE fill + hatch, drawn with NO
+        border (linewidth=0 keeps the hatch but draws nothing along the state
+        line);
+      * the TRUE discussion boundary as ONE dashed outline tracing the real
+        polygon in AND out of state -- so, unlike outlining the clipped slice,
+        no extra line is ever drawn along the state border.
+    Returns True if any in-state slice drew (for the count/legend)."""
+    rings = [r for r in rings if len(r) >= 3 and _wwa._ring_hits_extent(r, extent)]
+    if not rings:
+        return False
+    in_rings = []
+    for ring in rings:
+        in_rings.extend(r for r in _clip_to_state(ring, state_poly) if len(r) >= 3)
+    if not in_rings:
+        return False
+
+    # --- Faint tint over the WHOLE polygon (dim out-of-state context) ---
+    for ring in rings:
+        f = mpatches.Polygon(ring, closed=True, facecolor=color, edgecolor="none",
+                             alpha=0.07, zorder=_TINT_Z, transform=ccrs.PlateCarree())
+        ax.add_patch(f)
+        if clip_patch:
+            f.set_clip_path(clip_patch)
+
+    # --- In-state emphasis: OPAQUE fill + hatch, NO outline (lw=0 -> the hatch
+    #     renders but nothing is drawn along the state line). ---
+    for r in in_rings:
+        fill = mpatches.Polygon(r, closed=True, facecolor=color, edgecolor="none",
+                                alpha=0.26, zorder=_IN_FILL_Z, transform=ccrs.PlateCarree())
+        ax.add_patch(fill)
+        hatch = mpatches.Polygon(r, closed=True, facecolor="none", edgecolor=color,
+                                 linewidth=0.0, hatch=_HATCH, alpha=0.6,
+                                 zorder=_IN_HATCH_Z, transform=ccrs.PlateCarree())
+        ax.add_patch(hatch)
+        if clip_patch:
+            fill.set_clip_path(clip_patch)
+            hatch.set_clip_path(clip_patch)
+
+    # --- The TRUE discussion boundary (whole polygon), dashed. Tracing the real
+    #     polygon (not the clipped slice) is what keeps a line off the state line. ---
+    stroke = [pe.withStroke(linewidth=3.2, foreground="black")]
+    for ring in rings:
+        out = mpatches.Polygon(ring, closed=True, facecolor="none", edgecolor=color,
+                               linewidth=2.3, linestyle="--", alpha=0.9,
+                               zorder=_LINE_Z, transform=ccrs.PlateCarree())
+        out.set_path_effects(stroke)
+        ax.add_patch(out)
+        if clip_patch:
+            out.set_clip_path(clip_patch)
+
+    # One tag per discussion, at the centroid of its largest in-state slice.
+    if tag:
+        try:
+            cen = ShpPolygon(max(in_rings, key=lambda r: ShpPolygon(r).area)).centroid
+            ax.text(cen.x, cen.y, tag, ha="center", va="center", fontsize=8,
+                    fontweight="bold", color="white", zorder=_TAG_Z,
+                    transform=ccrs.PlateCarree(),
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor=color,
+                              edgecolor="white", linewidth=0.8, alpha=0.92),
+                    path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+        except Exception:
+            pass
+    return True
+
+
+def generate_state_md(state):
+    """Render the <state> Mesoscale Discussions map (frame-on-state)."""
+    state = (state or "").lower()
+    if state not in _STATES:
+        raise SystemExit(f"unknown state {state!r}; choose from {sorted(_STATES)}")
+    mod_name, builder_name, poly_getter, full_name = _STATES[state]
+    base = importlib.import_module(mod_name)
+    build_base = getattr(base, builder_name)
+    get_state_poly = getattr(base, poly_getter)
+    save_fig = getattr(base, "save_frostbyte_figure")
+    outline_legend = getattr(base, "outline_legend", None)
+    add_radar = getattr(base, "add_radar_stack_with_colorbars", None)
+
+    now = datetime.now().strftime("%Y-%m-%d %I:%M %p")
+    print("\n" + "=" * 44)
+    print(f"  {full_name.upper()} MESOSCALE DISCUSSIONS MAP ")
+    print("=" * 44)
+
+    print("• Building base map...", flush=True)
+    fig, ax, clip_patch = build_base(
+        f"{full_name} · Mesoscale Discussions",
+        f"SPC MCDs · WPC MPDs · Generated: {now}",
+        right_badge="MD")
+    extent = ax.get_extent(crs=ccrs.PlateCarree())   # (lonmin, lonmax, latmin, latmax)
+
+    # Live radar context (same winterized MRMS stack the state _wwa maps carry).
+    if add_radar:
+        print("• Overlaying MRMS radar + colorbars...", flush=True)
+        try:
+            rv = add_radar(fig, ax, clip_patch)
+            print(f"  radar valid {rv} UTC." if rv else "  radar: none / unavailable.")
+        except Exception as e:
+            logging.warning(f"radar stack skipped: {e}")
+
+    state_poly = get_state_poly()
+
+    print("• Fetching SPC MCDs + WPC MPDs...", flush=True)
+    handles = {}
+    n_mcd = n_mpd = 0
+    for feat in _wwa.fetch_spc_mcds():
+        num = (feat.get("properties", {}) or {}).get("num", "")
+        rings = _wwa._geojson_rings(feat.get("geometry"))
+        if _draw_frame_on_state(ax, clip_patch, rings, state_poly, _wwa.MD_COLOR,
+                                f"MD {num}" if num != "" else "", extent):
+            n_mcd += 1
+            handles.setdefault("SPC Mesoscale Discussion", mpatches.Patch(
+                facecolor=mcolors.to_rgba(_wwa.MD_COLOR, 0.26), edgecolor=_wwa.MD_COLOR,
+                linewidth=1.5, linestyle="--", hatch="///",
+                label="SPC Mesoscale Discussion"))
+    for feat in _wwa.fetch_wpc_mpds():
+        num = (feat.get("properties", {}) or {}).get("num", "")
+        rings = _wwa._geojson_rings(feat.get("geometry"))
+        if _draw_frame_on_state(ax, clip_patch, rings, state_poly, _wwa.MPD_COLOR,
+                                f"MPD {num}" if num != "" else "", extent):
+            n_mpd += 1
+            handles.setdefault("WPC Mesoscale Precip Disc.", mpatches.Patch(
+                facecolor=mcolors.to_rgba(_wwa.MPD_COLOR, 0.26), edgecolor=_wwa.MPD_COLOR,
+                linewidth=1.5, linestyle="--", hatch="///",
+                label="WPC Mesoscale Precip Disc."))
+    print(f"  {n_mcd} SPC MCD(s), {n_mpd} WPC MPD(s) touching {state.upper()}.")
+
+    # Full discussion narrative -> terminal (the multi-paragraph SUMMARY home).
+    print("• Active discussions (summary):", flush=True)
+    try:
+        _wwa.print_discussion_summaries(extent)
+    except Exception as e:
+        logging.warning(f"discussion summary skipped: {e}")
+
+    # --- Legend (or an all-clear banner) ---
+    if handles:
+        leg = ax.legend(handles=list(handles.values()), loc="upper left",
+                        bbox_to_anchor=(0.0, 1.0), title="Mesoscale Discussions",
+                        fontsize=8.5, facecolor="white", framealpha=0.9,
+                        edgecolor="#B026FF", fancybox=True)
+        leg.set_zorder(101)
+        leg.get_title().set_color("#7A00CC")
+        leg.get_title().set_fontweight("bold")
+        leg.get_title().set_fontsize(11)
+        for t in leg.get_texts():
+            t.set_color("black")
+            t.set_fontweight("bold")
+        if outline_legend:
+            outline_legend(leg, accent="#B026FF")
+        ax.add_artist(leg)
+    else:
+        ax.text(0.5, 0.5, "No Active Mesoscale\nDiscussions", transform=ax.transAxes,
+                ha="center", va="center", fontsize=20, fontweight="bold", color="white",
+                zorder=100, bbox=dict(boxstyle="round,pad=0.6", facecolor="#006400",
+                                      edgecolor="white", linewidth=2, alpha=0.92),
+                path_effects=[pe.withStroke(linewidth=3, foreground="black")])
+
+    print("• Saving...", flush=True)
+    save_fig(fig, f"{state}_md")
+    print("✅ MD map complete.\n")
+
+
+if __name__ == "__main__":
+    st = sys.argv[1] if len(sys.argv) > 1 else "ga"
+    try:
+        generate_state_md(st)
+    except KeyboardInterrupt:
+        logging.info("MD map cancelled by user.")
+    except Exception as e:
+        logging.error(f"MD map failed: {e}", exc_info=True)
+        print(f"--- MD MAP ERROR: {e} ---")

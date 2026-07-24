@@ -439,7 +439,8 @@ PLAIN_ENGLISH = {
     "CPC 6-10 Day Precip Outlook": "Will days 6-10 lean wetter or drier than normal?",
     "CPC 8-14 Day Temp Outlook": "Will days 8-14 lean warmer or colder than normal?",
     "CPC 8-14 Day Precip Outlook": "Will days 8-14 lean wetter or drier than normal?",
-    "Watches / Warnings / Advisories + MDs": "Live map of active National Weather Service warnings, watches and advisories.",
+    "Watches / Warnings / Advisories": "Live map of active National Weather Service warnings, watches and advisories + SPC watch outlines.",
+    "Mesoscale Discussions (SPC + WPC)": "SPC Mesoscale Discussions and WPC Mesoscale Precipitation Discussions, with a terminal summary.",
     # ---- 14-day GEFS severe ----
     "14-Day Severe: Any Severe": "Ensemble chance of any severe weather each day out to 14 days.",
     "14-Day Severe: Thunderstorms": "Ensemble thunderstorm chances each day out to 14 days.",
@@ -522,7 +523,8 @@ PRODUCT_SYNONYMS = {
     "SPC Convective Outlook (Day 1)": ["severe", "tornado", "thunderstorm", "risk", "storm chance"],
     "WPC Excessive Rain (Day 1)": ["flash flood", "flooding", "heavy rain"],
     "SPC Fire Wx Outlook (Day 1)": ["fire danger", "wildfire", "red flag"],
-    "Watches / Warnings / Advisories + MDs": ["warnings", "alerts", "watch", "tornado warning", "flood warning"],
+    "Watches / Warnings / Advisories": ["warnings", "alerts", "watch", "tornado warning", "flood warning"],
+    "Mesoscale Discussions (SPC + WPC)": ["mesoscale discussion", "mcd", "mpd", "md", "spc discussion", "wpc discussion", "flash flood"],
     "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad"],
     "Satellite Imagery": ["satellite", "clouds", "goes", "himawari", "visible", "infrared"],
     "Storm Tracker / Hurricanes": ["hurricane", "typhoon", "cyclone", "tropical storm", "cone", "spaghetti", "track"],
@@ -550,7 +552,7 @@ PRODUCT_SYNONYMS = {
 # Curated starter set shown in the empty command palette (before typing).
 COMMON_PRODUCTS = [
     "Radar (Rain & Storms)",
-    "Watches / Warnings / Advisories + MDs",
+    "Watches / Warnings / Advisories",
     "State Weather Map",
     "SPC Convective Outlook (Day 1)",
     "24-h Precip Accumulation",
@@ -632,6 +634,13 @@ SCRIPT_FILES = {
     "ga_wx": "state maps/ga_wx_old.py",
     "ga_spc": "state maps/ga_spc.py",
     "ga_wwa": "state maps/ga_wwa.py",
+    # State Mesoscale Discussions (SPC MCDs + WPC MPDs), framed on the state.
+    "ga_md": "state maps/ga_md.py",
+    "al_md": "state maps/al_md.py",
+    "fl_md": "state maps/fl_md.py",
+    "la_md": "state maps/la_md.py",
+    "ms_md": "state maps/ms_md.py",
+    "pa_md": "state maps/pa_md.py",
     "al_wx": "state maps/al_wx.py",
     "fl_wx": "state maps/fl_wx.py",
     "fl_spc": "state maps/fl_spc.py",
@@ -3431,10 +3440,15 @@ class WeatherLauncherApp(QMainWindow):
         wwa_b = _menu_btn("WWA Alerts  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_wwa)
         wwa_b.setToolTip("NWS Watches / Warnings / Advisories — pick a state (GA, FL, AL, MS, LA)")
+        md_b = _menu_btn("Mesoscale Disc  ▾", self._SPECIALTY_STATE_ITEMS,
+                         self.on_generate_state_md)
+        md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
+                        "pick a state (GA, FL, AL, MS, LA, PA)")
         c2.addWidget(spc_b)
         c2.addWidget(wwa_b)
+        c2.addWidget(md_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
-        sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook or WWA Alerts")
+        sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
         c2.addWidget(sp_map_b)
         g.addWidget(col2, 0, 2)
 
@@ -3476,6 +3490,13 @@ class WeatherLauncherApp(QMainWindow):
             self.run_simple_script(f"{code}_wwa", "DYNAMIC_CONUS")
         else:
             self._error(f"No WWA map is configured for {code.upper()} yet.")
+
+    def on_generate_state_md(self, code):
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_md", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
 
     # ----------------------------------------------------------------------
     # Regional Maps tab (analysis/forecast cards + satellite catalog)
@@ -3605,9 +3626,11 @@ class WeatherLauncherApp(QMainWindow):
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
-                # NWS Watches/Warnings/Advisories + SPC watches + Mesoscale
-                # Discussions (weather_maps.py wwa; CONUS + --sector zooms).
-                groups["Hazards (WWA)"] = ["Watches / Warnings / Advisories + MDs"]
+                # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
+                # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
+                # WPC MPDs (weather_maps.py md). Both CONUS + --sector zooms.
+                groups["Hazards (WWA)"] = ["Watches / Warnings / Advisories",
+                                           "Mesoscale Discussions (SPC + WPC)"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
@@ -4931,7 +4954,8 @@ class WeatherLauncherApp(QMainWindow):
         "CPC 6-10 Day Precip Outlook": "cpc610p",
         "CPC 8-14 Day Temp Outlook": "cpc814t",
         "CPC 8-14 Day Precip Outlook": "cpc814p",
-        "Watches / Warnings / Advisories + MDs": "wwa",
+        "Watches / Warnings / Advisories": "wwa",
+        "Mesoscale Discussions (SPC + WPC)": "md",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -6857,11 +6881,14 @@ class WeatherLauncherApp(QMainWindow):
         menu = QMenu(self)
         a_spc = menu.addAction(f"SPC Outlook — {code.upper()}")
         a_wwa = menu.addAction(f"WWA Alerts — {code.upper()}")
+        a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
         chosen = menu.exec(QCursor.pos())
         if chosen is a_spc:
             self.on_generate_state_spc(code)
         elif chosen is a_wwa:
             self.on_generate_state_wwa(code)
+        elif chosen is a_md:
+            self.on_generate_state_md(code)
 
     def toggle_skewt_fields(self, choice):
         if choice == "Observed":

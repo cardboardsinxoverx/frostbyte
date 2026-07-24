@@ -31,9 +31,9 @@ import cartopy.crs as ccrs
 from datetime import datetime
 from shapely.geometry import Polygon as ShpPolygon
 
-# SPC products (keyless, from IEM -- same host the METAR/radar feeds use):
-#   Mesoscale Discussions carry polygon geometry; watches are parallelogram boxes.
-SPC_MCD_URL   = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
+# SPC watches (keyless, from IEM -- same host the METAR/radar feeds use):
+# parallelogram boxes. Mesoscale discussions (SPC MCDs / WPC MPDs) now live on
+# the dedicated Mesoscale Discussions chart (weather_maps.py `md`), not here.
 SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
 
 
@@ -47,17 +47,6 @@ def _geojson_rings(geom):
         return [c[0]]
     if t == 'MultiPolygon' and c:
         return [poly[0] for poly in c if poly]
-    return []
-
-
-def fetch_spc_mcds():
-    """Active SPC Mesoscale Discussions (polygons) from IEM. Returns [] on error."""
-    try:
-        r = requests.get(SPC_MCD_URL, timeout=15)
-        if r.status_code == 200:
-            return r.json().get('features', [])
-    except Exception as e:
-        logging.warning(f"SPC MCD fetch failed: {e}")
     return []
 
 
@@ -275,13 +264,12 @@ def generate_ga_wwa_map():
             logging.warning(f"Failed to plot alert polygon: {e}")
     print(f"  {ga_alert_count} alert(s) with Georgia coverage.")
 
-    # --- SPC watches (parallelogram boxes) + Mesoscale Discussions ---
-    # WFO county-based watches already arrive via the NWS alerts feed above; these
-    # add the SPC-issued watch OUTLINE and the mesoscale discussions. Both are
-    # GA-clipped so, like the alerts, no out-of-state area shows on this map.
-    print("• Fetching SPC watches + mesoscale discussions...", flush=True)
+    # --- SPC watches (parallelogram boxes). WFO county-based watches
+    #     already arrive via the NWS alerts feed above; this adds the
+    #     SPC-issued watch OUTLINE, GA-clipped so no out-of-state area
+    #     shows. Mesoscale discussions live on the `md` chart now. ---
+    print("• Fetching SPC watches...", flush=True)
     spc_watches = fetch_spc_watches()
-    spc_mcds = fetch_spc_mcds()
 
     n_watch = 0
     for feat in spc_watches:
@@ -311,48 +299,6 @@ def generate_ga_wwa_map():
                     facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
                     linewidth=2.2, label=label)
     print(f"  {n_watch} SPC watch(es) over GA.")
-
-    n_md = 0
-    MD_COLOR = '#B026FF'   # violet -- distinct from the red/gold/blue alert palette
-    for feat in spc_mcds:
-        props = feat.get('properties', {}) or {}
-        num = props.get('num', '')
-        # Collect all GA-clipped pieces first (a big MD can split into several).
-        ga_rings = []
-        for ring in _geojson_rings(feat.get('geometry')):
-            ga_rings.extend(r for r in _clip_polygon_to_ga(ring, ga_poly) if len(r) >= 3)
-        if not ga_rings:
-            continue
-        for ga_ring in ga_rings:
-            fill = mpatches.Polygon(ga_ring, closed=True, facecolor=MD_COLOR,
-                                    edgecolor='none', alpha=0.06, zorder=5.3,
-                                    transform=ccrs.PlateCarree())
-            ax.add_patch(fill)
-            out = mpatches.Polygon(ga_ring, closed=True, facecolor='none',
-                                   edgecolor=MD_COLOR, linewidth=2.2, linestyle='--',
-                                   alpha=0.95, zorder=5.35, transform=ccrs.PlateCarree())
-            ax.add_patch(out)
-            if clip_patch:
-                fill.set_clip_path(clip_patch)
-                out.set_clip_path(clip_patch)
-        # One "MD ###" tag per discussion, at the centroid of its largest GA piece.
-        if num != '':
-            try:
-                cen = ShpPolygon(max(ga_rings, key=lambda r: ShpPolygon(r).area)).centroid
-                ax.text(cen.x, cen.y, f"MD {num}", ha='center', va='center',
-                        fontsize=8, fontweight='bold', color='white', zorder=5.4,
-                        transform=ccrs.PlateCarree(),
-                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
-                                  edgecolor='white', linewidth=0.8, alpha=0.9),
-                        path_effects=[pe.withStroke(linewidth=1.5, foreground='black')])
-            except Exception:
-                pass
-        n_md += 1
-        if 'SPC Mesoscale Discussion' not in alert_handles:
-            alert_handles['SPC Mesoscale Discussion'] = mpatches.Patch(
-                facecolor=mcolors.to_rgba(MD_COLOR, 0.10), edgecolor=MD_COLOR,
-                linewidth=2.0, linestyle='--', label='SPC Mesoscale Discussion')
-    print(f"  {n_md} SPC mesoscale discussion(s) over GA.")
 
     # --- Legend (or an "all clear" banner if nothing is active) ---
     if alert_handles:

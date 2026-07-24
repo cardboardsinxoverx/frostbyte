@@ -11193,10 +11193,12 @@ def run_sbshear():
 def generate_wwa_map(radar=False):
     """Render the CONUS (or --sector) Watches / Warnings / Advisories chart on
     the FrostByte base map: live NWS WWA polygons (storm-based + winter zones)
-    + SPC watches + SPC Mesoscale Discussions, drawn by the shared wwa_overlay
-    module. Current-issuance only. `radar=True` underlays live MRMS base
-    reflectivity beneath the hazards. Honors --sector via the module EXTENT and
-    saves through save_map_buf (side/row crop + the GUI '✅ Saved:' line)."""
+    + SPC watches, drawn by the shared wwa_overlay module. Mesoscale discussions
+    (SPC MCDs / WPC MPDs) live on the dedicated Mesoscale Discussions chart
+    (`md`) instead, so this hazard map stays uncluttered. Current-issuance only.
+    `radar=True` underlays live MRMS base reflectivity beneath the hazards.
+    Honors --sector via the module EXTENT and saves through save_map_buf
+    (side/row crop + the GUI '✅ Saved:' line)."""
     import matplotlib.patches as mpatches
     try:
         import wwa_overlay as _wwa
@@ -11269,17 +11271,18 @@ def generate_wwa_map(radar=False):
         logging.warning(f"WWA alert draw failed: {e}")
     a_handles, a_extra = _wwa.alert_legend_handles(alerts)
 
-    # --- SPC watches + Mesoscale Discussions ---
+    # --- SPC watches (the mesoscale discussions live on the dedicated `md`
+    #     chart, not here, so this hazard map stays uncluttered) ---
     try:
-        spc = _wwa.draw_spc_overlays(ax, extent)
+        spc = _wwa.draw_spc_watches(ax, extent)
     except Exception as e:
-        logging.warning(f"SPC watch/MD overlay skipped: {e}")
-        spc = {'watches': 0, 'mds': 0, 'handles': []}
+        logging.warning(f"SPC watch overlay skipped: {e}")
+        spc = {'watches': 0, 'handles': []}
 
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
 
-    # --- One combined 'Active Hazards' legend (NWS families, then SPC watch/MD).
+    # --- One combined 'Active Hazards' legend (NWS families, then SPC watches).
     #     'No active ...' banner when the whole domain is clear. ---
     handles = a_handles + spc['handles']
     if handles:
@@ -11287,7 +11290,7 @@ def generate_wwa_map(radar=False):
     else:
         handles = [mpatches.Patch(facecolor=mcolors.to_rgba('#006400', 0.4),
                                   edgecolor='#00B000', linewidth=1.6,
-                                  label='No active WWA / watches / MDs')]
+                                  label='No active WWA / watches')]
         title = "Active Hazards"
     leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
                     edgecolor='black', labelcolor='white', fontsize=9,
@@ -11305,7 +11308,7 @@ def generate_wwa_map(radar=False):
     if valid: stamps.append(f"NWS alerts {valid}")
     if radar_valid is not None:
         stamps.append(f"MRMS {radar_valid:%H:%MZ}")
-    stamps.append("SPC watches/MDs via IEM")
+    stamps.append("SPC watches via IEM")
     ax.text(0.008, 0.012, "   ·   ".join(stamps), transform=ax.transAxes,
             fontsize=8.5, color='white', fontweight='bold', va='bottom', ha='left',
             zorder=10, path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
@@ -11335,11 +11338,169 @@ def generate_wwa_map(radar=False):
     finally:
         POST_SAVE_HOOK = _prev_hook
     logging.info(f"WWA chart: {len(alerts)} NWS alert(s), {spc['watches']} SPC "
-                 f"watch(es), {spc['mds']} mesoscale discussion(s).")
+                 f"watch(es).")
     return out_path
 
 
 def run_wwa(): generate_wwa_map(radar=_WWA_RADAR)
+
+
+def _draw_md_list_panel(ax, items, *, limit=8):
+    """Upper-left panel listing the active mesoscale discussions (tag + number,
+    issuing center, valid window, and the short 'Concerning' phrase) so the
+    numbers travel inside the saved image. Compact; overflow past `limit` is
+    noted and deferred to the terminal summary. No-op when nothing is active."""
+    if not items:
+        return
+    lines = ["Active Mesoscale Discussions"]
+    for d in items[:limit]:
+        tag = "MD" if d["kind"] == "SPC MCD" else "MPD"
+        win = f"{d['issued']}-{d['expires']}".strip("-")
+        lines.append(f"{tag} {d['num']} ({d['center']})  {win}".rstrip())
+        if d["concerning"]:
+            c = d["concerning"]
+            lines.append(f"   {c[:44] + '…' if len(c) > 46 else c}")
+    extra = len(items) - limit
+    if extra > 0:
+        lines.append(f"… +{extra} more (see terminal)")
+    ax.text(0.012, 0.985, "\n".join(lines), transform=ax.transAxes,
+            fontsize=8.2, color='white', fontweight='bold', va='top', ha='left',
+            zorder=51, linespacing=1.35,
+            path_effects=[pe.withStroke(linewidth=2.2, foreground='black')],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor=GLASS_ACCENT,
+                      boxstyle='round,pad=0.5', alpha=0.85))
+
+
+def generate_md_map():
+    """Render the dedicated Mesoscale Discussions chart on the FrostByte base map:
+    active SPC Mesoscale Discussions (violet, 'MD ###') and WPC Mesoscale
+    Precipitation Discussions (teal, 'MPD ###'), each tagged with its number, plus
+    an upper-left list of the active discussions. These mesoscale narratives are
+    pulled OFF the busy WWA hazard maps and given their own uncluttered chart here.
+    A summary of each in-view discussion (number, valid window, 'Concerning', and
+    the SUMMARY paragraph) is also printed to the terminal -- the natural home for
+    the multi-paragraph narrative. Honors --sector via the module EXTENT and saves
+    through save_map_buf (side/row crop + the GUI '✅ Saved:' line)."""
+    import matplotlib.patches as mpatches
+    try:
+        import wwa_overlay as _wwa
+    except Exception as e:
+        logging.error(f"MD product unavailable (wwa_overlay import failed: {e})")
+        return None
+
+    run_date = datetime.now(timezone.utc)
+    extent = tuple(EXTENT)
+
+    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+    # Cyan geography over a black halo (matches the WWA chart); restored after.
+    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
+    GEO_HALO = 'black'
+    try:
+        _draw_geo_features(ax)
+    finally:
+        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+
+    # Faint county reference layer so a discussion box ties to the ground it
+    # covers (same coarse/detailed switch as the WWA chart).
+    try:
+        from metpy.plots import USCOUNTIES
+        _cty_scale = '20m' if (EXTENT[1] - EXTENT[0]) > 40 else '5m'
+        ax.add_feature(USCOUNTIES.with_scale(_cty_scale), facecolor='none',
+                       edgecolor=GLASS_ACCENT, linestyle=':', linewidth=0.3,
+                       alpha=0.22, zorder=3.0)
+    except Exception as _ce:
+        logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
+
+    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                      alpha=0.4, linestyle='--')
+    gl.top_labels = False; gl.right_labels = False
+    gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+
+    _tray = add_map_glass_tray(fig, ax)
+
+    # --- SPC Mesoscale Discussions (violet) + WPC MPDs (teal) ---
+    try:
+        mcd = _wwa.draw_spc_mcds(ax, extent)
+    except Exception as e:
+        logging.warning(f"SPC MCD overlay skipped: {e}")
+        mcd = {'mds': 0, 'handles': []}
+    try:
+        mpd = _wwa.draw_wpc_mpds(ax, extent)
+    except Exception as e:
+        logging.warning(f"WPC MPD overlay skipped: {e}")
+        mpd = {'mpds': 0, 'handles': []}
+
+    draw_interstates_from_shapefile(ax)
+    draw_major_cities(ax)
+
+    # --- Active-discussion list panel (numbers ride inside the image) ---
+    try:
+        items = _wwa.discussion_summaries(extent, fetch_text=False)
+    except Exception as e:
+        logging.warning(f"Discussion list skipped: {e}")
+        items = []
+    _draw_md_list_panel(ax, items)
+
+    # --- Full summary (with the SUMMARY paragraph) to the TERMINAL -- the home
+    #     for the multi-paragraph narrative that won't fit on the map. ---
+    print("\n• Active SPC/WPC mesoscale discussions in view:")
+    try:
+        _wwa.print_discussion_summaries(extent)
+    except Exception as e:
+        logging.warning(f"Discussion summary print skipped: {e}")
+
+    # --- Legend ---
+    handles = mcd['handles'] + mpd['handles']
+    if not handles:
+        handles = [mpatches.Patch(facecolor=mcolors.to_rgba('#006400', 0.4),
+                                  edgecolor='#00B000', linewidth=1.6,
+                                  label='No active mesoscale discussions')]
+    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
+                    edgecolor='black', labelcolor='white', fontsize=9,
+                    title="Mesoscale Discussions", fancybox=True,
+                    handletextpad=0.4)
+    leg.set_zorder(50)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    outline_legend(leg)
+    ax.add_artist(leg)
+
+    # Source / valid-time stamp, bottom-left.
+    ax.text(0.008, 0.012, f"SPC MCDs · WPC MPDs via IEM   ·   {run_date:%H:%MZ}",
+            transform=ax.transAxes, fontsize=8.5, color='white', fontweight='bold',
+            va='bottom', ha='left', zorder=10,
+            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+            bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                      boxstyle='round,pad=0.35', alpha=0.85))
+
+    # NOTE: draw_glass_map_header applies sector_title() itself -- pass raw.
+    draw_glass_map_header(fig, "Mesoscale Discussions  ·  SPC + WPC",
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    out_path = os.path.join(OUTPUT_DIR, sector_filename(
+        f"md_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+    global POST_SAVE_HOOK
+    _prev_hook = POST_SAVE_HOOK
+    POST_SAVE_HOOK = _crop_sides_and_rows
+    try:
+        save_map_buf(buf, out_path)
+    finally:
+        POST_SAVE_HOOK = _prev_hook
+    logging.info(f"MD chart: {mcd['mds']} SPC MCD(s), {mpd['mpds']} WPC MPD(s).")
+    return out_path
+
+
+def run_md(): generate_md_map()
 
 
 # --- NWS outlook products (CONUS + --sector) ------------------------
@@ -11444,7 +11605,7 @@ def _finish_animation(frames_dir, frames, fps):
 # same current chart under misleading past-hour labels.
 _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
-                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa'}
+                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa', 'md'}
 
 
 def main():
@@ -11555,9 +11716,11 @@ def main():
     subparsers.add_parser('cpc814t', parents=[outlook_parent], help='CPC 8-14 Day Temperature Outlook')
     subparsers.add_parser('cpc814p', parents=[outlook_parent], help='CPC 8-14 Day Precipitation Outlook')
     _wwa_p = subparsers.add_parser('wwa', parents=[sector_parent],
-                                   help='Watches/Warnings/Advisories + SPC watches + Mesoscale Discussions (CONUS + --sector)')
+                                   help='Watches/Warnings/Advisories + SPC watches (CONUS + --sector)')
     _wwa_p.add_argument('--radar', action='store_true',
                         help='underlay live MRMS base reflectivity beneath the hazards')
+    subparsers.add_parser('md', parents=[sector_parent],
+                          help='Mesoscale Discussions: SPC MCDs + WPC MPDs, with terminal summary (CONUS + --sector)')
     subparsers.add_parser('sbcape', parents=[sector_parent], help='Surface-Based CAPE & CIN (RAP)')
     subparsers.add_parser('mlcape', parents=[sector_parent], help='100-mb Mixed-Layer CAPE & CIN (computed from RAP profiles)')
     subparsers.add_parser('mucape', parents=[sector_parent], help='Most-Unstable CAPE & CIN (RAP 255-0 mb layer)')
@@ -11669,6 +11832,7 @@ def main():
         'cpc610t': run_cpc610t, 'cpc610p': run_cpc610p,
         'cpc814t': run_cpc814t, 'cpc814p': run_cpc814p,
         'wwa': run_wwa,
+        'md': run_md,
     }
 
     if args.command not in command_functions:
