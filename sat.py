@@ -1299,6 +1299,37 @@ SLIDER_SAT = "himawari"                          # Himawari-9 full disk
 HIMAWARI_DISK_EXTENT = [95, 190, -12, 52]
 FLOATER_HALF_DEG = 7.5
 
+
+def _square_axes_extent(ax):
+    """Shrink the longer of the two projected axis spans so a storm floater renders
+    as a true square. The floater box is defined as +/-box_deg in lon/lat, but the
+    map is drawn in the satellite's geostationary projection where meridians
+    converge with latitude and foreshorten toward the limb -- so an equal-degree
+    box comes out as a portrait rectangle (worse the farther the storm sits from
+    the sub-satellite point). We square by SHRINKING the long side (not growing the
+    short one): the short side already spans real imagery, so a square built from it
+    is fully data-covered -- growing instead would push the frame into longitude the
+    upstream crop already discarded, leaving empty margins. Symmetric about centre,
+    so the storm stays centred. Cartopy holds aspect='equal', so a square in metres
+    is a square on screen."""
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    if not (dx > 0 and dy > 0) or abs(dx - dy) < 1e-6 * max(dx, dy):
+        return
+    side = min(dx, dy)
+    xc, yc = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    ax.set_xlim(xc - side / 2, xc + side / 2)
+    ax.set_ylim(yc - side / 2, yc + side / 2)
+
+
+# Storm floaters rendered through plot_goes (GOES ABI + Himawari ISatSS radiance).
+# Their CUSTOM_REGIONS box is squared in projected space so the map isn't portrait.
+_SQUARE_FLOATER_REGIONS = frozenset({
+    'goes_east_floater', 'goes_west_floater',
+    'himawari_floater', 'himawari_raw_floater',
+})
+
 # SLIDER (CIRA pre-rendered) versions of the Himawari geographic sectors. Same
 # extents as the raw ISatSS sectors, but rendered from SLIDER's stitched product
 # tiles (GeoColor / IR band_13 / WV band_08/09/10) cropped to the sector box.
@@ -2357,6 +2388,11 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     
     if custom_extent:
         ax.set_extent(custom_extent, crs=ccrs.PlateCarree())
+        # title_region is set only for storm floaters (fixed sectors leave it None);
+        # square their box in projected space so an off-nadir Meteosat floater isn't
+        # a portrait rectangle, matching the GOES/Himawari floaters.
+        if title_region:
+            _square_axes_extent(ax)
     else:
         ax.set_global()
 
@@ -3501,6 +3537,8 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         logging.info(f"Applying custom extent for region: {region}")
         current_extent_lonlat = CUSTOM_REGIONS[region]
         ax.set_extent(current_extent_lonlat, crs=ccrs.PlateCarree())
+        if region in _SQUARE_FLOATER_REGIONS:
+            _square_axes_extent(ax)
     elif region in HEMISPHERE_REGIONS:
         # Crop the GOES-East full disk to a hemisphere in the NATIVE geostationary
         # projection (curved, "cut like CONUS"), not a flat PlateCarree reproject.
