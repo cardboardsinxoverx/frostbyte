@@ -12,9 +12,12 @@ box reads the same on radar as it does on the state map.
 Distribution-safe: no API key, no bundled shapefiles, one HTTPS GET, and a clean
 no-op on any failure (offline, timeout, throttle) so the host map still renders.
 
-Zone-based products (most winter/heat watches & advisories) carry no geometry in
-the alerts feed -- they reference UGC zones -- so they're skipped here; resolving
-those needs the NWS zone shapefile, a separate follow-up.
+Many products (the winter/cold suite, the flood/heat/fire/wind/air-quality
+families and the marine advisories/warnings) carry NO geometry in the alerts feed
+-- they reference UGC zones -- so they're resolved to geometry separately via
+fetch_zone_alerts (per-zone endpoint, disk-cached) and merged in by fetch_alerts
+when winter=True. The whole active feed is fetched once and split into the
+polygon and zone passes.
 
 Entry points:
     alerts, valid = fetch_active_alerts(extent)      # network
@@ -48,9 +51,17 @@ _ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
 # NWS asks every client to send a descriptive User-Agent with contact info.
 _UA = "FrostByte-WX/1.0 (weather map overlay; usmclane92@gmail.com)"
 
-# Winter/cold WWAs are ZONE-based (no polygon in the alerts feed -- they list
-# forecast/county zones), so they're fetched + resolved separately from the
-# storm-based warnings. This is the winter suite the radar overlay adds.
+# Many WWAs are ZONE-based -- they carry NO polygon in the alerts feed and
+# instead list forecast/county (UGC) zones: the whole winter/cold suite, the
+# flood watches, the heat suite, air quality, wind, fire, fog, surf, and the
+# marine advisories/warnings. All of them go silently missing unless we resolve
+# their zones to geometry, so the overlay pulls EVERY zone-based W/W/A rather
+# than an allowlist -- an event is a zone WWA if it ends in Warning/Watch/
+# Advisory (the WWA triad) or is one of a few non-triad hazard products below,
+# minus the non-weather civil/AMBER products the alerts feed also carries.
+#
+# WINTER_ZONE_EVENTS is kept as documentation of the winter/cold suite and for
+# callers that want to fetch a specific subset via fetch_zone_alerts(events=...).
 WINTER_ZONE_EVENTS = [
     "Winter Storm Warning", "Winter Storm Watch", "Winter Weather Advisory",
     "Ice Storm Warning", "Blizzard Warning", "Blizzard Watch",
@@ -61,6 +72,35 @@ WINTER_ZONE_EVENTS = [
     "Freeze Warning", "Freeze Watch", "Hard Freeze Warning", "Hard Freeze Watch",
     "Frost Advisory",
 ]
+
+# Zone-based hazard products that do NOT end in Warning/Watch/Advisory but still
+# belong on the chart.
+_ZONE_WWA_EXTRA = {"Air Quality Alert"}
+
+# Products the alerts feed carries that are NOT weather hazards -- civil / AMBER /
+# administrative. Several end in "Warning" (Civil Danger Warning, ...), so the
+# WWA-triad suffix test would wrongly include them; this denylist keeps them off
+# a weather map.
+_NON_WX_EVENTS = {
+    "Law Enforcement Warning", "Civil Danger Warning", "Civil Emergency Message",
+    "Nuclear Power Plant Warning", "Radiological Hazard Warning",
+    "Shelter In Place Warning", "Hazardous Materials Warning",
+    "Local Area Emergency", "911 Telephone Outage Emergency",
+    "Child Abduction Emergency", "Administrative Message", "Test Message",
+    "Evacuation Immediate", "Fire Warning",
+}
+
+
+def _is_zone_wwa(event):
+    """True if `event` is a zone-based Watch/Warning/Advisory we should draw --
+    any WWA-triad product (plus a few named non-triad hazards), excluding the
+    non-weather civil/AMBER products the feed also carries."""
+    e = event or ""
+    if e in _NON_WX_EVENTS:
+        return False
+    if e.endswith(("Warning", "Watch", "Advisory")):
+        return True
+    return e in _ZONE_WWA_EXTRA
 
 # ---------------------------------------------------------------------------
 # Color scheme -- ported verbatim from state maps/ga_wx_old.py so the radar
@@ -85,6 +125,7 @@ _SEVERITY_RANK = {
     "Severe Thunderstorm Warning": 80, "Snow Squall Warning": 78,
     "Flash Flood Warning": 70, "Special Marine Warning": 60,
     "Dust Storm Warning": 55, "Flood Warning": 40, "Flood Advisory": 20,
+    "Flash Flood Watch": 38, "Flood Watch": 35,
     # winter / cold (below convective)
     "Blizzard Warning": 52, "Ice Storm Warning": 50, "Winter Storm Warning": 45,
     "Lake Effect Snow Warning": 44, "Freezing Rain Advisory": 36,
@@ -93,6 +134,17 @@ _SEVERITY_RANK = {
     "Extreme Cold Warning": 27, "Wind Chill Warning": 26, "Hard Freeze Warning": 24,
     "Freeze Warning": 22, "Wind Chill Advisory": 18, "Cold Weather Advisory": 16,
     "Freeze Watch": 15, "Hard Freeze Watch": 15, "Frost Advisory": 14,
+    # heat / fire / wind / marine / air-quality / fog / surf (broad zone areas;
+    # ranked below the convective + flood warnings so they read as backdrop).
+    "Extreme Heat Warning": 41, "Excessive Heat Warning": 41,
+    "Extreme Heat Watch": 31, "Excessive Heat Watch": 31, "Heat Advisory": 19,
+    "Red Flag Warning": 47, "Fire Weather Watch": 33,
+    "Hurricane Force Wind Warning": 62, "Storm Warning": 58, "Gale Warning": 46,
+    "High Wind Warning": 43, "High Wind Watch": 33, "Wind Advisory": 19,
+    "Lake Wind Advisory": 17, "Small Craft Advisory": 12, "Brisk Wind Advisory": 12,
+    "Coastal Flood Warning": 40, "Coastal Flood Watch": 33, "Coastal Flood Advisory": 18,
+    "High Surf Warning": 39, "High Surf Advisory": 18,
+    "Dense Fog Advisory": 15, "Dense Smoke Advisory": 13, "Air Quality Alert": 11,
 }
 
 
@@ -136,6 +188,20 @@ def decide_alert_color(event, severity, headline="", description=""):
         return "#FF7F50"
     if "Freezing Fog" in event: return "#008080"
     if "Fog" in event:          return "#808080"
+    # Marine wind hazards (Small Craft / Gale / (marine) Storm / Hurricane Force
+    # Wind / Brisk Wind) -> a slate-purple band, distinct from the land palette.
+    if ("Small Craft" in event or "Gale" in event or event == "Storm Warning"
+            or "Hurricane Force Wind" in event or "Brisk Wind" in event
+            or "Marine" in event):
+        return "#7A4FBF" if "Warning" in event else "#8E7CC3"
+    # Non-marine wind (High Wind / Wind Advisory / Lake Wind) -> tan/goldenrod.
+    if "Wind" in event:
+        return "#8B6914" if "Warning" in event else "#C19A6B"
+    if "Air Quality" in event: return "#8F9779"
+    if "Smoke" in event or "Dust" in event or "Ashfall" in event:
+        return "#B5651D" if "Warning" in event else "#C89060"
+    if "Surf" in event:
+        return "#2E8B8B" if "Warning" in event else "#6FC0C0"
     return ALERT_COLORS.get(severity, ALERT_COLORS["Unknown"])
 
 
@@ -276,21 +342,27 @@ def _ring_hits_extent(ring, extent):
                 or max(ys) < lat_min or min(ys) > lat_max)
 
 
-def fetch_active_alerts(extent, timeout=15, events=None, include_statements=False):
-    """Return (alerts, valid_str) for active NWS alerts with polygon geometry
-    intersecting `extent` (lon_min, lon_max, lat_min, lat_max). Each alert is
-    {event, severity, headline, color, rank, rings:[[(lon,lat),...]]}. `events`
-    optionally restricts to a comma-joined NWS event list (lighter payload).
-    Informational "... Statement" products (Special/Marine/Severe Weather
-    Statement) are dropped unless include_statements=True -- they aren't WWAs and
-    would just add gray boxes. Raises on network error -- callers wrap this."""
+def _fetch_active_features(events=None, timeout=15):
+    """Raw GeoJSON features from the active-alerts feed (one HTTPS GET). `events`
+    optionally restricts to a comma-joined NWS event list (lighter payload); with
+    no filter it returns the whole national feed, which fetch_alerts partitions
+    into polygon- and zone-based alerts so both share this single download.
+    Raises on network error -- callers wrap this."""
     params = {"status": "actual", "message_type": "alert"}
     if events:
         params["event"] = ",".join(events)
     r = requests.get(ALERTS_URL, params=params, timeout=timeout,
                      headers={"User-Agent": _UA, "Accept": "application/geo+json"})
     r.raise_for_status()
-    feats = r.json().get("features", [])
+    return r.json().get("features", [])
+
+
+def _build_polygon_alerts(feats, extent, include_statements=False):
+    """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
+    {event, severity, headline, color, rank, rings:[[(lon,lat),...]]}, sorted so
+    severe paints last. Informational "... Statement" products (Special/Marine/
+    Severe Weather Statement) are dropped unless include_statements=True. Pure --
+    no network."""
     alerts = []
     for f in feats:
         p = f.get("properties", {}) or {}
@@ -311,14 +383,24 @@ def fetch_active_alerts(extent, timeout=15, events=None, include_statements=Fals
             "rings": rings,
         })
     alerts.sort(key=lambda a: a["rank"])           # low rank first -> severe on top
+    return alerts
+
+
+def fetch_active_alerts(extent, timeout=15, events=None, include_statements=False):
+    """Return (alerts, valid_str) for active NWS alerts with polygon geometry
+    intersecting `extent` (lon_min, lon_max, lat_min, lat_max). `events`
+    optionally restricts to a comma-joined NWS event list (lighter payload).
+    Raises on network error -- callers wrap this."""
+    feats = _fetch_active_features(events, timeout)
+    alerts = _build_polygon_alerts(feats, extent, include_statements)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     return alerts, valid
 
 
 # ---------------------------------------------------------------------------
-# Zone-based alerts (winter/cold): resolve UGC forecast/county zones to geometry
-# via the per-zone endpoint (the /zones list endpoint drops geometry), cached to
-# disk since zone shapes are static.
+# Zone-based alerts (winter/cold, heat, wind, marine, air quality, ...): resolve
+# UGC forecast/county zones to geometry via the per-zone endpoint (the /zones
+# list endpoint drops geometry), cached to disk since zone shapes are static.
 # ---------------------------------------------------------------------------
 _zone_cache = None
 
@@ -335,12 +417,23 @@ def _load_zone_cache():
 
 
 def _save_zone_cache():
+    # Atomic write (temp file in the same dir + os.replace) so two GUI map jobs
+    # rendering at once can't interleave into a half-written file -- a torn
+    # nws_zone_geom.json would fail to parse next load and silently drop the whole
+    # accumulated cache. os.replace is atomic on the same filesystem.
     try:
-        os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
-        with open(_ZONE_CACHE_FILE, "w") as f:
+        d = os.path.dirname(_ZONE_CACHE_FILE)
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             json.dump(_zone_cache, f)
+        os.replace(tmp, _ZONE_CACHE_FILE)
     except Exception as e:
         log.debug("zone cache save skipped (%s)", e)
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
 
 
 def _zone_type(zid):
@@ -388,22 +481,21 @@ def _shape_rings(geom):
     return []
 
 
-def fetch_zone_alerts(extent, timeout=20, events=None):
-    """Return the zone-based (winter/cold) alerts intersecting `extent`. Each
-    alert's affected forecast/county zones are resolved to geometry and UNIONED
-    (so the warning area shows as one clean boundary, not a mesh of county lines).
-    Raises on the alerts fetch -- callers wrap this."""
-    events = events or WINTER_ZONE_EVENTS
-    r = requests.get(ALERTS_URL, timeout=timeout,
-                     params={"status": "actual", "message_type": "alert",
-                             "event": ",".join(events)},
-                     headers={"User-Agent": _UA, "Accept": "application/geo+json"})
-    r.raise_for_status()
+def _build_zone_alerts(feats, extent, timeout=15, keep=None):
+    """Zone-based (non-polygon) alerts from raw `feats` intersecting `extent`.
+    Each alert's affected forecast/county zones are resolved to geometry and
+    UNIONED (so the area shows as one clean boundary, not a mesh of county lines).
+    `keep(event)` filters which products to include (default: every zone WWA).
+    Does the per-zone geometry fetch; raises only if that fetch is wrapped by the
+    caller. Otherwise pure over `feats`."""
+    keep = keep or _is_zone_wwa
     per_alert, ids = [], set()
-    for f in r.json().get("features", []):
+    for f in feats:
         if f.get("geometry") is not None:
             continue                              # polygon-carrying -> storm path
         p = f.get("properties", {}) or {}
+        if not keep(p.get("event", "") or ""):
+            continue
         zids = [u.rstrip("/").split("/")[-1] for u in (p.get("affectedZones") or [])]
         zids = [z for z in zids if z]
         if not zids:
@@ -443,17 +535,37 @@ def fetch_zone_alerts(extent, timeout=20, events=None):
     return alerts
 
 
+def fetch_zone_alerts(extent, timeout=20, events=None):
+    """Return the zone-based alerts intersecting `extent`. With no `events` the
+    whole active feed is pulled and every zone WWA kept (see _is_zone_wwa); pass
+    `events` to restrict to a specific comma-joined NWS event list. Raises on the
+    alerts fetch -- callers wrap this."""
+    feats = _fetch_active_features(events, timeout)
+    keep = None if not events else (lambda e: True)   # explicit list -> keep all
+    return _build_zone_alerts(feats, extent, timeout=min(timeout, 15), keep=keep)
+
+
 def fetch_alerts(extent, timeout=15, winter=True):
-    """Merged (storm-based polygon + optional winter/cold zone-based) alerts for
-    `extent`, sorted so severe paints last. Returns (alerts, valid_str). The
-    storm-based fetch's failure propagates; winter is best-effort (logged, then
-    skipped) so a zone-endpoint hiccup never blanks the convective warnings."""
-    alerts, valid = fetch_active_alerts(extent, timeout=timeout)
+    """Merged (storm-based polygon + optional zone-based) alerts for `extent`,
+    sorted so severe paints last. Returns (alerts, valid_str). When `winter` is
+    set, the zone-resolved pass adds EVERY zone-based W/W/A that carries no
+    polygon -- the winter/cold suite, the flood/heat/fire/wind/marine/air-quality
+    families, etc. -- which would otherwise be dropped. The whole active feed is
+    downloaded ONCE and partitioned into the polygon and zone passes. The
+    polygon fetch's failure propagates; the zone pass is best-effort (logged,
+    then skipped) so a zone-endpoint hiccup never blanks the convective warnings.
+
+    (`winter` is a legacy name -- it now toggles ALL zone-based alerts, not just
+    the winter suite; kept for the existing callers.)"""
+    feats = _fetch_active_features(timeout=timeout)
+    alerts = _build_polygon_alerts(feats, extent)
+    valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if winter:
         try:
-            alerts = alerts + fetch_zone_alerts(extent, timeout=max(timeout, 20))
+            alerts = alerts + _build_zone_alerts(feats, extent,
+                                                 timeout=max(timeout, 20))
         except Exception as e:
-            log.warning("Winter zone alerts skipped (%s)", e)
+            log.warning("Zone-based alerts skipped (%s)", e)
     alerts.sort(key=lambda a: a["rank"])
     return alerts, valid
 
