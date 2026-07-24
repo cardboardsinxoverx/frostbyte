@@ -1450,6 +1450,66 @@ def _remap_forced_floater(region, sat_override, product_code):
     return region, sat_override
 
 
+# Reverse of the floater-satellite maps (plus Himawari's auto-pick region) so the
+# off-disk guard can name the floater region that WOULD see an off-disk storm.
+_SAT_FLOATER_REGION = {
+    "goes-19": "goes_east_floater",
+    "goes-18": "goes_west_floater",
+    "himawari": "himawari_floater",
+    "meteosat-0deg": "meteosat_0_floater",
+    "meteosat-9": "meteosat_iodc_floater",
+}
+
+
+def _storm_projects_on_disk(sat_id, lon_c, lat_c):
+    """True if (lon_c, lat_c) falls on the visible geostationary disk of the bird
+    `sat_id` (a GEO_SATS key). Points beyond the limb transform to NaN in the
+    satellite's Geostationary projection -- that's exactly what later makes
+    set_extent raise 'Axis limits cannot be NaN or Inf'."""
+    meta = GEO_SATS.get(sat_id)
+    if meta is None:
+        return True  # unknown bird: don't block on a guess
+    proj = ccrs.Geostationary(central_longitude=meta['lon'],
+                              satellite_height=35785863.0,
+                              sweep_axis=meta.get('sweep', 'x'))
+    p = proj.transform_points(ccrs.PlateCarree(),
+                              np.asarray([float(lon_c)]), np.asarray([float(lat_c)]))
+    return bool(np.isfinite(p[0, 0]) and np.isfinite(p[0, 1]))
+
+
+def _fmt_lonlat(lon, lat):
+    """'128.4E/19.0N'-style label for a storm fix (handles both hemispheres)."""
+    return (f"{abs(float(lon)):.1f}°{'E' if lon >= 0 else 'W'}/"
+            f"{abs(float(lat)):.1f}°{'N' if lat >= 0 else 'S'}")
+
+
+def _assert_floater_on_disk(region, sat_override, storm_obj):
+    """Fail fast when a satellite-forcing floater targets a storm off that bird's
+    visible disk. Without this every frame projects the storm center to NaN and
+    dies at set_extent with the opaque 'Axis limits cannot be NaN or Inf' -- after
+    fetching all the imagery, so an animation churns through the whole fan-out
+    before reporting '0 frames rendered'. Here we catch it once, up front, and name
+    the floater region(s) that CAN see the storm. Only forced-satellite floaters
+    are gated; himawari_floater auto-picks its longitude, so it's never off-disk."""
+    if region not in _FORCED_FLOATER_SAT or not storm_obj:
+        return
+    lat_c = storm_obj.get('lat'); lon_c = storm_obj.get('lon')
+    if lat_c is None or lon_c is None:
+        return
+    sat_id = sat_override or _FORCED_FLOATER_SAT[region]
+    if _storm_projects_on_disk(sat_id, lon_c, lat_c):
+        return
+    alt = sorted({rgn for sid, rgn in _SAT_FLOATER_REGION.items()
+                  if sid != sat_id and _storm_projects_on_disk(sid, lon_c, lat_c)})
+    label = GEO_SATS.get(sat_id, {}).get('label', sat_id)
+    name = storm_obj.get('name') or storm_obj.get('id') or 'storm'
+    msg = (f"{name} at {_fmt_lonlat(lon_c, lat_c)} is off the {label} visible disk "
+           f"-- {region} cannot image it.")
+    if alt:
+        msg += " Use " + " or ".join(alt) + " instead."
+    raise RuntimeError(msg)
+
+
 def _crop_goes_to_box(ds, lon_c, lat_c, half_deg, pad=1.15):
     """Slice an ABI full-disk dataset (x/y are scan angles in radians) down to the
     geostationary bounding box around (lon_c, lat_c) ± half_deg, so a storm floater
@@ -5831,6 +5891,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         if _sev_floater:
             _floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                 storm_id, storm_lat, storm_lon, basin)
+            _assert_floater_on_disk(region, sat_override, _floater_storm)
             _slon = _norm_lon180(_floater_storm['lon'])
             _slat = _floater_storm['lat']
             _floater_extent = [_slon - box_deg, _slon + box_deg,
@@ -6113,6 +6174,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             if _goes_raw_floater:
                 _raw_floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                     storm_id, storm_lat, storm_lon, basin)
+                _assert_floater_on_disk(region, sat_override, _raw_floater_storm)
                 _slon = _norm_lon180(_raw_floater_storm['lon'])
                 _slat = _raw_floater_storm['lat']
                 CUSTOM_REGIONS[region] = [_slon - box_deg, _slon + box_deg,
@@ -6791,6 +6853,9 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                   "meteosat_0_floater", "meteosat_iodc_floater"):
         _emit_progress(0.01, "Resolving storm (one-time)...")
         storm_obj = _resolve_floater_storm(storm_id, storm_lat, storm_lon, basin)
+        # Fail fast if the storm is off the forced bird's disk, before fanning out
+        # 48 renders that would each die at set_extent with a NaN-extent error.
+        _assert_floater_on_disk(region, sat_override, storm_obj)
         _emit_progress(0.02, f"Locked on {storm_obj.get('name', 'storm')}; rendering {n_frames} frames...")
 
     rendered = []  # (offset, temp_path)
