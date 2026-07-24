@@ -77,6 +77,7 @@ from interactive_viewer import InteractiveViewer
 from sector_map import (SatSectorMapDialog, RadarMapDialog, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
+                        GaugeMapDialog,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
@@ -6587,16 +6588,18 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
 
-        # Single-station hydrograph: type an ICAO / lat-lon and get the nearest
-        # NWPS gauge's stage trace + flood-category bands (the same 'gauge'
-        # product the click-to-inspect "River gauge here" menu produces).
+        # Single-station hydrograph: type a UGC / gauge id / ICAO / lat-lon (or
+        # click 🗺 to pick a gauge on a map) and get its stage trace +
+        # flood-category bands (the same 'gauge' product the click-to-inspect
+        # "River gauge here" menu produces).
         r = _hrow(hyd)
         r.addWidget(_bold("Single River Gauge"))
-        self.hydro_gauge_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
+        self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
         r.addWidget(self.hydro_gauge_loc, 1)
-        gl = QLabel("nearest gauge → stage hydrograph w/ flood thresholds")
+        gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
+        r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
         r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
 
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
@@ -7498,7 +7501,8 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_hydro_gauge(self):
         loc = self.hydro_gauge_loc.text().strip()
         if not loc:
-            self._error("Valid ICAO or lat/lon required (e.g., KATL or 34.1/-84.8).")
+            self._error("Enter a UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon "
+                        "— or click 🗺 Map to pick a gauge.")
             return
         script = SCRIPT_FILES.get("hydro_maps")
         if not (script and os.path.exists(script)):
@@ -7506,6 +7510,17 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script, "gauge", "--loc", loc]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_hydro_gauge_map(self):
+        """Clickable river-gauge map (sector_map.py): every NWPS gauge as a
+        category-colored dot; the nearest to the cursor lights up, a click fills
+        the box with its NWS id and, if the dialog's checkbox is on, plots it."""
+        dlg = GaugeMapDialog(self)
+        if not dlg.exec() or not dlg.picked_key:
+            return
+        self.hydro_gauge_loc.setText(dlg.picked_key)
+        if dlg.generate_now:
+            self.on_run_hydro_gauge()
 
     def on_run_snow(self):
         prod = {"Snow depth (SNODAS)": "snowdepth",

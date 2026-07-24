@@ -30,6 +30,7 @@ USAGE:  python3 hydro_maps.py <floodstatus|floodoutlook|streamflow> --region <na
 import os
 import re
 import sys
+import glob
 import json
 import math
 import time
@@ -45,6 +46,7 @@ import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import matplotlib.dates as mdates
 from matplotlib.lines import Line2D
+from matplotlib.path import Path
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 try:
@@ -96,21 +98,45 @@ INACTIVE = ('not_defined', 'out_of_service', 'obs_not_current',
 # ===========================================================================
 # FETCH  (one CONUS NWPS call serves every region + product; cached ~1 h)
 # ===========================================================================
-def _nwps_bbox(xmin, ymin, xmax, ymax, tries=3):
-    """One NWPS bbox query -> raw gauge list. Retries on 5xx/timeouts (the API
-    504s on large/slow queries), so tiling + retry beats one giant CONUS call."""
+def _nwps_bbox(xmin, ymin, xmax, ymax, tries=4):
+    """One NWPS bbox query -> raw gauge list, or None if EVERY attempt failed, so
+    callers can tell a rate-limited/errored tile from a genuinely empty one (an
+    ocean tile returns []). Retries on 5xx/timeouts and, with a longer growing
+    backoff, on 429 rate-limits (the API throttles rapid tile bursts)."""
     for t in range(tries):
+        wait = 2.0 * (t + 1)
         try:
             r = requests.get(NWPS, params={'bbox.xmin': xmin, 'bbox.ymin': ymin,
                              'bbox.xmax': xmax, 'bbox.ymax': ymax, 'srid': 'EPSG_4326'},
                              headers=_HDRS, timeout=90)
             if r.status_code == 200:
                 return r.json().get('gauges', [])
+            if r.status_code == 429:                          # throttled: back off harder
+                wait = 6.0 * (t + 1)
             log.info("NWPS bbox HTTP %s (try %d/%d)", r.status_code, t + 1, tries)
         except Exception as e:                                # noqa: BLE001
             log.info("NWPS bbox %s (try %d/%d)", type(e).__name__, t + 1, tries)
-        time.sleep(2.0 * (t + 1))
-    return []
+        if t < tries - 1:
+            time.sleep(wait)
+    return None
+
+
+def _latest_good_cache(exclude=None):
+    """The prior NWPS cache with the MOST gauges (best spatial coverage), used to
+    backfill a rate-limited fetch. Max-by-count skips earlier truncated caches.
+    `exclude` is a path to ignore (this hour's own file). -> list or None."""
+    best = None
+    for p in glob.glob(os.path.join(CACHE_DIR, "nwps_*.json")):
+        if exclude and os.path.abspath(p) == os.path.abspath(exclude):
+            continue
+        try:
+            with open(p) as f:
+                d = json.load(f)
+        except Exception:                                    # noqa: BLE001
+            continue
+        if d and (best is None or len(d) > len(best)):
+            best = d
+    return best
 
 
 def fetch_gauges(max_age_min=60):
@@ -132,8 +158,13 @@ def fetch_gauges(max_age_min=60):
     tiles = [(xs[i], ys[j], xs[i + 1], ys[j + 1])
              for i in range(len(xs) - 1) for j in range(len(ys) - 1)]
     by_lid = {}
+    failed = 0
     for n, (x0, y0, x1, y1) in enumerate(tiles):
-        for g in _nwps_bbox(x0, y0, x1, y1):
+        rows = _nwps_bbox(x0, y0, x1, y1)
+        if rows is None:                     # tile rate-limited/errored (NOT empty)
+            failed += 1
+            rows = []
+        for g in rows:
             st = g.get('status', {}) or {}
             obs, fc = st.get('observed', {}) or {}, st.get('forecast', {}) or {}
             try:
@@ -153,12 +184,35 @@ def fetch_gauges(max_age_min=60):
             }
         print(f"PROGRESS {0.1 + 0.85 * (n + 1) / len(tiles):.3f} "
               f"NWPS tiles {n + 1}/{len(tiles)} · {len(by_lid)} gauges", flush=True)
+        if n < len(tiles) - 1:
+            time.sleep(0.5)                  # pace tiles so we don't trip the 429 throttle
     out = list(by_lid.values())
+
+    # A rate-limited fetch drops WHOLE regions (e.g. everything east of ~83°W).
+    # Never let that truncated set become the canonical hourly cache and poison
+    # every product/region: backfill the gaps from the best prior cache, and only
+    # persist when we end up with full coverage (a clean fetch, or a successful
+    # backfill). A partial with nothing to fall back on is served but NOT saved,
+    # so the next call retries instead of locking the gap in for the whole hour.
+    complete = failed == 0
+    if failed:
+        prev = _latest_good_cache(exclude=cache)
+        if prev:
+            merged = {g['lid']: g for g in prev}
+            merged.update({g['lid']: g for g in out})        # fresh tiles win
+            out = list(merged.values())
+            complete = True
+            log.warning("NWPS: %d/%d tiles failed; backfilled from last good "
+                        "cache -> %d gauges.", failed, len(tiles), len(out))
+        else:
+            log.warning("NWPS: %d/%d tiles failed, no prior cache to backfill; "
+                        "serving %d gauges without caching.", failed, len(tiles), len(out))
     if not out:
         raise RuntimeError("NWPS returned no gauges (service down?).")
-    with open(cache, 'w') as f:
-        json.dump(out, f)
-    log.info("NWPS: %d gauges cached", len(out))
+    if complete:
+        with open(cache, 'w') as f:
+            json.dump(out, f)
+        log.info("NWPS: %d gauges cached", len(out))
     return out
 
 
@@ -281,6 +335,10 @@ def render_streamflow(region='conus', output=None):
 # POINT HYDROGRAPH  (nearest NWPS gauge to a clicked lat/lon)
 # ===========================================================================
 NWPS_GAUGE = "https://api.water.noaa.gov/nwps/v1/gauges"
+NWS_ZONE_URL = "https://api.weather.gov/zones"     # UGC county/zone -> geometry
+# Observed flood-category severity for ranking gauges within a UGC area
+# (higher = worse). Anything else (no_flooding / not_defined / None) ranks 0.
+_CAT_SEVERITY = {'major': 4, 'moderate': 3, 'minor': 2, 'action': 1}
 # Flood-category threshold line colors (match the map legend CATS).
 _CAT_ORDER = [('major', '#e040fb'), ('moderate', '#f44336'),
               ('minor', '#ff9800'), ('action', '#ffd54f')]
@@ -300,6 +358,108 @@ def _nearest_gauge(lat, lon, max_deg=1.5):
         raise RuntimeError(f"No river gauge within {max_deg}° of "
                            f"{lat:.2f},{lon:.2f} (nearest {bestd:.2f}°).")
     return best, bestd
+
+
+def _zone_geom(ugc, timeout=20):
+    """(rings, label) for a UGC county/zone code from the NWS zones API. `rings`
+    is a list of exterior rings [(lon, lat), ...]; `label` is e.g. 'Forsyth, GA'.
+    Zone shapes are static, so successful lookups are cached to disk. Returns
+    ([], ugc) on any failure."""
+    ugc = ugc.upper()
+    ztype = 'county' if len(ugc) >= 3 and ugc[2] == 'C' else 'forecast'
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache = os.path.join(CACHE_DIR, f"zone_{ugc}.json")
+    if os.path.exists(cache):
+        try:
+            with open(cache) as f:
+                d = json.load(f)
+            return d['rings'], d.get('label', ugc)
+        except Exception:                                # noqa: BLE001
+            pass
+    try:
+        r = requests.get(f"{NWS_ZONE_URL}/{ztype}/{ugc}", timeout=timeout,
+                         headers={'User-Agent': _HDRS['User-Agent'],
+                                  'Accept': 'application/geo+json'})
+        if r.status_code != 200:
+            return [], ugc
+        j = r.json() or {}
+    except Exception:                                    # noqa: BLE001
+        return [], ugc
+    geom = j.get('geometry') or {}
+    props = j.get('properties') or {}
+    coords = geom.get('coordinates') or []
+    if geom.get('type') == 'Polygon':
+        raw = [coords[0]] if coords else []
+    elif geom.get('type') == 'MultiPolygon':
+        raw = [poly[0] for poly in coords if poly]       # exterior ring per part
+    else:
+        raw = []
+    rings = [[(float(x), float(y)) for x, y in ring] for ring in raw if ring]
+    nm, st = props.get('name'), props.get('state')
+    label = f"{nm}, {st}" if nm and st else (nm or ugc)
+    if rings:
+        try:
+            with open(cache, 'w') as f:
+                json.dump({'rings': rings, 'label': label}, f)
+        except Exception:                                # noqa: BLE001
+            pass
+    return rings, label
+
+
+def _rings_bbox_centroid(rings):
+    """(xmin, ymin, xmax, ymax, clat, clon) for a set of (lon, lat) rings."""
+    xs = [p[0] for ring in rings for p in ring]
+    ys = [p[1] for ring in rings for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys),
+            sum(ys) / len(ys), sum(xs) / len(xs))
+
+
+def _in_rings(rings, lon, lat):
+    """True if (lon, lat) falls inside any of the exterior rings."""
+    return any(Path(ring).contains_point((lon, lat)) for ring in rings)
+
+
+def _gauge_for_ugc(ugc):
+    """Resolve a UGC county/zone code to the single most relevant NWPS gauge:
+    the one at the highest observed flood category inside that area, tie-broken
+    by proximity to the area centroid (so when nothing is flooding this reduces
+    to nearest-to-centroid). Queries ONLY the county/zone bbox -- not the ~10 k
+    national set -- with the cached national set as a fallback only if that small
+    query comes back rate-limited or empty. Returns (lid, context)."""
+    rings, label = _zone_geom(ugc)
+    if not rings:
+        raise RuntimeError(f"Could not resolve UGC '{ugc}' via the NWS zones API "
+                           f"-- check the code, or use a gauge id / lat-lon.")
+    xmin, ymin, xmax, ymax, clat, clon = _rings_bbox_centroid(rings)
+    cand = []                                    # (lid, lat, lon, obs_category)
+    pad = 0.05                                    # nudge the bbox past the border
+    for g in _nwps_bbox(xmin - pad, ymin - pad, xmax + pad, ymax + pad):
+        try:
+            glat, glon = float(g['latitude']), float(g['longitude'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _in_rings(rings, glon, glat):
+            cat = ((g.get('status', {}) or {}).get('observed', {}) or {}).get('floodCategory')
+            cand.append((g.get('lid'), glat, glon, cat))
+    if not cand:                                  # rate-limited or genuinely none
+        log.info("County bbox query empty for %s; using cached national set.", ugc)
+        for g in fetch_gauges():
+            if _in_rings(rings, g['lon'], g['lat']):
+                cand.append((g['lid'], g['lat'], g['lon'], g.get('obs_cat')))
+    if not cand:
+        raise RuntimeError(f"No NWPS river gauge found within {label} ({ugc}).")
+    clat_cos = math.cos(math.radians(clat))
+
+    def _rank(c):
+        _lid, glat, glon, cat = c
+        return (_CAT_SEVERITY.get(cat, 0),
+                -math.hypot(glat - clat, (glon - clon) * clat_cos))
+    lid, _glat, _glon, cat = max(cand, key=_rank)
+    pick = 'most-flooded' if _CAT_SEVERITY.get(cat, 0) > 0 else 'nearest to centroid'
+    log.info("UGC %s (%s): %d gauge(s) in area, picked %s (%s, cat=%s).",
+             ugc, label, len(cand), lid, pick, cat or 'none')
+    return lid, {'kind': 'ugc', 'ugc': ugc, 'label': label, 'pick': pick,
+                 'n': len(cand)}
 
 
 def _parse_series(sec):
@@ -324,13 +484,21 @@ def _parse_series(sec):
     return ts, vs, name, units
 
 
-def render_gauge(lat, lon, output=None):
-    """River hydrograph (observed + NWM/RFC forecast) for the NWPS gauge nearest
-    a clicked lat/lon, with flood-category threshold bands — the point companion
-    to the flood maps."""
-    g, dist = _nearest_gauge(lat, lon)
-    lid = g['lid']
-    log.info("Nearest gauge to %.3f,%.3f = %s (%.2f°)", lat, lon, lid, dist)
+def render_gauge(lat=None, lon=None, lid=None, context=None, output=None):
+    """River hydrograph (observed + NWM/RFC forecast) with flood-category
+    threshold bands — the point companion to the flood maps. Target the gauge
+    either directly by `lid` (from a UGC or gauge-id lookup) or by `lat`/`lon`
+    (the nearest gauge to a clicked point). `context` drives the sub-header
+    locator line."""
+    if lid is None:
+        if lat is None or lon is None:
+            raise ValueError("render_gauge needs a gauge lid or both lat & lon.")
+        g, dist = _nearest_gauge(lat, lon)
+        lid = g['lid']
+        context = {'kind': 'nearest', 'lat': lat, 'lon': lon, 'dist': dist}
+        log.info("Nearest gauge to %.3f,%.3f = %s (%.2f°)", lat, lon, lid, dist)
+    context = context or {'kind': 'id'}
+    log.info("Rendering hydrograph for gauge %s.", lid)
     meta = requests.get(f"{NWPS_GAUGE}/{lid}", headers=_HDRS, timeout=45).json()
     sf = requests.get(f"{NWPS_GAUGE}/{lid}/stageflow", headers=_HDRS, timeout=45).json()
     to, vo, pname, punits = _parse_series(sf.get('observed', {}) or {})
@@ -399,7 +567,7 @@ def render_gauge(lat, lon, output=None):
 
     cur = vo[-1] if vo else (vf[0] if vf else float('nan'))
     ocat = (meta.get('status', {}) or {}).get('observed', {}).get('floodCategory') \
-        or g.get('obs_cat') or 'n/a'
+        or 'n/a'
 
     def _abbr(x):                                    # wfo/state come as dicts
         return (x.get('abbreviation') or x.get('name') or '') if isinstance(x, dict) else (x or '')
@@ -412,11 +580,19 @@ def render_gauge(lat, lon, output=None):
     # centred on a taller glass plate, matching the map products.
     draw_frostbyte_header(fig, title, x0=0.07, x1=0.97, band_bottom=0.90,
                           plate_h=0.075, badge_size=0.11, badge_align='center')
+    kind = context.get('kind')
+    if kind == 'nearest':
+        locator = (f"nearest gauge to {context['lat']:.2f}, {context['lon']:.2f} "
+                   f"({context['dist']:.2f}°)")
+    elif kind == 'ugc':
+        locator = (f"{context['label']} [{context['ugc']}]  ·  {context['pick']} "
+                   f"of {context['n']} gauge(s) in area")
+    else:
+        locator = f"gauge {lid}"
     fig.text(0.07, 0.877,
              f"NOAA NWPS / National Water Model   ·   {locbits}   ·   current "
              f"{pname.lower()} {cur:.1f} {punits} ({str(ocat).replace('_', ' ')})"
-             f"   ·   nearest gauge to {lat:.2f}, {lon:.2f} ({dist:.2f}°)   ·   "
-             f"dashed = flood categories",
+             f"   ·   {locator}   ·   dashed = flood categories",
              fontsize=10, color=GLASS_ACCENT, fontweight='bold',
              path_effects=TEXT_OUTLINE, ha='left', va='center')
 
@@ -465,6 +641,28 @@ def _parse_location(loc_input):
     return round(a['lat'], 4), round(a['lon'], 4)
 
 
+def _resolve_loc(loc_input):
+    """Resolve a --loc string to a render target, WITHOUT the national gauge
+    crawl where possible:
+      ('lid', lid, context)   -- a UGC county/zone code (GAC117) or a raw NWS
+                                 gauge id (LWRG1): the gauge is targeted directly.
+      ('point', lat, lon)     -- lat/lon or an ICAO code: nearest gauge to that
+                                 point (the original click-to-inspect behavior).
+    """
+    s = loc_input.strip().upper()
+    # UGC county/zone: 2-letter state + C|Z + 3 digits (GAC117 county, GAZ021 zone).
+    if re.fullmatch(r'[A-Z]{2}[CZ]\d{3}', s):
+        lid, ctx = _gauge_for_ugc(s)
+        return ('lid', lid, ctx)
+    # Raw NWS gauge id (NWSLI): 5 alphanumerics, 4 leading letters + a digit
+    # (e.g. LWRG1, CEDG1). No ICAO is 5 chars, so this can't collide with one.
+    if len(s) == 5 and s[:4].isalpha() and s[-1].isdigit():
+        return ('lid', s, {'kind': 'id'})
+    # Everything else (lat/lon, ICAO) -> a point; nearest gauge as before.
+    lat, lon = _parse_location(loc_input)
+    return ('point', lat, lon)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="FrostByte NWM/NWPS river flood & streamflow maps.")
     p.add_argument('product', choices=list(_PRODUCTS) + ['gauge', 'regions'])
@@ -473,7 +671,8 @@ def main(argv=None):
     p.add_argument('--lat', type=float, default=None, help="latitude (gauge product)")
     p.add_argument('--lon', type=float, default=None, help="longitude (gauge product)")
     p.add_argument('--loc', default=None,
-                   help="ICAO or lat/lon for gauge product (e.g. KATL or 34.1/-84.8)")
+                   help="gauge target: UGC county/zone (GAC117), NWS gauge id "
+                        "(LWRG1), ICAO (KATL), or lat/lon (34.1/-84.8)")
     args = p.parse_args(argv)
     if args.product == 'regions':
         for k, v in REGIONS.items():
@@ -481,12 +680,16 @@ def main(argv=None):
         return
     if args.product == 'gauge':
         if args.loc:
-            lat, lon = _parse_location(args.loc)
+            target = _resolve_loc(args.loc)
+            if target[0] == 'lid':
+                render_gauge(lid=target[1], context=target[2], output=args.output)
+            else:
+                render_gauge(lat=target[1], lon=target[2], output=args.output)
         elif args.lat is not None and args.lon is not None:
-            lat, lon = args.lat, args.lon
+            render_gauge(lat=args.lat, lon=args.lon, output=args.output)
         else:
-            p.error("gauge needs --loc (ICAO or lat/lon) or --lat and --lon")
-        render_gauge(lat, lon, output=args.output)
+            p.error("gauge needs --loc (UGC, gauge id, ICAO, or lat/lon) "
+                    "or --lat and --lon")
         return
     _PRODUCTS[args.product](region=args.region, output=args.output)
 

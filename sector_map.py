@@ -524,6 +524,10 @@ class MapPanel:
         self.pix = None
         self._loading = None
         self._loader = None
+        # Set True when a rebuild supersedes this panel: an in-flight async
+        # basemap render then no-ops instead of painting a stale-extent pixmap
+        # or touching scene items that scene.clear() has already deleted.
+        self._cancelled = False
         # Callers build MapPanel as a local and discard it once __init__
         # returns; with the async load below the panel must outlive that to
         # receive the render signal, so pin it to the owner dialog.
@@ -603,6 +607,8 @@ class MapPanel:
     def _place_pixmap(self, path):
         """GUI-thread slot: turn the rendered PNG into the scene background.
         QPixmap must be built on the GUI thread, so this never runs in _work."""
+        if self._cancelled:                # a later rebuild replaced this panel
+            return
         pm = QPixmap(path)
         if pm.isNull():
             self._on_load_failed("empty basemap")
@@ -612,16 +618,24 @@ class MapPanel:
         self.pix.setZValue(-1e9)           # above the bg placeholder, below all
         self.width, self.height = pm.width(), pm.height()
         if self._loading is not None:
-            self.scene.removeItem(self._loading)
+            try:                           # scene.clear() may have deleted it
+                self.scene.removeItem(self._loading)
+            except RuntimeError:
+                pass
             self._loading = None
 
     def _on_load_failed(self, _msg):
         # Leave the ocean placeholder up — every dot/box is still selectable,
         # the map just has no coastlines this session.
+        if self._cancelled:
+            return
         if self._loading is not None:
-            self._loading.setText("Map background unavailable (offline?) — "
-                                  "sites are still selectable")
-            self._center_loading()
+            try:
+                self._loading.setText("Map background unavailable (offline?) — "
+                                      "sites are still selectable")
+                self._center_loading()
+            except RuntimeError:
+                pass
 
     def rect_for(self, e):
         lon0, lon1, lat0, lat1 = self.extent
@@ -1621,6 +1635,191 @@ class StateMapDialog(_BaseMapDialog):
 
 
 # ---------------------------------------------------------------------------
+# River gauge picker — every NWPS gauge as a category-colored dot; the nearest
+# gauge to the cursor lights up live, click selects it (COD-style, scales to the
+# ~12 k national set via nearest-neighbour search instead of 12 k hover items).
+# ---------------------------------------------------------------------------
+def load_hydro_gauges():
+    """All NWPS river gauges from hydro_maps, cache-preferring: instant if any
+    gauge cache exists (the usual case once a hydro map has been drawn); only a
+    cold start triggers the tiled fetch. -> list of {lid,name,lat,lon,obs_cat,
+    fcst_cat,flow} dicts."""
+    import hydro_maps
+    cached = hydro_maps._latest_good_cache()
+    return cached if cached else hydro_maps.fetch_gauges()
+
+
+class _GaugeSignals(QObject):
+    """Carries the off-thread gauge-load result back to the GUI thread."""
+    ready = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+
+class GaugeMapDialog(_BaseMapDialog):
+    """Pick an NWPS river gauge on a map: every gauge is a dot colored by its
+    observed flood category (matching the flood-status maps); the nearest gauge
+    to the cursor lights up live, click selects it. picked_key = the gauge's NWS
+    id (lid), which the GUI's River-gauge box takes verbatim (hydro_maps.py gauge
+    --loc <lid>). A Region combo switches the framed area (hydro_maps.REGIONS)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select river gauge on map")
+        import numpy as np
+        self._np = np
+        self._hint = ("Move the cursor — the nearest river gauge lights up · "
+                      "click to select it · wheel zooms, middle-drag pans")
+        self.readout.setText("Loading river gauges…")
+        self.generate_chk.setText("Plot immediately on pick")
+        self.side_scroll.setVisible(False)
+
+        import hydro_maps
+        self.regions = {v.get("name", k): list(v["extent"])
+                        for k, v in hydro_maps.REGIONS.items()}
+        try:
+            self._catcol = dict(hydro_maps.CAT_COLOR)
+        except Exception:                        # noqa: BLE001
+            self._catcol = {}
+        self._flood = ("major", "moderate", "minor", "action")
+
+        self.top_row.addWidget(QLabel("Region"))
+        self.region_combo = QComboBox()
+        self.region_combo.addItems(list(self.regions.keys()))
+        self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.top_row.addWidget(self.region_combo)
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet(f"color:{PAL['muted']};")
+        self.top_row.addWidget(self.count_lbl)
+        self.top_row.addStretch(1)
+
+        self._gauges = None          # full national set once the loader returns
+        self._panel = None
+        self._sub = []               # gauges currently in the framed region
+        self._lats = np.zeros(0)
+        self._lons = np.zeros(0)
+        self._near = None            # currently-highlighted gauge dict
+        self._near_marker = None
+        self._near_tag = None
+
+        # Load off-thread: a warm cache is an instant JSON read, but a cold start
+        # hits the tiled NWPS fetch, which must not freeze the dialog on open.
+        self._sig = _GaugeSignals()
+        self._sig.ready.connect(self._on_loaded)
+        self._sig.failed.connect(self._on_load_failed)
+        threading.Thread(target=self._load_worker, daemon=True).start()
+
+    def _load_worker(self):
+        try:
+            self._sig.ready.emit(load_hydro_gauges())
+        except Exception as e:                   # noqa: BLE001
+            self._sig.failed.emit(str(e))
+
+    def _on_load_failed(self, msg):
+        self.readout.setText(f"Could not load gauges: {msg}")
+
+    def _on_loaded(self, gauges):
+        self._gauges = gauges or []
+        self.readout.setText(self._hint)
+        self._rebuild()
+
+    def _rebuild(self):
+        if self._gauges is None:                 # still loading; combo changed
+            return
+        np = self._np
+        # Retire any prior panel so its in-flight basemap render can't repaint
+        # into (or crash on) the scene we're about to clear.
+        for p in getattr(self, "_live_map_panels", []):
+            p._cancelled = True
+        self.scene.clear()
+        self._near = None
+        ext = self.regions[self.region_combo.currentText()]
+        sub = [g for g in self._gauges
+               if ext[0] <= g["lon"] <= ext[1] and ext[2] <= g["lat"] <= ext[3]]
+        self._sub = sub
+        nflood = sum(1 for g in sub if g.get("obs_cat") in self._flood)
+        self.count_lbl.setText(f"· {len(sub)} gauges ({nflood} at/above flood)")
+
+        panel = MapPanel(self.scene, self, ext, {}, 1500.0 / (ext[1] - ext[0]))
+        self._panel = panel
+        # Dots colored by observed flood category, all BELOW the hover catcher
+        # (zValue < -1e5) so the catcher receives every click; flooding gauges
+        # sit above the quiet ones and are drawn larger.
+        for g in sub:
+            cat = g.get("obs_cat")
+            is_flood = cat in self._flood
+            r = 3.0 if is_flood else 1.5
+            d = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r)
+            d.setPos(panel.pos_for(g["lon"], g["lat"]))
+            d.setPen(QPen(Qt.PenStyle.NoPen))
+            c = QColor(self._catcol.get(cat, "#26a69a"))
+            if not is_flood:
+                c.setAlpha(150)
+            d.setBrush(QBrush(c))
+            d.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            d.setZValue(-5e5 if is_flood else -1e6)
+            self.scene.addItem(d)
+
+        self._lats = np.array([g["lat"] for g in sub]) if sub else np.zeros(0)
+        self._lons = np.array([g["lon"] for g in sub]) if sub else np.zeros(0)
+
+        catcher = _HoverCatcher(QRectF(panel.x0, panel.y0,
+                                       panel.width, panel.height), self)
+        self.scene.addItem(catcher)
+        m = QGraphicsEllipseItem(-6, -6, 12, 12)
+        m.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.4)
+        m.setPen(pen); m.setBrush(QBrush(Qt.GlobalColor.transparent))
+        m.setZValue(6e6)
+        tag = QGraphicsSimpleTextItem("", m)
+        f = QFont(); f.setPointSizeF(8.5); f.setBold(True); tag.setFont(f)
+        tag.setBrush(QBrush(QColor(PAL["cyan_hi"]))); tag.setPos(9, -16)
+        m.setVisible(False)
+        self.scene.addItem(m)
+        self._near_marker, self._near_tag = m, tag
+        self.view.fit_all()
+
+    def _lonlat_at(self, sp):
+        p = self._panel
+        return (p.extent[0] + (sp.x() - p.x0) / p.ppd,
+                p.extent[3] - (sp.y() - p.y0) / p.ppd)
+
+    def _nearest(self, lon, lat):
+        if len(self._lats) == 0:
+            return None
+        np = self._np
+        cl = np.cos(np.radians(lat))
+        d2 = (self._lats - lat) ** 2 + ((self._lons - lon) * cl) ** 2
+        return self._sub[int(np.argmin(d2))]
+
+    # -- _HoverCatcher callbacks ----------------------------------------
+    def _on_catcher_move(self, sp):
+        g = self._nearest(*self._lonlat_at(sp))
+        if not g or self._near_marker is None:
+            return
+        self._near = g
+        self._near_marker.setPos(self._panel.pos_for(g["lon"], g["lat"]))
+        self._near_marker.setVisible(True)
+        self._near_tag.setText(g.get("lid") or "")
+        la, lo = g["lat"], g["lon"]
+        cat = (g.get("obs_cat") or "n/a").replace("_", " ")
+        flow = g.get("flow")
+        fl = f"  ·  {flow:.1f} kcfs" if isinstance(flow, (int, float)) else ""
+        self.readout.setText(
+            f"{g.get('lid')} — {g.get('name') or ''}   ·   {cat}{fl}   ·   "
+            f"{abs(la):.2f}°{'S' if la < 0 else 'N'} "
+            f"{abs(lo):.2f}°{'W' if lo < 0 else 'E'}")
+
+    def _on_catcher_leave(self):
+        if self._near_marker is not None:
+            self._near_marker.setVisible(False)
+        self.readout.setText(self._hint)
+
+    def _on_catcher_click(self, sp):
+        if self._near:
+            self.on_pick(self._near.get("lid"),
+                         self._near.get("name") or self._near.get("lid"))
+
+
+# ---------------------------------------------------------------------------
 # Standalone demo
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
@@ -1650,6 +1849,8 @@ if __name__ == "__main__":
         dlg = NearestStationDialog()
     elif mode.startswith("rou") or mode.startswith("cross"):
         dlg = RouteMapDialog()
+    elif mode.startswith("gau") or mode.startswith("hyd") or mode.startswith("riv"):
+        dlg = GaugeMapDialog()
     elif mode.startswith("st"):
         dlg = StateMapDialog(state_labels=_STATES)
     else:
