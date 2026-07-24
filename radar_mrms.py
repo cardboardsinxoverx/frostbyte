@@ -638,11 +638,53 @@ def crop_region(lon180, lat, data, extent):
     return lon180[jx.min():jx.max() + 1], lat[iy.min():iy.max() + 1], sub
 
 
+# County boundaries: metpy's US county shapefile, cached per scale so a loop of
+# frames pays the load once. The finest layer under the state/coast lines -- a
+# thin, faint cyan mesh that lets a viewer place an echo down to the county
+# without competing with the (bolder, dotted) state borders above it.
+_COUNTY_FEATURES = {}
+
+
+def _county_feature(scale):
+    """metpy USCOUNTIES feature at `scale` ('20m'/'5m'/'500k'), memoized. Returns
+    None if metpy (or the shapefile download) is unavailable, so the caller just
+    skips counties rather than failing the whole frame."""
+    if scale in _COUNTY_FEATURES:
+        return _COUNTY_FEATURES[scale]
+    feat = None
+    try:
+        from metpy.plots import USCOUNTIES
+        feat = USCOUNTIES.with_scale(scale)
+    except Exception as _e:                                   # pragma: no cover
+        log.warning("County boundaries unavailable (%s); skipping.", _e)
+    _COUNTY_FEATURES[scale] = feat
+    return feat
+
+
+def _add_counties(ax, extent, color=GLASS_ACCENT):
+    """Draw US county lines over `ax`, resolution scaled to the view width so a
+    CONUS frame stays light (coarse 20m) while a tight sector gets crisp detail
+    (500k). Drawn above the radar mesh but below the state/coast lines (and the
+    WWA polygons), styled as a faint cyan mesh. Best-effort: any failure is
+    swallowed so the frame still renders."""
+    lon_span = abs(extent[1] - extent[0])
+    scale = '20m' if lon_span > 26 else ('5m' if lon_span > 11 else '500k')
+    feat = _county_feature(scale)
+    if feat is None:
+        return
+    try:
+        ax.add_feature(feat, edgecolor=color, facecolor='none',
+                       linewidth=0.35, alpha=0.32, zorder=2.2)
+    except Exception as _e:                                   # pragma: no cover
+        log.warning("County draw failed (%s); skipping.", _e)
+
+
 # --------------------------------------------------------------------------
 # Render
 # --------------------------------------------------------------------------
 def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT,
-                     wwa=False, wwa_alerts=None, winterize='off', ptype=None):
+                     wwa=False, wwa_alerts=None, winterize='off', ptype=None,
+                     counties=True):
     """Render one already-downloaded MRMS GRIB2 into a themed frame. Shared by the
     single-frame path and the animator (one file -> one PNG).
 
@@ -693,6 +735,9 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                       transform=ccrs.PlateCarree(), shading='nearest', zorder=1.5)
 
     # FrostByte geography (cyan coastlines/borders/states over dark halo) + frame.
+    # County lines go on first so the bolder state/coast strokes overdraw them.
+    if counties:
+        _add_counties(ax, extent)
     if _HAVE_THEME:
         _add_frost_map_features(ax, res='50m', states=True, borders=True)
         _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
@@ -778,14 +823,21 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    fig.savefig(out_path, dpi=140, facecolor='black', bbox_inches='tight',
-                pad_inches=0.15)
+    # Save with the figure's OWN facecolor (draw_dynamic_background retones it to
+    # the texture's dark vignette edge, '#171b26') so nothing outside the texture
+    # is bare black. pad_inches=0 is the key: any pad is drawn OUTSIDE the
+    # [0,0,1,1] texture axes as a FLAT fill, which reads as a ring/frame no matter
+    # its color. With no pad, bbox_inches='tight' crops to the full-figure texture
+    # axes and the grained gradient runs edge-to-edge -- no flat band.
+    fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
+                bbox_inches='tight', pad_inches=0)
     plt.close(fig)
     log.info("Saved %s", out_path)
     return out_path
 
 
-def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False, winterize='off'):
+def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False, winterize='off',
+                 counties=True):
     """Fetch the latest MRMS file and render a single frame."""
     product = _resolve_product(product)
     _extent, domain = _region_spec(region)
@@ -794,7 +846,7 @@ def render_frame(region, out_path, product=DEFAULT_PRODUCT, wwa=False, winterize
     log.info("Latest %s: %s", product, fname)
     grib_path = download_and_unzip(url)
     return render_from_grib(grib_path, region, out_path, valid, product, wwa=wwa,
-                            winterize=winterize)
+                            winterize=winterize, counties=counties)
 
 
 # --------------------------------------------------------------------------
@@ -896,14 +948,15 @@ def _render_frame_task(payload):
                          payload['valid'], payload['product'],
                          wwa=payload['wwa'], wwa_alerts=payload['wwa_alerts'],
                          winterize=payload.get('winterize', 'off'),
-                         ptype=_WORKER_PTYPE)
+                         ptype=_WORKER_PTYPE,
+                         counties=payload.get('counties', True))
         return payload['i'], payload['out'], None
     except Exception as e:
         return payload['i'], None, str(e)
 
 
 def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT_PRODUCT,
-            wwa=False, winterize='off'):
+            wwa=False, winterize='off', counties=True):
     """Render an N-frame reflectivity loop and (optionally) encode an MP4.
 
     Emits the SAME manifest sat_animate does, so the GUI flip-player picks radar
@@ -969,7 +1022,7 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
                      region_spec=REGIONS[region],
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
                      product=product, wwa=wwa, wwa_alerts=wwa_alerts,
-                     winterize=winterize)
+                     winterize=winterize, counties=counties)
                 for i in range(n)]
     rendered = {}                       # index -> temp path
     workers = _radar_worker_count(n)
@@ -1005,7 +1058,7 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
             try:
                 render_from_grib(p['gpath'], region, p['out'], p['valid'], product,
                                  wwa=wwa, wwa_alerts=wwa_alerts,
-                                 winterize=winterize, ptype=ptype)
+                                 winterize=winterize, ptype=ptype, counties=counties)
                 rendered[i] = p['out']
             except Exception as e:
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -1089,7 +1142,7 @@ def main(argv=None):
                    help="Custom crop box (degrees, lon -180..180). Overrides the "
                         "region positional; must lie in the MRMS CONUS mosaic "
                         "(-130..-60, 20..55). Used by the GUI's map picker "
-                        "(SPC quadrants / drawn boxes).")
+                        "(SPC sub-sector grid / drawn boxes).")
     p.add_argument('--label', default='custom',
                    help="Region name for titles/filenames with --extent "
                         "(default: %(default)s)")
@@ -1109,6 +1162,12 @@ def main(argv=None):
                          const='off',
                          help="Always render the raw product ramp (no precip-type "
                               "recolor), skipping the HRRR p-type fetch")
+    cty_grp = p.add_mutually_exclusive_group()
+    cty_grp.add_argument('--counties', dest='counties', action='store_true', default=True,
+                         help="Overlay US county boundaries, detail scaled to zoom "
+                              "(default: on)")
+    cty_grp.add_argument('--no-counties', dest='counties', action='store_false',
+                         help="Disable the county boundary overlay")
     args = p.parse_args(argv)
 
     if args.extent is not None:
@@ -1129,11 +1188,11 @@ def main(argv=None):
             out_dir = args.out or os.path.join('output_sat', f"anim_radar_{args.region}")
             animate(args.region, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, product=args.product, wwa=args.wwa,
-                    winterize=args.winterize)
+                    winterize=args.winterize, counties=args.counties)
             return 0
         out = args.out or os.path.join('outputs', f"radar_mrms_{args.region}.png")
         render_frame(args.region, out, product=args.product, wwa=args.wwa,
-                     winterize=args.winterize)
+                     winterize=args.winterize, counties=args.counties)
     except Exception as e:
         log.error("Failed to render MRMS frame: %s", e)
         return 1

@@ -4606,10 +4606,16 @@ class WeatherLauncherApp(QMainWindow):
             ["conus", "chase", "nw", "sw", "gb", "nplains", "cplains", "splains",
              "mw", "gl", "ne", "ec", "se",
              "alaska", "hawaii", "pr", "guam"], "conus", width=120)
+        self.radar_region.setToolTip(
+            "MRMS mosaic region. For smaller, more-zoomed views, click 🗺 Map and "
+            "use the ‘Sub-sectors’ dropdown to split a sector into a 2×2 / 3×3 / "
+            "4×4 grid — or SHIFT-drag your own box.")
         r1.addWidget(self.radar_region)
         rmap_b = _btn("🗺 Map", self.on_radar_map_pick, width=66, kind="outline")
         rmap_b.setToolTip("Pick the MRMS region on a map — CONUS sectors plus "
-                          "Alaska/Hawaii/PR/Guam insets")
+                          "Alaska/Hawaii/PR/Guam insets. The ‘Sub-sectors’ dropdown "
+                          "splits a sector into a 2×2 / 3×3 / 4×4 grid of smaller "
+                          "boxes; SHIFT-drag draws a custom box.")
         r1.addWidget(rmap_b)
         r1.addWidget(QLabel("Product"))
         self.radar_product = _combo(

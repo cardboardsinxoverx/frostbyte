@@ -1065,6 +1065,27 @@ _RADAR_LABELS = {
 }
 
 
+# City gazetteer for labeling sub-sector cells by the town they sit over (not the
+# parent SPC sector, which — because the SPC sectors overlap heavily — can be
+# geographically wrong, e.g. a Midwest-sector cell sitting over Georgia). Lazily
+# pulled from sat.py's population-ranked list on first use, then cached.
+_CITY_GAZ = None
+
+
+def _city_gazetteer():
+    """[(name, lat, lon, pop, state), ...] from sat.py, or [] if unavailable
+    (caller then falls back to center coordinates)."""
+    global _CITY_GAZ
+    if _CITY_GAZ is None:
+        try:
+            import sat
+            _CITY_GAZ = [(d["name"], d["lat"], d["lon"], d.get("pop", 0),
+                          d.get("st", "")) for d in sat.cities]
+        except Exception:
+            _CITY_GAZ = []
+    return _CITY_GAZ
+
+
 class RadarMapDialog(_BaseMapDialog):
     """Pick an MRMS region: CONUS map with the SPC sector boxes + chase alley,
     and the OCONUS domains (Alaska/Hawaii/PR/Guam) as COD-style insets below.
@@ -1081,11 +1102,24 @@ class RadarMapDialog(_BaseMapDialog):
         self.readout.setText(self._hint)
         regions = load_radar_regions()
         self.top_row.addWidget(QLabel("NOAA MRMS mosaics — CONUS + OCONUS domains"))
-        self.quad_chk = QCheckBox("SPC quadrant sub-sectors")
-        self.quad_chk.setToolTip("Split each SPC sector into 4 overlapping "
-                                 "quarter boxes (dashed) for localized views")
-        self.quad_chk.toggled.connect(self._toggle_quads)
-        self.top_row.addWidget(self.quad_chk)
+        # Subdivision level: each SPC sector can split into an N×N grid of
+        # overlapping (dashed) sub-sector boxes. Finer grid = smaller / more
+        # zoomed localized views. Off by default (matches the old unchecked box).
+        self._GRID_LEVELS = [
+            ("off",         None),
+            ("2×2 quarters", (2, 2)),
+            ("3×3 grid",    (3, 3)),
+            ("4×4 grid",    (4, 4)),
+        ]
+        self.grid_combo = QComboBox()
+        for text, _dims in self._GRID_LEVELS:
+            self.grid_combo.addItem(text)
+        self.grid_combo.setToolTip(
+            "Split each SPC sector into an N×N grid of overlapping (dashed) "
+            "sub-sector boxes for localized views — finer = smaller / more zoomed")
+        self.grid_combo.currentIndexChanged.connect(self._on_grid_change)
+        self.top_row.addWidget(QLabel("Sub-sectors:"))
+        self.top_row.addWidget(self.grid_combo)
         self.top_row.addStretch(1)
         self.side_scroll.setVisible(False)
         self._quad_items, self._quads = [], {}
@@ -1120,31 +1154,72 @@ class RadarMapDialog(_BaseMapDialog):
             x += panel.width + 18.0
         self.view.fit_all()
 
-    # -- SPC quadrant sub-sectors (dashed quarter boxes, 12% overlap) -----
-    def _toggle_quads(self, on):
+    # -- SPC sub-sector grid (dashed N×N boxes, cells overlap ~10%) -------
+    def _on_grid_change(self, idx):
+        dims = self._GRID_LEVELS[idx][1] if 0 <= idx < len(self._GRID_LEVELS) else None
+        self._set_subgrid(dims)
+
+    @staticmethod
+    def _cell_name(r, c, rows, cols):
+        """Grid-coordinate slug for cell (r, c), r=0 the NORTH row, c=0 the WEST
+        column. Used only to build a UNIQUE per-parent key (the visible label
+        comes from _cell_label). 2×2/3×3 get compass slugs; larger use r#c#."""
+        if (rows, cols) == (2, 2):
+            return (("NW", "NE"), ("SW", "SE"))[r][c]
+        if (rows, cols) == (3, 3):
+            return (("NW", "N", "NE"), ("W", "C", "E"), ("SW", "S", "SE"))[r][c]
+        return f"r{r + 1}c{c + 1}"
+
+    @staticmethod
+    def _cell_label(box):
+        """Name a sub-sector cell by WHERE it is, not which parent SPC sector
+        spawned it: the most prominent city inside the box, else the nearest city
+        to its center, else the center coordinates. Fixes overlapping cells
+        reading by a far-off parent name (a Midwest cell over Georgia → 'Atlanta,
+        GA')."""
+        lon0, lon1, lat0, lat1 = box
+        clat, clon = (lat0 + lat1) / 2, (lon0 + lon1) / 2
+        gaz = _city_gazetteer()
+        if gaz:
+            inside = [t for t in gaz if lon0 <= t[2] <= lon1 and lat0 <= t[1] <= lat1]
+            if inside:
+                n, _la, _lo, _p, st = max(inside, key=lambda t: t[3])
+                return f"{n}, {st}" if st else n
+            n, _la, _lo, _p, st = min(
+                gaz, key=lambda t: (t[1] - clat) ** 2 + (t[2] - clon) ** 2)
+            return f"near {n}, {st}" if st else f"near {n}"
+        return (f"{abs(clat):.1f}°{'N' if clat >= 0 else 'S'} "
+                f"{abs(clon):.1f}°{'W' if clon < 0 else 'E'}")
+
+    def _set_subgrid(self, dims):
         for it in self._quad_items:
             self.scene.removeItem(it)
         self._quad_items, self._quads = [], {}
-        if not on:
+        if not dims:
             return
+        rows, cols = dims
+        ov = 0.10                                   # neighbor overlap = 10% of a cell
         for pkey, (plabel, box) in self._spc_boxes.items():
             lon0, lon1, lat0, lat1 = box
-            mx, my = (lon0 + lon1) / 2, (lat0 + lat1) / 2
-            ox = (lon1 - lon0) * 0.06
-            oy = (lat1 - lat0) * 0.06
-            quads = {"NW": [lon0, mx + ox, my - oy, lat1],
-                     "NE": [mx - ox, lon1, my - oy, lat1],
-                     "SW": [lon0, mx + ox, lat0, my + oy],
-                     "SE": [mx - ox, lon1, lat0, my + oy]}
-            for qname, qbox in quads.items():
-                key = f"q:{pkey}:{qname.lower()}"
-                label = f"{plabel} · {qname} ¼"
-                self._quads[key] = qbox
-                item = SectorBoxItem(key, label, qbox,
-                                     self._main.rect_for(qbox), self,
-                                     dashed=True)
-                self.scene.addItem(item)
-                self._quad_items.append(item)
+            cw = (lon1 - lon0) / cols
+            ch = (lat1 - lat0) / rows
+            for r in range(rows):                   # r=0 -> northern row (lat1 side)
+                for c in range(cols):               # c=0 -> western column (lon0 side)
+                    clon0 = lon0 + c * cw - (cw * ov if c > 0 else 0)
+                    clon1 = lon0 + (c + 1) * cw + (cw * ov if c < cols - 1 else 0)
+                    clat1 = lat1 - r * ch + (ch * ov if r > 0 else 0)
+                    clat0 = lat1 - (r + 1) * ch - (ch * ov if r < rows - 1 else 0)
+                    qbox = [max(clon0, lon0), min(clon1, lon1),
+                            max(clat0, lat0), min(clat1, lat1)]
+                    cname = self._cell_name(r, c, rows, cols)
+                    key = f"q:{pkey}:{cname.lower()}"   # unique per parent+cell
+                    label = self._cell_label(qbox)      # named by WHERE it sits
+                    self._quads[key] = qbox
+                    item = SectorBoxItem(key, label, qbox,
+                                         self._main.rect_for(qbox), self,
+                                         dashed=True)
+                    self.scene.addItem(item)
+                    self._quad_items.append(item)
 
     def on_pick(self, key, label):
         if key.startswith("q:"):
