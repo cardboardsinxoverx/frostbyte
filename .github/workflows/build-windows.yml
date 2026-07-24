@@ -1,12 +1,14 @@
 name: build-windows
 
 # Builds the Windows .exe installer on a Windows runner (conda-pack can't
-# cross-build a win-64 env from Linux). Triggers manually, or on push to the
-# installer-build branch while we're iterating.
+# cross-build a win-64 env from Linux).
+#
+# MANUAL ONLY. The .exe is normally built locally on a Windows box/VM to save
+# GitHub Actions minutes (private-repo Actions time is metered; Windows bills at
+# a 2x multiplier). Build it locally with packaging/windows/build_exe_local.ps1.
+# This workflow stays as a manual fallback: Actions tab -> build-windows -> Run.
 on:
   workflow_dispatch:
-  push:
-    branches: [installer-build]
 
 jobs:
   windows-installer:
