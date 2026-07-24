@@ -11,6 +11,7 @@ remembered in cache/.prune_boot_id — same boot => instant no-op.
 
 Policy per file:
   * dotfiles (the marker itself, lock files)      -> kept
+  * permanent static assets (see KEEP_NAMES)      -> kept forever
   * modified within the last hour                 -> kept (in-flight writes)
   * sector_maps/ basemaps older than 30 days      -> deleted (long leash:
     tiny on disk but slow to rebuild)
@@ -30,6 +31,15 @@ MARKER = os.path.join(CACHE_DIR, '.prune_boot_id')
 MAX_AGE_DAYS = 7.0
 SECTOR_MAX_AGE_DAYS = 30.0
 MIN_QUIET_SECS = 3600.0          # never touch anything written in the last hour
+
+# Permanent static assets: expensive to fetch, never change upstream, so the
+# sweep leaves them alone regardless of age. The state-map suite's high-res
+# Natural Earth terrain (state_maps/NE1_HR_LC_SR_W_DR.tif, ~160 MB download)
+# lives here so it's fetched once and kept forever.
+KEEP_NAMES = {
+    'NE1_HR_LC_SR_W_DR.tif',
+    'NE1_HR_LC_SR_W_DR.zip',
+}
 
 
 def _boot_id():
@@ -60,7 +70,7 @@ def prune_cache_once_per_boot(dry_run=False, log=print):
         ttl_secs = (SECTOR_MAX_AGE_DAYS if 'sector_maps' in rel_parts
                     else MAX_AGE_DAYS) * 86400.0
         for fn in files:
-            if fn.startswith('.'):
+            if fn.startswith('.') or fn in KEEP_NAMES:
                 continue
             path = os.path.join(root, fn)
             try:
