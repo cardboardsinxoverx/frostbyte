@@ -6728,19 +6728,35 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     # numbers + 'Forecast Hour' label), measured in pixels and converted to axes fraction.
     # The old fixed anchor put the frame's top at y=-0.02, which ran the glass border straight
     # through the tick labels and buried the axis title.
-    fig.canvas.draw()
-    _ax_bb = ax.get_window_extent(renderer)
-    _low_px = _ax_bb.y0
-    for _t in ax.get_xticklabels():
-        try: _low_px = min(_low_px, _t.get_window_extent(renderer).y0)
+    def _place_legend():
+        fig.canvas.draw()
+        _ax_bb = ax.get_window_extent(renderer)
+        _low_px = _ax_bb.y0
+        for _t in ax.get_xticklabels():
+            try: _low_px = min(_low_px, _t.get_window_extent(renderer).y0)
+            except Exception: pass
+        try: _low_px = min(_low_px, ax.xaxis.label.get_window_extent(renderer).y0)
         except Exception: pass
-    try: _low_px = min(_low_px, ax.xaxis.label.get_window_extent(renderer).y0)
-    except Exception: pass
-    _gap_px = 6.0
-    _leg_top = (_low_px - _gap_px - _ax_bb.y0) / _ax_bb.height   # axes-fraction y of legend top
-    legend = ax.legend(loc='upper left', bbox_to_anchor=(0.0, _leg_top - 0.10, 1.0, 0.10),
-                       mode='expand', ncol=_best_nc, **_leg_kw)
-    fig.canvas.draw()
+        _gap_px = 6.0
+        _leg_top = (_low_px - _gap_px - _ax_bb.y0) / _ax_bb.height   # axes-fraction y of legend top
+        _leg = ax.legend(loc='upper left', bbox_to_anchor=(0.0, _leg_top - 0.10, 1.0, 0.10),
+                         mode='expand', ncol=_best_nc, **_leg_kw)
+        fig.canvas.draw()
+        return _leg
+    legend = _place_legend()
+    # bbox_inches='tight' grows the exported canvas around anything hanging below the figure,
+    # so a many-row legend was stretching the whole product taller. Instead of letting the
+    # legend spill past the bottom, shrink the AXES upward until the legend's bottom edge
+    # sits inside the figure, keeping the export at the standard product size.
+    for _ in range(4):
+        _overshoot = 0.010 * fig.bbox.height - legend.get_window_extent(renderer).y0
+        if _overshoot <= 1.0:
+            break
+        _d = _overshoot / fig.bbox.height
+        _pos = ax.get_position()
+        ax.set_position([_pos.x0, _pos.y0 + _d, _pos.width, max(_pos.height - _d, 0.30)])
+        legend.remove()
+        legend = _place_legend()
     style_glass_legend(legend, alpha=0.9)
     # Color each legend label to match its line (model color; gray IQR, white
     # consensus, cyan initial keep their handle colors too).
@@ -6781,11 +6797,16 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     # aligned to the title plate's bottom. ---
     band_bottom = 0.905
     icon_left = draw_frostbyte_icon(fig, 0.90, band_bottom, BADGE_SIZE_INTENSITY)
+    _band_top = band_bottom + BADGE_SIZE_INTENSITY          # top of the emblem badge
     if icon_left is None:  # emblem unavailable -> legacy gradient banner
         banner_w, banner_h = 0.135, 0.052
         icon_left = 0.90 - banner_w
         draw_frostbyte_banner(fig, icon_left, band_bottom - 0.10 * banner_h, banner_w, banner_h)
-    draw_title_plate(fig, 0.125, band_bottom, 0.052 * 0.80,
+        _band_top = band_bottom + 0.80 * banner_h           # top of the banner rim
+    # Title plate TOP-aligned with the top of the FrostByte badge (it's shorter than the
+    # badge, so bottom-anchoring both left their tops visibly out of line).
+    _plate_h = 0.052 * 0.80
+    draw_title_plate(fig, 0.125, _band_top - _plate_h, _plate_h,
                      _plot_title(title_suffix, storm_name, storm_id), None, main_fontsize=12.0,
                      max_w=icon_left - 0.125 - 0.012)
     # Header init: this is a MODEL-guidance plot, so label it with the cycle the models
@@ -6841,7 +6862,7 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_intensity_{timestamp_str}.png')
     # Same 12x9 shape, exported denser (150 -> 220 dpi): text/lines render crisper without
     # changing any layout math, since bbox_inches='tight' scales with dpi.
-    plt.savefig(image_path, bbox_inches='tight', dpi=220, facecolor=fig.get_facecolor())
+    plt.savefig(image_path, bbox_inches='tight', pad_inches=0, dpi=220, facecolor=fig.get_facecolor())
     if _FB_CAPTURE["on"]:
         _fb_capture_fig(fig, f"{_capture_label(title_suffix, storm_name)} Intensity", ax=ax,
                         data_bodies=_fb_build_line_points(ax))
