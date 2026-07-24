@@ -3708,11 +3708,15 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
-        # Capture the style-default cell margins so the Archive row below can
-        # match them horizontally (its cell zeroes margins to stay vertically
-        # tight, which otherwise shifts "Archive" left and its Generate right,
-        # breaking alignment with this CONUS row).
+        # Capture the style-default cell margins AND inter-widget spacing so
+        # the Archive row below can match them horizontally (its cell zeroes
+        # margins to stay vertically tight, which otherwise shifts "Archive"
+        # left and its Generate right, breaking alignment with this CONUS row).
+        # The spacing matters too: the Archive row's QHBoxLayout is nested in a
+        # tight-spaced QVBoxLayout and would otherwise inherit that small gap,
+        # nudging its map button / pickers a few px left of these ones.
         _analysis_cm = cell.contentsMargins()
+        _analysis_sp = cell.spacing()
         # AU — Asia-Pacific section, right column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "AU")
@@ -3820,6 +3824,11 @@ class WeatherLauncherApp(QMainWindow):
         # Generate on the first line, the hour-window / step / FPS timing
         # controls on a second line beneath them.
         pastrow = QHBoxLayout()
+        # Match the CONUS analysis row's inter-widget spacing (see _analysis_sp
+        # above) so the sector / map / group / product boxes and Generate line
+        # up column-for-column; otherwise pastrow inherits the tight spacing of
+        # its wrapping vertical layout and drifts left of the CONUS row.
+        pastrow.setSpacing(_analysis_sp)
         _past_lab = _bold("Archive")
         _past_lab.setFixedWidth(RTAG_W)
         _past_lab.setToolTip(
