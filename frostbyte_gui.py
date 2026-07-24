@@ -2619,8 +2619,8 @@ class WeatherLauncherApp(QMainWindow):
                          "CPC 8-14 Day Precip Outlook"]
         # 14-day GEFS-ensemble severe suite (severe_outlook.py): fills are
         # member-environment probabilities, SPC official areas outlined on
-        # days 1-8. "Animate past hrs" ON turns these into the day-by-day
-        # full-size loop instead (forecast days, not archive hours).
+        # days 1-8. The Archive row's Generate loops these day-by-day
+        # instead (forecast days there, not archive hours).
         SEV14_ITEMS = ["14-Day Severe: Any Severe",
                        "14-Day Severe: Thunderstorms",
                        "14-Day Severe: Tornado",
@@ -2789,7 +2789,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.au_map_group); cell.addWidget(self.au_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_au, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 5, 1)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 1)
         # WPAC — Asia-Pacific section, left column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "WPAC")
@@ -2798,7 +2798,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.wpac_map_group); cell.addWidget(self.wpac_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_wpac, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 5, 0)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 0)
         # EU — Europe·Africa·Mideast section, left column. Analysis only (0-hr
         # latest run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "EU")
@@ -2807,7 +2807,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.eu_map_group); cell.addWidget(self.eu_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_eu, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 0)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 0)
         # MIDEAST — Europe·Africa·Mideast section, right column. Analysis only;
         # forecasts live in the Forecast card. Carries two region-only products
         # (200 mb STJ jet, dust/shamal).
@@ -2817,7 +2817,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.mideast_map_group); cell.addWidget(self.mideast_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_mideast, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 1)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 1)
         # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card. 🗺 opens the clickable
         # domain map, which also carries the POLAR whole-continent pseudo-box
@@ -2837,7 +2837,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.ant_map_group); cell.addWidget(self.ant_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 7, 1)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 1)
         # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
         # forecasts live in the Forecast card. 🗺 opens the clickable domain
         # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
@@ -2857,58 +2857,95 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 7, 0)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
         # Category dividers (each spans both columns) — the two regions on the
         # row directly beneath each header belong to that section.
         _section(0, "AMERICAS · ATLANTIC")
-        _section(2, "EUROPE · AFRICA · MIDEAST")
-        _section(4, "ASIA-PACIFIC")
-        _section(6, "POLAR")
+        _section(3, "EUROPE · AFRICA · MIDEAST")
+        _section(5, "ASIA-PACIFIC")
+        _section(7, "POLAR")
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
 
-        # Past-hour animation strip (CONUS row only): COD-mesoanalysis-style
-        # scroll through ARCHIVED RAP/HRRR/RTMA analyses (with archived obs
-        # assimilated — METARs from the IEM archive over land, NDBC realtime2
-        # buoys over water). Drives
+        # Past-hour animation strip (CONUS archive, self-contained row):
+        # COD-mesoanalysis-style scroll through ARCHIVED RAP/HRRR/RTMA
+        # analyses (with archived obs assimilated — METARs from the IEM
+        # archive over land, NDBC realtime2 buoys over water). Its own
+        # sector / product pickers + Generate drive
         # weather_maps.py --past B-A/step --animate off UCAR's Best time
         # series (~last 3 days); frames land in the same flip-player/MP4
-        # pipeline as every other animation. The SPC sector chosen in the
-        # CONUS analysis row above applies here too, so the archive scroll
-        # can zoom to any sub-sector. Slider units are HOURS AGO: left handle
-        # = newest, right handle = oldest.
-        pastrow = _hrow(av)
-        # This label mirrors the CONUS sector combo so it is obvious the
-        # archive scroll follows the sector picked above (CONUS = full domain).
-        self.conus_past_label = _bold("CONUS")
-        self.conus_past_label.setFixedWidth(66)
-        self.conus_past_label.setToolTip(
-            "The past-hour archive uses the SPC sector chosen in the CONUS "
-            "analysis row above — pick NW…SE there (or via 🗺) to scroll an "
-            "archived sector zoom instead of the full CONUS.")
-        pastrow.addWidget(self.conus_past_label)
-        self.conus_sector.currentTextChanged.connect(self._sync_past_sector_label)
+        # pipeline as every other animation. Slider units are HOURS AGO:
+        # left handle = newest, right handle = oldest. The picker skips the
+        # current-issuance-only products (outlooks / WWA have no archive)
+        # and hosts the 14-day-severe DAY-BY-DAY loop (forecast days — the
+        # hour window / step are ignored for those). Lives in the grid cell
+        # directly beneath the CONUS analysis row (LEFT column only, so the
+        # right column stays free for another product row): pickers +
+        # Generate on the first line, the hour-window / step / FPS timing
+        # controls on a second line beneath them.
+        pastrow = QHBoxLayout()
+        _past_lab = _bold("Archive")
+        _past_lab.setFixedWidth(RTAG_W)
+        _past_lab.setToolTip(
+            "Animate any CONUS analysis product over archived hours — "
+            "COD-style time scroll off the ~3-day UCAR archive, with "
+            "archived obs (IEM METARs / NDBC buoys) assimilated into each "
+            "surface frame.")
+        pastrow.addWidget(_past_lab)
+        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        self.conus_past_sector.setToolTip(
+            "SPC mesoscale sector zoom for the archive scroll "
+            "(CONUS = full domain)")
+        pastrow.addWidget(self.conus_past_sector)
+        cp_map_b = _btn("🗺", self.on_conus_past_sector_map, width=32, kind="outline")
+        cp_map_b.setToolTip("Pick the archive-scroll sector zoom on a map")
+        pastrow.addWidget(cp_map_b)
+        # Same grouped catalog as the CONUS analysis row minus the
+        # current-issuance products weather_maps.py refuses under --past;
+        # 'All Hazards' drops too (severe14 loops one hazard at a time).
+        _past_groups = {g: items for g, items in
+                        _analysis_groups("CONUS").items()
+                        if g not in ("Outlooks", "Hazards (WWA)")}
+        _past_groups["Severe 14-Day"] = [
+            i for i in _past_groups["Severe 14-Day"]
+            if not i.endswith("All Hazards")]
+        self.conus_past_group, self.conus_past_type, _ = _grouped_picker(
+            _past_groups)
+        pastrow.addWidget(self.conus_past_group)
+        pastrow.addWidget(self.conus_past_type)
+        pastrow.addStretch(1)
+        # Second line: timing controls, indented past the row tag so they
+        # sit under the pickers.
+        pastsub = QHBoxLayout()
+        _past_pad = QLabel("")
+        _past_pad.setFixedWidth(RTAG_W)
+        pastsub.addWidget(_past_pad)
         aw = QLabel("Past hours (ago)"); aw.setObjectName("Muted")
-        pastrow.addWidget(aw)
+        pastsub.addWidget(aw)
         self.conus_rng = RangeSlider(0, 48, 1, width=185)
         self.conus_rng.setToolTip("Archived-hour window to animate, in hours "
                                   "before now (both handles drag)")
-        pastrow.addWidget(self.conus_rng)
-        pastrow.addWidget(QLabel("Step"))
+        pastsub.addWidget(self.conus_rng)
+        pastsub.addWidget(QLabel("Step"))
         self.conus_step = _combo(["1", "2", "3", "6"], "1", width=52)
-        pastrow.addWidget(self.conus_step)
-        pastrow.addWidget(QLabel("FPS"))
+        pastsub.addWidget(self.conus_step)
+        pastsub.addWidget(QLabel("FPS"))
         self.conus_fps = _entry(width=52, text="8")
-        pastrow.addWidget(self.conus_fps)
-        self.conus_anim = _switch("Animate past hrs")
-        self.conus_anim.setToolTip("On: the CONUS Generate button renders the "
-                                   "selected product at each archived hour in "
-                                   "the window and plays them as a loop/MP4. "
-                                   "Surface analyses assimilate archived obs at "
-                                   "each hour — METARs (IEM) over land, NDBC "
-                                   "buoys over water; the sector picked above "
-                                   "applies to every frame.")
-        pastrow.addWidget(self.conus_anim)
-        pastrow.addStretch(1)
+        pastsub.addWidget(self.conus_fps)
+        pastsub.addStretch(1)
+        past_gen_b = _btn("Generate", self.on_run_conus_past, width=90)
+        past_gen_b.setToolTip(
+            "Render the selected product at each archived hour in the "
+            "window and play the frames as a loop/MP4. 14-day-severe "
+            "products loop forecast days 1-14 instead (hour window / "
+            "step ignored).")
+        pastrow.addWidget(past_gen_b)
+        pastcell = QVBoxLayout()
+        pastcell.setContentsMargins(0, 0, 0, 0)
+        pastcell.setSpacing(2)
+        pastcell.addLayout(pastrow)
+        pastcell.addLayout(pastsub)
+        pw = QWidget(); pw.setLayout(pastcell)
+        grid.addWidget(pw, 2, 0)
 
         # ---- Overlays row: product-specific map overlays layered on top of the
         # analysis / outlook products, independent of the archive animation
@@ -3940,15 +3977,6 @@ class WeatherLauncherApp(QMainWindow):
                 and self.regional_itcz.isChecked()):
             cmd.append("--itcz")
 
-    def _sync_past_sector_label(self, text):
-        """Mirror the CONUS sector combo onto the past-hours strip label so it
-        is obvious the archive scroll follows whatever sector is picked above
-        (full-domain shows 'CONUS'). Cosmetic only — the actual --sector flag
-        is still read from self.conus_sector in on_run_conus."""
-        lab = getattr(self, "conus_past_label", None)
-        if lab is not None:
-            lab.setText("CONUS" if not text or text == "CONUS" else text)
-
     def _sync_hatch_enabled(self):
         """Enable the Hatching toggle only when an SPC/WPC outlook — the only
         products that draw hatched overlays — is the current CONUS selection;
@@ -3993,20 +4021,8 @@ class WeatherLauncherApp(QMainWindow):
             if not (script_name and os.path.exists(script_name)):
                 self._error(f"Script not found: {script_name}")
                 return
-            cmd = [sys.executable, script_name, hazard]
-            # The past-hrs switch doubles as "day-by-day loop" here — these
-            # are forecast days, so the archive range slider is ignored.
-            if (getattr(self, "conus_anim", None) is not None
-                    and self.conus_anim.isChecked()):
-                if hazard == "all":
-                    self._error("Animate one hazard at a time — 'All Hazards' "
-                                "renders the five calendar charts instead.")
-                    return
-                cmd += ["--animate", "--fps", self._read_fps(self.conus_fps, 2)]
-                self._anim_reset()
-                self._spawn_job(cmd, want_anim=True)
-                return
-            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            self._spawn_job([sys.executable, script_name, hazard],
+                            output_image_name="DYNAMIC_CONUS")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -4026,24 +4042,46 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_wwa_radar", None) is not None
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
-        # Past-hour archive animation (weather_maps.py --past ... --animate).
-        if getattr(self, "conus_anim", None) is not None and self.conus_anim.isChecked():
-            if subcommand in self._OUTLOOK_CODES or subcommand == "wwa":
-                self._error("Outlook / WWA charts are current-issuance only — "
-                            "there are no archived hours to animate.")
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_conus_past(self):
+        """Archive row: animate the selected product over the past-hour
+        window (weather_maps.py --past B-A/step --animate), with its own
+        sector zoom. 14-day-severe products branch to severe_outlook.py
+        --animate — a day-by-day FORECAST loop, so the archive window and
+        step don't apply there."""
+        label = self.conus_past_type.currentText()
+        hazard = self._SEV14_CMD.get(label)
+        if hazard:
+            script_name = SCRIPT_FILES.get("severe14")
+            if not (script_name and os.path.exists(script_name)):
+                self._error(f"Script not found: {script_name}")
                 return
-            a, b = self.conus_rng.get()
-            if b <= a:
-                self._error("Drag the past-hour range handles apart to pick "
-                            "an animation window.")
-                return
-            step = self.conus_step.currentText() or "1"
-            fps = self._read_fps(self.conus_fps, 8)
-            cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+            cmd = [sys.executable, script_name, hazard,
+                   "--animate", "--fps", self._read_fps(self.conus_fps, 2)]
             self._anim_reset()
             self._spawn_job(cmd, want_anim=True)
             return
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(label, "mslp")
+        script_name = SCRIPT_FILES.get("conus_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        a, b = self.conus_rng.get()
+        if b <= a:
+            self._error("Drag the past-hour range handles apart to pick "
+                        "an animation window.")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        sector = self._CONUS_SECTORS.get(self.conus_past_sector.currentText())
+        if sector:
+            cmd += ["--sector", sector]
+        step = self.conus_step.currentText() or "1"
+        fps = self._read_fps(self.conus_fps, 8)
+        cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+        self._anim_reset()
+        self._spawn_job(cmd, want_anim=True)
 
     def on_run_au(self):
         # Analysis only (0-hr latest run). AU forecasts run from the Forecast card.
@@ -5606,6 +5644,17 @@ class WeatherLauncherApp(QMainWindow):
             self.conus_sector.setCurrentText(dlg.picked_key)
             if dlg.generate_now:
                 self.on_run_conus()
+
+    def on_conus_past_sector_map(self):
+        """Archive row: pick the SPC sector zoom for the past-hour scroll."""
+        dlg = SimpleBoxMapDialog(
+            self, "Select archive-scroll sector",
+            boxes=build_conus_sector_boxes(self._CONUS_SECTORS),
+            note="weather_maps.py --past SPC mesoanalysis zooms")
+        if dlg.exec() and dlg.picked_key:
+            self.conus_past_sector.setCurrentText(dlg.picked_key)
+            if dlg.generate_now:
+                self.on_run_conus_past()
 
     def on_au_domain_map(self):
         """AU analysis row: pick the BoM city domain on a map."""
