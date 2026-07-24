@@ -55,6 +55,18 @@ jobs:
       - name: Build the .deb
         run: bash packaging/linux/build_deb.sh fb-env.tar.gz stage dist
 
+      # Keep the rolling release holding ONLY the current build: delete any
+      # older installers before publishing the new one. No-op on the first run
+      # (release doesn't exist yet -> empty list). contents:write covers this.
+      - name: Prune old installers from the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for a in $(gh release view installer-latest-linux --json assets -q '.assets[].name' 2>/dev/null); do
+            echo "removing stale asset: $a"
+            gh release delete-asset installer-latest-linux "$a" --yes || true
+          done
+
       # Publish to a rolling GitHub Release instead of an Actions artifact.
       # Releases have separate, generous storage, so this never hits the
       # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
