@@ -24,15 +24,32 @@ import argparse
 # Named extents. CONUS + its hydro subregions (kept in sync by eye with
 # hydro_maps.REGIONS) plus a whole-world option for picking points overseas
 # (meteogram / GEFS plume are global; briefing + river gauge are US-only).
+#
+# SPC mesoscale sectors — the same 11 zoom rectangles SPC uses on its Mesoscale
+# Analysis page, extents kept in sync with weather_maps.SPC_SECTORS. Ordered
+# roughly NW -> SE for the GUI submenu. `counties` per region controls the
+# US county overlay (metpy USCOUNTIES scale, or None to skip): on for CONUS and
+# every (US) sector, finer on the sector zooms; off for World.
+SPC_SECTORS = [
+    ('nw',      'Pacific Northwest', [-129.00, -100.75, 36.75, 52.00]),
+    ('sw',      'Southwest',         [-126.75, -100.50, 27.75, 43.75]),
+    ('gb',      'Great Basin',       [-121.75,  -99.50, 33.75, 47.50]),
+    ('nplains', 'Northern Plains',   [-110.50,  -83.50, 38.00, 51.00]),
+    ('cplains', 'Central Plains',    [-108.50,  -86.00, 31.75, 44.00]),
+    ('splains', 'Southern Plains',   [-110.00,  -85.00, 25.25, 39.50]),
+    ('mw',      'Midwest',           [-102.50,  -79.50, 32.75, 46.00]),
+    ('gl',      'Great Lakes',       [ -96.75,  -74.00, 38.25, 50.50]),
+    ('ne',      'Northeast',         [ -89.75,  -64.00, 36.50, 51.75]),
+    ('ec',      'East Central',      [ -92.75,  -71.00, 30.00, 44.00]),
+    ('se',      'Southeast',         [ -97.25,  -76.50, 24.25, 38.50]),
+]
+
 REGIONS = {
-    'conus':     dict(extent=[-125, -66, 23, 50],    name='CONUS',      scale='50m'),
-    'world':     dict(extent=[-180, 180, -60, 78],   name='World',      scale='110m'),
-    'northeast': dict(extent=[-82, -66, 37, 47.5],   name='Northeast',  scale='50m'),
-    'southeast': dict(extent=[-92, -75, 24, 37],     name='Southeast',  scale='50m'),
-    'midwest':   dict(extent=[-98, -80, 36, 49.5],   name='Midwest',    scale='50m'),
-    'splains':   dict(extent=[-107, -90, 25.5, 40],  name='S. Plains',  scale='50m'),
-    'west':      dict(extent=[-125, -102, 31, 49.5], name='West',       scale='50m'),
+    'conus': dict(extent=[-125, -66, 23, 50],  name='CONUS', scale='50m', counties='20m'),
+    'world': dict(extent=[-180, 180, -60, 78], name='World', scale='110m', counties=None),
 }
+for _k, _name, _ext in SPC_SECTORS:                          # US-scale zooms: finer counties
+    REGIONS[_k] = dict(extent=_ext, name=_name, scale='50m', counties='5m')
 
 try:
     import fb_paths
@@ -51,7 +68,8 @@ def _cached(base):
     return None
 
 
-def render(region='conus', extent=None, name=None, scale='50m', output=None):
+def render(region='conus', extent=None, name=None, scale='50m', counties=None,
+           output=None):
     """Draw the locator basemap and return the saved PNG path. Heavy imports
     (cartopy, hydro_maps helpers) happen here so a cache hit can skip them."""
     import cartopy.feature as cfeature
@@ -66,6 +84,15 @@ def render(region='conus', extent=None, name=None, scale='50m', output=None):
                    edgecolor='#3a5566', linewidth=0.4, zorder=0.9)
     ax.add_feature(cfeature.RIVERS.with_scale(scale), edgecolor='#3d6b8a',
                    linewidth=0.6, alpha=0.8, zorder=1.0)
+    # US county lines (metpy; downloads + caches on first use). Under the state
+    # lines and fainter, so they read as a locating grid, not a competing layer.
+    if counties:
+        try:
+            from metpy.plots import USCOUNTIES
+            ax.add_feature(USCOUNTIES.with_scale(counties), facecolor='none',
+                           edgecolor='#46536a', linewidth=0.25, alpha=0.6, zorder=1.3)
+        except Exception as _ce:                             # noqa: BLE001
+            print(f"[locator] county lines unavailable ({type(_ce).__name__}); skipping.")
     ax.add_feature(cfeature.STATES.with_scale(scale), edgecolor='#5a6675',
                    linewidth=0.6, zorder=1.5)
     ax.add_feature(cfeature.COASTLINE.with_scale(scale), edgecolor=GLASS_ACCENT,
@@ -92,6 +119,7 @@ def build(region='conus', extent=None, output=None, force=False):
     ext = extent or r['extent']
     name = r['name'] if extent is None else None
     scale = r['scale'] if extent is None else '50m'
+    counties = '20m' if extent is not None else r.get('counties')
     base = os.path.splitext(output)[0] if output else \
         os.path.join(CACHE_DIR, f"{region}_locator")
     if not force:
@@ -101,7 +129,7 @@ def build(region='conus', extent=None, output=None, force=False):
             return hit
     os.makedirs(os.path.dirname(base) or '.', exist_ok=True)
     return render(region=region, extent=ext, name=name, scale=scale,
-                  output=(base + ".png"))
+                  counties=counties, output=(base + ".png"))
 
 
 def main(argv=None):

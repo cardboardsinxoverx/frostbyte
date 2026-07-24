@@ -667,6 +667,8 @@ SCRIPT_FILES = {
     "eu_maps": "eu_weather_maps.py",
     "au_maps": "au_weather_maps.py",
     "wpac_maps": "weather_maps_wpac.py",
+    "epac_maps": "epac_weather_maps.py",
+    "cpac_maps": "cpac_weather_maps.py",
     "mideast_maps": "mideast_weather_maps.py",
     "antarctica_maps": "antarctica_weather_maps.py",
     "antarctica_fcst": "antarctica_forecast_maps.py",
@@ -2492,17 +2494,31 @@ class WeatherLauncherApp(QMainWindow):
             QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
 
     def _pick_locator_region(self):
-        """Dropdown for the 'Pick a point' button: CONUS or World. Briefing and
-        river-gauge are US-only (NWS); meteogram and GEFS plume are global, so
-        World is there for picking points overseas."""
+        """Dropdown for the 'Pick a point' button: CONUS, World, or an SPC
+        mesoscale sector (the same 11 zoom boxes SPC uses, with county detail).
+        Briefing and river-gauge are US-only (NWS); meteogram and GEFS plume are
+        global, so World is there for picking points overseas."""
         m = QMenu(self)
         a_conus = m.addAction("\U0001F1FA\U0001F1F8  CONUS — U.S. (all point products)")
         a_world = m.addAction("\U0001F30D  World — global (meteogram · GEFS plume)")
+        m.addSeparator()
+        sub = m.addMenu("\U0001F50D  SPC sector (zoom + counties)")
+        sector_actions = {}
+        try:
+            import locator_map
+            for key, name, _ext in locator_map.SPC_SECTORS:
+                sector_actions[sub.addAction(name)] = key
+        except Exception:                                     # noqa: BLE001
+            sub.setEnabled(False)
         chosen = m.exec(QCursor.pos())
+        if chosen is None:
+            return
         if chosen == a_conus:
             self._show_locator_map("conus")
         elif chosen == a_world:
             self._show_locator_map("world")
+        elif chosen in sector_actions:
+            self._show_locator_map(sector_actions[chosen])
 
     def _show_locator_map(self, region="conus"):
         """Drop a clickable locator basemap onto the result deck so a point can
@@ -2540,7 +2556,11 @@ class WeatherLauncherApp(QMainWindow):
                 return
             cache[region] = png
         # Show it now and land on it so the user can click straight away.
-        label = {"conus": "CONUS", "world": "World"}.get(region, region)
+        try:
+            import locator_map
+            label = locator_map.REGIONS.get(region, {}).get("name", region)
+        except Exception:                                     # noqa: BLE001
+            label = region
         self._push_result({"kind": "image", "path": png,
                            "title": f"Point Locator ({label}) — click anywhere "
                                     "to pick a point"})
@@ -3645,6 +3665,29 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_atl, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
+        # EPAC + CPAC — Americas / Atlantic section, RIGHT column (row 2),
+        # two thin stacked rows opposite the CONUS Archive strip that fills the
+        # left column of this row. NHC East Pacific (140W-75W) and CPHC Central
+        # Pacific (180W-140W, Hawaii), both GFS + GOES-West WV. Analysis only
+        # (0-hr latest run); forecasts run from the Forecast card.
+        epcp_col = QVBoxLayout()
+        epcp_col.setContentsMargins(0, 0, 0, 0)
+        epcp_col.setSpacing(2)
+        cell = QHBoxLayout(); _rtag(cell, "EPAC")
+        self.epac_map_group, self.epac_map_type, _ = _grouped_picker(
+            _analysis_groups("EPAC"))
+        cell.addWidget(self.epac_map_group); cell.addWidget(self.epac_map_type)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_epac, width=90))
+        epcp_col.addLayout(cell)
+        cell = QHBoxLayout(); _rtag(cell, "CPAC")
+        self.cpac_map_group, self.cpac_map_type, _ = _grouped_picker(
+            _analysis_groups("CPAC"))
+        cell.addWidget(self.cpac_map_group); cell.addWidget(self.cpac_map_type)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_cpac, width=90))
+        epcp_col.addLayout(cell)
+        epcp_w = QWidget(); epcp_w.setLayout(epcp_col); grid.addWidget(epcp_w, 2, 1)
         # CONUS — Americas / Atlantic section, left column. Sector combo (SPC
         # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
         # shear, outlooks).
@@ -3875,8 +3918,8 @@ class WeatherLauncherApp(QMainWindow):
         # Monsoonal trough / ITCZ axis on the tropical basins' surface analysis
         # (ATL / WPAC / AU / MIDEAST mslp). Off by default; on appends --itcz.
         self.regional_itcz = _switch("ITCZ / monsoon trough")
-        self.regional_itcz.setToolTip("Tropical basins (ATL / WPAC / AU / "
-                                      "MIDEAST) Surface Analysis: overlay the "
+        self.regional_itcz.setToolTip("Tropical basins (ATL / WPAC / EPAC / "
+                                      "CPAC / AU / MIDEAST) Surface Analysis: overlay the "
                                       "objective monsoonal-trough / ITCZ axis — "
                                       "an 850 hPa zonal-wind reversal drawn in "
                                       "the WMO double-dash symbol. Draws only "
@@ -3902,7 +3945,7 @@ class WeatherLauncherApp(QMainWindow):
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
         # Region order mirrors the analysis card's category sections:
         # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
-        self.fcst_region = _combo(["CONUS", "ATL", "EU", "MIDEAST", "WPAC", "AU", "ARCTIC", "ANTARCTICA"], "CONUS", width=96)
+        self.fcst_region = _combo(["CONUS", "ATL", "EPAC", "CPAC", "EU", "MIDEAST", "WPAC", "AU", "ARCTIC", "ANTARCTICA"], "CONUS", width=96)
         top.addWidget(self.fcst_region)
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
@@ -5030,6 +5073,30 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
+    def on_run_epac(self):
+        # Analysis only (0-hr latest run). EPAC forecasts run from the Forecast card.
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(self.epac_map_type.currentText(), "mslp")
+        script_name = SCRIPT_FILES.get("epac_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        self._maybe_itcz(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_cpac(self):
+        # Analysis only (0-hr latest run). CPAC forecasts run from the Forecast card.
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(self.cpac_map_type.currentText(), "mslp")
+        script_name = SCRIPT_FILES.get("cpac_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        self._maybe_itcz(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
     def on_run_eu(self):
         # Analysis only (0-hr latest run). EU forecasts run from the Forecast card.
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -5073,7 +5140,8 @@ class WeatherLauncherApp(QMainWindow):
     # the OCONUS scripts are GFS-only and (for AU) take a --domain.
     _FCST_REGION_SCRIPT = {
         "CONUS": "fcst_maps", "ATL": "atl_maps", "EU": "eu_maps",
-        "WPAC": "wpac_maps", "AU": "au_maps", "MIDEAST": "mideast_maps",
+        "WPAC": "wpac_maps", "EPAC": "epac_maps", "CPAC": "cpac_maps",
+        "AU": "au_maps", "MIDEAST": "mideast_maps",
         # Forecasts use the analysis adapter at --fhr (like every OCONUS region);
         # the multi-model antarctica_forecast_maps.py companion stays CLI-only.
         "ANTARCTICA": "antarctica_maps",
