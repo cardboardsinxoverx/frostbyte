@@ -10,7 +10,7 @@
 # bundled wheels (packaging/wheels/), so the install stays fully offline.
 # ============================================================================
 name: FrostByte
-version: 0.2.5
+version: 0.2.6
 company: FrostByte
 
 channels:
