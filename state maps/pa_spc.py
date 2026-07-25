@@ -72,12 +72,14 @@ def generate_pa_spc_map():
                                       edgecolor='gray', linewidth=1.5,
                                       label='No active SPC outlooks'))
 
-    leg = ax.legend(handles=handles, loc='lower right', bbox_to_anchor=(0.98, 0.02),
-                    title="SPC Risk Categories", fontsize=11, facecolor='white',
-                    framealpha=0.92, edgecolor=HEADER_ACCENT, fancybox=True, ncol=1)
+    leg = ax.legend(handles=handles, loc='lower right', bbox_to_anchor=(1.0, 0.0),
+                    title="SPC Risk Categories", fontsize=8.5, facecolor='white',
+                    framealpha=0.92, edgecolor=HEADER_ACCENT, fancybox=True, ncol=1,
+                    handletextpad=0.4, borderpad=0.35, labelspacing=0.4)
     leg.set_zorder(100)
     leg.get_title().set_fontweight('bold')
     leg.get_title().set_color(HEADER_ACCENT)
+    leg.get_title().set_fontsize(11)
     for t in leg.get_texts():
         t.set_fontweight('bold')
     outline_legend(leg)

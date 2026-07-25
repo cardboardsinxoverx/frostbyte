@@ -2752,21 +2752,29 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             ax.add_artist(grid_ab)
             _collision_items.append({'item': grid_ab, 'fixed': False})
 
-    try:
-        # Bounded, deterministic placement: each card starts at its hand-tuned
-        # CITIES['pos'] and is only nudged a small, hard-capped amount to clear
-        # overlaps, so a card can never drift into the wrong part of the state.
-        place_city_labels(
-            fig, ax, _collision_items, verbose=True, max_shift_frac=0.7,
-            reserved_axes_fracs=[(0.58, 0.74, 1.0, 1.0),    # main legend (upper-right)
-                                 (0.0, 0.0, 0.22, 0.18)],  # flight rules (lower-left)
-        )
-    except Exception as e:
-        logging.warning(f"Collision resolution failed: {e}")
+    # --- LEGENDS: mirror pa_wx.py's layout -- main key flush in the top-left
+    #     corner of the map frame, Station Flight Rules flush bottom-right
+    #     (watermark moves to 'tr' to match).  Extents are MEASURED after
+    #     placement and fed to the city-card placer as keep-out rects.
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)])]
+    leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=8, bbox_to_anchor=(0.0, 1.0), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.7, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
+    leg.set_zorder(100)
+    for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
+    ax.add_artist(leg)
 
-    flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=12, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
-    flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=12, mec='black', mfc='black', label='Wind Direction'))
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=10, title="Station Flight Rules", bbox_to_anchor=(0.02, 0.02), facecolor='white', framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True)
+    # Renderer for measuring legend extents (keep-out rects below).
+    try:
+        renderer = fig.canvas.get_renderer()
+    except Exception:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+    inv = ax.transAxes.inverted()
+    mb = leg.get_window_extent(renderer)
+    (m_x0, m_y0), (m_x1, m_y1) = inv.transform([(mb.x0, mb.y0), (mb.x1, mb.y1)])
+
+    flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=10, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
+    flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=10, mec='black', mfc='black', label='Wind Direction'))
+    leg_flight = ax.legend(handles=flight_handles, loc='lower right', fontsize=8, title="Station Flight Rules", bbox_to_anchor=(1.0, 0.0), facecolor='white', framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
     leg_flight.set_zorder(100)
     leg_flight.get_title().set_color(HEADER_ACCENT)
     leg_flight.get_title().set_fontweight('bold')
@@ -2774,16 +2782,27 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
     ax.add_artist(leg_flight)
 
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)])]
-    leg = ax.legend(handles=legend_handles, loc='upper right', fontsize=10.5, bbox_to_anchor=(0.99, 0.99), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.8, handletextpad=0.4, borderpad=0.4)
-    leg.set_zorder(100)
-    for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-    ax.add_artist(leg)
+    fb = leg_flight.get_window_extent(renderer)
+    (f_x0, f_y0), (f_x1, f_y1) = inv.transform([(fb.x0, fb.y0), (fb.x1, fb.y1)])
 
-    # FrostByte watermark: bottom-right here -- the Station Flight Rules
-    # legend owns this map's bottom-left corner.
+    try:
+        # Bounded, deterministic placement: each card starts at its hand-tuned
+        # CITIES['pos'] and is only nudged a small, hard-capped amount to clear
+        # overlaps, so a card can never drift into the wrong part of the state.
+        # Legend keep-out rects come from the measured extents above.
+        pad = 0.005
+        place_city_labels(
+            fig, ax, _collision_items, verbose=True, max_shift_frac=0.7,
+            reserved_axes_fracs=[(m_x0 - pad, m_y0 - pad, m_x1 + pad, m_y1 + pad),   # main legend (top-left)
+                                 (f_x0 - pad, f_y0 - pad, f_x1 + pad, f_y1 + pad)],  # flight rules (bottom-right)
+        )
+    except Exception as e:
+        logging.warning(f"Collision resolution failed: {e}")
+
+    # FrostByte watermark: top-right (same as pa_wx.py) -- the Station Flight
+    # Rules legend owns this map's bottom-right corner now.
     if draw_map_watermark:
-        draw_map_watermark(ax, corner='br')
+        draw_map_watermark(ax, corner='tr')
     # Quiet creator credit, bottom-right corner (same as the other GA maps).
     fig.text(0.99, 0.006, "created by: Evan J. Lane",
              ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)

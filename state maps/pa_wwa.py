@@ -304,7 +304,7 @@ def generate_pa_wwa_map():
     if alert_handles:
         sorted_alerts = sorted(alert_handles.values(), key=lambda x: x.get_label())
         num_cols = 2 if len(sorted_alerts) > 6 else 1
-        leg = ax.legend(handles=sorted_alerts, loc='lower right', bbox_to_anchor=(0.98, 0.02),
+        leg = ax.legend(handles=sorted_alerts, loc='lower right', bbox_to_anchor=(1.0, 0.0),
                         title="Active Hazards", fontsize=8.5, facecolor='white',
                         framealpha=0.9, edgecolor='red', fancybox=True, ncol=num_cols,
                         columnspacing=0.8, handletextpad=0.3)
