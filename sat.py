@@ -237,10 +237,17 @@ def _add_frost_map_features(ax, res='50m', states=True, borders=True, wv=False,
 
 # US county mesh, sat.py's own copy of the layer the weather-map engine and
 # radar_mrms carry (sat.py is standalone -- no weather_maps import -- exactly
-# like the GLOBAL_MAJOR_ROAD_GEOMS road overlay). Steel blue rather than the
-# cyan accent: counties are a reference tier UNDER the cyan coast/state lines,
-# and on imagery cyan would also read as part of the enhancement palette.
-COUNTY_COLOR = '#8FA9BC'
+# like the GLOBAL_MAJOR_ROAD_GEOMS road overlay).
+#
+# AMBER here, where the map/radar engines use steel blue. Sat imagery is
+# fundamentally GREYSCALE (IR, visible, and the warm end of every enhancement),
+# and steel is a grey-blue -- tested against a black->white ramp it disappears
+# across the entire range, brightest end worst. Amber holds contrast from black
+# to white. Pink and lime hold contrast too but both sit INSIDE the IR
+# enhancement palette (magenta ~-15/-28, green ~-45/-55) and would read as
+# data; amber's only overlap is a narrow band deep inside cold tops, where a
+# dotted hairline is still clearly not a cloud.
+COUNTY_COLOR = '#E8B23A'
 _COUNTY_FEATURES = {}
 
 
