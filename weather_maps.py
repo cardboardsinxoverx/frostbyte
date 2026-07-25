@@ -395,6 +395,75 @@ GEO_HALO     = None
 #                    and leave this flag OFF, so there is never a double-draw.
 DRAW_INTL_ROADS = False
 DRAW_US_ROADS   = False
+# Faint county reference layer, drawn through _draw_geo_features on every
+# product whose view is a US one (see _draw_us_counties for the gate). ON by
+# default -- a US chart without counties reads as a floating blob; an adapter
+# or a one-off render clears this to opt out.
+DRAW_US_COUNTIES = True
+
+
+def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
+                      extent=None, scale=None, color=None):
+    """Dotted-accent US county lines on any axes whose view is a US one.
+
+    The suite's shared ground truth: counties are how every US warning, LSR and
+    forecast-office product is written, so a chart that stops at state lines
+    makes the reader guess. Drawn dotted at low alpha so it stays a reference
+    layer, never a subject -- and UNDER the data (z3.0 sits below the outlook
+    bands / WWA polygons, above the analysis fills). See the color note below.
+
+    Two gates keep it off the charts it would only clutter:
+      * the view must intersect a US box (CONUS / AK+Aleutians / HI / PR) --
+        the Europe, WPac, Australia and Mideast adapters share this helper;
+      * the view must be regional, not hemispheric (a <=70 deg lon span) --
+        counties at global or polar scale are ink, not information.
+    Scale follows the span: metpy's coarse '20m' set on a CONUS-wide view, the
+    detailed '5m' on a sector zoom. First use fetches + caches the shapefile.
+    Never fatal: a missing metpy or a projection that can't report a PlateCarree
+    extent (the polar axes) just skips the layer.
+
+    ``extent`` (lon W, lon E, lat S, lat N) states the view instead of asking
+    the axes, for the panels whose own answer is useless: the CPC Aleutian
+    strip is a dateline-centered PlateCarree, so get_extent reports a 360 deg
+    span and both gates would (wrongly) reject it. Pass the E-hemisphere edge
+    unwrapped past 180 there (166 -> 197) so the span stays a real width.
+    ``scale`` overrides the span-derived county resolution; ``color`` overrides
+    the auto-picked line color, for a caller drawing outside the window in which
+    the theme globals hold its colors (the CPC insets render after the restore).
+
+    Color is NOT simply STATE_COLOR. On the cyan-geography charts (outlooks,
+    WWA, MD) it follows the state lines, but the analysis family draws its
+    geography BLACK, and black dotted hairlines at reference-layer alpha are
+    invisible on both the dark land fill and the darker end of the data fills --
+    a layer nobody can see is just render time. So a dark STATE_COLOR falls back
+    to the suite's cyan accent, which reads over dark land AND over bright
+    CAPE/PWAT fills. The black coast/border treatment those charts want is
+    untouched -- only this layer opts out of it."""
+    if not DRAW_US_COUNTIES:
+        return
+    try:
+        from metpy.plots import USCOUNTIES
+        x0, x1, y0, y1 = extent if extent else ax.get_extent(ccrs.PlateCarree())
+        span = x1 - x0
+        if not (0 < span <= 70):
+            return
+        # lon W, lon E, lat S, lat N -- Aleutians past the dateline get their
+        # own box so an AK view isn't rejected for sitting in the E hemisphere.
+        us_boxes = [(-125.5, -66.0, 23.5, 49.8), (-170.0, -129.0, 51.0, 72.0),
+                    (168.0, 180.0, 50.0, 56.0), (-161.0, -154.5, 18.5, 22.5),
+                    (-68.0, -64.5, 17.5, 18.7)]
+        if not any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
+                   for bx0, bx1, by0, by1 in us_boxes):
+            return
+        if color is None:
+            r, g, b = mcolors.to_rgb(STATE_COLOR)
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            color = STATE_COLOR if lum > 0.35 else GLASS_ACCENT
+        ax.add_feature(USCOUNTIES.with_scale(scale or ('20m' if span > 40 else '5m')),
+                       facecolor='none', edgecolor=color, linestyle=':',
+                       linewidth=linewidth, alpha=alpha, zorder=zorder)
+    except Exception as _ce:
+        logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
 
 
 def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
@@ -434,6 +503,10 @@ def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
                        linestyle=':', linewidth=state_lw, zorder=3, alpha=state_alpha)
     except Exception as _e:
         print(f"[DEBUG] state/province boundaries unavailable ({type(_e).__name__}); skipping.")
+    # County lines under the state lines' own theme -- self-gating on a US,
+    # regional-scale view, so the overseas adapters that share this helper are
+    # a no-op (see _draw_us_counties).
+    _draw_us_counties(ax)
     # Road overlays (both opt-in, see the DRAW_*_ROADS flags). The regional
     # adapters flip on the worldwide Natural Earth net; the CONUS forecast suite
     # flips on the TIGER US Interstates so its charts match the CONUS analysis
@@ -9747,11 +9820,16 @@ CPC_ALEUT_LL = (166.0, -163.0, 49.5, 55.8)   # lon W (E-hemi), lon E, lat S, lat
 CPC_HI_EXTENT = [-160.8, -154.5, 18.6, 22.6]
 
 
-def _inset_geo(axi, scale='50m'):
+def _inset_geo(axi, scale='50m', counties_ll=None):
     """FrostByte cyan-over-halo geography for the small panels — the 110 m
     default the CONUS base rides turns the Aleutians and Hawaii into
     scattered blobs (HI gets 10 m; even 50 m is chunky at its size). The
-    axes patch doubles as the ocean fill so no OCEAN feature is needed."""
+    axes patch doubles as the ocean fill so no OCEAN feature is needed.
+
+    ``counties_ll`` (lon W, lon E, lat S, lat N) adds the county layer the main
+    map carries, hand-fed because these panels set xlim/ylim in projected
+    coordinates rather than set_extent. Thinner and fainter than the main map's
+    — at a fifth of the size the CONUS setting reads as a smear."""
     axi.patch.set_facecolor(OCEAN_COLOR)
     axi.add_feature(cfeature.LAND.with_scale(scale), facecolor=LAND_COLOR, zorder=0)
     axi.add_feature(cfeature.COASTLINE.with_scale(scale), edgecolor='black',
@@ -9764,6 +9842,9 @@ def _inset_geo(axi, scale='50m'):
                     linestyle=':', linewidth=1.0, zorder=3)
     axi.add_feature(cfeature.STATES.with_scale(scale), edgecolor=GLASS_ACCENT,
                     linestyle=':', linewidth=0.8, zorder=3)
+    if counties_ll:
+        _draw_us_counties(axi, alpha=0.45, linewidth=0.28, extent=counties_ll,
+                          color=GLASS_ACCENT)
 
 
 def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
@@ -9784,7 +9865,8 @@ def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
     drawn = {(r, l): (r, l, c) for r, l, c in drawn_main}
     panels_ll = []
 
-    def _panel(x0, y0, h, proj, xlim, ylim, frame, tag, scale='50m', tag_size=8):
+    def _panel(x0, y0, h, proj, xlim, ylim, frame, tag, scale='50m', tag_size=8,
+               counties_ll=None):
         # x0/y0/h are fractions of the CONUS map box.
         h_in = h * map_h_in
         w_in = h_in * (xlim[1] - xlim[0]) / (ylim[1] - ylim[0])
@@ -9792,7 +9874,7 @@ def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
                             w_in / fig_w, h_in / fig_h], projection=proj)
         axi.set_xlim(xlim)
         axi.set_ylim(ylim)
-        _inset_geo(axi, scale)
+        _inset_geo(axi, scale, counties_ll)
         for band in _draw_outlook_bands(axi, by_key, cat_table, frame=frame):
             drawn[band[:2]] = band
         sp = axi.spines['geo']
@@ -9816,22 +9898,27 @@ def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
     grid = np.meshgrid(np.linspace(aw, ae, 60), np.linspace(as_, an, 30))
     p = ak_proj.transform_points(ccrs.PlateCarree(), grid[0].ravel(), grid[1].ravel())
     p = p[np.isfinite(p[:, 0]) & np.isfinite(p[:, 1])]
+    # Boroughs / counties come in per panel via counties_ll: the axes are set
+    # by projected xlim/ylim, so _draw_us_counties can't read the view off
+    # them (and the Aleutian strip's dateline centering fools get_extent).
     ax_ak = _panel(0.075, 0.118, 0.20, ak_proj,
                    (p[:, 0].min(), p[:, 0].max()), (p[:, 1].min(), p[:, 1].max()),
-                   _box(aw, as_, ae, an), 'ALASKA')
+                   _box(aw, as_, ae, an), 'ALASKA',
+                   counties_ll=(aw, ae, as_, an))
 
     # Aleutian strip below it — PlateCarree recentered on the dateline.
     lw, le, ls, ln = CPC_ALEUT_LL
     ax_al = _panel(0.075, 0.048, 0.058, ccrs.PlateCarree(central_longitude=180.0),
                    (lw - 180.0, le + 360.0 - 180.0), (ls, ln),
                    _box(-180, ls, le, ln).union(_box(lw, ls, 180, ln)),
-                   'ALEUTIAN IS.', tag_size=6.5)
+                   'ALEUTIAN IS.', tag_size=6.5,
+                   counties_ll=(lw, le + 360.0, ls, ln))
 
     w, e, s, n = CPC_HI_EXTENT
     x_hi = 0.075 + 0.015 + max(ax_ak.get_position().width,
                                ax_al.get_position().width) / pos.width
     _panel(x_hi, 0.048, 0.155, ccrs.PlateCarree(), (w, e), (s, n),
-           _box(w, s, e, n), 'HAWAII', scale='10m')
+           _box(w, s, e, n), 'HAWAII', scale='10m', counties_ll=(w, e, s, n))
     return sorted(drawn.values()), panels_ll
 
 
@@ -9925,6 +10012,9 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
         _draw_geo_features(ax)
     finally:
         COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+
+    # (Counties ride along inside _draw_geo_features; the CPC AK/Aleutian/HI
+    # insets get their own pass through _inset_geo, which doesn't call here.)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -11226,19 +11316,9 @@ def generate_wwa_map(radar=False):
     finally:
         COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
 
-    # County boundaries -- watches/warnings/advisories are largely county-based,
-    # so the WWA chart carries them as a faint dotted-cyan reference layer (above
-    # the optional radar underlay at z2, below the roads/cities/hazards). US-only
-    # (metpy USCOUNTIES): coarse '20m' set on the wide CONUS view, detailed '5m'
-    # on a --sector zoom. First use fetches + caches the shapefile; never fatal.
-    try:
-        from metpy.plots import USCOUNTIES
-        _cty_scale = '20m' if (EXTENT[1] - EXTENT[0]) > 40 else '5m'
-        ax.add_feature(USCOUNTIES.with_scale(_cty_scale), facecolor='none',
-                       edgecolor=GLASS_ACCENT, linestyle=':', linewidth=0.3,
-                       alpha=0.28, zorder=3.0)
-    except Exception as _ce:
-        logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
+    # (Counties -- which is how the watches/warnings/advisories on this chart are
+    # written -- come in through _draw_geo_features above, at z3.0: over the
+    # optional radar underlay at z2, under the roads/cities/hazards.)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -11408,16 +11488,8 @@ def generate_md_map(radar=False):
     finally:
         COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
 
-    # Faint county reference layer so a discussion box ties to the ground it
-    # covers (same coarse/detailed switch as the WWA chart).
-    try:
-        from metpy.plots import USCOUNTIES
-        _cty_scale = '20m' if (EXTENT[1] - EXTENT[0]) > 40 else '5m'
-        ax.add_feature(USCOUNTIES.with_scale(_cty_scale), facecolor='none',
-                       edgecolor=GLASS_ACCENT, linestyle=':', linewidth=0.3,
-                       alpha=0.22, zorder=3.0)
-    except Exception as _ce:
-        logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
+    # (Counties come in through _draw_geo_features, so a discussion box ties to
+    # the ground it covers.)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
