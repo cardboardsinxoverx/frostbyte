@@ -5488,6 +5488,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     else:
         plt.close()
     print(f"[DEBUG] {title_suffix} plot successfully generated. Saved to: {map_image_path}")
+    print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes: one slide per product
 
 # ---- Model-intensity chart styling -------------------------------------------------------
 # Declutter the spaghetti by grouping it: each ensemble FAMILY gets a hue and its raw members are
@@ -6059,6 +6060,7 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     else:
         plt.close()
     print(f"[DEBUG] {title_suffix} intensity plot successfully generated. Saved to: {image_path}")
+    print(f"✅ Generated {image_path}")   # house line the GUI scrapes: one slide per product
 
 async def spaghetti_WPAC(storm_id: str):
     try: os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -7112,6 +7114,7 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             else:
                 plt.close()
             print(f"[DEBUG] Marine key messages plot generated for {storm_name} ({storm_id}). Saved to: {map_image_path}")
+            print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes
         except Exception as e: print(f"[CRITICAL] An error occurred in marine routine: {e}")
 
 if __name__ == "__main__":

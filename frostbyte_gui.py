@@ -750,6 +750,7 @@ class ScriptRunner(QObject):
     sig_clear_log = pyqtSignal()
     sig_preview_reset = pyqtSignal()
     sig_preview_image = pyqtSignal(str)
+    sig_preview_batch = pyqtSignal(list)   # every product path this run saved
     sig_preview_text = pyqtSignal(str)
     sig_anim = pyqtSignal(str, int, int, str, str)   # dir, count, fps, mp4, note
     sig_error_box = pyqtSignal(str)
@@ -787,6 +788,40 @@ class ScriptRunner(QObject):
 
     def _set_bar(self, v):
         self.sig_progress.emit(max(0.0, min(1.0, float(v))))
+
+    def _resolve_products(self, log_text_pure):
+        """Resolve the on-disk product path(s) this run created, in save order.
+
+        A fixed output name is returned as-is. For DYNAMIC_CONUS we harvest EVERY
+        product the script reported saving (each `✅ … .png` line), in order and
+        de-duplicated, so the pop-out preview can cycle through all of them;
+        scripts without ✅ markers fall back to a single best-match path."""
+        name = self.output_image_name
+        if name == "cross_section.png":
+            m = re.findall(r'Cross-section plot saved to: (.*\.png)', log_text_pure)
+            return [m[-1].strip()] if m else [name]
+        if name != "DYNAMIC_CONUS":
+            return [name]
+        products, seen = [], set()
+        for ln in log_text_pure.splitlines():
+            hit = None
+            for pat in (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)'):
+                mm = re.search(pat, ln, re.IGNORECASE)
+                if mm:
+                    hit = mm.group(1).strip()
+                    break
+            if hit and hit not in seen:
+                seen.add(hit)
+                products.append(hit)
+        if products:
+            return products
+        # Older scripts that don't print a ✅ marker: best single match.
+        for pat in (r'✅.*?Saved:\s*(.*?\.png)', r'✅ Generated (.*?\.png)',
+                    r'(?:Saved|Generated|saved to:).*?([^\s]+\.png)'):
+            m = re.findall(pat, log_text_pure, re.IGNORECASE)
+            if m:
+                return [m[-1].strip()]
+        return []
 
     def _execute(self):
         _finstate = {"done": False}
@@ -888,41 +923,21 @@ class ScriptRunner(QObject):
 
                 if self.want_preview and self.output_image_name:
                     time.sleep(0.3)
-                    final_name = self.output_image_name
                     log_text_pure = "\n".join(stdout_lines)
-
-                    if self.output_image_name == "cross_section.png":
-                        try:
-                            matches = re.findall(r'Cross-section plot saved to: (.*\.png)', log_text_pure)
-                            if matches:
-                                final_name = matches[-1].strip()
-                        except Exception:
-                            pass
+                    products = [p for p in self._resolve_products(log_text_pure)
+                                if os.path.exists(p)]
+                    if products:
+                        # One batch per run: the GUI opens a single pop-out window
+                        # listing EVERY product this script saved, so a tropical
+                        # run's cone / spaghetti / shear / closeup can all be paged
+                        # through — not just the last one detected.
+                        self.sig_preview_batch.emit(products)
                     elif self.output_image_name == "DYNAMIC_CONUS":
-                        try:
-                            patterns = [
-                                r'✅.*?Saved:\s*(.*?\.png)',
-                                r'✅ Generated (.*?\.png)',
-                                r'(?:Saved|Generated|saved to:).*?([^\s]+\.png)',
-                            ]
-                            final_name = "DYNAMIC_CONUS"
-                            for pattern in patterns:
-                                matches = re.findall(pattern, log_text_pure, re.IGNORECASE)
-                                if matches:
-                                    final_name = matches[-1].strip()
-                                    break
-                        except Exception as e:
-                            print(f"Preview regex error: {e}")
-                            final_name = "DYNAMIC_CONUS"
-
-                    if os.path.exists(final_name):
-                        self.sig_preview_image.emit(final_name)
+                        self.sig_log.emit("\nNo output image detected in the run log "
+                                          "(the run may have produced no products).\n")
                     else:
-                        if final_name == "DYNAMIC_CONUS":
-                            self.sig_log.emit("\nNo output image detected in the run log "
-                                              "(the run may have produced no products).\n")
-                        else:
-                            self.sig_log.emit(f"\nPreview failed: {final_name} not found.\n")
+                        self.sig_log.emit(
+                            f"\nPreview failed: {self.output_image_name} not found.\n")
 
                 elif self.want_preview and stdout_lines:
                     self.sig_preview_text.emit("\n".join(stdout_lines))
@@ -1608,6 +1623,171 @@ def _switch(text, width=None):
     return c
 
 
+def _load_pixmap(path):
+    """Load `path` into a QPixmap, falling back to PIL for anything Qt's built-in
+    loader chokes on. Returns a non-null QPixmap, or None if the load failed."""
+    pix = QPixmap(path)
+    if not pix.isNull():
+        return pix
+    try:
+        img = Image.open(path).convert("RGBA")
+        data = img.tobytes("raw", "RGBA")
+        qimg = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
+        return QPixmap.fromImage(qimg)
+    except Exception:
+        return None
+
+
+# ============================================================================
+# ProductPreviewWindow — a standalone, non-modal window showing the products of
+# ONE script run. tropical_atl.py & friends emit many maps per run (cone,
+# spaghetti, shear, closeup…); rather than dropping a single slide onto the
+# Preview tab, each run pops one of these so you can page through EVERY product
+# with ‹ ›, and GIS-export / reveal the one on screen. Clicking a georeferenced
+# map offers point products, exactly like the Preview tab.
+# ============================================================================
+class ProductPreviewWindow(QWidget):
+    _cascade = 0
+
+    def __init__(self, owner, title, paths):
+        super().__init__(owner, Qt.WindowType.Window)
+        self.owner = owner
+        self._paths = list(paths)
+        self._idx = 0
+        self._run_title = title or "Products"
+        self.setObjectName("Surface")
+        self.setStyleSheet(build_stylesheet())     # theme independent of parent
+        self.resize(1100, 780)
+        self.setMinimumSize(560, 460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        # --- nav / action bar ------------------------------------------------
+        bar = QFrame()
+        bar.setObjectName("Inset")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(8, 4, 8, 4)
+        bl.setSpacing(6)
+        self.prev_btn = _btn("‹", self._prev, width=34)
+        self.prev_btn.setToolTip("Previous product")
+        self.counter = QLabel("0 / 0")
+        self.counter.setFixedWidth(66)
+        self.counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_btn = _btn("›", self._next, width=34)
+        self.next_btn.setToolTip("Next product")
+        self.name_lbl = QLabel("")
+        self.name_lbl.setObjectName("Muted")
+        self.gis_btn = _btn("⤓ GIS", self._gis, width=66, kind="outline")
+        self.gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world file "
+                                "(for QGIS / Google Earth)")
+        self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
+        self.folder_btn.setToolTip("Open the folder for this product, with the "
+                                   "file selected")
+        bl.addWidget(self.prev_btn)
+        bl.addWidget(self.counter)
+        bl.addWidget(self.next_btn)
+        bl.addSpacing(8)
+        bl.addWidget(self.name_lbl, 1)
+        bl.addWidget(self.gis_btn)
+        bl.addWidget(self.folder_btn)
+        root.addWidget(bar)
+
+        # --- image -----------------------------------------------------------
+        self.label = PreviewLabel("")
+        self.label.on_map_click = self._on_map_click
+        root.addWidget(self.label, 1)
+
+        # Cascade successive windows so a multi-basin run doesn't stack exactly.
+        off = (ProductPreviewWindow._cascade % 6) * 30
+        ProductPreviewWindow._cascade += 1
+        try:
+            g = owner.geometry()
+            self.move(g.x() + 60 + off, g.y() + 60 + off)
+        except Exception:
+            pass
+
+        self._render()
+
+    # -- paging --------------------------------------------------------------
+    def _prev(self):
+        if self._idx > 0:
+            self._idx -= 1
+            self._render()
+
+    def _next(self):
+        if self._idx < len(self._paths) - 1:
+            self._idx += 1
+            self._render()
+
+    def _current(self):
+        if 0 <= self._idx < len(self._paths):
+            return self._paths[self._idx]
+        return None
+
+    def _render(self):
+        n = len(self._paths)
+        path = self._current()
+        self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
+        self.prev_btn.setEnabled(self._idx > 0)
+        self.next_btn.setEnabled(self._idx < n - 1)
+        if not path:
+            self.label.clear_source("No product on screen.")
+            self.name_lbl.setText("")
+            self.gis_btn.setEnabled(False)
+            self.folder_btn.setEnabled(False)
+            self.setWindowTitle(f"FrostByte — {self._run_title}")
+            return
+        self.name_lbl.setText(os.path.basename(path))
+        pix = _load_pixmap(path)
+        if pix is None:
+            self.label.clear_source(f"Preview failed: {path}")
+        else:
+            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.label.set_source(pix)
+        clickable = os.path.exists(path + ".geo.json")
+        self.label.setCursor(Qt.CursorShape.PointingHandCursor if clickable
+                             else Qt.CursorShape.ArrowCursor)
+        self.label.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+        self.gis_btn.setEnabled(clickable)
+        self.folder_btn.setEnabled(os.path.exists(path))
+        self.setWindowTitle(
+            f"FrostByte — {self._run_title}  ·  {os.path.basename(path)} "
+            f"({self._idx + 1}/{n})")
+
+    # -- actions -------------------------------------------------------------
+    def _gis(self):
+        self.owner._run_gis_export(self._current())
+
+    def _folder(self):
+        path = self._current()
+        if path and os.path.exists(path):
+            self.owner._reveal_in_file_browser(path)
+
+    def _on_map_click(self, fx, fy):
+        ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
+        if ll is not None:
+            self.owner._show_point_inspect_menu(*ll)
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
+            self._prev()
+        elif k in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
+            self._next()
+        elif k == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(ev)
+
+    def closeEvent(self, ev):
+        self.owner._forget_popup(self)
+        super().closeEvent(ev)
+
+
 # ============================================================================
 # Main window
 # ============================================================================
@@ -2077,6 +2257,12 @@ class WeatherLauncherApp(QMainWindow):
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
 
+        # Static image products pop out into their own per-run window(s) rather
+        # than the tab deck. Keep live refs so they aren't GC'd, plus the last
+        # batch so "⧉ Products" can reopen it after it's been closed.
+        self._product_popups = []
+        self._last_product_batch = None    # (title, [paths])
+
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._anim_advance)
         # Debounced refit: rescale a loaded loop to the preview pane whenever
@@ -2196,6 +2382,13 @@ class WeatherLauncherApp(QMainWindow):
             "to run a point product there (weather briefing, meteogram, GEFS "
             "plume, river gauge, or watch a location) — no need to make a product "
             "first")
+        # Rendered products open in their own pop-out window; this reopens the
+        # most recent run's window after it's been closed.
+        self.deck_popout_btn = _btn("⧉ Products", self._reopen_last_products,
+                                    width=104, kind="outline")
+        self.deck_popout_btn.setToolTip("Reopen the most recent run's products in "
+                                        "their own pop-out window")
+        self.deck_popout_btn.setEnabled(False)
         self.deck_prev_btn = _btn("‹", self._result_prev, width=34)
         self.deck_prev_btn.setToolTip("Previous result (older)")
         self.deck_counter = QLabel("0 / 0")
@@ -2226,6 +2419,7 @@ class WeatherLauncherApp(QMainWindow):
                                    width=80, kind="outline")
         self.deck_clear_btn.setToolTip("Drop every result slide")
         dbl.addWidget(self.deck_locator_btn)
+        dbl.addWidget(self.deck_popout_btn)
         dbl.addSpacing(10)
         dbl.addWidget(self.deck_prev_btn)
         dbl.addWidget(self.deck_counter)
@@ -2239,7 +2433,10 @@ class WeatherLauncherApp(QMainWindow):
         self._deck_bar = deck_bar
         fl.addWidget(deck_bar)
 
-        self.preview_label = PreviewLabel("Map preview will appear here")
+        self.preview_label = PreviewLabel(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
         self.preview_label.on_resized = self._anim_schedule_refit
         self.preview_label.on_map_click = self._on_preview_map_click
         fl.addWidget(self.preview_label, 1)
@@ -2346,7 +2543,10 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._anim_reset()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.clear_source("Map preview will appear here")
+        self.preview_label.clear_source(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
         self._update_deck_nav()
 
     # -- result deck: one slide per finished job, arrow-navigable ------------
@@ -2394,7 +2594,10 @@ class WeatherLauncherApp(QMainWindow):
         if not (0 <= self._result_idx < len(self._results)):
             self._anim_reset()
             self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_label.clear_source("Map preview will appear here")
+            self.preview_label.clear_source(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
             self._update_deck_nav()
             return
         desc = self._results[self._result_idx]
@@ -2413,17 +2616,10 @@ class WeatherLauncherApp(QMainWindow):
 
     def _render_image(self, desc):
         path = desc.get("path", "")
-        pix = QPixmap(path)
-        if pix.isNull():
-            try:
-                img = Image.open(path).convert("RGBA")
-                from PyQt6.QtGui import QImage
-                data = img.tobytes("raw", "RGBA")
-                qimg = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
-                pix = QPixmap.fromImage(qimg)
-            except Exception:
-                self.preview_label.clear_source(f"Preview failed: {path}")
-                return
+        pix = _load_pixmap(path)
+        if pix is None:
+            self.preview_label.clear_source(f"Preview failed: {path}")
+            return
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.set_source(pix)
         # Enable click-to-inspect + GIS export when this map carries a
@@ -2444,12 +2640,21 @@ class WeatherLauncherApp(QMainWindow):
         shown map has a georeference sidecar and the click landed inside the map
         axes (not the margins/colorbar), convert to lat/lon and offer point
         products there."""
-        path = getattr(self, "_preview_geo_path", None)
+        ll = self._latlon_from_sidecar(getattr(self, "_preview_geo_path", None),
+                                       fx, fy)
+        if ll is not None:
+            self._show_point_inspect_menu(*ll)
+
+    def _latlon_from_sidecar(self, path, fx, fy):
+        """Map a fractional (fx, fy) click on a product PNG to (lat, lon) via its
+        `<png>.geo.json` sidecar. Returns None when there's no sidecar or the
+        click fell outside the map axes. Shared by the Preview tab and the
+        pop-out product windows."""
         if not path:
-            return
+            return None
         side = path + ".geo.json"
         if not os.path.exists(side):
-            return
+            return None
         try:
             with open(side) as f:
                 meta = json.load(f)
@@ -2457,19 +2662,24 @@ class WeatherLauncherApp(QMainWindow):
             l, t, r, b = meta["axes_px"]
             px, py = fx * W, fy * H
             if not (l <= px <= r and t <= py <= b):
-                return                                  # clicked outside the map
+                return None                             # clicked outside the map
             west, east, south, north = meta["extent"]
             lon = west + (px - l) / (r - l) * (east - west)
             lat = north - (py - t) / (b - t) * (north - south)
             lon = ((lon + 180.0) % 360.0) - 180.0       # fold to -180..180
         except Exception:
-            return
-        self._show_point_inspect_menu(lat, lon)
+            return None
+        return (lat, lon)
 
     def on_export_gis(self):
-        """Export the map currently on the preview to GeoTIFF + KMZ + world file
-        (into a 'gis' folder beside the source PNG)."""
-        path = getattr(self, "_preview_geo_path", None)
+        """Export the map currently on the Preview tab to GeoTIFF + KMZ + world
+        file (into a 'gis' folder beside the source PNG)."""
+        self._run_gis_export(getattr(self, "_preview_geo_path", None))
+
+    def _run_gis_export(self, path):
+        """Export `path` (a product PNG carrying a `.geo.json` sidecar) to
+        GeoTIFF + KMZ + world file in a sibling 'gis' folder. Shared by the
+        Preview tab's GIS button and the pop-out product windows."""
         if not path or not os.path.exists(path + ".geo.json"):
             self._error("This map isn't georeferenced — GIS export is only "
                         "available for maps that carry a location sidecar.")
@@ -2642,9 +2852,57 @@ class WeatherLauncherApp(QMainWindow):
         self._result_idx = -1
         self._render_current(flash=False)   # falls through to the placeholder
 
+    # -- preview routing: multi-product pops out, single stays inline --------
+    def _route_preview_batch(self, paths, title=""):
+        """A finished run reported its product(s). A run that made SEVERAL
+        products (2+) pops out into its own cyclable window; a single-product
+        run renders inline on the Preview tab, exactly as before."""
+        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        if not paths:
+            return
+        if len(paths) >= 2:
+            self._open_product_popup(paths, title)
+        else:
+            self._on_image_result(paths[0], title)   # inline Preview-tab slide
+
+    # -- pop-out product windows: one per script run -------------------------
+    def _open_product_popup(self, paths, title=""):
+        """Open a fresh standalone window listing the products of ONE run, so you
+        can page through every map the script made (cone, spaghetti, shear,
+        closeup…) with GIS + Folder handy — instead of a single tab slide."""
+        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        if not paths:
+            return
+        self._last_product_batch = (title, list(paths))
+        win = ProductPreviewWindow(self, title, paths)
+        self._product_popups.append(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        self._update_deck_nav()          # light up the ⧉ Products reopen button
+
+    def _reopen_last_products(self):
+        """Re-open the most recent run's products in a new window (handy after
+        closing one). No-op until at least one run has produced products."""
+        if not self._last_product_batch:
+            return
+        title, paths = self._last_product_batch
+        self._open_product_popup(paths, title)
+
+    def _forget_popup(self, win):
+        """Drop the app's reference to a closed pop-out window so it can be GC'd."""
+        try:
+            self._product_popups.remove(win)
+        except ValueError:
+            pass
+
     def _update_deck_nav(self):
         n = len(self._results)
         i = self._result_idx
+        # The ⧉ Products reopen button lives on the same bar but tracks the last
+        # pop-out batch, not the deck's own slides.
+        if hasattr(self, "deck_popout_btn"):
+            self.deck_popout_btn.setEnabled(bool(self._last_product_batch))
         if n == 0:
             self.deck_counter.setText("0 / 0")
             self.deck_title.setText("")
@@ -3293,7 +3551,8 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_done.connect(card.mark_done)
         title = self._job_title(command)
         runner.sig_preview_reset.connect(self._preview_reset)
-        runner.sig_preview_image.connect(lambda p, t=title: self._on_image_result(p, t))
+        runner.sig_preview_batch.connect(
+            lambda paths, t=title: self._route_preview_batch(paths, t))
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
         runner.sig_anim.connect(
             lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
@@ -4586,6 +4845,13 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_basin.setEnabled(False)
         f2.addWidget(self.sat_basin)
         self._storm_map = {}
+        # Per-storm NRL tcweb availability: {product: {platform, sensor, count,
+        # latest}} once probed, None while unknown (no storm picked / probe in
+        # flight / probe failed). None means "don't gate" -- never hide a product
+        # just because the network hiccuped.
+        self._mw_avail = None
+        self._mw_avail_storm = None      # storm arg the cached map belongs to
+        self._mw_avail_seq = 0           # stale-response guard for the probe thread
         self._STORM_HINT = "type 09W/05L • or ⟳ Storms"
         self._STORM_PLACEHOLDERS = {self._STORM_HINT, "click ⟳ Storms",
                                     "loading…", "(none active)", ""}
@@ -4599,6 +4865,12 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
+        # Microwave availability readout: a storm only carries the products its
+        # overpasses happened to deliver, so the product menu is gated per storm
+        # (see _refresh_mw_availability). Only shown on the tcweb floater.
+        self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
+        self.sat_mw_status.setVisible(False)
+        f2.addWidget(self.sat_mw_status)
         self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
         f2.addWidget(QLabel("Source"))
         self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
@@ -4641,6 +4913,14 @@ class WeatherLauncherApp(QMainWindow):
         # carry GLM, so re-evaluate the toggle when either changes.
         self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # A new storm means a different set of microwave passes -> re-probe which
+        # tcweb products actually exist and re-gate the menu. Debounced: the storm
+        # box is editable, so typing "09W" would otherwise fire three probes.
+        self._mw_probe_timer = QTimer(self)
+        self._mw_probe_timer.setSingleShot(True)
+        self._mw_probe_timer.timeout.connect(self._refresh_mw_availability)
+        self.sat_storm.currentTextChanged.connect(
+            lambda _t: self._mw_probe_timer.start(600))
         self.sat_bird.setCurrentText("GOES-East (GOES-19)")
         self._on_sat_change()
 
@@ -4800,6 +5080,175 @@ class WeatherLauncherApp(QMainWindow):
                 self.sat_storm.setCurrentText(self._STORM_HINT)
         elif cur in self._STORM_PLACEHOLDERS:
             self.sat_storm.setCurrentText("")
+        # The menu was just rebuilt from scratch, so re-apply the per-storm
+        # microwave gating (and kick off a probe if we've never seen this storm).
+        self._refresh_mw_availability()
+
+    # ------------------------------------------------------------------
+    # Passive-microwave product gating (NRL tcweb)
+    # ------------------------------------------------------------------
+    # tcweb serves whatever the polar orbiters happened to deliver for THAT
+    # storm: an ATMS-only system has no 37 GHz ring, a storm no ASCAT swath has
+    # crossed has no 'windspeed', and an invest may only have a handful of GEO
+    # passthroughs. Offering the full 47-product menu regardless means most
+    # picks fail at render time with "no pass for storm". So we probe
+    # /products/summary via `sat.py --mw-availability` and gray out everything
+    # the selected cyclone can't actually draw.
+
+    def _refresh_mw_availability(self):
+        """Re-gate the microwave product menu for the currently selected storm,
+        probing tcweb in a worker thread if this storm isn't cached yet. Cheap
+        and idempotent: a no-op off the tcweb floater, and the cached map is
+        re-applied without a network round-trip when only the menu was rebuilt."""
+        if self._current_region() != "tcweb_floater":
+            self._apply_mw_availability()      # un-gate any other menu
+            return
+        storm = self._selected_storm_arg()
+        if not storm:                          # nothing picked -> everything open
+            self._mw_avail, self._mw_avail_storm = None, None
+            self._apply_mw_availability()
+            return
+        if storm == self._mw_avail_storm:      # already probed this storm
+            self._apply_mw_availability()
+            return
+
+        self._mw_avail, self._mw_avail_storm = None, storm
+        self._mw_avail_seq += 1
+        seq = self._mw_avail_seq
+        basin = self._selected_basin()
+        self._apply_mw_availability(probing=True)
+
+        script = SCRIPT_FILES.get("sat")
+        if not (script and os.path.exists(script)):
+            return
+
+        def _work():
+            avail = {}
+            try:
+                out = subprocess.run(
+                    [sys.executable, script, "--mw-availability",
+                     "--storm", storm, "--basin", basin],
+                    capture_output=True, text=True, timeout=90)
+                for ln in (out.stdout or "").splitlines():
+                    if not ln.startswith("MWPROD "):
+                        continue
+                    parts = ln[7:].split("|")
+                    if len(parts) < 5:
+                        continue
+                    prod, plat, sens, count, latest = parts[:5]
+                    # Rows arrive newest-first, so the first hit per product is
+                    # the freshest platform -- keep it, just sum the frame counts.
+                    row = avail.setdefault(prod, {"platform": plat, "sensor": sens,
+                                                  "count": 0, "latest": latest})
+                    try:
+                        row["count"] += int(count)
+                    except ValueError:
+                        pass
+            except Exception as e:
+                print(f"tcweb availability probe failed: {e}", file=sys.stderr)
+                avail = None                    # unknown -> leave the menu open
+
+            def _apply():
+                if seq != self._mw_avail_seq:   # a newer probe already won
+                    return
+                self._mw_avail = avail
+                self._apply_mw_availability()
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_mw_availability(self, probing=False):
+        """Paint the current availability map onto the product combo: unavailable
+        products go disabled + faint (and unselectable in the popup), available
+        ones get their platform/sensor and frame age appended so you can see at a
+        glance which pass you'd be pulling. Falls fully open when availability is
+        unknown (no storm, probe in flight, or probe failed)."""
+        region = self._current_region()
+        model = self.sat_product.model()
+        is_mw = region == "tcweb_floater"
+        products = self.sat_product_codes.get(region, {})
+        gate = self._mw_avail if is_mw else None
+
+        first_ok = None
+        for i in range(self.sat_product.count()):
+            item = model.item(i) if hasattr(model, "item") else None
+            code = self.sat_product.itemText(i).split(" - ")[0].strip()
+            if gate is None:
+                # Nothing to gate on. Strip any suffix a previous storm left
+                # behind (tcweb only -- other menus are never rewritten).
+                if is_mw:
+                    self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                if item is not None:
+                    item.setEnabled(True)
+                    item.setForeground(QColor(C("text")))
+                    item.setToolTip("")
+                continue
+            base = f"{code} - {products.get(code, '')}"
+            row = gate.get(code)
+            ok = row is not None
+            if ok and first_ok is None:
+                first_ok = i
+            self.sat_product.setItemText(
+                i, f"{base}   [{self._mw_age_str(row['latest'])} · {row['platform']}]"
+                if ok else f"{base}   [no pass]")
+            if item is not None:
+                item.setEnabled(ok)
+                item.setForeground(QColor(C("text") if ok else C("text_faint")))
+                item.setToolTip(
+                    f"{row['count']} frame(s) from {row['platform']}/{row['sensor']} — "
+                    f"latest {row['latest']} UTC" if ok else
+                    "No pass carrying this product for the selected storm — "
+                    "check '⧗ Next passes' for when one is due")
+
+        # Status readout + don't leave a dead product selected.
+        self.sat_mw_status.setVisible(is_mw)
+        if not is_mw:
+            return
+        if probing:
+            self.sat_mw_status.setText("checking passes…")
+            self.sat_mw_status.setToolTip("")
+        elif gate is None:
+            self.sat_mw_status.setText("pick a storm to filter products")
+            self.sat_mw_status.setToolTip(
+                "With a storm selected, products the NRL tcweb archive has no pass "
+                "for are grayed out.")
+        else:
+            n_ok = sum(1 for c in products if c in gate)
+            self.sat_mw_status.setText(f"{n_ok}/{len(products)} products available")
+            self.sat_mw_status.setToolTip(
+                "Grayed-out products have no pass for this storm in the NRL tcweb "
+                "archive. Hit '⧗ Next passes' for when the next overpass is due.")
+            cur = self.sat_product.currentText().split(" - ")[0].strip()
+            if cur not in gate:
+                # Prefer the money products (eyewall / RI ring) when bumping off a
+                # dead selection, else just the first thing this storm actually has.
+                pick = next((c for c in ("color89", "color37", "89pct", "37V", "color91")
+                             if c in gate), None)
+                idx = (self.sat_product.findText(f"{pick} - ", Qt.MatchFlag.MatchStartsWith)
+                       if pick else -1)
+                if idx < 0:
+                    idx = first_ok if first_ok is not None else -1
+                if idx >= 0:
+                    self.sat_product.setCurrentIndex(idx)
+
+    @staticmethod
+    def _mw_age_str(latest):
+        """'2026-07-25 09:28:59' -> '1.4h' / '22m' age tag, or '?' if unparseable."""
+        if not latest:
+            return "?"
+        txt = str(latest).split(".")[0].strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                t = datetime.strptime(txt, fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        else:
+            return "?"
+        mins = (datetime.now(timezone.utc) - t).total_seconds() / 60.0
+        if mins < 0:
+            return "new"
+        return f"{mins:.0f}m" if mins < 90 else f"{mins / 60:.1f}h"
 
     def _sync_glm_enabled(self, region=None):
         """Enable the GLM Lightning toggle only where flashes can actually render.
@@ -4890,6 +5339,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.clear()
         self.sat_storm.setCurrentText(self._STORM_HINT)
         self.sat_storm.blockSignals(False)
+        self._refresh_mw_availability()     # storm gone -> un-gate the menu
 
     def _selected_storm_arg(self):
         raw = self.sat_storm.currentText().strip()
@@ -4934,6 +5384,9 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.addItems(labels)
         self.sat_storm.setCurrentText(labels[0] if labels else "(none active)")
         self.sat_storm.blockSignals(False)
+        # Signals were blocked through the repopulate, so probe the auto-selected
+        # storm's microwave availability by hand.
+        self._refresh_mw_availability()
 
     # ----------------------------------------------------------------------
     # Analysis / forecast run handlers
