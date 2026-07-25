@@ -640,8 +640,14 @@ def crop_region(lon180, lat, data, extent):
 
 # County boundaries: metpy's US county shapefile, cached per scale so a loop of
 # frames pays the load once. The finest layer under the state/coast lines -- a
-# thin, faint cyan mesh that lets a viewer place an echo down to the county
-# without competing with the (bolder, dotted) state borders above it.
+# thin, faint mesh that lets a viewer place an echo down to the county without
+# competing with the (bolder, dotted) state borders above it.
+#
+# Steel blue, NOT the cyan accent, and the same value the weather_maps and
+# sat.py county layers use so the three engines match: cyan is the state/coast
+# tier, and on a radar frame it also sits in the reflectivity ramp's own blues,
+# where a reference line has no business being.
+COUNTY_COLOR = '#8FA9BC'
 _COUNTY_FEATURES = {}
 
 
@@ -661,12 +667,12 @@ def _county_feature(scale):
     return feat
 
 
-def _add_counties(ax, extent, color=GLASS_ACCENT):
+def _add_counties(ax, extent, color=COUNTY_COLOR):
     """Draw US county lines over `ax`, resolution scaled to the view width so a
     CONUS frame stays light (coarse 20m) while a tight sector gets crisp detail
     (500k). Drawn above the radar mesh but below the state/coast lines (and the
-    WWA polygons), styled as a faint cyan mesh. Best-effort: any failure is
-    swallowed so the frame still renders."""
+    WWA polygons), styled as a faint steel mesh (see COUNTY_COLOR). Best-effort:
+    any failure is swallowed so the frame still renders."""
     lon_span = abs(extent[1] - extent[0])
     scale = '20m' if lon_span > 26 else ('5m' if lon_span > 11 else '500k')
     feat = _county_feature(scale)

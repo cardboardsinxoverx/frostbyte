@@ -400,6 +400,31 @@ DRAW_US_ROADS   = False
 # default -- a US chart without counties reads as a floating blob; an adapter
 # or a one-off render clears this to opt out.
 DRAW_US_COUNTIES = True
+# Counties are their OWN tier, so they get their own color instead of
+# inheriting STATE_COLOR: a dim steel blue that sits a step below both the
+# cyan accent (outlook/WWA state lines) and the black analysis geography, and
+# stays legible on dark land AND under bright CAPE/PWAT fills. Matches the
+# radar_mrms county mesh. Set to 'auto' to follow STATE_COLOR instead (falling
+# back to the cyan accent when STATE_COLOR is too dark to see).
+COUNTY_COLOR = '#8FA9BC'
+
+# metpy's USCOUNTIES feature memoized per scale -- a multi-product run (or an
+# animation) pays the shapefile load once instead of per frame. Mirrors
+# radar_mrms._county_feature; None means metpy or the download is unavailable,
+# and the caller just skips the layer.
+_COUNTY_FEATURES = {}
+
+
+def _county_feature(scale):
+    """metpy USCOUNTIES at `scale` ('20m'/'5m'/'500k'), memoized (see above)."""
+    if scale not in _COUNTY_FEATURES:
+        try:
+            from metpy.plots import USCOUNTIES
+            _COUNTY_FEATURES[scale] = USCOUNTIES.with_scale(scale)
+        except Exception as _e:
+            logging.warning(f"County boundaries unavailable ({_e}); skipping.")
+            _COUNTY_FEATURES[scale] = None
+    return _COUNTY_FEATURES[scale]
 
 
 def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
@@ -417,8 +442,8 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
         the Europe, WPac, Australia and Mideast adapters share this helper;
       * the view must be regional, not hemispheric (a <=70 deg lon span) --
         counties at global or polar scale are ink, not information.
-    Scale follows the span: metpy's coarse '20m' set on a CONUS-wide view, the
-    detailed '5m' on a sector zoom. First use fetches + caches the shapefile.
+    Scale follows the span, same tiers as the radar mesh: metpy's coarse '20m'
+    set on a CONUS-wide view, '5m' on a sector, the full '500k' on a tight zoom.
     Never fatal: a missing metpy or a projection that can't report a PlateCarree
     extent (the polar axes) just skips the layer.
 
@@ -428,21 +453,17 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
     span and both gates would (wrongly) reject it. Pass the E-hemisphere edge
     unwrapped past 180 there (166 -> 197) so the span stays a real width.
     ``scale`` overrides the span-derived county resolution; ``color`` overrides
-    the auto-picked line color, for a caller drawing outside the window in which
-    the theme globals hold its colors (the CPC insets render after the restore).
+    COUNTY_COLOR for one call.
 
-    Color is NOT simply STATE_COLOR. On the cyan-geography charts (outlooks,
-    WWA, MD) it follows the state lines, but the analysis family draws its
-    geography BLACK, and black dotted hairlines at reference-layer alpha are
-    invisible on both the dark land fill and the darker end of the data fills --
-    a layer nobody can see is just render time. So a dark STATE_COLOR falls back
-    to the suite's cyan accent, which reads over dark land AND over bright
-    CAPE/PWAT fills. The black coast/border treatment those charts want is
-    untouched -- only this layer opts out of it."""
+    Color does NOT follow STATE_COLOR (unless COUNTY_COLOR is 'auto'): counties
+    are their own tier, and inheriting broke both ways -- on the cyan charts
+    they became the state lines' exact hue, and the analysis family draws its
+    geography BLACK, where a dotted hairline at reference alpha is invisible on
+    the dark land fill and the darker data fills alike. A layer nobody can see
+    is just render time. See COUNTY_COLOR."""
     if not DRAW_US_COUNTIES:
         return
     try:
-        from metpy.plots import USCOUNTIES
         x0, x1, y0, y1 = extent if extent else ax.get_extent(ccrs.PlateCarree())
         span = x1 - x0
         if not (0 < span <= 70):
@@ -456,11 +477,17 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
                    for bx0, bx1, by0, by1 in us_boxes):
             return
         if color is None:
-            r, g, b = mcolors.to_rgb(STATE_COLOR)
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            color = STATE_COLOR if lum > 0.35 else GLASS_ACCENT
-        ax.add_feature(USCOUNTIES.with_scale(scale or ('20m' if span > 40 else '5m')),
-                       facecolor='none', edgecolor=color, linestyle=':',
+            color = COUNTY_COLOR
+            if color == 'auto':
+                r, g, b = mcolors.to_rgb(STATE_COLOR)
+                lum = 0.299 * r + 0.587 * g + 0.114 * b
+                color = STATE_COLOR if lum > 0.35 else GLASS_ACCENT
+        if scale is None:
+            scale = '20m' if span > 26 else ('5m' if span > 11 else '500k')
+        feat = _county_feature(scale)
+        if feat is None:
+            return
+        ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=':',
                        linewidth=linewidth, alpha=alpha, zorder=zorder)
     except Exception as _ce:
         logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
@@ -9843,8 +9870,11 @@ def _inset_geo(axi, scale='50m', counties_ll=None):
     axi.add_feature(cfeature.STATES.with_scale(scale), edgecolor=GLASS_ACCENT,
                     linestyle=':', linewidth=0.8, zorder=3)
     if counties_ll:
+        # Forced to the coarse set: at panel size the span-derived tier would
+        # hand the little HI box the full '500k' shapefile for lines that are
+        # island-coincident anyway.
         _draw_us_counties(axi, alpha=0.45, linewidth=0.28, extent=counties_ll,
-                          color=GLASS_ACCENT)
+                          scale='20m')
 
 
 def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):

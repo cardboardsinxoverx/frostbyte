@@ -235,6 +235,65 @@ def _add_frost_map_features(ax, res='50m', states=True, borders=True, wv=False,
             print(f"[DEBUG] province boundaries unavailable ({type(_e).__name__}); skipping.")
 
 
+# US county mesh, sat.py's own copy of the layer the weather-map engine and
+# radar_mrms carry (sat.py is standalone -- no weather_maps import -- exactly
+# like the GLOBAL_MAJOR_ROAD_GEOMS road overlay). Steel blue rather than the
+# cyan accent: counties are a reference tier UNDER the cyan coast/state lines,
+# and on imagery cyan would also read as part of the enhancement palette.
+COUNTY_COLOR = '#8FA9BC'
+_COUNTY_FEATURES = {}
+
+
+def _county_feature(scale):
+    """metpy USCOUNTIES at `scale` ('20m'/'5m'/'500k'), memoized so an animation
+    pays the shapefile load once. None if metpy or the download is unavailable,
+    so the caller skips counties instead of failing the frame."""
+    if scale not in _COUNTY_FEATURES:
+        try:
+            from metpy.plots import USCOUNTIES
+            _COUNTY_FEATURES[scale] = USCOUNTIES.with_scale(scale)
+        except Exception as _e:
+            logging.warning(f"County boundaries unavailable ({_e}); skipping.")
+            _COUNTY_FEATURES[scale] = None
+    return _COUNTY_FEATURES[scale]
+
+
+def _add_counties(ax, bounds=None, zorder=2.3):
+    """Faint county lines under the coast/state lines, so a sector viewer can
+    place a cell down to the county the warning will name.
+
+    `bounds` is (lon0, lon1, lat0, lat1); when None the view is read off the
+    axes -- so call this AFTER the set_extent block, never from inside
+    _add_frost_map_features, which plot_goes calls while the axes still carry
+    the raw data extent (the same ordering trap the road overlay hit).
+
+    Self-gating, since sat sectors range from a mesoscale box to a full disk:
+    the view must intersect a US box (CONUS / AK+Aleutians / HI / PR) and span
+    <=70 deg of longitude. Resolution follows the span like the radar mesh.
+    Best-effort throughout: any failure just skips the layer."""
+    try:
+        if bounds is None:
+            bounds = ax.get_extent(ccrs.PlateCarree())
+        x0, x1, y0, y1 = bounds
+        span = x1 - x0
+        if not (0 < span <= 70):
+            return
+        us_boxes = [(-125.5, -66.0, 23.5, 49.8), (-170.0, -129.0, 51.0, 72.0),
+                    (168.0, 180.0, 50.0, 56.0), (-161.0, -154.5, 18.5, 22.5),
+                    (-68.0, -64.5, 17.5, 18.7)]
+        if not any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
+                   for bx0, bx1, by0, by1 in us_boxes):
+            return
+        feat = _county_feature('20m' if span > 26 else
+                               ('5m' if span > 11 else '500k'))
+        if feat is None:
+            return
+        ax.add_feature(feat, facecolor='none', edgecolor=COUNTY_COLOR,
+                       linestyle=':', linewidth=0.35, alpha=0.4, zorder=zorder)
+    except Exception as _e:
+        logging.warning(f"County draw skipped ({type(_e).__name__}: {_e})")
+
+
 def _dedupe_gridliner_labels(gl):
     """On a curved (Geostationary) crop, cartopy's Gridliner draws each parallel/
     meridian's EDGE label twice -- e.g. '40°N' appears stacked twice on the left
@@ -2453,6 +2512,9 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
         # a portrait rectangle, matching the GOES/Himawari floaters.
         if title_region:
             _square_axes_extent(ax)
+        # Extent is final -- counties self-gate, so a Europe/Africa Meteosat
+        # crop is a no-op and only a westward floater reaching PR draws them.
+        _add_counties(ax)
     else:
         ax.set_global()
 
@@ -3628,6 +3690,9 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     # crops where a worldwide road net would just be clutter.
     if not full_disk and region not in HEMISPHERE_REGIONS:
         draw_major_roads_intl(ax)
+        # Same gate, same reason -- and county lines need the FINAL extent to
+        # pick their resolution (and to know they're over the US at all).
+        _add_counties(ax)
 
     # --- Optional MRMS radar blend (US GOES regions only) ------------------
     # Drawn after the extent is final so we crop MRMS to the actual view, and at
@@ -5016,6 +5081,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
     # International major roads for the multi-bird composites that reach beyond the
     # US (e.g. the Atlantic GOES-E + Meteosat blend spanning W.Europe / Africa).
     draw_major_roads_intl(ax, bounds=(lon0, lon1, lat0, lat1))
+    _add_counties(ax, bounds=(lon0, lon1, lat0, lat1))
 
     gl = ax.gridlines(draw_labels=True, color=GRIDLINE_COLOR, linestyle='--', alpha=0.4,
                       zorder=10, linewidth=1.0, xlocs=range(-180, 181, 10), ylocs=range(-90, 91, 10))
