@@ -2907,9 +2907,9 @@ async def generate_skewt_plot(args):
         # 1. Precip Banner (Shifted down to clear the Wind/Adv x-axis labels above)
         plt.figtext(
             0.49, 0.137, 
-            f"Thermodynamic Precip Type:  {precip_type}", 
-            ha='center', va='center', fontsize=12, fontweight='bold', color=precip_color, 
-            bbox=dict(boxstyle='round,pad=0.5', facecolor=GLASS_FILL, alpha=0.85, edgecolor="#00BB10", linewidth=1.8, pad=3), 
+            f"Thermodynamic Precip Type:  {precip_type}",
+            ha='center', va='center', fontsize=9, fontweight='bold', color=precip_color,
+            bbox=dict(boxstyle='round,pad=0.4', facecolor=GLASS_FILL, alpha=0.85, edgecolor="#00BB10", linewidth=1.8, pad=3),
             path_effects=text_outline
         )
         
@@ -2922,9 +2922,9 @@ async def generate_skewt_plot(args):
         # 2. Storm Hazard Box (Middle)
         plt.figtext(
             0.49, 0.100, 
-            f"Storm Hazard:\n{storm_hazard}", 
-            ha='center', va='center', fontsize=11, fontweight='bold', color="#f70000", 
-            bbox=dict(boxstyle='round,pad=0.6', facecolor=GLASS_FILL, alpha=0.9, edgecolor='red', linewidth=2.5, pad=4), 
+            f"Storm Hazard:\n{storm_hazard}",
+            ha='center', va='center', fontsize=9, fontweight='bold', color="#f70000",
+            bbox=dict(boxstyle='round,pad=0.5', facecolor=GLASS_FILL, alpha=0.9, edgecolor='red', linewidth=2.5, pad=4),
             path_effects=[pe.withStroke(linewidth=2.5, foreground="#000000"), pe.Normal()]
         )
 
