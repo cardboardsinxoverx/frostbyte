@@ -3726,7 +3726,15 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         mesh = ax.pcolormesh(x_vals, y_vals, arr_plot,
                              cmap=cmap, norm=norm, transform=proj, rasterized=True)
 
-    res = '110m' if full_disk else '50m'
+    # Coastline / border resolution. 110m on a full disk, 50m for a regional
+    # view -- but 10m on a TIGHT crop: the 50m Natural Earth coast drops small
+    # islands outright (Kahoolawe is simply absent from it) and renders the rest
+    # as blobs once a box is only a few degrees across, which is most of what a
+    # Hawaii-sized view contains. Cartopy clips to the extent, so the finer set
+    # costs little on a box this small.
+    _box = _region_lonlat_box(region)
+    _tight = bool(_box) and (_box[1] - _box[0]) <= 15 and (_box[3] - _box[2]) <= 15
+    res = '110m' if full_disk else ('10m' if _tight else '50m')
     _add_frost_map_features(ax, res=res, wv=is_wv_channel)
 
     # Skip the (heavy) interstate overlay at hemispheric scale where it's invisible.
