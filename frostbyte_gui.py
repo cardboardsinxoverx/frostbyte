@@ -6435,6 +6435,10 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-4-8")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Interactive-mode toggle survives relaunches. Without this the switch
+        # silently reverts to static every restart, which reads as "the popup
+        # maps lost their interactivity" now that static runs pop windows too.
+        self._interactive_pref = bool(data.get("interactive_mode", False))
         # Recently launched products (titles), newest first — powers the
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
@@ -6840,6 +6844,9 @@ class WeatherLauncherApp(QMainWindow):
             "Global: render any supported product as live, hover-able figures in "
             "one reusable viewer (pan/zoom + hover). Static PNGs are still saved; "
             "unsupported products fall back to the normal static render.")
+        self.interactive_mode.setChecked(self._interactive_pref)
+        self.interactive_mode.toggled.connect(
+            lambda on: self._update_config(interactive_mode=bool(on)))
         r.addWidget(self.interactive_mode)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_tropical, width=60))
