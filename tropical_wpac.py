@@ -2563,6 +2563,7 @@ async def fetch_jtwc_atcf(storm_id, session):
     print(f"[DEBUG] FrostByte features wired: {', '.join(FROSTBYTE_FEATURES)}")
     obs_lats, obs_lons, lat, lon, vmax, mslp, storm_name = [], [], np.nan, np.nan, 'N/A', 'N/A', 'INVEST'
     obs_vmax = np.array([])   # per-point winds along the observed track (for category markers)
+    obs_times = np.array([])  # per-point valid times (UTC) -- drives the cone-cycle-reconcile clip
     kmz_file = None
 
     import threading, time
@@ -2580,6 +2581,7 @@ async def fetch_jtwc_atcf(storm_id, session):
         print(f"[DEBUG] RAL b-deck fetch failed ({_be}); falling back to Tropycal.", flush=True)
     if _bd is not None:
         obs_lats, obs_lons, obs_vmax = _bd['lat'], _bd['lon'], _bd['vmax']
+        obs_times = np.asarray(_bd['time'])
         lat = _last_finite(obs_lats); lon = _last_finite(obs_lons)
         if lat is None: lat = np.nan
         if lon is None: lon = np.nan
@@ -2609,6 +2611,7 @@ async def fetch_jtwc_atcf(storm_id, session):
             vmax, mslp = _vt['vmax'], _vt['mslp']
             obs_lats = np.array([lat]); obs_lons = np.array([lon])
             obs_vmax = np.array([float(vmax)])
+            obs_times = np.array([_vt['time']]) if _vt.get('time') is not None else np.array([])
             if _vt.get('name') and _vt['name'].upper() not in ('NONAME', 'UNKNOWN'):
                 storm_name = _vt['name'].upper()
 
@@ -2636,10 +2639,12 @@ async def fetch_jtwc_atcf(storm_id, session):
                                 and _bd['time'][-1] > _jt['time'][-1]
                                 and np.isfinite(lat) and np.isfinite(lon))
             obs_lats, obs_lons, obs_vmax = _jt['lat'], _jt['lon'], _jt['vmax']
+            obs_times = np.asarray(_jt['time'])
             if _prior_newer:
                 obs_lats = np.append(obs_lats, lat)
                 obs_lons = np.append(obs_lons, lon)
                 obs_vmax = np.append(obs_vmax, float(vmax) if vmax != 'N/A' else np.nan)
+                obs_times = np.append(obs_times, _bd['time'][-1])
             else:
                 lat = _last_finite(obs_lats); lon = _last_finite(obs_lons)
                 if lat is None: lat = np.nan
@@ -2741,6 +2746,10 @@ async def fetch_jtwc_atcf(storm_id, session):
         if storm:
             obs_lats = np.array(storm.lat)
             obs_lons = np.array(storm.lon)
+            try:
+                obs_times = np.asarray(getattr(storm, 'time', []))
+            except Exception:
+                obs_times = np.array([])
             try:
                 obs_vmax = np.asarray(getattr(storm, 'vmax', []), dtype=float)
             except Exception:
@@ -3283,6 +3292,7 @@ async def fetch_jtwc_atcf(storm_id, session):
                           f"-> discarding stale b-deck observations.")
                     obs_lats, obs_lons = np.array([]), np.array([])
                     obs_vmax = np.array([])
+                    obs_times = np.array([])
 
             if np.isfinite(a_lat) and np.isfinite(a_lon):
                 lat, lon = a_lat, a_lon
@@ -3349,6 +3359,65 @@ async def fetch_jtwc_atcf(storm_id, session):
               f"50kt@{_rc[50]}, 64kt@{_rc[64]} (source: warning text).")
     if official_forecast is not None:
         official_forecast['radii'] = {34: radii_34, 50: radii_50, 64: radii_64}
+
+    # FB_SIM_BDECK_AHEAD=1: force the b-deck-ahead-of-warning condition on demand -- the real
+    # thing only surfaces in the ~2-3 h post-synoptic rollover window, so this is how you
+    # verify the reconcile below without waiting for it. Appends a synthetic observed fix 6 h
+    # PAST the forecast tau-0, extrapolated from the current marker along the storm's motion,
+    # so the clip always has an overshoot to catch. Mirrors the NHC side's FB_SIM_OFCL_LAG hook.
+    if os.environ.get('FB_SIM_BDECK_AHEAD', '') == '1' and isinstance(official_forecast, dict) \
+            and official_forecast.get('init') is not None \
+            and len(obs_times) == len(obs_lats) and len(obs_lats) >= 1 \
+            and np.isfinite(lat) and np.isfinite(lon):
+        try:
+            _mdir, _mspd, _, _ = _derive_motion(np.asarray(obs_lats), np.asarray(obs_lons), official_forecast)
+            if not (_mspd and _mspd > 0):
+                _mdir, _mspd = 315.0, 12.0                 # fallback: NW @ 12 kt
+            _slat, _slon = _fb_dest(lat, lon, _mdir, _mspd * 6.0)
+            _sinit = official_forecast['init']
+            _sinit = _sinit if getattr(_sinit, 'tzinfo', None) else _sinit.replace(tzinfo=timezone.utc)
+            _st = _sinit + timedelta(hours=6)
+            _svmax = float(obs_vmax[-1]) if len(obs_vmax) else (
+                float(vmax) if (not isinstance(vmax, str) and np.isfinite(vmax)) else np.nan)
+            obs_lats  = np.append(np.asarray(obs_lats), _slat)
+            obs_lons  = np.append(np.asarray(obs_lons), _slon)
+            obs_vmax  = np.append(np.asarray(obs_vmax), _svmax)
+            obs_times = np.append(np.asarray(obs_times, dtype=object), _st)
+            print(f"[DEBUG] FB_SIM_BDECK_AHEAD: injected synthetic +6h observed fix "
+                  f"{_slat:.1f}N {_slon:.1f}E @ {_st:%d/%HZ} (tau-0+6h) to force the "
+                  f"b-deck-ahead-of-warning condition.", flush=True)
+        except Exception as _se:
+            print(f"[DEBUG] FB_SIM_BDECK_AHEAD injection skipped: {_se}", flush=True)
+
+    # --- WPac cone-cycle reconcile: clip the observed track to the advisory's own hour-0 ---
+    # In the ~2-3 h window between a synoptic hour and JTWC transmitting THAT hour's warning,
+    # the RAL b-deck + every model a-deck have already rolled one cycle while the parsed JTWC
+    # forecast is still the PRIOR synoptic warning. The observed best-track then runs a full
+    # 6 h PAST the forecast tau-0, so the white track visibly overshoots the red forecast
+    # origin. Drop obs fixes newer than the forecast init so the track terminates at the
+    # current-position marker -- matching official JTWC/NHC cone graphics and the atl/epac
+    # cone-cycle guard. (JTWC issues no intermediate advisories, so tau-0 is the only anchor.)
+    _fc_init = official_forecast.get('init') if isinstance(official_forecast, dict) else None
+    obs_lats = np.asarray(obs_lats); obs_lons = np.asarray(obs_lons)
+    if _fc_init is not None and len(obs_lats) > 1 and len(obs_times) == len(obs_lats):
+        try:
+            _init_cmp = _fc_init if getattr(_fc_init, 'tzinfo', None) else _fc_init.replace(tzinfo=timezone.utc)
+            def _aware(t):
+                if not isinstance(t, datetime):
+                    t = pd.Timestamp(t).to_pydatetime()
+                return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+            _keep = np.array([_aware(t) <= _init_cmp + timedelta(minutes=90) for t in obs_times])
+            _ndrop = int((~_keep).sum())
+            if _ndrop and _keep.any():
+                obs_lats, obs_lons = obs_lats[_keep], obs_lons[_keep]
+                obs_times = np.asarray(obs_times)[_keep]
+                if len(obs_vmax) == len(_keep):
+                    obs_vmax = np.asarray(obs_vmax)[_keep]
+                print(f"[DEBUG] Cone-cycle reconcile: b-deck rolled ahead of the JTWC forecast "
+                      f"cycle; clipped {_ndrop} observed fix(es) newer than tau-0 "
+                      f"({_init_cmp:%d/%HZ}) so the track ends at the advisory hour-0.", flush=True)
+        except Exception as _ce:
+            print(f"[DEBUG] Cone-cycle reconcile skipped: {_ce}", flush=True)
 
     return np.array(obs_lats), np.array(obs_lons), lat, lon, vmax, mslp, storm_name, df_a, official_forecast, radii_34, radii_64, kmz_file, np.asarray(obs_vmax, dtype=float)
 
