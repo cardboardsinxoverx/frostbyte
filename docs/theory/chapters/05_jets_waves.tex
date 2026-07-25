@@ -1,0 +1,195 @@
+\chapter{Jets, Curvature, and Wave Diagnostics}
+\label{ch:jets}
+
+Upper-level flow features---jet streaks, shortwave troughs, vorticity maxima---are
+extracted from the geopotential and wind fields by differential geometry rather than
+by hand-drawn analysis. This chapter collects the curvature, gradient-wind, and
+classification machinery, all pure \textsc{NumPy}/\textsc{SciPy}.
+
+\section{Vorticity, divergence, and advection}
+
+On the spherical grid with metric factors $\mathrm{d}x=a\cos\phi\,\mathrm{d}\lambda$
+and $\mathrm{d}y=a\,\mathrm{d}\phi$, the engine forms centred-difference relative
+vorticity and divergence (scaled to $10^{-5}\,\si{\per\second}$),
+\begin{equation}
+  \zeta=\pd{v}{x}-\pd{u}{y},\qquad
+  \delta=\pd{u}{x}+\pd{v}{y},\qquad
+  A(\psi)=u\pd{\psi}{x}+v\pd{\psi}{y}.
+  \label{eq:vort}
+\end{equation}
+The advection operator $A$ is the raw $\vv{V}\!\cdot\!\nabla\psi$; the
+meteorological sign flip ($-\vv{V}\!\cdot\!\nabla$) is applied by callers such as
+temperature and moisture advection. Positive-vorticity advection shading on the
+vorticity maps thresholds $A(\zeta)\cdot10^{4}>2$ with $\zeta>0$.
+
+\section{Streamline curvature}
+
+Two distinct curvatures are computed. The \emph{flow} curvature, used to classify
+cyclonic turning of the wind, is
+\begin{equation}
+  \kappa_{\text{flow}}=\frac{u^{2}\,v_x-v^{2}\,u_y+uv\,(v_y-u_x)}
+       {\lvert\vv{V}\rvert^{3}}\;\cdot\;\operatorname{sign}(\phi),
+  \label{eq:kappaflow}
+\end{equation}
+Gaussian-smoothed and sign-normalized so that positive means cyclonic in either
+hemisphere; its reciprocal $1/\kappa$ is the turning radius. The \emph{isohypse}
+curvature, used to detect trough and ridge axes, is the signed curvature of the
+height contours,
+\begin{equation}
+  \kappa_z=\frac{z_{xx}z_y^{2}-2z_xz_yz_{xy}+z_{yy}z_x^{2}}
+       {\bigl(z_x^{2}+z_y^{2}\bigr)^{3/2}},
+  \label{eq:kappaz}
+\end{equation}
+with $\kappa_z>0$ on height valleys (troughs) and $\kappa_z<0$ on crests (ridges),
+independent of hemisphere. A shortwave axis is a ridge line of $\lvert\kappa_z\rvert$;
+tracing it robustly across a global grid is the subject of the next section.
+
+\section{Shortwave axes on a conformal plane}
+
+Height curvature is a spherical quantity, but the axis-tracing pipeline
+(smoothing, curvature, seeding, arc tracing, flank tests, deduplication, and the
+hand-drawn zig-zag) is far simpler on a flat metric. FrostByte therefore performs
+the entire trace in a \emph{conformal working plane}: the height field is resampled
+onto a regular $\si{\kilo\meter}$ grid in a \verb|ccrs.Stereographic| projection,
+pole-centred when the grid wraps a full $360\degree$ of longitude or reaches
+$\lvert\phi\rvert>82\degree$, and centred on the domain centroid otherwise. Because
+the stereographic projection is conformal, angles---and therefore the \emph{sign}
+and topology of curvature---are preserved; only lengths scale, by the local map
+factor $m(\vv{x})$. Earth-frame curvature and arc length are recovered pointwise,
+\begin{equation}
+  \kappa_{\text{earth}}=m\,\kappa_{\text{plane}},\qquad
+  \ell_{\text{earth}}=\sum_i \frac{\Delta s_i}{m_i},
+  \label{eq:planescale}
+\end{equation}
+with $m$ measured numerically from the projected node spacing. Working in the plane
+removes the polar ``spokes,'' dateline clipping, and duplicate axes that a raw
+$(\lambda,\phi)$ trace produces near the poles and the $\pm180\degree$ seam.
+
+\subsection{Eddy detection on wrapped domains}
+
+Around a polar vortex the closed height contours make $\kappa_z>0$ almost
+\emph{everywhere}, so the full field cannot distinguish a trough from the vortex
+wall. On grids that wrap the globe (or a polar cap) the trace is run instead on the
+\textbf{eddy height} $z'=z-\bar z(\phi)$, the departure from the zonal mean, which
+isolates the migratory waves; sectored domains keep the full field. Smoothing is
+\textsc{NaN}-aware and normalized, $\tilde z=G_\sigma(z\,w)/G_\sigma(w)$ with a
+validity mask $w$, so that filling missing cells before smoothing cannot manufacture
+phantom closed centres or curvature rings along the data boundary.
+
+\subsection{Seeding, tracing, and pruning}
+
+Axes are seeded by non-maximum suppression of $\lvert\kappa_z\rvert$ along the
+direction perpendicular to $\nabla z$---the curvature \emph{spine}---at roughly one
+seed per $400\,\si{\kilo\meter}$ (capped at $64$). Each seed is grown along the spine
+in both directions until the curvature flattens, the arc leaves the data, or it
+orbits a closed centre. The resulting traces are pruned by three geometric rules:
+
+\begin{itemize}
+\item \textbf{Convergence dedup.} Two traces whose closest approach falls below
+  $300\,\si{\kilo\meter}$ are the same axis; ties are broken by depth bin, then by
+  $\int\!\lvert\kappa_z\rvert\,\mathrm{d}\ell$. The two arms of a single axis passing
+  \emph{through} a closed centre (which trace as two segments that both die at the
+  flat core) are re-\textbf{spliced} rather than discarded.
+\item \textbf{Self-scaling end-trim.} Each end is trimmed back to where the curvature
+  falls below $\max\!\bigl(\kappa_0,\,0.25\,P_{80}[\kappa_z]\bigr)$ along that axis.
+  Keying the threshold to the axis's own $80^{\text{th}}$ percentile---rather than a
+  fixed fraction of its peak---keeps a sharp cut-off or tropical core from amputating
+  the gentler synoptic arm attached to it. On wrapped domains a further amplitude gate
+  requires each retained end to carry at least $15\%$ of the axis's eddy amplitude,
+  since $\kappa_z$ alone is blind to how deep the wave actually is.
+\end{itemize}
+
+\begin{implnote}
+\textbf{TC suppression.} A closed low is a curvature maximum too, so on the tropical
+basin maps an optional gate zeroes $\kappa_z$ and blocks seeding within
+$900\,\si{\kilo\meter}$ of any closed low whose smoothed relative vorticity exceeds
+$8\times10^{-5}\,\si{\per\second}$ (cyclonic-positive in both hemispheres). This keeps
+a hurricane's own circulation from spawning a spurious trough axis, and is enabled on
+the Atlantic, West-Pacific, and Australian analyses.
+\end{implnote}
+
+\section{The gradient-wind balance}
+
+Curved flow is not geostrophic. In natural coordinates the gradient-wind speed $V$
+satisfies the balance between centrifugal, Coriolis, and pressure-gradient
+accelerations,
+\begin{equation}
+  \frac{V^{2}}{R}+fV-fV_g=0
+  \quad\Longleftrightarrow\quad
+  \kappa V^{2}+fV-fV_g=0,
+  \label{eq:gradwind}
+\end{equation}
+whose physical root
+\begin{equation}
+  V_{\mathrm{gr}}=\frac{-f+\sqrt{f^{2}+4\kappa f V_g}}{2\kappa}
+  \label{eq:vgr}
+\end{equation}
+is used to scale the jet-detection thresholds. Here $V_g=(g/f)\lvert\nabla z\rvert$
+is the geostrophic speed and $f=\max(\lvert2\Omega\sin\phi\rvert,3.8\times10^{-5})$
+is floored away from the equator. The correction factor
+$\operatorname{clip}(V_{\mathrm{gr}}/V_g,0.75,1.15)$ raises the bar in cyclonically
+curved flow (subgeostrophic) and lowers it in anticyclonic flow (supergeostrophic),
+tapering to unity in the deep tropics.
+
+\section{Jet classification}
+
+A detected jet core is assigned to the subtropical (STJ), polar-front (PFJ), or
+arctic (AJ) jet by an air-mass, latitude, and curvature test on the
+$500\,\si{\hecto\pascal}$ temperature $T_{500}$, the column thickness, and the
+gradient-wind-scaled wind speed. The decision reduces to
+\begin{align}
+  \text{STJ}:&\quad T_{500}>-16\,\degC,\ \lvert\phi\rvert\le40\degree,\
+    z\ge z_{\text{floor}},\ \kappa_{\text{cyc}}\ \text{small},\\
+  \text{AJ}:&\quad T_{500}\le-34\,\degC,\ \lvert\phi\rvert\ge50\degree,\
+    V<\text{PFJ core floor},
+\end{align}
+with the PFJ as the residual class. Superposition (a stacked STJ+PFJ) is confirmed
+only where a $3\degree$ box spans both air masses ($T_{500}>-16\,\degC$ \emph{and}
+$\le-26\,\degC$) and the core exceeds a class-specific speed. The per-level
+membership floors and core thresholds (in knots) are tabulated below.
+
+\begin{constbox}[Constants — jet thresholds (knots at 300 / 200\,hPa)]
+\centering\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & AJ mask/core & PFJ mask/core & STJ mask/core \\
+\midrule
+$300\ \si{\hecto\pascal}$ & $50/65$ & $60/80$ & $70/100$ \\
+$200\ \si{\hecto\pascal}$ & $40/55$ & $50/70$ & $80/110$ \\
+height floor & \multicolumn{3}{c}{$9350\ \si{\meter}$ (300) / $12100\ \si{\meter}$ (200)}\\
+$T_{500}$ gates & \multicolumn{3}{c}{STJ $>-16\,\degC$, AJ $\le-34\,\degC$}\\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\section{The ITCZ and monsoon trough}
+
+The inter-tropical convergence zone is located not by convergence but by the
+low-level zonal-wind reversal. FrostByte heavily smooths the
+$850\,\si{\hecto\pascal}$ zonal wind, forms the hemisphere-normalized meridional
+shear $\partial u/\partial\phi\cdot\operatorname{sign}(\phi)$ (negative $=$
+cyclonic), and traces the $u=0$ contour through the cyclonic-shear belt within
+$25\degree$ of the equator. Candidate segments must be quasi-zonal (tilt
+$\le0.9$), long ($\ge2200\,\si{\kilo\meter}$), and cross a minimum shear
+($0.6\,\si{\meter\per\second}$ per degree), and are drawn in the WMO double-dash
+convention.
+
+\begin{prodbox}
+\textbf{Products.} Upper-level jet analyses (STJ/PFJ/AJ streaks with
+gradient-wind-scaled isotachs), $500\,\si{\hecto\pascal}$ vorticity and PVA maps,
+shortwave-axis overlays on height/vorticity charts, and the optional ITCZ /
+monsoon-trough overlay on the tropical basin maps.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{compute\_vorticity}, \texttt{compute\_cyclonic\_}%
+\texttt{curvature}, \texttt{gradient\_wind\_speed\_factor}, \texttt{classify\_jet\_}%
+\texttt{airmass}, \texttt{draw\_shortwave\_axes}, and \texttt{locate\_itcz} in
+\texttt{weather\_maps.py}; validated on solid-body rotation and against \textsc{MetPy}
+advection. The shortwave-axis engine runs its whole pipeline in a
+\texttt{ccrs.Stereographic} working plane and is covered by a synthetic-field test
+suite (\texttt{test\_shortwave\_axes.py}) exercising the polar-vortex eddy, dateline,
+splice, and TC-suppression cases; regional maps invoke it through basin-specific
+\texttt{functools.partial} presets. Temperature and moisture advection call
+\textsc{MetPy} at run time with a finite-difference fallback.
+\end{implnote}

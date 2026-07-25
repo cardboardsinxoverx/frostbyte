@@ -27,8 +27,8 @@ NORTHERN-HEMISPHERE PHYSICS (the base engine's native convention — no flips)
 ----------------------------------------------------------------------------
 Unlike the Antarctic parent, this adapter runs the CONUS engine's physics
 UNTOUCHED: in the NH, cyclones rotate counter-clockwise so cyclonic relative
-vorticity is already POSITIVE, and the engine's ``draw_shortwave_axes`` v = 0
-scan already carries the NH "dv/dx > 0 = trough" rule. So the two Southern-
+vorticity is already POSITIVE, and the engine's ``draw_shortwave_axes``
+height-curvature spine method is hemisphere-independent. So the two Southern-
 Hemisphere wrappers the Antarctic adapter installs (the -ζ vorticity flip and
 the -v trough scan) are simply NOT applied here, and 10 m barbs draw with the
 NH barb convention.
@@ -93,6 +93,10 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -533,6 +537,8 @@ def fetch_gfs_surface(extent):
         g_sp = regrid(sp_pa / 100.0, 2.0) if sp_pa is not None else None
 
         logging.info("GFS surface fields regridded to 0.1 deg.")
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = wm.blend_icon_surface(
+            grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent)
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, g_elev, g_sp
     except Exception as e:
         logging.error(f"GFS surface fetch failed: {e}")
@@ -571,9 +577,9 @@ def _no_op(*args, **kwargs):
 def _apply_region_patches(domain_code):
     """Point the CONUS engine at the chosen Arctic domain and global data
     sources. Unlike the Antarctic parent, NO hemisphere flips are installed:
-    the base engine's vorticity sign and shortwave-axis v=0 scan are already
-    Northern-Hemisphere correct, so ``wm.compute_vorticity`` and
-    ``wm.draw_shortwave_axes`` are left untouched.
+    the base engine's vorticity sign is already Northern-Hemisphere correct
+    and its height-curvature axis method is hemisphere-independent, so
+    ``wm.compute_vorticity`` and ``wm.draw_shortwave_axes`` are left untouched.
 
     NOTE: wm.EXTENT is *mutated in place* rather than reassigned — several
     places read the module global, and ``add_map_glass_tray`` captured the
@@ -1030,6 +1036,8 @@ def run_mslp():
     out_path = os.path.join(
         wm.OUTPUT_DIR,
         f"arc_{DOMAIN_CODE.lower()}_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands the near-square PH/city domains
@@ -1303,7 +1311,7 @@ def main():
     #   antarctica_weather_maps.py <subcommand> --domain <code>
     # (flag after the subcommand), which a main-parser argument can't see.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--domain", default="AP", metavar="CODE",
+    common.add_argument("--domain", default="GR", metavar="CODE",
                         help="domain: " + ", ".join(f"{k} ({v['name']})" for k, v in DOMAINS.items()))
     common.add_argument('--fhr', default='0', metavar='SPEC',
                         help="forecast hour(s) 0-384 off the latest GFS run: "
@@ -1370,11 +1378,11 @@ def main():
 
     args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
 
-    code = str(getattr(args, "domain", "AP")).upper()
+    code = str(getattr(args, "domain", "GR")).upper()
     if code not in DOMAINS:
-        logging.warning(f"Unknown domain '{code}'; falling back to AP. "
+        logging.warning(f"Unknown domain '{code}'; falling back to GR. "
                         f"Valid: {', '.join(DOMAINS)}")
-        code = "AP"
+        code = "GR"
 
     # Point the engine at the chosen domain before any pipeline runs.
     _apply_region_patches(code)
@@ -1421,6 +1429,7 @@ def main():
     for i, h in enumerate(hours):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
         if len(hours) > 1:
             print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
                   f"Rendering F{h:03d}...", flush=True)

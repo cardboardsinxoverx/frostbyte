@@ -76,6 +76,12 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 # --- end FrostByte paths ---
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
@@ -147,7 +153,7 @@ except NameError:
     logging.warning("__file__ not defined. Using current working directory for cache.")
     SCRIPT_DIR = os.getcwd()
     
-CACHE_DIR = os.path.join(SCRIPT_DIR, ".wx_cache")
+CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "state_maps")
 
 try:
     if not os.path.exists(CACHE_DIR):
@@ -2597,7 +2603,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         y_pos = pos.y0 + (index * (bar_h + gap))
         cax = fig.add_axes([bar_x, y_pos, bar_w, bar_h])
         cb = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap_in, norm=norm_in), cax=cax, orientation='vertical', extend='max')
-        cb.set_label(label, fontsize=8, color='white', fontweight='bold', path_effects=text_outline)
+        cb.set_label(label, fontsize=8, color='#00BFFF', fontweight='bold', path_effects=text_outline)
         cax.yaxis.set_tick_params(color='white', labelcolor='white', labelsize=7)
         for l in cax.yaxis.get_ticklabels(): l.set_path_effects(text_outline)
     add_stacked_cbar(0, rain_cmap, Normalize(5,80), 'Rain')
@@ -2608,7 +2614,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     right_x = pos.x1 + 0.01
     cax_temp = fig.add_axes([right_x, pos.y0, 0.02, pos.height])
     cbar = fig.colorbar(plt.cm.ScalarMappable(cmap=temp_cmap, norm=temp_norm), cax=cax_temp, orientation='vertical', extend='both')
-    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
     cbar.set_ticks(np.arange(-100, 131, 10))
     cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
     for l in cbar.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
@@ -2784,6 +2790,8 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     fig.text(0.99, 0.006, "created by: Evan J. Lane",
              ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)
     buf = io.BytesIO()
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(buf, format='png', dpi=300, facecolor=FIG_BG_COLOR)
     buf.seek(0); plt.close(fig)
     return buf
@@ -2826,14 +2834,17 @@ if __name__ == "__main__":
                 # FIX: Removed the undefined hrrr_data argument
                 buf = plot_forecast_map("Today's Highs", highs_data, nam_day, radar_day_str, "highs.png", target_dt=day_time)
                 with open(os.path.join(OUTPUT_DIR, f"ga_forecast_highs_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "ga_forecast_highs.png"), 'wb') as f: f.write(buf.getbuffer())
+                _hi = os.path.join(fb_paths.OUTPUT_DIR, "ga_forecast_highs.png")
+                with open(_hi, 'wb') as f: f.write(buf.getbuffer())
+                print(f"✅ Saved: {_hi}", flush=True)
                 logging.info("Highs map saved.")
                 
             if lows_data.get('temp') is not None:
                 # FIX: Removed the undefined hrrr_data argument
                 buf = plot_forecast_map("Tonight's Lows", lows_data, nam_night, radar_night_str, "lows.png", target_dt=night_time)
                 with open(os.path.join(OUTPUT_DIR, f"ga_forecast_lows_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "ga_forecast_lows.png"), 'wb') as f: f.write(buf.getbuffer())
+                _lo = os.path.join(fb_paths.OUTPUT_DIR, "ga_forecast_lows.png")
+                with open(_lo, 'wb') as f: f.write(buf.getbuffer())
                 logging.info("Lows map saved.")
         else:
             logging.error("NDFD Data Fetch failed. Maps not generated.")

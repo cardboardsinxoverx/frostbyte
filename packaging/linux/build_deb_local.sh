@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Build the FrostByte Linux .deb LOCALLY (no GitHub Actions minutes).
+#
+# Mirrors .github/workflows/build-linux.yml step-for-step:
+#   1. create/reuse a conda env `fb` from environment.yml
+#   2. add the vendored wheels + conda-pack
+#   3. conda-pack the env -> fb-env.tar.gz
+#   4. git archive HEAD -> stage/
+#   5. packaging/linux/build_deb.sh -> dist/frostbyte_<version>_amd64.deb
+#
+# Requires micromamba (or conda/mamba). If none is found it prints the one-line
+# micromamba install and exits. The first run creates the env (a few GB, a few
+# minutes); later runs reuse it and are fast. Pass --recreate to rebuild the env.
+#
+# USAGE (from anywhere):
+#   packaging/linux/build_deb_local.sh [--recreate]
+# ============================================================================
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"      # packaging/linux
+REPO="$(cd "$HERE/../.." && pwd)"
+cd "$REPO"
+
+ENV_NAME="fb"
+RECREATE=0
+[ "${1:-}" = "--recreate" ] && RECREATE=1
+
+# --- pick a conda front-end (micromamba preferred, then mamba/conda) ---------
+if command -v micromamba >/dev/null 2>&1; then
+    CONDA=micromamba
+elif command -v mamba >/dev/null 2>&1; then
+    CONDA=mamba
+elif command -v conda >/dev/null 2>&1; then
+    CONDA=conda
+else
+    cat >&2 <<'EOF'
+[!] No conda front-end found. The .deb bundles a conda-packed environment, so
+    you need micromamba (a single static binary). Install it once with:
+
+      "${SHELL}" <(curl -Ls https://micro.mamba.pm/install.sh)
+
+    (accept the defaults; open a new shell afterward), then re-run this script.
+    Docs: https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html
+EOF
+    exit 1
+fi
+echo "[*] using conda front-end: $CONDA"
+
+run() {   # run a command inside the fb env, front-end-agnostic
+    if [ "$CONDA" = micromamba ]; then micromamba run -n "$ENV_NAME" "$@"
+    else "$CONDA" run -n "$ENV_NAME" "$@"; fi
+}
+env_exists() {
+    if [ "$CONDA" = micromamba ]; then micromamba env list 2>/dev/null | grep -qE "[/ ]$ENV_NAME( |$|/)"
+    else "$CONDA" env list 2>/dev/null | grep -qE "[/ ]$ENV_NAME( |$|/)"; fi
+}
+
+# --- 1. env from environment.yml --------------------------------------------
+if [ "$RECREATE" = 1 ] && env_exists; then
+    echo "[*] --recreate: removing existing '$ENV_NAME' env..."
+    "$CONDA" env remove -n "$ENV_NAME" -y 2>/dev/null || "$CONDA" remove -n "$ENV_NAME" --all -y
+fi
+if env_exists; then
+    echo "[1/5] reusing existing '$ENV_NAME' env (pass --recreate to rebuild)"
+else
+    echo "[1/5] creating '$ENV_NAME' env from environment.yml (one-time, a few GB)..."
+    if [ "$CONDA" = conda ]; then
+        conda env create -n "$ENV_NAME" -f environment.yml
+    else
+        "$CONDA" create -y -n "$ENV_NAME" -f environment.yml
+    fi
+fi
+
+# --- 2. vendored wheels + conda-pack ----------------------------------------
+echo "[2/5] adding conda-pack + vendored wheels..."
+if [ "$CONDA" = conda ]; then conda install -n "$ENV_NAME" -y conda-pack
+else "$CONDA" install -n "$ENV_NAME" -y conda-pack; fi
+if compgen -G "packaging/wheels/*.whl" >/dev/null; then
+    run python -m pip install --no-deps packaging/wheels/*.whl
+fi
+
+# --- 3. conda-pack ----------------------------------------------------------
+echo "[3/5] packing the environment -> fb-env.tar.gz ..."
+PREFIX="$(run python -c 'import sys; print(sys.prefix)')"
+run conda-pack -p "$PREFIX" -o fb-env.tar.gz --format tar.gz \
+    --ignore-missing-files --n-threads -1 --force
+
+# --- 4. stage the app (git archive, same as CI) -----------------------------
+echo "[4/5] staging the app (git archive HEAD)..."
+rm -rf stage && mkdir -p stage dist
+rm -f dist/frostbyte_*_amd64.deb        # clear old versions so the wildcard is unambiguous
+git archive HEAD | tar -x -C stage
+
+# --- 5. assemble the .deb ---------------------------------------------------
+echo "[5/5] building the .deb..."
+bash packaging/linux/build_deb.sh fb-env.tar.gz stage dist
+
+echo
+echo "[✓] done. Installer(s):"
+ls -1 dist/frostbyte_*_amd64.deb
+echo "    install with:  sudo dpkg -i dist/frostbyte_*_amd64.deb"

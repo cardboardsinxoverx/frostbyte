@@ -528,7 +528,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
         t.set_fontweight('bold'); t.set_path_effects(legend_outline)
     cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(1.4)
     cax.set_xlabel('Deep-Layer Shear Magnitude (kt)', fontsize=9.5, fontweight='bold',
-                   color='white', labelpad=4)
+                   color=GLASS_ACCENT, labelpad=4)
     cax.xaxis.label.set_path_effects(legend_outline)
     n = len(fav_labels)
     for i, (lab, col) in enumerate(zip(fav_labels, fav_colors)):

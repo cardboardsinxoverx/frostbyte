@@ -1,0 +1,108 @@
+\chapter{Cryospheric Products}
+\label{ch:cryosphere}
+
+Snowfall depends not just on how much water falls but on how fluffy it freezes. The
+snow products pair a temperature-dependent snow-to-liquid ratio with model
+precipitation and add a satellite/model snowpack analysis.
+
+\section{The Kuchera snow-to-liquid ratio}
+
+The snow-to-liquid ratio (SLR)---inches of snow per inch of melted water---rises in
+colder columns. FrostByte uses the \citet{kuchera2006} temperature-dependent ratio,
+keyed to the maximum temperature anywhere in the column (surface plus the
+$1000$--$500\,\si{\hecto\pascal}$ levels), which pivots at $271.16\,\si{\kelvin}$
+($-2\,\degC$):
+
+\begin{modelbox}[Model — Kuchera SLR (\texttt{kuchera\_slr})]
+\begin{equation}
+  \mathrm{SLR}=\max\!\Bigl[0,\;
+  \begin{cases}
+    12 + d, & d\ge0\\
+    12 + 2d, & d<0
+  \end{cases}\Bigr],
+  \qquad d = 271.16 - T_{\max}\ (\si{\kelvin}).
+  \label{eq:kuchera}
+\end{equation}
+\end{modelbox}
+
+\noindent
+Below the pivot the ratio grows one unit per kelvin of extra cold; above it, the
+ratio falls twice as fast, reaching zero (no accumulation) by
+$T_{\max}\approx+4\,\degC$ (Figure~\ref{fig:kuchera}). This captures the transition
+from dry powder to wet, heavy snow to rain.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\textwidth, height=5.4cm,
+  xlabel={Column max temperature $T_{\max}$ (\degC)}, ylabel={SLR},
+  xlabel style={font=\small}, ylabel style={font=\small},
+  tick label style={font=\footnotesize},
+  grid=both, grid style={frostrule!35, line width=0.3pt},
+  axis line style={frostslate}, xmin=-20, xmax=5, ymin=0, ymax=32, clip=false]
+  \addplot[frostblue, line width=1.6pt, domain=-20:-2, samples=2] {10-x};
+  \addplot[frostgold!85!black, line width=1.6pt, domain=-2:4, samples=2] {8-2*x};
+  \draw[frostcyan, dotted] (axis cs:-2,0)--(axis cs:-2,12);
+  \fill[frostcyan] (axis cs:-2,12) circle (2pt);
+  \node[frostslate, font=\scriptsize, anchor=west] at (axis cs:-1.7,13.5){pivot $-2\,\degC$, SLR\,$=12$};
+  \node[frostblue, font=\scriptsize, anchor=east] at (axis cs:-13,22){$+1$/K colder};
+  \node[frostgold!45!black, font=\scriptsize, anchor=west] at (axis cs:0.2,6){$-2$/K warmer};
+\end{axis}
+\end{tikzpicture}
+\caption{The Kuchera snow-to-liquid ratio, Eq.~\eqref{eq:kuchera}, versus the
+column-maximum temperature. Cold columns produce high-ratio powder; the ratio
+collapses to zero as the warmest layer approaches $+4\,\degC$.}
+\label{fig:kuchera}
+\end{figure}
+
+\section{Snowfall accumulation}
+
+Each six-hour step's fresh liquid (the increment of accumulated precipitation,
+converted to inches) is multiplied by the SLR and by the model categorical-snow
+fraction $c_{\text{snow}}\in[0,1]$, and summed. Two accumulations are carried---the
+variable Kuchera ratio and a flat $10{:}1$:
+\begin{equation}
+  \text{snow}_{\text{Kuchera}}\mathrel{+}=\ \ell\,\mathrm{SLR}(T_{\max})\,c_{\text{snow}},
+  \qquad
+  \text{snow}_{10}\mathrel{+}=\ 10\,\ell\,c_{\text{snow}},
+  \label{eq:snowacc}
+\end{equation}
+where $\ell=\max(\Delta\text{APCP},0)/25.4$ is the fresh liquid in inches.
+
+\section{Snowpack analysis}
+
+The analysis product ingests the SNODAS 1-km snow water equivalent (code 1034) and
+snow depth (code 1036), stored as big-endian integers in millimetres and converted to
+inches ($/25.4$). Because SNODAS models permanent ice with unbounded accumulation and
+carries no glacier mask, depths above $500\,\si{\inch}$ and SWE above $250\,\si{\inch}$
+are clipped to missing (the U.S.\ snowpack record is $\sim451\,\si{\inch}$). Outside the
+SNODAS CONUS domain a global GFS analysis converts the model snow depth (m$\to$inch,
+$\times39.3701$) and water equivalent (mm$\to$inch) with the same ceilings.
+
+\begin{constbox}[Constants — cryosphere]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Kuchera pivot & $271.16\ \si{\kelvin}$ ($-2\,\degC$), base SLR $12$ \\
+SLR slopes & $+1$/K (cold), $-2$/K (warm), $\ge0$ \\
+Flat ratio & $10{:}1$ \\
+SNODAS codes & SWE $1034$, depth $1036$ (mm) \\
+Ice/firn ceilings & depth $500\ \si{\inch}$, SWE $250\ \si{\inch}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} SNODAS depth and SWE analyses, the global GFS snow analysis, and
+the GFS Kuchera and $10{:}1$ snowfall forecasts (\texttt{snow\_maps.py}) in the Snow
+sub-page.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{kuchera\_slr} and \texttt{accumulate\_snowfall} in
+\texttt{snow\_maps.py}; $T_{\max}$ is the per-cell maximum over the surface and the
+$1000/925/850/700/500\,\si{\hecto\pascal}$ temperatures. The categorical-snow fraction
+uses the period-average field where present, else the instantaneous flag, defaulting
+to unity.
+\end{implnote}

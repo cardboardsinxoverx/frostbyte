@@ -1373,25 +1373,36 @@ def fetch_ocean_currents(extent):
 
             for filename in files_to_try:
                 url = f"{base_url}/{filename}"
-                print(f"[DEBUG] Trying {url} ...", end=" ", flush=True)
+                print(f"[DEBUG] Trying {url}", flush=True)
                 try:
                     head = session.head(url, timeout=10)
                     if head.status_code != 200:
-                        print(f"Not found (Status: {head.status_code}).")
+                        print(f"[DEBUG] Not found (Status: {head.status_code}).", flush=True)
                         continue
-                    print("Downloading...", end=" ", flush=True)
+                    total = int(head.headers.get('Content-Length', 0) or 0)
+                    print(f"[DEBUG] Downloading RTOFS ({total/1e6:.0f} MB)...", flush=True)
                     r = session.get(url, stream=True, timeout=30)
                     if r.status_code == 200:
+                        done = 0
+                        next_mark = 16 * 1024 * 1024
+                        t0 = time.time()
                         with open(temp_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
-                                if chunk: f.write(chunk)
+                                if not chunk: continue
+                                f.write(chunk)
+                                done += len(chunk)
+                                if done >= next_mark:
+                                    next_mark += 16 * 1024 * 1024
+                                    rate = done / max(time.time() - t0, 1e-6) / 1024
+                                    pct = f" ({100*done/total:.0f}%)" if total else ""
+                                    print(f"[DEBUG] RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
                         success = True
-                        print("Done.")
+                        print(f"[DEBUG] RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
                     else:
-                        print(f"Failed (Status: {r.status_code}).")
+                        print(f"[DEBUG] Failed (Status: {r.status_code}).", flush=True)
                 except Exception as e:
-                    print(f"Error ({e}).")
+                    print(f"[DEBUG] Error ({e}).", flush=True)
                     if os.path.exists(temp_file):
                         try: os.remove(temp_file)
                         except: pass
@@ -1645,6 +1656,61 @@ def estimate_wind_radii(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, moti
                 r_nm = 0.0
         quad_radii_nm.append(max(r_nm, 0.0))
     return quad_radii_nm
+
+def estimate_wind_radii_climo(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, motion_speed_kt):
+    """Climatological first-guess quadrant wind radii (nm; NE, SE, SW, NW).
+
+    A modified-Rankine wind profile V(r) = Vmax*(Rmw/r)^x anchored on the Knaff et al. (2016)
+    climatological radius-of-maximum-wind, with a wavenumber-1 storm-motion asymmetry laid on
+    top. This is the class of statistical model NHC/JTWC first-guess a wind field with before
+    aircraft/scatterometer fixes exist. It is the fallback used ONLY where the multi-model
+    radii consensus (real HAFS/HWRF/HMON/COAMPS-TC radii) leaves a tau/threshold empty.
+
+    Chosen over the Holland gradient-wind solver (estimate_wind_radii, still used to size the
+    cone swath) because that solver's B saturates when only vmax is known and collapses the
+    50/64-kt rings to a thin sliver -- exactly the void this fills. Like the Holland version it
+    keeps FREE intensity scaling (no radius cap) and runs longer to the right of motion.
+
+    mslp_mb is accepted for a drop-in signature match with estimate_wind_radii but unused: the
+    climatology is keyed on vmax + latitude, which is all a consensus point reliably carries."""
+    if (not np.isfinite(vmax_kt)) or vmax_kt <= V_th_kt:
+        return [0.0, 0.0, 0.0, 0.0]
+    V_th_kt = float(V_th_kt)
+    lat = abs(float(lat_deg)) if np.isfinite(lat_deg) else 15.0
+    # Knaff et al. (2016) climatological RMW (km) from vmax (kt) and latitude, clipped to a
+    # sane 6-150 nm so a degenerate fit at the extremes can't produce a zero/huge eye.
+    rmw_km = (218.3784 - 1.2014 * vmax_kt + (vmax_kt / 10.9844) ** 2
+              - (vmax_kt / 35.3052) ** 3 - 145.509 * np.cos(np.deg2rad(lat)))
+    rmw_nm = float(np.clip(rmw_km / 1.852, 6.0, 150.0))
+    x = 0.5   # canonical modified-Rankine outer-wind decay exponent
+    # Symmetric radius where the mean wind falls to the threshold: r = Rmw*(Vmax/Vth)^(1/x).
+    r_sym_nm = rmw_nm * (vmax_kt / V_th_kt) ** (1.0 / x)
+    has_motion = (motion_dir_deg is not None) and (motion_speed_kt is not None) and (motion_speed_kt > 0)
+    # ~0.6 of the translation speed projects onto the surface wind (Schwerdt-style), added
+    # vectorially -> largest to the RIGHT of motion, smallest to the left.
+    asym_kt = 0.6 * float(motion_speed_kt) if has_motion else 0.0
+    quad_azims = [45, 135, 225, 315]   # NE, SE, SW, NW
+    out = []
+    for az in quad_azims:
+        shift = asym_kt * np.sin(np.deg2rad(az - motion_dir_deg)) if has_motion else 0.0
+        V_eff = V_th_kt - shift
+        if V_eff <= 1.0:
+            r_nm = r_sym_nm * 1.6
+        else:
+            r_nm = rmw_nm * (vmax_kt / V_eff) ** (1.0 / x)
+        out.append(max(float(r_nm), 0.0))
+    return out
+
+def _nest_quads(outer, inner):
+    """Clamp an inner (stronger-wind) quad-radius list so it never exceeds the outer
+    (weaker-wind) one, per quadrant. Physically R64 <= R50 <= R34; the multi-model radii
+    consensus can mix a model-mean outer radius with a climatological inner one (or vice
+    versa) at a given point, which would otherwise draw a stronger-wind ring poking OUTSIDE a
+    weaker-wind ring. No-ops on None/empty (plot_wind_field then skips it)."""
+    if not inner or not outer:
+        return inner
+    return [min(float(i), float(o)) if (o and o > 0) else float(i)
+            for i, o in zip(inner, outer)]
 
 def _wind_field_outline(center_lon, center_lat, quad_radii):
     """The hard-quadrant 'pac-man' outline (NE/SE/SW/NW each at its own radius) as closed
@@ -2497,6 +2563,7 @@ async def fetch_jtwc_atcf(storm_id, session):
     print(f"[DEBUG] FrostByte features wired: {', '.join(FROSTBYTE_FEATURES)}")
     obs_lats, obs_lons, lat, lon, vmax, mslp, storm_name = [], [], np.nan, np.nan, 'N/A', 'N/A', 'INVEST'
     obs_vmax = np.array([])   # per-point winds along the observed track (for category markers)
+    obs_times = np.array([])  # per-point valid times (UTC) -- drives the cone-cycle-reconcile clip
     kmz_file = None
 
     import threading, time
@@ -2514,6 +2581,7 @@ async def fetch_jtwc_atcf(storm_id, session):
         print(f"[DEBUG] RAL b-deck fetch failed ({_be}); falling back to Tropycal.", flush=True)
     if _bd is not None:
         obs_lats, obs_lons, obs_vmax = _bd['lat'], _bd['lon'], _bd['vmax']
+        obs_times = np.asarray(_bd['time'])
         lat = _last_finite(obs_lats); lon = _last_finite(obs_lons)
         if lat is None: lat = np.nan
         if lon is None: lon = np.nan
@@ -2543,6 +2611,7 @@ async def fetch_jtwc_atcf(storm_id, session):
             vmax, mslp = _vt['vmax'], _vt['mslp']
             obs_lats = np.array([lat]); obs_lons = np.array([lon])
             obs_vmax = np.array([float(vmax)])
+            obs_times = np.array([_vt['time']]) if _vt.get('time') is not None else np.array([])
             if _vt.get('name') and _vt['name'].upper() not in ('NONAME', 'UNKNOWN'):
                 storm_name = _vt['name'].upper()
 
@@ -2570,10 +2639,12 @@ async def fetch_jtwc_atcf(storm_id, session):
                                 and _bd['time'][-1] > _jt['time'][-1]
                                 and np.isfinite(lat) and np.isfinite(lon))
             obs_lats, obs_lons, obs_vmax = _jt['lat'], _jt['lon'], _jt['vmax']
+            obs_times = np.asarray(_jt['time'])
             if _prior_newer:
                 obs_lats = np.append(obs_lats, lat)
                 obs_lons = np.append(obs_lons, lon)
                 obs_vmax = np.append(obs_vmax, float(vmax) if vmax != 'N/A' else np.nan)
+                obs_times = np.append(obs_times, _bd['time'][-1])
             else:
                 lat = _last_finite(obs_lats); lon = _last_finite(obs_lons)
                 if lat is None: lat = np.nan
@@ -2675,6 +2746,10 @@ async def fetch_jtwc_atcf(storm_id, session):
         if storm:
             obs_lats = np.array(storm.lat)
             obs_lons = np.array(storm.lon)
+            try:
+                obs_times = np.asarray(getattr(storm, 'time', []))
+            except Exception:
+                obs_times = np.array([])
             try:
                 obs_vmax = np.asarray(getattr(storm, 'vmax', []), dtype=float)
             except Exception:
@@ -2971,6 +3046,19 @@ async def fetch_jtwc_atcf(storm_id, session):
             _raw_path = os.path.join(OUTPUT_DIR, f'adeck_{storm_id.lower()}.dat')
             with open(_raw_path, 'w') as _fh:
                 _fh.write(atcf_a_data)
+            # Roll a numbered snapshot into the per-storm archive under data/, so the
+            # deck's whole evolution is kept (not just this run's latest) for verification
+            # and replays. Best-effort; a full DATA_DIR must never break the render.
+            try:
+                import fb_adeck_archive
+                _arch = fb_adeck_archive.archive_adeck(atcf_a_data, storm_id)
+                if _arch:
+                    _apath, _created = _arch
+                    print(f"[DEBUG] A-deck archive: "
+                          f"{'+snapshot' if _created else 'unchanged since last run'} "
+                          f"-> {_apath}")
+            except Exception as _ae:
+                print(f"[DEBUG] A-deck archive skipped: {_ae}")
             _ids = sorted(df_a['model'].dropna().astype(str).str.strip().unique())
             _wanted = {'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'HFAI': 'HAFS-A(int)',
                        'HFBI': 'HAFS-B(int)', 'NVGM': 'NAVGEM', 'NVGI': 'NAVGEM(int)',
@@ -3204,6 +3292,7 @@ async def fetch_jtwc_atcf(storm_id, session):
                           f"-> discarding stale b-deck observations.")
                     obs_lats, obs_lons = np.array([]), np.array([])
                     obs_vmax = np.array([])
+                    obs_times = np.array([])
 
             if np.isfinite(a_lat) and np.isfinite(a_lon):
                 lat, lon = a_lat, a_lon
@@ -3270,6 +3359,65 @@ async def fetch_jtwc_atcf(storm_id, session):
               f"50kt@{_rc[50]}, 64kt@{_rc[64]} (source: warning text).")
     if official_forecast is not None:
         official_forecast['radii'] = {34: radii_34, 50: radii_50, 64: radii_64}
+
+    # FB_SIM_BDECK_AHEAD=1: force the b-deck-ahead-of-warning condition on demand -- the real
+    # thing only surfaces in the ~2-3 h post-synoptic rollover window, so this is how you
+    # verify the reconcile below without waiting for it. Appends a synthetic observed fix 6 h
+    # PAST the forecast tau-0, extrapolated from the current marker along the storm's motion,
+    # so the clip always has an overshoot to catch. Mirrors the NHC side's FB_SIM_OFCL_LAG hook.
+    if os.environ.get('FB_SIM_BDECK_AHEAD', '') == '1' and isinstance(official_forecast, dict) \
+            and official_forecast.get('init') is not None \
+            and len(obs_times) == len(obs_lats) and len(obs_lats) >= 1 \
+            and np.isfinite(lat) and np.isfinite(lon):
+        try:
+            _mdir, _mspd, _, _ = _derive_motion(np.asarray(obs_lats), np.asarray(obs_lons), official_forecast)
+            if not (_mspd and _mspd > 0):
+                _mdir, _mspd = 315.0, 12.0                 # fallback: NW @ 12 kt
+            _slat, _slon = _fb_dest(lat, lon, _mdir, _mspd * 6.0)
+            _sinit = official_forecast['init']
+            _sinit = _sinit if getattr(_sinit, 'tzinfo', None) else _sinit.replace(tzinfo=timezone.utc)
+            _st = _sinit + timedelta(hours=6)
+            _svmax = float(obs_vmax[-1]) if len(obs_vmax) else (
+                float(vmax) if (not isinstance(vmax, str) and np.isfinite(vmax)) else np.nan)
+            obs_lats  = np.append(np.asarray(obs_lats), _slat)
+            obs_lons  = np.append(np.asarray(obs_lons), _slon)
+            obs_vmax  = np.append(np.asarray(obs_vmax), _svmax)
+            obs_times = np.append(np.asarray(obs_times, dtype=object), _st)
+            print(f"[DEBUG] FB_SIM_BDECK_AHEAD: injected synthetic +6h observed fix "
+                  f"{_slat:.1f}N {_slon:.1f}E @ {_st:%d/%HZ} (tau-0+6h) to force the "
+                  f"b-deck-ahead-of-warning condition.", flush=True)
+        except Exception as _se:
+            print(f"[DEBUG] FB_SIM_BDECK_AHEAD injection skipped: {_se}", flush=True)
+
+    # --- WPac cone-cycle reconcile: clip the observed track to the advisory's own hour-0 ---
+    # In the ~2-3 h window between a synoptic hour and JTWC transmitting THAT hour's warning,
+    # the RAL b-deck + every model a-deck have already rolled one cycle while the parsed JTWC
+    # forecast is still the PRIOR synoptic warning. The observed best-track then runs a full
+    # 6 h PAST the forecast tau-0, so the white track visibly overshoots the red forecast
+    # origin. Drop obs fixes newer than the forecast init so the track terminates at the
+    # current-position marker -- matching official JTWC/NHC cone graphics and the atl/epac
+    # cone-cycle guard. (JTWC issues no intermediate advisories, so tau-0 is the only anchor.)
+    _fc_init = official_forecast.get('init') if isinstance(official_forecast, dict) else None
+    obs_lats = np.asarray(obs_lats); obs_lons = np.asarray(obs_lons)
+    if _fc_init is not None and len(obs_lats) > 1 and len(obs_times) == len(obs_lats):
+        try:
+            _init_cmp = _fc_init if getattr(_fc_init, 'tzinfo', None) else _fc_init.replace(tzinfo=timezone.utc)
+            def _aware(t):
+                if not isinstance(t, datetime):
+                    t = pd.Timestamp(t).to_pydatetime()
+                return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+            _keep = np.array([_aware(t) <= _init_cmp + timedelta(minutes=90) for t in obs_times])
+            _ndrop = int((~_keep).sum())
+            if _ndrop and _keep.any():
+                obs_lats, obs_lons = obs_lats[_keep], obs_lons[_keep]
+                obs_times = np.asarray(obs_times)[_keep]
+                if len(obs_vmax) == len(_keep):
+                    obs_vmax = np.asarray(obs_vmax)[_keep]
+                print(f"[DEBUG] Cone-cycle reconcile: b-deck rolled ahead of the JTWC forecast "
+                      f"cycle; clipped {_ndrop} observed fix(es) newer than tau-0 "
+                      f"({_init_cmp:%d/%HZ}) so the track ends at the advisory hour-0.", flush=True)
+        except Exception as _ce:
+            print(f"[DEBUG] Cone-cycle reconcile skipped: {_ce}", flush=True)
 
     return np.array(obs_lats), np.array(obs_lons), lat, lon, vmax, mslp, storm_name, df_a, official_forecast, radii_34, radii_64, kmz_file, np.asarray(obs_vmax, dtype=float)
 
@@ -3421,6 +3569,62 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
         init_dt = _now.replace(hour=(12 if _now.hour >= 12 else 0), minute=0, second=0, microsecond=0)
     return {'lat': mean_lat, 'lon': mean_lon, 'fhr': fhr, 'vmax': mean_vmax,
             'mslp': mean_mslp, 'init': init_dt}
+
+# A-deck tech IDs whose rows carry trustworthy vortex-scale quadrant wind radii. These are the
+# same vortex-resolving hurricane models FrostByte already trusts for MSLP (MSLP_MODEL_DONORS):
+# HAFS-A/-B, HWRF, HMON, COAMPS-TC -- and their 6-h interpolated 'early' siblings. The global
+# and ensemble members (GFS/ECMWF/GEFS/EPS...) do not resolve an eyewall and either omit radii
+# or report unreliable ones, so they are deliberately excluded from the radii mean.
+RADII_DONOR_TECH_IDS = ('HFSA', 'HFAI', 'HFSB', 'HFBI', 'HWRF', 'HWFI',
+                        'HMON', 'HMNI', 'CTCX', 'CTCI', 'COTC', 'COTI')
+
+def build_consensus_radii(df_a, std_hours):
+    """Multi-model quadrant wind-radii consensus (nm; NE, SE, SW, NW) at the cone's std taus.
+
+    Averages the real rad1..rad4 the vortex-resolving hurricane models publish in the a-deck
+    (see RADII_DONOR_TECH_IDS) per quadrant / tau / threshold, so the consensus cone's wedges
+    are a genuine multi-model wind field rather than a single parametric guess. Returns a
+    threshold-major dict {34:{tau:[NE,SE,SW,NW]}, 50:{...}, 64:{...}} shaped exactly like
+    official_forecast['radii'], so it drops straight into the cone's _radii_at lookup. Taus /
+    thresholds no donor model covers are simply absent -> the caller's climatological estimator
+    (estimate_wind_radii_climo) fills them at draw time.
+
+    Only each donor's freshest cycle is used, and a quadrant a model reports as 0 (no wind that
+    far in that direction) is treated as missing rather than averaged in as a hard zero."""
+    need = ('model', 'fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date')
+    if df_a is None or len(df_a) == 0 or any(c not in getattr(df_a, 'columns', []) for c in need):
+        return {}
+    d = df_a[df_a['model'].astype(str).str.strip().isin(RADII_DONOR_TECH_IDS)].copy()
+    if d.empty:
+        return {}
+    for _c in ('fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date'):
+        d[_c] = pd.to_numeric(d[_c], errors='coerce')
+    # Keep only each donor model's newest init so a stale earlier cycle can't skew the mean.
+    d = d[d['date'] == d.groupby(d['model'].astype(str).str.strip())['date'].transform('max')]
+    std = {int(round(float(h))) for h in np.asarray(std_hours, dtype=float) if np.isfinite(h)}
+    accum = {34: {}, 50: {}, 64: {}}   # thr -> tau -> list of per-model [NE,SE,SW,NW]
+    for _, r in d.iterrows():
+        thr, tau = r['rad'], r['fhr']
+        if thr not in (34.0, 50.0, 64.0) or not np.isfinite(tau):
+            continue
+        tau = int(round(float(tau)))
+        if tau not in std:
+            continue
+        quads = [r['rad1'], r['rad2'], r['rad3'], r['rad4']]
+        quads = [float(q) if np.isfinite(q) else 0.0 for q in quads]
+        if any(q > 0 for q in quads):
+            accum[int(thr)].setdefault(tau, []).append(quads)
+    out = {34: {}, 50: {}, 64: {}}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        for thr, taus in accum.items():
+            for tau, stack in taus.items():
+                arr = np.asarray(stack, dtype=float)          # (n_models, 4)
+                arr = np.where(arr > 0, arr, np.nan)          # 0 = quadrant not reported
+                q = np.nanmean(arr, axis=0)
+                out[thr][tau] = [float(v) if np.isfinite(v) else 0.0 for v in q]
+    return {k: v for k, v in out.items() if v}
+
 
 
 # Raw ensemble-member ATCF IDs -> excluded from the cone-intensity consensus. These are the
@@ -4127,8 +4331,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _q0 = (_oradii0.get(_thr, {}) or {}).get(0)
         if _q0 and any(v > 0 for v in _q0):
             _dst[0] = _q0
-    if SYNTH_RADII_FALLBACK and 0 not in radii_34 and not np.isnan(lat): radii_34[0] = estimate_wind_radii(34, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
-    if SYNTH_RADII_FALLBACK and 0 not in radii_64 and not np.isnan(lat): radii_64[0] = estimate_wind_radii(64, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
+    if SYNTH_RADII_FALLBACK and 0 not in radii_34 and not np.isnan(lat): radii_34[0] = estimate_wind_radii_climo(34, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
+    if SYNTH_RADII_FALLBACK and 0 not in radii_64 and not np.isnan(lat): radii_64[0] = estimate_wind_radii_climo(64, initial_vmax, float(mslp) if mslp != 'N/A' else 1010, lat, motion_dir_deg, storm_speed_kt)
 
     if len(obs_lats) > 0 and len(obs_lons) > 0:
         if obs_lats[-1] != lat or obs_lons[-1] != lon:
@@ -4284,10 +4488,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             # estimate when the deck carried no radii (e.g. a weak tau with none in the ATCF).
             def _quad_radii_34(j):
                 fhr = float(cone_fhrs[j])
-                q = radii_34.get(fhr) or radii_34.get(int(round(fhr)))
+                # Same 34-kt source the yellow wedges use: the cone's OWN radii -- official
+                # a-deck/TCM values, or the multi-model consensus harvested from the vortex
+                # models -- then the climatological estimate. So the danger swath hugs the union
+                # of the wedges instead of a divergent Holland envelope. (On a consensus cone
+                # cone_fc['radii'][34] is build_consensus_radii's output; on an official cone it
+                # is radii_34, so both branches collapse to the same dict when present.)
+                _src34 = (cone_fc.get('radii', {}) if isinstance(cone_fc, dict) else {}).get(34) or radii_34
+                q = _src34.get(fhr) or _src34.get(int(round(fhr)))
                 if not q or not any(v > 0 for v in q):
                     _dir, _spd = _motion_at(j)
-                    q = estimate_wind_radii(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
+                    q = estimate_wind_radii_climo(34, cone_vmaxs[j], cone_mslps[j], cone_lats[j], _dir, _spd)
                 q = list(q or [0.0, 0.0, 0.0, 0.0])[:4]
                 q += [0.0] * (4 - len(q))
                 return [max(float(v), 0.0) for v in q]
@@ -4488,7 +4699,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 if q and any(v > 0 for v in q):
                     return q
                 if SYNTH_RADII_FALLBACK:
-                    return estimate_wind_radii(thr, vmx, mslp_pt, ylat, mdir, mspd)
+                    return estimate_wind_radii_climo(thr, vmx, mslp_pt, ylat, mdir, mspd)
                 return None
 
             _last_fc_i = len(fc_fhrs) - 1
@@ -4505,6 +4716,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     q34 = _radii_at(34, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
                     q50 = _radii_at(50, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
                     q64 = _radii_at(64, f_fhr, f_vmax, fc_mslps[i], f_lat, seg_dir, seg_spd)
+                    # A point can mix sources -- model-consensus R34 with a climatological R50/R64
+                    # (or vice versa) -- so enforce R64 <= R50 <= R34 per quadrant before drawing.
+                    q50 = _nest_quads(q34, q50)
+                    q64 = _nest_quads(q50, q64)
                     # Three nested JTWC wind-radii boundaries at each point: 34 kt (yellow, outer),
                     # 50 kt (orange, middle), 64 kt (red, inner). Draw largest first so the tighter,
                     # stronger-wind envelopes stack on top. plot_wind_field no-ops on None/empty.
@@ -4625,7 +4840,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         plot_wind_field(ax, lon, lat, _r50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
     elif SYNTH_RADII_FALLBACK and ((0 in radii_34) or (0 in radii_64)):
         _m0 = float(mslp) if str(mslp) not in ('N/A', 'nan', 'None') else float('nan')
-        _q50_0 = estimate_wind_radii(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
+        _q50_0 = estimate_wind_radii_climo(50, initial_vmax, _m0, lat, motion_dir_deg, storm_speed_kt)
+        _q50_0 = _nest_quads(radii_34.get(0), _q50_0)   # keep the 50-kt ring inside the 34-kt one
         plot_wind_field(ax, lon, lat, _q50_0, 'orange', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.85)
 
     # All wedges are registered by this point (per-tau cone rings + the hour-0 rings above);
@@ -4838,7 +5054,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         sm = plt.cm.ScalarMappable(cmap=gefs_cmap, norm=gefs_norm)
         sm.set_array([])
         cbar = fig.colorbar(sm, cax=lcax, orientation='vertical', extend='both')
-        cbar.set_label('Minimum MSLP (mb)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Minimum MSLP (mb)', color=GLASS_ACCENT, weight='bold', path_effects=text_outline)
         cbar.ax.yaxis.set_ticks_position('left')
         cbar.ax.yaxis.set_label_position('left')
         _style_colorbar_frame(cbar)
@@ -4852,7 +5068,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         cax = fig.add_axes([cax_x0, cax_y0, cax_w, cax_h])
         cbar = fig.colorbar(strm.lines, cax=cax, orientation='vertical', extend='both')
         _style_colorbar_frame(cbar)
-        cbar.set_label('Ocean Current Temp (°C)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Ocean Current Temp (°C)', color=GLASS_ACCENT, weight='bold', path_effects=text_outline)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         for t in cbar.ax.get_yticklabels():
             t.set_path_effects(text_outline)
@@ -5272,6 +5488,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     else:
         plt.close()
     print(f"[DEBUG] {title_suffix} plot successfully generated. Saved to: {map_image_path}")
+    print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes: one slide per product
 
 # ---- Model-intensity chart styling -------------------------------------------------------
 # Declutter the spaghetti by grouping it: each ensemble FAMILY gets a hue and its raw members are
@@ -5422,8 +5639,8 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     for cat, y_pos in {'Cat 5': 137, 'Cat 4': 113, 'Cat 3': 96, 'Cat 2': 83, 'Cat 1': 64, 'TS': 34}.items(): ax.text(2, y_pos + 1, cat, color='white', va='bottom', ha='left', fontsize=10, fontweight='bold', path_effects=pe_stroke, clip_on=True)
         
     ax.set_xlim(0, 168)
-    ax.set_xlabel('Forecast Hour', fontsize=12, color='white', fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
-    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color='white', fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
+    ax.set_xlabel('Forecast Hour', fontsize=12, color=GLASS_ACCENT, fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
+    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color=GLASS_ACCENT, fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
     ax.tick_params(axis='both', colors='white')
     for label in ax.get_xticklabels() + ax.get_yticklabels(): label.set_color('white'); label.set_path_effects(pe_stroke)
     for spine in ax.spines.values(): spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
@@ -5702,19 +5919,35 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     # numbers + 'Forecast Hour' label), measured in pixels and converted to axes fraction.
     # The old fixed anchor put the frame's top at y=-0.02, which ran the glass border straight
     # through the tick labels and buried the axis title.
-    fig.canvas.draw()
-    _ax_bb = ax.get_window_extent(renderer)
-    _low_px = _ax_bb.y0
-    for _t in ax.get_xticklabels():
-        try: _low_px = min(_low_px, _t.get_window_extent(renderer).y0)
+    def _place_legend():
+        fig.canvas.draw()
+        _ax_bb = ax.get_window_extent(renderer)
+        _low_px = _ax_bb.y0
+        for _t in ax.get_xticklabels():
+            try: _low_px = min(_low_px, _t.get_window_extent(renderer).y0)
+            except Exception: pass
+        try: _low_px = min(_low_px, ax.xaxis.label.get_window_extent(renderer).y0)
         except Exception: pass
-    try: _low_px = min(_low_px, ax.xaxis.label.get_window_extent(renderer).y0)
-    except Exception: pass
-    _gap_px = 6.0
-    _leg_top = (_low_px - _gap_px - _ax_bb.y0) / _ax_bb.height   # axes-fraction y of legend top
-    legend = ax.legend(loc='upper left', bbox_to_anchor=(0.0, _leg_top - 0.10, 1.0, 0.10),
-                       mode='expand', ncol=_best_nc, **_leg_kw)
-    fig.canvas.draw()
+        _gap_px = 6.0
+        _leg_top = (_low_px - _gap_px - _ax_bb.y0) / _ax_bb.height   # axes-fraction y of legend top
+        _leg = ax.legend(loc='upper left', bbox_to_anchor=(0.0, _leg_top - 0.10, 1.0, 0.10),
+                         mode='expand', ncol=_best_nc, **_leg_kw)
+        fig.canvas.draw()
+        return _leg
+    legend = _place_legend()
+    # bbox_inches='tight' grows the exported canvas around anything hanging below the figure,
+    # so a many-row legend was stretching the whole product taller. Instead of letting the
+    # legend spill past the bottom, shrink the AXES upward until the legend's bottom edge
+    # sits inside the figure, keeping the export at the standard product size.
+    for _ in range(4):
+        _overshoot = 0.010 * fig.bbox.height - legend.get_window_extent(renderer).y0
+        if _overshoot <= 1.0:
+            break
+        _d = _overshoot / fig.bbox.height
+        _pos = ax.get_position()
+        ax.set_position([_pos.x0, _pos.y0 + _d, _pos.width, max(_pos.height - _d, 0.30)])
+        legend.remove()
+        legend = _place_legend()
     style_glass_legend(legend, alpha=0.9)
     # Color each legend label to match its line (model color; gray IQR, white
     # consensus, cyan initial keep their handle colors too).
@@ -5755,11 +5988,16 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     # aligned to the title plate's bottom. ---
     band_bottom = 0.905
     icon_left = draw_frostbyte_icon(fig, 0.90, band_bottom, BADGE_SIZE_INTENSITY)
+    _band_top = band_bottom + BADGE_SIZE_INTENSITY          # top of the emblem badge
     if icon_left is None:  # emblem unavailable -> legacy gradient banner
         banner_w, banner_h = 0.135, 0.052
         icon_left = 0.90 - banner_w
         draw_frostbyte_banner(fig, icon_left, band_bottom - 0.10 * banner_h, banner_w, banner_h)
-    draw_title_plate(fig, 0.125, band_bottom, 0.052 * 0.80,
+        _band_top = band_bottom + 0.80 * banner_h           # top of the banner rim
+    # Title plate TOP-aligned with the top of the FrostByte badge (it's shorter than the
+    # badge, so bottom-anchoring both left their tops visibly out of line).
+    _plate_h = 0.052 * 0.80
+    draw_title_plate(fig, 0.125, _band_top - _plate_h, _plate_h,
                      _plot_title(title_suffix, storm_name, storm_id), None, main_fontsize=12.0,
                      max_w=icon_left - 0.125 - 0.012)
     # Header init: this is a MODEL-guidance plot, so label it with the cycle the models
@@ -5815,13 +6053,14 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_intensity_{timestamp_str}.png')
     # Same 12x9 shape, exported denser (150 -> 220 dpi): text/lines render crisper without
     # changing any layout math, since bbox_inches='tight' scales with dpi.
-    plt.savefig(image_path, bbox_inches='tight', dpi=220, facecolor=fig.get_facecolor())
+    plt.savefig(image_path, bbox_inches='tight', pad_inches=0, dpi=220, facecolor=fig.get_facecolor())
     if _FB_CAPTURE["on"]:
         _fb_capture_fig(fig, f"{_capture_label(title_suffix, storm_name)} Intensity", ax=ax,
                         data_bodies=_fb_build_line_points(ax))
     else:
         plt.close()
     print(f"[DEBUG] {title_suffix} intensity plot successfully generated. Saved to: {image_path}")
+    print(f"✅ Generated {image_path}")   # house line the GUI scrapes: one slide per product
 
 async def spaghetti_WPAC(storm_id: str):
     try: os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -6260,6 +6499,24 @@ async def spaghetti_WPAC(storm_id: str):
                                   f"guidance (mean of main intensity-chart aids): peak {_pk} kt.")
                     except Exception as _e:
                         print(f"[DEBUG] Cone intensity re-source failed ({_e}); keeping track-mean vmax.")
+
+                    # Multi-model wind-radii consensus: average the REAL quadrant radii the
+                    # vortex-resolving hurricane models (HAFS-A/-B, HWRF, HMON, COAMPS-TC) publish
+                    # in the a-deck onto the cone, so the 34/50/64-kt wedges are a genuine model
+                    # consensus. Taus/thresholds no donor covers fall through to the
+                    # climatological estimator at draw time (estimate_wind_radii_climo).
+                    try:
+                        _cr = build_consensus_radii(df, np.asarray(consensus_forecast['fhr'], dtype=float))
+                        if _cr:
+                            consensus_forecast['radii'] = _cr
+                            print(f"[DEBUG] Multi-model wind-radii consensus attached: "
+                                  f"34kt@{len(_cr.get(34, {}))} taus, 50kt@{len(_cr.get(50, {}))}, "
+                                  f"64kt@{len(_cr.get(64, {}))} (donor: HAFS/HWRF/HMON/COAMPS-TC).")
+                        else:
+                            print("[DEBUG] No donor-model wind radii in deck -> consensus wedges "
+                                  "use the climatological estimator.")
+                    except Exception as _e:
+                        print(f"[DEBUG] Consensus wind-radii build failed ({_e}); using climatology.")
             except Exception as _e:
                 print(f"[DEBUG] Consensus cone build failed: {_e}")
                 consensus_forecast = None
@@ -6759,7 +7016,7 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                     # Spell the valid time out on the bar: the analysis cycle can trail the
                     # storm's latest fix by a few hours.
                     _cb_lbl += f', valid {_wave_valid:%H%MZ %a %b %d}'
-                cb.set_label(_cb_lbl, color='white', fontsize=10, fontweight='bold', labelpad=6)
+                cb.set_label(_cb_lbl, color=GLASS_ACCENT, fontsize=10, fontweight='bold', labelpad=6, path_effects=_txt_pe)
                 cb.ax.xaxis.label.set_path_effects(_txt_pe)
             else:
                 fig.text(ax_x0 + ax_w / 2.0, 0.60 / fig_height, 'Wave data unavailable',
@@ -6857,6 +7114,7 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             else:
                 plt.close()
             print(f"[DEBUG] Marine key messages plot generated for {storm_name} ({storm_id}). Saved to: {map_image_path}")
+            print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes
         except Exception as e: print(f"[CRITICAL] An error occurred in marine routine: {e}")
 
 if __name__ == "__main__":

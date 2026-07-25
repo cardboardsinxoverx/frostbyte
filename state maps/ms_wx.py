@@ -44,6 +44,12 @@ from matplotlib.offsetbox import (
     OffsetImage, AnnotationBbox, HPacker, VPacker, TextArea, PaddedBox
 )
 import os
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -156,7 +162,7 @@ except NameError:
     logging.warning("__file__ not defined. Using current working directory for cache.")
     SCRIPT_DIR = os.getcwd()
     
-CACHE_DIR = os.path.join(SCRIPT_DIR, ".wx_cache")
+CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "state_maps")
 ALERT_CACHE_DURATION = 120  # 2 minutes for alerts
 
 # Create cache directory if it doesn't exist
@@ -2617,29 +2623,40 @@ def fetch_ncom_data(extent):
 
             for filename in files_to_try:
                 url = f"{base_url}/{filename}"
-                print(f"• Trying {filename} for {date_str}...", end=" ", flush=True)
+                print(f"• Trying {filename} for {date_str}", flush=True)
 
                 try:
                     head = session.head(url, timeout=10)
                     if head.status_code != 200:
-                        print("Not found.")
+                        print("• Not found.", flush=True)
                         continue
 
-                    print("Downloading...", end=" ", flush=True)
+                    total = int(head.headers.get('Content-Length', 0) or 0)
+                    print(f"• Downloading RTOFS ({total/1e6:.0f} MB)...", flush=True)
                     r = session.get(url, stream=True, timeout=30)
                     if r.status_code == 200:
+                        done = 0
+                        next_mark = 16 * 1024 * 1024
+                        t0 = time.time()
                         with open(temp_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
-                                if chunk: f.write(chunk)
+                                if not chunk: continue
+                                f.write(chunk)
+                                done += len(chunk)
+                                if done >= next_mark:
+                                    next_mark += 16 * 1024 * 1024
+                                    rate = done / max(time.time() - t0, 1e-6) / 1024
+                                    pct = f" ({100*done/total:.0f}%)" if total else ""
+                                    print(f"• RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
                         success = True
-                        print("Done.")
+                        print(f"• RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
                     else:
-                        print("Failed.")
+                        print(f"• Failed (Status: {r.status_code}).", flush=True)
                         continue
 
                 except Exception as e:
-                    print(f"Error ({e}).")
+                    print(f"• Error ({e}).", flush=True)
                     if os.path.exists(temp_file):
                         try: os.remove(temp_file)
                         except: pass
@@ -3759,7 +3776,7 @@ def save_frostbyte_figure(fig, stem, dpi=300):
         root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
     except Exception:
         root = os.getcwd()
-    outdir = os.path.join(root, "output")
+    outdir = fb_paths.output_dir()
     if not os.path.exists(outdir):
         os.makedirs(outdir)
     ts = datetime.now().strftime('%Y-%m-%d_%H%M%S')
@@ -3773,16 +3790,20 @@ def save_frostbyte_figure(fig, stem, dpi=300):
                  ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)
     except Exception:
         pass
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     fig.savefig(buf, format='png', facecolor=fig.get_facecolor(), dpi=dpi)
     buf.seek(0)
     with open(os.path.join(outdir, f"{stem}_{ts}.png"), 'wb') as f:
         f.write(buf.getbuffer())
     buf.seek(0)
-    with open(os.path.join(root, f"{stem}.png"), 'wb') as f:
+    stable = os.path.join(fb_paths.OUTPUT_DIR, f"{stem}.png")
+    with open(stable, 'wb') as f:
         f.write(buf.getbuffer())
     plt.close(fig)
-    logging.info(f"Saved {stem}.png (+ output/{stem}_{ts}.png)")
+    print(f"✅ Saved: {stable}", flush=True)
+    logging.info(f"Saved {stable} (+ {stem}_{ts}.png)")
 
 
 def add_winterized_mrms_radar(ax, extent, clip_patch, ptype, cmaps,
@@ -3933,7 +3954,7 @@ def add_radar_stack_with_colorbars(fig, ax, clip_patch, extent=None,
         cax = fig.add_axes([bar_x, y_pos, bar_w, bar_h])
         cb = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap_in, norm=norm_in), cax=cax,
                           orientation='vertical', extend='max')
-        cb.set_label(label, fontsize=8, color='white', fontweight='bold', path_effects=text_outline)
+        cb.set_label(label, fontsize=8, color='#00BFFF', fontweight='bold', path_effects=text_outline)
         cax.yaxis.set_tick_params(color='white', labelcolor='white', labelsize=7)
         for l in cax.yaxis.get_ticklabels():
             l.set_path_effects(text_outline)
@@ -4366,7 +4387,7 @@ def generate_mississippi_weather_map():
         y_pos = pos.y0 + (index * (bar_h + gap))
         cax = fig.add_axes([bar_x, y_pos, bar_w, bar_h])
         cb = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap_in, norm=norm_in), cax=cax, orientation='vertical', extend='max')
-        cb.set_label(label, fontsize=8, color='white', fontweight='bold', path_effects=text_outline)
+        cb.set_label(label, fontsize=8, color='#00BFFF', fontweight='bold', path_effects=text_outline)
         cax.yaxis.set_tick_params(color='white', labelcolor='white', labelsize=7)
         for l in cax.yaxis.get_ticklabels(): l.set_path_effects(text_outline)
         glassify_colorbar(cb)   # FrostByte cyan rim
@@ -4378,7 +4399,7 @@ def generate_mississippi_weather_map():
     right_x = pos.x1 + 0.01
     cax_temp = fig.add_axes([right_x, pos.y0, 0.02 * _wf, pos.height])
     cbar = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=norm), cax=cax_temp, orientation='vertical', extend='both')
-    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
     cbar.set_ticks(np.arange(-100, 131, 10))
     cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
     for l in cbar.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
@@ -4790,6 +4811,8 @@ def generate_mississippi_weather_map():
     # products, which get theirs from save_frostbyte_figure).
     fig.text(0.99, 0.006, "created by: Evan J. Lane",
              ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     print("• Saving Final Image to Disk...", end=" ", flush=True)
     plt.savefig(buf, format='png', facecolor=fig.get_facecolor(), dpi=300)
@@ -4799,8 +4822,10 @@ def generate_mississippi_weather_map():
     with open(os.path.join(OUTPUT_DIR, f"ms_hrrr_weather_{timestamp}.png"), 'wb') as f: 
         f.write(buf.getbuffer())
     buf.seek(0)
-    with open(os.path.join(PROJECT_ROOT, "ms_detailed_weather.png"), 'wb') as f: 
+    _stable = os.path.join(fb_paths.OUTPUT_DIR, "ms_detailed_weather.png")
+    with open(_stable, 'wb') as f:
         f.write(buf.getbuffer())
+    print(f"✅ Saved: {_stable}", flush=True)
 
     # ==========================================
     # 8. STATUS DASHBOARD SUMMARY

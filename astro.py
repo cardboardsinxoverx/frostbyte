@@ -3284,16 +3284,29 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             # floating small in a wide, short strip. Everything below keeps its
             # original size (only the figure height and row-0 ratio change).
             fig = plt.figure(figsize=(30, 54))
+            _mL, _mR, _mT, _mB = 0.125, 0.90, 0.88, 0.11
+            _hdr_by = 0.905
             gs = GridSpec(5, 3,
                           height_ratios=[6.5, 2, 2, 0.3, 0.8],
                           width_ratios=[1, 1, 1],
+                          left=_mL, right=_mR, top=_mT, bottom=_mB,
                           hspace=0.3, wspace=0.3)
         else:
+            # Tight outer margins + small row/col gaps so the sky strip and the
+            # six solar-system panels fill the poster instead of floating small
+            # in wide dark borders. Graph rows (1,2) grow relative to the sky
+            # strip; the header bar is realigned to _mL/_mR below.
             fig = plt.figure(figsize=(30, 36))
+            # Header rides near the top and the content band starts just under it
+            # (top=0.925) so there's no dead strip above the title; a real bottom
+            # margin (0.05) keeps the data box from spilling off the background.
+            _mL, _mR, _mT, _mB = 0.045, 0.965, 0.925, 0.05
+            _hdr_by = 0.95
             gs = GridSpec(5, 3,
-                          height_ratios=[2.5, 2, 2, 0.3, 0.8],
+                          height_ratios=[2.3, 2.4, 2.4, 0.32, 0.82],
                           width_ratios=[1, 1, 1],
-                          hspace=0.4, wspace=0.3)
+                          left=_mL, right=_mR, top=_mT, bottom=_mB,
+                          hspace=0.24, wspace=0.10)
         fig.set_facecolor(FIG_BG_COLOR)
         
         ax1 = fig.add_subplot(gs[0, :])
@@ -3856,10 +3869,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             fig,
             header_title,
             f"{local_time.strftime('%b %d %Y %H:%M')} Local Time ({timezone_str})",
-            badge_text="FROSTBYTE"
+            badge_text="FROSTBYTE",
+            x0=_mL, width=_mR - _mL, by=_hdr_by,
         )
-        ax1.set_xlabel("Azimuth (degrees)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE) 
-        ax1.set_ylabel("Altitude (degrees)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE) 
+        ax1.set_xlabel("Azimuth (degrees)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE) 
+        ax1.set_ylabel("Altitude (degrees)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE) 
         ax1.set_xlim(0, 360)
         ax1.set_ylim(-90, 90)
         if is_southern:
@@ -4191,7 +4205,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax2.set_yticks([0.5, 1, 2, 3])
         ax2.set_yticklabels(['0.5 AU', '1 AU', '2 AU', '3 AU'], fontsize=14)
         ax2.tick_params(axis='x', labelsize=14)
-        ax2.set_title("Inner Solar System (Top-Down)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax2.set_title("Inner Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
         
         for label in ax2.get_xticklabels() + ax2.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
@@ -4254,7 +4268,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax3.set_yticks([5, 10, 20, 30, 40, 50])
         ax3.set_yticklabels(['5 AU', '10 AU', '20 AU', '30 AU', '40 AU', '50 AU'], fontsize=14)
         ax3.tick_params(axis='x', labelsize=14)
-        ax3.set_title("Outer Solar System (Top-Down)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax3.set_title("Outer Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
         
         for label in ax3.get_xticklabels() + ax3.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
@@ -4296,7 +4310,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax4.set_yticks([50, 100, 150, 200])
         ax4.set_yticklabels(['50 AU', '100 AU', '150 AU', '200 AU'], fontsize=14)
         ax4.tick_params(axis='x', labelsize=14)
-        ax4.set_title("Interstellar Probes (Top-Down)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax4.set_title("Interstellar Probes (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
 
         for label in ax4.get_xticklabels() + ax4.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
@@ -4346,8 +4360,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         except Exception:
             pass
         
-        ax5.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
-        ax5.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
+        ax5.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+        ax5.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax5.set_title("Inner Solar System (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
         ax5.set_xlim(-max_r_ax2, max_r_ax2)
         ax5.set_ylim(-max_r_ax2, max_r_ax2)
@@ -4381,8 +4395,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         plot_body_orbit_sideon(celestial_bodies['Haumea'], obs, ax6, color=planet_colors['Haumea'], orbit_points=1000)
         plot_body_orbit_sideon(celestial_bodies['Makemake'], obs, ax6, color=planet_colors['Makemake'], orbit_points=1000)
         
-        ax6.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
-        ax6.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
+        ax6.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+        ax6.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax6.set_title("Outer Solar System (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
         ax6.set_xlim(-max_r_ax3, max_r_ax3)
         ax6.set_ylim(-max_r_ax3, max_r_ax3) 
@@ -4413,8 +4427,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             
         plot_body_orbit_sideon(celestial_bodies['Eris'], obs, ax7, color=planet_colors['Eris'], orbit_points=2000)
 
-        ax7.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
-        ax7.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, path_effects=TEXT_OUTLINE)
+        ax7.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+        ax7.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax7.set_title("Interstellar Probes (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
         ax7.set_xlim(-max_r_ax4, max_r_ax4)
         ax7.set_ylim(-max_r_ax4, max_r_ax4) 

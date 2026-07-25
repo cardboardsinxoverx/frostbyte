@@ -1,0 +1,63 @@
+\chapter{Tropical Cyclones}
+\label{ch:tropical}
+
+The tropical toolkit is the deepest part of FrostByte. It lives on the
+\menu{Specialty Plots} tab under the \menu{Tropical} sub-tab, and covers everything from
+the official forecast cone to aircraft-reconnaissance decodes and FrostByte's own
+intensity model.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab.
+\end{findbox}
+
+\section{Storm tracker}
+
+The \menu{Storm Tracker} is the front door. Enter a storm ID (or pick an active one),
+choose an \textbf{action}, and \uikey{Run}. It draws the forecast cone with the track,
+intensity, and asymmetric wind-radii swath, over your choice of satellite backdrop. Ticking
+\emph{interactive mode} opens a live, zoomable figure instead of a static image.
+
+\shot[0.62]{tc_cone.png}{An NHC-style forecast cone with the track, intensity labels, and
+the $34$-kt danger swath. The cone geometry is derived in the theory reference.}{fig:cone}
+
+\section{Intensity, shear, and ocean}
+
+Several cards diagnose \emph{why} a storm will strengthen or weaken:
+
+\begin{optbox}[Tropical diagnostics]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{TC Diagnostics} & Intensity-consensus and shear-trend plots---the satellite estimators (ADT, SATCON) against best track, and the shear history.\\
+\menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favourability shading and streamlines.\\
+\menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
+\menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
+\menu{Meso Model}     & High-resolution hurricane-model (HAFS) fields for a chosen storm.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.6]{tc_shear.png}{Deep-layer wind shear with favourability colours: greens are
+favourable for intensification, reds hostile.}{fig:shear}
+
+\shot[0.62]{tc_sst.png}{Sea-surface temperature and currents around a storm---warm water
+(reds/oranges) sustains a cyclone; the cool wake it leaves behind can weaken it.}{fig:sst}
+
+\section{Aircraft reconnaissance}
+
+The \menu{Aircraft Recon} card decodes Hurricane Hunter data. Choose a basin and storm,
+pick a product, and use \uikey{Planned} or \uikey{Check Active} to find the latest
+missions. It plots high-density observations (HDOB) as maps and time series, and decodes
+dropsondes into skew-$T$ profiles.
+
+\shot[0.9]{recon.png}{Decoded dropsonde soundings from a reconnaissance mission---the
+vertical temperature, moisture, and wind structure through the storm.}{fig:recon}
+
+\section{Basin outlook}
+
+The \menu{Trop Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
+probabilities and areas of interest for the chosen basin (Atlantic, East Pacific, or West
+Pacific).
+
+\begin{tipbox}
+\textbf{Basins.} Tropical products default to the Atlantic but carry a basin selector for
+the East and West Pacific (and, for some, the Indian Ocean and Southern Hemisphere), with
+the correct forecast agency's conventions applied automatically.
+\end{tipbox}

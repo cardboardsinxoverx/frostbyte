@@ -17,6 +17,8 @@ __pycache__/
 .eggs/
 build/
 dist/
+# packaging: `git archive HEAD` staging dir (build_deb_local.sh), regenerated each build
+stage/
 .pytest_cache/
 .mypy_cache/
 .ipynb_checkpoints/

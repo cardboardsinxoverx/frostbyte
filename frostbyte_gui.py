@@ -52,13 +52,16 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
                           pyqtSignal)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
-                         QTextCursor, QIcon, QCursor)
+                         QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
-    QDialog, QRadioButton, QButtonGroup, QMenu,
+    QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
 )
+
+# Fuzzy scoring for the Ctrl+K product search — stdlib only (no new deps).
+import difflib
 
 from PIL import Image
 
@@ -74,6 +77,7 @@ from interactive_viewer import InteractiveViewer
 from sector_map import (SatSectorMapDialog, RadarMapDialog, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
+                        GaugeMapDialog,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
@@ -237,6 +241,14 @@ def build_stylesheet():
         border: 1px solid {C('cyan')};
     }}
     QCheckBox:disabled {{ color: {C('text_faint')}; }}
+    /* Grey the pill itself when disabled (a context-disabled toggle like the
+       outlook-only Hatching switch must not sit bright-cyan while grayed). The
+       :checked:disabled rule wins over :checked above via higher specificity. */
+    QCheckBox::indicator:disabled,
+    QCheckBox::indicator:checked:disabled {{
+        background-color: {C('border_muted')};
+        border: 1px solid {C('border')};
+    }}
 
     QProgressBar {{
         background-color: {C('inset')};
@@ -264,7 +276,11 @@ def build_stylesheet():
     }}
     QTabBar::tab {{
         background-color: {C('inset')};
-        color: {C('text_muted')};
+        /* No `color:` here on purpose — a QSS color on QTabBar::tab overrides
+           QTabBar.setTabTextColor(), which would silently kill the Preview
+           tab's "new imagery" cyan flash. The muted base color for unselected
+           tabs is instead set programmatically (see _init_tab_text_colors);
+           the :selected / :hover states below still theme their own text. */
         padding: 7px 14px;
         margin-right: 2px;
         border-top-left-radius: 6px;
@@ -285,7 +301,332 @@ def build_stylesheet():
         background: {C('cyan')}; width: 14px; margin: -6px 0; border-radius: 7px;
     }}
     QSlider::sub-page:horizontal {{ background: {C('cyan')}; border-radius: 2px; }}
+
+    /* --- Navigation modernization additions (search palette + polish) --- */
+    /* Hover/focus affordances so combos and buttons feel responsive and the
+       keyboard-focused control is always obvious (mirrors QLineEdit:focus). */
+    QComboBox:hover {{ border: 1px solid {C('border_muted')}; }}
+    QComboBox:focus {{ border: 1px solid {C('cyan')}; }}
+    QPushButton:focus {{ border: 1px solid {C('cyan_bright')}; }}
+
+    /* Command palette (Ctrl+K) result list. */
+    QListWidget#Palette {{
+        background-color: {C('inset')};
+        border: 1px solid {C('border')};
+        border-radius: 10px;
+        outline: none;
+        padding: 4px;
+    }}
+    QListWidget#Palette::item {{
+        border-radius: 6px;
+        padding: 2px;
+        margin: 1px 2px;
+    }}
+    QListWidget#Palette::item:selected {{ background-color: {C('accent')}; }}
+    QLineEdit#PaletteSearch {{
+        font-size: 15px;
+        padding: 9px 12px;
+        border: 1px solid {C('border')};
+        border-radius: 8px;
+    }}
+    QLineEdit#PaletteSearch:focus {{ border: 1px solid {C('cyan')}; }}
+    /* Top-of-window global search bar — looks like a search field, acts as the
+       command-palette launcher. */
+    QPushButton#SearchBar {{
+        background-color: {C('inset')};
+        border: 1px solid {C('border')};
+        border-radius: 8px;
+        color: {C('text_faint')};
+        text-align: left;
+        padding: 8px 12px;
+        font-weight: normal;
+    }}
+    QPushButton#SearchBar:hover {{ border: 1px solid {C('cyan')}; color: {C('text_muted')}; }}
+    QPushButton#SearchBar:focus {{ border: 1px solid {C('cyan')}; }}
+    /* Section header accent tick + card-level plain-English hint. */
+    QFrame#AccentTick {{ background-color: {C('cyan')}; border-radius: 1px; }}
+    QLabel#SectionHint {{ color: {C('text_faint')}; font-size: 11px; }}
+    QLabel#HelperStrip {{ color: {C('text_muted')}; font-size: 11px; padding: 2px 4px; }}
     """
+
+
+# ============================================================================
+# Navigation modernization — plain-English glossary, search keywords, and the
+# small helpers behind the Ctrl+K command palette and tooltips. All pure data /
+# stdlib; nothing here touches a widget, so it is safe module-level content.
+#
+# PLAIN_ENGLISH is keyed by the EXACT product-label strings the pickers use, so
+# one dict feeds three consumers: (1) picker tooltips, (2) the helper strip,
+# (3) the search index's keyword expansion (the gloss text is tokenized into
+# searchable words, so a rich sentence like "...muggy, humid, heavy rain..."
+# makes a jargon label findable by everyday words for free).
+# ============================================================================
+PLAIN_ENGLISH = {
+    # ---- Surface ----
+    "Surface Analysis (MSLP)": "The basic surface weather map: air pressure, highs and lows, and fronts right now.",
+    "Surface Forecast (MSLP)": "The forecast surface map: where highs, lows and fronts are expected at a future hour.",
+    "1000-500 mb Thickness": "A measure of how warm or cold the whole lower atmosphere is — the classic rain/snow line indicator.",
+    "Precipitable Water (PWAT)": "Total moisture in the air column — high values mean muggy, humid air and heavy-rain or flooding potential.",
+    "Surface 2 m Relative Humidity": "How humid the air is near the ground, as a percentage.",
+    "Surface 2 m Dewpoint": "The near-ground dewpoint — how muggy or dry it feels; higher dewpoint = stickier air.",
+    "Dust / Blowing Dust": "Where blowing dust or dust storms are likely.",
+    "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
+    "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
+    "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
+    "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
+    # ---- Upper air ----
+    "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
+    "925 mb Wind Speed": "Wind speed low in the atmosphere (about 2,500 ft up).",
+    "925 mb Dewpoint": "Low-level moisture just above the surface (about 2,500 ft up).",
+    "925 mb Temp Advection": "Warm or cold air being blown in low in the atmosphere.",
+    "925 mb Moisture Advection": "Moisture being blown in low in the atmosphere — a heavy-rain ingredient.",
+    "850 mb Temperature": "Temperature about 5,000 ft up — a common warm/cold-air-mass gauge.",
+    "850 mb Dewpoint": "Moisture about 5,000 ft up — a key severe-storm and rain ingredient.",
+    "850 mb Wind Speed": "Wind speed about 5,000 ft up (the low-level jet).",
+    "850 mb Relative Humidity": "Humidity about 5,000 ft up.",
+    "850 mb Moisture Advection": "Moisture being carried in about 5,000 ft up — fuels heavy rain and storms.",
+    "850 mb Temp Advection": "Warm or cold air being carried in about 5,000 ft up.",
+    "850 mb Frontogenesis": "Where fronts are strengthening about 5,000 ft up — banded rain/snow zones.",
+    "700 mb Temperature": "Temperature about 10,000 ft up (a cap/lid indicator for storms).",
+    "700 mb Relative Humidity": "Mid-level humidity about 10,000 ft up — cloud and rain layer.",
+    "700 mb Frontogenesis": "Where fronts are strengthening in the mid-levels — heavy banded precip.",
+    "500 mb Temperature": "Temperature halfway up the atmosphere (~18,000 ft) — cold pools aloft mean hail/storms.",
+    "500 mb Wind Speed": "Winds halfway up the atmosphere — the steering flow for storm systems.",
+    "500 mb Relative Vorticity": "Spin in the mid-atmosphere — troughs, ridges and storm-system energy.",
+    "500 mb Water Vapor & Vorticity": "Mid-level moisture and spin together — the satellite water-vapor picture.",
+    "500 mb Relative Humidity": "Humidity halfway up the atmosphere.",
+    "300 mb Wind Speed": "Jet-stream-level winds high up (~30,000 ft) — the jet stream.",
+    "300 mb Divergence/Convergence": "Where air spreads out high up (lift, favors storms) or piles up (sinking).",
+    "300 mb Relative Humidity": "Humidity high in the atmosphere (cirrus level).",
+    "200 mb Wind Speed": "Winds at the very top of the weather layer — the upper jet stream.",
+    # ---- Instability / severe ----
+    "SB CAPE (Surface-Based)": "Thunderstorm fuel for storms rooted at the ground — higher = more explosive potential.",
+    "ML CAPE (Mixed-Layer)": "Thunderstorm fuel using a realistic near-ground air mix — a truer instability gauge.",
+    "MU CAPE (Most-Unstable)": "Thunderstorm fuel for the most unstable air, even if it's elevated.",
+    "0-3 km CAPE (3CAPE)": "Low-level thunderstorm fuel — tied to tornado and updraft strength near the ground.",
+    "Normalized CAPE": "Thunderstorm fuel adjusted for storm depth — 'skinny' vs 'fat' instability.",
+    "Downdraft CAPE (DCAPE)": "How strong thunderstorm downdrafts and damaging wind gusts could be.",
+    "MU Lifted Index + Winds": "A quick stability number (negative = unstable / stormy) with winds.",
+    "Effective Bulk Shear": "How much winds change with height in the storm layer — organizes supercells.",
+    "Sfc-1 km Bulk Shear": "Low-level wind change with height — a tornado ingredient.",
+    "Sfc-3 km Bulk Shear": "Wind change through the lowest 3 km — storm organization.",
+    "Sfc-6 km Bulk Shear": "Wind change through 6 km — the classic supercell shear measure.",
+    "Sfc-8 km Bulk Shear": "Deep-layer wind change through 8 km.",
+    "Supercell Composite (RM)": "A combined index for right-moving supercell thunderstorm potential.",
+    "Supercell Composite (LM)": "A combined index for left-moving supercell thunderstorm potential.",
+    "Sig Tornado (Eff Layer)": "A combined index highlighting significant (strong) tornado potential.",
+    "Sig Tornado (Fixed Layer)": "Significant-tornado index using fixed layers.",
+    "MU CAPE / Eff Shear": "Instability and shear together — a severe-storm ingredients combo.",
+    "ML CAPE / Eff Shear": "Realistic instability and shear together for severe potential.",
+    "SB CAPE / 0-6km Shear": "Surface instability and deep shear — supercell ingredients at a glance.",
+    "Tropo Ducting (VHF/UHF)": "Where the air will bend VHF/UHF radio and TV signals far beyond normal range (ham radio tropo).",
+    # ---- Outlooks ----
+    "SPC Convective Outlook (Day 1)": "Today's official severe-thunderstorm risk map from the Storm Prediction Center.",
+    "SPC Convective Outlook (Day 2)": "Tomorrow's official severe-thunderstorm risk map.",
+    "SPC Convective Outlook (Day 3)": "Day-3 official severe-thunderstorm risk map.",
+    "SPC Tornado Outlook (Day 1)": "Today's official tornado probability map.",
+    "SPC Tornado Outlook (Day 2)": "Tomorrow's official tornado probability map.",
+    "SPC Hail Outlook (Day 1)": "Today's official large-hail probability map.",
+    "SPC Hail Outlook (Day 2)": "Tomorrow's official large-hail probability map.",
+    "SPC Wind Outlook (Day 1)": "Today's official damaging-wind probability map.",
+    "SPC Wind Outlook (Day 2)": "Tomorrow's official damaging-wind probability map.",
+    "SPC Severe Prob (Day 3)": "Day-3 overall severe-weather probability.",
+    "WPC Excessive Rain (Day 1)": "Today's flash-flood / excessive-rainfall risk from the Weather Prediction Center.",
+    "WPC Excessive Rain (Day 2)": "Tomorrow's flash-flood / excessive-rainfall risk.",
+    "WPC Excessive Rain (Day 3)": "Day-3 flash-flood / excessive-rainfall risk.",
+    "SPC Fire Wx Outlook (Day 1)": "Today's wildfire-weather (critical fire danger) risk map.",
+    "CPC 6-10 Day Temp Outlook": "Will days 6-10 lean warmer or colder than normal?",
+    "CPC 6-10 Day Precip Outlook": "Will days 6-10 lean wetter or drier than normal?",
+    "CPC 8-14 Day Temp Outlook": "Will days 8-14 lean warmer or colder than normal?",
+    "CPC 8-14 Day Precip Outlook": "Will days 8-14 lean wetter or drier than normal?",
+    "Watches / Warnings / Advisories": "Live map of active National Weather Service warnings, watches and advisories + SPC watch outlines.",
+    "Mesoscale Discussions (SPC + WPC)": "SPC Mesoscale Discussions and WPC Mesoscale Precipitation Discussions, with a terminal summary.",
+    # ---- 14-day GEFS severe ----
+    "14-Day Severe: Any Severe": "Ensemble chance of any severe weather each day out to 14 days.",
+    "14-Day Severe: Thunderstorms": "Ensemble thunderstorm chances each day out to 14 days.",
+    "14-Day Severe: Tornado": "Ensemble tornado-environment chances out to 14 days.",
+    "14-Day Severe: Hail": "Ensemble large-hail-environment chances out to 14 days.",
+    "14-Day Severe: Damaging Wind": "Ensemble damaging-wind-environment chances out to 14 days.",
+    "14-Day Severe: All Hazards": "All the 14-day severe hazards together.",
+    # ---- Precip & clouds (forecast) ----
+    "MSLP / Thickness / Precip": "Forecast pressure, warm/cold line, and where rain or snow falls.",
+    "Convective Precip & MSLP": "Forecast thunderstorm/shower rainfall with the pressure pattern.",
+    "Total Precip Accumulation": "Total forecast rain/snow added up over the whole forecast.",
+    "6-h Precip Accumulation": "Forecast rain/snow in each 6-hour window.",
+    "12-h Precip Accumulation": "Forecast rain/snow in each 12-hour window.",
+    "24-h Precip Accumulation": "Forecast rain/snow totals each day (24 hours).",
+    "Average Cloud Cover": "Forecast cloudiness — sunny vs overcast.",
+    "Simulated Reflectivity (HRRR/NAM3k)": "What the weather radar is forecast to look like (simulated storms on radar).",
+    "Simulated IR Satellite (HRRR/NAM3k)": "What the infrared satellite is forecast to look like (simulated cloud tops).",
+    "Simulated Mid-Level WV (HRRR)": "Forecast water-vapor satellite view of mid-level moisture.",
+    # ---- Specialty products (palette titles) ----
+    "Radar (Rain & Storms)": "Live weather radar — where rain, snow and thunderstorms are right now.",
+    "Satellite Imagery": "Live satellite views of clouds and storms (visible, infrared, water vapor).",
+    "Lightning (GLM)": "Live satellite-detected lightning flashes.",
+    "Storm Tracker / Hurricanes": "Track a hurricane or tropical storm — forecast cone, model spaghetti and history.",
+    "Tropical Outlook (7-Day)": "Where new tropical storms or hurricanes may form over the next 7 days.",
+    "Tropical Wind Shear": "Wind shear across a hurricane basin — high shear tears storms apart.",
+    "Ocean Temps & Currents (SST)": "Sea-surface temperatures and currents — the warm water that fuels hurricanes.",
+    "Hurricane Diagnostics": "Intensity and shear trend charts for an active tropical cyclone.",
+    "Hurricane Hunter Recon": "Aircraft reconnaissance data and dropsondes from inside a storm.",
+    "Skew-T Sounding": "A vertical profile of the atmosphere at one spot — temperature, moisture and winds with height.",
+    "Cross-Section": "A vertical slice of the atmosphere along a line between points.",
+    "Wind Rose": "How often the wind blows from each direction at a station.",
+    "Meteogram (Observations)": "A timeline of recent observed weather at one station.",
+    "Meteogram (Forecast)": "A timeline of the forecast weather at one point.",
+    "Ensemble Plume (GEFS)": "Many model runs plotted together to show forecast confidence and spread.",
+    "AIRMET / SIGMET (Aviation)": "Aviation hazard advisories — turbulence, icing, thunderstorms for pilots.",
+    "Climate Indices (MJO/ENSO)": "Big-picture climate patterns like El Nino/La Nina, MJO, AO and NAO.",
+    "Anomaly Maps": "How far above or below normal the weather is (departures from average).",
+    "Hydrology / Rivers": "River levels and streamflow — flooding and drought conditions.",
+    "Single River Gauge": "Water level and flow history at one specific river gauge.",
+    "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
+    "Astronomy (Sun & Moon)": "Sunrise, sunset, moon phase, twilight and night-sky info for a location.",
+    "Sun / Day-Night World Map": "A world map showing where it's day and night right now.",
+    "Space Weather / Aurora": "Aurora (northern lights) forecast and solar/geomagnetic conditions.",
+    "Space Weather Dashboard": "Solar wind, Kp index and other space-weather gauges at a glance.",
+    "HF Radio Propagation": "Shortwave/ham-radio propagation — usable frequencies (MUF/foF2) and blackouts.",
+    "Polar Chart (Antarctic)": "Round South-Polar view of Antarctic weather.",
+    "Polar Chart (Arctic)": "Round North-Polar view of Arctic weather.",
+    "Mesoscale (W. Pacific)": "Close-up mesoscale analysis for the West Pacific.",
+    "Ocean Waves (GFS-Wave)": "Ocean wave heights and swell for marine/surf forecasts.",
+    # ---- State maps ----
+    "State Weather Map": "A detailed current-conditions weather map for your state.",
+    "State NDFD Forecast": "The official National Weather Service forecast (highs, lows, rain chances) for your state.",
+    "State Severe Outlook (SPC)": "The Day-1 severe-storm / fire-weather risk for your state.",
+    "State Warnings & Alerts (WWA)": "Active watches, warnings and advisories for your state.",
+    # ---- Utilities ----
+    "Airport Weather (METAR)": "Current airport weather observation in aviation (METAR) format.",
+    "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
+    "State Alerts List": "A text list of active alerts for a state.",
+    "Point Forecast": "The plain forecast for a city, ZIP or coordinates.",
+    "World Times / Clock": "Current time in time zones around the world (and UTC/Zulu).",
+    "Unit Converter": "Convert between weather units (temperature, wind, pressure, distance).",
+}
+
+# Supplemental everyday-word synonyms for products whose slang isn't already in
+# the gloss above. The search index unions these with tokens from the label +
+# gloss, so a beginner can find a jargon product by the word they'd actually type.
+PRODUCT_SYNONYMS = {
+    "Precipitable Water (PWAT)": ["moisture", "humid", "muggy", "tropical moisture", "atmospheric river"],
+    "Surface 2 m Dewpoint": ["muggy", "sticky", "humidity", "comfort"],
+    "1000-500 mb Thickness": ["rain snow line", "snow", "cold air"],
+    "500 mb Relative Vorticity": ["trough", "ridge", "spin", "energy aloft"],
+    "300 mb Wind Speed": ["jet stream", "upper winds"],
+    "200 mb Wind Speed": ["jet stream"],
+    "SB CAPE (Surface-Based)": ["instability", "thunderstorm fuel", "unstable"],
+    "ML CAPE (Mixed-Layer)": ["instability", "unstable"],
+    "MU CAPE (Most-Unstable)": ["instability", "elevated storms"],
+    "Downdraft CAPE (DCAPE)": ["damaging wind", "gusts", "downburst"],
+    "Sig Tornado (Eff Layer)": ["tornado", "twister"],
+    "Effective Bulk Shear": ["supercell", "wind shear"],
+    "SPC Convective Outlook (Day 1)": ["severe", "tornado", "thunderstorm", "risk", "storm chance"],
+    "WPC Excessive Rain (Day 1)": ["flash flood", "flooding", "heavy rain"],
+    "SPC Fire Wx Outlook (Day 1)": ["fire danger", "wildfire", "red flag"],
+    "Watches / Warnings / Advisories": ["warnings", "alerts", "watch", "tornado warning", "flood warning"],
+    "Mesoscale Discussions (SPC + WPC)": ["mesoscale discussion", "mcd", "mpd", "md", "spc discussion", "wpc discussion", "flash flood"],
+    "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad"],
+    "Satellite Imagery": ["satellite", "clouds", "goes", "himawari", "visible", "infrared"],
+    "Storm Tracker / Hurricanes": ["hurricane", "typhoon", "cyclone", "tropical storm", "cone", "spaghetti", "track"],
+    "Tropical Outlook (7-Day)": ["hurricane", "formation", "development", "tropical wave", "invest"],
+    "Ocean Temps & Currents (SST)": ["ocean temperature", "warm water", "sea surface", "gulf stream"],
+    "Skew-T Sounding": ["sounding", "balloon", "profile", "cap", "inversion"],
+    "Ensemble Plume (GEFS)": ["spaghetti", "ensemble", "confidence", "spread"],
+    "AIRMET / SIGMET (Aviation)": ["aviation", "pilot", "turbulence", "icing", "flying"],
+    "Climate Indices (MJO/ENSO)": ["el nino", "la nina", "enso", "mjo", "oscillation", "teleconnection"],
+    "Hydrology / Rivers": ["river", "flood", "streamflow", "drought", "water level"],
+    "Snow (Depth & Water)": ["snow", "snowpack", "snowfall", "winter", "swe"],
+    "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
+    "Sun / Day-Night World Map": ["daylight", "day night", "terminator", "sunrise", "sunset"],
+    "Space Weather / Aurora": ["aurora", "northern lights", "solar storm", "kp", "geomagnetic"],
+    "HF Radio Propagation": ["ham radio", "shortwave", "propagation", "muf", "bands"],
+    "Ocean Waves (GFS-Wave)": ["waves", "swell", "surf", "marine", "seas"],
+    "Airport Weather (METAR)": ["airport", "metar", "aviation", "observation"],
+    "Airport Forecast (TAF)": ["airport", "taf", "aviation", "forecast"],
+    "State NDFD Forecast": ["forecast", "highs", "lows", "temperature", "rain chance", "tomorrow"],
+    "State Weather Map": ["state", "local", "radar", "current conditions"],
+    "State Severe Outlook (SPC)": ["severe", "tornado", "thunderstorm", "storm risk"],
+    "State Warnings & Alerts (WWA)": ["warnings", "alerts", "watch", "advisory"],
+}
+
+# Curated starter set shown in the empty command palette (before typing).
+COMMON_PRODUCTS = [
+    "Radar (Rain & Storms)",
+    "Watches / Warnings / Advisories",
+    "State Weather Map",
+    "SPC Convective Outlook (Day 1)",
+    "24-h Precip Accumulation",
+    "Surface Analysis (MSLP)",
+    "Precipitable Water (PWAT)",
+    "Storm Tracker / Hurricanes",
+    "Satellite Imagery",
+    "Ocean Waves (GFS-Wave)",
+    "Space Weather / Aurora",
+    "Astronomy (Sun & Moon)",
+]
+
+# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
+TAB_GLYPH = {
+    "State Maps": "🗺", "Regional Maps": "🌎", "Specialty Plots": "📈",
+    "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
+}
+
+_SEARCH_STOP = {"the", "a", "an", "of", "and", "or", "to", "in", "on", "for",
+                "with", "is", "are", "by", "at", "mb", "hpa"}
+
+
+def _tokenize(text):
+    """Lowercase word/number tokens, minus 1-char noise and stopwords."""
+    if not text:
+        return set()
+    return {t for t in re.findall(r"[a-z0-9]+", str(text).lower())
+            if len(t) > 1 and t not in _SEARCH_STOP}
+
+
+def _is_subsequence(sub, s):
+    """True if every char of `sub` appears in order within `s`."""
+    it = iter(s)
+    return all(c in it for c in sub)
+
+
+def _fuzzy_score(query, entry):
+    """Rank a product-index entry against a typed query (stdlib only).
+
+    Signals, strongest first: whole-query substring in the title, exact
+    keyword-token hits, keyword substring hits, subsequence on the title, and a
+    difflib typo-tolerant tiebreaker. Returns a float; callers keep entries
+    above a small floor.
+    """
+    q = query.strip().lower()
+    if not q:
+        return 0.0
+    title = entry["title"].lower()
+    kw = entry["kw"]
+    score = 0.0
+    if q in title:
+        score += 100.0 - title.index(q)
+    for w in (t for t in re.findall(r"[a-z0-9]+", q) if len(t) > 1):
+        if w in kw:
+            score += 40.0
+        elif any(w in k for k in kw):
+            score += 18.0
+        elif _is_subsequence(w, title):
+            score += 8.0
+    score += difflib.SequenceMatcher(None, q, title).ratio() * 20.0
+    return score
+
+
+def _emoji_icon(ch, px=18):
+    """Rasterize an emoji/glyph onto a transparent pixmap for a tab icon."""
+    pm = QPixmap(px, px)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    f = QFont()
+    f.setPixelSize(int(px * 0.86))
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, ch)
+    p.end()
+    return QIcon(pm)
 
 
 # --- Configuration (identical to the CTk version) ---------------------------
@@ -293,6 +634,13 @@ SCRIPT_FILES = {
     "ga_wx": "state maps/ga_wx_old.py",
     "ga_spc": "state maps/ga_spc.py",
     "ga_wwa": "state maps/ga_wwa.py",
+    # State Mesoscale Discussions (SPC MCDs + WPC MPDs), framed on the state.
+    "ga_md": "state maps/ga_md.py",
+    "al_md": "state maps/al_md.py",
+    "fl_md": "state maps/fl_md.py",
+    "la_md": "state maps/la_md.py",
+    "ms_md": "state maps/ms_md.py",
+    "pa_md": "state maps/pa_md.py",
     "al_wx": "state maps/al_wx.py",
     "fl_wx": "state maps/fl_wx.py",
     "fl_spc": "state maps/fl_spc.py",
@@ -309,6 +657,10 @@ SCRIPT_FILES = {
     "al_ndfd_fcst": "state maps/al_wx_fcst.py",
     "la_wx": "state maps/la_wx.py",
     "ms_wx": "state maps/ms_wx.py",
+    "pa_wx": "state maps/pa_wx.py",
+    "pa_spc": "state maps/pa_spc.py",
+    "pa_wwa": "state maps/pa_wwa.py",
+    "pa_ndfd_fcst": "state maps/pa_wx_fcst.py",
     # Temporarily disabled — these states have not been updated to the latest
     # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
     # once they've been ported.
@@ -329,6 +681,8 @@ SCRIPT_FILES = {
     "eu_maps": "eu_weather_maps.py",
     "au_maps": "au_weather_maps.py",
     "wpac_maps": "weather_maps_wpac.py",
+    "epac_maps": "epac_weather_maps.py",
+    "cpac_maps": "cpac_weather_maps.py",
     "mideast_maps": "mideast_weather_maps.py",
     "antarctica_maps": "antarctica_weather_maps.py",
     "antarctica_fcst": "antarctica_forecast_maps.py",
@@ -369,6 +723,10 @@ SCRIPT_FILES = {
     "climate_indices": "climate_indices.py",
     "anomaly_maps": "anomaly_maps.py",
     "hydro_maps": "hydro_maps.py",
+    "snow_maps": "snow_maps.py",
+    "gis_export": "gis_export.py",
+    "auto_briefing": "auto_briefing.py",
+    "locator": "locator_map.py",
     "tc_diag": "tc_diagnostics.py",
     "tc_recon": "tc_recon.py",
 }
@@ -392,6 +750,7 @@ class ScriptRunner(QObject):
     sig_clear_log = pyqtSignal()
     sig_preview_reset = pyqtSignal()
     sig_preview_image = pyqtSignal(str)
+    sig_preview_batch = pyqtSignal(list)   # every product path this run saved
     sig_preview_text = pyqtSignal(str)
     sig_anim = pyqtSignal(str, int, int, str, str)   # dir, count, fps, mp4, note
     sig_error_box = pyqtSignal(str)
@@ -429,6 +788,40 @@ class ScriptRunner(QObject):
 
     def _set_bar(self, v):
         self.sig_progress.emit(max(0.0, min(1.0, float(v))))
+
+    def _resolve_products(self, log_text_pure):
+        """Resolve the on-disk product path(s) this run created, in save order.
+
+        A fixed output name is returned as-is. For DYNAMIC_CONUS we harvest EVERY
+        product the script reported saving (each `✅ … .png` line), in order and
+        de-duplicated, so the pop-out preview can cycle through all of them;
+        scripts without ✅ markers fall back to a single best-match path."""
+        name = self.output_image_name
+        if name == "cross_section.png":
+            m = re.findall(r'Cross-section plot saved to: (.*\.png)', log_text_pure)
+            return [m[-1].strip()] if m else [name]
+        if name != "DYNAMIC_CONUS":
+            return [name]
+        products, seen = [], set()
+        for ln in log_text_pure.splitlines():
+            hit = None
+            for pat in (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)'):
+                mm = re.search(pat, ln, re.IGNORECASE)
+                if mm:
+                    hit = mm.group(1).strip()
+                    break
+            if hit and hit not in seen:
+                seen.add(hit)
+                products.append(hit)
+        if products:
+            return products
+        # Older scripts that don't print a ✅ marker: best single match.
+        for pat in (r'✅.*?Saved:\s*(.*?\.png)', r'✅ Generated (.*?\.png)',
+                    r'(?:Saved|Generated|saved to:).*?([^\s]+\.png)'):
+            m = re.findall(pat, log_text_pure, re.IGNORECASE)
+            if m:
+                return [m[-1].strip()]
+        return []
 
     def _execute(self):
         _finstate = {"done": False}
@@ -530,41 +923,21 @@ class ScriptRunner(QObject):
 
                 if self.want_preview and self.output_image_name:
                     time.sleep(0.3)
-                    final_name = self.output_image_name
                     log_text_pure = "\n".join(stdout_lines)
-
-                    if self.output_image_name == "cross_section.png":
-                        try:
-                            matches = re.findall(r'Cross-section plot saved to: (.*\.png)', log_text_pure)
-                            if matches:
-                                final_name = matches[-1].strip()
-                        except Exception:
-                            pass
+                    products = [p for p in self._resolve_products(log_text_pure)
+                                if os.path.exists(p)]
+                    if products:
+                        # One batch per run: the GUI opens a single pop-out window
+                        # listing EVERY product this script saved, so a tropical
+                        # run's cone / spaghetti / shear / closeup can all be paged
+                        # through — not just the last one detected.
+                        self.sig_preview_batch.emit(products)
                     elif self.output_image_name == "DYNAMIC_CONUS":
-                        try:
-                            patterns = [
-                                r'✅.*?Saved:\s*(.*?\.png)',
-                                r'✅ Generated (.*?\.png)',
-                                r'(?:Saved|Generated|saved to:).*?([^\s]+\.png)',
-                            ]
-                            final_name = "DYNAMIC_CONUS"
-                            for pattern in patterns:
-                                matches = re.findall(pattern, log_text_pure, re.IGNORECASE)
-                                if matches:
-                                    final_name = matches[-1].strip()
-                                    break
-                        except Exception as e:
-                            print(f"Preview regex error: {e}")
-                            final_name = "DYNAMIC_CONUS"
-
-                    if os.path.exists(final_name):
-                        self.sig_preview_image.emit(final_name)
+                        self.sig_log.emit("\nNo output image detected in the run log "
+                                          "(the run may have produced no products).\n")
                     else:
-                        if final_name == "DYNAMIC_CONUS":
-                            self.sig_log.emit("\nNo output image detected in the run log "
-                                              "(the run may have produced no products).\n")
-                        else:
-                            self.sig_log.emit(f"\nPreview failed: {final_name} not found.\n")
+                        self.sig_log.emit(
+                            f"\nPreview failed: {self.output_image_name} not found.\n")
 
                 elif self.want_preview and stdout_lines:
                     self.sig_preview_text.emit("\n".join(stdout_lines))
@@ -924,10 +1297,29 @@ class PreviewLabel(QLabel):
         self.setStyleSheet(f"color:{C('text_muted')};")
         self._src = None            # full-res QPixmap for static previews
         self.on_resized = None      # app hook: animation refit scheduling
+        self.on_map_click = None    # app hook: (fx, fy) fractional src coords
 
     def set_source(self, pix):
         self._src = pix
         self._rescale()
+
+    def mousePressEvent(self, ev):
+        """Map a click on the displayed (letter-boxed, aspect-fit) pixmap back to
+        fractional source-image coordinates and hand them to the app hook, so a
+        georeferenced map can be click-inspected. Ignored for animation frames /
+        text previews (no tracked source)."""
+        if self._src is not None and self.on_map_click is not None:
+            sw, sh = self._src.width(), self._src.height()
+            lw, lh = self.width(), self.height()
+            if sw and sh and lw and lh:
+                scale = min(lw / sw, lh / sh)
+                dw, dh = sw * scale, sh * scale
+                ox, oy = (lw - dw) / 2.0, (lh - dh) / 2.0
+                pos = ev.position()
+                x, y = pos.x() - ox, pos.y() - oy
+                if 0 <= x <= dw and 0 <= y <= dh:
+                    self.on_map_click(x / dw, y / dh)
+        super().mousePressEvent(ev)
 
     def clear_source(self, text=""):
         self._src = None
@@ -953,31 +1345,82 @@ class PreviewLabel(QLabel):
 
 
 # ============================================================================
-# NtMicroGuideDialog — the "how do I read this?" popup for the Nighttime
-# Microphysics RGB. Shows the pre-rendered guide pages (built by
+# GuideDialog — the shared "how do I read this?" popup for the satellite RGB
+# products. Shows the pre-rendered guide pages (built by make_rgb_guides.py /
 # make_ntmicro_guide.py into GUIDES/) in a scroll view, with an Open-PDF button
-# for the print/share copy.
+# for the print/share copy. Buttons for every guide live on the Guides tab.
 # ============================================================================
 GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
-NTMICRO_GUIDE_PDF = os.path.join(GUIDES_DIR, "ntmicro_guide.pdf")
-NTMICRO_GUIDE_PAGES = [os.path.join(GUIDES_DIR, f"ntmicro_guide_p{n}.png")
-                       for n in range(1, 5)]
+
+# Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
+# _open_theory). Built with Tectonic from docs/userguide and docs/theory.
+DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+USER_GUIDE_PDF = os.path.join(DOCS_DIR, "userguide", "frostbyte_userguide.pdf")
+THEORY_PDF = os.path.join(DOCS_DIR, "theory", "frostbyte_theory.pdf")
 
 
-class NtMicroGuideDialog(QDialog):
+def _guide_pages(base):
+    """The four pre-rendered PNG pages for a reading guide (in GUIDES/)."""
+    return [os.path.join(GUIDES_DIR, f"{base}_guide_p{n}.png") for n in range(1, 5)]
+
+
+def _guide_pdf(base):
+    """Print/share PDF for a reading guide. Prefer the copy the user keeps in
+    docs/userguide/; fall back to the make_rgb_guides.py build outputs."""
+    candidates = [
+        os.path.join(DOCS_DIR, "userguide", f"{base}_guide.pdf"),
+        os.path.join(GUIDES_DIR, f"{base}_guide.pdf"),
+        os.path.join(GUIDES_DIR, "RGB sat guides", f"{base}_guide.pdf"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0]
+
+
+# Illustrated reading guides shown on the Guides tab, in the product-menu order
+# (matches the RGB codes 201/202/203/205/206/207). Each entry is
+# (base filename, button + window title, one-line tooltip). The `base` drives
+# both the GUIDES/<base>_guide_p*.png pages and docs/userguide/<base>_guide.pdf.
+RGB_GUIDES = [
+    ("daycloudphase", "Day Cloud Phase RGB",
+     "How to read the Day Cloud Phase RGB — cloud-top phase and height at a glance."),
+    ("ntmicro", "Nighttime Microphysics RGB",
+     "How to read the Nighttime Microphysics RGB — fog, low cloud, convection, "
+     "and the gotchas."),
+    ("fire", "Fire RGB (Day Land Cloud Fire)",
+     "How to read the Fire RGB — active-fire hotspots, smoke, and burn scars."),
+    ("sandwich", "Sandwich (Vis + IR)",
+     "How to read the Sandwich product — visible texture blended with the IR "
+     "cold-cloud tint for storm structure."),
+    ("airmass", "Airmass RGB",
+     "How to read the Airmass RGB — jet streaks, dry stratospheric intrusions, "
+     "and potential vorticity."),
+    ("dust", "Dust RGB (SAL — day & night)",
+     "How to read the Dust RGB — the Saharan Air Layer and blowing dust, day and night."),
+    ("dayconvection", "Day Convection RGB",
+     "How to read the Day Convection RGB — updraft strength, glaciation, and "
+     "severe-storm cues."),
+]
+
+
+class GuideDialog(QDialog):
+    """Illustrated reading-guide popup, shared by every RGB product. Non-modal so
+    it can sit next to a live loop; one cached instance per guide."""
     PAGE_W = 1120           # display width of each page image
 
-    def __init__(self, parent=None):
+    def __init__(self, title, pages, pdf_path, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Nighttime Microphysics RGB — how to read it")
+        self._pdf_path = pdf_path
+        self.setWindowTitle(f"{title} — how to read it")
         self.resize(self.PAGE_W + 60, 860)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         head = QHBoxLayout()
-        title = QLabel("Nighttime Microphysics RGB — reading guide")
-        title.setStyleSheet(f"color:{C('cyan')}; font-weight:bold; font-size:14px;")
-        head.addWidget(title)
+        heading = QLabel(f"{title} — reading guide")
+        heading.setStyleSheet(f"color:{C('cyan')}; font-weight:bold; font-size:14px;")
+        head.addWidget(heading)
         head.addStretch(1)
         head.addWidget(_btn("Open PDF", self._open_pdf, width=100, kind="outline"))
         lay.addLayout(head)
@@ -989,7 +1432,7 @@ class NtMicroGuideDialog(QDialog):
         il = QVBoxLayout(inner)
         il.setContentsMargins(6, 6, 6, 6)
         il.setSpacing(10)
-        for p in NTMICRO_GUIDE_PAGES:
+        for p in pages:
             pix = QPixmap(p)
             if pix.isNull():
                 continue
@@ -1005,11 +1448,11 @@ class NtMicroGuideDialog(QDialog):
     def _open_pdf(self):
         try:
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", NTMICRO_GUIDE_PDF])
+                subprocess.run(["open", self._pdf_path])
             elif os.name == "nt":
-                os.startfile(NTMICRO_GUIDE_PDF)  # type: ignore[attr-defined]
+                os.startfile(self._pdf_path)  # type: ignore[attr-defined]
             else:
-                subprocess.run(["xdg-open", NTMICRO_GUIDE_PDF])
+                subprocess.run(["xdg-open", self._pdf_path])
         except Exception:
             pass
 
@@ -1030,6 +1473,35 @@ def _bold(text):
     return lab
 
 
+def _section_header(text, hint=None):
+    """A card/section title with a cyan accent tick and an optional muted
+    plain-English hint line beneath it. Deliberately distinct from the _bold
+    row tags (CONUS / ATL / Skew-T …) so a genuine section title stands apart
+    from the controls under it. Returns a QWidget ready to add to a layout."""
+    w = QWidget()
+    v = QVBoxLayout(w)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(1)
+    top = QHBoxLayout()
+    top.setContentsMargins(0, 0, 0, 0)
+    top.setSpacing(7)
+    tick = QFrame()
+    tick.setObjectName("AccentTick")
+    tick.setFixedSize(3, 15)
+    top.addWidget(tick)
+    lab = QLabel(text)
+    lab.setObjectName("Header")
+    top.addWidget(lab)
+    top.addStretch(1)
+    v.addLayout(top)
+    if hint:
+        h = QLabel(hint)
+        h.setObjectName("SectionHint")
+        h.setWordWrap(True)
+        v.addWidget(h)
+    return w
+
+
 def _combo(values=None, default=None, width=None, editable=False, on_change=None):
     cb = QComboBox()
     cb.setEditable(editable)
@@ -1044,13 +1516,21 @@ def _combo(values=None, default=None, width=None, editable=False, on_change=None
     return cb
 
 
-def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300):
+def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300,
+                    glossary=None):
     """Two-stage product picker: a category combo driving a product combo,
     so long product menus stay short. `groups` is an ordered {category:
     [labels]} dict. Returns (cat_cb, prod_cb, set_groups); call
     set_groups(new_dict) to swap the whole catalog in place (the forecast
     card's region switch). The closed product box stays narrow — the popup
-    list is widened so long labels read in full."""
+    list is widened so long labels read in full.
+
+    `glossary` maps product label -> plain-English sentence; each popup item
+    and the closed box get that sentence as a tooltip so a newcomer can hover
+    a jargon product and learn what it shows. Defaults to the module-wide
+    PLAIN_ENGLISH dict, so none of the ~9 existing call sites need to change;
+    labels absent from the dict simply get no tooltip (same as before)."""
+    gloss = PLAIN_ENGLISH if glossary is None else glossary
     cat = _combo(list(groups), width=group_width)
     prod = _combo(width=item_width)
     prod.view().setMinimumWidth(popup_width)
@@ -1062,11 +1542,18 @@ def _grouped_picker(groups, group_width=96, item_width=190, popup_width=300):
         prod.blockSignals(True)
         prod.clear()
         prod.addItems(items)
+        for i, it in enumerate(items):
+            tip = gloss.get(it, "")
+            if tip:
+                prod.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
         if cur in items:
             prod.setCurrentText(cur)
         prod.blockSignals(False)
+        prod.setToolTip(gloss.get(prod.currentText(), ""))
 
     cat.currentTextChanged.connect(_repop)
+    prod.currentTextChanged.connect(
+        lambda t: prod.setToolTip(gloss.get(t, "")))
 
     def set_groups(new_groups):
         state['groups'] = dict(new_groups)
@@ -1136,9 +1623,546 @@ def _switch(text, width=None):
     return c
 
 
+def _load_pixmap(path):
+    """Load `path` into a QPixmap, falling back to PIL for anything Qt's built-in
+    loader chokes on. Returns a non-null QPixmap, or None if the load failed."""
+    pix = QPixmap(path)
+    if not pix.isNull():
+        return pix
+    try:
+        img = Image.open(path).convert("RGBA")
+        data = img.tobytes("raw", "RGBA")
+        qimg = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
+        return QPixmap.fromImage(qimg)
+    except Exception:
+        return None
+
+
+# ============================================================================
+# ProductPreviewWindow — a standalone, non-modal window showing the products of
+# ONE script run. tropical_atl.py & friends emit many maps per run (cone,
+# spaghetti, shear, closeup…); rather than dropping a single slide onto the
+# Preview tab, each run pops one of these so you can page through EVERY product
+# with ‹ ›, and GIS-export / reveal the one on screen. Clicking a georeferenced
+# map offers point products, exactly like the Preview tab.
+# ============================================================================
+class ProductPreviewWindow(QWidget):
+    _cascade = 0
+
+    def __init__(self, owner, title, paths):
+        super().__init__(owner, Qt.WindowType.Window)
+        self.owner = owner
+        self._paths = list(paths)
+        self._idx = 0
+        self._run_title = title or "Products"
+        self.setObjectName("Surface")
+        self.setStyleSheet(build_stylesheet())     # theme independent of parent
+        self.resize(1100, 780)
+        self.setMinimumSize(560, 460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        # --- nav / action bar ------------------------------------------------
+        bar = QFrame()
+        bar.setObjectName("Inset")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(8, 4, 8, 4)
+        bl.setSpacing(6)
+        self.prev_btn = _btn("‹", self._prev, width=34)
+        self.prev_btn.setToolTip("Previous product")
+        self.counter = QLabel("0 / 0")
+        self.counter.setFixedWidth(66)
+        self.counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_btn = _btn("›", self._next, width=34)
+        self.next_btn.setToolTip("Next product")
+        self.name_lbl = QLabel("")
+        self.name_lbl.setObjectName("Muted")
+        self.gis_btn = _btn("⤓ GIS", self._gis, width=66, kind="outline")
+        self.gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world file "
+                                "(for QGIS / Google Earth)")
+        self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
+        self.folder_btn.setToolTip("Open the folder for this product, with the "
+                                   "file selected")
+        bl.addWidget(self.prev_btn)
+        bl.addWidget(self.counter)
+        bl.addWidget(self.next_btn)
+        bl.addSpacing(8)
+        bl.addWidget(self.name_lbl, 1)
+        bl.addWidget(self.gis_btn)
+        bl.addWidget(self.folder_btn)
+        root.addWidget(bar)
+
+        # --- image -----------------------------------------------------------
+        self.label = PreviewLabel("")
+        self.label.on_map_click = self._on_map_click
+        root.addWidget(self.label, 1)
+
+        # Cascade successive windows so a multi-basin run doesn't stack exactly.
+        off = (ProductPreviewWindow._cascade % 6) * 30
+        ProductPreviewWindow._cascade += 1
+        try:
+            g = owner.geometry()
+            self.move(g.x() + 60 + off, g.y() + 60 + off)
+        except Exception:
+            pass
+
+        self._render()
+
+    # -- paging --------------------------------------------------------------
+    def _prev(self):
+        if self._idx > 0:
+            self._idx -= 1
+            self._render()
+
+    def _next(self):
+        if self._idx < len(self._paths) - 1:
+            self._idx += 1
+            self._render()
+
+    def _current(self):
+        if 0 <= self._idx < len(self._paths):
+            return self._paths[self._idx]
+        return None
+
+    def _render(self):
+        n = len(self._paths)
+        path = self._current()
+        self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
+        self.prev_btn.setEnabled(self._idx > 0)
+        self.next_btn.setEnabled(self._idx < n - 1)
+        if not path:
+            self.label.clear_source("No product on screen.")
+            self.name_lbl.setText("")
+            self.gis_btn.setEnabled(False)
+            self.folder_btn.setEnabled(False)
+            self.setWindowTitle(f"FrostByte — {self._run_title}")
+            return
+        self.name_lbl.setText(os.path.basename(path))
+        pix = _load_pixmap(path)
+        if pix is None:
+            self.label.clear_source(f"Preview failed: {path}")
+        else:
+            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.label.set_source(pix)
+        clickable = os.path.exists(path + ".geo.json")
+        self.label.setCursor(Qt.CursorShape.PointingHandCursor if clickable
+                             else Qt.CursorShape.ArrowCursor)
+        self.label.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+        self.gis_btn.setEnabled(clickable)
+        self.folder_btn.setEnabled(os.path.exists(path))
+        self.setWindowTitle(
+            f"FrostByte — {self._run_title}  ·  {os.path.basename(path)} "
+            f"({self._idx + 1}/{n})")
+
+    # -- actions -------------------------------------------------------------
+    def _gis(self):
+        self.owner._run_gis_export(self._current())
+
+    def _folder(self):
+        path = self._current()
+        if path and os.path.exists(path):
+            self.owner._reveal_in_file_browser(path)
+
+    def _on_map_click(self, fx, fy):
+        ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
+        if ll is not None:
+            self.owner._show_point_inspect_menu(*ll)
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
+            self._prev()
+        elif k in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
+            self._next()
+        elif k == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(ev)
+
+    def closeEvent(self, ev):
+        self.owner._forget_popup(self)
+        super().closeEvent(ev)
+
+
 # ============================================================================
 # Main window
 # ============================================================================
+class AddWatchDialog(QDialog):
+    """Save a location watch at a clicked lat/lon: name + up to 3 threshold
+    rules + a forecast window. Rules fire desktop notifications when the cron
+    checker (watch_locations.sh) sees them cross."""
+    OPS = [">", "<", ">=", "<="]
+
+    def __init__(self, lat, lon, parent=None):
+        super().__init__(parent)
+        self.lat, self.lon = lat, lon
+        self.setWindowTitle("Add location watch")
+        self.resize(560, 360)
+        import location_watch as lw
+        self._lw = lw
+        g = QGridLayout(self)
+        hemi = (f"{abs(lat):.3f}°{'N' if lat >= 0 else 'S'}, "
+                f"{abs(lon):.3f}°{'E' if lon >= 0 else 'W'}")
+        row = 0
+        title = QLabel(f"Watch a point forecast at  {hemi}")
+        title.setStyleSheet(f"color:{C('cyan')}; font-weight:bold;")
+        g.addWidget(title, row, 0, 1, 4); row += 1
+        g.addWidget(QLabel("Name"), row, 0)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("e.g. Home, Cabin, Airport")
+        g.addWidget(self.name_edit, row, 1, 1, 3); row += 1
+        g.addWidget(QLabel("Forecast window (hours)"), row, 0)
+        self.hours_edit = QLineEdit("48")
+        self.hours_edit.setFixedWidth(70)
+        g.addWidget(self.hours_edit, row, 1); row += 1
+        g.addWidget(QLabel("Notify me when…"), row, 0, 1, 4); row += 1
+
+        var_items = ["— (unused)"] + [f"{lab}" for (lab, _u, _f) in lw.VARS.values()]
+        self._var_keys = [None] + list(lw.VARS.keys())
+        self._units = [""] + [u for (_l, u, _f) in lw.VARS.values()]
+        self.rule_rows = []
+        for _ in range(3):
+            var_cb = _combo(var_items, width=150)
+            op_cb = _combo(self.OPS, width=60)
+            val_edit = QLineEdit(); val_edit.setFixedWidth(80)
+            unit_lbl = QLabel("")
+            var_cb.currentIndexChanged.connect(
+                lambda idx, u=unit_lbl: u.setText(self._units[idx] if 0 <= idx < len(self._units) else ""))
+            g.addWidget(var_cb, row, 0); g.addWidget(op_cb, row, 1)
+            g.addWidget(val_edit, row, 2); g.addWidget(unit_lbl, row, 3)
+            self.rule_rows.append((var_cb, op_cb, val_edit)); row += 1
+
+        btns = QHBoxLayout()
+        btns.addWidget(_btn("Manage existing…", self._manage, width=130, kind="outline"))
+        btns.addStretch(1)
+        btns.addWidget(_btn("Cancel", self.reject, width=80, kind="outline"))
+        btns.addWidget(_btn("Save watch", self._save, width=110))
+        g.addLayout(btns, row, 0, 1, 4)
+
+    def _save(self):
+        name = self.name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Add watch", "Please give the watch a name.")
+            return
+        try:
+            hours = max(1, min(156, int(self.hours_edit.text().strip() or "48")))
+        except ValueError:
+            QMessageBox.warning(self, "Add watch", "Hours must be a whole number.")
+            return
+        rules = []
+        for var_cb, op_cb, val_edit in self.rule_rows:
+            idx = var_cb.currentIndex()
+            key = self._var_keys[idx] if 0 <= idx < len(self._var_keys) else None
+            if not key:
+                continue
+            txt = val_edit.text().strip()
+            if not txt:
+                continue
+            try:
+                rules.append((key, op_cb.currentText(), float(txt)))
+            except ValueError:
+                QMessageBox.warning(self, "Add watch",
+                                    f"'{txt}' isn't a number for {var_cb.currentText()}.")
+                return
+        if not rules:
+            QMessageBox.warning(self, "Add watch", "Add at least one threshold rule.")
+            return
+        w = self._lw.add_watch(name, self.lat, self.lon, rules, hours)
+        QMessageBox.information(
+            self, "Watch saved",
+            f"Watching '{w['name']}' at {w['lat']:.3f}, {w['lon']:.3f} with "
+            f"{len(w['rules'])} rule(s).\n\nEnable hourly checks under "
+            f"“Manage existing…” to get desktop alerts.")
+        self.accept()
+
+    def _manage(self):
+        ManageWatchesDialog(self).exec()
+
+
+class ManageWatchesDialog(QDialog):
+    """List / remove saved watches, run a check now, and enable or disable the
+    hourly cron that fires notifications."""
+    CRON_MARK = "watch_locations.sh"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Location watches")
+        self.resize(640, 440)
+        import location_watch as lw
+        self._lw = lw
+        self._script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "watch_locations.sh")
+        v = QVBoxLayout(self)
+        self._list_area = QScrollArea(); self._list_area.setWidgetResizable(True)
+        self._list_area.setObjectName("Inset")
+        v.addWidget(self._list_area, 1)
+        self._cron_lbl = QLabel("")
+        self._cron_lbl.setObjectName("Muted")
+        v.addWidget(self._cron_lbl)
+        row = QHBoxLayout()
+        row.addWidget(_btn("Check now", self._check_now, width=100, kind="outline"))
+        row.addStretch(1)
+        self._cron_btn = _btn("Enable hourly alerts", self._toggle_cron, width=170)
+        row.addWidget(self._cron_btn)
+        row.addWidget(_btn("Close", self.accept, width=80, kind="outline"))
+        v.addLayout(row)
+        self._refresh()
+
+    def _refresh(self):
+        inner = QWidget(); il = QVBoxLayout(inner)
+        il.setContentsMargins(6, 6, 6, 6); il.setSpacing(6)
+        il.setAlignment(Qt.AlignmentFlag.AlignTop)
+        watches = self._lw.list_watches()
+        if not watches:
+            il.addWidget(QLabel("No watches yet — click a map and choose "
+                                "“Watch this location…”."))
+        for w in watches:
+            roww = QFrame(); roww.setObjectName("Inset")
+            hl = QHBoxLayout(roww); hl.setContentsMargins(8, 4, 8, 4)
+            rules = ", ".join(self._lw._rule_label(r) for r in w["rules"])
+            lbl = QLabel(f"<b>{w['name']}</b>  ({w['lat']:.2f}, {w['lon']:.2f}, "
+                         f"{w['hours']} h)<br><span style='color:#8a94a6'>{rules}</span>")
+            hl.addWidget(lbl, 1)
+            hl.addWidget(_btn("Remove", lambda _=False, wid=w["id"]: self._remove(wid),
+                              width=80, kind="outline"))
+            il.addWidget(roww)
+        self._list_area.setWidget(inner)
+        self._update_cron_state()
+
+    def _remove(self, wid):
+        self._lw.remove_watch(wid)
+        self._refresh()
+
+    def _check_now(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(self._script),
+                                              "location_watch.py"), "check"],
+                capture_output=True, text=True, timeout=120)
+            out = (res.stdout or "").strip() or "(no watches)"
+        except Exception as e:                       # noqa: BLE001
+            out = f"check failed: {e}"
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Watch check", out)
+
+    # --- cron install/remove (user-initiated persistent config) ---
+    def _cron_installed(self):
+        try:
+            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+            return self.CRON_MARK in (cur.stdout or "")
+        except Exception:                            # noqa: BLE001
+            return False
+
+    def _update_cron_state(self):
+        on = self._cron_installed()
+        self._cron_btn.setText("Disable hourly alerts" if on else "Enable hourly alerts")
+        self._cron_lbl.setText(
+            "Hourly background checks are ON — desktop alerts will fire when a "
+            "rule crosses." if on else
+            "Background checks are OFF. Enable to get desktop alerts hourly "
+            "(installs a cron job running watch_locations.sh).")
+
+    def _toggle_cron(self):
+        on = self._cron_installed()
+        line = f"0 * * * * {self._script}"
+        if on:
+            if QMessageBox.question(self, "Disable alerts",
+                                    "Remove the hourly watch cron job?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+                kept = [ln for ln in (cur.stdout or "").splitlines()
+                        if self.CRON_MARK not in ln]
+                subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True)
+            except Exception as e:                   # noqa: BLE001
+                QMessageBox.warning(self, "Cron", f"Could not update crontab:\n{e}")
+        else:
+            if QMessageBox.question(
+                    self, "Enable alerts",
+                    f"Install this hourly cron job?\n\n{line}") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+                existing = (cur.stdout or "") if cur.returncode == 0 else ""
+                new = existing.rstrip("\n") + ("\n" if existing.strip() else "") + line + "\n"
+                subprocess.run(["crontab", "-"], input=new, text=True)
+            except Exception as e:                   # noqa: BLE001
+                QMessageBox.warning(self, "Cron", f"Could not update crontab:\n{e}")
+        self._update_cron_state()
+
+
+class CommandPalette(QDialog):
+    """Ctrl+K global product search.
+
+    A frameless search field over a results list. Typing fuzzy-scores every
+    entry in the app's product index (label + plain-English gloss + everyday
+    synonyms); the empty state shows Recents then a curated Common set. Enter
+    reveals-and-arms the product in its tab (navigates + sets the pickers +
+    flashes it); Ctrl+Enter runs it immediately. The palette itself never runs
+    scripts — it calls back into the owner's `on_choose(entry, launch)`.
+    """
+
+    FLOOR = 12.0            # minimum fuzzy score to show a typed match
+
+    def __init__(self, parent, index, on_choose):
+        super().__init__(parent)
+        self._index = index
+        self._on_choose = on_choose
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.Dialog)
+        self.setModal(True)
+        self.setObjectName("PaletteRoot")
+        self.setMinimumWidth(560)
+
+        root = QFrame(self)
+        root.setObjectName("Card")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(root)
+        v = QVBoxLayout(root)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+
+        self.search = QLineEdit()
+        self.search.setObjectName("PaletteSearch")
+        self.search.setPlaceholderText(
+            "Search maps: try flooding, tornado, muggy, aurora, ham radio…")
+        self.search.setClearButtonEnabled(True)
+        v.addWidget(self.search)
+
+        self.results = QListWidget()
+        self.results.setObjectName("Palette")
+        self.results.setUniformItemSizes(False)
+        self.results.setMinimumHeight(360)
+        v.addWidget(self.results)
+
+        hint = QLabel("Enter — open & set up   •   Ctrl+Enter — run now   •   Esc — close")
+        hint.setObjectName("Faint")
+        v.addWidget(hint)
+
+        self.search.textChanged.connect(self._refilter)
+        self.results.itemActivated.connect(lambda _it: self._choose(False))
+        # Keep typing focus in the search box; route arrows/enter to the list.
+        self.search.installEventFilter(self)
+
+    # -- population --------------------------------------------------------
+    def open_fresh(self):
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._refilter("")
+        self.search.setFocus()
+
+    def _add_header(self, text):
+        it = QListWidgetItem(text)
+        it.setFlags(Qt.ItemFlag.NoItemFlags)      # non-selectable caption
+        f = it.font(); f.setBold(True); f.setPointSizeF(f.pointSizeF() - 0.5)
+        it.setFont(f)
+        it.setForeground(QColor(C("text_faint")))
+        self.results.addItem(it)
+
+    def _add_entry(self, entry):
+        it = QListWidgetItem()
+        it.setData(Qt.ItemDataRole.UserRole, entry)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(1)
+        title = QLabel(entry["title"])
+        title.setStyleSheet(f"color:{C('text')}; font-weight:bold;")
+        sub_txt = entry.get("plain") or entry.get("sub", "")
+        sub = QLabel(f"{entry['sub']}  —  {sub_txt}" if sub_txt else entry["sub"])
+        sub.setStyleSheet(f"color:{C('text_faint')}; font-size:10px;")
+        sub.setWordWrap(False)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+        it.setSizeHint(w.sizeHint())
+        self.results.addItem(it)
+        self.results.setItemWidget(it, w)
+
+    def _first_selectable(self):
+        for i in range(self.results.count()):
+            it = self.results.item(i)
+            if it.flags() & Qt.ItemFlag.ItemIsSelectable:
+                return i
+        return -1
+
+    def _refilter(self, text=""):
+        self.results.clear()
+        q = (text or "").strip()
+        if not q:
+            by_title = {e["title"]: e for e in self._index}
+            recents = [by_title[t] for t in getattr(self.parent(), "_recent_products", [])
+                       if t in by_title]
+            if recents:
+                self._add_header("RECENT")
+                for e in recents[:6]:
+                    self._add_entry(e)
+            self._add_header("COMMON")
+            seen = {e["title"] for e in recents[:6]}
+            for t in COMMON_PRODUCTS:
+                if t in by_title and t not in seen:
+                    self._add_entry(by_title[t])
+        else:
+            scored = [(_fuzzy_score(q, e), e) for e in self._index]
+            scored = [(s, e) for s, e in scored if s >= self.FLOOR]
+            scored.sort(key=lambda se: se[0], reverse=True)
+            if not scored:
+                self._add_header("No matches — try a simpler word (rain, storm, snow, sun)")
+            for _s, e in scored[:30]:
+                self._add_entry(e)
+        idx = self._first_selectable()
+        if idx >= 0:
+            self.results.setCurrentRow(idx)
+
+    # -- interaction -------------------------------------------------------
+    def _move(self, step):
+        n = self.results.count()
+        if not n:
+            return
+        row = self.results.currentRow()
+        for _ in range(n):
+            row = (row + step) % n
+            it = self.results.item(row)
+            if it.flags() & Qt.ItemFlag.ItemIsSelectable:
+                self.results.setCurrentRow(row)
+                return
+
+    def _choose(self, launch):
+        it = self.results.currentItem()
+        if it is None or not (it.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
+        entry = it.data(Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+        self.accept()
+        # Defer so the dialog is fully closed before we drive the main window.
+        QTimer.singleShot(0, lambda: self._on_choose(entry, launch))
+
+    def eventFilter(self, obj, ev):
+        if obj is self.search and ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+                self._move(1 if key == Qt.Key.Key_Down else -1)
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                launch = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                self._choose(launch)
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.reject()
+                return True
+        return super().eventFilter(obj, ev)
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -1158,6 +2182,9 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_key = ""
         self.eumetsat_secret = ""
         self.eumetsat_regions = set()
+        # Anthropic bring-your-own-key (optional) for AI weather briefings.
+        self.anthropic_key = ""
+        self.briefing_model = "claude-opus-4-8"
         self._load_settings()
 
         central = QWidget()
@@ -1165,6 +2192,16 @@ class WeatherLauncherApp(QMainWindow):
         outer = QVBoxLayout(central)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(6)
+
+        # Global product search bar — a click (or Ctrl+K) opens the command
+        # palette that searches every map/plot by plain-English keyword. Sits
+        # above the tabs so it's the first thing a newcomer sees; styled to
+        # read as a search field rather than a button (#SearchBar QSS).
+        self._search_bar = QPushButton("\U0001F50D   Search maps, storms, radar…        Ctrl+K")
+        self._search_bar.setObjectName("SearchBar")
+        self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._search_bar.clicked.connect(self._open_palette)
+        outer.addWidget(self._search_bar)
 
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
@@ -1183,7 +2220,7 @@ class WeatherLauncherApp(QMainWindow):
         # measures the live pane and it wants to fill every pixel.
         self._tab_pages = {}
         for name in ("State Maps", "Regional Maps", "Specialty Plots",
-                     "Preview", "Utilities", "Settings"):
+                     "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
@@ -1206,7 +2243,7 @@ class WeatherLauncherApp(QMainWindow):
         self._anim_box = QSize(0, 0)
         self._anim_idx = 0
         self._anim_playing = False
-        self._anim_fps = 10
+        self._anim_fps = 5
         self._anim_mp4 = ""
         self._anim_mp4_note = ""
         self._anim_dir = ""
@@ -1219,6 +2256,12 @@ class WeatherLauncherApp(QMainWindow):
         self._results = []          # list of result descriptors (dicts)
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
+
+        # Static image products pop out into their own per-run window(s) rather
+        # than the tab deck. Keep live refs so they aren't GC'd, plus the last
+        # batch so "⧉ Products" can reopen it after it's been closed.
+        self._product_popups = []
+        self._last_product_batch = None    # (title, [paths])
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._anim_advance)
@@ -1248,7 +2291,23 @@ class WeatherLauncherApp(QMainWindow):
                                    width=170, kind="outline"))
         jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
                                    width=120, kind="outline"))
+        # Bundled documentation — always one click away on every tab.
+        jobs_header.addWidget(_btn("📕 User Guide", self._open_user_guide,
+                                   width=120, kind="outline"))
+        jobs_header.addWidget(_btn("📐 Theory & Math", self._open_theory,
+                                   width=140, kind="outline"))
         outer.addLayout(jobs_header)
+
+        # Always-on plain-English helper strip: shows what the currently
+        # selected analysis/forecast product actually maps to, in one sentence,
+        # so the jargon label above it stops being a mystery. Wired to the
+        # *_map_type combos after the tabs are built (see _install_product_helper).
+        self._pe_helper = QLabel(
+            "Tip: press Ctrl+K (or click the search bar up top) to find any "
+            "map by plain-English name — try “hurricane”, “rain”, or “aurora”.")
+        self._pe_helper.setObjectName("HelperStrip")
+        self._pe_helper.setWordWrap(True)
+        outer.addWidget(self._pe_helper)
 
         self._jobs_scroll = QScrollArea()
         self._jobs_scroll.setWidgetResizable(True)
@@ -1272,12 +2331,23 @@ class WeatherLauncherApp(QMainWindow):
         self._set_jobs_collapsed(self._jobs_collapsed, save=False)
 
         self.setStyleSheet(build_stylesheet())
+        self._init_tab_text_colors()
 
         self.setup_state_maps_tab()
         self.setup_regional_maps_tab()
         self.setup_specialty_plots_tab()
         self.setup_utilities_tab()
+        self.setup_guides_tab()
         self.setup_settings_tab()
+
+        # --- Navigation modernization wiring (all widgets now exist) ---------
+        self._palette = None            # lazily built CommandPalette
+        self._product_index = self._build_product_index()
+        self._install_product_helper()
+        self._apply_tab_icons()
+        # Ctrl+K opens the global product search from anywhere in the window.
+        self._palette_sc = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._palette_sc.activated.connect(self._open_palette)
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -1302,6 +2372,23 @@ class WeatherLauncherApp(QMainWindow):
         dbl = QHBoxLayout(deck_bar)
         dbl.setContentsMargins(6, 3, 6, 3)
         dbl.setSpacing(6)
+        # Always-available clickable basemap: drops a locator into the deck so
+        # you can pick a point (briefing / meteogram / plume / gauge / watch)
+        # WITHOUT having to render a product first just to get a map to click.
+        self.deck_locator_btn = _btn("📍 Pick a point ▾", self._pick_locator_region,
+                                     width=146, kind="outline")
+        self.deck_locator_btn.setToolTip(
+            "Open a clickable basemap (CONUS or World), then click anywhere on it "
+            "to run a point product there (weather briefing, meteogram, GEFS "
+            "plume, river gauge, or watch a location) — no need to make a product "
+            "first")
+        # Rendered products open in their own pop-out window; this reopens the
+        # most recent run's window after it's been closed.
+        self.deck_popout_btn = _btn("⧉ Products", self._reopen_last_products,
+                                    width=104, kind="outline")
+        self.deck_popout_btn.setToolTip("Reopen the most recent run's products in "
+                                        "their own pop-out window")
+        self.deck_popout_btn.setEnabled(False)
         self.deck_prev_btn = _btn("‹", self._result_prev, width=34)
         self.deck_prev_btn.setToolTip("Previous result (older)")
         self.deck_counter = QLabel("0 / 0")
@@ -1311,24 +2398,47 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_next_btn.setToolTip("Next result (newer)")
         self.deck_title = QLabel("")
         self.deck_title.setStyleSheet(f"color:{C('text_muted')};")
+        self.deck_gis_btn = _btn("⤓ GIS", self.on_export_gis, width=66,
+                                 kind="outline")
+        self.deck_gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world "
+                                     "file (for QGIS / Google Earth)")
+        self.deck_gis_btn.setEnabled(False)
+        # Opens the file browser at the exact per-product/date subfolder holding
+        # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
+        # itself where the OS supports it — no more hunting from the root.
+        self.deck_folder_btn = _btn("📁 Folder", self._open_current_result_folder,
+                                    width=84, kind="outline")
+        self.deck_folder_btn.setToolTip("Open the folder for this result — the "
+                                        "specific product/date subfolder, with "
+                                        "the file selected")
+        self.deck_folder_btn.setEnabled(False)
         self.deck_close_btn = _btn("✕ this", self._result_remove_current,
                                    width=66, kind="outline")
         self.deck_close_btn.setToolTip("Remove the slide currently on screen")
         self.deck_clear_btn = _btn("Clear all", self._result_clear,
                                    width=80, kind="outline")
         self.deck_clear_btn.setToolTip("Drop every result slide")
+        dbl.addWidget(self.deck_locator_btn)
+        dbl.addWidget(self.deck_popout_btn)
+        dbl.addSpacing(10)
         dbl.addWidget(self.deck_prev_btn)
         dbl.addWidget(self.deck_counter)
         dbl.addWidget(self.deck_next_btn)
         dbl.addSpacing(8)
         dbl.addWidget(self.deck_title, 1)
+        dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
         dbl.addWidget(self.deck_clear_btn)
         self._deck_bar = deck_bar
         fl.addWidget(deck_bar)
 
-        self.preview_label = PreviewLabel("Map preview will appear here")
+        self.preview_label = PreviewLabel(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
         self.preview_label.on_resized = self._anim_schedule_refit
+        self.preview_label.on_map_click = self._on_preview_map_click
         fl.addWidget(self.preview_label, 1)
 
         # Animation control bar (hidden until a loop loads).
@@ -1351,11 +2461,11 @@ class WeatherLauncherApp(QMainWindow):
         acl.addWidget(QLabel("Speed"))
         self.fps_slider = QSlider(Qt.Orientation.Horizontal)
         self.fps_slider.setRange(1, 30)
-        self.fps_slider.setValue(10)
+        self.fps_slider.setValue(5)
         self.fps_slider.setFixedWidth(92)
         self.fps_slider.valueChanged.connect(self._anim_set_fps)
         acl.addWidget(self.fps_slider)
-        self.fps_label = QLabel("10 fps")
+        self.fps_label = QLabel("5 fps")
         self.fps_label.setFixedWidth(52)
         acl.addWidget(self.fps_label)
         self.mp4_btn = _btn("Open MP4", self._anim_open_mp4, width=90, kind="outline")
@@ -1363,49 +2473,31 @@ class WeatherLauncherApp(QMainWindow):
         fl.addWidget(self.anim_controls)
         self.anim_controls.setVisible(False)
 
-        # Floating product-guide button, pinned to the frame's top-right corner
-        # (repositioned in eventFilter whenever the frame resizes).
-        self._ntm_guide_btn = _btn("🌙 NT-Micro guide", self._show_ntmicro_guide,
-                                   width=150, kind="outline")
-        self._ntm_guide_btn.setParent(frame)
-        self._ntm_guide_btn.adjustSize()   # no layout manages it (floating child)
-        self._ntm_guide_btn.setToolTip(
-            "How to read the Nighttime Microphysics RGB — colors, convection, "
-            "fog, and the gotchas (opens the illustrated guide).")
-        self._ntm_guide_dlg = None
-        frame.installEventFilter(self)
-
+        # (The product reading guides used to float here on the preview frame;
+        # they now have their own buttons on the Guides tab — see setup_guides_tab.)
         lay.addWidget(frame, 1)
         self._update_deck_nav()
 
-    def eventFilter(self, obj, ev):
-        # Keep the floating guide button pinned to the preview frame's corner.
-        if (obj is getattr(self, "preview_area", None)
-                and ev.type() == QEvent.Type.Resize):
-            btn = self._ntm_guide_btn
-            # Pin just under the deck nav bar so the two don't overlap.
-            by = 10
-            db = getattr(self, "_deck_bar", None)
-            if db is not None and db.height() > 0:
-                by = db.geometry().bottom() + 6
-            btn.move(obj.width() - btn.width() - 14, by)
-            btn.raise_()
-        return super().eventFilter(obj, ev)
-
-    def _show_ntmicro_guide(self):
-        """Pop the illustrated NT-Micro reading guide (built by
-        make_ntmicro_guide.py). Non-modal so it can sit next to the loop."""
-        if not any(os.path.exists(p) for p in NTMICRO_GUIDE_PAGES):
+    def _show_guide(self, base, title):
+        """Pop an illustrated RGB reading guide (pages built by make_rgb_guides.py /
+        make_ntmicro_guide.py into GUIDES/). Non-modal so it can sit next to a live
+        loop; one cached dialog per guide."""
+        pages = _guide_pages(base)
+        if not any(os.path.exists(p) for p in pages):
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
-                       "    python make_ntmicro_guide.py\n\n"
+                       "    python make_rgb_guides.py\n\n"
                        f"They land in {GUIDES_DIR}.")
             return
-        if self._ntm_guide_dlg is None:
-            self._ntm_guide_dlg = NtMicroGuideDialog(self)
-        self._ntm_guide_dlg.show()
-        self._ntm_guide_dlg.raise_()
-        self._ntm_guide_dlg.activateWindow()
+        dlgs = getattr(self, "_guide_dlgs", None)
+        if dlgs is None:
+            dlgs = self._guide_dlgs = {}
+        dlg = dlgs.get(base)
+        if dlg is None:
+            dlg = dlgs[base] = GuideDialog(title, pages, _guide_pdf(base), self)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _preview_avail(self):
         """Usable (w, h) inside the preview frame; falls back to the window size
@@ -1451,7 +2543,10 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._anim_reset()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.clear_source("Map preview will appear here")
+        self.preview_label.clear_source(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
         self._update_deck_nav()
 
     # -- result deck: one slide per finished job, arrow-navigable ------------
@@ -1499,7 +2594,10 @@ class WeatherLauncherApp(QMainWindow):
         if not (0 <= self._result_idx < len(self._results)):
             self._anim_reset()
             self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_label.clear_source("Map preview will appear here")
+            self.preview_label.clear_source(("Map preview will appear here.\n\n"
+                            "Runs that make several products (e.g. a hurricane stack) "
+                            "open in their own pop-out window;\n"
+                            "⧉ Products reopens the last one."))
             self._update_deck_nav()
             return
         desc = self._results[self._result_idx]
@@ -1518,19 +2616,213 @@ class WeatherLauncherApp(QMainWindow):
 
     def _render_image(self, desc):
         path = desc.get("path", "")
-        pix = QPixmap(path)
-        if pix.isNull():
-            try:
-                img = Image.open(path).convert("RGBA")
-                from PyQt6.QtGui import QImage
-                data = img.tobytes("raw", "RGBA")
-                qimg = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
-                pix = QPixmap.fromImage(qimg)
-            except Exception:
-                self.preview_label.clear_source(f"Preview failed: {path}")
-                return
+        pix = _load_pixmap(path)
+        if pix is None:
+            self.preview_label.clear_source(f"Preview failed: {path}")
+            return
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.set_source(pix)
+        # Enable click-to-inspect + GIS export when this map carries a
+        # georeference sidecar.
+        self._preview_geo_path = path
+        clickable = bool(path) and os.path.exists(path + ".geo.json")
+        self.preview_label.setCursor(
+            Qt.CursorShape.PointingHandCursor if clickable
+            else Qt.CursorShape.ArrowCursor)
+        self.preview_label.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+        if hasattr(self, "deck_gis_btn"):
+            self.deck_gis_btn.setEnabled(clickable)
+
+    def _on_preview_map_click(self, fx, fy):
+        """A click on the preview at fractional source coords (fx, fy). If the
+        shown map has a georeference sidecar and the click landed inside the map
+        axes (not the margins/colorbar), convert to lat/lon and offer point
+        products there."""
+        ll = self._latlon_from_sidecar(getattr(self, "_preview_geo_path", None),
+                                       fx, fy)
+        if ll is not None:
+            self._show_point_inspect_menu(*ll)
+
+    def _latlon_from_sidecar(self, path, fx, fy):
+        """Map a fractional (fx, fy) click on a product PNG to (lat, lon) via its
+        `<png>.geo.json` sidecar. Returns None when there's no sidecar or the
+        click fell outside the map axes. Shared by the Preview tab and the
+        pop-out product windows."""
+        if not path:
+            return None
+        side = path + ".geo.json"
+        if not os.path.exists(side):
+            return None
+        try:
+            with open(side) as f:
+                meta = json.load(f)
+            W, H = meta["image_w"], meta["image_h"]
+            l, t, r, b = meta["axes_px"]
+            px, py = fx * W, fy * H
+            if not (l <= px <= r and t <= py <= b):
+                return None                             # clicked outside the map
+            west, east, south, north = meta["extent"]
+            lon = west + (px - l) / (r - l) * (east - west)
+            lat = north - (py - t) / (b - t) * (north - south)
+            lon = ((lon + 180.0) % 360.0) - 180.0       # fold to -180..180
+        except Exception:
+            return None
+        return (lat, lon)
+
+    def on_export_gis(self):
+        """Export the map currently on the Preview tab to GeoTIFF + KMZ + world
+        file (into a 'gis' folder beside the source PNG)."""
+        self._run_gis_export(getattr(self, "_preview_geo_path", None))
+
+    def _run_gis_export(self, path):
+        """Export `path` (a product PNG carrying a `.geo.json` sidecar) to
+        GeoTIFF + KMZ + world file in a sibling 'gis' folder. Shared by the
+        Preview tab's GIS button and the pop-out product windows."""
+        if not path or not os.path.exists(path + ".geo.json"):
+            self._error("This map isn't georeferenced — GIS export is only "
+                        "available for maps that carry a location sidecar.")
+            return
+        script = SCRIPT_FILES.get("gis_export")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        outdir = os.path.join(os.path.dirname(path) or ".", "gis")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            import subprocess
+            res = subprocess.run([sys.executable, script, path, "--outdir", outdir],
+                                 capture_output=True, text=True, timeout=180)
+        except Exception as e:                                # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._error(f"GIS export failed to run: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        if res.returncode == 0:
+            saved = [ln for ln in res.stdout.splitlines() if ln.startswith("✅")]
+            self._info("GIS export complete",
+                       "\n".join(saved) + f"\n\nFolder:\n{outdir}")
+        else:
+            self._error("GIS export failed:\n"
+                        + (res.stderr or res.stdout or "unknown error")[-600:])
+
+    def _show_point_inspect_menu(self, lat, lon):
+        """Context menu of point products at a clicked lat/lon (both the plume
+        and the forecast meteogram take a lat/lon location string)."""
+        loc = f"{lat:.3f}/{lon:.3f}"
+        hemi = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}, "
+                f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+        m = QMenu(self)
+        head = m.addAction(f"\U0001F4CD {hemi}")
+        head.setEnabled(False)
+        m.addSeparator()
+        a_plume = m.addAction("\U0001F4C8  GEFS ensemble plume here")
+        a_meteo = m.addAction("\U0001F321  Forecast meteogram here")
+        a_gauge = m.addAction("\U0001F30A  River gauge here")
+        a_brief = m.addAction("\U0001F4CB  Weather briefing here")
+        m.addSeparator()
+        a_watch = m.addAction("\U0001F514  Watch this location…")
+        a_copy = m.addAction("\U0001F4CD  Copy lat, lon")
+        chosen = m.exec(QCursor.pos())
+        if chosen is None:
+            return
+        if chosen == a_plume:
+            self._spawn_job([sys.executable, SCRIPT_FILES["gefs_plume"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_meteo:
+            self._spawn_job([sys.executable, SCRIPT_FILES["fcst_meteogram"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_gauge:
+            self._spawn_job([sys.executable, SCRIPT_FILES["hydro_maps"], "gauge",
+                             "--lat", f"{lat:.4f}", "--lon", f"{lon:.4f}"],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_brief:
+            self._spawn_job([sys.executable, SCRIPT_FILES["auto_briefing"], loc],
+                            "DYNAMIC_CONUS")
+        elif chosen == a_watch:
+            AddWatchDialog(lat, lon, self).exec()
+        elif chosen == a_copy:
+            QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
+
+    def _pick_locator_region(self):
+        """Dropdown for the 'Pick a point' button: CONUS, World, or an SPC
+        mesoscale sector (the same 11 zoom boxes SPC uses, with county detail).
+        Briefing and river-gauge are US-only (NWS); meteogram and GEFS plume are
+        global, so World is there for picking points overseas."""
+        m = QMenu(self)
+        a_conus = m.addAction("\U0001F1FA\U0001F1F8  CONUS — U.S. (all point products)")
+        a_world = m.addAction("\U0001F30D  World — global (meteogram · GEFS plume)")
+        m.addSeparator()
+        sub = m.addMenu("\U0001F50D  SPC sector (zoom + counties)")
+        sub_st = m.addMenu("\U0001F5FA  US state / territory (zoom + counties)")
+        region_actions = {}
+        try:
+            import locator_map
+            for key, name, _ext in locator_map.SPC_SECTORS:
+                region_actions[sub.addAction(name)] = key
+            for key, name, _ext in sorted(locator_map.US_STATES, key=lambda t: t[1]):
+                region_actions[sub_st.addAction(name)] = "st_" + key
+        except Exception:                                     # noqa: BLE001
+            sub.setEnabled(False)
+            sub_st.setEnabled(False)
+        chosen = m.exec(QCursor.pos())
+        if chosen is None:
+            return
+        if chosen == a_conus:
+            self._show_locator_map("conus")
+        elif chosen == a_world:
+            self._show_locator_map("world")
+        elif chosen in region_actions:
+            self._show_locator_map(region_actions[chosen])
+
+    def _show_locator_map(self, region="conus"):
+        """Drop a clickable locator basemap onto the result deck so a point can
+        be picked (briefing / meteogram / plume / gauge / watch) WITHOUT having
+        to render a product first. The basemap is cached per region (in-tree
+        across runs and on self for this session), so it's instant after the
+        first build."""
+        cache = getattr(self, "_locator_png", None)
+        if cache is None:
+            cache = self._locator_png = {}
+        png = cache.get(region)
+        if not (png and os.path.exists(png) and os.path.exists(png + ".geo.json")):
+            script = SCRIPT_FILES.get("locator")
+            if not (script and os.path.exists(script)):
+                self._error(f"Locator script not found: {script}")
+                return
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                import subprocess
+                res = subprocess.run([sys.executable, script, region],
+                                     capture_output=True, text=True, timeout=180)
+            except Exception as e:                            # noqa: BLE001
+                QApplication.restoreOverrideCursor()
+                self._error(f"Couldn't build the locator map: {e}")
+                return
+            QApplication.restoreOverrideCursor()
+            if res.returncode != 0:
+                self._error("Couldn't build the locator map:\n"
+                            + (res.stderr or res.stdout or "unknown error")[-600:])
+                return
+            saved = [ln for ln in res.stdout.splitlines() if "Saved:" in ln]
+            png = saved[-1].split("Saved:", 1)[1].strip() if saved else None
+            if not (png and os.path.exists(png)):
+                self._error("Locator map render produced no file.")
+                return
+            cache[region] = png
+        # Show it now and land on it so the user can click straight away.
+        try:
+            import locator_map
+            label = locator_map.REGIONS.get(region, {}).get("name", region)
+        except Exception:                                     # noqa: BLE001
+            label = region
+        self._push_result({"kind": "image", "path": png,
+                           "title": f"Point Locator ({label}) — click anywhere "
+                                    "to pick a point"})
+        self._result_idx = len(self._results) - 1
+        self._render_current(flash=False)
+        self._goto_tab("Preview")
 
     def _render_text(self, desc):
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -1560,14 +2852,63 @@ class WeatherLauncherApp(QMainWindow):
         self._result_idx = -1
         self._render_current(flash=False)   # falls through to the placeholder
 
+    # -- preview routing: multi-product pops out, single stays inline --------
+    def _route_preview_batch(self, paths, title=""):
+        """A finished run reported its product(s). A run that made SEVERAL
+        products (2+) pops out into its own cyclable window; a single-product
+        run renders inline on the Preview tab, exactly as before."""
+        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        if not paths:
+            return
+        if len(paths) >= 2:
+            self._open_product_popup(paths, title)
+        else:
+            self._on_image_result(paths[0], title)   # inline Preview-tab slide
+
+    # -- pop-out product windows: one per script run -------------------------
+    def _open_product_popup(self, paths, title=""):
+        """Open a fresh standalone window listing the products of ONE run, so you
+        can page through every map the script made (cone, spaghetti, shear,
+        closeup…) with GIS + Folder handy — instead of a single tab slide."""
+        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        if not paths:
+            return
+        self._last_product_batch = (title, list(paths))
+        win = ProductPreviewWindow(self, title, paths)
+        self._product_popups.append(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        self._update_deck_nav()          # light up the ⧉ Products reopen button
+
+    def _reopen_last_products(self):
+        """Re-open the most recent run's products in a new window (handy after
+        closing one). No-op until at least one run has produced products."""
+        if not self._last_product_batch:
+            return
+        title, paths = self._last_product_batch
+        self._open_product_popup(paths, title)
+
+    def _forget_popup(self, win):
+        """Drop the app's reference to a closed pop-out window so it can be GC'd."""
+        try:
+            self._product_popups.remove(win)
+        except ValueError:
+            pass
+
     def _update_deck_nav(self):
         n = len(self._results)
         i = self._result_idx
+        # The ⧉ Products reopen button lives on the same bar but tracks the last
+        # pop-out batch, not the deck's own slides.
+        if hasattr(self, "deck_popout_btn"):
+            self.deck_popout_btn.setEnabled(bool(self._last_product_batch))
         if n == 0:
             self.deck_counter.setText("0 / 0")
             self.deck_title.setText("")
             for b in (self.deck_prev_btn, self.deck_next_btn,
-                      self.deck_close_btn, self.deck_clear_btn):
+                      self.deck_close_btn, self.deck_clear_btn,
+                      self.deck_folder_btn):
                 b.setEnabled(False)
             self._set_deck_badge(False)
             return
@@ -1576,6 +2917,9 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_next_btn.setEnabled(i < n - 1)
         self.deck_close_btn.setEnabled(True)
         self.deck_clear_btn.setEnabled(True)
+        # Folder button is live whenever the slide on screen is backed by a
+        # real file (images + animations; text results have none).
+        self.deck_folder_btn.setEnabled(bool(self._current_result_path()))
         self.deck_title.setText(self._results[i].get("title", "") if 0 <= i < n else "")
         # Badge when newer slides exist to the right of the one on screen.
         self._set_deck_badge(0 <= i < n - 1)
@@ -1585,6 +2929,19 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_counter.setStyleSheet(f"color:{col}; font-weight:600;")
         self.deck_next_btn.setToolTip("Newer result available →" if on
                                       else "Next result (newer)")
+
+    def _init_tab_text_colors(self):
+        """Set the muted base color for every tab label programmatically.
+
+        The QSS deliberately omits `color:` on QTabBar::tab so that
+        setTabTextColor() actually takes effect (a stylesheet color would
+        override it and kill the Preview flash). That means we have to supply
+        the unselected tabs' muted color ourselves here; the :selected /
+        :hover QSS states still recolor their own text when active."""
+        bar = self.tabs.tabBar()
+        muted = QColor(C("text_muted"))
+        for i in range(self.tabs.count()):
+            bar.setTabTextColor(i, muted)
 
     def flash_preview_tab(self, pulses=6):
         """Pulse the Preview tab label cyan when new imagery lands."""
@@ -1606,6 +2963,248 @@ class WeatherLauncherApp(QMainWindow):
             bar.setTabTextColor(idx, cyan if n % 2 == 0 else base)
             QTimer.singleShot(350, lambda: _tick(n - 1))
         _tick(pulses)
+
+    # ----------------------------------------------------------------------
+    # Global product search (Ctrl+K command palette) + navigation helpers
+    # ----------------------------------------------------------------------
+    def _goto_tab(self, name):
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) == name:
+                self.tabs.setCurrentIndex(i)
+                return
+
+    def _ensure_visible(self, w):
+        """Scroll the enclosing QScrollArea so `w` is on screen."""
+        p = w.parent() if w is not None else None
+        while p is not None:
+            if isinstance(p, QScrollArea):
+                try:
+                    p.ensureWidgetVisible(w, 60, 120)
+                except Exception:
+                    pass
+                return
+            p = p.parent()
+
+    def _flash_widget(self, w, pulses=6):
+        """Pulse a cyan border on a widget to draw the eye to it after a
+        search reveal. Restores the widget's original stylesheet on the last
+        tick (product combos have none, so this reverts to the global QSS)."""
+        if w is None:
+            return
+        saved = w.styleSheet()
+        hi = f"border:2px solid {C('cyan_bright')}; border-radius:6px;"
+
+        def _tick(n):
+            if n <= 0:
+                w.setStyleSheet(saved)
+                return
+            w.setStyleSheet(hi if n % 2 == 0 else saved)
+            QTimer.singleShot(280, lambda: _tick(n - 1))
+        _tick(pulses)
+
+    def _mk_region_reveal(self, gcb, pcb, cat, label, handler):
+        """Reveal closure for a two-stage-picker product: go to Regional Maps,
+        arm the category (repopulates products) then the product, flash it, and
+        optionally launch. Handlers read the combo we just set, so nothing in
+        their signatures changes."""
+        def _rev(launch=False):
+            self._goto_tab("Regional Maps")
+            gcb.setCurrentText(cat)
+            pcb.setCurrentText(label)
+            self._ensure_visible(pcb)
+            self._flash_widget(pcb)
+            if launch:
+                handler()
+        return _rev
+
+    def _mk_fcst_reveal(self, cat, label):
+        def _rev(launch=False):
+            self._goto_tab("Regional Maps")
+            self.fcst_map_group.setCurrentText(cat)
+            self.fcst_map_type.setCurrentText(label)
+            self._ensure_visible(self.fcst_map_type)
+            self._flash_widget(self.fcst_map_type)
+            if launch:
+                self.on_run_fcst()
+        return _rev
+
+    def _mk_simple_reveal(self, tab, anchor=None, run=None):
+        """Reveal closure for a fixed-location product (state maps, specialty
+        plots, utilities): go to its tab, flash its anchor control, and — on a
+        Run-Now (Ctrl+Enter) — call its handler."""
+        def _rev(launch=False):
+            self._goto_tab(tab)
+            if anchor is not None:
+                self._ensure_visible(anchor)
+                self._flash_widget(anchor)
+            if launch and run is not None:
+                run()
+        return _rev
+
+    def _mk_entry(self, title, sub, tab, reveal, plain=None, extra_kw=()):
+        gloss = plain if plain is not None else PLAIN_ENGLISH.get(title, "")
+        kw = _tokenize(title) | _tokenize(gloss) | _tokenize(sub)
+        kw |= _tokenize(" ".join(PRODUCT_SYNONYMS.get(title, [])))
+        for k in extra_kw:
+            kw |= _tokenize(k)
+        return {"title": title, "sub": sub, "tab": tab, "plain": gloss,
+                "kw": kw, "reveal": reveal}
+
+    def _build_product_index(self):
+        """Flat, searchable catalog of every product the palette can reach.
+
+        Hybrid by design: the region/forecast entries are generated live from
+        the actual picker catalogs (so they can never drift from the menus),
+        while the state/specialty/utility entries come from a static table of
+        (title, anchor-widget, handler). Missing widgets/handlers degrade to a
+        navigate-only reveal rather than crashing."""
+        idx = []
+
+        # (1) Region analysis — CONUS carries the superset catalog; arming its
+        # row covers essentially every analysis product a newcomer searches.
+        if getattr(self, "_analysis_groups", None) is not None:
+            gcb, pcb = self.conus_map_group, self.conus_map_type
+            for cat, labels in self._analysis_groups("CONUS").items():
+                for label in labels:
+                    idx.append(self._mk_entry(
+                        label, f"Regional Maps › Analysis (now) › {cat}",
+                        "Regional Maps",
+                        self._mk_region_reveal(gcb, pcb, cat, label,
+                                               self.on_run_conus),
+                        extra_kw=("analysis", "current", "now", "map", "us", "conus")))
+
+        # (2) Forecast — future-hour products (rain totals, clouds, MSLP, …).
+        if getattr(self, "_fcst_groups", None) is not None:
+            for cat, labels in self._fcst_groups("CONUS").items():
+                for label in labels:
+                    idx.append(self._mk_entry(
+                        label, f"Regional Maps › Forecast (future) › {cat}",
+                        "Regional Maps", self._mk_fcst_reveal(cat, label),
+                        extra_kw=("forecast", "future", "model", "gfs", "tomorrow")))
+
+        # (3) Static table: (title, tab, anchor-attr, handler-attr). A handler
+        # of None (or a missing attr) makes the entry reveal-only.
+        def _run_state_spc():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_spc(code)
+
+        def _run_state_wwa():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_wwa(code)
+
+        STATIC = [
+            # State Maps
+            ("State Weather Map", "State Maps", "combo_states", "on_generate_state_map"),
+            ("State NDFD Forecast", "State Maps", "combo_ndfd", "on_generate_ndfd_map"),
+            ("State Severe Outlook (SPC)", "State Maps", "combo_states", _run_state_spc),
+            ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
+            # Regional Maps — satellite / radar / lightning
+            ("Radar (Rain & Storms)", "Regional Maps", "radar_product", "on_run_radar"),
+            ("Satellite Imagery", "Regional Maps", "sat_product", "on_run_sat"),
+            ("Lightning (GLM)", "Regional Maps", "glm_switch", None),
+            # Specialty Plots
+            ("Storm Tracker / Hurricanes", "Specialty Plots", "trop_storm_id", "on_run_tropical"),
+            ("Tropical Outlook (7-Day)", "Specialty Plots", "trop_outlook_basin", "on_run_7day_outlook"),
+            ("Tropical Wind Shear", "Specialty Plots", "shear_basin", "on_run_atl_shear"),
+            ("Ocean Temps & Currents (SST)", "Specialty Plots", "sst_basin", "on_run_sst_currents"),
+            ("Hurricane Diagnostics", "Specialty Plots", "tcdiag_product", "on_run_tc_diag"),
+            ("Hurricane Hunter Recon", "Specialty Plots", "recon_product", "on_run_recon"),
+            ("Skew-T Sounding", "Specialty Plots", "skewt_icao", "on_run_skewt"),
+            ("Cross-Section", "Specialty Plots", "cross_model", "on_run_cross_section"),
+            ("Wind Rose", "Specialty Plots", "windrose_icao", "on_run_windrose"),
+            ("Meteogram (Observations)", "Specialty Plots", "meteogram_icao", "on_run_meteogram"),
+            ("Meteogram (Forecast)", "Specialty Plots", "fcst_meteo_loc", "on_run_fcst_meteogram"),
+            ("Ensemble Plume (GEFS)", "Specialty Plots", "gefs_plume_loc", "on_run_gefs_plume"),
+            ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
+            ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
+            ("Anomaly Maps", "Specialty Plots", "anomaly_product", "on_run_anomaly"),
+            ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
+            ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
+            ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
+            ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
+            ("Sun / Day-Night World Map", "Specialty Plots", "astro_loc", "on_run_sun_map"),
+            ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
+            ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
+            ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
+            ("Polar Chart (Antarctic)", "Regional Maps", "polar_product", "on_run_antarctica_polar"),
+            ("Polar Chart (Arctic)", "Regional Maps", "arc_polar_product", "on_run_arctic_polar"),
+            ("Mesoscale (W. Pacific)", "Specialty Plots", "meso_product", "on_run_meso"),
+            ("Ocean Waves (GFS-Wave)", "Specialty Plots", "wave_product", "on_run_gfswave"),
+            # Utilities
+            ("Airport Weather (METAR)", "Utilities", "metar_icao", "on_run_metar"),
+            ("Airport Forecast (TAF)", "Utilities", "taf_icao", "on_run_taf"),
+            ("State Alerts List", "Utilities", None, "on_run_alerts"),
+            ("Point Forecast", "Utilities", None, "on_run_forecast"),
+            ("World Times / Clock", "Utilities", None, "on_run_utc"),
+            ("Unit Converter", "Utilities", None, "on_run_convert"),
+        ]
+        for title, tab, anchor_attr, handler in STATIC:
+            anchor = getattr(self, anchor_attr, None) if anchor_attr else None
+            run = handler if callable(handler) else getattr(self, handler, None) \
+                if handler else None
+            idx.append(self._mk_entry(
+                title, f"{tab} › {'set up & run' if run else 'open'}", tab,
+                self._mk_simple_reveal(tab, anchor, run)))
+        return idx
+
+    def _reveal_entry(self, entry, launch=False):
+        """Palette callback: remember the pick, then reveal/arm (or run) it."""
+        self._push_recent(entry["title"])
+        try:
+            entry["reveal"](launch)
+        except Exception as e:                       # noqa: BLE001
+            self._error(f"Could not open that product:\n{e}")
+
+    def _push_recent(self, title):
+        rp = [t for t in getattr(self, "_recent_products", []) if t != title]
+        rp.insert(0, title)
+        self._recent_products = rp[:8]
+        try:
+            self._update_config(recent_products=self._recent_products)
+        except Exception:
+            pass
+
+    def _open_palette(self):
+        if getattr(self, "_product_index", None) is None:
+            return
+        if self._palette is None:
+            self._palette = CommandPalette(self, self._product_index,
+                                           self._reveal_entry)
+        self._palette.open_fresh()
+        self._palette.adjustSize()
+        pr = self.frameGeometry()
+        pg = self._palette.frameGeometry()
+        x = pr.center().x() - pg.width() // 2
+        y = pr.top() + max(60, pr.height() // 6)
+        self._palette.move(max(0, x), max(0, y))
+        self._palette.exec()
+
+    def _install_product_helper(self):
+        """Wire the always-on plain-English helper strip to every product
+        combo, and seed it with the default CONUS product."""
+        for name in ("conus_map_type", "atl_map_type", "au_map_type",
+                     "wpac_map_type", "eu_map_type", "mideast_map_type",
+                     "ant_map_type", "arc_map_type", "conus_past_type",
+                     "fcst_map_type"):
+            cb = getattr(self, name, None)
+            if cb is not None:
+                cb.currentTextChanged.connect(self._update_product_helper)
+        cb = getattr(self, "conus_map_type", None)
+        if cb is not None:
+            self._update_product_helper(cb.currentText())
+
+    def _update_product_helper(self, text):
+        if not text:
+            return
+        gloss = PLAIN_ENGLISH.get(text, "")
+        self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
+
+    def _apply_tab_icons(self):
+        self.tabs.setIconSize(QSize(16, 16))
+        for i in range(self.tabs.count()):
+            ch = TAB_GLYPH.get(self.tabs.tabText(i))
+            if ch:
+                self.tabs.setTabIcon(i, _emoji_icon(ch, 18))
 
     # ----------------------------------------------------------------------
     # Jobs dock
@@ -1759,6 +3358,95 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
 
+    def _current_result_path(self):
+        """Filesystem path backing the slide currently on screen, or None.
+
+        Images resolve to the PNG; animations to the saved MP4 (or the frames
+        dir if no MP4); text results have no file."""
+        if not (0 <= self._result_idx < len(self._results)):
+            return None
+        d = self._results[self._result_idx]
+        kind = d.get("kind")
+        if kind == "image":
+            return d.get("path") or None
+        if kind == "anim":
+            return d.get("mp4") or d.get("dir") or None
+        return None
+
+    def _open_current_result_folder(self):
+        """Reveal the on-screen result's file in the OS browser — i.e. its
+        specific …/output/<product>/<YYYYMMDD>/ subfolder, not the root. Falls
+        back to the output root for a text slide or a missing file."""
+        path = self._current_result_path()
+        if path and os.path.exists(path):
+            self._reveal_in_file_browser(path)
+        else:
+            self._open_output_folder()
+
+    def _reveal_in_file_browser(self, path):
+        """Open the OS file browser at `path`'s containing folder, selecting the
+        file itself where the platform supports it (Finder -R / Explorer
+        /select / freedesktop ShowItems); otherwise just open the folder."""
+        path = os.path.abspath(path)
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        is_file = os.path.isfile(path)
+        try:
+            if sys.platform.startswith("darwin"):
+                subprocess.run(["open", "-R", path] if is_file else ["open", folder])
+            elif os.name == "nt":
+                if is_file:
+                    subprocess.run(["explorer", f"/select,{os.path.normpath(path)}"])
+                else:
+                    os.startfile(folder)  # type: ignore[attr-defined]
+            else:
+                # Linux: the freedesktop "show items" call opens the folder with
+                # the file selected in most managers (Nautilus, Dolphin, Nemo…);
+                # fall back to opening the plain folder if the bus call fails.
+                revealed = False
+                if is_file:
+                    try:
+                        subprocess.run(
+                            ["dbus-send", "--session", "--print-reply",
+                             "--dest=org.freedesktop.FileManager1",
+                             "--type=method_call",
+                             "/org/freedesktop/FileManager1",
+                             "org.freedesktop.FileManager1.ShowItems",
+                             f"array:string:file://{path}", "string:"],
+                            check=True, timeout=5,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        revealed = True
+                    except Exception:
+                        revealed = False
+                if not revealed:
+                    subprocess.run(["xdg-open", folder])
+        except Exception as e:
+            print(f"[GUI] could not reveal {path}: {e}")
+
+    def _open_doc(self, path, human_name):
+        """Open a bundled documentation PDF in the OS viewer. Same cross-platform
+        idiom as _open_output_folder, with a friendly guard if it isn't built."""
+        if not os.path.exists(path):
+            self._info(f"{human_name} not found",
+                       f"Couldn't find the {human_name}:\n\n{path}\n\n"
+                       "It may not have been built or installed yet. The PDFs are "
+                       "generated with Tectonic from docs/userguide and docs/theory.")
+            return
+        try:
+            if sys.platform.startswith("darwin"):
+                subprocess.run(["open", path])
+            elif os.name == "nt":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.run(["xdg-open", path])
+        except Exception as e:
+            print(f"[GUI] could not open {human_name} {path}: {e}")
+
+    def _open_user_guide(self):
+        self._open_doc(USER_GUIDE_PDF, "User Guide")
+
+    def _open_theory(self):
+        self._open_doc(THEORY_PDF, "Theory reference")
+
     def _prune_jobs(self):
         while len(self._job_cards) > self._job_max:
             victim = next((c for c in self._job_cards if c.closable and c.done), None)
@@ -1863,7 +3551,8 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_done.connect(card.mark_done)
         title = self._job_title(command)
         runner.sig_preview_reset.connect(self._preview_reset)
-        runner.sig_preview_image.connect(lambda p, t=title: self._on_image_result(p, t))
+        runner.sig_preview_batch.connect(
+            lambda paths, t=title: self._route_preview_batch(paths, t))
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
         runner.sig_anim.connect(
             lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
@@ -1964,13 +3653,15 @@ class WeatherLauncherApp(QMainWindow):
 
         col0 = QFrame(); col0.setObjectName("Card")
         c0 = QVBoxLayout(col0)
-        c0.addWidget(_bold("States"))
+        c0.addWidget(_section_header(
+            "States", "Full current-conditions weather map for a state "
+            "(radar, temps, winds)."))
         # Only the states updated to the latest version are exposed. The rest
         # (CA, MN, MT, NC, OK, SC, TN, TX, VA, WV) are temporarily removed until
         # they're ported — their maps do not match the current suite.
         self.combo_states = _combo(
             ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Mississippi (MS)"],
+             "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
@@ -1983,9 +3674,11 @@ class WeatherLauncherApp(QMainWindow):
 
         col1 = QFrame(); col1.setObjectName("Card")
         c1 = QVBoxLayout(col1)
-        c1.addWidget(_bold("NDFD Forecasts"))
+        c1.addWidget(_section_header(
+            "NDFD Forecasts", "Official National Weather Service forecast — "
+            "highs, lows and rain chances for a state."))
         self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-                                  "Louisiana (LA)", "Mississippi (MS)"], default="Georgia (GA)")
+                                  "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
@@ -2001,17 +3694,24 @@ class WeatherLauncherApp(QMainWindow):
         # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
-        c2.addWidget(_bold("State Specialty"))
+        c2.addWidget(_section_header(
+            "State Specialty", "Severe-storm outlook and active watches / "
+            "warnings for a state."))
         spc_b = _menu_btn("SPC Outlook  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_spc)
         spc_b.setToolTip("Day-1 SPC convective/fire outlook — pick a state (GA, FL, AL, MS, LA)")
         wwa_b = _menu_btn("WWA Alerts  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_wwa)
         wwa_b.setToolTip("NWS Watches / Warnings / Advisories — pick a state (GA, FL, AL, MS, LA)")
+        md_b = _menu_btn("Mesoscale Disc  ▾", self._SPECIALTY_STATE_ITEMS,
+                         self.on_generate_state_md)
+        md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
+                        "pick a state (GA, FL, AL, MS, LA, PA)")
         c2.addWidget(spc_b)
         c2.addWidget(wwa_b)
+        c2.addWidget(md_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
-        sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook or WWA Alerts")
+        sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
         c2.addWidget(sp_map_b)
         g.addWidget(col2, 0, 2)
 
@@ -2019,10 +3719,10 @@ class WeatherLauncherApp(QMainWindow):
 
     def on_generate_state_map(self):
         state = self.combo_states.currentText().split()[-1].strip("()").lower()
-        self.run_simple_script(f"{state}_wx", f"{state}_detailed_weather.png")
+        self.run_simple_script(f"{state}_wx", "DYNAMIC_CONUS")
 
     # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
-    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al"}
+    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa"}
     # Ordered (label, code) pairs for the State Specialty menu-buttons.
     _SPECIALTY_STATE_ITEMS = [
         ("Georgia (GA)", "ga"),
@@ -2030,28 +3730,36 @@ class WeatherLauncherApp(QMainWindow):
         ("Alabama (AL)", "al"),
         ("Mississippi (MS)", "ms"),
         ("Louisiana (LA)", "la"),
+        ("Pennsylvania (PA)", "pa"),
     ]
 
     def on_generate_ndfd_map(self):
         code = self.combo_ndfd.currentText().split()[-1].strip("()").lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_ndfd_fcst", f"{code}_forecast_highs.png")
+            self.run_simple_script(f"{code}_ndfd_fcst", "DYNAMIC_CONUS")
         else:
             self._error("Selected NDFD state not configured.")
 
     def on_generate_state_spc(self, code):
         code = code.lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_spc", f"{code}_spc_outlook.png")
+            self.run_simple_script(f"{code}_spc", "DYNAMIC_CONUS")
         else:
             self._error(f"No SPC outlook map is configured for {code.upper()} yet.")
 
     def on_generate_state_wwa(self, code):
         code = code.lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_wwa", f"{code}_wwa_alerts.png")
+            self.run_simple_script(f"{code}_wwa", "DYNAMIC_CONUS")
         else:
             self._error(f"No WWA map is configured for {code.upper()} yet.")
+
+    def on_generate_state_md(self, code):
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_md", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
 
     # ----------------------------------------------------------------------
     # Regional Maps tab (analysis/forecast cards + satellite catalog)
@@ -2131,8 +3839,8 @@ class WeatherLauncherApp(QMainWindow):
                          "CPC 8-14 Day Precip Outlook"]
         # 14-day GEFS-ensemble severe suite (severe_outlook.py): fills are
         # member-environment probabilities, SPC official areas outlined on
-        # days 1-8. "Animate past hrs" ON turns these into the day-by-day
-        # full-size loop instead (forecast days, not archive hours).
+        # days 1-8. The Archive row's Generate loops these day-by-day
+        # instead (forecast days there, not archive hours).
         SEV14_ITEMS = ["14-Day Severe: Any Severe",
                        "14-Day Severe: Thunderstorms",
                        "14-Day Severe: Tornado",
@@ -2181,11 +3889,17 @@ class WeatherLauncherApp(QMainWindow):
                             "Near-Surface Smoke (HRRR)",
                             "Column Smoke (HRRR)"]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
+                # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
+                # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
+                # WPC MPDs (weather_maps.py md). Both CONUS + --sector zooms.
+                groups["Hazards (WWA)"] = ["Watches / Warnings / Advisories",
+                                           "Mesoscale Discussions (SPC + WPC)"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
             if region == "MIDEAST":   # region-only products
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
             return groups
+        self._analysis_groups = _analysis_groups   # reused by the search index
 
         def _fcst_groups(region):
             """Grouped forecast catalog. CONUS (forecast_maps.py) adds the
@@ -2218,17 +3932,18 @@ class WeatherLauncherApp(QMainWindow):
         self._FCST_MODEL_MAX = {"GFS": 384, "NAM": 84, "NAM 3km": 60,
                                 "HRRR": 48, "ECMWF": 360}
 
-        def _card(title):
+        def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
             v = QVBoxLayout(card)
             v.setContentsMargins(10, 8, 10, 8)
-            hdr = QLabel(title); hdr.setObjectName("Header")
-            v.addWidget(hdr)
+            v.addWidget(_section_header(title, hint))
             lay.addWidget(card)
             return card, v
 
         # ---- Card 1: Analysis & Regional Maps ----
-        _, av = _card("Analysis & Regional Maps")
+        _, av = _card("Analysis & Regional Maps",
+                      "Current-conditions weather maps for any world region — "
+                      "pick a category, then a product, then Generate.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
@@ -2237,21 +3952,66 @@ class WeatherLauncherApp(QMainWindow):
             lab = _bold(text); lab.setFixedWidth(54)
             row_layout.addWidget(lab)
 
+        # Regions are grouped into geographic category sections (Americas /
+        # Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar); each section
+        # header (below) spans both grid columns, with its two regions on the
+        # row beneath it. RTAG_W is a single label width shared by every
+        # region tag so the tags line up down both columns.
+        RTAG_W = 78
+
+        def _rtag(row_layout, text):
+            lab = _bold(text); lab.setFixedWidth(RTAG_W)
+            row_layout.addWidget(lab)
+
+        def _section(row, text):
+            """Category divider spanning both grid columns."""
+            lab = QLabel(text)
+            lab.setStyleSheet(
+                f"color:{C('cyan')}; font-size:10px; font-weight:bold; "
+                f"letter-spacing:1px; padding:9px 2px 3px 2px; "
+                f"border-bottom:1px solid {C('border')};")
+            grid.addWidget(lab, row, 0, 1, 2)
+
         # Each region row: [tag] [region-specific combos] [group] [product].
         # The group/product pair replaces the old single 250-px combo (the
         # flat menus outgrew one dropdown); on_run_* handlers still read
         # only self.<region>_map_type.currentText(), so they're untouched.
-        # ATL
-        cell = QHBoxLayout(); _tag(cell, "ATL")
+        # Grid placement is by category section — see _section() calls below.
+        # ATL — Americas / Atlantic section, right column.
+        cell = QHBoxLayout(); _rtag(cell, "ATL")
         self.atl_map_group, self.atl_map_type, _ = _grouped_picker(
             _analysis_groups("ATL"))
         cell.addWidget(self.atl_map_group); cell.addWidget(self.atl_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_atl, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 0, 0)
-        # CONUS — sector combo (SPC mesoanalysis zooms); carries the
-        # CONUS-engine-only products (925 mb, shear, outlooks).
-        cell = QHBoxLayout(); _tag(cell, "CONUS")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
+        # EPAC + CPAC — Americas / Atlantic section, RIGHT column (row 2),
+        # two thin stacked rows opposite the CONUS Archive strip that fills the
+        # left column of this row. NHC East Pacific (140W-75W) and CPHC Central
+        # Pacific (180W-140W, Hawaii), both GFS + GOES-West WV. Analysis only
+        # (0-hr latest run); forecasts run from the Forecast card.
+        epcp_col = QVBoxLayout()
+        epcp_col.setContentsMargins(0, 0, 0, 0)
+        epcp_col.setSpacing(2)
+        cell = QHBoxLayout(); _rtag(cell, "EPAC")
+        self.epac_map_group, self.epac_map_type, _ = _grouped_picker(
+            _analysis_groups("EPAC"))
+        cell.addWidget(self.epac_map_group); cell.addWidget(self.epac_map_type)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_epac, width=90))
+        epcp_col.addLayout(cell)
+        cell = QHBoxLayout(); _rtag(cell, "CPAC")
+        self.cpac_map_group, self.cpac_map_type, _ = _grouped_picker(
+            _analysis_groups("CPAC"))
+        cell.addWidget(self.cpac_map_group); cell.addWidget(self.cpac_map_type)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_cpac, width=90))
+        epcp_col.addLayout(cell)
+        epcp_w = QWidget(); epcp_w.setLayout(epcp_col); grid.addWidget(epcp_w, 2, 1)
+        # CONUS — Americas / Atlantic section, left column. Sector combo (SPC
+        # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
+        # shear, outlooks).
+        cell = QHBoxLayout(); _rtag(cell, "CONUS")
         self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
         cell.addWidget(self.conus_sector)
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
@@ -2262,9 +4022,19 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 0, 1)
-        # AU — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "AU")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
+        # Capture the style-default cell margins AND inter-widget spacing so
+        # the Archive row below can match them horizontally (its cell zeroes
+        # margins to stay vertically tight, which otherwise shifts "Archive"
+        # left and its Generate right, breaking alignment with this CONUS row).
+        # The spacing matters too: the Archive row's QHBoxLayout is nested in a
+        # tight-spaced QVBoxLayout and would otherwise inherit that small gap,
+        # nudging its map button / pickers a few px left of these ones.
+        _analysis_cm = cell.contentsMargins()
+        _analysis_sp = cell.spacing()
+        # AU — Asia-Pacific section, right column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "AU")
         self.au_domain = _combo(["AU", "SY", "ME", "BN", "AD", "PH", "DN", "R"], "AU", width=65)
         cell.addWidget(self.au_domain)
         au_map_b = _btn("🗺", self.on_au_domain_map, width=32, kind="outline")
@@ -2275,43 +4045,44 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.au_map_group); cell.addWidget(self.au_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_au, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
-        # WPAC — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "WPAC")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 1)
+        # WPAC — Asia-Pacific section, left column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "WPAC")
         self.wpac_map_group, self.wpac_map_type, _ = _grouped_picker(
             _analysis_groups("WPAC"))
         cell.addWidget(self.wpac_map_group); cell.addWidget(self.wpac_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_wpac, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
-        # EU — analysis only (0-hr latest run); forecasts live in the Forecast card.
-        cell = QHBoxLayout(); _tag(cell, "EU")
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 0)
+        # EU — Europe·Africa·Mideast section, left column. Analysis only (0-hr
+        # latest run); forecasts live in the Forecast card.
+        cell = QHBoxLayout(); _rtag(cell, "EU")
         self.eu_map_group, self.eu_map_type, _ = _grouped_picker(
             _analysis_groups("EU"))
         cell.addWidget(self.eu_map_group); cell.addWidget(self.eu_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_eu, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 2, 0)
-        # MIDEAST — analysis only; forecasts live in the Forecast card. Tag label
-        # is inlined (not _tag) because "MIDEAST" needs a few px more than 54.
-        # Carries two region-only products (200 mb STJ jet, dust/shamal).
-        cell = QHBoxLayout()
-        _melab = _bold("MIDEAST"); _melab.setFixedWidth(62); cell.addWidget(_melab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 0)
+        # MIDEAST — Europe·Africa·Mideast section, right column. Analysis only;
+        # forecasts live in the Forecast card. Carries two region-only products
+        # (200 mb STJ jet, dust/shamal).
+        cell = QHBoxLayout(); _rtag(cell, "MIDEAST")
         self.mideast_map_group, self.mideast_map_type, _ = _grouped_picker(
             _analysis_groups("MIDEAST"))
         cell.addWidget(self.mideast_map_group); cell.addWidget(self.mideast_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_mideast, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 2, 1)
-        # ANTARCTICA — analysis only (0-hr latest run); forecasts live in the
-        # Forecast card. 🗺 opens the clickable domain map, which also carries
-        # the POLAR whole-continent pseudo-box (jumps to Specialty → Polar).
-        cell = QHBoxLayout()
-        _antlab = _bold("ANTARCTICA"); _antlab.setFixedWidth(74); cell.addWidget(_antlab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 1)
+        # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
+        # run); forecasts live in the Forecast card. 🗺 opens the clickable
+        # domain map, which also carries the POLAR whole-continent pseudo-box
+        # (jumps to the S-POLAR row just below).
+        cell = QHBoxLayout(); _rtag(cell, "ANTARCTICA")
         self.ant_domain = _combo(["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=65)
         self.ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Specialty Plots → Polar (or click 🗺 and pick POLAR).")
+            "use the S-POLAR row below (or click 🗺 and pick POLAR).")
         cell.addWidget(self.ant_domain)
         ant_map_b = _btn("🗺", self.on_ant_domain_map, width=32, kind="outline")
         ant_map_b.setToolTip("Pick the Antarctic domain on a map — the big "
@@ -2322,16 +4093,16 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.ant_map_group); cell.addWidget(self.ant_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 0)
-        # ARCTIC — analysis only (0-hr latest run); forecasts live in the
-        # Forecast card. 🗺 opens the clickable domain map, which also carries
-        # the POLAR whole-Arctic pseudo-box (jumps to Specialty → Polar).
-        cell = QHBoxLayout()
-        _arclab = _bold("ARCTIC"); _arclab.setFixedWidth(74); cell.addWidget(_arclab)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 1)
+        # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
+        # forecasts live in the Forecast card. 🗺 opens the clickable domain
+        # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
+        # the N-POLAR row just below).
+        cell = QHBoxLayout(); _rtag(cell, "ARCTIC")
         self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
         self.arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Specialty Plots → Polar (or click 🗺 and pick POLAR).")
+            "use the N-POLAR row below (or click 🗺 and pick POLAR).")
         cell.addWidget(self.arc_domain)
         arc_map_b = _btn("🗺", self.on_arc_domain_map, width=32, kind="outline")
         arc_map_b.setToolTip("Pick the Arctic domain on a map — the big "
@@ -2342,63 +4113,220 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.arc_map_group); cell.addWidget(self.arc_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
-        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 3, 1)
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
+        # ARCTIC circumpolar — round North-Polar whole-Arctic overview
+        # (arctic_polar.py). Sits directly beneath the ARCTIC sector row (row 9,
+        # left column) as its whole-hemisphere counterpart; these were formerly
+        # the Specialty Plots → Polar sub-tab. Own product list + optional F-hr
+        # (0/blank = analysis) and lat-edge / lon-at-top disc framing.
+        cell = QHBoxLayout(); _rtag(cell, "N-POLAR")
+        self.arc_polar_product = _combo(
+            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
+             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
+        self.arc_polar_product.setToolTip(
+            "Round North-Polar whole-Arctic overview (arctic_polar.py)")
+        cell.addWidget(self.arc_polar_product)
+        self.arc_polar_fhr = _entry("F-hr", width=64)
+        self.arc_polar_fhr.setToolTip("Forecast hour — 0 or blank = analysis; "
+                                      "e.g. 24 = +24 h")
+        cell.addWidget(self.arc_polar_fhr)
+        self.arc_polar_latmin = _entry("Lat edge", width=84)
+        self.arc_polar_latmin.setToolTip("Equatorward lat edge of the disc "
+                                         "(default 50°N)")
+        cell.addWidget(self.arc_polar_latmin)
+        self.arc_polar_lon0 = _entry("Lon top", width=78)
+        self.arc_polar_lon0.setToolTip("Longitude placed at the top of the disc "
+                                       "(default 0°)")
+        cell.addWidget(self.arc_polar_lon0)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_arctic_polar, width=90))
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 0)
+        # ANTARCTICA circumpolar — round South-Polar whole-continent overview
+        # (antarctica_polar.py). Row 9, right column, beneath the ANTARCTICA
+        # sector row as its whole-continent counterpart.
+        cell = QHBoxLayout(); _rtag(cell, "S-POLAR")
+        self.polar_product = _combo(
+            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
+             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
+        self.polar_product.setToolTip(
+            "Round South-Polar whole-continent overview (antarctica_polar.py)")
+        cell.addWidget(self.polar_product)
+        self.polar_fhr = _entry("F-hr", width=64)
+        self.polar_fhr.setToolTip("Forecast hour — 0 or blank = analysis; "
+                                  "e.g. 24 = +24 h")
+        cell.addWidget(self.polar_fhr)
+        self.polar_latmax = _entry("Lat edge", width=84)
+        self.polar_latmax.setToolTip("Poleward lat edge of the disc "
+                                     "(default -50°S)")
+        cell.addWidget(self.polar_latmax)
+        self.polar_lon0 = _entry("Lon top", width=78)
+        self.polar_lon0.setToolTip("Longitude placed at the top of the disc "
+                                   "(default 0°)")
+        cell.addWidget(self.polar_lon0)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=90))
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 1)
+        # Category dividers (each spans both columns) — the two regions on the
+        # row directly beneath each header belong to that section.
+        _section(0, "AMERICAS · ATLANTIC")
+        _section(3, "EUROPE · AFRICA · MIDEAST")
+        _section(5, "ASIA-PACIFIC")
+        _section(7, "POLAR")
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
 
-        # Past-hour animation strip (CONUS row only): COD-mesoanalysis-style
-        # scroll through ARCHIVED RAP/HRRR/RTMA analyses. Drives
+        # Past-hour animation strip (CONUS archive, self-contained row):
+        # COD-mesoanalysis-style scroll through ARCHIVED RAP/HRRR/RTMA
+        # analyses (with archived obs assimilated — METARs from the IEM
+        # archive over land, NDBC realtime2 buoys over water). Its own
+        # sector / product pickers + Generate drive
         # weather_maps.py --past B-A/step --animate off UCAR's Best time
-        # series (~last 2 days); frames land in the same flip-player/MP4
+        # series (~last 3 days); frames land in the same flip-player/MP4
         # pipeline as every other animation. Slider units are HOURS AGO:
-        # left handle = newest, right handle = oldest.
-        pastrow = _hrow(av)
-        pl = _bold("CONUS"); pl.setFixedWidth(54); pastrow.addWidget(pl)
+        # left handle = newest, right handle = oldest. The picker skips the
+        # current-issuance-only products (outlooks / WWA have no archive)
+        # and hosts the 14-day-severe DAY-BY-DAY loop (forecast days — the
+        # hour window / step are ignored for those). Lives in the grid cell
+        # directly beneath the CONUS analysis row (LEFT column only, so the
+        # right column stays free for another product row): pickers +
+        # Generate on the first line, the hour-window / step / FPS timing
+        # controls on a second line beneath them.
+        pastrow = QHBoxLayout()
+        # Match the CONUS analysis row's inter-widget spacing (see _analysis_sp
+        # above) so the sector / map / group / product boxes and Generate line
+        # up column-for-column; otherwise pastrow inherits the tight spacing of
+        # its wrapping vertical layout and drifts left of the CONUS row.
+        pastrow.setSpacing(_analysis_sp)
+        _past_lab = _bold("Archive")
+        _past_lab.setFixedWidth(RTAG_W)
+        _past_lab.setToolTip(
+            "Animate any CONUS analysis product over archived hours — "
+            "COD-style time scroll off the ~3-day UCAR archive, with "
+            "archived obs (IEM METARs / NDBC buoys) assimilated into each "
+            "surface frame.")
+        pastrow.addWidget(_past_lab)
+        self.conus_past_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        self.conus_past_sector.setToolTip(
+            "SPC mesoscale sector zoom for the archive scroll "
+            "(CONUS = full domain)")
+        pastrow.addWidget(self.conus_past_sector)
+        cp_map_b = _btn("🗺", self.on_conus_past_sector_map, width=32, kind="outline")
+        cp_map_b.setToolTip("Pick the archive-scroll sector zoom on a map")
+        pastrow.addWidget(cp_map_b)
+        # Same grouped catalog as the CONUS analysis row minus the
+        # current-issuance products weather_maps.py refuses under --past;
+        # 'All Hazards' drops too (severe14 loops one hazard at a time).
+        _past_groups = {g: items for g, items in
+                        _analysis_groups("CONUS").items()
+                        if g not in ("Outlooks", "Hazards (WWA)")}
+        _past_groups["Severe 14-Day"] = [
+            i for i in _past_groups["Severe 14-Day"]
+            if not i.endswith("All Hazards")]
+        self.conus_past_group, self.conus_past_type, _ = _grouped_picker(
+            _past_groups)
+        pastrow.addWidget(self.conus_past_group)
+        pastrow.addWidget(self.conus_past_type)
+        pastrow.addStretch(1)
+        # Second line: timing controls, indented past the row tag so they
+        # sit under the pickers.
+        pastsub = QHBoxLayout()
+        _past_pad = QLabel("")
+        _past_pad.setFixedWidth(RTAG_W)
+        pastsub.addWidget(_past_pad)
         aw = QLabel("Past hours (ago)"); aw.setObjectName("Muted")
-        pastrow.addWidget(aw)
+        pastsub.addWidget(aw)
         self.conus_rng = RangeSlider(0, 48, 1, width=185)
         self.conus_rng.setToolTip("Archived-hour window to animate, in hours "
                                   "before now (both handles drag)")
-        pastrow.addWidget(self.conus_rng)
-        pastrow.addWidget(QLabel("Step"))
+        pastsub.addWidget(self.conus_rng)
+        pastsub.addWidget(QLabel("Step"))
         self.conus_step = _combo(["1", "2", "3", "6"], "1", width=52)
-        pastrow.addWidget(self.conus_step)
-        pastrow.addWidget(QLabel("FPS"))
+        pastsub.addWidget(self.conus_step)
+        pastsub.addWidget(QLabel("FPS"))
         self.conus_fps = _entry(width=52, text="8")
-        pastrow.addWidget(self.conus_fps)
-        self.conus_anim = _switch("Animate past hrs")
-        self.conus_anim.setToolTip("On: the CONUS Generate button renders the "
-                                   "selected product at each archived hour in "
-                                   "the window and plays them as a loop/MP4")
-        pastrow.addWidget(self.conus_anim)
+        pastsub.addWidget(self.conus_fps)
+        pastsub.addStretch(1)
+        past_gen_b = _btn("Generate", self.on_run_conus_past, width=90)
+        past_gen_b.setToolTip(
+            "Render the selected product at each archived hour in the "
+            "window and play the frames as a loop/MP4. 14-day-severe "
+            "products loop forecast days 1-14 instead (hour window / "
+            "step ignored).")
+        pastrow.addWidget(past_gen_b)
+        pastcell = QVBoxLayout()
+        # Match the analysis cells' horizontal margins so "Archive" lines up
+        # under "CONUS" and the Archive Generate lines up with the CONUS
+        # Generate; keep top/bottom tight so the row stays attached above.
+        pastcell.setContentsMargins(_analysis_cm.left(), 0, _analysis_cm.right(), 0)
+        pastcell.setSpacing(2)
+        pastcell.addLayout(pastrow)
+        pastcell.addLayout(pastsub)
+        pw = QWidget(); pw.setLayout(pastcell)
+        grid.addWidget(pw, 2, 0)
+
+        # ---- Overlays row: product-specific map overlays layered on top of the
+        # analysis / outlook products, independent of the archive animation
+        # above. Each toggle names the product family it applies to.
+        overlayrow = _hrow(av)
+        _ovl_lab = _bold("Overlays")
+        _ovl_lab.setFixedWidth(66)
+        _ovl_lab.setToolTip("Optional map overlays for specific products — "
+                            "each is ignored by products it doesn't apply to.")
+        overlayrow.addWidget(_ovl_lab)
         # Outlook hatched overlays (sig-severe ≥10%, tornado CIG, fire
         # dry-thunder). Default on; off passes --no-hatch to weather_maps.py.
-        self.conus_hatch = _switch("Hatch overlays")
+        # The label spells out the scope — hatching applies ONLY to the SPC /
+        # WPC outlook charts, not to any other product; grouping it as a bare
+        # "overlay" made it read as if it hatched everything.
+        self.conus_hatch = _switch("Hatching (SPC/WPC outlooks)")
         self.conus_hatch.setChecked(True)
-        self.conus_hatch.setToolTip("Outlook charts: draw the hatched "
-                                    "overlays — significant-severe (≥10%), "
-                                    "tornado conditional-intensity groups, "
-                                    "fire dry-thunderstorm areas. Off renders "
-                                    "the plain probability/category fills.")
-        pastrow.addWidget(self.conus_hatch)
+        self.conus_hatch.setToolTip("SPC / WPC OUTLOOK charts only: draw the "
+                                    "hatched overlays — significant-severe "
+                                    "(≥10%), tornado conditional-intensity "
+                                    "groups, fire dry-thunderstorm areas. Off "
+                                    "renders the plain probability/category "
+                                    "fills. Ignored by every non-outlook "
+                                    "product.")
+        overlayrow.addWidget(self.conus_hatch)
+        # WWA chart only: underlay live MRMS base reflectivity beneath the
+        # hazards. Off by default (clean base); on appends --radar to `wwa`.
+        self.conus_wwa_radar = _switch("WWA radar")
+        self.conus_wwa_radar.setToolTip("Watches/Warnings/Advisories chart "
+                                        "only: underlay live MRMS base "
+                                        "reflectivity beneath the hazard "
+                                        "polygons. Ignored by every other "
+                                        "product.")
+        overlayrow.addWidget(self.conus_wwa_radar)
         # Monsoonal trough / ITCZ axis on the tropical basins' surface analysis
         # (ATL / WPAC / AU / MIDEAST mslp). Off by default; on appends --itcz.
         self.regional_itcz = _switch("ITCZ / monsoon trough")
-        self.regional_itcz.setToolTip("Tropical basins (ATL / WPAC / AU / "
-                                      "MIDEAST) Surface Analysis: overlay the "
+        self.regional_itcz.setToolTip("Tropical basins (ATL / WPAC / EPAC / "
+                                      "CPAC / AU / MIDEAST) Surface Analysis: overlay the "
                                       "objective monsoonal-trough / ITCZ axis — "
                                       "an 850 hPa zonal-wind reversal drawn in "
                                       "the WMO double-dash symbol. Draws only "
                                       "where a coherent axis exists, so it's "
                                       "silent when there isn't one.")
-        pastrow.addWidget(self.regional_itcz)
-        pastrow.addStretch(1)
+        overlayrow.addWidget(self.regional_itcz)
+        overlayrow.addStretch(1)
+        # Hatching only affects SPC/WPC outlook charts — gray the toggle out
+        # until one is the current CONUS selection. The group combo repopulates
+        # the product combo with signals blocked, so we must watch BOTH combos.
+        self.conus_map_group.currentTextChanged.connect(
+            lambda _t: self._sync_hatch_enabled())
+        self.conus_map_type.currentTextChanged.connect(
+            lambda _t: self._sync_hatch_enabled())
+        self._sync_hatch_enabled()   # initial state (default product isn't an outlook)
 
         # ---- Card 2: Forecast Models ----
         # Per-region grouped product menus come from _fcst_groups() above.
-        _, fv = _card("Forecast Models")
+        _, fv = _card("Forecast Models",
+                      "Future-hour forecasts from GFS/NAM/HRRR/ECMWF — set the "
+                      "region, model and forecast hour, then Generate.")
         top = _hrow(fv); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
-        self.fcst_region = _combo(["CONUS", "ATL", "EU", "WPAC", "AU", "MIDEAST", "ANTARCTICA", "ARCTIC"], "CONUS", width=96)
+        # Region order mirrors the analysis card's category sections:
+        # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
+        self.fcst_region = _combo(["CONUS", "ATL", "EPAC", "CPAC", "EU", "MIDEAST", "WPAC", "AU", "ARCTIC", "ANTARCTICA"], "CONUS", width=96)
         top.addWidget(self.fcst_region)
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
@@ -2417,7 +4345,7 @@ class WeatherLauncherApp(QMainWindow):
             ["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=60)
         self.fcst_ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Specialty Plots → Polar (analysis + F-hr forecasts).")
+            "use Regional Maps → POLAR (S-POLAR row; analysis + F-hr forecasts).")
         self.fcst_ant_domain.setVisible(False)
         top.addWidget(self.fcst_ant_domain)
         self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
@@ -2431,7 +4359,7 @@ class WeatherLauncherApp(QMainWindow):
             ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
         self.fcst_arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Specialty Plots → Polar (analysis + F-hr forecasts).")
+            "use Regional Maps → POLAR (N-POLAR row; analysis + F-hr forecasts).")
         self.fcst_arc_domain.setVisible(False)
         top.addWidget(self.fcst_arc_domain)
         self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
@@ -2917,6 +4845,13 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_basin.setEnabled(False)
         f2.addWidget(self.sat_basin)
         self._storm_map = {}
+        # Per-storm NRL tcweb availability: {product: {platform, sensor, count,
+        # latest}} once probed, None while unknown (no storm picked / probe in
+        # flight / probe failed). None means "don't gate" -- never hide a product
+        # just because the network hiccuped.
+        self._mw_avail = None
+        self._mw_avail_storm = None      # storm arg the cached map belongs to
+        self._mw_avail_seq = 0           # stale-response guard for the probe thread
         self._STORM_HINT = "type 09W/05L • or ⟳ Storms"
         self._STORM_PLACEHOLDERS = {self._STORM_HINT, "click ⟳ Storms",
                                     "loading…", "(none active)", ""}
@@ -2930,6 +4865,12 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
+        # Microwave availability readout: a storm only carries the products its
+        # overpasses happened to deliver, so the product menu is gated per storm
+        # (see _refresh_mw_availability). Only shown on the tcweb floater.
+        self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
+        self.sat_mw_status.setVisible(False)
+        f2.addWidget(self.sat_mw_status)
         self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
         f2.addWidget(QLabel("Source"))
         self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
@@ -2958,7 +4899,7 @@ class WeatherLauncherApp(QMainWindow):
         af.addWidget(QLabel("Frames"))
         self.sat_frames = _entry(width=52, text="12"); af.addWidget(self.sat_frames)
         af.addWidget(QLabel("FPS"))
-        self.sat_fps = _entry(width=46, text="10"); af.addWidget(self.sat_fps)
+        self.sat_fps = _entry(width=46, text="5"); af.addWidget(self.sat_fps)
         note = QLabel("(full-res loop + MP4 auto-saved)"); note.setObjectName("Muted")
         af.addWidget(note); af.addStretch(1)
 
@@ -2972,6 +4913,14 @@ class WeatherLauncherApp(QMainWindow):
         # carry GLM, so re-evaluate the toggle when either changes.
         self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # A new storm means a different set of microwave passes -> re-probe which
+        # tcweb products actually exist and re-gate the menu. Debounced: the storm
+        # box is editable, so typing "09W" would otherwise fire three probes.
+        self._mw_probe_timer = QTimer(self)
+        self._mw_probe_timer.setSingleShot(True)
+        self._mw_probe_timer.timeout.connect(self._refresh_mw_availability)
+        self.sat_storm.currentTextChanged.connect(
+            lambda _t: self._mw_probe_timer.start(600))
         self.sat_bird.setCurrentText("GOES-East (GOES-19)")
         self._on_sat_change()
 
@@ -2989,10 +4938,16 @@ class WeatherLauncherApp(QMainWindow):
             ["conus", "chase", "nw", "sw", "gb", "nplains", "cplains", "splains",
              "mw", "gl", "ne", "ec", "se",
              "alaska", "hawaii", "pr", "guam"], "conus", width=120)
+        self.radar_region.setToolTip(
+            "MRMS mosaic region. For smaller, more-zoomed views, click 🗺 Map and "
+            "use the ‘Sub-sectors’ dropdown to split a sector into a 2×2 / 3×3 / "
+            "4×4 grid — or SHIFT-drag your own box.")
         r1.addWidget(self.radar_region)
         rmap_b = _btn("🗺 Map", self.on_radar_map_pick, width=66, kind="outline")
         rmap_b.setToolTip("Pick the MRMS region on a map — CONUS sectors plus "
-                          "Alaska/Hawaii/PR/Guam insets")
+                          "Alaska/Hawaii/PR/Guam insets. The ‘Sub-sectors’ dropdown "
+                          "splits a sector into a 2×2 / 3×3 / 4×4 grid of smaller "
+                          "boxes; SHIFT-drag draws a custom box.")
         r1.addWidget(rmap_b)
         r1.addWidget(QLabel("Product"))
         self.radar_product = _combo(
@@ -3016,7 +4971,7 @@ class WeatherLauncherApp(QMainWindow):
         r2.addWidget(QLabel("Frames"))
         self.radar_frames = _entry(width=52, text="12"); r2.addWidget(self.radar_frames)
         r2.addWidget(QLabel("FPS"))
-        self.radar_fps = _entry(width=46, text="8"); r2.addWidget(self.radar_fps)
+        self.radar_fps = _entry(width=46, text="5"); r2.addWidget(self.radar_fps)
         note = QLabel("(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
         note.setObjectName("Muted"); r2.addWidget(note); r2.addStretch(1)
 
@@ -3125,6 +5080,175 @@ class WeatherLauncherApp(QMainWindow):
                 self.sat_storm.setCurrentText(self._STORM_HINT)
         elif cur in self._STORM_PLACEHOLDERS:
             self.sat_storm.setCurrentText("")
+        # The menu was just rebuilt from scratch, so re-apply the per-storm
+        # microwave gating (and kick off a probe if we've never seen this storm).
+        self._refresh_mw_availability()
+
+    # ------------------------------------------------------------------
+    # Passive-microwave product gating (NRL tcweb)
+    # ------------------------------------------------------------------
+    # tcweb serves whatever the polar orbiters happened to deliver for THAT
+    # storm: an ATMS-only system has no 37 GHz ring, a storm no ASCAT swath has
+    # crossed has no 'windspeed', and an invest may only have a handful of GEO
+    # passthroughs. Offering the full 47-product menu regardless means most
+    # picks fail at render time with "no pass for storm". So we probe
+    # /products/summary via `sat.py --mw-availability` and gray out everything
+    # the selected cyclone can't actually draw.
+
+    def _refresh_mw_availability(self):
+        """Re-gate the microwave product menu for the currently selected storm,
+        probing tcweb in a worker thread if this storm isn't cached yet. Cheap
+        and idempotent: a no-op off the tcweb floater, and the cached map is
+        re-applied without a network round-trip when only the menu was rebuilt."""
+        if self._current_region() != "tcweb_floater":
+            self._apply_mw_availability()      # un-gate any other menu
+            return
+        storm = self._selected_storm_arg()
+        if not storm:                          # nothing picked -> everything open
+            self._mw_avail, self._mw_avail_storm = None, None
+            self._apply_mw_availability()
+            return
+        if storm == self._mw_avail_storm:      # already probed this storm
+            self._apply_mw_availability()
+            return
+
+        self._mw_avail, self._mw_avail_storm = None, storm
+        self._mw_avail_seq += 1
+        seq = self._mw_avail_seq
+        basin = self._selected_basin()
+        self._apply_mw_availability(probing=True)
+
+        script = SCRIPT_FILES.get("sat")
+        if not (script and os.path.exists(script)):
+            return
+
+        def _work():
+            avail = {}
+            try:
+                out = subprocess.run(
+                    [sys.executable, script, "--mw-availability",
+                     "--storm", storm, "--basin", basin],
+                    capture_output=True, text=True, timeout=90)
+                for ln in (out.stdout or "").splitlines():
+                    if not ln.startswith("MWPROD "):
+                        continue
+                    parts = ln[7:].split("|")
+                    if len(parts) < 5:
+                        continue
+                    prod, plat, sens, count, latest = parts[:5]
+                    # Rows arrive newest-first, so the first hit per product is
+                    # the freshest platform -- keep it, just sum the frame counts.
+                    row = avail.setdefault(prod, {"platform": plat, "sensor": sens,
+                                                  "count": 0, "latest": latest})
+                    try:
+                        row["count"] += int(count)
+                    except ValueError:
+                        pass
+            except Exception as e:
+                print(f"tcweb availability probe failed: {e}", file=sys.stderr)
+                avail = None                    # unknown -> leave the menu open
+
+            def _apply():
+                if seq != self._mw_avail_seq:   # a newer probe already won
+                    return
+                self._mw_avail = avail
+                self._apply_mw_availability()
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_mw_availability(self, probing=False):
+        """Paint the current availability map onto the product combo: unavailable
+        products go disabled + faint (and unselectable in the popup), available
+        ones get their platform/sensor and frame age appended so you can see at a
+        glance which pass you'd be pulling. Falls fully open when availability is
+        unknown (no storm, probe in flight, or probe failed)."""
+        region = self._current_region()
+        model = self.sat_product.model()
+        is_mw = region == "tcweb_floater"
+        products = self.sat_product_codes.get(region, {})
+        gate = self._mw_avail if is_mw else None
+
+        first_ok = None
+        for i in range(self.sat_product.count()):
+            item = model.item(i) if hasattr(model, "item") else None
+            code = self.sat_product.itemText(i).split(" - ")[0].strip()
+            if gate is None:
+                # Nothing to gate on. Strip any suffix a previous storm left
+                # behind (tcweb only -- other menus are never rewritten).
+                if is_mw:
+                    self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                if item is not None:
+                    item.setEnabled(True)
+                    item.setForeground(QColor(C("text")))
+                    item.setToolTip("")
+                continue
+            base = f"{code} - {products.get(code, '')}"
+            row = gate.get(code)
+            ok = row is not None
+            if ok and first_ok is None:
+                first_ok = i
+            self.sat_product.setItemText(
+                i, f"{base}   [{self._mw_age_str(row['latest'])} · {row['platform']}]"
+                if ok else f"{base}   [no pass]")
+            if item is not None:
+                item.setEnabled(ok)
+                item.setForeground(QColor(C("text") if ok else C("text_faint")))
+                item.setToolTip(
+                    f"{row['count']} frame(s) from {row['platform']}/{row['sensor']} — "
+                    f"latest {row['latest']} UTC" if ok else
+                    "No pass carrying this product for the selected storm — "
+                    "check '⧗ Next passes' for when one is due")
+
+        # Status readout + don't leave a dead product selected.
+        self.sat_mw_status.setVisible(is_mw)
+        if not is_mw:
+            return
+        if probing:
+            self.sat_mw_status.setText("checking passes…")
+            self.sat_mw_status.setToolTip("")
+        elif gate is None:
+            self.sat_mw_status.setText("pick a storm to filter products")
+            self.sat_mw_status.setToolTip(
+                "With a storm selected, products the NRL tcweb archive has no pass "
+                "for are grayed out.")
+        else:
+            n_ok = sum(1 for c in products if c in gate)
+            self.sat_mw_status.setText(f"{n_ok}/{len(products)} products available")
+            self.sat_mw_status.setToolTip(
+                "Grayed-out products have no pass for this storm in the NRL tcweb "
+                "archive. Hit '⧗ Next passes' for when the next overpass is due.")
+            cur = self.sat_product.currentText().split(" - ")[0].strip()
+            if cur not in gate:
+                # Prefer the money products (eyewall / RI ring) when bumping off a
+                # dead selection, else just the first thing this storm actually has.
+                pick = next((c for c in ("color89", "color37", "89pct", "37V", "color91")
+                             if c in gate), None)
+                idx = (self.sat_product.findText(f"{pick} - ", Qt.MatchFlag.MatchStartsWith)
+                       if pick else -1)
+                if idx < 0:
+                    idx = first_ok if first_ok is not None else -1
+                if idx >= 0:
+                    self.sat_product.setCurrentIndex(idx)
+
+    @staticmethod
+    def _mw_age_str(latest):
+        """'2026-07-25 09:28:59' -> '1.4h' / '22m' age tag, or '?' if unparseable."""
+        if not latest:
+            return "?"
+        txt = str(latest).split(".")[0].strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                t = datetime.strptime(txt, fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        else:
+            return "?"
+        mins = (datetime.now(timezone.utc) - t).total_seconds() / 60.0
+        if mins < 0:
+            return "new"
+        return f"{mins:.0f}m" if mins < 90 else f"{mins / 60:.1f}h"
 
     def _sync_glm_enabled(self, region=None):
         """Enable the GLM Lightning toggle only where flashes can actually render.
@@ -3215,6 +5339,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.clear()
         self.sat_storm.setCurrentText(self._STORM_HINT)
         self.sat_storm.blockSignals(False)
+        self._refresh_mw_availability()     # storm gone -> un-gate the menu
 
     def _selected_storm_arg(self):
         raw = self.sat_storm.currentText().strip()
@@ -3259,6 +5384,9 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm.addItems(labels)
         self.sat_storm.setCurrentText(labels[0] if labels else "(none active)")
         self.sat_storm.blockSignals(False)
+        # Signals were blocked through the repopulate, so probe the auto-selected
+        # storm's microwave availability by hand.
+        self._refresh_mw_availability()
 
     # ----------------------------------------------------------------------
     # Analysis / forecast run handlers
@@ -3341,6 +5469,8 @@ class WeatherLauncherApp(QMainWindow):
         "CPC 6-10 Day Precip Outlook": "cpc610p",
         "CPC 8-14 Day Temp Outlook": "cpc814t",
         "CPC 8-14 Day Precip Outlook": "cpc814p",
+        "Watches / Warnings / Advisories": "wwa",
+        "Mesoscale Discussions (SPC + WPC)": "md",
     }
 
     # Current-issuance outlook subcommands (weather_maps.py): no --past
@@ -3365,6 +5495,19 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "regional_itcz", None) is not None
                 and self.regional_itcz.isChecked()):
             cmd.append("--itcz")
+
+    def _sync_hatch_enabled(self):
+        """Enable the Hatching toggle only when an SPC/WPC outlook — the only
+        products that draw hatched overlays — is the current CONUS selection;
+        gray it out otherwise so it can't read as if it hatches every product.
+        Purely a UI affordance: on_run_conus still reads .isChecked() (a
+        disabled checkbox keeps its state), and it only appends --no-hatch for
+        outlook products anyway."""
+        hatch = getattr(self, "conus_hatch", None)
+        if hatch is None:
+            return
+        prod = self.conus_map_type.currentText()
+        hatch.setEnabled(prod.startswith(("SPC ", "WPC ")))
 
     def on_run_atl(self):
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -3397,20 +5540,8 @@ class WeatherLauncherApp(QMainWindow):
             if not (script_name and os.path.exists(script_name)):
                 self._error(f"Script not found: {script_name}")
                 return
-            cmd = [sys.executable, script_name, hazard]
-            # The past-hrs switch doubles as "day-by-day loop" here — these
-            # are forecast days, so the archive range slider is ignored.
-            if (getattr(self, "conus_anim", None) is not None
-                    and self.conus_anim.isChecked()):
-                if hazard == "all":
-                    self._error("Animate one hazard at a time — 'All Hazards' "
-                                "renders the five calendar charts instead.")
-                    return
-                cmd += ["--animate", "--fps", self._read_fps(self.conus_fps, 2)]
-                self._anim_reset()
-                self._spawn_job(cmd, want_anim=True)
-                return
-            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            self._spawn_job([sys.executable, script_name, hazard],
+                            output_image_name="DYNAMIC_CONUS")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -3426,24 +5557,50 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_hatch", None) is not None
                 and not self.conus_hatch.isChecked()):
             cmd += ["--no-hatch"]
-        # Past-hour archive animation (weather_maps.py --past ... --animate).
-        if getattr(self, "conus_anim", None) is not None and self.conus_anim.isChecked():
-            if subcommand in self._OUTLOOK_CODES:
-                self._error("Outlook charts are current-issuance only — there "
-                            "are no archived hours to animate.")
+        if (subcommand == "wwa"
+                and getattr(self, "conus_wwa_radar", None) is not None
+                and self.conus_wwa_radar.isChecked()):
+            cmd += ["--radar"]
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_conus_past(self):
+        """Archive row: animate the selected product over the past-hour
+        window (weather_maps.py --past B-A/step --animate), with its own
+        sector zoom. 14-day-severe products branch to severe_outlook.py
+        --animate — a day-by-day FORECAST loop, so the archive window and
+        step don't apply there."""
+        label = self.conus_past_type.currentText()
+        hazard = self._SEV14_CMD.get(label)
+        if hazard:
+            script_name = SCRIPT_FILES.get("severe14")
+            if not (script_name and os.path.exists(script_name)):
+                self._error(f"Script not found: {script_name}")
                 return
-            a, b = self.conus_rng.get()
-            if b <= a:
-                self._error("Drag the past-hour range handles apart to pick "
-                            "an animation window.")
-                return
-            step = self.conus_step.currentText() or "1"
-            fps = self._read_fps(self.conus_fps, 8)
-            cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+            cmd = [sys.executable, script_name, hazard,
+                   "--animate", "--fps", self._read_fps(self.conus_fps, 2)]
             self._anim_reset()
             self._spawn_job(cmd, want_anim=True)
             return
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(label, "mslp")
+        script_name = SCRIPT_FILES.get("conus_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        a, b = self.conus_rng.get()
+        if b <= a:
+            self._error("Drag the past-hour range handles apart to pick "
+                        "an animation window.")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        sector = self._CONUS_SECTORS.get(self.conus_past_sector.currentText())
+        if sector:
+            cmd += ["--sector", sector]
+        step = self.conus_step.currentText() or "1"
+        fps = self._read_fps(self.conus_fps, 8)
+        cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+        self._anim_reset()
+        self._spawn_job(cmd, want_anim=True)
 
     def on_run_au(self):
         # Analysis only (0-hr latest run). AU forecasts run from the Forecast card.
@@ -3498,6 +5655,30 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
+    def on_run_epac(self):
+        # Analysis only (0-hr latest run). EPAC forecasts run from the Forecast card.
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(self.epac_map_type.currentText(), "mslp")
+        script_name = SCRIPT_FILES.get("epac_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        self._maybe_itcz(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    def on_run_cpac(self):
+        # Analysis only (0-hr latest run). CPAC forecasts run from the Forecast card.
+        cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
+        subcommand = cmd_map.get(self.cpac_map_type.currentText(), "mslp")
+        script_name = SCRIPT_FILES.get("cpac_maps")
+        if not (script_name and os.path.exists(script_name)):
+            self._error(f"Script not found: {script_name}")
+            return
+        cmd = [sys.executable, script_name, subcommand]
+        self._maybe_itcz(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
     def on_run_eu(self):
         # Analysis only (0-hr latest run). EU forecasts run from the Forecast card.
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -3541,7 +5722,8 @@ class WeatherLauncherApp(QMainWindow):
     # the OCONUS scripts are GFS-only and (for AU) take a --domain.
     _FCST_REGION_SCRIPT = {
         "CONUS": "fcst_maps", "ATL": "atl_maps", "EU": "eu_maps",
-        "WPAC": "wpac_maps", "AU": "au_maps", "MIDEAST": "mideast_maps",
+        "WPAC": "wpac_maps", "EPAC": "epac_maps", "CPAC": "cpac_maps",
+        "AU": "au_maps", "MIDEAST": "mideast_maps",
         # Forecasts use the analysis adapter at --fhr (like every OCONUS region);
         # the multi-model antarctica_forecast_maps.py companion stays CLI-only.
         "ANTARCTICA": "antarctica_maps",
@@ -3927,7 +6109,7 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 fps = int(self.sat_fps.text())
             except (ValueError, TypeError):
-                fps = 10
+                fps = 5
             fps = max(1, min(30, fps))
             safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
             out_dir = os.path.join(fb_paths.output_dir("sat"), f"anim_{region}_{safe_prod}")
@@ -4212,11 +6394,21 @@ class WeatherLauncherApp(QMainWindow):
             data = {}
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
+        self.anthropic_key = str(data.get("anthropic_key", "") or "")
+        self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-4-8")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Recently launched products (titles), newest first — powers the
+        # command palette's empty-state "Recent" list. Merge-written on launch.
+        rp = data.get("recent_products", [])
+        self._recent_products = [str(x) for x in rp][:8] if isinstance(rp, list) else []
         if self.eumetsat_key:
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
             os.environ["EUMETSAT_SECRET"] = self.eumetsat_secret
+        # Spawned briefing jobs inherit these from the GUI environment.
+        if self.anthropic_key:
+            os.environ["ANTHROPIC_API_KEY"] = self.anthropic_key
+        os.environ["FROSTBYTE_BRIEFING_MODEL"] = self.briefing_model
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
@@ -4268,6 +6460,49 @@ class WeatherLauncherApp(QMainWindow):
             self.eum_status_label.setText("EUMETSAT: no key — SEVIRI (Europe/Africa/Mid-East) gated")
             self.eum_status_label.setStyleSheet(f"color:{C('warning')};")
 
+    def setup_guides_tab(self):
+        """The Guides tab collects the illustrated 'how do I read this?' reference
+        guides for the satellite RGB products. Each button pops a scrollable page
+        view with an Open-PDF button; the guides themselves are built by
+        make_rgb_guides.py. (The User Guide and Theory & Math PDFs keep their own
+        buttons on the Jobs bar, per Evan's request.)"""
+        page = self._tab_pages["Guides"]
+        lay = page.layout()
+
+        card = QFrame(); card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(10, 8, 10, 8)
+        v.addWidget(_section_header(
+            "Satellite RGB Reading Guides",
+            "Illustrated, source-faithful guides to reading each multispectral "
+            "RGB — the recipe, what every color means, and the common gotchas. "
+            "Each opens an in-app page view with an Open-PDF button for the "
+            "print/share copy."))
+
+        grid_w = QWidget()
+        grid = QGridLayout(grid_w)
+        grid.setContentsMargins(0, 6, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        v.addWidget(grid_w)
+
+        # A scannable emoji per guide (falls back to a book for anything new).
+        emoji = {"daycloudphase": "☁", "ntmicro": "🌙", "fire": "🔥",
+                 "sandwich": "🥪", "airmass": "🌀", "dust": "🏜",
+                 "dayconvection": "⛈"}
+        for i, (base, title, tip) in enumerate(RGB_GUIDES):
+            b = _btn(f"{emoji.get(base, '📖')}  {title}",
+                     lambda _=False, base=base, title=title: self._show_guide(base, title),
+                     kind="outline")
+            b.setToolTip(tip)
+            b.setMinimumHeight(38)
+            grid.addWidget(b, i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
+
     def setup_settings_tab(self):
         page = self._tab_pages["Settings"]
         lay = page.layout()
@@ -4310,6 +6545,59 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(footer)
 
         lay.addWidget(frame)
+
+        # --- Anthropic API key (optional) for AI weather briefings ---
+        aframe = QFrame(); aframe.setObjectName("Surface")
+        aframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        av = QVBoxLayout(aframe); av.setContentsMargins(12, 12, 12, 12)
+        atitle = QLabel("Anthropic API key  —  AI weather briefings (optional)")
+        atitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        av.addWidget(atitle)
+        adesc = QLabel(
+            "Optional. Enables the AI-written briefing (click any map → “Weather "
+            "briefing here”). Without a key, briefings still work from a built-in "
+            "template — this just upgrades the wording to a forecaster-style write-up.\n"
+            "Get a personal key at https://platform.claude.com  →  API keys "
+            "(usage-billed: a briefing is ~a few cents on Opus, well under a cent on "
+            "Haiku). This is a developer API key, NOT a Claude Pro/Max subscription.")
+        adesc.setObjectName("Muted")
+        av.addWidget(adesc)
+
+        arow = _hrow(av)
+        alab = QLabel("API Key"); alab.setFixedWidth(120); arow.addWidget(alab)
+        self.settings_anthropic_entry = _entry(width=420, password=True)
+        self.settings_anthropic_entry.setPlaceholderText("sk-ant-...")
+        arow.addWidget(self.settings_anthropic_entry, 1)
+
+        arow = _hrow(av)
+        alab = QLabel("Briefing model"); alab.setFixedWidth(120); arow.addWidget(alab)
+        self.settings_model_combo = _combo(list(self._BRIEFING_MODELS),
+                                           width=260)
+        arow.addWidget(self.settings_model_combo)
+        mhint = QLabel("Opus = best · Haiku = cheapest")
+        mhint.setObjectName("Muted"); arow.addWidget(mhint)
+        arow.addStretch(1)
+
+        abtns = _hrow(av)
+        abtns.addWidget(_btn("Save", self._save_anthropic_key, width=90))
+        aclr = _btn("Clear", self._clear_anthropic_key, width=90)
+        aclr.setStyleSheet(f"background:{C('surface_high')};")
+        abtns.addWidget(aclr)
+        abtns.addStretch(1)
+        self._anthropic_shown = False
+        abtns.addWidget(_btn("Show key", self._toggle_anthropic_visibility,
+                             width=110, kind="outline"))
+
+        self.anthropic_status_label = QLabel("")
+        av.addWidget(self.anthropic_status_label)
+        afooter = QLabel("Stored locally in plain text in your user config folder; it is "
+                         "your personal key and is never bundled with the app. Each user "
+                         "supplies their own — do not share your key.")
+        afooter.setObjectName("Faint")
+        av.addWidget(afooter)
+        lay.addWidget(aframe)
+
         lay.addStretch(1)
 
         if self.eumetsat_key:
@@ -4317,11 +6605,79 @@ class WeatherLauncherApp(QMainWindow):
         if self.eumetsat_secret:
             self.settings_secret_entry.setText(self.eumetsat_secret)
         self._update_eum_status()
+        if self.anthropic_key:
+            self.settings_anthropic_entry.setText(self.anthropic_key)
+        # Select the saved model (fall back to the first option).
+        for disp, mid in self._BRIEFING_MODELS.items():
+            if mid == self.briefing_model:
+                self.settings_model_combo.setCurrentText(disp)
+                break
+        self._update_anthropic_status()
 
     def _toggle_secret_visibility(self):
         self._secret_shown = not getattr(self, "_secret_shown", False)
         self.settings_secret_entry.setEchoMode(
             QLineEdit.EchoMode.Normal if self._secret_shown else QLineEdit.EchoMode.Password)
+
+    # ----------------------------------------------------------------------
+    # Anthropic API key (optional) — AI weather briefings
+    # ----------------------------------------------------------------------
+    _BRIEFING_MODELS = {
+        "Claude Opus 4.8 (best)": "claude-opus-4-8",
+        "Claude Sonnet 5 (balanced)": "claude-sonnet-5",
+        "Claude Haiku 4.5 (cheapest)": "claude-haiku-4-5",
+    }
+
+    def _has_anthropic_key(self):
+        return bool(self.anthropic_key)
+
+    def _save_anthropic_key(self):
+        key = self.settings_anthropic_entry.text().strip()
+        model = self._BRIEFING_MODELS.get(self.settings_model_combo.currentText(),
+                                          "claude-opus-4-8")
+        self.anthropic_key = key
+        self.briefing_model = model
+        if key:
+            os.environ["ANTHROPIC_API_KEY"] = key
+        else:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        os.environ["FROSTBYTE_BRIEFING_MODEL"] = model
+        try:
+            self._update_config(anthropic_key=key, briefing_model=model)
+            self._update_anthropic_status()
+            self._info("Settings saved",
+                       f"Anthropic key saved to:\n{self._config_path()}\n\n"
+                       f"AI briefings are now "
+                       f"{'enabled — click a map → Weather briefing here.' if key else 'off (template briefings still work).'}")
+        except Exception as e:                       # noqa: BLE001
+            self._error(f"Could not write settings:\n{e}", title="Save failed")
+
+    def _clear_anthropic_key(self):
+        self.anthropic_key = ""
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        self.settings_anthropic_entry.clear()
+        try:
+            self._update_config(anthropic_key="")
+        except Exception:                            # noqa: BLE001
+            pass
+        self._update_anthropic_status()
+
+    def _update_anthropic_status(self):
+        if not hasattr(self, "anthropic_status_label"):
+            return
+        if self._has_anthropic_key():
+            self.anthropic_status_label.setText(
+                f"Anthropic: ✓ key set — AI briefings enabled ({self.briefing_model})")
+            self.anthropic_status_label.setStyleSheet(f"color:{C('success')};")
+        else:
+            self.anthropic_status_label.setText(
+                "Anthropic: no key — briefings use the built-in template")
+            self.anthropic_status_label.setStyleSheet(f"color:{C('warning')};")
+
+    def _toggle_anthropic_visibility(self):
+        self._anthropic_shown = not getattr(self, "_anthropic_shown", False)
+        self.settings_anthropic_entry.setEchoMode(
+            QLineEdit.EchoMode.Normal if self._anthropic_shown else QLineEdit.EchoMode.Password)
 
     # ----------------------------------------------------------------------
     # Specialty Plots tab (sub-tabs)
@@ -4331,10 +6687,10 @@ class WeatherLauncherApp(QMainWindow):
         lay = page.layout()
         sub = QTabWidget()
         lay.addWidget(sub)
-        self.specialty_subtabs = sub   # _goto_polar_tab jumps here
+        self.specialty_subtabs = sub
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
-                     "Polar", "Space & Astro", "Climate", "Hydrology"):
+                     "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
@@ -4651,32 +7007,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_windrose, width=60))
 
-        # --- Polar: Antarctica circumpolar overview (antarctica_polar.py) ---
-        polar = sub_pages["Polar"]
-        r = _hrow(polar)
-        r.addWidget(_bold("Antarctic Polar"))
-        self.polar_product = _combo(
-            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
-             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
-        r.addWidget(self.polar_product)
-        self.polar_fhr = _entry("F-hr (0=analysis)", width=130); r.addWidget(self.polar_fhr)
-        self.polar_latmax = _entry("Lat edge (dflt -50)", width=140); r.addWidget(self.polar_latmax)
-        self.polar_lon0 = _entry("Lon at top (dflt 0)", width=150); r.addWidget(self.polar_lon0)
-        r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=60))
-
-        # --- Polar: Arctic circumpolar overview (arctic_polar.py) ---
-        r = _hrow(polar)
-        r.addWidget(_bold("Arctic Polar"))
-        self.arc_polar_product = _combo(
-            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
-             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
-        r.addWidget(self.arc_polar_product)
-        self.arc_polar_fhr = _entry("F-hr (0=analysis)", width=130); r.addWidget(self.arc_polar_fhr)
-        self.arc_polar_latmin = _entry("Lat edge (dflt 50)", width=140); r.addWidget(self.arc_polar_latmin)
-        self.arc_polar_lon0 = _entry("Lon at top (dflt 0)", width=150); r.addWidget(self.arc_polar_lon0)
-        r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_arctic_polar, width=60))
+        # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
+        # arctic_polar.py) moved to Regional Maps → POLAR section, where they sit
+        # beneath their ANTARCTICA / ARCTIC sector counterparts. Their widgets
+        # (self.polar_* / self.arc_polar_*) and handlers live there now.
 
         # --- Space & Astro: sun/moon/twilight (astro.py) + SWPC aurora disc
         #     + space-weather charts + HF propagation maps -------------------
@@ -4771,6 +7105,46 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
 
+        # Single-station hydrograph: type a UGC / gauge id / ICAO / lat-lon (or
+        # click 🗺 to pick a gauge on a map) and get its stage trace +
+        # flood-category bands (the same 'gauge' product the click-to-inspect
+        # "River gauge here" menu produces).
+        r = _hrow(hyd)
+        r.addWidget(_bold("Single River Gauge"))
+        self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
+        r.addWidget(self.hydro_gauge_loc, 1)
+        gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
+        r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
+
+        # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
+        snow = sub_pages["Snow"]
+        r = _hrow(snow)
+        r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
+        self.snow_product = _combo(
+            ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
+             "Snowfall — Kuchera (GFS)", "Snowfall — 10:1 (GFS)"],
+            "Snow depth (SNODAS)", width=210)
+        r.addWidget(self.snow_product)
+        self.snow_region = _combo(
+            ["CONUS", "Western U.S.", "Rockies", "Sierra / California",
+             "Pacific NW / Cascades", "Upper Midwest / Great Lakes", "Northeast",
+             "Europe", "Middle East", "Himalaya / Central Asia",
+             "SE Australia / New Zealand", "Greenland / Arctic",
+             "Northern Hemisphere"],
+            "CONUS", width=210)
+        r.addWidget(self.snow_region)
+        r.addWidget(QLabel("forecast length:"))
+        self.snow_hours = _combo(["24 h", "48 h", "72 h", "96 h", "120 h"],
+                                 "72 h", width=80)
+        r.addWidget(self.snow_hours)
+        gl = QLabel("SNODAS = analysis (today) · GFS Kuchera/10:1 = forecast accum")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_snow, width=60))
+
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx)
         r.addWidget(_bold("HF Propagation"))
@@ -4842,6 +7216,17 @@ class WeatherLauncherApp(QMainWindow):
             if dlg.generate_now:
                 self.on_run_conus()
 
+    def on_conus_past_sector_map(self):
+        """Archive row: pick the SPC sector zoom for the past-hour scroll."""
+        dlg = SimpleBoxMapDialog(
+            self, "Select archive-scroll sector",
+            boxes=build_conus_sector_boxes(self._CONUS_SECTORS),
+            note="weather_maps.py --past SPC mesoanalysis zooms")
+        if dlg.exec() and dlg.picked_key:
+            self.conus_past_sector.setCurrentText(dlg.picked_key)
+            if dlg.generate_now:
+                self.on_run_conus_past()
+
     def on_au_domain_map(self):
         """AU analysis row: pick the BoM city domain on a map."""
         boxes = {code: (name, ext)
@@ -4854,38 +7239,35 @@ class WeatherLauncherApp(QMainWindow):
             if dlg.generate_now:
                 self.on_run_au()
 
-    def _goto_polar_tab(self):
-        """Navigate to Specialty Plots → Polar (the round South-Polar charts)."""
-        for i in range(self.tabs.count()):
-            if self.tabs.tabText(i) == "Specialty Plots":
-                self.tabs.setCurrentIndex(i)
-                break
-        st = getattr(self, "specialty_subtabs", None)
-        if st is not None:
-            for i in range(st.count()):
-                if st.tabText(i) == "Polar":
-                    st.setCurrentIndex(i)
-                    break
+    def _goto_polar_tab(self, arctic=False):
+        """Navigate to Regional Maps → POLAR section (the round circumpolar
+        charts). `arctic` picks which counterpart row to scroll to / flash:
+        the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar overview."""
+        self._goto_tab("Regional Maps")
+        w = getattr(self, "arc_polar_product" if arctic else "polar_product", None)
+        if w is not None:
+            self._ensure_visible(w)
+            self._flash_widget(w)
 
     def on_ant_domain_map(self, fcst=False):
         """Antarctica rows (analysis + forecast): pick the sector on a map.
         A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to Specialty Plots → Polar, where the round whole-continent
-        charts live (this is THE discoverable path to the polar products)."""
+        it jumps to Regional Maps → POLAR (the S-POLAR row), where the round
+        whole-continent charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_ant_domains().items()}
         # Big background box: clickable anywhere the sectors aren't (most of
         # the interior). SectorBoxItem z-orders by 1/area, so it never covers
         # the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Specialty → Polar)", [-180.0, 180.0, -90.0, -50.0])
+                          "(Regional Maps → POLAR)", [-180.0, 180.0, -90.0, -50.0])
         dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
                                  boxes=boxes,
                                  note="Sectors → antarctica charts · POLAR box "
                                       "→ round South-Polar suite")
         if dlg.exec() and dlg.picked_key:
             if dlg.picked_key == "POLAR":
-                self._goto_polar_tab()
+                self._goto_polar_tab(arctic=False)
                 return
             (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
             if dlg.generate_now:
@@ -4894,21 +7276,21 @@ class WeatherLauncherApp(QMainWindow):
     def on_arc_domain_map(self, fcst=False):
         """Arctic rows (analysis + forecast): pick the sector on a map. A
         full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to Specialty Plots → Polar, where the round whole-Arctic charts
-        live (this is THE discoverable path to the polar products)."""
+        jumps to Regional Maps → POLAR (the N-POLAR row), where the round
+        whole-Arctic charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_arc_domains().items()}
         # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
         # z-orders by 1/area, so it never covers the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Specialty → Polar)", [-180.0, 180.0, 50.0, 90.0])
+                          "(Regional Maps → POLAR)", [-180.0, 180.0, 50.0, 90.0])
         dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
                                  boxes=boxes,
                                  note="Sectors → arctic charts · POLAR box "
                                       "→ round North-Polar suite")
         if dlg.exec() and dlg.picked_key:
             if dlg.picked_key == "POLAR":
-                self._goto_polar_tab()
+                self._goto_polar_tab(arctic=True)
                 return
             (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)
             if dlg.generate_now:
@@ -4989,11 +7371,14 @@ class WeatherLauncherApp(QMainWindow):
         menu = QMenu(self)
         a_spc = menu.addAction(f"SPC Outlook — {code.upper()}")
         a_wwa = menu.addAction(f"WWA Alerts — {code.upper()}")
+        a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
         chosen = menu.exec(QCursor.pos())
         if chosen is a_spc:
             self.on_generate_state_spc(code)
         elif chosen is a_wwa:
             self.on_generate_state_wwa(code)
+        elif chosen is a_md:
+            self.on_generate_state_md(code)
 
     def toggle_skewt_fields(self, choice):
         if choice == "Observed":
@@ -5630,6 +8015,54 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
+    def on_run_hydro_gauge(self):
+        loc = self.hydro_gauge_loc.text().strip()
+        if not loc:
+            self._error("Enter a UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon "
+                        "— or click 🗺 Map to pick a gauge.")
+            return
+        script = SCRIPT_FILES.get("hydro_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        cmd = [sys.executable, script, "gauge", "--loc", loc]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_hydro_gauge_map(self):
+        """Clickable river-gauge map (sector_map.py): every NWPS gauge as a
+        category-colored dot; the nearest to the cursor lights up, a click fills
+        the box with its NWS id and, if the dialog's checkbox is on, plots it."""
+        dlg = GaugeMapDialog(self)
+        if not dlg.exec() or not dlg.picked_key:
+            return
+        self.hydro_gauge_loc.setText(dlg.picked_key)
+        if dlg.generate_now:
+            self.on_run_hydro_gauge()
+
+    def on_run_snow(self):
+        prod = {"Snow depth (SNODAS)": "snowdepth",
+                "Snow water equiv (SNODAS)": "swe",
+                "Snowfall — Kuchera (GFS)": "snowfall",
+                "Snowfall — 10:1 (GFS)": "snow10"}[self.snow_product.currentText()]
+        region = {"CONUS": "conus", "Western U.S.": "west", "Rockies": "rockies",
+                  "Sierra / California": "sierra", "Pacific NW / Cascades": "cascades",
+                  "Upper Midwest / Great Lakes": "midwest", "Northeast": "northeast",
+                  "Europe": "europe", "Middle East": "mideast",
+                  "Himalaya / Central Asia": "centasia",
+                  "SE Australia / New Zealand": "australia",
+                  "Greenland / Arctic": "greenland",
+                  "Northern Hemisphere": "nhemis"}[self.snow_region.currentText()]
+        script = SCRIPT_FILES.get("snow_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        out = os.path.join(fb_paths.output_dir("snow_maps"),
+                           f"snow_{prod}_{region}.png")
+        cmd = [sys.executable, script, prod, out, "--region", region]
+        if prod in ("snowfall", "snow10"):
+            cmd += ["--hours", self.snow_hours.currentText().split()[0]]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
     def on_run_astro(self):
         loc = self.astro_loc.text().strip()
         date_str = self.astro_date.text().strip()
@@ -5661,7 +8094,11 @@ class WeatherLauncherApp(QMainWindow):
             cmd.append("--interactive")
         if self.astro_light.isChecked():
             cmd.append("--light")
-        self._spawn_job(cmd, "astro_plot.png")
+        # astro.py writes to a dated dir (output/astro/<YYYYMMDD>/) and logs the
+        # real path via "✅ Generated <path>". Scrape THAT from the log rather
+        # than a bare "astro_plot.png" basename, which resolves against the CWD
+        # and silently previews a stale root-level file (the old KVPC default).
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
@@ -5682,7 +8119,9 @@ class WeatherLauncherApp(QMainWindow):
                 self._error("Time must be HH:MM (UTC).")
                 return
             cmd.append(time_str)
-        self._spawn_job(cmd, "astro_sunmap.png")
+        # Same dated-dir story as on_run_astro: scrape the real saved path from
+        # the "✅ Saved: <path>" log line instead of a bare basename in the CWD.
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_antarctica_polar(self):
         # Standalone SouthPolarStereo circumpolar overview (not a --domain adapter).
@@ -5854,7 +8293,7 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 fps = int(self.radar_fps.text())
             except (ValueError, TypeError):
-                fps = 8
+                fps = 5
             fps = max(1, min(30, fps))
             out_dir = os.path.join(fb_paths.output_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
             cmd = [sys.executable, script, region, "--product", product, *extra,

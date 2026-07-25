@@ -294,6 +294,7 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
                 continue
             try:
                 env = build_member_env([frames[m][fh] for fh in fhrs], fhrs, static)
+                env.cycle = chosen   # enables opt-in env-lag alignment (env_lag_h='auto')
                 rec = run_model(env, init, verbose=False,
                                 mpi_coeffs=mpi_coeffs_for_basin(storm_id))
                 recs.append(rec)

@@ -1,0 +1,79 @@
+\chapter{Radar Reflectivity and Moisture Correction}
+\label{ch:radar}
+
+The radar and moisture products display server-computed geophysical fields with the
+correct radiometric and unit conventions, and apply one genuine analysis step: a
+satellite clear-sky nudge to the model precipitable-water blend.
+
+\section{Reflectivity and quantitative precipitation}
+
+Radar reflectivity factor $Z$ (in \si{\milli\meter\tothe{6}\per\meter\cubed}) spans
+many orders of magnitude and is displayed logarithmically as
+\begin{equation}
+  \mathrm{dBZ}=10\log_{10}\frac{Z}{Z_0},\qquad Z_0=1\ \si{\milli\meter\tothe{6}\per\meter\cubed}.
+  \label{eq:dbz}
+\end{equation}
+The physical link between reflectivity and rain rate $R$ is the empirical
+Marshall--Palmer power law $Z=aR^{b}$; the MRMS multi-sensor QPE that FrostByte
+ingests has this relationship (and gauge/dual-pol corrections) already applied
+upstream, so the products consume the finished fields: composite reflectivity is
+displayed as-is in dBZ (masked below $5$), and accumulated QPE is converted from
+millimetres to inches,
+\begin{equation}
+  \text{QPE}_{\text{in}}=\text{QPE}_{\text{mm}}\times0.0393701 = \text{QPE}_{\text{mm}}/25.4.
+  \label{eq:qpe}
+\end{equation}
+The winter-reflectivity recolouring keys off the HRRR categorical precipitation type
+and alters only the colour table, not the data.
+
+\section{Clear-sky precipitable-water correction}
+
+The precipitable-water analysis (\S\ref{ch:cape}) blends a tiered model PWAT and then
+nudges it toward the GOES-19 total-precipitable-water retrieval in clear air. The
+retrieval is filtered to clear-sky pixels (overall data-quality flag zero,
+$0\le\text{TPW}\le120\,\si{\milli\meter}$); innovations $I=\text{obs}-\text{model}$
+are formed, gross-error-checked ($\lvert I\rvert<25\,\si{\milli\meter}$, at least
+$500$ usable points), interpolated, and applied as a damped, capped increment:
+
+\begin{modelbox}[Model — GOES TPW nudge (\texttt{apply\_goes\_tpw\_correction})]
+\begin{equation}
+  \text{PWAT}\leftarrow\text{PWAT}+0.8\,
+  \operatorname{clip}\!\Bigl(\mathcal{S}_{\sigma}\!\bigl[\mathcal{I}(I)\bigr],\,-6,\,+6\Bigr)\ \si{\milli\meter},
+  \label{eq:tpwnudge}
+\end{equation}
+\end{modelbox}
+
+\noindent
+where $\mathcal{I}$ is a linear scattered interpolation of the innovations,
+$\mathcal{S}_{\sigma}$ a Gaussian smoother ($\sigma=2.5$), and the increment is
+zeroed more than $0.6\degree$ from any retrieval so that cloudy regions keep the pure
+model value. Gain $0.8$ and clamp $\pm6\,\si{\milli\meter}$ make this a bias nudge,
+not a full retrieval.
+
+\begin{constbox}[Constants — radar and moisture]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Reflectivity mask & $<5\ \mathrm{dBZ}$ \\
+QPE conversion & $\times0.0393701\ (\si{\milli\meter}\!\to\!\si{\inch})$ \\
+TPW clear-sky gate & $\mathrm{DQF}=0$, $0\le\text{TPW}\le120\ \si{\milli\meter}$ \\
+Innovation reject & $\lvert I\rvert\ge25\ \si{\milli\meter}$; need $\ge500$ pts \\
+Nudge gain / clamp & $0.8$ / $\pm6\ \si{\milli\meter}$; radius $0.6\degree$; $\sigma=2.5$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The self-rendered MRMS reflectivity and QPE maps
+(\texttt{radar\_mrms.py}) with WWA overlay and winter recolouring, and the
+GOES-corrected PWAT analysis (\texttt{weather\_maps.py} \texttt{pwat}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} MRMS transforms are the identity for reflectivity and the
+$0.0393701$ factor for QPE (\texttt{radar\_mrms.py} 191--199); the correction lives
+in \texttt{apply\_goes\_tpw\_correction} (\texttt{weather\_maps.py} 4131--4167) and is
+skipped for archive hours (the retrieval is a current-only truth layer). Passive
+microwave products (\texttt{sat\_tcweb.py}) ingest pre-rendered NRL imagery; the only
+computed quantity there is a two-line-element overpass predictor.
+\end{implnote}

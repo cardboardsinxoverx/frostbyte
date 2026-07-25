@@ -1,0 +1,62 @@
+\chapter{Climate, Hydrology, and Snow}
+\label{ch:climate}
+
+Three sub-tabs cover the longer time scales and the water cycle: large-scale climate
+patterns, rivers, and snow.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Climate},
+\menu{Hydrology}, and \menu{Snow} sub-tabs.
+\end{findbox}
+
+\section{Climate and teleconnections}
+
+The \menu{Climate} sub-tab tracks the modes that steer weeks-to-months of weather:
+
+\begin{optbox}[Climate products]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{MJO}            & The Madden--Julian Oscillation phase diagram---which of the eight phases the tropical convection is in, and how strong.\\
+\menu{ENSO}           & El Ni\~no / La Ni\~na: the Oceanic Ni\~no Index and Ni\~no-3.4 anomaly time series with the $\pm0.5\,\degC$ event thresholds.\\
+\menu{Teleconnections}& The AO, NAO, and PNA index bars.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The \menu{Anomaly maps} card shows how far today's atmosphere departs from the
+1991--2020 climatology---500\,mb height, MSLP, or 2\,m temperature anomalies on a
+red/blue diverging scale.
+
+\section{Hydrology}
+
+The \menu{Hydrology} sub-tab plots NOAA river-gauge data. Pick a product and region and
+\uikey{Run}:
+
+\begin{optbox}[Hydrology products]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Flood status}   & Every gauge coloured by its observed flood category---action, minor, moderate, or major.\\
+\menu{Flood outlook}  & The forecast flood category at each gauge.\\
+\menu{Streamflow}     & River discharge (kcfs) on a logarithmic scale.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Clicking a georeferenced map and choosing \emph{River gauge here} pulls the point
+hydrograph for the nearest gauge---observed and forecast stage with the flood-category
+bands shaded (Chapter~\ref{ch:interactive}).
+
+\section{Snow}
+
+The \menu{Snow} sub-tab has both analysis and forecast:
+
+\begin{optbox}[Snow products]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Snow depth / SWE} & The SNODAS analysis of current snow depth and snow-water equivalent.\\
+\menu{Snowfall}         & The GFS snowfall forecast, using either the temperature-dependent Kuchera ratio or a flat $10{:}1$---set the accumulation hours.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{tipbox}
+\textbf{Kuchera vs.\ 10:1.} The Kuchera snowfall uses a variable snow-to-liquid ratio that
+grows in colder air, so it renders fluffy powder deeper than the flat $10{:}1$ and collapses
+to nothing in warm, wet columns---usually the more realistic of the two.
+\end{tipbox}

@@ -92,6 +92,10 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -510,6 +514,8 @@ def fetch_gfs_surface(extent):
         g_sp = regrid(sp_pa / 100.0, 2.0) if sp_pa is not None else None
 
         logging.info("GFS surface fields regridded to 0.1 deg.")
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = wm.blend_icon_surface(
+            grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent)
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, g_elev, g_sp
     except Exception as e:
         logging.error(f"GFS surface fetch failed: {e}")
@@ -838,8 +844,13 @@ def _apply_region_patches(domain_code):
     # SH flip #1: cyclonic-positive vorticity everywhere in the engine.
     wm.compute_vorticity = _cyclonic_vorticity
 
-    # SH flip #2: hemisphere-correct trough/ridge axes (runs on -v).
-    wm.draw_shortwave_axes = draw_shortwave_axes_sh
+    # Shortwave axes: the base engine's plane height-curvature spine method
+    # is used UNPATCHED — it is hemisphere-independent (κ > 0 = trough in
+    # BOTH hemispheres) and Southern Ocean cutoffs now ANCHOR axes instead
+    # of being suppressed, so the -v fork above is retained as reference
+    # only, mideast-style. The compute_vorticity flip #1 above must STAY
+    # for the engine's PVA branch (antarctica_polar.py runs the same engine
+    # over the full SH disc via its own wrapper).
 
 
 # ====================================================================
@@ -1258,6 +1269,8 @@ def run_mslp():
     out_path = os.path.join(
         wm.OUTPUT_DIR,
         f"ant_{DOMAIN_CODE.lower()}_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands the near-square PH/city domains
@@ -1649,6 +1662,7 @@ def main():
     for i, h in enumerate(hours):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
         if len(hours) > 1:
             print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
                   f"Rendering F{h:03d}...", flush=True)

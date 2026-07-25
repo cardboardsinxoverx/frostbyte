@@ -1,0 +1,217 @@
+\chapter{Parcel Theory and Convective Energy}
+\label{ch:cape}
+
+The convective indices are surface integrals of parcel buoyancy. FrostByte lifts a
+parcel through the model's isobaric stack, forms the virtual-temperature buoyancy
+against the environment, and integrates it with trapezoidal quadrature, resolving
+the level crossings exactly. A single engine, \texttt{compute\_parcel\_fields},
+produces the whole family---surface-based, mixed-layer, most-unstable, normalized,
+$0$--$3\,\si{\kilo\meter}$, and downdraft CAPE---by changing only how the source
+parcel is defined.
+
+\section{Buoyancy and the CAPE integral}
+
+A parcel of virtual temperature $T_{vp}$ immersed in an environment of virtual
+temperature $T_{ve}$ experiences the vertical buoyant acceleration
+\begin{equation}
+  B \;=\; g\,\frac{T_{vp}-T_{ve}}{T_{ve}}.
+  \label{eq:buoy}
+\end{equation}
+Convective available potential energy is the vertically integrated positive
+buoyancy between the level of free convection and the equilibrium level; convective
+inhibition is the integrated negative buoyancy the parcel must overcome to get
+there. Discretely, over the height stack $\{z_k\}$ with $B_k$ from
+\eqref{eq:buoy},
+
+\begin{modelbox}[Model — CAPE / CIN quadrature (\texttt{\_parcel\_areas})]
+\begin{align}
+  \CAPE &\;=\; \sum_{k}\; \tfrac12\bigl(B_k^{+}+B_{k+1}^{+}\bigr)\,\Delta z_k,
+        \qquad z_k \ge z_{\mathrm{LCL}}, \label{eq:cape}\\
+  \CIN  &\;=\; \sum_{k}\; \tfrac12\bigl(B_k^{-}+B_{k+1}^{-}\bigr)\,\Delta z_k,
+        \qquad z_{k+1}\le z_{\mathrm{LFC}}, \label{eq:cin}
+\end{align}
+\end{modelbox}
+
+\noindent
+where $B^{+}=\max(B,0)$ and $B^{-}=\min(B,0)$. At each sign change the crossing
+height is found by linear interpolation of $B$ and the straddling sub-layer is
+split, so the integral bounds fall exactly on the LFC and EL rather than snapping to
+grid levels. The positive area is accumulated only \emph{above} the LCL---below it
+the parcel ascends dry-adiabatically and any warmth is spurious. The LFC is the
+first upward zero crossing of $B$; the EL is the last downward crossing.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  % axes
+  \draw[->,frostslate,line width=0.8pt] (0,0) -- (0,7.4) node[left,font=\small]{$z$};
+  \draw[->,frostslate,line width=0.8pt] (0,0) -- (8.2,0) node[below,font=\small]{$T_v$};
+  % environment temperature (decreasing with height, slight curvature)
+  \draw[frostblue,line width=1.5pt]
+    (6.6,0) .. controls (5.4,2) and (4.0,3.6) .. (2.2,6.9)
+    node[right,font=\small,frostblue,yshift=-2pt]{environment $T_{ve}$};
+  % parcel path: dry adiabat to LCL, then moist adiabat bowing right (buoyant) then back
+  \draw[frostgold!85!black,line width=1.5pt]
+    (6.0,0) -- (5.1,1.5) % dry adiabat to LCL
+    .. controls (4.6,2.6) and (4.9,4.2) .. (4.6,5.4)
+    .. controls (4.4,6.0) and (3.2,6.6) .. (2.2,6.9);
+  % LCL marker
+  \fill[frostslate] (5.1,1.5) circle (1.6pt) node[right,font=\footnotesize,xshift=1pt]{LCL};
+  % LFC marker (where parcel crosses to warm side ~ 2.6)
+  \fill[frostslate] (4.75,2.55) circle (1.6pt) node[right,font=\footnotesize,xshift=1pt]{LFC};
+  % EL marker (upper crossing ~ 5.9)
+  \fill[frostslate] (3.35,6.05) circle (1.6pt) node[right,font=\footnotesize,xshift=1pt]{EL};
+  % CAPE shaded (parcel to the right of env, between LFC and EL)
+  \begin{scope}
+    \clip (4.75,2.55) .. controls (4.9,4.2) and (4.6,5.4) .. (3.35,6.05)
+          -- (3.35,6.05) .. controls (4.0,4.5) and (5.0,3.2) .. (4.75,2.55) -- cycle;
+    \fill[frostcyan!30] (2,2) rectangle (6,6.2);
+  \end{scope}
+  \node[frostblue,font=\footnotesize] at (5.35,4.2){CAPE};
+  % CIN shaded (parcel left of env, LCL to LFC) small sliver
+  \fill[frostgold!35] (5.1,1.5) .. controls (4.85,2.1) .. (4.75,2.55)
+        .. controls (4.95,2.1) and (5.35,1.9).. (5.1,1.5) -- cycle;
+  \node[frostgold!45!black,font=\footnotesize] at (5.75,2.0){CIN};
+\end{tikzpicture}
+\caption{Schematic parcel ascent in virtual-temperature/height coordinates. Below
+the LCL the parcel follows a dry adiabat; above it, a pseudoadiabat. Where the
+parcel is warmer (to the right of the environment sounding) it is positively
+buoyant---the cyan CAPE area, Eq.~\eqref{eq:cape}, bounded by the LFC and EL. The
+gold sliver between LCL and LFC is the negative-buoyancy CIN, Eq.~\eqref{eq:cin}.}
+\label{fig:parcel}
+\end{figure}
+
+\section{The parcel zoo}
+
+The three canonical parcels differ only in their source properties.
+
+\begin{description}[leftmargin=1.4em,style=nextline]
+\item[Surface-based (\texttt{sbcape}).] Lifted from the lowest model level. In the
+gridded engine this field is taken directly from the model GRIB surface-based
+layer rather than recomputed.
+\item[Mixed-layer (\texttt{mlcape}).] The source is the mean potential temperature
+and mean mixing ratio over the lowest \SI{100}{\hecto\pascal},
+$\overline{\theta}_{\mathrm{ML}}$ and $\overline{r}_{\mathrm{ML}}$, launched from
+the surface. This averages away shallow superadiabatic noise.
+\item[Most-unstable (\texttt{mucape}).] The source is the level of maximum
+equivalent potential temperature within the lowest \SI{300}{\hecto\pascal},
+$k_{\mathrm{mu}}=\arg\max_k \theta_e(p_k)$. This locates elevated instability that a
+surface parcel would miss.
+\end{description}
+
+\section{Derived measures}
+
+\paragraph{Normalized CAPE.}
+Dividing CAPE by the depth of the free-convective layer gives the mean buoyancy,
+which discriminates ``tall-thin'' from ``short-fat'' profiles of equal energy:
+\begin{equation}
+  \mathrm{NCAPE} \;=\; \frac{\CAPE}{\,z_{\mathrm{EL}}-z_{\mathrm{LFC}}\,}
+  \qquad(\si{\joule\per\kg\per\meter}).
+  \label{eq:ncape}
+\end{equation}
+
+\paragraph{Low-level CAPE.}
+The $0$--$3\,\si{\kilo\meter}$ CAPE (\texttt{cape3}) is the same mixed-layer
+integral \eqref{eq:cape} truncated at $z_{\text{low}}+3000\,\si{\meter}$, with the
+straddling top layer clipped linearly. It reduces exactly to full CAPE as the cap
+$\to\infty$ and serves as a low-level stretching/tornado proxy.
+
+\paragraph{Lifted index.}
+The lifted index compares the most-unstable parcel to the environment at
+\SI{500}{\hecto\pascal}, in plain (non-virtual) temperature so it matches the
+classical definition:
+\begin{equation}
+  \mathrm{LI} \;=\; T_{\text{env}}(500)\;-\;T_{\text{parcel}}(500),
+  \qquad \text{negative}\Rightarrow\text{unstable}.
+  \label{eq:li}
+\end{equation}
+The parcel temperature at \SI{500}{\hecto\pascal} is moist-adiabatic if the LCL lies
+below that level, dry-adiabatic otherwise.
+
+\section{Downdraft CAPE}
+\label{sec:dcape}
+
+Downdraft CAPE measures the energy available to a saturated, evaporatively driven
+downdraft. The source is the level of \emph{minimum} $\theta_e$ in the
+$700$--$500\,\si{\hecto\pascal}$ layer---the driest mid-level air---brought to
+saturation and descended pseudoadiabatically to the surface using the exact moist
+lapse-rate ODE \eqref{eq:moistlapse} (not the Bolton inversion; see the
+``Bolton-inversion trap'' of \S\ref{sec:pseudo}). Following the
+\citet{emanuel1994} convention it is integrated in $\ln p$ using \emph{plain}
+temperature:
+
+\begin{modelbox}[Model — downdraft CAPE (\texttt{\_dcape})]
+\begin{equation}
+  \mathrm{DCAPE} \;=\;
+  \max\!\left[\;R_d \sum_k \tfrac12\bigl(d_k+d_{k+1}\bigr)\,
+  \ln\!\frac{p_k}{p_{k+1}},\; 0\right],
+  \qquad d = T_{\text{env}}-T_{\text{parcel}} .
+  \label{eq:dcape}
+\end{equation}
+\end{modelbox}
+
+\section{The effective inflow layer}
+\label{sec:eil}
+
+Several severe-weather parameters restrict their integrals to the layer of air a
+storm can actually ingest. FrostByte follows \citet{thompson2007}: a parcel is
+lifted from every level in the lowest \SI{300}{\hecto\pascal}, and a level belongs
+to the effective inflow layer when
+
+\begin{constbox}[Effective inflow-layer membership]
+\centering
+$\CAPE \ge 100\ \si{\joule\per\kg}\quad\text{and}\quad
+ \CIN \ge -250\ \si{\joule\per\kg}.$
+\end{constbox}
+
+\noindent
+The effective base is the lowest qualifying level and the effective top is the
+highest \emph{contiguous} level still meeting both thresholds---a qualifying layer
+aloft cannot restart the count. This layer, together with the most-unstable
+equilibrium level, defines the effective bulk shear and effective helicity of
+Chapter~\ref{ch:shear}.
+
+\section{Precipitable water}
+
+Column precipitable water is the mass of vapour per unit area,
+\begin{equation}
+  \mathrm{PWAT} \;=\; -\frac{1}{\rho_w g}\int_{p_{\text{sfc}}}^{0} r\,\dd{}{}p\;\mathrm{d}p,
+  \label{eq:pwat}
+\end{equation}
+but in the gridded products it is read directly from the model's
+entire-atmosphere precipitable-water field (\si{\kg\per\meter\squared}$\equiv$\,mm),
+then blended and clear-sky corrected (Chapter~\ref{ch:radar}). Only the point
+sounding evaluates \eqref{eq:pwat} explicitly, via \textsc{MetPy}.
+
+\begin{constbox}[Constants — parcel definitions]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Mixed-layer depth & \SI{100}{\hecto\pascal} \\
+Most-unstable search depth & \SI{300}{\hecto\pascal} \\
+DCAPE source layer & $700\!\to\!500\ \si{\hecto\pascal}$ (min $\theta_e$) \\
+\texttt{cape3} cap & $3000\ \si{\meter}$ AGL \\
+LI level & \SI{500}{\hecto\pascal} \\
+Below-ground mask & $p \le p_{\text{sfc}}+100\ \si{\pascal}$ \\
+EIL thresholds & $\CAPE\ge100$, $\CIN\ge-250\ \si{\joule\per\kg}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} \texttt{sbcape}, \texttt{mlcape}, \texttt{mucape},
+\texttt{ncape}, \texttt{dcape}, \texttt{cape3}, \texttt{muli}, and the effective
+inflow layer feeding \texttt{eshear}/\texttt{esrh}. These render as CONUS analysis
+maps, SPC mesoscale sectors, and multi-model forecast panels, and populate the
+skew-T sidebar.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{compute\_parcel\_fields} (\texttt{weather\_maps.py}
+6202--6304). The engine prefers a model-native layer field where one exists
+(GFS 90--0\,hPa mixed layer; the RAP carries \emph{only} the 255--0\,hPa
+most-unstable layer, so on RAP the mixed-layer parcel falls through to the computed
+\SI{100}{\hecto\pascal} definition). NCAPE, DCAPE, \texttt{cape3}, and the computed
+mixed-layer parcel are always hand-rolled. \texttt{skewt.py} delegates every parcel
+quantity to \textsc{MetPy}; the two agree to test tolerance.
+\end{implnote}

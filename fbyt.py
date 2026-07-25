@@ -13,7 +13,10 @@ TRACK  -- beta-advection model (BAM lineage: Marks 1992; steering-depth idea per
           (3-7 deg) around the center so the storm's OWN vortex doesn't steer itself,
           with the steering depth chosen by current intensity (weak storms ride the
           low-level flow; deep storms feel the whole troposphere), plus an empirical
-          poleward-and-westward beta-drift vector.
+          poleward-and-westward beta-drift vector, itself scaled by intensity (weak
+          vortices drift less, and the annulus already samples part of the resolved
+          gyres). Weak-class depth + beta scaling validated 2026-07-24 on the AL02
+          Bertha hindcast (fbyt_replay.py): 48-h track error -40% vs the old config.
 
 INTENSITY -- LGEM-style relaxation ODE (DeMaria 2009), relaxing V toward a target
           built from an empirical maximum potential intensity (DeMaria & Kaplan 1994
@@ -21,8 +24,10 @@ INTENSITY -- LGEM-style relaxation ODE (DeMaria 2009), relaxing V toward a targe
           temperature, discounted for 850-200 hPa shear and mid-level dryness, with
           a crude ocean-cooling feedback for slow/intense storms, and Kaplan &
           DeMaria (1995) exponential decay over land. The UPWARD relaxation rate is
-          organization-gated (SPINUP_*) so a weak invest cannot spin up at an organized
-          storm's rate, and the MPI ceiling is basin-tuned (hot WPac / cooler AL-EP-CP).
+          organization-gated (SPINUP_*) AND hard rate-capped (RI_CAP_*: genesis pace
+          for a seedling, RI pace for an organized core) so a weak invest cannot spin
+          up at an organized storm's rate no matter how high the warm-SST target sits,
+          and the MPI ceiling is basin-tuned (hot WPac / cooler AL-EP-CP).
 
 DATA   -- one GFS 0.25-deg OpenDAP dataset from NOMADS supplies EVERYTHING:
           steering winds (ugrdprs/vgrdprs), shear, 600-hPa RH (rhprs), SST proxy
@@ -50,7 +55,11 @@ DT_H = 1.0                # integrator step (h)
 STEER_LEVELS = (850, 700, 500, 300, 250, 200)           # hPa
 # Velden & Leslie-inspired intensity-dependent steering depth: column weights per class.
 STEER_WEIGHTS = {                                       # sums to 1.0 each
-    'weak':   (0.36, 0.30, 0.24, 0.10, 0.00, 0.00),     # vmax <  50 kt : shallow layer
+    # 'weak' DEEPENED 2026-07-24 (was 0.36/0.30/0.24/0.10/0/0): the AL02 Bertha hindcast
+    # (fbyt_replay.py, 22 cycles) verified the shallow layer was missing ridge-driven
+    # steering aloft -- deepening cut 48-h track error 12% alone and 40% combined with
+    # the V-scaled beta drift below. Mature-storm classes unchanged.
+    'weak':   (0.30, 0.27, 0.25, 0.13, 0.05, 0.00),     # vmax <  50 kt : shallow-ish layer
     'mid':    (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),     # 50-90 kt      : medium layer
     'deep':   (0.20, 0.21, 0.24, 0.15, 0.10, 0.10),     # vmax >  90 kt : deep layer
 }
@@ -61,6 +70,15 @@ ANNULUS_AZ, ANNULUS_R = 24, 4  # sampling: 24 azimuths x 4 radii
 BETA_DRIFT_KT = 4.3            # classic NW-ward drift, ~2.2 m/s
 BETA_DRIFT_DIR = 315.0         # toward (deg)
 # latitude scaling ~ sqrt(cos(lat)/cos(20)) : drift weakens toward the subtropics
+# Intensity scaling (ADOPTED 2026-07-24): the beta gyres scale with the vortex, and the
+# GFS annulus wind around a RESOLVED storm already contains part of the gyre flow -- a
+# full 4.3 kt on top of that double-counts drift for weak systems. Drift factor =
+# clip(V/BETA_V_REF, BETA_MIN_FRAC, 1.0); >= 65 kt storms keep the full classic drift.
+# Verified on the AL02 Bertha hindcast (with the deeper 'weak' steering above): 48-h
+# track error 96.6 -> 58.4 nm, 72-h 227 -> 115 nm vs the unscaled control.
+# Set BETA_MIN_FRAC = 1.0 to disable (pre-2026-07-24 behavior).
+BETA_V_REF_KT = 65.0
+BETA_MIN_FRAC = 0.35
 
 # --- intensity ---
 # Empirical MPI of SST, DeMaria & Kaplan (1994) functional form V = A + B*exp(C*(T-30)).
@@ -93,6 +111,8 @@ SHEAR_KNEE_KT      = 8.0       # shear below this does ~nothing (was 4; 4-8 kt i
 SHEAR_SCALE_KT     = 26.0      # nonlinear e-folding-ish scale (was 20; gentler in the mid-range)
 SHEAR_EXP          = 1.5       # >1 => concave: moderate/high shear bites progressively harder
 SHEAR_FACTOR_FLOOR = 0.15      # never zero the ceiling out entirely (was 0.12)
+SHEAR_WEAK_MULT_A  = 1.35      # weak-storm shear multiplier = clip(A - B*V, 0.85, A)
+SHEAR_WEAK_MULT_B  = 0.005     # (was hardcoded in _shear_factor; knobs for replay tuning)
 RH_REF = 50.0                  # rh factor = clip(0.6 + 0.008*RH, 0.70, 1.04); 1.0 at RH=50
 # --- dry-air-aware (FBY2) knobs: OFF by default so baseline FBYT is byte-identical ------
 # The moisture predictor blends the annulus mean with the driest/upshear quadrant, so an
@@ -122,6 +142,19 @@ KAPPA_DOWN_PER_DAY = 0.90      # ... and when weakening (storms die faster than 
 SPINUP_V0_KT = 22.0            # at/below: strongly damped spin-up (broad invest)
 SPINUP_V1_KT = 50.0            # at/above: organized vortex -> full relaxation rate
 SPINUP_FLOOR = 0.25            # floor on the up-rate fraction at invest strength
+# --- hard intensification-RATE cap (the genesis-balloon fix, phase 2) -----------------
+# The SPINUP_* gate scales the relaxation RATE, but over a 30-31C Gulf the GAP is so big
+# (target ~150 kt vs a 20-kt seedling) that even the floored rate compounds to +22/+42 kt
+# by 12/36 h (AL02 Bertha genesis-init verification). Rate-cap dV/dt directly: a system
+# can only intensify as fast as its organization allows, ramping from genesis pace at
+# invest strength to RI pace once a real core exists (Bavi-class RI preserved).
+# ADOPTED 2026-07-24 (base 8 / slope 0.9 / max 60): on the AL02 hindcast this cut the
+# genesis-init intensity bias +26 -> +12 kt and 24-h |error| 15.1 -> 11.6 kt, while a
+# mature storm's RI headroom (>= 55 kt by V=75) stays effectively unlimited in practice.
+# RI_CAP_MAX_KT_D = None disables the cap entirely (pre-2026-07-24 behavior).
+RI_CAP_BASE_KT_D = 8.0         # max kt/day at/below SPINUP_V0 (genesis consolidation pace)
+RI_CAP_SLOPE_PER_KT = 0.9      # +kt/day of headroom per kt of V above SPINUP_V0
+RI_CAP_MAX_KT_D = 60.0         # absolute ceiling (extreme-RI territory); None = off
 COOL_MAX_C = 2.5               # cap on the storm-induced SST cooling feedback
 LAND_ALPHA_PER_H = 0.095       # Kaplan-DeMaria (1995) inland decay rate
 LAND_VB_KT = 26.7              # ... background decay floor
@@ -200,7 +233,7 @@ class Environment:
 
     @classmethod
     def from_gfs(cls, center_lat, center_lon, half_deg=27.5, max_lookback_cycles=4,
-                 storm_id=None):
+                 storm_id=None, cycle=None):
         import requests, tempfile, os
         levs = sorted(set(STEER_LEVELS) | {600, 700})
         lev_q = "".join(f"&lev_{l}_mb=on" for l in levs) + "&lev_surface=on"
@@ -281,9 +314,17 @@ class Environment:
                 raise thr            # persistent throttle/timeout -> caller bails the run
             return None              # genuinely absent after retries -> walk to an older cycle
 
-        now = datetime.now(timezone.utc)
-        cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
-        cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
+        if cycle is not None:
+            # Replay / hindcast mode (fbyt_replay.py): fetch EXACTLY this past cycle --
+            # NOMADS keeps ~10 days of gfs.YYYYMMDD dirs -- and never walk to a different
+            # one, so a rerun scores the same atmosphere the live run saw.
+            cyc = (cycle if isinstance(cycle, datetime) else
+                   datetime.strptime(str(cycle), '%Y%m%d%H').replace(tzinfo=timezone.utc))
+            max_lookback_cycles = 1
+        else:
+            now = datetime.now(timezone.utc)
+            cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
+            cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
         for _back in range(max_lookback_cycles):
             try:
                 print(f"[DEBUG] FBYT: probing GFS {cyc:%Y%m%d/%Hz} via grib filter "
@@ -373,8 +414,11 @@ def _steering_kt(env, t_h, la, lo, vmax_kt):
     return us * 1.94384, vs * 1.94384          # m/s -> kt
 
 
-def _beta_drift_kt(la):
+def _beta_drift_kt(la, v_kt=None):
     s = math.sqrt(max(math.cos(math.radians(la)), 0.30) / math.cos(math.radians(20.0)))
+    if v_kt is not None and BETA_MIN_FRAC < 1.0:
+        # gyres scale with the vortex: a 30-kt system drifts a fraction of a mature TC's rate
+        s *= float(np.clip(v_kt / BETA_V_REF_KT, BETA_MIN_FRAC, 1.0))
     th = math.radians(BETA_DRIFT_DIR)
     return BETA_DRIFT_KT * s * math.sin(th), BETA_DRIFT_KT * s * math.cos(th)   # (u,v) kt
 
@@ -467,9 +511,17 @@ def _shear_factor(shr_kt, v_kt):
     the knee/scale (see the SHEAR_* block) -- the old 1.7-0.007V (1.53x at 25 kt) inflated a
     routine 15 kt of shear into an effective ~23 kt and drove the ceiling to the floor, killing
     development the rest of the guidance carried through. Now ~1.23x at 25 kt, ~0.95x at 120."""
-    mult = float(np.clip(1.35 - 0.005 * v_kt, 0.85, 1.35))     # V=25->1.23, V=120->0.75->clip 0.85
+    mult = float(np.clip(SHEAR_WEAK_MULT_A - SHEAR_WEAK_MULT_B * v_kt,
+                         0.85, SHEAR_WEAK_MULT_A))             # dflt: V=25->1.23, V=120->clip 0.85
     se = max(shr_kt * mult - SHEAR_KNEE_KT, 0.0)
     return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, SHEAR_FACTOR_FLOOR, 1.0))
+
+
+def _ri_cap_kt_day(v_kt):
+    """Max physically-plausible intensification rate (kt/day) at current intensity:
+    genesis pace for a seedling, ramping to RI pace for an organized core."""
+    ramp = RI_CAP_BASE_KT_D + RI_CAP_SLOPE_PER_KT * max(v_kt - SPINUP_V0_KT, 0.0)
+    return float(np.clip(ramp, RI_CAP_BASE_KT_D, RI_CAP_MAX_KT_D))
 
 
 def _fmt_lon(lo):
@@ -484,26 +536,57 @@ def _ah_mslp(v_kt):
     return max(870.0, 1010.0 - (max(v_kt, 1.0) / 6.7) ** (1.0 / 0.644))
 
 
-def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
-    """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp').
+def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
+              env_lag_h=0.0):
+    """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp','dtg').
     Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
     dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
     upshear/driest quadrant instead of only the annulus mean, so asymmetric dry-air
     intrusion (invisible to the azimuthal mean) can suppress intensity.
     mpi_coeffs=(A,B,C) selects the SST->MPI curve (see mpi_coeffs_for_basin); None keeps
     the WPac-hot default. The UPWARD relaxation rate is always organization-gated
-    (SPINUP_*), so this no longer balloons a weak invest toward MPI."""
+    (SPINUP_*) and hard rate-capped (RI_CAP_*), so a weak invest cannot balloon toward MPI.
+
+    env_lag_h: hours the environment CYCLE lags the forecast INIT time. When the loader
+    fell back to an older model run (GFS f120 not posted yet, ECMWF 00/12z-only...), the
+    fields valid at wall-clock init+t live at frame lag+t, and sampling frame t instead
+    phase-shifts the whole environmental evolution by the lag. DEFAULT 0 = legacy
+    (unshifted) sampling: the AL02 Bertha stale-env A/B (fbyt_replay/lag experiment,
+    20 cycles on C-6 environments) showed aligned sampling clearly HELPS intensity
+    (19.5 -> 13.2 kt at 48 h) but HURT track on that storm (-35% at 48 h), so alignment
+    stays opt-in until multi-storm evidence settles it. Pass 'auto' (or None) to derive
+    the lag from env.cycle and init['dtg']; pass a number to force one. Sampling past
+    the last frame clips to it -- with a 6-12 h lag the final taus reuse the f120
+    fields, a far smaller error than shifting every tau."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
+    lag = None if isinstance(env_lag_h, str) else env_lag_h
+    if lag is None:
+        lag = 0.0
+        try:
+            cyc = getattr(env, 'cycle', None)
+            if cyc is not None and init.get('dtg'):
+                idt = datetime.strptime(str(init['dtg']), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+                if cyc.tzinfo is None:
+                    cyc = cyc.replace(tzinfo=timezone.utc)
+                lag = (idt - cyc).total_seconds() / 3600.0
+                if not (0.0 <= lag <= 48.0):   # garbage dtg/cycle pairing -> don't shift
+                    lag = 0.0
+        except Exception:
+            lag = 0.0
+    if lag > 0:
+        print(f"[DEBUG] FBYT: env cycle lags init by {lag:.0f} h -> "
+              f"sampling fields at t+{lag:.0f} (time-aligned).")
     was_land = env.is_land(la, lo)
     out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))]}
     t = 0.0
     while t < FCST_HOURS - 1e-6:
         # --- track: Heun / RK2 with steering + beta drift ------------------------
-        u1, v1 = _steering_kt(env, t, la, lo, V)
-        bu, bv = _beta_drift_kt(la)
+        # (env sampled at t+lag: fields at the wall-clock-correct valid time)
+        u1, v1 = _steering_kt(env, t + lag, la, lo, V)
+        bu, bv = _beta_drift_kt(la, V)
         la_p, lo_p = _advect(la, lo, u1 + bu, v1 + bv, DT_H)
-        u2, v2 = _steering_kt(env, t + DT_H, la_p, lo_p, V)
+        u2, v2 = _steering_kt(env, t + lag + DT_H, la_p, lo_p, V)
         um, vm = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
         la_n, lo_n = _advect(la, lo, um, vm, DT_H)
         trans_kt = math.hypot(um, vm)
@@ -519,20 +602,20 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
             cool = min(COOL_MAX_C, 0.55 * (V / 100.0) ** 2
                        * float(np.clip(6.0 / max(trans_kt, 3.0), 0.5, 2.2)))
             vpot = _mpi_kt((sst if np.isfinite(sst) else 26.0) - cool, mpi_coeffs)
-            shr = _shear_kt(env, t + DT_H, la_n, lo_n)
+            shr = _shear_kt(env, t + lag + DT_H, la_n, lo_n)
             if dry_air_aware:
                 # FBY2: sample RH by quadrant and weight the UPSHEAR (driest reachable)
                 # side, which the annulus mean structurally hides. An asymmetric dry
                 # notch -- exactly Bavi's NW intrusion -- now pulls the target down.
-                _suv = _shear_vec_kt(env, t + DT_H, la_n, lo_n)
+                _suv = _shear_vec_kt(env, t + lag + DT_H, la_n, lo_n)
                 # Sample a TIGHTER ring (60-300 nm: where an intrusion actually reaches the
                 # core) and the DRIER of 600/700 mb -- dry slots often sit at 700 mb (exactly
                 # where the FrostByte RH map shows Bavi's notch) while 600 mb stays moist.
-                _ann, _dry, _up = _rh_quadrant_min(env, env.rh600, t + DT_H, la_n, lo_n,
+                _ann, _dry, _up = _rh_quadrant_min(env, env.rh600, t + lag + DT_H, la_n, lo_n,
                                                    60.0, 300.0, upshear_uv=_suv)
                 _rh7 = getattr(env, 'rh700', None)
                 if _rh7 is not None:
-                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, t + DT_H, la_n, lo_n,
+                    _a7, _d7, _u7 = _rh_quadrant_min(env, _rh7, t + lag + DT_H, la_n, lo_n,
                                                      60.0, 300.0, upshear_uv=_suv)
                     if np.isfinite(_u7) and (not np.isfinite(_up) or _u7 < _up):
                         _ann, _dry, _up = _a7, _d7, _u7
@@ -547,7 +630,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
                     rhf *= float(np.clip(DRY_VENT_PENALTY + (1 - DRY_VENT_PENALTY) * (_up / DRY_VENT_RH),
                                          DRY_VENT_PENALTY, 1.0))
             else:
-                rh = env.annulus_mean(env.rh600, t + DT_H, la_n, lo_n, 120.0, 420.0)
+                rh = env.annulus_mean(env.rh600, t + lag + DT_H, la_n, lo_n, 120.0, 420.0)
                 rhf = float(np.clip(0.6 + 0.008 * (rh if np.isfinite(rh) else RH_REF), 0.70, 1.04))
             # Target = MPI, discounted for moisture (rhf, capped at 1.0 so dry air can only
             # LOWER it -- never a super-MPI bonus) and braked nonlinearly for shear, harder on
@@ -563,7 +646,10 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None):
                 # the collapse toward it (ventilation flushes the warm core). Boost the
                 # weakening rate up to ~1.8x as the upshear quadrant dries below the onset.
                 kappa *= float(np.clip(1.0 + 0.8 * (DRY_VENT_RH - _up) / DRY_VENT_RH, 1.0, 1.8))
-            V += (v_tgt - V) * (1.0 - math.exp(-kappa * DT_H / 24.0))
+            dV = (v_tgt - V) * (1.0 - math.exp(-kappa * DT_H / 24.0))
+            if dV > 0.0 and RI_CAP_MAX_KT_D is not None:
+                dV = min(dV, _ri_cap_kt_day(V) * DT_H / 24.0)   # rate cap: see RI_CAP_* block
+            V += dV
         V = max(V, V_FLOOR_KT)
         was_land = on_land
         la, lo, t = la_n, lo_n, t + DT_H

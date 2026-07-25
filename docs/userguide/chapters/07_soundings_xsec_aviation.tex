@@ -1,0 +1,44 @@
+\chapter{Soundings, Cross-Sections, and Aviation}
+\label{ch:aviation}
+
+The \menu{Aviation} sub-tab holds the vertical-profile tools: point soundings, arbitrary
+cross-sections, and en-route aviation hazards.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Aviation} sub-tab.
+\end{findbox}
+
+\section{Skew-\texorpdfstring{$T$}{T} soundings}
+
+The \menu{Skew-T} card draws a thermodynamic sounding for any station. Enter an ICAO
+identifier (or click one on the map-picker), choose whether you want observed or
+model-forecast data, and---for a forecast---the model and hour. The plot includes the
+parcel path, CAPE/CIN shading, and the derived indices in a sidebar.
+
+\shot[0.6]{skewt.png}{An upper-air skew-$T$ with the environmental temperature and
+dewpoint, the parcel ascent, and a stability sidebar.}{fig:skewt}
+
+\section{Vertical cross-sections}
+
+The \menu{Cross-Section} card slices the atmosphere along a route. Define waypoints (or draw
+them with the route map-picker), pick a model, and \uikey{Run}. You get a vertical slice
+with isentropes, the tropopause, jet cores, and turbulence and icing shading.
+
+\shot[0.72]{crosssection.png}{A model cross-section along a waypoint route---colour is
+turbulence potential; the white contours are potential-temperature surfaces
+(isentropes).}{fig:xsec}
+
+\section{AIRMETs and SIGMETs}
+
+The \menu{AIR/SIGMET Map} card overlays the current aviation weather advisories---AIRMETs
+and SIGMETs for turbulence, icing, IFR, and convection---on a regional map. Choose a region
+and hazard and \uikey{Run}.
+
+\shot[0.72]{aviation.png}{Active AIRMET/SIGMET polygons over CONUS, colour-coded by hazard
+type.}{fig:airmet}
+
+\begin{tipbox}
+\textbf{Soundings source.} Observed skew-Ts come from the SPC/IEM archive for U.S.\ sites and
+the Wyoming archive internationally; forecast soundings are extracted from the model grid at
+your chosen station, so you can get a skew-$T$ anywhere, not just where a balloon flew.
+\end{tipbox}

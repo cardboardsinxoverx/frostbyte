@@ -10,6 +10,11 @@ from tropycal import realtime as realtime_obj, tracks
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 import matplotlib.pyplot as plt
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
 import cartopy.crs as ccrs
@@ -178,25 +183,36 @@ def fetch_ocean_currents(extent):
 
             for filename in files_to_try:
                 url = f"{base_url}/{filename}"
-                print(f"• Trying {filename} for {date_str}...", end=" ", flush=True)
+                print(f"• Trying {filename} for {date_str}", flush=True)
                 try:
                     head = session.head(url, timeout=10)
                     if head.status_code != 200:
-                        print("Not found.")
+                        print("• Not found.", flush=True)
                         continue
-                    print("Downloading (this takes a moment but only runs ONCE)...", end=" ", flush=True)
+                    total = int(head.headers.get('Content-Length', 0) or 0)
+                    print(f"• Downloading RTOFS ({total/1e6:.0f} MB)...", flush=True)
                     r = session.get(url, stream=True, timeout=30)
                     if r.status_code == 200:
+                        done = 0
+                        next_mark = 16 * 1024 * 1024
+                        t0 = time.time()
                         with open(temp_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
-                                if chunk: f.write(chunk)
+                                if not chunk: continue
+                                f.write(chunk)
+                                done += len(chunk)
+                                if done >= next_mark:
+                                    next_mark += 16 * 1024 * 1024
+                                    rate = done / max(time.time() - t0, 1e-6) / 1024
+                                    pct = f" ({100*done/total:.0f}%)" if total else ""
+                                    print(f"• RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
                         success = True
-                        print("Done.")
+                        print(f"• RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
                     else:
-                        print("Failed.")
+                        print(f"• Failed (Status: {r.status_code}).", flush=True)
                 except Exception as e:
-                    print(f"Error ({e}).")
+                    print(f"• Error ({e}).", flush=True)
                     if os.path.exists(temp_file):
                         try: os.remove(temp_file)
                         except: pass
@@ -949,7 +965,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         sm = plt.cm.ScalarMappable(cmap=gefs_cmap, norm=gefs_norm)
         sm.set_array([])
         cbar = fig.colorbar(sm, cax=cax, orientation='vertical', extend='both')
-        cbar.set_label('Minimum MSLP (mb)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Minimum MSLP (mb)', color='#00BFFF', weight='bold', path_effects=text_outline)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         for t in cbar.ax.get_yticklabels():
             t.set_path_effects(text_outline)
@@ -957,7 +973,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     elif strm is not None:
         cax = fig.add_axes([cax_x0, cax_y0, cax_w, cax_h])
         cbar = fig.colorbar(strm.lines, cax=cax, orientation='vertical', extend='both')
-        cbar.set_label('Ocean Current Temp (°C)', color='white', weight='bold', path_effects=text_outline)
+        cbar.set_label('Ocean Current Temp (°C)', color='#00BFFF', weight='bold', path_effects=text_outline)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         for t in cbar.ax.get_yticklabels():
             t.set_path_effects(text_outline)
@@ -1072,6 +1088,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # --- DYNAMIC TIMESTAMP FILE NAMING ---
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     map_image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_{timestamp_str}.png')
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(map_image_path, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
     plt.close()
     print(f"{title_suffix} plot generated for {storm_name} ({storm_id}). Image saved to: {map_image_path}")
@@ -1090,8 +1108,8 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     for cat, y_pos in {'Cat 5': 137, 'Cat 4': 113, 'Cat 3': 96, 'Cat 2': 83, 'Cat 1': 64, 'TS': 34}.items(): ax.text(2, y_pos + 1, cat, color='white', va='bottom', ha='left', fontsize=10, fontweight='bold', path_effects=pe_stroke)
         
     ax.set_xlim(0, 168); ax.set_ylim(0, 210)
-    ax.set_xlabel('Forecast Hour', fontsize=12, color='white', fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
-    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color='white', fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
+    ax.set_xlabel('Forecast Hour', fontsize=12, color='#00BFFF', fontweight='bold'); ax.xaxis.label.set_path_effects(pe_stroke)
+    ax.set_ylabel('Wind Speed (kt)', fontsize=12, color='#00BFFF', fontweight='bold'); ax.yaxis.label.set_path_effects(pe_stroke)
     ax.tick_params(axis='both', colors='white')
     for label in ax.get_xticklabels() + ax.get_yticklabels(): label.set_color('white'); label.set_path_effects(pe_stroke)
     for spine in ax.spines.values(): spine.set_color('white')
@@ -1146,6 +1164,8 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
     # --- DYNAMIC TIMESTAMP FILE NAMING ---
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_intensity_{timestamp_str}.png')
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(image_path, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
     plt.close()
     print(f"{title_suffix} intensity plot generated for {storm_name} ({storm_id}). Image saved to: {image_path}")
@@ -1437,6 +1457,8 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
             # --- DYNAMIC TIMESTAMP FILE NAMING ---
             timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             map_image_path = os.path.join(OUTPUT_DIR, f'marine_{storm_id}_{timestamp_str}.png')
+            if draw_dynamic_background:
+                draw_dynamic_background(fig, panels=None)
             plt.savefig(map_image_path, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
             plt.close()
             print(f"Marine key messages plot generated for {storm_name} ({storm_id}). Image saved to: {map_image_path}")

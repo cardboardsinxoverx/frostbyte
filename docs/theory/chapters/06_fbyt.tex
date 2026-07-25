@@ -1,0 +1,179 @@
+\chapter{The FrostByte Intensity Model}
+\label{ch:fbyt}
+
+\texttt{FBYT} is FrostByte's own tropical-cyclone intensity model: a
+Logistic-Growth-Equation-Model (LGEM) style relaxation \citep{demaria2009} in which
+the storm's maximum sustained wind $V$ chases a time-varying environmental target
+at an organization-dependent rate. The same physics drives the deterministic run,
+the GEFS ensemble (\texttt{FE}$\ast$), and the ECMWF ensemble (\texttt{FBYE}); only
+the field loader differs. This chapter derives the update and every calibrated
+constant.
+
+\section{The relaxation update}
+
+The intensity is integrated with a one-hour step to \SI{120}{\hour} and emitted
+six-hourly. Over water the wind relaxes exponentially toward a target
+$V_{\text{tgt}}$ at rate $\kappa$:
+
+\begin{modelbox}[Model — intensity relaxation (\texttt{run\_model})]
+\begin{equation}
+  V \leftarrow V + \bigl(V_{\text{tgt}}-V\bigr)
+  \Bigl[1-\exp\!\bigl(-\kappa\,\Delta t/24\bigr)\Bigr],
+  \qquad \Delta t = 1\ \si{\hour}.
+  \label{eq:fbyt}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The rate is asymmetric and organization-gated:
+\begin{equation}
+  \kappa=\begin{cases}
+    0.55\,\mathcal{G}(V), & V_{\text{tgt}}>V \quad(\text{intensifying})\\[2pt]
+    0.90, & V_{\text{tgt}}\le V \quad(\text{weakening}),
+  \end{cases}
+  \label{eq:kappa}
+\end{equation}
+so a storm spins down faster than it spins up. The target is the potential
+intensity discounted by moisture and shear, floored at
+$V_{\text{floor}}=15\,\si{\kt}$:
+\begin{equation}
+  V_{\text{tgt}}=\max\!\Bigl[V_{\text{pot}}\,\min(\mathrm{RHF},1)\,\Phi_{\text{shr}}(V),\;
+  15\Bigr].
+  \label{eq:vtgt}
+\end{equation}
+
+\section{Maximum potential intensity}
+
+The potential-intensity ceiling follows the \citet{demaria1994} exponential fit to
+sea-surface temperature, with basin-tuned coefficients:
+
+\begin{modelbox}[Model — maximum potential intensity (\texttt{\_mpi\_kt})]
+\begin{equation}
+  V_{\mathrm{MPI}}=\operatorname{clip}\!\Bigl[A+B\,e^{\,C(\,\mathrm{SST}-30)},\;25,\;185\Bigr]\ \si{\kt}.
+  \label{eq:mpi}
+\end{equation}
+\end{modelbox}
+
+\noindent
+Two coefficient sets are carried. The warm basins (West Pacific, Indian Ocean,
+Southern Hemisphere) use $(A,B,C)=(-37.5,\,202.5,\,0.1256)$; the cooler Atlantic and
+East/Central Pacific use $(1.5,\,146.5,\,0.15)$, which trims the high-SST ceiling
+from $\sim178$ to $\sim159\,\si{\kt}$ and cured a weak-invest over-intensification
+case (Figure~\ref{fig:mpi}). The SST fed to \eqref{eq:mpi} is first reduced for
+storm-induced upwelling,
+\begin{equation}
+  \Delta\mathrm{SST}=\min\!\Bigl[2.5,\;0.55\,(V/100)^{2}\,
+  \operatorname{clip}\!\bigl(6/\max(c,3),\,0.5,\,2.2\bigr)\Bigr],
+  \label{eq:cool}
+\end{equation}
+so that strong, slow-moving ($c=$ translation speed) storms cool their own ocean.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.86\textwidth, height=6.0cm, domain=24:30.5, samples=80,
+  xlabel={Sea-surface temperature (\degC)}, ylabel={$V_{\mathrm{MPI}}$ (kt)},
+  xlabel style={font=\small}, ylabel style={font=\small},
+  tick label style={font=\footnotesize}, legend style={font=\footnotesize, draw=frostrule, at={(0.03,0.97)}, anchor=north west},
+  grid=both, grid style={frostrule!35, line width=0.3pt},
+  axis line style={frostslate}, ymin=40, ymax=185, clip=false]
+  \addplot[frostblue, line width=1.6pt] {-37.5+202.5*exp(0.1256*(x-30))};
+  \addlegendentry{warm (WP/IO/SH)}
+  \addplot[frostgold!85!black, line width=1.6pt, densely dashed] {1.5+146.5*exp(0.15*(x-30))};
+  \addlegendentry{cool (AL/EP/CP)}
+  \draw[frostrule, dotted] (axis cs:24,185)--(axis cs:30.5,185);
+  \node[frostslate, font=\scriptsize, anchor=south east] at (axis cs:30.5,185){cap 185\,kt};
+\end{axis}
+\end{tikzpicture}
+\caption{Maximum potential intensity versus SST, Eq.~\eqref{eq:mpi}, for the two
+basin coefficient sets. The cooler Atlantic/East-Pacific fit deliberately caps
+lower at high SST.}
+\label{fig:mpi}
+\end{figure}
+
+\section{Organization, shear, and moisture}
+
+\paragraph{Spin-up gate.} A disorganized invest cannot intensify at the full LGEM
+rate. The gate scales only the \emph{upward} $\kappa$:
+\begin{equation}
+  \mathcal{G}(V)=\operatorname{clip}\!\Bigl[0.25+(1-0.25)\,
+  \frac{V-22}{50-22},\;0.25,\;1\Bigr],
+  \label{eq:spinup}
+\end{equation}
+so a $\le22\,\si{\kt}$ system spins up at $25\%$ of the rate, ramping to full by
+$50\,\si{\kt}$.
+
+\paragraph{Shear brake.} Vertical wind shear (\S\ref{sec:deepshear}) multiplicatively
+reduces the target, with a knee, a power law, and a storm-strength scaling
+$m=\operatorname{clip}(1.35-0.005V,0.85,1.35)$:
+\begin{equation}
+  \Phi_{\text{shr}}=\operatorname{clip}\!\left[1-\left(\frac{\max(S\,m-8,\,0)}{26}\right)^{1.5},
+  \;0.15,\;1\right],
+  \label{eq:shearbrake}
+\end{equation}
+with $S$ the deep-layer shear in knots. Weak storms feel shear more ($m>1$), intense
+storms less.
+
+\paragraph{Moisture.} A mid-level relative humidity annulus mean sets
+$\mathrm{RHF}=\operatorname{clip}(0.6+0.008\,\mathrm{RH},\,0.70,\,1.04)$, capped at
+$1$ in \eqref{eq:vtgt} so dry air can only lower the target. The dry-air-aware
+variant blends in the upshear/driest quadrant and adds a hard ventilation brake
+below $52\%$ upshear RH.
+
+\section{Land decay}
+
+At landfall the wind takes an immediate $10\%$ knockdown and then decays
+exponentially toward a background wind following \citet{kaplan1995}:
+\begin{equation}
+  V \leftarrow 26.7 + \bigl(V-26.7\bigr)\,e^{-0.095\,\Delta t},
+  \label{eq:landdecay}
+\end{equation}
+with $\alpha=0.095\ \si{\per\hour}$ and background $V_b=26.7\,\si{\kt}$.
+
+\section{Track by beta-advection}
+
+The centre is advected by an intensity-weighted deep-layer mean steering wind plus a
+beta drift, integrated with a Heun (RK2) step. The steering wind is the
+annulus-averaged ($180$--$420\,\si{\nmi}$) mass-weighted mean over
+$\{850,700,500,300,250,200\}\,\si{\hecto\pascal}$, with class-dependent weights
+(shallow weak storms weighted low, deep majors weighted through the column). The
+beta drift adds $4.3\,\si{\kt}$ toward $315\degree$ (northwest), latitude-scaled by
+$\sqrt{\cos\phi/\cos20\degree}$, representing the self-advection of the storm by its
+induced planetary-vorticity gradient.
+
+\section{Wind--pressure relationship}
+
+The minimum sea-level pressure is diagnosed from $V$ by the inverse
+\citet{atkinson1977} relation:
+\begin{equation}
+  p_{\min}=\max\!\Bigl[870,\;1010-\bigl(\max(V,1)/6.7\bigr)^{1/0.644}\Bigr]\ \si{\hecto\pascal}.
+  \label{eq:windpres}
+\end{equation}
+
+\begin{constbox}[Constants — FBYT (as calibrated 2026-07-22)]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+$\kappa_{\uparrow}=0.55$ & $\kappa_{\downarrow}=0.90$ & $V_{\text{floor}}=15$ & $V_b=26.7$\\
+MPI clip $[25,185]$ & warm $(-37.5,202.5,0.1256)$ & \multicolumn{2}{l}{cool $(1.5,146.5,0.15)$}\\
+$\Delta\mathrm{SST}_{\max}=2.5$ & spin-up $[22,50]$, floor $0.25$ & \multicolumn{2}{l}{shear knee $8$, scale $26$, exp $1.5$, floor $0.15$}\\
+$\mathrm{RHF}\in[0.70,1.04]$ & land $\alpha=0.095$, $R=0.90$ & \multicolumn{2}{l}{$\beta$-drift $4.3\,\si{\kt}$ @ $315\degree$}\\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The deterministic \texttt{FBYT} intensity/track forecast; the
+GEFS ensemble \texttt{fbyt\_ensemble.py} (\texttt{FE00}/\texttt{FE01--30}/\texttt{FEMN})
+and the ECMWF-Open-Data ensemble \texttt{fbyt\_e.py} (\texttt{FBYE}), both importing
+\texttt{run\_model} verbatim; and the verification collector
+(\texttt{fbyt\_verify.py}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{fbyt.py} lines 437--569. The GEFS loader
+synthesizes the missing $300\,\si{\hecto\pascal}$ level as
+$0.8\,u_{250}+0.2\,u_{500}$ and aliases $\mathrm{RH}_{600}\!\leftarrow\!\mathrm{RH}_{700}$;
+the ensemble mean requires at least a quarter of members present at each lead time.
+\end{implnote}

@@ -44,6 +44,7 @@ USAGE:
 """
 import os
 import sys
+import json
 import time
 import math
 import logging
@@ -472,9 +473,38 @@ def _glass_cbar(fig, geom, mappable, x_frac, w_frac, title, ticks=None,
     return cb
 
 
-def _finish(fig, ax, geom, title_main, valid_bits, output_path):
+def _write_geo_sidecar(png_path, geom, west, east, south, north, dpi=150):
+    """Write a `<png>.geo.json` sidecar so the GUI can turn a click on this
+    saved map into a lat/lon: it records the map-axes pixel box within the image
+    and the PlateCarree extent. Non-fatal — a missing sidecar just means the
+    image isn't click-inspectable. All _finish products are PlateCarree, so the
+    pixel<->degree mapping inside the axes box is linear."""
+    try:
+        W, H = geom['fig_w'] * dpi, geom['fig_h'] * dpi
+        x0, y0, w, h = geom['x0'], geom['y0'], geom['w'], geom['h']
+        meta = {
+            'image_w': round(W), 'image_h': round(H),
+            # left, top, right, bottom in image pixels (y increases downward)
+            'axes_px': [round(x0 * W, 1), round((1.0 - (y0 + h)) * H, 1),
+                        round((x0 + w) * W, 1), round((1.0 - y0) * H, 1)],
+            'extent': [float(west), float(east), float(south), float(north)],
+            'proj': 'platecarree',
+        }
+        with open(png_path + '.geo.json', 'w') as f:
+            json.dump(meta, f)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _finish(fig, ax, geom, title_main, valid_bits, output_path, byline_below=False):
     """Cyan frame + glass title plate + FrostByte badge + watermark; save
-    timestamped like the outlooks. Returns the final path."""
+    timestamped like the outlooks. Returns the final path.
+
+    `byline_below` (opt-in, off for every existing product) reworks the top
+    furniture so the "created by" credit sits on its own line UNDER the title
+    plate, left-aligned, and the emblem's top edge is flush with the plate's top
+    (instead of the credit riding to the left of a centred emblem, which a wide
+    plate can collide with). Used by the point-locator basemap."""
     # Cyan FrostByte map frame.
     mx0, mx1 = ax.get_xlim()
     my0, my1 = ax.get_ylim()
@@ -495,9 +525,12 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     # ~3 px inside the cyan frame even on the Atlantic.
     top_margin = 1.0 - (y0 + h)                       # free height above the map
     gap = min(0.012, top_margin * 0.12)               # clearance from the frame
-    plate_h = min(0.115, top_margin - 2 * gap)
+    # Optional credit strip reserved UNDER the plate (byline_below); the plate is
+    # lifted to sit above it, and the emblem is top-aligned to the plate below.
+    byline_h = min(0.020, top_margin * 0.14) if byline_below else 0.0
+    plate_h = min(0.115, top_margin - 2 * gap - byline_h)
     plate_x = x0 - 0.006
-    plate_bottom = (y0 + h) + gap                     # plate bottom clears the frame
+    plate_bottom = (y0 + h) + gap + byline_h          # plate bottom clears the strip
     plate_top = plate_bottom + plate_h
     main_y = plate_top - 0.30 * plate_h               # two-line title, upper
     valid_y = plate_bottom + 0.24 * plate_h           # cycle/valid line, lower
@@ -530,10 +563,12 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT,
                    linewidth=2.0, zorder=8, mutation_aspect=0.5))
 
-    # Emblem: never taller than the margin, vertically centred in it, so it
-    # clears the map frame with even gaps top and bottom on every region.
+    # Emblem: never taller than the margin. Default = vertically centred in the
+    # margin (even gaps top and bottom); byline_below = top edge flush with the
+    # plate top so the two line up while the credit moves to its own strip below.
     badge_h = min(BADGE_SIZE, top_margin - 2 * gap)
-    badge_bottom = (y0 + h) + (top_margin - badge_h) / 2.0
+    badge_bottom = (plate_top - badge_h if byline_below
+                    else (y0 + h) + (top_margin - badge_h) / 2.0)
     right_edge = x0 + w
     badge_left = None
     if draw_frostbyte_icon is not None:
@@ -543,9 +578,15 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
             badge_left = None
     if badge_left is None:
         badge_left = right_edge - 0.115
-    fig.text(badge_left - 0.006, badge_bottom + badge_h / 2.0,
-             "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
-             color='#9AA0A6', zorder=13)
+    if byline_below:
+        # Own line under the plate, left-aligned with the title text above it.
+        fig.text(x0 + 0.005, (y0 + h) + gap + byline_h / 2.0,
+                 "created by: Evan J. Lane", ha='left', va='center', fontsize=7,
+                 color='#9AA0A6', zorder=13)
+    else:
+        fig.text(badge_left - 0.006, badge_bottom + badge_h / 2.0,
+                 "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
+                 color='#9AA0A6', zorder=13)
 
     if draw_map_watermark:
         try:
@@ -558,6 +599,7 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path):
     ext = ext or '.png'
     final = f"{base}_{now_utc:%Y_%m_%d_%H%MZ}{ext}"
     plt.savefig(final, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
+    _write_geo_sidecar(final, geom, mx0, mx1, my0, my1)
     plt.close(fig)
     print(f"✅ Saved: {final}")
     return final
@@ -847,7 +889,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
              path_effects=_LINE_OUTLINE)
     axh.plot(T, SW_H, color='#8f6fff', lw=2.0, label='Total swell', zorder=3)
     axh.plot(T, WS_H, color='#f59e2b', lw=2.0, label='Wind-sea', zorder=3)
-    axh.set_ylabel('Wave height (ft)', color='white', fontsize=11, fontweight='bold')
+    axh.set_ylabel('Wave height (ft)', color=GLASS_ACCENT, fontsize=11, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axh.legend(loc='upper left', facecolor='#20262F', edgecolor=GLASS_ACCENT,
                labelcolor='white', fontsize=9, framealpha=0.85)
     axm = axh.twinx()
@@ -859,7 +902,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
     axp.plot(T, PER, color='#4fcf6a', lw=2.4, label='Primary period', zorder=4,
              path_effects=_LINE_OUTLINE)
     axp.plot(T, WSPER, color='#f2892b', lw=1.8, label='Wind-sea period', zorder=3)
-    axp.set_ylabel('Period (s)', color='white', fontsize=11, fontweight='bold')
+    axp.set_ylabel('Period (s)', color=GLASS_ACCENT, fontsize=11, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axp.legend(loc='upper left', facecolor='#20262F', edgecolor=GLASS_ACCENT,
                labelcolor='white', fontsize=9, framealpha=0.85)
 
@@ -873,7 +917,8 @@ def render_point(lat, lon, hours='0-120/6', output=None):
                    path_effects=_LINE_OUTLINE)
     axd.set_ylim(-1.4, 1.4)
     axd.set_yticks([])
-    axd.set_ylabel('Swell\ndirection', color='white', fontsize=10, fontweight='bold')
+    axd.set_ylabel('Swell\ndirection', color=GLASS_ACCENT, fontsize=10, fontweight='bold',
+                   path_effects=_TEXT_OUTLINE)
     axd.text(0.995, 0.86, 'arrow = travel dir · colour = period',
              transform=axd.transAxes, ha='right', va='top', color='#9AA0A6', fontsize=8)
     axd.xaxis.set_major_formatter(mdates.DateFormatter('%a\n%d/%HZ'))

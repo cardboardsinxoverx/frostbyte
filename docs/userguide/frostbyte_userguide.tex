@@ -1,0 +1,152 @@
+%=======================================================================
+%  FrostByte — User Guide.   Compile:  tectonic frostbyte_userguide.tex
+%=======================================================================
+\documentclass[11pt,openany]{book}
+
+\usepackage{amsmath}
+\usepackage{mathtools}
+
+%---- Fonts (by bundle filename; Tectonic fontconfig can't find by name) ----
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{texgyrepagella-regular.otf}[
+  BoldFont=texgyrepagella-bold.otf, ItalicFont=texgyrepagella-italic.otf,
+  BoldItalicFont=texgyrepagella-bolditalic.otf]
+\setsansfont{texgyreheros-regular.otf}[
+  BoldFont=texgyreheros-bold.otf, ItalicFont=texgyreheros-italic.otf,
+  BoldItalicFont=texgyreheros-bolditalic.otf, Scale=0.92]
+\setmonofont{texgyrecursor-regular.otf}[BoldFont=texgyrecursor-bold.otf, Scale=0.90]
+\setmathfont{texgyrepagella-math.otf}
+
+\usepackage[a4paper,inner=1.05in,outer=1.0in,top=1.1in,bottom=1.05in,
+            headheight=15pt]{geometry}
+\usepackage{microtype}
+\emergencystretch=3.2em
+\usepackage[english]{babel}
+
+%---- Palette (matches the theory reference) ----
+\usepackage{xcolor}
+\definecolor{frostnavy}{HTML}{0B1E33}
+\definecolor{frostdeep}{HTML}{12314F}
+\definecolor{frostblue}{HTML}{1C6FB0}
+\definecolor{frostcyan}{HTML}{00BFFF}
+\definecolor{frostice}{HTML}{BFE7FF}
+\definecolor{frostmist}{HTML}{EAF4FB}
+\definecolor{frostslate}{HTML}{2E3B47}
+\definecolor{frostgold}{HTML}{E0A526}
+\definecolor{frostgreen}{HTML}{2E9E5B}
+\definecolor{frostrule}{HTML}{9CC6E4}
+\definecolor{frostink}{HTML}{16202B}
+
+\usepackage{graphicx}
+\graphicspath{{img/}}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,positioning,shapes.geometric,backgrounds,fadings,shadows.blur}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt,parsep=0pt}
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{skins,breakable}
+
+%---- Screenshot helper: framed figure ----
+\newcommand{\shot}[4][0.9]{%
+  \begin{figure}[htbp]\centering
+    \setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.7pt}%
+    {\color{frostrule}\fbox{\includegraphics[width=#1\textwidth]{#2}}}%
+    \caption{#3}\label{#4}%
+  \end{figure}}
+
+%---- Callout boxes ----
+% "Find it" breadcrumb — where a product lives in the GUI
+\newtcolorbox{findbox}{
+  enhanced, breakable, colback=frostnavy, colframe=frostnavy, boxrule=0pt,
+  arc=2pt, left=10pt,right=10pt,top=6pt,bottom=6pt, coltext=frostice,
+  fontupper=\small, before skip=6pt, after skip=8pt}
+
+% Numbered walkthrough
+\newtcolorbox{stepbox}[1][Steps]{
+  enhanced, breakable, colback=frostmist, colframe=frostblue, boxrule=0.9pt,
+  arc=2pt, left=10pt,right=10pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\sffamily\color{white},
+  attach boxed title to top left={xshift=8pt,yshift=-2pt},
+  boxed title style={colback=frostblue,arc=1pt,boxrule=0pt}, title={#1}}
+
+% Tip / note
+\newtcolorbox{tipbox}{
+  enhanced, breakable, colback=frostgreen!8, colframe=frostgreen!80!black,
+  boxrule=0.7pt, arc=1.5pt, left=8pt,right=8pt,top=5pt,bottom=5pt,
+  borderline west={2.5pt}{0pt}{frostgreen}, fontupper=\small}
+
+% Options / key controls
+\newtcolorbox{optbox}[1][Key options]{
+  enhanced, breakable, colback=frostgold!8, colframe=frostgold!85!black,
+  boxrule=0.7pt, arc=1.5pt, left=8pt,right=8pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=frostgold!35!black, title={#1}}
+
+%---- Sectioning ----
+\usepackage[explicit]{titlesec}
+\titleformat{\chapter}[display]
+  {\normalfont\sffamily}
+  {\raggedleft\bfseries\color{frostblue}\fontsize{60}{60}\selectfont\thechapter}
+  {6pt}
+  {\raggedright\bfseries\color{frostdeep}\Huge #1
+   \\[-4pt]{\color{frostcyan}\rule{\textwidth}{2pt}}}
+\titlespacing*{\chapter}{0pt}{-24pt}{26pt}
+\titleformat{\section}
+  {\normalfont\sffamily\Large\bfseries\color{frostdeep}}
+  {\color{frostcyan}\thesection}{0.7em}{#1}
+\titleformat{\subsection}
+  {\normalfont\sffamily\large\bfseries\color{frostblue}}
+  {\color{frostcyan}\thesubsection}{0.6em}{#1}
+
+%---- Headers / footers ----
+\usepackage{fancyhdr}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{frostblue}\nouppercase{\leftmark}}
+\fancyhead[R]{\footnotesize\sffamily\color{frostslate}\thepage}
+\fancyfoot[C]{\footnotesize\sffamily\color{frostrule}FrostByte User Guide}
+\renewcommand{\headrule}{\color{frostrule}\rule{\headwidth}{0.4pt}}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}%
+  \fancyfoot[C]{\footnotesize\sffamily\color{frostrule}FrostByte User Guide}%
+  \renewcommand{\headrulewidth}{0pt}}
+
+\usepackage[hidelinks]{hyperref}
+\hypersetup{colorlinks=true, linkcolor=frostblue, urlcolor=frostblue,
+  pdftitle={FrostByte User Guide}, pdfauthor={FrostByte / cardboardbox},
+  bookmarksnumbered=true, bookmarksopen=true}
+
+\newcommand{\degC}{\ensuremath{^{\circ}\mathrm{C}}}
+\providecommand{\degree}{\ensuremath{^{\circ}}}
+
+% UI-key macro: renders a keycap/button label
+\newcommand{\uikey}[1]{\tikz[baseline=(k.base)]{\node[draw=frostrule,fill=frostmist,
+  rounded corners=2pt,inner sep=2pt,font=\footnotesize\sffamily] (k) {#1};}}
+\newcommand{\menu}[1]{\textsf{\textbf{#1}}}   % menu/tab names
+
+%======================================================================
+\begin{document}
+\frontmatter
+\input{frontmatter/titlepage}
+\input{frontmatter/quickstart}
+\cleardoublepage
+\pdfbookmark[0]{Contents}{toc}
+{\hypersetup{linkcolor=frostdeep}\tableofcontents}
+
+\mainmatter
+\input{chapters/01_welcome}
+\input{chapters/02_interface}
+\input{chapters/03_analysis_forecast}
+\input{chapters/04_satellite_radar}
+\input{chapters/05_state_regional}
+\input{chapters/06_tropical}
+\input{chapters/07_soundings_xsec_aviation}
+\input{chapters/08_meteograms_plumes}
+\input{chapters/09_climate_hydro_snow}
+\input{chapters/10_polar_space_radio}
+\input{chapters/11_interactive}
+\input{chapters/12_settings_help}
+
+\end{document}

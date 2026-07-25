@@ -1,0 +1,80 @@
+\chapter{Analysis and Forecast Maps}
+\label{ch:maps}
+
+The heart of FrostByte is the \menu{Regional Maps} tab, which holds two map engines: an
+\textbf{analysis} card that draws the current state of the atmosphere, and a
+\textbf{forecast} card that steps a model forward in time. They share the same category
+picker, so once you know one you know both.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Regional Maps} tab \; $\rightarrow$ \; \menu{Analysis \& Regional
+Maps} card (top) and \menu{Forecast Models} card (below it).
+\end{findbox}
+
+\section{Analysis maps by region}
+
+The analysis card has one row per region: \menu{ATL}, \menu{CONUS}, \menu{AU},
+\menu{WPAC}, \menu{EPAC}, \menu{CPAC}, \menu{EU}, \menu{MIDEAST}, \menu{ANTARCTICA},
+and \menu{ARCTIC}. Pick a category and product on the row for the region you want, then
+\uikey{Generate}. CONUS and the polar/AU rows also carry a map-picker button that opens a
+clickable picker map.
+
+\begin{tipbox}
+\textbf{Eastern-Pacific basins.} \menu{EPAC} (the East Pacific out to $140\degree$W) and
+\menu{CPAC} (the Central Pacific, $140\degree$W to the dateline) draw the same product
+catalogue as the other ocean basins over the National Hurricane Center and Central Pacific
+Hurricane Center windows, using GOES-West water vapour for the $500\,$mb imagery. They are
+the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropical}.
+\end{tipbox}
+
+\begin{optbox}[Product categories]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, and HRRR smoke.\\
+\menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
+\menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
+\menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
+\menu{Outlooks}    & (CONUS) SPC convective/tornado/hail/wind and fire outlooks, WPC excessive-rain, and CPC 6--10 / 8--14 day temperature and precipitation.\\
+\menu{Severe 14-Day} & (CONUS) GEFS-ensemble probabilities of any severe, thunderstorms, tornado, hail, and damaging wind out to two weeks.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.8]{map_rap500.png}{A 500\,mb analysis (heights, water vapour, and vorticity maxima)
+from the \menu{Upper Air} category. The model, region, and level all come from the row's
+controls.}{fig:rap500}
+
+\section{Forecast maps}
+
+The \menu{Forecast Models} card steps a model forward. Choose a \textbf{region} and, for
+CONUS, a \textbf{sector}; a \textbf{model} (\menu{GFS}, \menu{NAM}, \menu{NAM 3km},
+\menu{HRRR}, or \menu{ECMWF}); and a \textbf{model run} (press the refresh button to update the
+list of available cycles). Then pick the category and product exactly as on the analysis
+card---the forecast catalogue adds a \menu{Precip \& Clouds} category (accumulated
+precipitation, cloud cover, simulated reflectivity, and simulated satellite).
+
+\begin{optbox}[Still frame vs.\ animation]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Still frame} & Draw one map at a single forecast hour---type the hour in the F-hr box.\\
+\uikey{Animation (MP4)} & Draw a loop over an hour range---set the \emph{start}--\emph{end} range slider, a step, and the frames-per-second, then \uikey{Generate}. The movie opens in the Preview playback bar.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.62]{map_gfs850.png}{An 850\,mb forecast with streamlines. Toggle \emph{Fronts} to
+overlay analyzed frontal boundaries.}{fig:gfs850}
+
+\section{Two weeks of severe weather}
+
+The \menu{Severe 14-Day} category (CONUS analysis) is worth calling out: it renders the
+fraction of GEFS ensemble members that reach a severe-weather environment on each day out
+to fourteen days, for each hazard. It is an \emph{environment} probability---broader than
+the Storm Prediction Center's point probabilities, which are overlaid for days one
+through eight.
+
+\shot[0.9]{severe14.png}{The 14-day severe outlook---one panel per day, shaded by the
+ensemble probability of the selected hazard.}{fig:sev14}
+
+\begin{tipbox}
+\textbf{Past-hours animation.} On the CONUS analysis row you can also animate the recent
+\emph{past}: set the hours-back range slider, tick \emph{Animate past hrs}, and FrostByte
+strings together the last several analyses into a loop---handy for watching a system
+evolve up to now.
+\end{tipbox}

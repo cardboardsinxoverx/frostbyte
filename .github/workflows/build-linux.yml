@@ -1,0 +1,83 @@
+name: build-linux
+
+# Builds the Linux .deb installer on an Ubuntu runner (conda-pack env + the
+# git-archived app -> dpkg-deb, via packaging/linux/build_deb.sh).
+#
+# MANUAL ONLY. The .deb is normally built locally on the dev box to save
+# GitHub Actions minutes (private-repo Actions time is metered; Windows is the
+# expensive one at a 2x multiplier, so only the .exe auto-builds here now — see
+# build-windows.yml). Build the .deb locally with packaging/linux/build_deb_local.sh.
+# This workflow stays as a manual fallback: Actions tab -> build-linux -> Run.
+on:
+  workflow_dispatch:
+
+jobs:
+  linux-installer:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # needed to publish the installer to a Release
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the conda env (linux-64) from environment.yml
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          environment-name: fb
+
+      - name: Add vendored packages + conda-pack
+        run: |
+          micromamba install -n fb -y conda-pack
+          python -m pip install --no-deps packaging/wheels/*.whl
+
+      - name: System libs for a headless Qt import
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libopengl0 libxkbcommon0 \
+                                  libdbus-1-3 libxcb-cursor0
+
+      - name: Smoke-test the environment
+        run: |
+          python -c "import cartopy, metpy, netCDF4, cfgrib, sharppy, mplcursors, eumdac, tropycal; print('core libs import OK')"
+          QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" \
+            python -c "import PyQt6.QtWidgets, frostbyte_gui; print('GUI imports OK')" \
+            || echo "::warning::GUI import smoke test failed on headless Linux (env still packed)"
+
+      - name: Pack the environment
+        run: conda-pack -p "$MAMBA_ROOT_PREFIX/envs/fb" -o fb-env.tar.gz --format tar.gz --ignore-missing-files --n-threads -1
+
+      - name: Stage the app (git archive)
+        run: |
+          mkdir -p stage dist
+          git archive HEAD | tar -x -C stage
+
+      - name: Build the .deb
+        run: bash packaging/linux/build_deb.sh fb-env.tar.gz stage dist
+
+      # Keep the rolling release holding ONLY the current build: delete any
+      # older installers before publishing the new one. No-op on the first run
+      # (release doesn't exist yet -> empty list). contents:write covers this.
+      - name: Prune old installers from the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for a in $(gh release view installer-latest-linux --json assets -q '.assets[].name' 2>/dev/null); do
+            echo "removing stale asset: $a"
+            gh release delete-asset installer-latest-linux "$a" --yes || true
+          done
+
+      # Publish to a rolling GitHub Release instead of an Actions artifact.
+      # Releases have separate, generous storage, so this never hits the
+      # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
+      # "error if the installer wasn't built" safety.
+      - name: Publish the .deb to the rolling installer release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: installer-latest-linux
+          name: FrostByte Linux installer (latest build)
+          body: Auto-published Linux .deb from the latest installer-build push.
+          files: dist/frostbyte_*_amd64.deb
+          fail_on_unmatched_files: true

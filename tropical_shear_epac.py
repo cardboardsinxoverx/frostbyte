@@ -416,7 +416,7 @@ async def shear_map_EPAC(output_path):
     cb.outline.set_edgecolor(GLASS_ACCENT)
     cb.outline.set_linewidth(1.4)
     cax.set_xlabel('Deep-Layer Shear Magnitude (kt)', fontsize=9.5, fontweight='bold',
-                   color='white', labelpad=4)
+                   color=GLASS_ACCENT, labelpad=4)
     cax.xaxis.label.set_path_effects(legend_outline)
     # Favorability words centered over each (uniformly spaced) segment.
     n = len(fav_labels)

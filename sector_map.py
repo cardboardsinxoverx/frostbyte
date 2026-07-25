@@ -43,7 +43,17 @@ from PyQt6.QtWidgets import (
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
+# Basemap cache must be USER-WRITABLE. In the installed app HERE is
+# /opt/frostbyte/app (root-owned, read-only), so rendering the cache PNG here
+# raises PermissionError -- which the loader surfaced as a bogus "Map background
+# unavailable (offline?)". Route it through fb_paths: a per-user data dir when
+# installed, and the identical in-tree path (<repo>/cache/sector_maps) on a dev
+# checkout. Fallback keeps this module runnable standalone.
+try:
+    import fb_paths
+    CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "sector_maps")
+except Exception:
+    CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
 _PAL_VERSION = 3   # bump to invalidate cached basemaps after a palette change
 
 
@@ -524,6 +534,10 @@ class MapPanel:
         self.pix = None
         self._loading = None
         self._loader = None
+        # Set True when a rebuild supersedes this panel: an in-flight async
+        # basemap render then no-ops instead of painting a stale-extent pixmap
+        # or touching scene items that scene.clear() has already deleted.
+        self._cancelled = False
         # Callers build MapPanel as a local and discard it once __init__
         # returns; with the async load below the panel must outlive that to
         # receive the render signal, so pin it to the owner dialog.
@@ -589,7 +603,11 @@ class MapPanel:
                 try:
                     _ensure_basemap_png(path, e2, p2)
                     loader.ready.emit(path)
-                except Exception as exc:            # offline / cartopy failure
+                except Exception as exc:            # offline / cartopy / perms
+                    # Log the REAL cause -- the on-screen fallback says "offline?"
+                    # but a read-only cache dir or missing shapefile looks the same.
+                    print(f"[sector_map] basemap render failed ({type(exc).__name__}): "
+                          f"{exc}  (cache={CACHE_DIR})", file=sys.stderr)
                     loader.failed.emit(str(exc))
             threading.Thread(target=_work, daemon=True).start()
 
@@ -603,6 +621,8 @@ class MapPanel:
     def _place_pixmap(self, path):
         """GUI-thread slot: turn the rendered PNG into the scene background.
         QPixmap must be built on the GUI thread, so this never runs in _work."""
+        if self._cancelled:                # a later rebuild replaced this panel
+            return
         pm = QPixmap(path)
         if pm.isNull():
             self._on_load_failed("empty basemap")
@@ -612,16 +632,24 @@ class MapPanel:
         self.pix.setZValue(-1e9)           # above the bg placeholder, below all
         self.width, self.height = pm.width(), pm.height()
         if self._loading is not None:
-            self.scene.removeItem(self._loading)
+            try:                           # scene.clear() may have deleted it
+                self.scene.removeItem(self._loading)
+            except RuntimeError:
+                pass
             self._loading = None
 
     def _on_load_failed(self, _msg):
         # Leave the ocean placeholder up — every dot/box is still selectable,
         # the map just has no coastlines this session.
+        if self._cancelled:
+            return
         if self._loading is not None:
-            self._loading.setText("Map background unavailable (offline?) — "
-                                  "sites are still selectable")
-            self._center_loading()
+            try:
+                self._loading.setText("Map background unavailable (offline?) — "
+                                      "sites are still selectable")
+                self._center_loading()
+            except RuntimeError:
+                pass
 
     def rect_for(self, e):
         lon0, lon1, lat0, lat1 = self.extent
@@ -1051,6 +1079,27 @@ _RADAR_LABELS = {
 }
 
 
+# City gazetteer for labeling sub-sector cells by the town they sit over (not the
+# parent SPC sector, which — because the SPC sectors overlap heavily — can be
+# geographically wrong, e.g. a Midwest-sector cell sitting over Georgia). Lazily
+# pulled from sat.py's population-ranked list on first use, then cached.
+_CITY_GAZ = None
+
+
+def _city_gazetteer():
+    """[(name, lat, lon, pop, state), ...] from sat.py, or [] if unavailable
+    (caller then falls back to center coordinates)."""
+    global _CITY_GAZ
+    if _CITY_GAZ is None:
+        try:
+            import sat
+            _CITY_GAZ = [(d["name"], d["lat"], d["lon"], d.get("pop", 0),
+                          d.get("st", "")) for d in sat.cities]
+        except Exception:
+            _CITY_GAZ = []
+    return _CITY_GAZ
+
+
 class RadarMapDialog(_BaseMapDialog):
     """Pick an MRMS region: CONUS map with the SPC sector boxes + chase alley,
     and the OCONUS domains (Alaska/Hawaii/PR/Guam) as COD-style insets below.
@@ -1067,11 +1116,24 @@ class RadarMapDialog(_BaseMapDialog):
         self.readout.setText(self._hint)
         regions = load_radar_regions()
         self.top_row.addWidget(QLabel("NOAA MRMS mosaics — CONUS + OCONUS domains"))
-        self.quad_chk = QCheckBox("SPC quadrant sub-sectors")
-        self.quad_chk.setToolTip("Split each SPC sector into 4 overlapping "
-                                 "quarter boxes (dashed) for localized views")
-        self.quad_chk.toggled.connect(self._toggle_quads)
-        self.top_row.addWidget(self.quad_chk)
+        # Subdivision level: each SPC sector can split into an N×N grid of
+        # overlapping (dashed) sub-sector boxes. Finer grid = smaller / more
+        # zoomed localized views. Off by default (matches the old unchecked box).
+        self._GRID_LEVELS = [
+            ("off",         None),
+            ("2×2 quarters", (2, 2)),
+            ("3×3 grid",    (3, 3)),
+            ("4×4 grid",    (4, 4)),
+        ]
+        self.grid_combo = QComboBox()
+        for text, _dims in self._GRID_LEVELS:
+            self.grid_combo.addItem(text)
+        self.grid_combo.setToolTip(
+            "Split each SPC sector into an N×N grid of overlapping (dashed) "
+            "sub-sector boxes for localized views — finer = smaller / more zoomed")
+        self.grid_combo.currentIndexChanged.connect(self._on_grid_change)
+        self.top_row.addWidget(QLabel("Sub-sectors:"))
+        self.top_row.addWidget(self.grid_combo)
         self.top_row.addStretch(1)
         self.side_scroll.setVisible(False)
         self._quad_items, self._quads = [], {}
@@ -1106,31 +1168,72 @@ class RadarMapDialog(_BaseMapDialog):
             x += panel.width + 18.0
         self.view.fit_all()
 
-    # -- SPC quadrant sub-sectors (dashed quarter boxes, 12% overlap) -----
-    def _toggle_quads(self, on):
+    # -- SPC sub-sector grid (dashed N×N boxes, cells overlap ~10%) -------
+    def _on_grid_change(self, idx):
+        dims = self._GRID_LEVELS[idx][1] if 0 <= idx < len(self._GRID_LEVELS) else None
+        self._set_subgrid(dims)
+
+    @staticmethod
+    def _cell_name(r, c, rows, cols):
+        """Grid-coordinate slug for cell (r, c), r=0 the NORTH row, c=0 the WEST
+        column. Used only to build a UNIQUE per-parent key (the visible label
+        comes from _cell_label). 2×2/3×3 get compass slugs; larger use r#c#."""
+        if (rows, cols) == (2, 2):
+            return (("NW", "NE"), ("SW", "SE"))[r][c]
+        if (rows, cols) == (3, 3):
+            return (("NW", "N", "NE"), ("W", "C", "E"), ("SW", "S", "SE"))[r][c]
+        return f"r{r + 1}c{c + 1}"
+
+    @staticmethod
+    def _cell_label(box):
+        """Name a sub-sector cell by WHERE it is, not which parent SPC sector
+        spawned it: the most prominent city inside the box, else the nearest city
+        to its center, else the center coordinates. Fixes overlapping cells
+        reading by a far-off parent name (a Midwest cell over Georgia → 'Atlanta,
+        GA')."""
+        lon0, lon1, lat0, lat1 = box
+        clat, clon = (lat0 + lat1) / 2, (lon0 + lon1) / 2
+        gaz = _city_gazetteer()
+        if gaz:
+            inside = [t for t in gaz if lon0 <= t[2] <= lon1 and lat0 <= t[1] <= lat1]
+            if inside:
+                n, _la, _lo, _p, st = max(inside, key=lambda t: t[3])
+                return f"{n}, {st}" if st else n
+            n, _la, _lo, _p, st = min(
+                gaz, key=lambda t: (t[1] - clat) ** 2 + (t[2] - clon) ** 2)
+            return f"near {n}, {st}" if st else f"near {n}"
+        return (f"{abs(clat):.1f}°{'N' if clat >= 0 else 'S'} "
+                f"{abs(clon):.1f}°{'W' if clon < 0 else 'E'}")
+
+    def _set_subgrid(self, dims):
         for it in self._quad_items:
             self.scene.removeItem(it)
         self._quad_items, self._quads = [], {}
-        if not on:
+        if not dims:
             return
+        rows, cols = dims
+        ov = 0.10                                   # neighbor overlap = 10% of a cell
         for pkey, (plabel, box) in self._spc_boxes.items():
             lon0, lon1, lat0, lat1 = box
-            mx, my = (lon0 + lon1) / 2, (lat0 + lat1) / 2
-            ox = (lon1 - lon0) * 0.06
-            oy = (lat1 - lat0) * 0.06
-            quads = {"NW": [lon0, mx + ox, my - oy, lat1],
-                     "NE": [mx - ox, lon1, my - oy, lat1],
-                     "SW": [lon0, mx + ox, lat0, my + oy],
-                     "SE": [mx - ox, lon1, lat0, my + oy]}
-            for qname, qbox in quads.items():
-                key = f"q:{pkey}:{qname.lower()}"
-                label = f"{plabel} · {qname} ¼"
-                self._quads[key] = qbox
-                item = SectorBoxItem(key, label, qbox,
-                                     self._main.rect_for(qbox), self,
-                                     dashed=True)
-                self.scene.addItem(item)
-                self._quad_items.append(item)
+            cw = (lon1 - lon0) / cols
+            ch = (lat1 - lat0) / rows
+            for r in range(rows):                   # r=0 -> northern row (lat1 side)
+                for c in range(cols):               # c=0 -> western column (lon0 side)
+                    clon0 = lon0 + c * cw - (cw * ov if c > 0 else 0)
+                    clon1 = lon0 + (c + 1) * cw + (cw * ov if c < cols - 1 else 0)
+                    clat1 = lat1 - r * ch + (ch * ov if r > 0 else 0)
+                    clat0 = lat1 - (r + 1) * ch - (ch * ov if r < rows - 1 else 0)
+                    qbox = [max(clon0, lon0), min(clon1, lon1),
+                            max(clat0, lat0), min(clat1, lat1)]
+                    cname = self._cell_name(r, c, rows, cols)
+                    key = f"q:{pkey}:{cname.lower()}"   # unique per parent+cell
+                    label = self._cell_label(qbox)      # named by WHERE it sits
+                    self._quads[key] = qbox
+                    item = SectorBoxItem(key, label, qbox,
+                                         self._main.rect_for(qbox), self,
+                                         dashed=True)
+                    self.scene.addItem(item)
+                    self._quad_items.append(item)
 
     def on_pick(self, key, label):
         if key.startswith("q:"):
@@ -1621,6 +1724,191 @@ class StateMapDialog(_BaseMapDialog):
 
 
 # ---------------------------------------------------------------------------
+# River gauge picker — every NWPS gauge as a category-colored dot; the nearest
+# gauge to the cursor lights up live, click selects it (COD-style, scales to the
+# ~12 k national set via nearest-neighbour search instead of 12 k hover items).
+# ---------------------------------------------------------------------------
+def load_hydro_gauges():
+    """All NWPS river gauges from hydro_maps, cache-preferring: instant if any
+    gauge cache exists (the usual case once a hydro map has been drawn); only a
+    cold start triggers the tiled fetch. -> list of {lid,name,lat,lon,obs_cat,
+    fcst_cat,flow} dicts."""
+    import hydro_maps
+    cached = hydro_maps._latest_good_cache()
+    return cached if cached else hydro_maps.fetch_gauges()
+
+
+class _GaugeSignals(QObject):
+    """Carries the off-thread gauge-load result back to the GUI thread."""
+    ready = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+
+class GaugeMapDialog(_BaseMapDialog):
+    """Pick an NWPS river gauge on a map: every gauge is a dot colored by its
+    observed flood category (matching the flood-status maps); the nearest gauge
+    to the cursor lights up live, click selects it. picked_key = the gauge's NWS
+    id (lid), which the GUI's River-gauge box takes verbatim (hydro_maps.py gauge
+    --loc <lid>). A Region combo switches the framed area (hydro_maps.REGIONS)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select river gauge on map")
+        import numpy as np
+        self._np = np
+        self._hint = ("Move the cursor — the nearest river gauge lights up · "
+                      "click to select it · wheel zooms, middle-drag pans")
+        self.readout.setText("Loading river gauges…")
+        self.generate_chk.setText("Plot immediately on pick")
+        self.side_scroll.setVisible(False)
+
+        import hydro_maps
+        self.regions = {v.get("name", k): list(v["extent"])
+                        for k, v in hydro_maps.REGIONS.items()}
+        try:
+            self._catcol = dict(hydro_maps.CAT_COLOR)
+        except Exception:                        # noqa: BLE001
+            self._catcol = {}
+        self._flood = ("major", "moderate", "minor", "action")
+
+        self.top_row.addWidget(QLabel("Region"))
+        self.region_combo = QComboBox()
+        self.region_combo.addItems(list(self.regions.keys()))
+        self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.top_row.addWidget(self.region_combo)
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet(f"color:{PAL['muted']};")
+        self.top_row.addWidget(self.count_lbl)
+        self.top_row.addStretch(1)
+
+        self._gauges = None          # full national set once the loader returns
+        self._panel = None
+        self._sub = []               # gauges currently in the framed region
+        self._lats = np.zeros(0)
+        self._lons = np.zeros(0)
+        self._near = None            # currently-highlighted gauge dict
+        self._near_marker = None
+        self._near_tag = None
+
+        # Load off-thread: a warm cache is an instant JSON read, but a cold start
+        # hits the tiled NWPS fetch, which must not freeze the dialog on open.
+        self._sig = _GaugeSignals()
+        self._sig.ready.connect(self._on_loaded)
+        self._sig.failed.connect(self._on_load_failed)
+        threading.Thread(target=self._load_worker, daemon=True).start()
+
+    def _load_worker(self):
+        try:
+            self._sig.ready.emit(load_hydro_gauges())
+        except Exception as e:                   # noqa: BLE001
+            self._sig.failed.emit(str(e))
+
+    def _on_load_failed(self, msg):
+        self.readout.setText(f"Could not load gauges: {msg}")
+
+    def _on_loaded(self, gauges):
+        self._gauges = gauges or []
+        self.readout.setText(self._hint)
+        self._rebuild()
+
+    def _rebuild(self):
+        if self._gauges is None:                 # still loading; combo changed
+            return
+        np = self._np
+        # Retire any prior panel so its in-flight basemap render can't repaint
+        # into (or crash on) the scene we're about to clear.
+        for p in getattr(self, "_live_map_panels", []):
+            p._cancelled = True
+        self.scene.clear()
+        self._near = None
+        ext = self.regions[self.region_combo.currentText()]
+        sub = [g for g in self._gauges
+               if ext[0] <= g["lon"] <= ext[1] and ext[2] <= g["lat"] <= ext[3]]
+        self._sub = sub
+        nflood = sum(1 for g in sub if g.get("obs_cat") in self._flood)
+        self.count_lbl.setText(f"· {len(sub)} gauges ({nflood} at/above flood)")
+
+        panel = MapPanel(self.scene, self, ext, {}, 1500.0 / (ext[1] - ext[0]))
+        self._panel = panel
+        # Dots colored by observed flood category, all BELOW the hover catcher
+        # (zValue < -1e5) so the catcher receives every click; flooding gauges
+        # sit above the quiet ones and are drawn larger.
+        for g in sub:
+            cat = g.get("obs_cat")
+            is_flood = cat in self._flood
+            r = 3.0 if is_flood else 1.5
+            d = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r)
+            d.setPos(panel.pos_for(g["lon"], g["lat"]))
+            d.setPen(QPen(Qt.PenStyle.NoPen))
+            c = QColor(self._catcol.get(cat, "#26a69a"))
+            if not is_flood:
+                c.setAlpha(150)
+            d.setBrush(QBrush(c))
+            d.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            d.setZValue(-5e5 if is_flood else -1e6)
+            self.scene.addItem(d)
+
+        self._lats = np.array([g["lat"] for g in sub]) if sub else np.zeros(0)
+        self._lons = np.array([g["lon"] for g in sub]) if sub else np.zeros(0)
+
+        catcher = _HoverCatcher(QRectF(panel.x0, panel.y0,
+                                       panel.width, panel.height), self)
+        self.scene.addItem(catcher)
+        m = QGraphicsEllipseItem(-6, -6, 12, 12)
+        m.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.4)
+        m.setPen(pen); m.setBrush(QBrush(Qt.GlobalColor.transparent))
+        m.setZValue(6e6)
+        tag = QGraphicsSimpleTextItem("", m)
+        f = QFont(); f.setPointSizeF(8.5); f.setBold(True); tag.setFont(f)
+        tag.setBrush(QBrush(QColor(PAL["cyan_hi"]))); tag.setPos(9, -16)
+        m.setVisible(False)
+        self.scene.addItem(m)
+        self._near_marker, self._near_tag = m, tag
+        self.view.fit_all()
+
+    def _lonlat_at(self, sp):
+        p = self._panel
+        return (p.extent[0] + (sp.x() - p.x0) / p.ppd,
+                p.extent[3] - (sp.y() - p.y0) / p.ppd)
+
+    def _nearest(self, lon, lat):
+        if len(self._lats) == 0:
+            return None
+        np = self._np
+        cl = np.cos(np.radians(lat))
+        d2 = (self._lats - lat) ** 2 + ((self._lons - lon) * cl) ** 2
+        return self._sub[int(np.argmin(d2))]
+
+    # -- _HoverCatcher callbacks ----------------------------------------
+    def _on_catcher_move(self, sp):
+        g = self._nearest(*self._lonlat_at(sp))
+        if not g or self._near_marker is None:
+            return
+        self._near = g
+        self._near_marker.setPos(self._panel.pos_for(g["lon"], g["lat"]))
+        self._near_marker.setVisible(True)
+        self._near_tag.setText(g.get("lid") or "")
+        la, lo = g["lat"], g["lon"]
+        cat = (g.get("obs_cat") or "n/a").replace("_", " ")
+        flow = g.get("flow")
+        fl = f"  ·  {flow:.1f} kcfs" if isinstance(flow, (int, float)) else ""
+        self.readout.setText(
+            f"{g.get('lid')} — {g.get('name') or ''}   ·   {cat}{fl}   ·   "
+            f"{abs(la):.2f}°{'S' if la < 0 else 'N'} "
+            f"{abs(lo):.2f}°{'W' if lo < 0 else 'E'}")
+
+    def _on_catcher_leave(self):
+        if self._near_marker is not None:
+            self._near_marker.setVisible(False)
+        self.readout.setText(self._hint)
+
+    def _on_catcher_click(self, sp):
+        if self._near:
+            self.on_pick(self._near.get("lid"),
+                         self._near.get("name") or self._near.get("lid"))
+
+
+# ---------------------------------------------------------------------------
 # Standalone demo
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
@@ -1650,6 +1938,8 @@ if __name__ == "__main__":
         dlg = NearestStationDialog()
     elif mode.startswith("rou") or mode.startswith("cross"):
         dlg = RouteMapDialog()
+    elif mode.startswith("gau") or mode.startswith("hyd") or mode.startswith("riv"):
+        dlg = GaugeMapDialog()
     elif mode.startswith("st"):
         dlg = StateMapDialog(state_labels=_STATES)
     else:

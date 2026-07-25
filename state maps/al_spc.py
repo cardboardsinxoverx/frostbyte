@@ -16,7 +16,6 @@ import logging
 
 # Make sibling modules (al_wx, smart_placement) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 import al_wx as base
 from al_wx import (build_al_base_map, fetch_and_plot_spc_outlooks,
                        save_frostbyte_figure, outline_legend, HEADER_ACCENT)

@@ -604,7 +604,75 @@ async def seven_day_outlook_EPAC(output_path):
 
             place_label = _make_label_placer()
 
+            # --- ACTIVE STORMS (resolved UP-FRONT so a designated TC can supersede
+            # its own stale GTWO formation area) ---
+            # NHC's graphical outlook (gtwo_shapefiles.zip) only refreshes at the
+            # scheduled outlook times, so when a disturbance is upgraded to a
+            # depression off-cycle the "near 100%" formation area keeps hatching
+            # right on top of the brand-new TD until the next outlook (e.g. TD SEVEN
+            # at 30 kt still wearing its red 100% area). The active-storm feed already
+            # carries the designated system, so pull the numbered-TC fixes first and
+            # drop any formation area sitting on one. (Mirrors the WPac invest->TD
+            # fix; EPAC/ATL read GTWO shapefiles, not the ABPW text, so there is no
+            # bulletin wording to guard -- the positional check is the entire fix.)
+            active_storms = []
+            rt = None
+            try:
+                rt = realtime_obj.Realtime()
+                active_storms = rt.list_active_storms(basin='east_pacific')
+            except Exception as e:
+                logging.error(f"Could not list active east_pacific storms: {e}")
+
+            active_tc_fixes = []   # (lon, lat) of warned, NUMBERED cyclones (invests excluded)
+            for storm_id in active_storms:
+                try:
+                    s = rt.get_storm(storm_id)
+                    sid = str(getattr(s, 'id', storm_id) or storm_id)
+                    m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', sid)
+                    snum = int(m.group(1)) if m else None
+                    # Invests carry ATCF numbers 90-99; a numbered TC is <90. Only a
+                    # designated TC should silence its formation area -- a live invest
+                    # is a genuine separate disturbance that SHOULD still hatch.
+                    if bool(getattr(s, 'invest', False)) or (snum is not None and snum >= 90):
+                        continue
+                    slat = s.lat[-1] if isinstance(s.lat, (list, np.ndarray)) else s.lat
+                    slon = s.lon[-1] if isinstance(s.lon, (list, np.ndarray)) else s.lon
+                    if slat is None or slon is None:
+                        continue
+                    active_tc_fixes.append((float(slon), float(slat)))
+                except Exception:
+                    continue
+
+            def _superseded_by_tc(dist):
+                """A formation area sitting on a warned, numbered TC is that storm's
+                own pre-designation GTWO area -> hatch it and the system double-plots.
+                Supersede if a TC fix is inside the area, or within ~3.5 deg of its
+                formation point (the X marker, else the polygon centroid)."""
+                if not active_tc_fixes:
+                    return False
+                lons = [c[0] for c in dist['polygon']]
+                lats = [c[1] for c in dist['polygon']]
+                if dist.get('x_marker'):
+                    rlon, rlat = dist['x_marker']
+                else:
+                    rlon, rlat = sum(lons) / len(lons), sum(lats) / len(lats)
+                try:
+                    from matplotlib.path import Path as _MplPath
+                    poly = _MplPath(dist['polygon'])
+                except Exception:
+                    poly = None
+                for flon, flat in active_tc_fixes:
+                    if abs(flon - rlon) <= 3.5 and abs(flat - rlat) <= 3.5:
+                        return True
+                    if poly is not None and poly.contains_point((flon, flat)):
+                        return True
+                return False
+
             for dist in disturbances:
+                if _superseded_by_tc(dist):
+                    logging.info("GTWO area superseded by a nearby designated TC; "
+                                 "skipping formation hatch.")
+                    continue
                 color = get_color_from_chance(dist['formation_chance'])
                 polygon_shape = Polygon(dist['polygon'], facecolor=color, alpha=0.4, hatch='////',
                                         edgecolor='black', linewidth=0.5,
@@ -647,15 +715,9 @@ async def seven_day_outlook_EPAC(output_path):
 
             # --- CHECK FOR & PLOT ACTIVE STORMS ---
             # tropycal folds NHC's EP storms and CPHC's CP storms into one
-            # 'east_pacific' basin, which is exactly this map's domain.
-            active_storms = []
-            rt = None
-            try:
-                rt = realtime_obj.Realtime()
-                active_storms = rt.list_active_storms(basin='east_pacific')
-            except Exception as e:
-                logging.error(f"Could not list active east_pacific storms: {e}")
-
+            # 'east_pacific' basin, which is exactly this map's domain. (active_storms
+            # / rt were resolved up-front, above the GTWO areas, so a designated TC
+            # could supersede its own stale formation hatch.)
             for storm_id in active_storms:
                 try:
                     storm = rt.get_storm(storm_id)

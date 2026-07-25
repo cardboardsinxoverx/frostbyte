@@ -1,0 +1,110 @@
+\chapter{Surface-Observation Assimilation}
+\label{ch:oa}
+
+The surface charts are not raw model output: point observations from METARs and
+buoys are blended onto the model grid by a Gaussian objective analysis, guarded by a
+buddy-check quality control, after a mean-sea-level-pressure reduction. This chapter
+documents the analysis, the QC, and the pressure reduction.
+
+\section{Model gridding by Delaunay interpolation}
+
+Multiple mesoscale models (RAP, HRRR, RTMA) are first fused onto the common analysis
+grid (resolution $0.05$--$0.1\degree$) by a single Delaunay-linear interpolation. One
+triangulation and one $k$-d tree are built per identical point set and evaluated for
+all fields at once; pixels farther than $0.3\degree$ from any native point are marked
+missing, nearest-filled, and Gaussian-smoothed with per-field widths (pressure
+$\sigma=4$ cells, temperature/wind/dewpoint $\sigma=1$).
+
+\section{Gaussian objective analysis}
+
+Observations are folded in as an additive correction to the background field. For an
+observation at distance $d$ with residual $r=\text{obs}-\text{background}$, the
+weight is Gaussian with a hard cutoff, and the correction is a damped weighted mean:
+
+\begin{modelbox}[Model — objective-analysis correction (\texttt{apply\_buoy\_corrections})]
+\begin{equation}
+  w(d)=\exp\!\Bigl(-\frac{d^{2}}{2\sigma^{2}}\Bigr)\,\mathbb{1}[d\le d_{\text{cut}}],
+  \qquad
+  \Delta=\frac{\sum_i w_i r_i}{\sum_i w_i+\lambda}\,w_{\text{surf}}.
+  \label{eq:oa}
+\end{equation}
+\end{modelbox}
+
+\noindent
+This is a Barnes-type kernel (not the Cressman rational form). The damping
+$\lambda=0.35$ in the denominator makes the correction approach the observed
+consensus where obs cluster and fade to zero where they are sparse; the surface
+weight $w_{\text{surf}}$ (a land/water fraction) lets buoys correct only over water
+and METARs only over land. Two passes are run with different footprints: buoys with
+$\sigma=100\,\si{\kilo\meter}$, $d_{\text{cut}}=300\,\si{\kilo\meter}$, and METARs with
+the tighter $\sigma=45\,\si{\kilo\meter}$, $d_{\text{cut}}=150\,\si{\kilo\meter}$.
+Distances use a local flat-Earth approximation, $\Delta x=\Delta\lambda\cdot
+111\cos\phi$, $\Delta y=\Delta\phi\cdot111\,\si{\kilo\meter}$.
+
+\section{Buddy-check quality control}
+
+Before assimilation each observation is gross-error checked against its residual, and
+if it exceeds a variable-specific gate it is compared to the median of its
+``buddies'' within $\pm2.5\degree$:
+
+\begin{constbox}[Buddy-check gates]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Pressure & Temperature & Dewpoint \\
+$\lvert r\rvert>6\ \si{\hecto\pascal}$ & $\lvert r\rvert>10\,\degree\mathrm{F}$ & $\lvert r\rvert>12\,\degree\mathrm{F}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\noindent
+An observation is rejected only if $\lvert r-\operatorname{median}(\text{buddies})\rvert$
+still exceeds the gate. A coherently model-misplaced feature---where the neighbours
+share the residual---therefore survives, while a lone bad sensor is dropped; because a
+median cannot be outvoted by a single vouching pair, at least two buddies are
+required. Supersaturated dewpoints ($T_d>T+1\,\degree\mathrm{F}$) are removed first.
+
+\section{Pressure reduction to sea level}
+
+Model surface pressure is reduced to MSLP by the standard-atmosphere hypsometric
+relation with lapse rate $\Gamma=6.5\times10^{-3}\,\si{\kelvin\per\meter}$,
+\begin{equation}
+  \text{MSLP}=p_{\text{sfc}}
+  \left(1-\frac{\Gamma z}{T_{\text{sfc}}+\Gamma z}\right)^{-g/(R_d\Gamma)},
+  \qquad -\frac{g}{R_d\Gamma}\approx-5.2558,
+  \label{eq:mslp}
+\end{equation}
+with $z$ clamped non-negative. Reported METAR altimeter settings are reduced to sea
+level by \textsc{MetPy}'s \texttt{altimeter\_to\_sea\_level\_pressure}, applied only to
+stations below $1000\,\si{\meter}$ (above which the reduction bias exceeds what the
+buddy check can catch) and accepted only within $870$--$1090\,\si{\hecto\pascal}$.
+
+\section{Tiered field blending}
+
+Where several sources cover a field with different footprints (the PWAT blend of
+HRRR $>$ RAP $>$ GFS), a claim/remaining scheme lets the higher-priority source
+consume weight first. With a coverage weight
+$w_c(d)=\operatorname{clip}(1-(d-0.15)/1.5,0,1)$ that is unity within $0.15\degree$ of
+native data,
+\begin{equation}
+  \text{blend}=\frac{\sum_{\text{tiers}} w_c\,\rho\,\text{field}}{\sum_{\text{tiers}} w_c\,\rho},
+  \qquad \rho_{\text{tier}}=\operatorname{clip}\!\Bigl(1-\!\!\sum_{\text{higher}}w_c\rho,\,0,\,1\Bigr),
+  \label{eq:tierblend}
+\end{equation}
+so lower tiers fill only the coverage gaps of higher ones.
+
+\begin{prodbox}
+\textbf{Products.} The CONUS surface analysis and the six GFS regional adapters
+assimilate METAR and buoy observations onto the temperature, dewpoint, and MSLP
+grids (both masked to reduce clutter); the tiered blend drives the PWAT analysis and
+the multi-model surface fields.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{ingest\_surface\_obs}, \texttt{apply\_buoy\_}%
+\texttt{corrections}, \texttt{qc\_buoy\_obs}, and \texttt{calculate\_adjusted\_mslp}
+in \texttt{weather\_maps.py}. Model gridding uses \texttt{scipy}'s
+\texttt{LinearNDInterpolator} over a shared \texttt{Delaunay}/\texttt{cKDTree}; the
+QC design cites specific buoys (OLCN6, RPRN6) whose lone errors motivated the
+buddy-median rule.
+\end{implnote}

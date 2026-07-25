@@ -1299,6 +1299,37 @@ SLIDER_SAT = "himawari"                          # Himawari-9 full disk
 HIMAWARI_DISK_EXTENT = [95, 190, -12, 52]
 FLOATER_HALF_DEG = 7.5
 
+
+def _square_axes_extent(ax):
+    """Shrink the longer of the two projected axis spans so a storm floater renders
+    as a true square. The floater box is defined as +/-box_deg in lon/lat, but the
+    map is drawn in the satellite's geostationary projection where meridians
+    converge with latitude and foreshorten toward the limb -- so an equal-degree
+    box comes out as a portrait rectangle (worse the farther the storm sits from
+    the sub-satellite point). We square by SHRINKING the long side (not growing the
+    short one): the short side already spans real imagery, so a square built from it
+    is fully data-covered -- growing instead would push the frame into longitude the
+    upstream crop already discarded, leaving empty margins. Symmetric about centre,
+    so the storm stays centred. Cartopy holds aspect='equal', so a square in metres
+    is a square on screen."""
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    if not (dx > 0 and dy > 0) or abs(dx - dy) < 1e-6 * max(dx, dy):
+        return
+    side = min(dx, dy)
+    xc, yc = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    ax.set_xlim(xc - side / 2, xc + side / 2)
+    ax.set_ylim(yc - side / 2, yc + side / 2)
+
+
+# Storm floaters rendered through plot_goes (GOES ABI + Himawari ISatSS radiance).
+# Their CUSTOM_REGIONS box is squared in projected space so the map isn't portrait.
+_SQUARE_FLOATER_REGIONS = frozenset({
+    'goes_east_floater', 'goes_west_floater',
+    'himawari_floater', 'himawari_raw_floater',
+})
+
 # SLIDER (CIRA pre-rendered) versions of the Himawari geographic sectors. Same
 # extents as the raw ISatSS sectors, but rendered from SLIDER's stitched product
 # tiles (GeoColor / IR band_13 / WV band_08/09/10) cropped to the sector box.
@@ -1417,6 +1448,66 @@ def _remap_forced_floater(region, sat_override, product_code):
         if is_geocolor:
             return "himawari_floater", (sat_override or _FORCED_FLOATER_SAT[region])
     return region, sat_override
+
+
+# Reverse of the floater-satellite maps (plus Himawari's auto-pick region) so the
+# off-disk guard can name the floater region that WOULD see an off-disk storm.
+_SAT_FLOATER_REGION = {
+    "goes-19": "goes_east_floater",
+    "goes-18": "goes_west_floater",
+    "himawari": "himawari_floater",
+    "meteosat-0deg": "meteosat_0_floater",
+    "meteosat-9": "meteosat_iodc_floater",
+}
+
+
+def _storm_projects_on_disk(sat_id, lon_c, lat_c):
+    """True if (lon_c, lat_c) falls on the visible geostationary disk of the bird
+    `sat_id` (a GEO_SATS key). Points beyond the limb transform to NaN in the
+    satellite's Geostationary projection -- that's exactly what later makes
+    set_extent raise 'Axis limits cannot be NaN or Inf'."""
+    meta = GEO_SATS.get(sat_id)
+    if meta is None:
+        return True  # unknown bird: don't block on a guess
+    proj = ccrs.Geostationary(central_longitude=meta['lon'],
+                              satellite_height=35785863.0,
+                              sweep_axis=meta.get('sweep', 'x'))
+    p = proj.transform_points(ccrs.PlateCarree(),
+                              np.asarray([float(lon_c)]), np.asarray([float(lat_c)]))
+    return bool(np.isfinite(p[0, 0]) and np.isfinite(p[0, 1]))
+
+
+def _fmt_lonlat(lon, lat):
+    """'128.4E/19.0N'-style label for a storm fix (handles both hemispheres)."""
+    return (f"{abs(float(lon)):.1f}°{'E' if lon >= 0 else 'W'}/"
+            f"{abs(float(lat)):.1f}°{'N' if lat >= 0 else 'S'}")
+
+
+def _assert_floater_on_disk(region, sat_override, storm_obj):
+    """Fail fast when a satellite-forcing floater targets a storm off that bird's
+    visible disk. Without this every frame projects the storm center to NaN and
+    dies at set_extent with the opaque 'Axis limits cannot be NaN or Inf' -- after
+    fetching all the imagery, so an animation churns through the whole fan-out
+    before reporting '0 frames rendered'. Here we catch it once, up front, and name
+    the floater region(s) that CAN see the storm. Only forced-satellite floaters
+    are gated; himawari_floater auto-picks its longitude, so it's never off-disk."""
+    if region not in _FORCED_FLOATER_SAT or not storm_obj:
+        return
+    lat_c = storm_obj.get('lat'); lon_c = storm_obj.get('lon')
+    if lat_c is None or lon_c is None:
+        return
+    sat_id = sat_override or _FORCED_FLOATER_SAT[region]
+    if _storm_projects_on_disk(sat_id, lon_c, lat_c):
+        return
+    alt = sorted({rgn for sid, rgn in _SAT_FLOATER_REGION.items()
+                  if sid != sat_id and _storm_projects_on_disk(sid, lon_c, lat_c)})
+    label = GEO_SATS.get(sat_id, {}).get('label', sat_id)
+    name = storm_obj.get('name') or storm_obj.get('id') or 'storm'
+    msg = (f"{name} at {_fmt_lonlat(lon_c, lat_c)} is off the {label} visible disk "
+           f"-- {region} cannot image it.")
+    if alt:
+        msg += " Use " + " or ".join(alt) + " instead."
+    raise RuntimeError(msg)
 
 
 def _crop_goes_to_box(ds, lon_c, lat_c, half_deg, pad=1.15):
@@ -2357,6 +2448,11 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     
     if custom_extent:
         ax.set_extent(custom_extent, crs=ccrs.PlateCarree())
+        # title_region is set only for storm floaters (fixed sectors leave it None);
+        # square their box in projected space so an off-nadir Meteosat floater isn't
+        # a portrait rectangle, matching the GOES/Himawari floaters.
+        if title_region:
+            _square_axes_extent(ax)
     else:
         ax.set_global()
 
@@ -2442,7 +2538,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
 
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)
@@ -2523,6 +2619,16 @@ def _goes_s3_latest(satellite_name, dirname, prefix_fmt, frame_offset=0, min_loo
         all_files = []
         for s3_dir in recent_dirs:
             try:
+                # s3fs.S3FileSystem(anon=True) is a process-wide SINGLETON and its
+                # directory listing cache is keyed by directory and never expires,
+                # which bites two ways here: (1) a prior prefix-scoped glob caches a
+                # PARTIAL listing for this dir -- e.g. the meso-1 CMIPM1 files -- so a
+                # sibling prefix in the SAME dir (meso-2 CMIPM2, or a different
+                # channel) then reads back empty; (2) in a long-lived process (the
+                # GUI) the cached listing goes stale so we keep serving the same
+                # "newest" frame forever. Drop this dir's cache first so every lookup
+                # re-lists against the true current S3 contents.
+                fs.invalidate_cache(s3_dir)
                 hits = fs.glob(f"{s3_dir}{prefix}*.nc")
                 if hits:
                     all_files.extend(hits)
@@ -3501,6 +3607,8 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         logging.info(f"Applying custom extent for region: {region}")
         current_extent_lonlat = CUSTOM_REGIONS[region]
         ax.set_extent(current_extent_lonlat, crs=ccrs.PlateCarree())
+        if region in _SQUARE_FLOATER_REGIONS:
+            _square_axes_extent(ax)
     elif region in HEMISPHERE_REGIONS:
         # Crop the GOES-East full disk to a hemisphere in the NATIVE geostationary
         # projection (curved, "cut like CONUS"), not a flat PlateCarree reproject.
@@ -3721,7 +3829,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
 
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)
@@ -4195,7 +4303,7 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
     from matplotlib.patches import Rectangle
 
     def _style_cbar(cb, label):
-        cb.set_label(label, color='white', path_effects=text_outline,
+        cb.set_label(label, color=GLASS_ACCENT, path_effects=text_outline,
                      weight='bold', fontsize=10)
         cb.ax.tick_params(labelcolor='white', labelsize=9)
         cb.outline.set_edgecolor(GLASS_ACCENT)
@@ -5012,7 +5120,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         if cbar_ticks is not None:
             cbar.set_ticks(cbar_ticks)
             cbar.set_ticklabels(cbar_ticklabels)
-        cbar.set_label(colorbar_label, color='white', path_effects=text_outline, weight='bold', fontsize=12)
+        cbar.set_label(colorbar_label, color=GLASS_ACCENT, path_effects=text_outline, weight='bold', fontsize=12)
         cbar.ax.tick_params(labelcolor='white', labelsize=10)
         cbar.outline.set_edgecolor(GLASS_ACCENT)
         cbar.outline.set_linewidth(1.8)
@@ -5793,6 +5901,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         if _sev_floater:
             _floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                 storm_id, storm_lat, storm_lon, basin)
+            _assert_floater_on_disk(region, sat_override, _floater_storm)
             _slon = _norm_lon180(_floater_storm['lon'])
             _slat = _floater_storm['lat']
             _floater_extent = [_slon - box_deg, _slon + box_deg,
@@ -6075,6 +6184,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             if _goes_raw_floater:
                 _raw_floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                     storm_id, storm_lat, storm_lon, basin)
+                _assert_floater_on_disk(region, sat_override, _raw_floater_storm)
                 _slon = _norm_lon180(_raw_floater_storm['lon'])
                 _slat = _raw_floater_storm['lat']
                 CUSTOM_REGIONS[region] = [_slon - box_deg, _slon + box_deg,
@@ -6753,6 +6863,9 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                   "meteosat_0_floater", "meteosat_iodc_floater"):
         _emit_progress(0.01, "Resolving storm (one-time)...")
         storm_obj = _resolve_floater_storm(storm_id, storm_lat, storm_lon, basin)
+        # Fail fast if the storm is off the forced bird's disk, before fanning out
+        # 48 renders that would each die at set_extent with a NaN-extent error.
+        _assert_floater_on_disk(region, sat_override, storm_obj)
         _emit_progress(0.02, f"Locked on {storm_obj.get('name', 'storm')}; rendering {n_frames} frames...")
 
     rendered = []  # (offset, temp_path)
@@ -6984,6 +7097,9 @@ if __name__ == "__main__":
                         help="overpass prediction horizon in hours (default 24)")
     parser.add_argument("--list-products", action="store_true",
                         help="print the NRL tcweb passive-microwave product guide and exit")
+    parser.add_argument("--mw-availability", action="store_true",
+                        help="print which tcweb products actually exist for --storm "
+                             "(machine-readable, drives the GUI's product gating) and exit")
     parser.add_argument("--ledger", action="store_true",
                         help="print the EUMETSAT download ledger (spend gauge) and exit")
 
@@ -7011,6 +7127,28 @@ if __name__ == "__main__":
     if args.list_products:
         import sat_tcweb
         print(sat_tcweb.sensor_guide_text())
+        sys.exit(0)
+
+    # --- What passive-microwave imagery this storm actually has, then exit. ---
+    # A storm only carries the products its overpasses happened to deliver: an
+    # ATMS-only system has no 37 GHz, an ASCAT-less one has no windspeed. The GUI
+    # runs this to gray out products it can't render for the selected cyclone.
+    # machine-readable: MWPROD <product>|<platform>|<sensor>|<count>|<latest>
+    if args.mw_availability:
+        import sat_tcweb
+        if not args.storm:
+            print("--mw-availability needs --storm (e.g. --mw-availability --storm WP092026)")
+            sys.exit(1)
+        st = sat_tcweb.resolve_storm(args.storm, basin=args.basin)
+        if not st:
+            print(f"No active NRL tcweb storm matches '{args.storm}'.")
+            sys.exit(1)
+        rows = sat_tcweb.available_products(st["id"])
+        print(f"MWSTORM {st['id']}|{st.get('name', '')}", flush=True)
+        for r in rows:
+            print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"
+                  f"{r.get('count') or 0}|{r.get('latest') or ''}", flush=True)
+        print(f"Found {len(rows)} product record(s) for {st['id']}.")
         sys.exit(0)
 
     # --- Predicted microwave overpasses for a storm, then exit. ---

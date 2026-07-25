@@ -1,16 +1,20 @@
 name: build-windows
 
 # Builds the Windows .exe installer on a Windows runner (conda-pack can't
-# cross-build a win-64 env from Linux). Triggers manually, or on push to the
-# installer-build branch while we're iterating.
+# cross-build a win-64 env from Linux).
+#
+# MANUAL ONLY. The .exe is normally built locally on a Windows box/VM to save
+# GitHub Actions minutes (private-repo Actions time is metered; Windows bills at
+# a 2x multiplier). Build it locally with packaging/windows/build_exe_local.ps1.
+# This workflow stays as a manual fallback: Actions tab -> build-windows -> Run.
 on:
   workflow_dispatch:
-  push:
-    branches: [installer-build]
 
 jobs:
   windows-installer:
     runs-on: windows-latest
+    permissions:
+      contents: write        # needed to publish the installer to a Release
     defaults:
       run:
         shell: bash -el {0}
@@ -52,8 +56,27 @@ jobs:
         shell: pwsh
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\frostbyte.iss'
 
-      - uses: actions/upload-artifact@v4
+      # Keep the rolling release holding ONLY the current build: delete any
+      # older installers before publishing the new one. No-op on the first run
+      # (release doesn't exist yet -> empty list). contents:write covers this.
+      - name: Prune old installers from the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for a in $(gh release view installer-latest-windows --json assets -q '.assets[].name' 2>/dev/null); do
+            echo "removing stale asset: $a"
+            gh release delete-asset installer-latest-windows "$a" --yes || true
+          done
+
+      # Publish to a rolling GitHub Release instead of an Actions artifact.
+      # Releases have separate, generous storage, so this never hits the
+      # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
+      # "error if the installer wasn't built" safety.
+      - name: Publish the .exe to the rolling installer release
+        uses: softprops/action-gh-release@v2
         with:
-          name: FrostByte-Windows-Installer
-          path: dist/FrostByte-*-Setup.exe
-          if-no-files-found: error
+          tag_name: installer-latest-windows
+          name: FrostByte Windows installer (latest build)
+          body: Auto-published Windows .exe from the latest installer-build push.
+          files: dist/FrostByte-*-Setup.exe
+          fail_on_unmatched_files: true

@@ -1,0 +1,89 @@
+\chapter{Ensemble Probabilistics and Hydrology}
+\label{ch:probabilistics}
+
+Ensemble products turn a set of member forecasts into a distribution and a
+probability. FrostByte drives these from the 31-member GEFS, plus ingested river-gauge
+data for hydrology.
+
+\section{Plume statistics}
+
+For a point meteogram the ensemble is summarized per lead time by its inter-member
+percentiles and mean. At each step the finite members give
+\begin{equation}
+  \{p_{10},p_{25},p_{75},p_{90}\}=\operatorname{percentile}(\text{members}),\qquad
+  \bar{x}=\frac{1}{M}\sum_{m}x_m,
+  \label{eq:plume}
+\end{equation}
+plotted as a $10$--$90\%$ shaded envelope, a darker $25$--$75\%$ band, the bold mean,
+and the dashed control member---an explicitly percentile-based spread, not
+$\bar{x}\pm\sigma$. The temperature panel overlays the ingested NCEP $1991$--$2020$
+daily normal range $[T_{\min},T_{\max}]$ indexed by day-of-year.
+
+\section{Severe-weather probability}
+
+The severe outlook is an \emph{environment} probability: the fraction of members
+whose derived ingredients meet a hazard's criteria at any six-hour step of a
+$12$Z--$12$Z convective day, smoothed:
+
+\begin{modelbox}[Model — ensemble hazard probability (\texttt{hazard\_probs})]
+\begin{equation}
+  P_{\text{haz}}=\mathcal{S}_{\sigma=1}\!\left[\frac{100}{M}\sum_{m}
+  \mathbb{1}\Bigl(\textstyle\bigvee_{\text{steps}}\ \text{criteria}_{\text{haz}}\ \text{met}\Bigr)\right]\%.
+  \label{eq:hazprob}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The per-member ingredients are the $180$--$0\,\si{\hecto\pascal}$ CAPE, a
+surface-to-$500\,\si{\hecto\pascal}$ shear proxy $S_6$, a surface-to-$925$ shear proxy
+$S_1$, the $850$--$500\,\si{\hecto\pascal}$ lapse rate, an Espy lifting-condensation
+height $z_{\mathrm{LCL}}=\max[125(T_2-T_{d2}),0]$, and the significant-severe product
+$\text{CAPE}\cdot S_6$. The criteria are:
+
+\begin{constbox}[Hazard criteria (all conditions at one step; shear in knots)]
+\centering\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Hazard & CAPE & $S_6$ & $\text{CAPE}\!\cdot\! S_6$ & other & precip \\
+\midrule
+thunder & $\ge300$ & --- & --- & --- & $\ge0.5$ \\
+any     & $\ge500$ & $\ge25$ & $\ge8000$ & --- & $\ge0.5$ \\
+wind    & $\ge750$ & $\ge30$ & $\ge15000$ & --- & $\ge0.5$ \\
+hail    & $\ge1000$ & $\ge30$ & --- & $\Gamma_{85}\ge6.5$ & $\ge0.5$ \\
+torn    & $\ge500$ & $\ge35$ & --- & $S_1\ge15,\ z_{\mathrm{LCL}}\le1500$ & $\ge0.5$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\noindent
+(CAPE in \si{\joule\per\kg}, $\Gamma_{85}$ in \si{\kelvin\per\kilo\meter},
+$z_{\mathrm{LCL}}$ in \si{\meter}, precip in \si{\milli\meter} per 6\,h). Because these
+are environment thresholds, the resulting probabilities exceed SPC's within-25-mile
+event probabilities, which are overlaid as distinct outlines. At least 12 members must
+be present.
+
+\section{Hydrology}
+
+The flood products display NOAA National Water Prediction Service gauge data. The
+flood-category thresholds---action, minor, moderate, major---and their stage or flow
+values are ingested per gauge from the NWPS metadata, not derived; a gauge is coloured
+by its observed and forecast \texttt{floodCategory}. Streamflow is rendered on a
+logarithmic colour scale (\texttt{LogNorm}) between the 2nd and 98th percentiles of the
+finite, positive flows (in kcfs), with marker size scaled by $\log_{10}$ of the flow.
+The point hydrograph shades the ingested category bands beneath the observed and
+NWM/RFC-forecast traces.
+
+\begin{prodbox}
+\textbf{Products.} The GEFS plume meteograms (\texttt{gefs\_plume\_meteogram.py}), the
+14-day severe outlook and GEFS severe probabilities
+(\texttt{severe\_outlook.py}, \texttt{gefs\_severe.py}), and the flood-status,
+flood-outlook, streamflow, and point-hydrograph products (\texttt{hydro\_maps.py}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} Members are decoded from GEFS S3 byte-ranges by nearest
+grid-point (\texttt{gefs\_plume\_meteogram.py}) or CONUS crop (\texttt{gefs\_severe.py});
+the daily convective window is $12$Z--$12$Z, and the precipitation test counts the step
+or the following step (CAPE peaks precede rain). Hydrology thresholds come straight from
+\texttt{api.water.noaa.gov} gauge metadata.
+\end{implnote}

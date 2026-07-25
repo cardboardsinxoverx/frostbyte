@@ -1,0 +1,102 @@
+\chapter{Map Projections and GIS Georeferencing}
+\label{ch:projections}
+
+Every product is drawn in a map projection and, for the georeferenced outputs, tagged
+so it can be reloaded in a GIS. This chapter collects the projections in use, the
+georeferencing affines, and the spherical-distance formulas.
+
+\section{Projections}
+
+The universal base projection is the equirectangular \texttt{PlateCarree}, in which
+longitude and latitude map linearly to $x$ and $y$; this linearity is what makes the
+pixel-to-coordinate georeferencing of \S\ref{sec:georef} exact. Polar domains use
+\texttt{North}/\texttt{SouthPolarStereo} with tunable central longitude, clipped to a
+circular boundary; the Alaska climate panel uses \texttt{LambertConformal}
+($\phi_0=62\degree$, standard parallels $55/65\degree$) because equirectangular
+``pancakes'' Alaska; and satellite imagery stays in its native
+\texttt{Geostationary} projection (Chapter~\ref{ch:geonav}). Data on the polar discs is
+pre-transformed to projected coordinates before contouring, and a cyclic column is
+appended at $\lambda+360$ to close the antimeridian seam.
+
+\section{The stereographic projection}
+
+Where the stereographic mapping is hand-rolled (the vendored sounding-map library), it
+is the standard polar form. With hemisphere sign $\mathrm{s}=\operatorname{sign}(\phi_0)$,
+a scale $m$, Earth radius $R$, and the shifted longitude $\Lambda$,
+\begin{align}
+  \sigma &= \frac{1+\sin(\mathrm{s}\,\phi_0)}{1+\sin(\mathrm{s}\,\phi)}, &
+  x &= m\,\sigma R\cos\phi\cos\Lambda, & y &= m\,\sigma R\cos\phi\sin\Lambda,
+  \label{eq:stereo}
+\end{align}
+inverted by $\phi=\mathrm{s}\bigl[2\arctan(R\,m\,(1+\mathrm{s}\sin\phi_0)/\!\sqrt{x^{2}+y^{2}})-\pi/2\bigr]$.
+This conformal projection preserves angles, so cyclone shapes stay undistorted near the
+pole.
+
+\section{GIS georeferencing}
+\label{sec:georef}
+
+A rendered map is made GIS-ready by recording the affine transform from pixel to world
+coordinates. Because the render is equirectangular, the world file is the six-parameter
+affine
+
+\begin{modelbox}[Model — world-file affine (\texttt{export\_worldfile})]
+\begin{equation}
+  \begin{aligned}
+  A &= \frac{\lambda_E-\lambda_W}{w}, & E &= -\frac{\phi_N-\phi_S}{h}, \\
+  C &= \lambda_W + \tfrac{A}{2}, & F &= \phi_N + \tfrac{E}{2},
+  \end{aligned}
+  \qquad [\,A,\,0,\,0,\,E,\,C,\,F\,],
+  \label{eq:worldfile}
+\end{equation}
+\end{modelbox}
+
+\noindent
+i.e.\ $x$-pixel size, zero rotation, zero rotation, (negative) $y$-pixel size, and the
+world coordinates of the upper-left pixel \emph{centre}. The GeoTIFF is tagged
+\texttt{EPSG:4326} with the WGS84 spheroid ($a=6\,378\,137\,\si{\meter}$, inverse
+flattening $298.257223563$), and the KMZ ground overlay writes the extent directly as a
+\texttt{LatLonBox}. The render itself stashes the axes extent and corner positions in
+figure-fraction space; the exporter converts these to cropped pixel bounds, so
+degrees-per-pixel are $\Delta\lambda/w$ and $-\Delta\phi/h$.
+
+\section{Distances on the sphere}
+
+Great-circle distances use the haversine formula with mean Earth radius
+$R=6371\,\si{\kilo\meter}$,
+\begin{equation}
+  d = 2R\arcsin\!\sqrt{\sin^{2}\tfrac{\Delta\phi}{2}+\cos\phi_1\cos\phi_2\sin^{2}\tfrac{\Delta\lambda}{2}},
+  \label{eq:haversine}
+\end{equation}
+used for the nearest-city and distance-gate tests (the cross section instead uses the
+WGS84 ellipsoidal geodesic of \S\ref{ch:xsection}). A fast equirectangular
+approximation, $d_{\text{nm}}=60\sqrt{(\Delta\lambda\cos\phi)^{2}+\Delta\phi^{2}}$,
+serves the METAR proximity search. Longitude is wrapped to $[-180,180)$ only for
+negative-convention frames; domains touching $180\degree$E keep the $0$--$360$
+convention so the mesh stays monotonic (else \texttt{contourf} smears streaks).
+
+\begin{constbox}[Constants — geodesy and export]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Haversine radius & $6371\ \si{\kilo\meter}$ (sphere) \\
+Ellipsoid (export, geodesic) & WGS84, $a=6\,378\,137$, $1/f=298.257223563$ \\
+GeoTIFF CRS & \texttt{EPSG:4326} \\
+World file & $[\Delta\lambda/w,\,0,\,0,\,-\Delta\phi/h,\,\lambda_W{+}\tfrac{px}{2},\,\phi_N{-}\tfrac{px}{2}]$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} All map rendering (\texttt{weather\_maps.py}, \texttt{forecast\_}%
+\texttt{maps.py}, \texttt{sat.py}, the polar suites); the GeoTIFF/KMZ/world-file GIS
+export (\texttt{gis\_export.py}) of the georeferenced analysis and forecast maps; and
+the haversine distance gates throughout the tropical and hydrology tools.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} Rendering delegates projection math to \textsc{Cartopy} CRS
+objects; only the sounding-map stereographic is hand-rolled. The georeferencing bridge
+(\texttt{\_stash\_geo}/\texttt{\_flush\_geo\_sidecar} in \texttt{weather\_maps.py},
+\texttt{crop\_to\_axes} in \texttt{gis\_export.py}) supports \texttt{PlateCarree} axes
+only, and export refuses any other projection.
+\end{implnote}

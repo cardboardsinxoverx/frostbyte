@@ -38,6 +38,12 @@ from matplotlib.offsetbox import (
     OffsetImage, AnnotationBbox, HPacker, VPacker, TextArea, PaddedBox
 )
 import os
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (parent of "state maps/")
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import asyncio 
@@ -3418,7 +3424,7 @@ def generate_georgia_weather_map():
         cb_ocean = fig.colorbar(plt.cm.ScalarMappable(norm=Normalize(0, 1.8), cmap='plasma'), 
                                 cax=cax_ocean, orientation='horizontal', extend='max')
         
-        cb_ocean.set_label('Ocean Current Speed (m/s)', fontsize=9, fontweight='bold', color='white', path_effects=text_outline)
+        cb_ocean.set_label('Ocean Current Speed (m/s)', fontsize=9, fontweight='bold', color='#00BFFF', path_effects=text_outline)
         cb_ocean.ax.tick_params(labelsize=8, colors='white')
         
         # Add outlines to text so it pops against map
@@ -3426,7 +3432,7 @@ def generate_georgia_weather_map():
             label.set_path_effects(text_outline)
 
     cbar_ir = fig.colorbar(plt.cm.ScalarMappable(cmap='gray', norm=Normalize(vmin=-90, vmax=50)), cax=cax_ir, orientation='horizontal', extend='both')
-    cbar_ir.set_label('IR Satellite Overlay (Grayscale)', fontsize=12, fontweight='bold', color='white', path_effects=text_outline)
+    cbar_ir.set_label('IR Satellite Overlay (Grayscale)', fontsize=12, fontweight='bold', color='#00BFFF', path_effects=text_outline)
     cbar_ir.ax.tick_params(labelsize=10, colors='white')
     for label in cbar_ir.ax.get_xticklabels(): label.set_path_effects(text_outline)
 
@@ -3440,7 +3446,7 @@ def generate_georgia_weather_map():
         y_pos = pos.y0 + (index * (bar_h + gap))
         cax = fig.add_axes([bar_x, y_pos, bar_w, bar_h])
         cb = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap_in, norm=norm_in), cax=cax, orientation='vertical', extend='max')
-        cb.set_label(label, fontsize=8, color='white', fontweight='bold', path_effects=text_outline)
+        cb.set_label(label, fontsize=8, color='#00BFFF', fontweight='bold', path_effects=text_outline)
         cax.yaxis.set_tick_params(color='white', labelcolor='white', labelsize=7)
         for l in cax.yaxis.get_ticklabels(): l.set_path_effects(text_outline)
     add_stacked_cbar(0, rain_cmap, Normalize(5,80), 'Rain')
@@ -3451,7 +3457,7 @@ def generate_georgia_weather_map():
     right_x = pos.x1 + 0.01
     cax_temp = fig.add_axes([right_x, pos.y0, 0.02, pos.height])
     cbar = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=norm), cax=cax_temp, orientation='vertical', extend='both')
-    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='white', path_effects=text_outline)
+    cbar.set_label('Temperature (°F)', fontsize=10, fontweight='bold', color='#00BFFF', path_effects=text_outline)
     cbar.set_ticks(np.arange(-100, 131, 10))
     cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
     for l in cbar.ax.get_yticklabels(): l.set_path_effects(text_outline); l.set_color('white'); l.set_fontsize(9)
@@ -3729,10 +3735,12 @@ def generate_georgia_weather_map():
     OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
     if not os.path.exists(OUTPUT_DIR): os.makedirs(OUTPUT_DIR)
     
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     plt.savefig(buf, format='png', facecolor=fig.get_facecolor(), dpi=300)
     buf.seek(0)
-    
+
     timestamp = datetime.now().strftime('%Y-%m-%d_%H%M%S')
     with open(os.path.join(OUTPUT_DIR, f"ga_hrrr_weather_{timestamp}.png"), 'wb') as f: f.write(buf.getbuffer())
     buf.seek(0)

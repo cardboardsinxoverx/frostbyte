@@ -76,6 +76,10 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -419,6 +423,8 @@ def fetch_gfs_surface(extent):
         g_p = regrid(mslp_hpa, 2.0)
 
         logging.info("GFS surface fields regridded to 0.1 deg.")
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = wm.blend_icon_surface(
+            grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent)
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
     except Exception as e:
         logging.error(f"GFS surface fetch failed: {e}")
@@ -783,9 +789,17 @@ def _apply_region_patches():
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_wpac_cities
 
-    # TC-aware shortwave axes: don't draw trough/ridge symbols through tropical
-    # cyclones/closed lows, and keep them out of the deep tropics (500/700 mb).
-    wm.draw_shortwave_axes = draw_shortwave_axes_wpac
+    # Shortwave axes: the engine's plane height-curvature spine method
+    # supersedes the v=0 port this module carried (draw_shortwave_axes_wpac
+    # above is retained as reference only, mideast-style). The regional
+    # contract — never draw trough/ridge symbols through typhoons, stay out
+    # of the deep tropics — survives as engine knobs: tc_suppress turns a
+    # TC-strength closed low into a 900-km axis exclusion, min_seed_lat
+    # floors seeds at 18N.
+    import functools
+    wm.draw_shortwave_axes = functools.partial(wm.draw_shortwave_axes,
+                                               min_seed_lat=18.0,
+                                               tc_suppress=True)
 
 
 # ====================================================================
@@ -1064,6 +1078,8 @@ def run_mslp():
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(
         wm.OUTPUT_DIR, f"wpac_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands (near-square sub-domains centre
@@ -1437,6 +1453,7 @@ def main():
     for i, h in enumerate(hours):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
         if len(hours) > 1:
             print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
                   f"Rendering F{h:03d}...", flush=True)

@@ -1,0 +1,112 @@
+\chapter{Touring the Interface}
+\label{ch:interface}
+
+This chapter is the one worth reading in full. Once the layout and the product picker
+make sense, everything else in the app is a variation on the same pattern.
+
+\section{The window at a glance}
+
+The window is a row of tabs with a persistent \menu{Jobs} bar beneath them. The tabs
+switch \emph{what you are choosing}; the \menu{Jobs} bar shows \emph{what is running};
+and the \menu{Preview} tab shows \emph{what came out}.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\footnotesize]
+  % --- tab bar ---
+  \foreach \i/\t in {0/State Maps,1/Regional Maps,2/Specialty Plots,3/Preview,4/Utilities,5/Settings}{
+    \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt,
+          minimum height=6mm, inner sep=3pt, anchor=west] at (\i*2.25,6.3) {\t};}
+  \node[draw=frostrule, fill=frostblue, text=white, rounded corners=2pt,
+        minimum height=6mm, inner sep=3pt, anchor=west] at (2.25,6.3) {Regional Maps};
+  % --- product card ---
+  \node[draw=frostblue, fill=frostmist!55, rounded corners=3pt, minimum width=13.6cm,
+        minimum height=2.5cm, anchor=north west] at (0,5.75) {};
+  \node[anchor=north west, text=frostdeep, font=\sffamily\bfseries] at (0.2,5.6)
+        {Analysis \& Regional Maps card};
+  \foreach \x/\w/\lab in {0.4/2.2/category, 2.9/2.6/product, 5.9/1.7/model, 7.9/1.7/region}{
+    \node[draw=frostrule, fill=white, text=frostslate, rounded corners=2pt, inner sep=3pt,
+          minimum height=6mm, minimum width=\w cm, anchor=north west] at (\x,4.75) {\lab};}
+  \node[draw=frostblue, fill=frostblue, text=white, rounded corners=2pt, inner sep=3pt,
+        minimum height=6mm, minimum width=2cm, anchor=north west] at (11.2,4.75) {Generate};
+  % --- jobs bar ---
+  \node[draw=frostslate, fill=frostnavy, rounded corners=3pt, minimum width=13.6cm,
+        minimum height=1.0cm, anchor=north west] at (0,2.7) {};
+  \node[anchor=west, text=frostice, font=\sffamily\bfseries] at (0.25,2.2) {Jobs};
+  \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt, inner sep=3pt,
+        minimum height=5.5mm, anchor=west] at (1.35,2.2) {Open output folder};
+  \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
+        minimum height=5.5mm, anchor=west] at (5.55,2.2) {User Guide};
+  \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
+        minimum height=5.5mm, anchor=west] at (8.2,2.2) {Theory \& Math};
+  \node[anchor=north west, text=frostslate, font=\itshape\scriptsize] at (0,1.45)
+        {The Jobs bar (and the two doc buttons) stay visible on every tab.};
+\end{tikzpicture}}
+\caption{The anatomy of the window: tab bar (top), the active product card, and the
+always-visible \menu{Jobs} bar with the two documentation buttons.}
+\label{fig:window}
+\end{figure}
+
+\section{Picking a product}
+
+Most products are chosen with a \textbf{two-drop-down picker}: the first drop-down is
+the \textbf{category}, the second lists the \textbf{products} in that category. Choosing
+a category repopulates the product list, so you always see a short, relevant menu
+instead of one giant list.
+
+\shot[0.86]{picker.png}{The \menu{Analysis \& Regional Maps} card. Each region has its own
+row: a category drop-down, a product drop-down, the model/sector controls, and a
+\textsf{\textbf{Generate}} button. The legend at left shows the categories available.}{fig:picker}
+
+\begin{stepbox}[The universal workflow]
+\begin{enumerate}[leftmargin=1.5em]
+\item Go to the tab and card that holds your product (each product section in this guide
+      names it in a navy strip).
+\item Pick the \textbf{category}, then the \textbf{product}.
+\item Set the \textbf{options} on that row---model, region or sector, forecast hour,
+      level, basin, and so on. Only the options relevant to that product appear.
+\item Press \uikey{Generate} (some cards say \uikey{Run} or \uikey{Plot}).
+\end{enumerate}
+\end{stepbox}
+
+\section{The Jobs bar}
+
+Every \uikey{Generate} launches a \textbf{job}---a small card in the \menu{Jobs} bar that
+shows progress and lets you cancel it with \uikey{$\times$}. Jobs run independently, so you can
+queue several at once; up to a dozen are kept before the oldest are pruned. The bar's
+buttons are:
+
+\begin{optbox}[Jobs-bar controls]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Open output folder} & Opens the folder where every finished PNG (and MP4) is saved.\\
+\uikey{Clear finished}     & Removes completed job cards from the bar.\\
+\uikey{User Guide} \; \uikey{Theory \& Math} & Open this guide and the mathematical reference (Chapter~\ref{ch:settings}).\\
+\end{tabularx}
+\end{optbox}
+
+\section{Reading results: the Preview deck}
+
+When a job finishes, its image lands in the \menu{Preview} tab. Preview is a
+\textbf{deck}: each result is a slide, and the bar at the top lets you move between them.
+
+\begin{optbox}[Preview controls]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{‹} \; \uikey{›} & Page to the previous / next result; the counter shows \emph{i\,/\,n}.\\
+\uikey{GIS}          & Export the current map as GeoTIFF + KMZ + world file (Chapter~\ref{ch:interactive}).\\
+\uikey{$\times$ this} \; \uikey{Clear all} & Remove the current slide, or empty the deck.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+If a product is an \textbf{animation}, the Preview grows a playback bar---%
+\uikey{Play}, a scrubber, a loop toggle, an fps slider, and \uikey{Open MP4} to open
+the saved movie in your system player. Animations are produced by ticking the
+\emph{Animate} option on a card and setting a frame count or an hour range before you
+press \uikey{Generate}.
+
+\begin{tipbox}
+\textbf{Click the map.} In the \menu{Preview}, georeferenced maps are live: a click reads
+the exact latitude and longitude under your cursor and offers point products for that
+spot. That is the subject of Chapter~\ref{ch:interactive}.
+\end{tipbox}

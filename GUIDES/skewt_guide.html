@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FrostByte — How to Read a Skew-T Log-P Diagram</title>
+<style>
+  :root{
+    --bg:#1b1d21; --panel:#23262c; --ink:#d8dee6; --muted:#93a1b0;
+    --cyan:#35c5d8; --bar:#6f6fce; --line:#3a3f4b; --gold:#e0a526; --warn:#e06c5a;
+  }
+  *{box-sizing:border-box;}
+  body{background:var(--bg); color:var(--ink); margin:0;
+       font-family:"Segoe UI",Helvetica,Arial,sans-serif; line-height:1.55;
+       -webkit-font-smoothing:antialiased;}
+  .wrap{max-width:820px; margin:0 auto; padding:40px 34px 60px;}
+  .header{border:1px solid #3b3f7a; border-radius:12px; padding:22px 26px;
+          text-align:center; margin-bottom:30px; background:rgba(111,111,206,.06);}
+  .header h1{color:var(--cyan); font-size:26px; letter-spacing:2px; margin:0;
+             font-weight:800;}
+  .header .sub{color:var(--muted); font-style:italic; margin-top:8px; font-size:15px;}
+  p{text-align:justify; margin:0 0 14px;}
+  h2{color:var(--cyan); font-size:19px; margin:34px 0 12px; padding-left:12px;
+     border-left:4px solid var(--bar);}
+  h3{color:var(--ink); font-size:15px; margin:20px 0 8px;}
+  ul{margin:0 0 14px; padding-left:22px;}
+  li{margin:6px 0; text-align:justify;}
+  strong{color:#fff;}
+  code{font-family:"Cascadia Code",Consolas,monospace; background:#2a2e35;
+       color:#a9e7f2; padding:1px 5px; border-radius:4px; font-size:13px;}
+  table{width:100%; border-collapse:collapse; margin:12px 0 18px; font-size:14px;}
+  th{color:var(--cyan); text-align:left; padding:8px 10px; border-bottom:2px solid var(--line);}
+  td{padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top;}
+  .callout{border:1px solid #3b3f7a; border-radius:10px; padding:14px 18px;
+           margin:18px 0; background:rgba(53,197,216,.05);}
+  .callout h3{color:var(--gold); margin-top:0;}
+  .sw{display:inline-block; width:15px; height:15px; border-radius:3px;
+      vertical-align:middle; margin-right:8px; border:1px solid rgba(255,255,255,.25);}
+  .foot{margin-top:40px; padding-top:14px; border-top:1px solid var(--line);
+        text-align:center; color:var(--muted); font-size:12px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="header">
+  <h1>FROSTBYTE WEATHER INTELLIGENCE</h1>
+  <div class="sub">Meteorological Reference Guide: How to Read a Skew-T Log-P Diagram</div>
+</div>
+
+<p>A <strong>Skew-T Log-P diagram</strong> is the single most information-dense chart in
+operational meteorology. It packs a vertical profile of the atmosphere &mdash; temperature,
+moisture, and wind from the surface to the stratosphere &mdash; onto one plot, and lets a
+forecaster judge stability, cloud layers, storm potential, and precipitation type at a glance.
+FrostByte builds its soundings with <strong>MetPy</strong> and <strong>SHARPpy</strong> (the
+same library the Storm Prediction Center's tools use), so the parcel math and severe-weather
+parameters line up with SPC output.</p>
+
+<h2>1. The Grid: Skewed Temperature, Log Pressure</h2>
+<p>The name describes the two axes. <strong>Pressure</strong> is the vertical axis, drawn on a
+<strong>logarithmic</strong> scale so the lower atmosphere &mdash; where the weather is &mdash;
+gets more room, decreasing upward (1000&nbsp;hPa near the ground toward 100&nbsp;hPa aloft).
+<strong>Temperature</strong> runs along the bottom but its isotherms are <strong>skewed 45&deg;
+to the right</strong> going up, instead of straight vertical. That skew spreads the trace out so
+small but important differences (a shallow inversion, a saturated layer) are easy to see.</p>
+<p>Four families of faint reference lines fill the background. You read the observed profile
+<em>against</em> them:</p>
+<table>
+  <tr><th>Reference line</th><th>FrostByte style</th><th>What it represents</th></tr>
+  <tr><td>Isotherms</td><td>skewed, straight</td><td>Lines of constant temperature (&deg;C).</td></tr>
+  <tr><td>Isobars</td><td>horizontal</td><td>Lines of constant pressure (height surrogate).</td></tr>
+  <tr><td><span class="sw" style="background:#7a4a1e"></span>Dry adiabats</td><td>brown, dotted</td>
+      <td>How an <em>unsaturated</em> parcel cools as it rises (&asymp;9.8&nbsp;&deg;C/km).</td></tr>
+  <tr><td><span class="sw" style="background:#7d3f9a"></span>Moist adiabats</td><td>purple, dash-dot</td>
+      <td>How a <em>saturated</em> parcel cools (slower &mdash; latent heat is released).</td></tr>
+  <tr><td><span class="sw" style="background:#02a322"></span>Mixing-ratio lines</td><td>green, dashed</td>
+      <td>Constant water-vapor content (g/kg) &mdash; used to find the lifting condensation level.</td></tr>
+</table>
+
+<h2>2. The Two Traces: Temperature and Dewpoint</h2>
+<p>Two bold lines are the actual measured sounding:</p>
+<ul>
+  <li><span class="sw" style="background:#e23b3b"></span><strong>Temperature (red).</strong>
+      The air temperature at each level &mdash; the right-hand trace.</li>
+  <li><span class="sw" style="background:#2ba32b"></span><strong>Dewpoint (green).</strong>
+      The moisture content at each level &mdash; the left-hand trace.</li>
+  <li><span class="sw" style="background:#4a7bd0"></span><strong>Wet-bulb (blue, dashed).</strong>
+      Temperature a parcel reaches by evaporative cooling &mdash; key for precipitation type.</li>
+</ul>
+<p>The <strong>gap between red and green is the dewpoint depression</strong> &mdash; how dry the
+air is. Where the two lines <strong>touch</strong>, the air is saturated: that layer is cloud or
+fog. A wide gap means dry air. The classic signatures are quick to spot: red and green pinched
+together in a deep layer is a saturated, cloudy column; a wide gap at low levels under a moist
+layer aloft is a <em>dry sub-cloud layer</em> that favors evaporation, gusty winds, and virga.</p>
+
+<h2>3. The Parcel Path, CAPE, and CIN</h2>
+<p>To judge instability, FrostByte lifts a hypothetical air parcel from the surface and draws its
+path &mdash; up a dry adiabat until it saturates, then up a moist adiabat. Comparing that path to
+the environmental temperature (red) reveals how buoyant the atmosphere is. FrostByte draws up to
+three parcels so you can compare inflow sources:</p>
+<ul>
+  <li><span class="sw" style="background:#ffffff"></span><strong>SB parcel (white, solid)</strong>
+      &mdash; surface-based, lifted from the ground.</li>
+  <li><span class="sw" style="background:#d060d0"></span><strong>ML parcel (magenta, dashed)</strong>
+      &mdash; mixed-layer, averaged over the lowest 100&nbsp;hPa (often the most representative).</li>
+  <li><span class="sw" style="background:#d4d43a"></span><strong>MU parcel (yellow, dotted)</strong>
+      &mdash; most-unstable, the parcel in the lowest 300&nbsp;hPa with the most energy (key for
+      elevated convection).</li>
+  <li><span class="sw" style="background:#a87308"></span><strong>Downdraft parcel (gold, dash-dot)</strong>
+      &mdash; a descending parcel, for downdraft/wind-gust potential.</li>
+</ul>
+<p>The area <em>between</em> the parcel path and the environment is shaded:</p>
+<ul>
+  <li><strong>CAPE</strong> (Convective Available Potential Energy) &mdash; the shaded area where the
+      parcel is <em>warmer</em> than the environment (buoyant). Bigger area = more explosive updraft
+      potential. Roughly: &lt;&nbsp;1000&nbsp;J/kg marginal, 1000&ndash;2500 moderate, 2500&ndash;4000
+      strong, &gt;&nbsp;4000 extreme.</li>
+  <li><strong>CIN</strong> (Convective Inhibition) &mdash; the area where the parcel is <em>colder</em>
+      than the environment (the "cap"). It must be overcome before storms fire. A strong cap
+      (&lt;&nbsp;&minus;100&nbsp;J/kg) can suppress convection entirely, or store energy for an
+      explosive late-day release &mdash; the classic "loaded gun."</li>
+</ul>
+
+<h2>4. Key Levels</h2>
+<p>FrostByte marks the diagnostic heights that come out of the parcel ascent:</p>
+<table>
+  <tr><th>Level</th><th>Marker</th><th>Meaning</th></tr>
+  <tr><td><strong>LCL</strong> &mdash; Lifting Condensation Level</td>
+      <td><span class="sw" style="background:#ffa500"></span>orange dot</td>
+      <td>Where a lifted parcel saturates &mdash; the <strong>cloud base</strong>. A low LCL
+          (&lt;&nbsp;1000&nbsp;m AGL) favors tornadoes.</td></tr>
+  <tr><td><strong>LFC</strong> &mdash; Level of Free Convection</td>
+      <td><span class="sw" style="background:#00ff00"></span>lime dot</td>
+      <td>Where the parcel becomes buoyant and rises on its own. The lower the LFC, the easier
+          storms initiate.</td></tr>
+  <tr><td><strong>EL</strong> &mdash; Equilibrium Level</td>
+      <td>top of CAPE</td>
+      <td>Where the parcel is no longer buoyant &mdash; the <strong>anvil / storm-top</strong> height.</td></tr>
+  <tr><td><strong>Effective Inflow Layer</strong></td>
+      <td><span class="sw" style="background:#00e0ff"></span>cyan band</td>
+      <td>The layer of air a storm can actually ingest (SHARPpy's SPC definition: CAPE&nbsp;&ge;&nbsp;100
+          and CIN&nbsp;&ge;&nbsp;&minus;250&nbsp;J/kg). The base of the inflow feeding the updraft.</td></tr>
+</table>
+
+<h2>5. Wind Barbs and the Hodograph</h2>
+<p>Down the right side of the diagram run <strong>wind barbs (white)</strong>, one per level,
+showing wind speed and direction with height &mdash; each half-barb is 5&nbsp;kt, a full barb
+10&nbsp;kt, and a filled pennant 50&nbsp;kt. Winds that turn clockwise with height (veering) and
+strengthen mark an environment that can organize rotating storms.</p>
+<p>The wind profile is easier to read as a <strong>hodograph</strong>, drawn as an inset. See the
+companion <em>Hodograph reading guide</em> for storm-relative helicity, the Bunkers storm-motion
+vectors, and shear.</p>
+
+<h2>6. The Parameter Box</h2>
+<p>Alongside the plot, FrostByte prints the derived indices &mdash; the numbers a severe-weather
+forecaster leans on. All are computed through MetPy / SHARPpy:</p>
+<table>
+  <tr><th>Parameter</th><th>What it tells you</th></tr>
+  <tr><td>SBCAPE / MLCAPE / MUCAPE</td><td>Instability for the surface, mixed-layer, and
+      most-unstable parcels (J/kg).</td></tr>
+  <tr><td>CIN</td><td>Strength of the cap that must break for storms to fire.</td></tr>
+  <tr><td>LCL / LFC / EL heights</td><td>Cloud base, free-convection level, and storm-top height.</td></tr>
+  <tr><td>Effective SRH</td><td>Storm-relative helicity in the inflow layer &mdash; low-level
+      rotation potential (&gt;&nbsp;150&nbsp;m&sup2;/s&sup2; supports supercells).</td></tr>
+  <tr><td>0&ndash;6&nbsp;km bulk shear</td><td>Deep-layer shear; &gt;&nbsp;~20&nbsp;m/s (40&nbsp;kt)
+      favors organized/supercell storms.</td></tr>
+  <tr><td>Critical angle</td><td>Angle between low-level shear and storm-relative inflow;
+      near&nbsp;90&deg; favors purely streamwise inflow (tornadoes).</td></tr>
+  <tr><td>SCP / STP / SHIP</td><td>Composite indices for supercells, significant tornadoes, and
+      significant hail (&gt;&nbsp;1 is meaningful).</td></tr>
+  <tr><td>PWAT</td><td>Precipitable water &mdash; total column moisture, for heavy-rain potential.</td></tr>
+  <tr><td>Precipitation type</td><td>Rain / freezing rain / sleet / snow, diagnosed from the
+      warm-nose and wet-bulb structure of the profile.</td></tr>
+</table>
+
+<h2>7. Reading the Shape at a Glance</h2>
+<ul>
+  <li><strong>Deep, pinched (red&nbsp;&asymp;&nbsp;green through a thick layer):</strong> saturated
+      column &mdash; layered cloud, rain, poor mixing.</li>
+  <li><strong>Inverted-V (wide low-level gap, dry sub-cloud layer):</strong> high-based convection,
+      strong downdrafts, dry microburst and gusty-wind risk.</li>
+  <li><strong>Capping inversion (a warm nose with red bulging right):</strong> a lid on convection.
+      With large CAPE beneath it, this is a "loaded gun" &mdash; nothing, until the cap breaks.</li>
+  <li><strong>Large CAPE + veering, strengthening barbs:</strong> the classic supercell setup &mdash;
+      confirm with effective SRH and 0&ndash;6&nbsp;km shear.</li>
+  <li><strong>Warm nose aloft over a sub-freezing surface layer:</strong> the freezing-rain / sleet
+      signature &mdash; read it off the wet-bulb trace and the precip-type diagnosis.</li>
+</ul>
+
+<div class="callout">
+  <h3>How FrostByte builds the sounding</h3>
+  <p>Observed soundings are fetched in order from the SPC tabular feed, the Iowa Environmental
+  Mesonet, and the University of Wyoming (the only international source), with model-derived
+  profiles available for any point. Parcel ascent, CAPE/CIN shading, and the effective inflow
+  layer come from MetPy; the Bunkers storm motion, effective SRH, and composite indices come from
+  SHARPpy, so the output matches SPC conventions.</p>
+</div>
+
+<div class="foot">FrostByte Automated Weather Products &middot; Sounding Analysis Reference</div>
+
+</div>
+</body>
+</html>

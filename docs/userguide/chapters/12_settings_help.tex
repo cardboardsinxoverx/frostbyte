@@ -1,0 +1,70 @@
+\chapter{Utilities, Settings, and Help}
+\label{ch:settings}
+
+The last two tabs are the app's odds and ends: quick text lookups, credentials, and the
+built-in documentation.
+
+\section{Quick lookups: the Utilities tab}
+
+\begin{findbox}
+\textbf{Find it:} \menu{Utilities} tab.
+\end{findbox}
+
+The \menu{Utilities} tab is a grid of small, instant text tools---no map rendering, just an
+answer. Type an identifier and press \uikey{Run} or \uikey{Show}:
+
+\begin{optbox}[Utilities]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{METAR} / \menu{TAF} & Raw and decoded station observations and terminal forecasts.\\
+\menu{AIRMET/SIGMET}      & Text of the active aviation advisories.\\
+\menu{NWS Alerts} / \menu{NWS Forecast} & Watches, warnings, and the point forecast for a location.\\
+\menu{World Times}        & Current time across time zones.\\
+\menu{Convert}            & Meteorological unit conversions.\\
+\end{tabularx}
+\end{optbox}
+
+\section{Settings}
+
+\begin{findbox}
+\textbf{Find it:} \menu{Settings} tab.
+\end{findbox}
+
+Two credential panels unlock the features that need an account. Everything else in FrostByte
+works without any setup.
+
+\begin{optbox}[Credentials]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{EUMETSAT Data Store} & A free Consumer Key and Secret that unlock the Meteosat SEVIRI raw-imagery products. Paste both and \uikey{Save}.\\
+\textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.86]{settings.png}{The \menu{Settings} tab. Keys are stored locally in your user
+config and never leave your machine except to their own service.}{fig:settings}
+
+\noindent
+Settings are saved to a small \texttt{settings.json} in your user config directory
+(\texttt{\textasciitilde/.config/frostbyte/} on Linux) and are loaded automatically each time
+you start the app.
+
+\section{Help and documents}
+
+\begin{findbox}
+\textbf{Find it:} the \menu{Jobs} bar (visible on every tab).
+\end{findbox}
+
+FrostByte ships its own documentation, one click away. Two buttons in the \menu{Jobs} bar open
+these PDFs in your system viewer:
+
+\begin{optbox}[Documentation buttons]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{User Guide}   & This guide---the interface tour and product walkthroughs.\\
+\uikey{Theory \& Math} & \emph{Mathematical \& Physical Foundations}: the equations, constants, and physics behind every product, for when you want to know exactly how a number was computed.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{tipbox}
+\textbf{That's the tour.} You now know the whole app: pick a product, set its options,
+\uikey{Generate}, and read it in \menu{Preview}---then click the map for more, or export it to
+GIS. Everything else is just another product in the picker. Happy forecasting.
+\end{tipbox}

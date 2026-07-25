@@ -28,6 +28,11 @@ import sharppy.sharptab.thermo as thermo
 from sharppy.databases import sars as sars_db
 from metpy.units import units
 import mplcursors
+# FrostByte anti-tamper dynamic background (guarded; never fatal).
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 # --- APPLYING FROSTBYTE THEME GLOBALS ---
 plt.rcParams['font.family'] = 'DejaVu Sans'
@@ -1859,8 +1864,8 @@ async def generate_skewt_plot(args):
                 pass
 
         skew.ax.axvline(0, color='cyan', linestyle='--', linewidth=2)
-        skew.ax.set_xlabel('Temperature (°C)', weight='bold', path_effects=text_outline)
-        skew.ax.set_ylabel(f'Pressure ({p.units:~P})', weight='bold', path_effects=text_outline)
+        skew.ax.set_xlabel('Temperature (°C)', weight='bold', color=GLASS_ACCENT, path_effects=text_outline)
+        skew.ax.set_ylabel(f'Pressure ({p.units:~P})', weight='bold', color=GLASS_ACCENT, path_effects=text_outline)
 
         for label in skew.ax.get_xticklabels(): 
             label.set_path_effects(text_outline)
@@ -1985,7 +1990,7 @@ async def generate_skewt_plot(args):
                 bar_color = wind_cmap(wind_norm(z_val))
                 ax_wind.plot([0, w_val], [p_val, p_val], color=bar_color, linewidth=2)
                 
-        ax_wind.set_xlabel('Wind (kt)', fontsize=8, weight='bold', path_effects=text_outline)
+        ax_wind.set_xlabel('Wind (kt)', fontsize=8, weight='bold', color=GLASS_ACCENT, path_effects=text_outline)
         ax_wind.set_title('Wind', fontsize=10, weight='bold', path_effects=text_outline)
         ax_wind.grid(True, axis='x', color='#555555', linestyle=':', linewidth=0.5)
         
@@ -2019,7 +2024,7 @@ async def generate_skewt_plot(args):
         ax_adv.fill_betweenx(p_adv, 0, t_adv, where=(t_adv > 0), color='red', alpha=0.6)
         ax_adv.fill_betweenx(p_adv, 0, t_adv, where=(t_adv < 0), color='blue', alpha=0.6)
         
-        ax_adv.set_xlabel('Adv (°C/hr)', fontsize=8, weight='bold', path_effects=text_outline)
+        ax_adv.set_xlabel('Adv (°C/hr)', fontsize=8, weight='bold', color=GLASS_ACCENT, path_effects=text_outline)
         ax_adv.set_title('Temp Adv', fontsize=10, weight='bold', path_effects=text_outline)
         ax_adv.grid(True, axis='x', color='#555555', linestyle=':', linewidth=0.5)
         
@@ -2073,7 +2078,7 @@ async def generate_skewt_plot(args):
 
         cbar_ax = fig.add_axes([0.965, 0.18, 0.015, 0.77])
         cbar = plt.colorbar(colored_line, cax=cbar_ax, orientation='vertical', extend='both')
-        cbar.set_label('Height (m)', path_effects=text_outline)
+        cbar.set_label('Height (m)', color=GLASS_ACCENT, path_effects=text_outline)
         
         for label in cbar.ax.get_yticklabels(): 
             label.set_path_effects(text_outline)
@@ -2081,8 +2086,8 @@ async def generate_skewt_plot(args):
         h.ax.scatter(0, 0, marker='+', color='white', s=200, linewidths=2, zorder=6)
         h.ax.scatter(0, 0, marker='o', facecolors='none', edgecolors='white', s=100, linewidths=1.5, zorder=6)
 
-        ax_hodo.set_xlabel('U component (m/s)', weight='bold', path_effects=text_outline, labelpad=1.5)
-        ax_hodo.set_ylabel('V component (m/s)', weight='bold', path_effects=text_outline)
+        ax_hodo.set_xlabel('U component (m/s)', weight='bold', color=GLASS_ACCENT, path_effects=text_outline, labelpad=1.5)
+        ax_hodo.set_ylabel('V component (m/s)', weight='bold', color=GLASS_ACCENT, path_effects=text_outline)
         ax_hodo.set_title(f'Hodograph {title}', path_effects=text_outline)
 
         for label in ax_hodo.get_xticklabels():
@@ -2242,7 +2247,7 @@ async def generate_skewt_plot(args):
         sig_tor_ax.set_xlim(-0.5, 0.5)
         sig_tor_ax.set_ylim(0, 10)
         sig_tor_ax.set_xticks([])
-        sig_tor_ax.set_ylabel('SIG TOR', fontsize=8, path_effects=text_outline)
+        sig_tor_ax.set_ylabel('SIG TOR', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
         
         for label in sig_tor_ax.get_yticklabels(): 
             label.set_path_effects(text_outline)
@@ -2276,7 +2281,7 @@ async def generate_skewt_plot(args):
         sr_wind_ax.set_ylim(-0.5, 2.5)
         sr_wind_ax.set_yticks([0, 1, 2])
         sr_wind_ax.set_yticklabels(['Lower', 'Mid', 'Upper'])
-        sr_wind_ax.set_xlabel('SR Wind (kts)', fontsize=8, path_effects=text_outline)
+        sr_wind_ax.set_xlabel('SR Wind (kts)', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
         sr_wind_ax.set_title('Storm Relative Wind\nvs Height', fontsize=10, weight='bold', path_effects=text_outline)
         sr_wind_ax.tick_params(axis='both', labelsize=6)
         
@@ -2318,8 +2323,8 @@ async def generate_skewt_plot(args):
             color = '#383838' if i % 2 != 0 else AXES_BG_COLOR
             storm_slinky_ax.axvspan(-5000 + i*1000, -4000 + i*1000, color=color, alpha=0.4, zorder=0)
             
-        storm_slinky_ax.set_xlabel('X Displacement (m)', fontsize=8, path_effects=text_outline)
-        storm_slinky_ax.set_ylabel('Y Displacement (m)', fontsize=8, path_effects=text_outline)
+        storm_slinky_ax.set_xlabel('X Displacement (m)', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
+        storm_slinky_ax.set_ylabel('Y Displacement (m)', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
         storm_slinky_ax.set_title('Storm Slinky\n(Trajectory starting at (0,0) at LFC)', fontsize=10, weight='bold', path_effects=text_outline)
         storm_slinky_ax.set_xlim(-5000, 5000)
         storm_slinky_ax.set_ylim(-5000, 5000)
@@ -2332,7 +2337,7 @@ async def generate_skewt_plot(args):
 
         norm_slinky = Normalize(vmin=0, vmax=3)
         cbar_slinky = plt.colorbar(ScalarMappable(norm=norm_slinky, cmap='brg'), ax=storm_slinky_ax, orientation='vertical', pad=0.01, fraction=0.046)
-        cbar_slinky.set_label('Height (km)', fontsize=8, path_effects=text_outline)
+        cbar_slinky.set_label('Height (km)', color=GLASS_ACCENT, fontsize=8, path_effects=text_outline)
         
         for label in cbar_slinky.ax.get_yticklabels(): 
             label.set_path_effects(text_outline)
@@ -2367,8 +2372,8 @@ async def generate_skewt_plot(args):
 
         theta_e_ax = fig.add_axes([0.33, -0.06, w_ax, h_ax])
         theta_e_ax.plot(theta_e, p, color='white', linewidth=1.5, path_effects=[pe.withStroke(linewidth=3.5, foreground='#9b30ff'), pe.Normal()])
-        theta_e_ax.set_xlabel('Theta-E (K)', fontsize=8, path_effects=text_outline)
-        theta_e_ax.set_ylabel('Hectopascal (hPa)', fontsize=8, path_effects=text_outline)
+        theta_e_ax.set_xlabel('Theta-E (K)', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
+        theta_e_ax.set_ylabel('Hectopascal (hPa)', fontsize=8, color=GLASS_ACCENT, path_effects=text_outline)
         theta_e_ax.set_title('Theta-e(K)/Pressure(hPa)', fontsize=10, weight='bold', path_effects=text_outline)
         theta_e_ax.invert_yaxis()
         theta_e_ax.set_xlim(280, 360)
@@ -3168,6 +3173,8 @@ async def generate_skewt_plot(args):
         out_path = os.path.join(out_dir, f"skewt_{clean_title}.png")
 
         try:
+            if draw_dynamic_background:
+                draw_dynamic_background(fig, panels=None)
             fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
             logger.info(f"✅ Skew-T diagram saved to: {out_path}")
         except Exception as e:

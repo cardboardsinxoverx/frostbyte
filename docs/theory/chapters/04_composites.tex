@@ -1,0 +1,118 @@
+\chapter{Composite Severe Parameters}
+\label{ch:composites}
+
+The composite parameters fold instability, shear, helicity, and low-level moisture
+into a single dimensionless index tuned so that values above unity flag
+environments supportive of supercells and significant tornadoes. FrostByte
+implements the Storm Prediction Center formulations with the exact term-clipping
+each uses, hemisphere-signed so that the Southern-Hemisphere fields mirror the
+Northern to machine precision.
+
+\section{Favourable helicity and shear terms}
+
+Each composite is a product of normalized ingredients. Two building blocks recur.
+The favourable effective helicity is the hemisphere-signed ESRH clipped at zero,
+$\mathrm{ESRH}^{+}=\max(\mathcal{H}\,\mathrm{ESRH},0)$ for the right mover (and
+$\max(-\mathcal{H}\,\mathrm{ESRH}_{\mathrm{LM}},0)$ for the left). The effective
+shear terms are clipped and thresholded differently for the supercell and tornado
+indices:
+\begin{align}
+  T_{\mathrm{EBWD}}^{\mathrm{SCP}} &=
+    \begin{cases} 0, & \mathrm{EBWD}<10\ \si{\meter\per\second}\\[2pt]
+    \operatorname{clip}\!\bigl(\mathrm{EBWD}/20,\,0,\,1\bigr), & \text{otherwise}\end{cases}
+  \label{eq:ebwdscp}\\[4pt]
+  T_{\mathrm{EBWD}}^{\mathrm{STP}} &=
+    \begin{cases} 0, & \mathrm{EBWD}<12.5\ \si{\meter\per\second}\\[2pt]
+    \operatorname{clip}\!\bigl(\mathrm{EBWD}/20,\,0,\,1.5\bigr), & \text{otherwise.}\end{cases}
+  \label{eq:ebwdstp}
+\end{align}
+
+\section{Supercell composite parameter}
+
+The supercell composite (SCP) multiplies most-unstable CAPE, effective helicity,
+effective shear, and a convective-inhibition weight:
+
+\begin{modelbox}[Model — supercell composite (\texttt{scp})]
+\begin{align}
+  W_{\mathrm{CIN}} &=
+   \begin{cases} 1, & \mathrm{MUCIN}\ge-40\ \si{\joule\per\kg}\\[2pt]
+   -40/\mathrm{MUCIN}, & \text{otherwise}\end{cases} \\[3pt]
+  \mathrm{SCP} &= \frac{\mathrm{MUCAPE}}{1000}\;\cdot\;
+     T_{\mathrm{EBWD}}^{\mathrm{SCP}}\;\cdot\;W_{\mathrm{CIN}}\;\cdot\;
+     \frac{\mathrm{ESRH}^{+}}{50}.
+  \label{eq:scp}
+\end{align}
+\end{modelbox}
+
+\noindent
+The left-mover variant \texttt{scplm} substitutes the left-mover favourable
+helicity. The CAPE, EBWD, and helicity normalizers ($1000\,\si{\joule\per\kg}$,
+$20\,\si{\meter\per\second}$, $50\,\si{\meter\squared\per\second\squared}$) are the
+SPC baseline values.
+
+\section{Significant tornado parameter}
+\label{sec:stp}
+
+The significant tornado parameter (STP) adds two low-level terms: an LCL-height
+term that penalizes high cloud bases and a CIN term. FrostByte carries both the
+effective-layer \citep{thompson2012} and the fixed-layer \citep{thompson2003}
+forms. Writing the mixed-layer LCL height $z_{\mathrm{LCL}}^{\mathrm{ML}}$ and CIN
+in their normalized terms,
+\begin{align}
+  T_{\mathrm{LCL}} &= \operatorname{clip}\!\Bigl(\tfrac{2000-z_{\mathrm{LCL}}^{\mathrm{ML}}}{1000},0,1\Bigr),
+  & T_{\mathrm{CIN}} &= \operatorname{clip}\!\Bigl(\tfrac{200+\mathrm{MLCIN}}{150},0,1\Bigr),
+  \label{eq:stpterms}
+\end{align}
+the effective-layer STP is
+
+\begin{modelbox}[Model — significant tornado, effective layer (\texttt{sigtor})]
+\begin{equation}
+  \mathrm{STP}=\frac{\mathrm{MLCAPE}}{1500}\cdot T_{\mathrm{LCL}}\cdot
+  \frac{\mathrm{ESRH}^{+}}{150}\cdot T_{\mathrm{EBWD}}^{\mathrm{STP}}\cdot T_{\mathrm{CIN}},
+  \label{eq:stp}
+\end{equation}
+\end{modelbox}
+
+\noindent
+nonzero only where the effective inflow base sits on the ground (a
+surface-based updraft). The fixed-layer form \texttt{sigtorf} drops the CIN weight
+and uses surface-based CAPE, the SB LCL height, the $0$--$1\,\si{\kilo\meter}$ SRH,
+and the fixed $0$--$6\,\si{\kilo\meter}$ shear term $T_{\mathrm{bwd6}}$ (built like
+$T_{\mathrm{EBWD}}^{\mathrm{STP}}$):
+\begin{equation}
+  \mathrm{STP_{fixed}}=\frac{\mathrm{SBCAPE}}{1500}\cdot
+  \operatorname{clip}\!\Bigl(\tfrac{2000-z_{\mathrm{LCL}}^{\mathrm{SB}}}{1000},0,1\Bigr)\cdot
+  \frac{\mathrm{SRH_{0\text{-}1}^{+}}}{150}\cdot T_{\mathrm{bwd6}}.
+  \label{eq:stpf}
+\end{equation}
+
+\begin{constbox}[Constants — composite normalizers]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Term & SCP & STP \\
+\midrule
+CAPE divisor & $1000$ (MU) & $1500$ (ML/SB) \\
+Helicity divisor & $50$ & $150$ \\
+Shear divisor / cap & $20$ / $1.0$, cut $<10$ & $20$ / $1.5$, cut $<12.5$ \\
+LCL term & --- & $(2000-z_{\mathrm{LCL}})/1000$ \\
+CIN weight & $-40/\mathrm{MUCIN}$ & $(200+\mathrm{MLCIN})/150$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} \texttt{scp}, \texttt{scplm}, \texttt{sigtor},
+\texttt{sigtorf}, rendered as CONUS and mesoscale-sector analysis maps and in the
+multi-model forecast suite. The GEFS severe pipeline
+(Chapter~\ref{ch:probabilistics}) uses a separate ingredient-threshold formulation
+rather than these composites.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{compute\_composites} (\texttt{weather\_maps.py}
+6621--6686). Validated against \textsc{MetPy}'s \texttt{supercell\_composite} and
+\texttt{significant\_tornado} (times the CIN weight); Southern-Hemisphere mirror
+invariance is asserted to $10^{-6}$. All shear terms are in
+\si{\meter\per\second}, LCL heights in metres AGL.
+\end{implnote}

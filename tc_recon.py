@@ -177,6 +177,10 @@ try:
     from fb_watermark import draw_map_watermark
 except Exception:
     draw_map_watermark = None
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 
 def _dbg(msg):
@@ -1766,8 +1770,8 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
         t.set_fontweight("bold"); t.set_path_effects(LINE_OUTLINE)
     cb.outline.set_edgecolor(GLASS_ACCENT); cb.outline.set_linewidth(1.4)
     cax.set_xlabel("Wind speed (kt) — FL barbs & SFMR surface dots", fontsize=9.5,
-                   fontweight="bold", color="white", labelpad=4)
-    cax.xaxis.label.set_path_effects(CYAN_OUTLINE)
+                   fontweight="bold", color=GLASS_ACCENT, labelpad=4)
+    cax.xaxis.label.set_path_effects(TEXT_OUTLINE)
     nb = len(WIND_COLORS)
     for i, lab in enumerate(WIND_LABELS):
         if not lab:
@@ -1784,6 +1788,8 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
     fig.text(ax_x0 + ax_w, 0.03 / fig_height, "created by: Evan J. Lane",
              ha="right", va="bottom", fontsize=7.5, color=BYLINE_GRAY)
 
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)   # map = margins only
     if draw_map_watermark:
         try:
             draw_map_watermark(ax)
@@ -1810,7 +1816,7 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
 
     fig = plt.figure(figsize=(14, 10.2), facecolor=FIG_BG_COLOR)
     gs = fig.add_gridspec(3, 1, left=0.075, right=0.925, top=0.905, bottom=0.075,
-                          hspace=0.10, height_ratios=[1.35, 1.0, 1.0])
+                          hspace=0.16, height_ratios=[1.35, 1.0, 1.0])
     ax_w = fig.add_subplot(gs[0])
     ax_p = fig.add_subplot(gs[1], sharex=ax_w)
     ax_t = fig.add_subplot(gs[2], sharex=ax_w)
@@ -1898,8 +1904,11 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
         ax_p2.tick_params(colors="white")
     h_p, l_p = ax_p.get_legend_handles_labels()
     h_p2, l_p2 = ax_p2.get_legend_handles_labels()
-    leg_p = ax_p.legend(h_p + h_p2, l_p + l_p2, loc="lower center", ncol=2,
-                        fontsize=8.5)
+    # Legend sits UNDER the middle panel (in the gap above the thermo panel),
+    # not over the pressure trace.
+    leg_p = ax_p.legend(h_p + h_p2, l_p + l_p2, loc="upper center",
+                        bbox_to_anchor=(0.5, -0.06), ncol=2, fontsize=8.5,
+                        borderaxespad=0.0)
     style_glass_legend(leg_p)
 
     # --- Panel 3: thermo + rain ---
@@ -1933,8 +1942,11 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
     for ax in (ax_w, ax_p, ax_p2, ax_t, ax_t2):
         for lb in ax.get_xticklabels() + ax.get_yticklabels():
             lb.set_path_effects(TEXT_OUTLINE)
-        ax.xaxis.label.set_path_effects(CYAN_OUTLINE)
-        ax.yaxis.label.set_path_effects(CYAN_OUTLINE)
+        # Axis labels: cyan letters with a black outline (matches the climate suite).
+        ax.xaxis.label.set_color(GLASS_ACCENT)
+        ax.yaxis.label.set_color(GLASS_ACCENT)
+        ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+        ax.yaxis.label.set_path_effects(TEXT_OUTLINE)
         for sp in ax.spines.values():
             sp.set_color(GLASS_ACCENT)
         for ln in ax.get_lines():
@@ -1956,6 +1968,8 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
              "Data: NOAA / USAF 53rd WRS High-Density Obs (HDOB) via NHC",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
 
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=[ax_w, ax_p, ax_t])
     if draw_map_watermark:
         draw_map_watermark(ax_w)
     out = os.path.join(_mission_outdir(mi, out_dir),
@@ -2181,8 +2195,11 @@ def plot_drop_skewt(mi, d, seq, total, out_dir=OUTPUT_DIR):
 
     skew.ax.set_xlabel("Temperature (°C)", weight="bold")
     skew.ax.set_ylabel("Pressure (hPa)", weight="bold")
-    skew.ax.xaxis.label.set_path_effects(CYAN_OUTLINE)
-    skew.ax.yaxis.label.set_path_effects(CYAN_OUTLINE)
+    # Axis labels: cyan letters with a black outline (matches the climate suite).
+    skew.ax.xaxis.label.set_color(GLASS_ACCENT)
+    skew.ax.yaxis.label.set_color(GLASS_ACCENT)
+    skew.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+    skew.ax.yaxis.label.set_path_effects(TEXT_OUTLINE)
     skew.ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.4)
     for sp in skew.ax.spines.values():
         sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
@@ -2261,6 +2278,8 @@ def plot_drop_skewt(mi, d, seq, total, out_dir=OUTPUT_DIR):
     except Exception:
         fig.suptitle(title, color="white", weight="bold", fontsize=15)
 
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)   # skew diagram is busy → margins only
     if draw_map_watermark:
         try:
             draw_map_watermark(skew.ax)
@@ -2428,6 +2447,8 @@ def plot_recon_dropsheet(mi, out_dir=OUTPUT_DIR, max_cells=40):
     fig.text(x1m, 0.014, "Data: NOAA / USAF recon dropsondes (TEMP DROP) via NHC"
                          "  ·  created by: Evan J. Lane",
              ha="right", va="bottom", fontsize=8.5, color=BYLINE_GRAY)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)   # multi-skew sheet → margins only
     if draw_map_watermark:
         try:
             draw_map_watermark(cells[0].ax, frac=0.16)

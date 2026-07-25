@@ -18,8 +18,12 @@ Location is an ICAO id or lat/lon (reusing forecast_meteogram's parser), and the
 glass theme / header / legend styling are imported from forecast_meteogram so
 this sits in the same visual family as the deterministic meteogram.
 
-Climatology band: deferred — no daily-normals source exists in-repo yet (the
-spread envelope + mean carry the product on their own for now).
+Climatology band: the temperature panel carries a shaded NCEP 1991-2020 daily
+normal range (tmin..tmax) + normal-mean line, sampled at the point from the PSL
+day.ltm files (surface_gauss/{tmin,tmax,air}.2m.day.ltm.nc), cached per ~1°
+gridpoint. Coarse ~1.9° reanalysis, so its diurnal range runs a touch narrower
+than NWS station normals — a reference band, not a station climatology. Fetch is
+non-fatal: if PSL THREDDS is down the plume still renders without it.
 
 USAGE:
   python3 gefs_plume_meteogram.py KATL [--hours 0-240/6] [out.png]
@@ -38,6 +42,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import matplotlib.patheffects as pe
 
 # GEFS byte-range primitives — reused verbatim (see module docstring).
 import gefs_severe as gs
@@ -48,6 +53,10 @@ from forecast_meteogram import (
     GLASS_ACCENT, GLASS_FILL, FIG_BG_COLOR, TEXT_OUTLINE,
     draw_frostbyte_header, style_legend,
 )
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 try:
     import airportsdata
 except Exception:                                             # noqa: BLE001
@@ -246,6 +255,57 @@ def _dewpoint_f(t2m_k, rh):
     return tdc * 9.0 / 5.0 + 32.0
 
 
+# ---------------------------------------------------------------------------
+# Climatological normal band (NCEP 1991-2020 daily long-term means)
+# ---------------------------------------------------------------------------
+_LTM_BASE = ("https://psl.noaa.gov/thredds/dodsC/Datasets/"
+             "ncep.reanalysis.derived/surface_gauss/")
+_LTM_FILES = {'tmax': 'tmax.2m.day.ltm.nc', 'tmin': 'tmin.2m.day.ltm.nc',
+              'air': 'air.2m.day.ltm.nc'}
+
+
+def _ltm_point_series(lat, lon):
+    """Full 365-day NCEP daily-normal 2 m tmax/tmin/mean (°F) at the nearest
+    gaussian grid point to (lat, lon). Cached per ~1° gridpoint (the climatology
+    is a coarse ~1.9° reanalysis, so rounding costs nothing) since it's date-
+    independent — one fetch serves any cycle. Returns {'tmax','tmin','air'} of
+    length-365 °F arrays, or None if PSL THREDDS is unreachable."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    key = f"ltm_{round(lat):+03d}_{round(lon) % 360:03d}.npz"
+    cpath = os.path.join(CACHE_DIR, key)
+    if os.path.exists(cpath):
+        try:
+            z = np.load(cpath)
+            return {k: z[k] for k in _LTM_FILES}
+        except Exception:                                    # noqa: BLE001
+            pass
+    try:
+        import xarray as xr
+        lon360 = lon % 360
+        out = {}
+        for k, f in _LTM_FILES.items():
+            ds = xr.open_dataset(_LTM_BASE + f, decode_times=False)
+            pt = ds[k].sel(lat=lat, lon=lon360, method='nearest').load().values
+            ds.close()
+            out[k] = (np.asarray(pt, dtype='float64') - 273.15) * 9.0 / 5.0 + 32.0
+        np.savez_compressed(cpath, **out)
+        return out
+    except Exception as e:                                    # noqa: BLE001
+        logging.info("Climo band unavailable (%s): %s", type(e).__name__, e)
+        return None
+
+
+def _climo_band(lat, lon, times):
+    """Normal daily range aligned to the plume's `times`: (lo_F, hi_F, mean_F)
+    from the NCEP daily tmin/tmax/mean climatology, or None on failure. Each
+    forecast step maps to its day-of-year, so the band steps daily."""
+    ser = _ltm_point_series(lat, lon)
+    if ser is None:
+        return None
+    doy = np.array([min(t.timetuple().tm_yday, 365) - 1 for t in times])
+    return ser['tmin'][doy], ser['tmax'][doy], ser['air'][doy]
+
+
 def _panels(P):
     """Assemble the plottable (member, step) series in display units."""
     t_f = (P["t2m"] - 273.15) * 9.0 / 5.0 + 32.0
@@ -308,6 +368,9 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
     members = list(P["members"])
     control_idx = members.index("gec00") if "gec00" in members else None
 
+    # Climatological normal band for the temperature panel (non-fatal).
+    climo = _climo_band(lat, lon, times)
+
     order = ["Temperature (°F)", "Dewpoint (°F)", "Wind (mph)",
              "Cumulative precip (in)", "MSLP (hPa)", "CAPE (J/kg)"]
     colors = {
@@ -328,9 +391,17 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
             sp.set_color(GLASS_ACCENT)
         ax.tick_params(colors='white', labelsize=9)
         ax.grid(True, color='#3A4450', linewidth=0.6, alpha=0.7)
+        # Normal daily-range band behind the temperature plume (1991-2020).
+        if key == "Temperature (°F)" and climo is not None:
+            lo, hi, mn = climo
+            ax.fill_between(times, lo, hi, color='#9aa7b8', alpha=0.16, zorder=0.3,
+                            linewidth=0, label='Normal range (1991–2020)')
+            ax.plot(times, mn, color='#c8d2df', alpha=0.7, linewidth=1.2,
+                    linestyle=(0, (1, 1.5)), zorder=0.5, label='Normal mean')
         _plume_panel(ax, times, series[key], control_idx, colors[key],
                      fill_lo_hi=(key != "Cumulative precip (in)"))
-        ax.set_ylabel(key, color='white', fontsize=11, fontweight='bold')
+        ax.set_ylabel(key, color='#00BFFF', fontsize=11, fontweight='bold',
+                      path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
         if i == 0:
             leg = ax.legend(loc='upper left', fontsize=9, ncol=3)
             style_legend(leg)
@@ -362,6 +433,8 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
         output = os.path.join(OUTPUT_DIR, f"gefs_plume_{tag}.png")
     base, ext = os.path.splitext(output)
     final = f"{base}_{P['cycle']:%Y%m%d%H}Z{ext or '.png'}"
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=axes)
     plt.savefig(final, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Saved: {final}")

@@ -1,0 +1,156 @@
+\chapter{Shear, Helicity, and Storm Motion}
+\label{ch:shear}
+
+Wind that turns and strengthens with height organizes convection. FrostByte's
+kinematic engine is hand-coded in \texttt{weather\_maps.py} and validated against
+\textsc{MetPy}; it converts the model wind stack into bulk shear, storm-relative
+helicity, and the Bunkers storm motion that anchors the composite parameters of
+Chapter~\ref{ch:composites}. All winds are carried in \si{\meter\per\second}
+internally and rendered in knots ($1\,\si{\meter\per\second}=1.94384$\,kt).
+
+\section{Bulk wind shear}
+
+The bulk shear over a layer is simply the vector difference between the wind at the
+layer top and the near-surface wind, its magnitude being the hypotenuse of the
+components. FrostByte interpolates the wind linearly in height to
+$z_{\text{sfc}}+d$ for each fixed depth $d$:
+
+\begin{modelbox}[Model — fixed-layer bulk shear (\texttt{compute\_bulk\_shear})]
+\begin{equation}
+  \Delta\vv{V}_d=\bigl(u(z_{\text{sfc}}{+}d)-u_{\text{sfc}},\;
+  v(z_{\text{sfc}}{+}d)-v_{\text{sfc}}\bigr),\qquad
+  \lvert\Delta\vv{V}_d\rvert=\sqrt{\Delta u^2+\Delta v^2}.
+  \label{eq:shear}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The four standard depths are $d\in\{1,3,6,8\}\,\si{\kilo\meter}$ AGL. The
+``surface'' wind is taken from the lowest level with $p\le p_{\text{sfc}}+100\
+\si{\pascal}$; targets below the lowest valid level clamp to the surface wind, and
+targets above the stack top clamp to the top level.
+
+\section{Effective bulk wind shear}
+
+For storms rooted in elevated instability the fixed \SI{6}{\kilo\meter} depth is
+inappropriate. The effective bulk wind shear (EBWD) spans from the effective inflow
+base (\S\ref{sec:eil}) to the mid-point between that base and the most-unstable
+equilibrium level:
+\begin{equation}
+  z_t = z_{\text{base}}+\tfrac12\bigl(z_{\mathrm{EL}}-z_{\text{base}}\bigr),
+  \qquad
+  \mathrm{EBWD}=\bigl\lvert\vv{V}(z_t)-\vv{V}(z_{\text{base}})\bigr\rvert,
+  \label{eq:ebwd}
+\end{equation}
+defined only when the EL lies more than \SI{500}{\meter} above the base. Because it
+requires the thermodynamic parcel scan (isobaric relative humidity), EBWD is
+produced only on GFS and NAM, whose feeds carry isobaric RH.
+
+\section{Storm-relative helicity}
+
+Storm-relative helicity (SRH) measures the streamwise vorticity available to a
+storm moving with velocity $\vv{c}=(c_u,c_v)$. FrostByte uses the discrete
+cross-product form of \citet{thompson2003}, summed over interpolated layer
+segments:
+
+\begin{modelbox}[Model — storm-relative helicity (\texttt{\_srh\_layer})]
+\begin{equation}
+  \SRH \;=\; \sum_{k}
+  \Bigl[(u_{k+1}-c_u)(v_k-c_v)-(u_k-c_u)(v_{k+1}-c_v)\Bigr].
+  \label{eq:srh}
+\end{equation}
+\end{modelbox}
+
+\noindent
+The $0$--$1\,\si{\kilo\meter}$ SRH uses the surface-to-$1\,\si{\kilo\meter}$ layer;
+the effective SRH (ESRH) integrates over the effective inflow layer. Both are
+evaluated with respect to the Bunkers right-mover (and, for the left-mover
+composites, the left-mover).
+
+\section{Bunkers storm motion}
+
+The internal dynamics of a supercell deflect it off the mean wind. The
+\citet{bunkers2000} ``ID'' method takes the $0$--$6\,\si{\kilo\meter}$
+density-weighted mean wind $\overline{\vv{V}}$ and adds a fixed
+$D=7.5\,\si{\meter\per\second}$ deviation \emph{orthogonal} to the
+$0$--$6\,\si{\kilo\meter}$ shear vector $\vv{S}=\vv{V}_6-\vv{V}_{\text{sfc}}$:
+
+\begin{modelbox}[Model — Bunkers right/left motion (\texttt{compute\_composites})]
+\begin{align}
+  \vv{c}_{\mathrm{RM}} &= \overline{\vv{V}} + D\,\mathcal{H}\,
+     \frac{(S_v,\,-S_u)}{\lvert\vv{S}\rvert}, &
+  \vv{c}_{\mathrm{LM}} &= \overline{\vv{V}} - D\,\mathcal{H}\,
+     \frac{(S_v,\,-S_u)}{\lvert\vv{S}\rvert},
+  \label{eq:bunkers}
+\end{align}
+\end{modelbox}
+
+\noindent
+where the hemisphere factor $\mathcal{H}=\operatorname{sign}(\phi)$ flips the
+deviation south of the equator so that the dynamically favoured (cyclonic) mover is
+always the ``right'' mover in the composites. Figure~\ref{fig:hodo} shows the
+construction on a hodograph.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.62]
+  \draw[frostrule!60,line width=0.3pt] (-1,0)--(9,0);
+  \draw[frostrule!60,line width=0.3pt] (0,-1)--(0,8);
+  \node[below,font=\footnotesize,frostslate] at (9,0){$u$};
+  \node[left,font=\footnotesize,frostslate] at (0,8){$v$};
+  \foreach \r in {2,4,6}{\draw[frostrule!40,line width=0.2pt] (0,0) circle (\r);}
+  % hodograph curve (clockwise-turning, veering)
+  \draw[frostblue,line width=1.6pt]
+    (0.4,0.5) .. controls (2.2,0.6) and (4.2,1.8) .. (5.4,3.4)
+    .. controls (6.2,4.6) and (6.6,6.0) .. (6.4,7.2);
+  \foreach \p/\lab in {0.4/0.5/0,5.4/3.4/6}{}
+  \fill[frostblue] (0.4,0.5) circle (2.4pt) node[below right,font=\footnotesize]{sfc};
+  \fill[frostblue] (5.4,3.4) circle (2.4pt) node[right,font=\footnotesize]{6\,km};
+  % mean wind
+  \coordinate (M) at (3.3,2.6);
+  \fill[frostslate] (M) circle (2.2pt) node[above left,font=\footnotesize]{$\overline{\mathbf V}$};
+  % shear vector sfc->6km
+  \draw[-{Latex[length=2.2mm]},frostgold!85!black,line width=1.2pt] (0.4,0.5)--(5.4,3.4)
+     node[midway,below right,font=\footnotesize,frostgold!45!black]{$\mathbf S$};
+  % orthogonal deviation to RM and LM from mean wind
+  \draw[-{Latex[length=2mm]},frostcyan,line width=1.1pt] (M)--(4.6,1.05);
+  \fill[frostcyan] (4.6,1.05) circle (2.4pt) node[below right,font=\footnotesize]{RM};
+  \draw[-{Latex[length=2mm]},frostcyan!60,line width=1.1pt] (M)--(2.0,4.15);
+  \fill[frostcyan!70] (2.0,4.15) circle (2.4pt) node[above left,font=\footnotesize]{LM};
+\end{tikzpicture}
+\caption{Bunkers storm-motion construction on a hodograph. The blue curve traces
+the wind with height; $\overline{\mathbf V}$ is the $0$--$6\,\si{\kilo\meter}$ mean.
+The right (RM) and left (LM) movers sit $7.5\,\si{\meter\per\second}$ either side of
+the mean, perpendicular to the shear vector $\mathbf S$, Eq.~\eqref{eq:bunkers}.}
+\label{fig:hodo}
+\end{figure}
+
+\begin{constbox}[Constants — kinematics]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Fixed shear depths & $1,3,6,8\ \si{\kilo\meter}$ AGL \\
+Bunkers deviation $D$ & $7.5\ \si{\meter\per\second}$ \\
+Mean-wind / shear layer & $0$--$6\ \si{\kilo\meter}$ \\
+EBWD validity & $z_{\mathrm{EL}}>z_{\text{base}}+500\ \si{\meter}$ \\
+Hemisphere factor & $\mathcal H=\operatorname{sign}(\phi)$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} \texttt{shear1}, \texttt{shear3}, \texttt{shear6},
+\texttt{shear8}, \texttt{eshear}, \texttt{srh1}, \texttt{esrh}, and the Bunkers
+right/left motion. These render as analysis and forecast maps and feed every
+composite parameter in Chapter~\ref{ch:composites}.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} Fixed-layer shear needs only $u$, $v$, $z$ and runs on all
+models; EBWD and ESRH additionally run the parcel scan and fail cleanly on the
+HRRR NOAAPort feed. The engine is validated against \textsc{MetPy}'s
+\texttt{bulk\_shear}, \texttt{storm\_relative\_helicity}, and
+\texttt{bunkers\_storm\_motion}; the density-weighted mean wind differs from
+MetPy's pressure-spaced mean by $1$--$2\,\si{\meter\per\second}$, within test
+tolerance.
+\end{implnote}

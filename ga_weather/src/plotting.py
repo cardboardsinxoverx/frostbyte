@@ -440,5 +440,6 @@ class MapPlotter:
         pos = self.ax.get_position()
         cax_temp = self.fig.add_axes([pos.x1 + 0.01, pos.y0, 0.02, pos.height])
         cbar = self.fig.colorbar(plt.cm.ScalarMappable(cmap=self.temp_cmap, norm=self.temp_norm), cax=cax_temp)
-        cbar.set_label('Temperature (°F)', color='white')
+        cbar.set_label('Temperature (°F)', color='#00BFFF',
+                       path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
         cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')

@@ -38,12 +38,17 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import matplotlib.patheffects as path_effects
 from matplotlib.patches import Circle, FancyBboxPatch  # noqa: F401 (theme parity)
 
 from forecast_meteogram import (
     GLASS_ACCENT, GLASS_FILL, FIG_BG_COLOR, TEXT_OUTLINE,
     draw_frostbyte_header, style_legend,
 )
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 log = logging.getLogger("climate")
 # Cache + output under the user-writable dirs (fb_paths) so they work in a
@@ -186,6 +191,22 @@ def _style_ax(ax):
     ax.grid(True, color='#3A4450', linewidth=0.6, alpha=0.7)
 
 
+# Thin black stroke wrapped around the axis tick numbers so they stay crisp over
+# the dark panel + gridlines (lighter than the full TEXT_OUTLINE used on labels).
+_TICK_OUTLINE = [path_effects.withStroke(linewidth=1.8, foreground='black'),
+                 path_effects.Normal()]
+
+
+def _outline_ticks(fig, *axes):
+    """Wrap every x/y tick number in a thin black outline. Forces a draw first so
+    the date-formatter tick labels exist and their Text artists (reused on the
+    savefig redraw) keep the path effect."""
+    fig.canvas.draw()
+    for ax in axes:
+        for lbl in ax.get_xticklabels() + ax.get_yticklabels():
+            lbl.set_path_effects(_TICK_OUTLINE)
+
+
 def _save(fig, product, output):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     now = datetime.now(timezone.utc)
@@ -282,7 +303,10 @@ def render_mjo(days=60, output=None):
                 else "weak / incoherent")
     title = (f"Madden-Julian Oscillation — OMI Phase Diagram   ·   "
              f"last {n} days to {dates[-1]:%Y-%m-%d}   ·   {strength}")
-    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955)
+    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.945,
+                          badge_size=0.062, badge_align='center')
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)   # busy phase diagram → margins only
     return _save(fig, "mjo", output)
 
 
@@ -311,8 +335,8 @@ def render_enso(years=6, output=None):
                      color='#ff6b6b', alpha=0.55, zorder=3)
     axa.fill_between(dd, aa, LANINA, where=(aa <= LANINA), interpolate=True,
                      color='#5b8def', alpha=0.55, zorder=3)
-    axa.set_ylabel('Niño-3.4 SST anomaly (°C)', color='white', fontsize=11,
-                   fontweight='bold')
+    axa.set_ylabel('Niño-3.4 SST anomaly (°C)', color=GLASS_ACCENT, fontsize=11,
+                   fontweight='bold', path_effects=TEXT_OUTLINE)
     axa.set_title(f"Latest: {aa[-1]:+.2f} °C  ({dd[-1]:%b %Y})", color=GLASS_ACCENT,
                   fontsize=12, fontweight='bold', loc='left', path_effects=TEXT_OUTLINE)
     axa.xaxis.set_major_locator(mdates.YearLocator())
@@ -329,8 +353,8 @@ def render_enso(years=6, output=None):
     axb.axhline(ELNINO, color='#ff6b6b', lw=0.8, ls='--', alpha=0.6)
     axb.axhline(LANINA, color='#5b8def', lw=0.8, ls='--', alpha=0.6)
     axb.axhline(0, color='#8a93a0', lw=0.8)
-    axb.set_ylabel('ONI (3-mo Niño-3.4 anomaly, °C)', color='white', fontsize=11,
-                   fontweight='bold')
+    axb.set_ylabel('ONI (3-mo Niño-3.4 anomaly, °C)', color=GLASS_ACCENT, fontsize=11,
+                   fontweight='bold', path_effects=TEXT_OUTLINE)
     axb.text(0.995, 0.93, 'red = El Niño (≥+0.5)   ·   blue = La Niña (≤−0.5)',
              transform=axb.transAxes, ha='right', va='top', color='#9AA0A6', fontsize=9)
     axb.xaxis.set_major_locator(mdates.YearLocator())
@@ -338,7 +362,11 @@ def render_enso(years=6, output=None):
 
     title = (f"ENSO Monitor — Niño-3.4 SST anomaly & Oceanic Niño Index   ·   "
              f"through {olabels[-1] if olabels else '—'}")
-    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955)
+    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.945,
+                          badge_size=0.062, badge_align='center')
+    _outline_ticks(fig, axa, axb)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=[axa, axb])
     return _save(fig, "enso", output)
 
 
@@ -354,8 +382,9 @@ def render_teleconnections(years=5, output=None):
                            top=0.90, bottom=0.06)
     cut = datetime(datetime.now().year - years, 1, 1)
     latest = {}
+    axes = []
     for i, nm in enumerate(names):
-        ax = fig.add_subplot(gs_[i]); _style_ax(ax)
+        ax = fig.add_subplot(gs_[i]); _style_ax(ax); axes.append(ax)
         dates, vals = fetch_teleconnection(nm)
         idx = [k for k, d in enumerate(dates) if d >= cut]
         dd = [dates[k] for k in idx]
@@ -364,7 +393,8 @@ def render_teleconnections(years=5, output=None):
         colors = np.where(vv >= 0, '#ff8c5a', '#5b8def')
         ax.bar(dd, vv, width=26, color=colors, edgecolor='none', zorder=3)
         ax.axhline(0, color='#8a93a0', lw=0.8)
-        ax.set_ylabel(f"{nm} index", color='white', fontsize=11, fontweight='bold')
+        ax.set_ylabel(f"{nm} index", color=GLASS_ACCENT, fontsize=11,
+                      fontweight='bold', path_effects=TEXT_OUTLINE)
         ax.set_title(f"{long[nm]}   ·   latest {vv[-1]:+.2f} ({dd[-1]:%b %Y})"
                      if len(vv) else long[nm], color=GLASS_ACCENT, fontsize=11,
                      fontweight='bold', loc='left', path_effects=TEXT_OUTLINE)
@@ -372,7 +402,11 @@ def render_teleconnections(years=5, output=None):
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y'))
 
     title = "Northern-Hemisphere Teleconnections — AO · NAO · PNA (monthly)"
-    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955)
+    draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.945,
+                          badge_size=0.062, badge_align='center')
+    _outline_ticks(fig, *axes)
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=axes)
     return _save(fig, "teleconnections", output)
 
 

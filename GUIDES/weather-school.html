@@ -1,0 +1,1599 @@
+<title>FrostByte &#183; Weather School</title>
+<style>
+  :root{
+    color-scheme: dark;
+    --ground:#08131f;
+    --ground-2:#0b1a2a;
+    --ground-3:#0e2133;
+    --panel:rgba(16,34,51,0.62);
+    --panel-solid:#0f2030;
+    --panel-2:#12283b;
+    --line:rgba(120,170,210,0.16);
+    --line-strong:rgba(120,170,210,0.30);
+    --ink:#e4eef8;
+    --ink-dim:#9db3c9;
+    --ink-faint:#63798f;
+    --accent:#00bfff;
+    --accent-2:#5fd3ff;
+    --accent-ink:#04141f;
+    --warm:#ff6a45;
+    --warm-soft:rgba(255,106,69,0.18);
+    --green:#34d399;
+    --green-soft:rgba(52,211,153,0.16);
+    --cold:#4a90ff;
+    --cold-soft:rgba(74,144,255,0.18);
+    --amber:#ffb020;
+    --grid:rgba(150,190,225,0.08);
+
+    --font-display: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-body: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Segoe UI Mono", "SF Mono", Consolas, "Liberation Mono", monospace;
+
+    --maxw:1120px;
+    --read:66ch;
+    --radius:14px;
+  }
+
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:
+      radial-gradient(1200px 700px at 80% -10%, rgba(0,191,255,0.10), transparent 60%),
+      radial-gradient(900px 600px at -10% 20%, rgba(52,211,153,0.05), transparent 55%),
+      linear-gradient(180deg, var(--ground-2), var(--ground) 40%);
+    color:var(--ink);
+    font-family:var(--font-body);
+    font-size:17px;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+    min-height:100vh;
+    overflow-x:hidden;
+  }
+
+  /* ---------- typography ---------- */
+  h1,h2,h3{font-family:var(--font-display);text-wrap:balance;margin:0;font-weight:800;letter-spacing:-0.02em}
+  .eyebrow{
+    font-family:var(--font-mono);
+    font-size:12px;
+    letter-spacing:0.22em;
+    text-transform:uppercase;
+    color:var(--accent);
+    font-weight:600;
+  }
+  .mono{font-family:var(--font-mono)}
+  p{margin:0}
+  a{color:var(--accent);text-decoration:none}
+
+  /* ---------- shell / nav ---------- */
+  .topbar{
+    position:sticky;top:0;z-index:40;
+    display:flex;align-items:center;gap:14px;
+    padding:12px clamp(16px,4vw,40px);
+    background:linear-gradient(180deg, rgba(8,19,31,0.92), rgba(8,19,31,0.66));
+    backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--line);
+  }
+  .brand{display:flex;align-items:center;gap:11px;cursor:pointer;background:none;border:0;color:inherit;padding:0;font:inherit}
+  .brand .mark{
+    width:30px;height:30px;border-radius:8px;flex:none;
+    background:conic-gradient(from 210deg, var(--accent), #2b6cff, var(--green), var(--accent));
+    box-shadow:0 0 0 1px rgba(0,191,255,0.5) inset, 0 4px 16px rgba(0,191,255,0.28);
+    position:relative;
+  }
+  .brand .mark::after{
+    content:"";position:absolute;inset:6px;border-radius:4px;
+    background:var(--ground);
+    box-shadow:0 0 0 1px rgba(0,191,255,0.4) inset;
+  }
+  .brand b{font-family:var(--font-display);font-weight:800;letter-spacing:-0.01em;font-size:16px}
+  .brand span{font-family:var(--font-mono);font-size:11px;letter-spacing:0.2em;color:var(--ink-dim);text-transform:uppercase}
+  .topbar .crumbs{margin-left:auto;font-family:var(--font-mono);font-size:12px;color:var(--ink-faint);letter-spacing:0.08em}
+  .topbar .crumbs .cur{color:var(--ink-dim)}
+
+  /* ---------- wrappers ---------- */
+  .view{display:none;animation:fade .35s ease both}
+  .view.active{display:block}
+  @keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 clamp(16px,4vw,40px)}
+
+  /* ---------- hero ---------- */
+  .hero{position:relative;overflow:hidden;border-bottom:1px solid var(--line)}
+  #heroCanvas{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:0;opacity:0.9}
+  .hero-inner{position:relative;z-index:2;max-width:var(--maxw);margin:0 auto;padding:clamp(48px,9vh,104px) clamp(16px,4vw,40px) clamp(40px,7vh,72px)}
+  .hero h1{font-size:clamp(40px,7.4vw,76px);line-height:0.98;letter-spacing:-0.035em;max-width:14ch}
+  .hero h1 em{font-style:normal;color:var(--accent);text-shadow:0 0 34px rgba(0,191,255,0.35)}
+  .hero .lede{margin-top:22px;max-width:60ch;font-size:clamp(17px,2.1vw,20px);color:var(--ink-dim)}
+  .hero .lede b{color:var(--ink);font-weight:600}
+  .hero-cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
+  .stat-strip{
+    display:flex;flex-wrap:wrap;gap:10px 26px;margin-top:34px;
+    font-family:var(--font-mono);font-size:12.5px;letter-spacing:0.12em;color:var(--ink-faint);text-transform:uppercase;
+  }
+  .stat-strip b{color:var(--accent-2);font-weight:600}
+
+  /* ---------- buttons ---------- */
+  .btn{
+    display:inline-flex;align-items:center;gap:9px;
+    font-family:var(--font-display);font-weight:700;font-size:15px;letter-spacing:0.01em;
+    padding:13px 20px;border-radius:11px;border:1px solid var(--line-strong);
+    background:var(--panel);color:var(--ink);cursor:pointer;
+    transition:transform .14s ease, border-color .14s ease, background .14s ease, box-shadow .14s ease;
+    backdrop-filter:blur(8px);
+  }
+  .btn:hover{transform:translateY(-2px);border-color:var(--accent)}
+  .btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .btn.primary{
+    background:linear-gradient(180deg, #17c3ff, #009fe0);
+    color:var(--accent-ink);border-color:transparent;
+    box-shadow:0 8px 26px rgba(0,159,224,0.35);
+  }
+  .btn.primary:hover{box-shadow:0 12px 34px rgba(0,159,224,0.5)}
+  .btn .arw{transition:transform .14s ease}
+  .btn:hover .arw{transform:translateX(3px)}
+
+  /* ---------- course map ---------- */
+  section.block{padding:clamp(46px,8vh,86px) 0}
+  .sec-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap;margin-bottom:30px}
+  .sec-head h2{font-size:clamp(26px,4vw,38px);letter-spacing:-0.025em}
+  .sec-head p{max-width:52ch;color:var(--ink-dim);font-size:15.5px;margin-top:8px}
+
+  .map-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}
+  .mod{
+    position:relative;text-align:left;
+    display:flex;flex-direction:column;gap:12px;
+    padding:20px 20px 18px;border-radius:var(--radius);
+    background:var(--panel);border:1px solid var(--line);
+    backdrop-filter:blur(10px);
+    color:inherit;font:inherit;cursor:default;
+    transition:transform .16s ease, border-color .16s ease, box-shadow .16s ease, background .16s ease;
+    overflow:hidden;
+  }
+  .mod::before{
+    content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--line-strong);
+    transition:background .16s ease;
+  }
+  .mod .num{font-family:var(--font-mono);font-size:12px;letter-spacing:0.16em;color:var(--ink-faint)}
+  .mod h3{font-size:20px;letter-spacing:-0.02em;line-height:1.15}
+  .mod .obj{color:var(--ink-dim);font-size:14.5px;line-height:1.5}
+  .mod .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
+  .mod .tag{font-family:var(--font-mono);font-size:10.5px;letter-spacing:0.08em;text-transform:uppercase;color:var(--ink-dim);
+    border:1px solid var(--line);border-radius:6px;padding:3px 7px;background:rgba(255,255,255,0.02)}
+  .mod .foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;padding-top:6px}
+  .pill{font-family:var(--font-mono);font-size:11px;letter-spacing:0.12em;text-transform:uppercase;padding:5px 10px;border-radius:20px}
+  .pill.ready{background:rgba(0,191,255,0.14);color:var(--accent-2);border:1px solid rgba(0,191,255,0.4)}
+  .pill.soon{background:rgba(150,190,225,0.06);color:var(--ink-faint);border:1px solid var(--line)}
+  .mod.ready{cursor:pointer}
+  .mod.ready::before{background:linear-gradient(180deg,var(--accent),#2b6cff)}
+  .mod.ready:hover{transform:translateY(-4px);border-color:var(--accent);box-shadow:0 16px 40px rgba(0,150,220,0.18)}
+  .mod.ready .enter{font-family:var(--font-display);font-weight:700;font-size:14px;color:var(--accent);display:inline-flex;gap:7px;align-items:center}
+  .mod.ready:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .mod.soon{opacity:0.82}
+
+  /* ---------- lesson layout ---------- */
+  .lesson-hero{padding:clamp(40px,7vh,76px) 0 22px;border-bottom:1px solid var(--line);position:relative}
+  .lesson-hero .kicker{display:flex;align-items:center;gap:14px;margin-bottom:16px}
+  .lesson-hero .kicker .num{font-family:var(--font-mono);color:var(--accent);font-size:13px;letter-spacing:0.18em}
+  .lesson-hero h1{font-size:clamp(32px,5.4vw,54px);letter-spacing:-0.03em;max-width:16ch}
+  .lesson-hero .sub{margin-top:18px;max-width:var(--read);color:var(--ink-dim);font-size:18px}
+  .backlink{background:none;border:0;color:var(--ink-dim);font-family:var(--font-mono);font-size:12px;letter-spacing:0.1em;
+    cursor:pointer;padding:6px 0;display:inline-flex;gap:8px;align-items:center;text-transform:uppercase}
+  .backlink:hover{color:var(--accent)}
+  .backlink:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+
+  .prose{max-width:var(--read);padding:clamp(30px,5vh,52px) 0;display:flex;flex-direction:column;gap:22px}
+  .prose h2{font-size:clamp(22px,3.4vw,30px);letter-spacing:-0.02em;margin-top:14px}
+  .prose h3{font-size:19px;letter-spacing:-0.01em;color:var(--ink)}
+  .prose p{color:var(--ink-dim)}
+  .prose p b, .prose li b{color:var(--ink);font-weight:600}
+  .prose .lead{font-size:19px;color:var(--ink)}
+  .prose ul{margin:0;padding-left:20px;color:var(--ink-dim);display:flex;flex-direction:column;gap:9px}
+  .prose code{font-family:var(--font-mono);font-size:0.88em;background:rgba(0,191,255,0.10);color:var(--accent-2);
+    padding:2px 6px;border-radius:5px;border:1px solid rgba(0,191,255,0.18)}
+
+  .defn{border-left:2px solid var(--accent);padding:4px 0 4px 18px;display:flex;flex-direction:column;gap:6px}
+  .defn .term{font-family:var(--font-mono);font-size:12px;letter-spacing:0.14em;text-transform:uppercase;color:var(--accent-2)}
+
+  .fieldnote{
+    max-width:var(--read);margin:6px 0;
+    border:1px solid var(--line);border-radius:12px;
+    background:linear-gradient(180deg, rgba(255,176,32,0.06), rgba(255,176,32,0.02));
+    padding:18px 20px;display:flex;gap:14px;
+  }
+  .fieldnote .ic{font-family:var(--font-mono);font-size:11px;letter-spacing:0.14em;color:var(--amber);text-transform:uppercase;flex:none;padding-top:2px}
+  .fieldnote p{color:var(--ink);font-size:15.5px}
+  .fieldnote b{color:var(--amber)}
+
+  /* ---------- lab / instrument panel ---------- */
+  .lab{
+    margin:8px 0;
+    border:1px solid var(--line-strong);border-radius:18px;
+    background:linear-gradient(180deg, rgba(14,33,51,0.9), rgba(9,20,31,0.9));
+    box-shadow:0 20px 60px rgba(0,0,0,0.35), 0 0 0 1px rgba(0,191,255,0.06);
+    overflow:hidden;
+  }
+  .lab-head{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .lab-head .dot{width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent);flex:none}
+  .lab-head .t{font-family:var(--font-display);font-weight:700;font-size:16px}
+  .lab-head .s{font-family:var(--font-mono);font-size:11px;letter-spacing:0.12em;color:var(--ink-faint);text-transform:uppercase;margin-left:auto}
+  .lab-body{display:grid;grid-template-columns:1.55fr 1fr;gap:0}
+  .lab-canvas-wrap{position:relative;padding:14px;border-right:1px solid var(--line);min-width:0}
+  canvas.lab-canvas{width:100%;display:block;border-radius:10px;background:#061019;touch-action:none}
+  .lab-side{padding:18px 18px 20px;display:flex;flex-direction:column;gap:16px;min-width:0}
+
+  @media (max-width:760px){
+    .lab-body{grid-template-columns:1fr}
+    .lab-canvas-wrap{border-right:0;border-bottom:1px solid var(--line)}
+  }
+
+  .ctl{display:flex;flex-direction:column;gap:8px}
+  .ctl label{font-family:var(--font-mono);font-size:11px;letter-spacing:0.1em;text-transform:uppercase;color:var(--ink-dim);display:flex;justify-content:space-between}
+  .ctl label .v{color:var(--accent-2)}
+  input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:5px;border-radius:5px;background:var(--line-strong);outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;
+    background:radial-gradient(circle at 35% 35%, #7fe0ff, var(--accent));cursor:pointer;border:2px solid #061019;box-shadow:0 0 10px rgba(0,191,255,0.6)}
+  input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--accent);cursor:pointer;border:2px solid #061019}
+  input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+
+  .seg{display:flex;gap:6px;flex-wrap:wrap}
+  .seg button{
+    font-family:var(--font-mono);font-size:11px;letter-spacing:0.06em;text-transform:uppercase;
+    padding:8px 11px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,0.02);color:var(--ink-dim);cursor:pointer;
+    transition:all .13s ease;
+  }
+  .seg button:hover{border-color:var(--accent);color:var(--ink)}
+  .seg button[aria-pressed=true]{background:rgba(0,191,255,0.16);border-color:var(--accent);color:var(--accent-2)}
+  .seg button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+  .readouts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .ro{background:rgba(255,255,255,0.025);border:1px solid var(--line);border-radius:9px;padding:9px 11px;display:flex;flex-direction:column;gap:3px}
+  .ro .k{font-family:var(--font-mono);font-size:10px;letter-spacing:0.1em;text-transform:uppercase;color:var(--ink-faint)}
+  .ro .val{font-family:var(--font-mono);font-size:19px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+  .ro .val small{font-size:11px;color:var(--ink-faint);font-weight:400}
+  .verdict{border-radius:10px;padding:11px 13px;font-size:14px;line-height:1.45;border:1px solid var(--line);background:rgba(255,255,255,0.02)}
+  .verdict b{font-family:var(--font-mono);font-size:11px;letter-spacing:0.1em;text-transform:uppercase;display:block;margin-bottom:3px}
+  .verdict.calm{border-color:rgba(74,144,255,0.5);background:var(--cold-soft)}
+  .verdict.calm b{color:var(--cold)}
+  .verdict.watch{border-color:rgba(255,176,32,0.5);background:rgba(255,176,32,0.08)}
+  .verdict.watch b{color:var(--amber)}
+  .verdict.hot{border-color:rgba(255,106,69,0.55);background:var(--warm-soft)}
+  .verdict.hot b{color:var(--warm)}
+
+  .legend{display:flex;flex-wrap:wrap;gap:12px;font-family:var(--font-mono);font-size:11px;color:var(--ink-dim);letter-spacing:0.04em}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .legend i{width:14px;height:3px;border-radius:2px;display:inline-block}
+
+  /* ---------- tie-in ---------- */
+  .tiein{max-width:var(--read);margin:14px 0 6px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel)}
+  .tiein-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+  .tiein-head .live{font-family:var(--font-mono);font-size:10.5px;letter-spacing:0.14em;text-transform:uppercase;color:var(--accent-ink);
+    background:var(--accent);padding:3px 8px;border-radius:5px;font-weight:700}
+  .tiein-head b{font-family:var(--font-display);font-weight:700;font-size:15px}
+  .tiein-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:1px;background:var(--line)}
+  .prod{background:var(--panel-solid);padding:14px 16px;display:flex;flex-direction:column;gap:5px}
+  .prod .pn{font-family:var(--font-mono);font-size:12.5px;color:var(--accent-2);letter-spacing:0.04em}
+  .prod .pd{font-size:13.5px;color:var(--ink-dim);line-height:1.45}
+
+  /* ---------- optional math deep-dive ---------- */
+  .mathbox{max-width:var(--read);margin:8px 0;border:1px solid var(--line-strong);border-radius:14px;
+    background:linear-gradient(180deg, rgba(0,191,255,0.055), rgba(14,33,51,0.35));overflow:hidden}
+  .mathbox>summary{list-style:none;cursor:pointer;padding:16px 20px;display:flex;align-items:center;gap:12px;
+    font-family:var(--font-display);font-weight:700;font-size:16px;color:var(--ink)}
+  .mathbox>summary::-webkit-details-marker{display:none}
+  .mathbox>summary .tagopt{font-family:var(--font-mono);font-size:10px;letter-spacing:0.12em;text-transform:uppercase;
+    color:var(--accent-2);border:1px solid rgba(0,191,255,0.4);border-radius:5px;padding:3px 8px;background:rgba(0,191,255,0.10)}
+  .mathbox>summary .chev{margin-left:auto;color:var(--accent);transition:transform .2s ease;font-family:var(--font-mono);font-size:13px}
+  .mathbox[open]>summary .chev{transform:rotate(90deg)}
+  .mathbox>summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .mathbox-body{padding:2px 20px 20px;display:flex;flex-direction:column;gap:16px}
+  .mathbox-body p{color:var(--ink-dim);font-size:15.5px}
+  .mathbox-body p b{color:var(--ink)}
+  .eqn{font-family:var(--font-mono);background:rgba(4,10,18,0.5);border:1px solid var(--line);border-radius:9px;
+    padding:13px 15px;color:var(--accent-2);font-size:15px;text-align:center;letter-spacing:0.01em}
+  .eqn sub{font-size:0.72em}
+  .eqn .note{display:block;color:var(--ink-faint);font-size:11px;margin-top:7px;letter-spacing:0.03em;font-style:normal}
+
+  /* ---------- footer ---------- */
+  footer{border-top:1px solid var(--line);padding:34px 0 46px;margin-top:30px}
+  footer .wrap{display:flex;flex-wrap:wrap;gap:16px 30px;align-items:center;justify-content:space-between}
+  footer p{font-family:var(--font-mono);font-size:12px;color:var(--ink-faint);letter-spacing:0.06em}
+  footer .disc{max-width:52ch;line-height:1.6}
+
+  @media (max-width:560px){
+    body{font-size:16px}
+    .readouts{grid-template-columns:1fr 1fr}
+  }
+  @media (prefers-reduced-motion: reduce){
+    *{animation-duration:0.001ms !important;scroll-behavior:auto}
+  }
+</style>
+
+<!-- ============ TOP BAR ============ -->
+<header class="topbar">
+  <button class="brand" id="homeBtn" aria-label="Weather School home">
+    <span class="mark" aria-hidden="true"></span>
+    <span style="display:flex;flex-direction:column;line-height:1.15;text-align:left">
+      <b>FrostByte</b><span>Weather School</span>
+    </span>
+  </button>
+  <div class="crumbs mono" id="crumbs">COURSE&nbsp;MAP</div>
+</header>
+
+<!-- ============ HUB VIEW ============ -->
+<div class="view active" id="view-hub">
+  <div class="hero">
+    <canvas id="heroCanvas" aria-hidden="true"></canvas>
+    <div class="hero-inner">
+      <p class="eyebrow">Meteorology, the Keesler way</p>
+      <h1>Learn to <em>read the sky</em>.</h1>
+      <p class="lede">A course built the way the Air Force teaches weather at Keesler AFB &#8212; one <b>building block</b> at a time, from the ground up. Every idea here is something you can <b>move, tune, and watch</b> react. <b>No calculus required.</b></p>
+      <div class="hero-cta">
+        <button class="btn primary" data-goto="stability">Enter the flagship lesson <span class="arw">&#8594;</span></button>
+        <button class="btn" data-scroll="map">Browse the course map</button>
+      </div>
+      <div class="stat-strip">
+        <span><b>09</b> MODULES</span>
+        <span><b>04</b> LESSONS READY</span>
+        <span>BUILDING-BLOCK ORDER</span>
+        <span>NO MATH PREREQ</span>
+      </div>
+    </div>
+  </div>
+
+  <section class="block" id="map">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="eyebrow">The syllabus</p>
+          <h2>The course map</h2>
+          <p>Each block assumes the one before it &#8212; the same building-block method the 335th Training Squadron uses. Start at the top, or jump to whatever's lit.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="mapGrid"></div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <p class="disc">Educational prototype for the FrostByte weather suite. Physics here is simplified for teaching &#8212; real forecasting uses the full soundings and models inside the app. Not for operational or flight-planning use.</p>
+      <p>FROSTBYTE &#183; WEATHER SCHOOL &#183; v0.1</p>
+    </div>
+  </footer>
+</div>
+
+<!-- ============ LESSON: STABILITY ============ -->
+<div class="view" id="view-stability">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 06</span><span class="eyebrow">Flagship lesson</span></div>
+      <h1>Stability &amp; the Skew-T</h1>
+      <p class="sub">Give the atmosphere a nudge. Does the air keep rising on its own &#8212; or sink back down? That single question decides whether you get a blue sky or a supercell. This is the heart of forecasting.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Take a small bubble of air &#8212; a <b>parcel</b> &#8212; and lift it a little. It cools as it rises. Now compare it to the air around it. If the parcel is <b>warmer</b> than its surroundings, it's less dense, so it keeps rising on its own: the atmosphere is <b>unstable</b>. If it's <b>cooler</b>, it sinks back: <b>stable</b>. That's the whole game.</p>
+
+      <div class="defn">
+        <span class="term">Lapse rate</span>
+        <p>How fast temperature drops with height. The <b>environment</b> has whatever lapse rate the weather gave it. A <b>dry</b> parcel always cools at <code>9.8 &#176;C/km</code>. Once it saturates and starts making cloud, latent heat slows its cooling to roughly <code>5&#8211;6 &#176;C/km</code> &#8212; the <b>moist</b> rate.</p>
+      </div>
+
+      <p>Compare those two and stability falls out for free: if the environment cools <b>faster</b> with height than the parcel does, the rising parcel stays warmer than its surroundings &#8212; and keeps going. If the environment cools <b>slower</b>, the parcel quickly finds itself colder and denser, and settles back down.</p>
+
+      <h2>Three heights that run the show</h2>
+      <ul>
+        <li><b>LCL &#8212; Lifting Condensation Level.</b> Where the rising parcel first saturates. This is your <b>cloud base</b>.</li>
+        <li><b>LFC &#8212; Level of Free Convection.</b> Where the parcel finally becomes warmer than the environment and takes off on its own. Below it, you have to <em>force</em> the lift.</li>
+        <li><b>EL &#8212; Equilibrium Level.</b> High up, where the parcel goes cold again and stops. This is roughly your <b>storm-top / anvil</b> height.</li>
+      </ul>
+
+      <div class="defn">
+        <span class="term">CAPE &amp; CIN &#8212; the fuel and the cap</span>
+        <p><b>CAPE</b> (Convective Available Potential Energy) is the warm area where the parcel is buoyant &#8212; the storm's <b>fuel</b>, in joules per kilogram. <b>CIN</b> (Convective Inhibition) is the cool area below the LFC the parcel must punch through first &#8212; the <b>cap</b>. High CAPE with a thin cap means storms. High CAPE under a strong cap means a calm morning&#8230; until something breaks the cap.</p>
+      </div>
+    </div>
+
+    <!-- PARCEL LAB -->
+    <div class="lab" id="lab-parcel">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Parcel Stability Explorer</span>
+        <span class="s">Instrument 06&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-parcel" aria-label="Temperature versus height diagram showing an air parcel lifted through the environment, with CAPE and CIN areas shaded."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Environment sounding</label>
+            <div class="seg" id="parcel-presets">
+              <button data-p="unstable" aria-pressed="true">Summer storm</button>
+              <button data-p="marginal" aria-pressed="false">Marginal</button>
+              <button data-p="capped" aria-pressed="false">Capped / calm</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Surface temperature <span class="v" id="lab-t-v">32&#176;C</span></label>
+            <input type="range" id="lab-t" min="14" max="40" step="1" value="32">
+          </div>
+          <div class="ctl">
+            <label>Surface dew point <span class="v" id="lab-td-v">23&#176;C</span></label>
+            <input type="range" id="lab-td" min="4" max="28" step="1" value="23">
+          </div>
+          <div class="seg"><button id="lab-release" style="width:100%;justify-content:center;padding:10px">&#9650; Release a parcel</button></div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Cloud base &#183; LCL</span><span class="val" id="ro-lcl">&#8212;</span></div>
+            <div class="ro"><span class="k">Free convection &#183; LFC</span><span class="val" id="ro-lfc">&#8212;</span></div>
+            <div class="ro"><span class="k">CAPE &#183; fuel</span><span class="val" id="ro-cape">&#8212;</span></div>
+            <div class="ro"><span class="k">CIN &#183; cap</span><span class="val" id="ro-cin">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="ro-verdict"><b>Verdict</b>Adjust the sliders to see how the sky responds.</div>
+          <div class="legend">
+            <span><i style="background:#e4eef8"></i>Environment</span>
+            <span><i style="background:var(--warm)"></i>Parcel</span>
+            <span><i style="background:var(--warm)"></i>CAPE</span>
+            <span><i style="background:var(--cold)"></i>CIN</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Try it: put the environment on <b>Capped / calm</b>, then drag the <b>surface temperature</b> up. Watch the cap (CIN) shrink and the fuel (CAPE) grow. That's an afternoon in slow motion &#8212; the sun heats the ground until a parcel can finally break through, and the sky goes from clear to towering in an hour.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Forecasters fear the <b>&#8220;loaded gun&#8221; sounding</b>: huge CAPE trapped under a strong cap. It sits quiet all morning &#8212; then when the cap finally breaks, all that stored fuel releases at once. Calm skies are not always good news; check the cap, not just the clouds.</p>
+    </div>
+
+    <div class="prose">
+      <h2>Why forecasters skew the axes</h2>
+      <p>Everything above is exactly what a <b>Skew-T Log-P diagram</b> shows &#8212; the working chart of the Air Force forecaster. It plots temperature against pressure (height), but the temperature lines are <em>tilted</em> to the right and the pressure spacing is stretched at the top. Why bother? Because the skew spreads the low levels apart where the action is, and it makes the buoyant CAPE area &#8212; the same warm sliver you just shaded &#8212; pop out as a fat lens between the environment and the parcel. Same physics, packed into a chart you can read at a glance.</p>
+    </div>
+
+    <details class="mathbox" id="capecalc">
+      <summary><span class="tagopt">Optional math</span> Going deeper: the calculus of CAPE <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p>Here's a secret: you've been doing calculus this whole lesson without touching a single equation. Two ideas, and you already own both of them.</p>
+        <p><b>A derivative is just a slope.</b> How fast the temperature line falls with height &#8212; how steeply it leans &#8212; is a derivative, written <span class="mono" style="color:var(--accent-2)">dT/dz</span>. You read one every time you eyeball a lapse rate. That's it. No limits, no rules to memorize.</p>
+        <p><b>An integral is just an area.</b> And CAPE <em>is</em> an integral &#8212; the area of that buoyant lens between the parcel and the environment:</p>
+        <div class="eqn">CAPE = &int; g &middot; (T<sub>parcel</sub> &minus; T<sub>env</sub>) / T<sub>env</sub> &middot; dz<span class="note">add up the buoyancy over every thin layer of height, from the LFC to the EL</span></div>
+        <p>That looks intimidating written down &#8212; so let's not write it, let's <b>build</b> it. The machine below slices the buoyancy into thin columns and adds them up. Sweep it upward and watch the running total go <b>negative through the cap</b> (that's CIN), then <b>pile up as CAPE</b>:</p>
+
+        <div class="lab" style="margin:0">
+          <div class="lab-head">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="t">The Integral Machine</span>
+            <span class="s">Instrument 06&#183;C</span>
+          </div>
+          <div class="lab-body" style="grid-template-columns:1fr">
+            <div class="lab-canvas-wrap" style="border-right:0;border-bottom:1px solid var(--line)">
+              <canvas class="lab-canvas" id="cv-integral" aria-label="A buoyancy-versus-height curve with Riemann rectangles summing to the CAPE area."></canvas>
+            </div>
+            <div class="lab-side">
+              <div class="ctl">
+                <label>Integrate up to <span class="v" id="ig-h-v">14.0 km</span></label>
+                <input type="range" id="ig-h" min="0" max="140" step="1" value="140">
+              </div>
+              <div class="ctl">
+                <label>Riemann slices <span class="v" id="ig-n-v">40</span></label>
+                <input type="range" id="ig-n" min="3" max="80" step="1" value="40">
+              </div>
+              <div class="readouts">
+                <div class="ro"><span class="k">Sum of slices</span><span class="val" id="ig-area">&#8212;</span></div>
+                <div class="ro"><span class="k">Exact area &int;</span><span class="val" id="ig-cape">&#8212;</span></div>
+              </div>
+              <div class="verdict" id="ig-verdict"><b>Ready</b>Slide "integrate up to" from the left and watch the area accumulate.</div>
+            </div>
+          </div>
+        </div>
+
+        <p><b>That's the whole trick.</b> You never solved the equation &#8212; you read an area, and the machine added up the slivers. Drag the slice count down and the rectangles turn crude and wrong; drag it up and they melt into the exact curve. That idea &#8212; <b>infinitely many, infinitely thin slices</b> &#8212; is all an integral really is.</p>
+        <p class="mono" style="font-size:12px;color:var(--ink-faint);letter-spacing:0.02em">A taste of an optional <b style="color:var(--accent-2)">Math Behind the Weather</b> track &#8212; calculus and statistics taught as intuition, with any equation-solving shown on screen, never assigned.</p>
+      </div>
+    </details>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Skew-T Sounding</span><span class="pd">Pull a real skew-T for any point and find the LCL, LFC, EL and CAPE you just learned &#8212; on live model data.</span></div>
+        <div class="prod"><span class="pn">CAPE suite (SB / ML / MU)</span><span class="pd">Map surface-based, mixed-layer, and most-unstable CAPE across a region to see where the fuel is stacked.</span></div>
+        <div class="prod"><span class="pn">Cross-section</span><span class="pd">Slice the atmosphere along a line to watch stability and moisture change through a front.</span></div>
+        <div class="prod"><span class="pn">Bulk shear</span><span class="pd">CAPE lights the fire; shear organizes it. Overlay both to tell a pulse storm from a supercell.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="moisture">Next block: Moisture &amp; the Dew Point &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: MOISTURE ============ -->
+<div class="view" id="view-moisture">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 03</span><span class="eyebrow">Building block</span></div>
+      <h1>Moisture &amp; the Dew Point</h1>
+      <p class="sub">Air is a sponge for water vapor &#8212; and warm air is a bigger sponge than cold air. Understand that one fact and fog, clouds, and dew all stop being mysterious.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The air around you holds an invisible amount of water vapor. Cool that air down and, at some point, it simply can't hold it all anymore &#8212; the vapor starts turning back into liquid. The temperature where that happens is the <b>dew point</b>.</p>
+
+      <div class="defn">
+        <span class="term">Dew point vs. relative humidity</span>
+        <p><b>Dew point</b> tells you <em>how much</em> moisture is actually in the air &#8212; an absolute number. <b>Relative humidity</b> tells you how <em>close to full</em> the air is right now, as a percentage. RH changes just by heating or cooling the same air; the dew point doesn't. That's why forecasters trust dew point.</p>
+      </div>
+
+      <p>The gap between temperature and dew point &#8212; the <b>dew point spread</b> &#8212; is your quick read on the air. A big spread means dry air far from saturation. A spread near zero means the air is nearly full, and the smallest cooling will start making cloud.</p>
+    </div>
+
+    <!-- MOISTURE LAB -->
+    <div class="lab" id="lab-moist">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Cool the Air</span>
+        <span class="s">Instrument 03&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-moist" aria-label="An air box that fills with cloud as the air is cooled toward its dew point."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Air temperature <span class="v" id="m-t-v">28&#176;C</span></label>
+            <input type="range" id="m-t" min="-6" max="38" step="0.5" value="28">
+          </div>
+          <div class="ctl">
+            <label>Dew point (moisture in the air) <span class="v" id="m-td-v">12&#176;C</span></label>
+            <input type="range" id="m-td" min="-10" max="34" step="0.5" value="12">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Relative humidity</span><span class="val" id="m-rh">&#8212;</span></div>
+            <div class="ro"><span class="k">Dew point spread</span><span class="val" id="m-spread">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="m-verdict"><b>State</b>&#8212;</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Lower the temperature toward the dew point and watch relative humidity climb to 100%. At saturation, the vapor has nowhere to go but back to liquid.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Now connect it back to the last block. When a parcel rises, it <b>cools</b> &#8212; exactly what you just did with the slider. It keeps cooling until it reaches its dew point, and that height is the <b>LCL</b>: the cloud base. Rising air and this air box are the same story told two ways.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>When the evening temperature and dew point <b>converge</b> &#8212; spread closing toward 2&#8211;3&#176;C on a clear, calm night &#8212; expect <b>fog or dew by dawn</b>. The ground radiates heat away, cools the air to its dew point, and the sky makes cloud at your feet.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface dew point</span><span class="pd">Map 2-metre dew point to find the moist air &#8212; the raw material for clouds and storms.</span></div>
+        <div class="prod"><span class="pn">Relative humidity suite</span><span class="pd">RH at 925 / 850 / 700 / 500 hPa shows which layers are saturated and where cloud decks will form.</span></div>
+        <div class="prod"><span class="pn">PWAT analysis</span><span class="pd">Precipitable water totals the moisture in the whole column &#8212; the deep-tropical-moisture flag for heavy rain.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="wind">Next block: Wind &amp; the Forces &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: WIND ============ -->
+<div class="view" id="view-wind">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 05</span><span class="eyebrow">Building block</span></div>
+      <h1>Wind &amp; the Forces</h1>
+      <p class="sub">Air should just flow straight from high pressure to low. It never does. Two forces bend it into the swirling highs and lows you see on every weather map.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Start simple: a pressure difference pushes air from high toward low. That push is the <b>pressure-gradient force</b> &#8212; steeper pressure change means stronger wind. If that were the whole story, wind would blow straight across the isobars and highs and lows would fill in within hours.</p>
+
+      <div class="defn">
+        <span class="term">The Coriolis effect</span>
+        <p>The Earth spins, and anything moving across it gets <b>deflected</b> &#8212; to the <b>right</b> in the Northern Hemisphere, to the <b>left</b> in the Southern. It isn't a real push; it's what a straight path looks like from a rotating planet. Spin the demo below and watch a straight shot curve away.</p>
+      </div>
+    </div>
+
+    <!-- CORIOLIS LAB -->
+    <div class="lab" id="lab-cor">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Rotating Planet</span>
+        <span class="s">Instrument 05&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-cor" aria-label="A rotating disk representing the Earth, showing how a straight-line path appears to curve."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Point of view</label>
+            <div class="seg" id="cor-frame">
+              <button data-f="ground" aria-pressed="true">On the ground</button>
+              <button data-f="space" aria-pressed="false">From space</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Hemisphere</label>
+            <div class="seg" id="cor-hemi">
+              <button data-h="N" aria-pressed="true">Northern</button>
+              <button data-h="S" aria-pressed="false">Southern</button>
+            </div>
+          </div>
+          <div class="seg"><button id="cor-launch" style="width:100%;justify-content:center;padding:10px">&#8594; Launch a parcel</button></div>
+          <div class="verdict" id="cor-verdict"><b>What you're seeing</b>From the ground, a parcel fired in a straight line curves to the right. That deflection is the Coriolis effect.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">&#8220;From space&#8221; shows the truth: the parcel goes perfectly straight &#8212; it's the planet turning underneath it that makes the path look curved to us.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>Balance: why wind runs <em>along</em> the isobars</h2>
+      <p>Here's the payoff. The pressure force pushes the air toward low pressure. As soon as the air moves, Coriolis bends it sideways. They keep tugging until they exactly balance &#8212; and when they do, the wind is left blowing <b>parallel to the isobars</b>, not across them. That balanced flow is the <b>geostrophic wind</b>, and it's why lows and highs are swirls that last for days instead of puddles that drain in minutes.</p>
+    </div>
+
+    <!-- GEOSTROPHIC LAB -->
+    <div class="lab" id="lab-geo">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Geostrophic Balance</span>
+        <span class="s">Instrument 05&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-geo" aria-label="Isobars with a wind vector running parallel to them, balanced between pressure-gradient force and Coriolis."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Pressure gradient <span class="v" id="g-grad-v">Moderate</span></label>
+            <input type="range" id="g-grad" min="1" max="10" step="1" value="5">
+          </div>
+          <div class="ctl">
+            <label>Hemisphere</label>
+            <div class="seg" id="geo-hemi">
+              <button data-h="N" aria-pressed="true">Northern</button>
+              <button data-h="S" aria-pressed="false">Southern</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Wind speed</span><span class="val" id="g-spd">&#8212;</span></div>
+            <div class="ro"><span class="k">Flow</span><span class="val" id="g-flow" style="font-size:14px">along isobars</span></div>
+          </div>
+          <div class="legend">
+            <span><i style="background:var(--warm)"></i>Pressure force</span>
+            <span><i style="background:var(--accent)"></i>Coriolis</span>
+            <span><i style="background:var(--green)"></i>Wind</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p><b>Buys Ballot's law:</b> in the Northern Hemisphere, stand with your back to the wind and <b>low pressure is on your left</b>. It's the geostrophic balance turned into a rule you can use standing in a field with no instruments &#8212; a forecaster's oldest trick.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface &amp; upper-air maps</span><span class="pd">Watch the wind barbs run parallel to the isobars and height contours &#8212; geostrophic balance, drawn on the real atmosphere.</span></div>
+        <div class="prod"><span class="pn">Shear streamlines</span><span class="pd">Trace how wind direction and speed change with height &#8212; the organizing force behind severe storms.</span></div>
+        <div class="prod"><span class="pn">Cross-section winds</span><span class="pd">See the jet cores and low-level flow in a vertical slice through the atmosphere.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Back to the course map</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: HEAT ============ -->
+<div class="view" id="view-heat">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 02</span><span class="eyebrow">Building block</span></div>
+      <h1>Heat &amp; Temperature</h1>
+      <p class="sub">The sun runs the whole machine &#8212; but almost none of its energy heats the air directly. Follow the energy from the sun, to the ground, to the air, and the daily rhythm of temperature stops being a mystery.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Two words people mix up. <b>Temperature</b> is how fast the air molecules are jiggling &#8212; the <em>intensity</em> of heat. <b>Heat</b> is energy actually on the move from something warmer to something cooler. The sun delivers heat; the thermometer reads temperature.</p>
+
+      <div class="defn">
+        <span class="term">The air is heated from below</span>
+        <p>Sunlight passes almost straight through clear air without warming it much. It heats the <b>ground</b>, and the ground heats the air touching it. That's why the warmest air sits near the surface, why mountaintops are cold, and why a forecast always starts with what the surface is doing.</p>
+      </div>
+
+      <h2>Four ways heat moves</h2>
+      <p>Every temperature change you will ever forecast comes down to four transfer modes. Flip through them and watch each one work:</p>
+    </div>
+
+    <!-- FOUR MODES LAB -->
+    <div class="lab" id="lab-modes">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Four Ways Heat Moves</span>
+        <span class="s">Instrument 02&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-modes" aria-label="An animated scene showing radiation, conduction, convection, and advection."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Transfer mode</label>
+            <div class="seg" id="modes-seg" style="flex-direction:column">
+              <button data-m="radiation" aria-pressed="true" style="width:100%;justify-content:flex-start">Radiation</button>
+              <button data-m="conduction" aria-pressed="false" style="width:100%;justify-content:flex-start">Conduction</button>
+              <button data-m="convection" aria-pressed="false" style="width:100%;justify-content:flex-start">Convection</button>
+              <button data-m="advection" aria-pressed="false" style="width:100%;justify-content:flex-start">Advection</button>
+            </div>
+          </div>
+          <div class="verdict" id="modes-verdict"><b>Radiation</b>Energy from the sun crosses empty space as radiation and is soaked up by the ground. It's the only mode that needs no material to travel through.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The daily rhythm &#8212; and why the hottest hour isn't noon</h2>
+      <p>The sun rides highest at noon, but the hottest part of the day is usually mid-afternoon. Why the lag? Because temperature keeps <b>rising for as long as more energy is arriving than leaving</b> &#8212; and that stays true for hours after peak sun. The ground only starts to cool once outgoing heat finally wins. Scrub through a day and watch the temperature peak drift past solar noon.</p>
+    </div>
+
+    <!-- RADIATION BALANCE LAB -->
+    <div class="lab" id="lab-rad">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">A Day of Sun &amp; Shadow</span>
+        <span class="s">Instrument 02&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rad" aria-label="Incoming solar energy and resulting air temperature across a 24-hour day."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Surface</label>
+            <div class="seg" id="rad-surf">
+              <button data-s="grass" aria-pressed="true">Grassland</button>
+              <button data-s="desert" aria-pressed="false">Desert</button>
+              <button data-s="ocean" aria-pressed="false">Ocean</button>
+              <button data-s="snow" aria-pressed="false">Snow</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Sky</label>
+            <div class="seg" id="rad-sky">
+              <button data-k="clear" aria-pressed="true">Clear</button>
+              <button data-k="cloud" aria-pressed="false">Overcast</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Air</label>
+            <div class="seg" id="rad-hum">
+              <button data-h="dry" aria-pressed="true">Dry</button>
+              <button data-h="humid" aria-pressed="false">Humid</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Time of day <span class="v" id="rad-time-v">3:00 PM</span></label>
+            <input type="range" id="rad-time" min="0" max="1430" step="10" value="900">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Daytime high</span><span class="val" id="rad-hi">&#8212;</span></div>
+            <div class="ro"><span class="k">Overnight low</span><span class="val" id="rad-lo">&#8212;</span></div>
+            <div class="ro"><span class="k">Diurnal range</span><span class="val" id="rad-range">&#8212;</span></div>
+            <div class="ro"><span class="k">At this hour</span><span class="val" id="rad-now">&#8212;</span></div>
+          </div>
+          <div class="legend">
+            <span><i style="background:#ffcf5a"></i>Incoming sun</span>
+            <span><i style="background:var(--warm)"></i>Air temperature</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Change the surface and the sky and the whole rhythm changes. A <b>desert</b> bakes by day and freezes by night &#8212; dry air and bare ground store almost no heat. The <b>ocean</b> barely budges. A <b>cloudy night</b> stays mild because the clouds act like a blanket, throwing the ground's escaping heat back down. That blanket is the <b>greenhouse effect</b>, at work every single night.</p>
+
+      <div class="defn">
+        <span class="term">Temperature advection &#8212; heat on the move</span>
+        <p>The fourth mode, <b>advection</b>, is the wind simply importing warm or cold air from somewhere else. A south wind in winter can warm you 15&#176;C in an afternoon with no help from the sun at all. When you learn to read a map from the top down (a later block), spotting warm and cold advection is one of the very first moves.</p>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The coldest moment of the day is almost always <b>just after sunrise</b>, not midnight. The ground radiates heat away all night long and keeps losing it until the sun finally clears the horizon and tips the balance back. That's why <b>frost forms at dawn</b> even when midnight felt milder.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">2-metre temperature</span><span class="pd">The surface temperature analysis &#8212; the ground-level result of exactly the radiation balance you just explored.</span></div>
+        <div class="prod"><span class="pn">Temperature anomaly maps</span><span class="pd">How today departs from the climate normal &#8212; warm and cold air masses lit up against the average.</span></div>
+        <div class="prod"><span class="pn">850 hPa temps &amp; thickness</span><span class="pd">Track warm and cold advection aloft &#8212; the heat the wind is moving in to shape tomorrow.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="moisture">Next block: Moisture &amp; the Dew Point &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var REDUCED = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ---------------- module data ---------------- */
+  var MODULES = [
+    {n:"01", id:null, title:"The Atmosphere", obj:"What air is made of, and how it stacks into layers from the surface to space.", tags:["Layers","Troposphere","Standard atmosphere"], ready:false},
+    {n:"02", id:"heat", title:"Heat &amp; Temperature", obj:"The four ways the sun's energy moves through the air: radiation, conduction, convection, advection.", tags:["Radiation","Convection","Advection"], ready:true},
+    {n:"03", id:"moisture", title:"Moisture &amp; the Dew Point", obj:"Humidity, dew point, saturation, and the latent heat that powers weather.", tags:["Dew point","Humidity","Latent heat"], ready:true},
+    {n:"04", id:null, title:"Atmospheric Pressure", obj:"Station pressure, altimetry, and the isobars that map the highs and lows.", tags:["Isobars","Altimetry"], ready:false},
+    {n:"05", id:"wind", title:"Wind &amp; the Forces", obj:"Pressure-gradient force, the Coriolis effect, and the geostrophic balance behind every map.", tags:["Coriolis","Geostrophic","PGF"], ready:true},
+    {n:"06", id:"stability", title:"Stability &amp; the Skew-T", obj:"Parcel theory, lapse rates, CAPE &amp; CIN \u2014 and the forecaster's chart that ties them together.", tags:["CAPE","Lapse rate","Skew-T"], ready:true, flag:true},
+    {n:"07", id:null, title:"Clouds &amp; Precipitation", obj:"How cloud droplets grow, and the two paths water takes to reach the ground.", tags:["Cloud types","Precip"], ready:false},
+    {n:"08", id:null, title:"Air Masses &amp; Fronts", obj:"Source regions, cold and warm fronts, and how to draw a frontal analysis.", tags:["Fronts","Air masses"], ready:false},
+    {n:"09", id:null, title:"Severe Weather &amp; Storm Systems", obj:"Cyclones, thunderstorms, and how the earlier blocks combine into big weather.", tags:["Cyclones","Thunderstorms"], ready:false}
+  ];
+
+  var grid = document.getElementById("mapGrid");
+  MODULES.forEach(function(m){
+    var el = document.createElement(m.ready ? "button" : "div");
+    el.className = "mod " + (m.ready ? "ready" : "soon");
+    if(m.ready){ el.setAttribute("data-goto", m.id); }
+    var tags = m.tags.map(function(t){return '<span class="tag">'+t+'</span>';}).join("");
+    el.innerHTML =
+      '<span class="num">MODULE '+m.n+(m.flag?' \u00b7 FLAGSHIP':'')+'</span>'+
+      '<h3>'+m.title+'</h3>'+
+      '<p class="obj">'+m.obj+'</p>'+
+      '<div class="tags">'+tags+'</div>'+
+      '<div class="foot">'+
+        (m.ready ? '<span class="enter">Enter lesson \u2192</span><span class="pill ready">Ready</span>'
+                 : '<span class="mono" style="font-size:11px;color:var(--ink-faint);letter-spacing:0.08em">IN THE SYLLABUS</span><span class="pill soon">Next up</span>')+
+      '</div>';
+    grid.appendChild(el);
+  });
+
+  /* ---------------- router ---------------- */
+  var CRUMB = {hub:"COURSE MAP", heat:"MOD 02 \u00b7 HEAT", stability:"MOD 06 \u00b7 STABILITY", moisture:"MOD 03 \u00b7 MOISTURE", wind:"MOD 05 \u00b7 WIND"};
+  var shownOnce = {};
+  function showView(name){
+    var target = (name==="hub") ? "view-hub" : "view-"+name;
+    var views = document.querySelectorAll(".view");
+    for(var i=0;i<views.length;i++){ views[i].classList.toggle("active", views[i].id===target); }
+    document.getElementById("crumbs").innerHTML = (name==="hub")
+      ? "COURSE&nbsp;MAP"
+      : 'COURSE&nbsp;MAP&nbsp;&nbsp;\u203a&nbsp;&nbsp;<span class="cur">'+CRUMB[name]+'</span>';
+    window.scrollTo({top:0, behavior: REDUCED ? "auto" : "smooth"});
+    if(LABS[name]){
+      // let layout settle before measuring canvases
+      requestAnimationFrame(function(){ requestAnimationFrame(function(){
+        LABS[name]();
+        shownOnce[name]=true;
+      });});
+    }
+  }
+
+  document.addEventListener("click", function(e){
+    var g = e.target.closest("[data-goto]"); if(g){ showView(g.getAttribute("data-goto")); return; }
+    if(e.target.closest("[data-back]")){ showView("hub"); return; }
+    if(e.target.closest("#homeBtn")){ showView("hub"); return; }
+    var s = e.target.closest("[data-scroll]");
+    if(s){ var t=document.getElementById(s.getAttribute("data-scroll")); if(t) t.scrollIntoView({behavior:REDUCED?"auto":"smooth"}); }
+  });
+
+  /* ---------------- canvas helper ---------------- */
+  function fit(cv, ratio){
+    var w = cv.clientWidth || (cv.parentElement && cv.parentElement.clientWidth) || 520;
+    var h = Math.max(180, Math.round(w*ratio));
+    var dpr = Math.min(window.devicePixelRatio||1, 2);
+    cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr);
+    cv.style.height = h+"px";
+    var ctx = cv.getContext("2d");
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    return {ctx:ctx, w:w, h:h};
+  }
+  function lerp(a,b,t){return a+(b-a)*t;}
+  function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+
+  /* =====================================================================
+     LAB 1 \u2014 PARCEL STABILITY EXPLORER
+     ===================================================================== */
+  var Parcel = (function(){
+    var cv = document.getElementById("cv-parcel");
+    var DRY=9.8, MOIST=5.5, DEWLAPSE=1.8, ZTOP=14; // km
+    // environment profiles: nodes [heightKm, tempC]
+    var ENVS = {
+      unstable: [[0,34],[1,26],[2,18],[3,10.5],[4,3.5],[6,-11],[8,-27],[10,-43],[11,-53],[14,-56]],
+      marginal: [[0,28],[1,22],[3,10],[5,-2],[7,-16],[9,-30],[11,-46],[14,-54]],
+      capped:   [[0,20],[0.6,25],[1.5,19],[3,9],[5,-3],[7,-17],[9,-31],[11,-45],[14,-53]]
+    };
+    var state = {preset:"unstable", T:32, Td:23};
+    var envNodes = ENVS.unstable;
+
+    function envT(z){
+      var n=envNodes;
+      if(z<=n[0][0]) return n[0][1];
+      for(var i=1;i<n.length;i++){
+        if(z<=n[i][0]){ var t=(z-n[i-1][0])/(n[i][0]-n[i-1][0]); return lerp(n[i-1][1],n[i][1],t); }
+      }
+      return n[n.length-1][1];
+    }
+    // parcel temperature at height z given surface T, Td
+    function parcelT(z, T, Td){
+      var lcl = (T-Td)/(DRY-DEWLAPSE); // km where dry temp meets dewpoint
+      if(lcl<0) lcl=0;
+      if(z<=lcl) return T - DRY*z;
+      var Tlcl = T - DRY*lcl;
+      return Tlcl - MOIST*(z-lcl);
+    }
+    function lclHeight(T,Td){ var l=(T-Td)/(DRY-DEWLAPSE); return l<0?0:l; }
+
+    function analyze(){
+      var T=state.T, Td=Math.min(state.Td, state.T-0.5);
+      var lcl=lclHeight(T,Td);
+      var dz=0.02, g=9.81;
+      var lfc=null, el=null, cape=0, cin=0;
+      var prevBuoyPos=false;
+      for(var z=0.0001; z<=ZTOP; z+=dz){
+        var tp=parcelT(z,T,Td), te=envT(z);
+        var buoy = tp - te;
+        if(z>=lcl){
+          if(lfc===null && buoy>0){ lfc=z; }
+          if(lfc!==null && el===null && z>lfc && buoy<0){ el=z; }
+        }
+        var teK = te+273.15;
+        var b = g*(buoy)/teK*dz*1000; // J/kg increment
+        if(lfc!==null && (el===null || z<el) && buoy>0) cape += b;
+        if(buoy<0 && (lfc===null || z<lfc) && z>0.05) cin += -b;
+      }
+      if(lfc!==null && el===null) el=ZTOP; // storm top above chart
+      return {T:T,Td:Td,lcl:lcl,lfc:lfc,el:el,cape:cape,cin:cin};
+    }
+
+    function draw(){
+      var f=fit(cv,0.82), ctx=f.ctx, W=f.w, H=f.h;
+      var ml=44, mr=14, mt=14, mb=30;
+      var pw=W-ml-mr, ph=H-mt-mb;
+      var Tmin=-32, Tmax=40;
+      function X(t){ return ml + (t-Tmin)/(Tmax-Tmin)*pw; }
+      function Y(z){ return mt + (1 - z/ZTOP)*ph; }
+
+      ctx.clearRect(0,0,W,H);
+      // grid
+      ctx.lineWidth=1; ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.strokeStyle="rgba(150,190,225,0.09)";
+      for(var t=-30;t<=40;t+=10){ ctx.beginPath(); ctx.moveTo(X(t),mt); ctx.lineTo(X(t),mt+ph); ctx.stroke(); }
+      ctx.fillStyle="#00bfff"; ctx.textAlign="center";
+      for(var t2=-30;t2<=40;t2+=10){ ctx.fillText(t2+"\u00b0", X(t2), mt+ph+15); }
+      ctx.textAlign="right";
+      for(var z=0;z<=ZTOP;z+=2){ ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.beginPath(); ctx.moveTo(ml,Y(z)); ctx.lineTo(ml+pw,Y(z)); ctx.stroke();
+        ctx.fillStyle="#00bfff"; ctx.fillText(z+(z===0?" km":""), ml-6, Y(z)); }
+
+      var a=analyze();
+      var dz=0.03;
+      // shade CAPE / CIN between parcel & env
+      for(var zz=0.05; zz<=ZTOP; zz+=dz){
+        var tp=parcelT(zz,a.T,a.Td), te=envT(zz);
+        var x1=X(te), x2=X(tp), y1=Y(zz), y2=Y(zz+dz);
+        if(tp>te && a.lfc!==null && zz>=a.lfc){ ctx.fillStyle="rgba(255,106,69,0.20)"; }
+        else if(tp<te && (a.lfc===null || zz<a.lfc)){ ctx.fillStyle="rgba(74,144,255,0.20)"; }
+        else { continue; }
+        ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y1); ctx.lineTo(x2,y2); ctx.lineTo(x1,y2); ctx.closePath(); ctx.fill();
+      }
+
+      // environment line
+      ctx.lineWidth=2.4; ctx.strokeStyle="#e4eef8"; ctx.beginPath();
+      for(var i=0;i<=140;i++){ var z=i/140*ZTOP; var x=X(envT(z)), y=Y(z); i===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }
+      ctx.stroke();
+
+      // parcel dewpoint path (surface -> LCL), green
+      ctx.lineWidth=1.6; ctx.strokeStyle="#34d399"; ctx.setLineDash([4,3]); ctx.beginPath();
+      var lclT=a.T-DRY*a.lcl;
+      for(var j=0;j<=40;j++){ var zz2=j/40*a.lcl; var tdp=a.Td-DEWLAPSE*zz2; var x=X(tdp),y=Y(zz2); j===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }
+      ctx.stroke(); ctx.setLineDash([]);
+
+      // parcel temp path, warm
+      ctx.lineWidth=2.4; ctx.strokeStyle="#ff6a45"; ctx.beginPath();
+      for(var k=0;k<=140;k++){ var z=k/140*ZTOP; var x=X(parcelT(z,a.T,a.Td)), y=Y(z); k===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }
+      ctx.stroke();
+
+      // level markers
+      function marker(z,label,color){
+        if(z===null||z>ZTOP+0.01) return;
+        var y=Y(z);
+        ctx.strokeStyle=color; ctx.setLineDash([2,3]); ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(ml,y); ctx.lineTo(ml+pw,y); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle=color; ctx.textAlign="left"; ctx.font="bold 10px ui-monospace, monospace";
+        ctx.fillText(label, ml+6, y-7);
+      }
+      marker(a.lcl,"LCL","#34d399");
+      if(a.lfc!==null) marker(a.lfc,"LFC","#ff6a45");
+      if(a.lfc!==null && a.el<ZTOP) marker(a.el,"EL","#ffb020");
+
+      // moving parcel dot (release animation)
+      if(anim.active){
+        var zc=anim.z, tp=parcelT(zc,a.T,a.Td), te=envT(zc);
+        ctx.beginPath(); ctx.arc(X(tp),Y(zc),6,0,7);
+        ctx.fillStyle = tp>=te ? "#ff6a45":"#4a90ff";
+        ctx.shadowColor=ctx.fillStyle; ctx.shadowBlur=14; ctx.fill(); ctx.shadowBlur=0;
+        ctx.strokeStyle="#fff"; ctx.lineWidth=1.5; ctx.stroke();
+      }
+
+      updateReadouts(a);
+    }
+
+    function capeWord(c){
+      if(c<150) return ["None","calm"];
+      if(c<1000) return ["Weak","watch"];
+      if(c<2500) return ["Moderate","hot"];
+      if(c<4000) return ["Strong","hot"];
+      return ["Extreme","hot"];
+    }
+    function updateReadouts(a){
+      document.getElementById("ro-lcl").innerHTML = a.lcl>0 ? (a.lcl.toFixed(1)+' <small>km</small>') : "surface";
+      document.getElementById("ro-lfc").innerHTML = a.lfc!==null ? (a.lfc.toFixed(1)+' <small>km</small>') : "\u2014";
+      document.getElementById("ro-cape").innerHTML = Math.round(a.cape)+' <small>J/kg</small>';
+      document.getElementById("ro-cin").innerHTML = Math.round(a.cin)+' <small>J/kg</small>';
+      var cw=capeWord(a.cape);
+      var v=document.getElementById("ro-verdict");
+      var msg;
+      if(a.lfc===null || a.cape<150){
+        msg = a.cin>60 ? "Strong cap, no fuel reaching its free-convection level. Skies stay quiet \u2014 a classic capped, stable sounding."
+                       : "The parcel never becomes buoyant. Stable air: any lift just sinks back. Fair weather.";
+      } else if(a.cin>150){
+        msg = "Loaded gun: real fuel ("+Math.round(a.cape)+" J/kg) but a stout cap of "+Math.round(a.cin)+" J/kg holds it down. Quiet now \u2014 explosive if the cap breaks.";
+      } else {
+        msg = cw[0]+" instability with a thin cap. Parcels reach free convection easily \u2014 expect building storms.";
+      }
+      v.className="verdict "+cw[1];
+      v.innerHTML="<b>Verdict \u00b7 "+cw[0]+" ("+Math.round(a.cape)+" J/kg)</b>"+msg;
+    }
+
+    // release animation
+    var anim={active:false, z:0, raf:0};
+    function release(){
+      if(REDUCED){ return; }
+      cancelAnimationFrame(anim.raf);
+      anim.active=true; anim.z=0;
+      var a=analyze();
+      var top = (a.lfc!==null? Math.min(a.el,ZTOP): a.lcl+1.5);
+      var v=0.4;
+      function step(){
+        var tp=parcelT(anim.z,a.T,a.Td), te=envT(anim.z);
+        var buoy=tp-te;
+        // simple kinematics: accelerate where buoyant, drag where not
+        v += (buoy>0? 0.020 : -0.010);
+        if(v<0.05) v=0.05;
+        anim.z += v*0.16;
+        if(anim.z>=top || anim.z>=ZTOP){ anim.z=Math.min(top,ZTOP); anim.active=false; draw(); return; }
+        draw();
+        anim.raf=requestAnimationFrame(step);
+      }
+      anim.raf=requestAnimationFrame(step);
+    }
+
+    function bind(){
+      document.getElementById("parcel-presets").addEventListener("click",function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        var btns=this.querySelectorAll("button");
+        for(var i=0;i<btns.length;i++) btns[i].setAttribute("aria-pressed", btns[i]===b?"true":"false");
+        state.preset=b.getAttribute("data-p"); envNodes=ENVS[state.preset];
+        // sensible default surface for each
+        if(state.preset==="unstable"){ setSliders(32,23); }
+        else if(state.preset==="marginal"){ setSliders(27,18); }
+        else { setSliders(20,14); }
+        draw();
+      });
+      var st=document.getElementById("lab-t"), sd=document.getElementById("lab-td");
+      st.addEventListener("input",function(){ state.T=+this.value; if(state.Td>state.T-1){state.Td=state.T-1; sd.value=state.Td;} sync(); draw(); });
+      sd.addEventListener("input",function(){ state.Td=Math.min(+this.value, state.T-1); this.value=state.Td; sync(); draw(); });
+      document.getElementById("lab-release").addEventListener("click",release);
+    }
+    function setSliders(T,Td){ state.T=T; state.Td=Td;
+      document.getElementById("lab-t").value=T; document.getElementById("lab-td").value=Td; sync(); }
+    function sync(){ document.getElementById("lab-t-v").textContent=state.T+"\u00b0C"; document.getElementById("lab-td-v").textContent=state.Td+"\u00b0C"; }
+
+    var bound=false;
+    return function(){ if(!bound){ bind(); bound=true; } sync(); draw(); };
+  })();
+
+  /* =====================================================================
+     LAB 2 \u2014 COOL THE AIR (moisture)
+     ===================================================================== */
+  var Moist = (function(){
+    var cv=document.getElementById("cv-moist");
+    var st={T:28, Td:12};
+    function es(t){ return 6.112*Math.exp(17.62*t/(243.12+t)); }
+    function rh(){ return clamp(100*es(Math.min(st.Td,st.T))/es(st.T),0,100); }
+
+    function draw(){
+      var f=fit(cv,0.72), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var R=rh(), spread=st.T-st.Td;
+      // air box
+      var bx=W*0.16, by=H*0.12, bw=W*0.5, bh=H*0.76;
+      // sky gradient inside box based on RH
+      var g=ctx.createLinearGradient(0,by,0,by+bh);
+      var fog=clamp((R-55)/45,0,1);
+      g.addColorStop(0, "rgba("+Math.round(lerp(10,150,fog))+","+Math.round(lerp(25,175,fog))+","+Math.round(lerp(40,200,fog))+",1)");
+      g.addColorStop(1, "rgba("+Math.round(lerp(8,120,fog))+","+Math.round(lerp(20,150,fog))+","+Math.round(lerp(35,180,fog))+",1)");
+      ctx.fillStyle=g; ctx.fillRect(bx,by,bw,bh);
+
+      // droplets when near/at saturation
+      var drops = R>=99.5 ? 46 : Math.round(clamp((R-70)/30,0,1)*30);
+      for(var i=0;i<drops;i++){
+        var seed=(i*97.13)%1, seed2=(i*57.31)%1;
+        var x=bx+8+seed*(bw-16), y=by+8+((seed2* (R>=99.5?1:0.6))+ (R>=99.5?0:0.1))*(bh-16);
+        ctx.beginPath(); ctx.arc(x,y, R>=99.5?2.4:1.7, 0,7);
+        ctx.fillStyle= R>=99.5? "rgba(230,245,255,0.95)":"rgba(210,235,255,0.6)"; ctx.fill();
+      }
+      // condensation banner
+      if(R>=99.5){
+        ctx.fillStyle="rgba(230,245,255,0.16)"; ctx.fillRect(bx,by,bw,bh*0.5);
+        ctx.fillStyle="#e6f5ff"; ctx.font="bold 13px ui-monospace, monospace"; ctx.textAlign="center";
+        ctx.fillText("SATURATED \u2014 condensation", bx+bw/2, by+18);
+      }
+      ctx.strokeStyle="rgba(150,190,225,0.5)"; ctx.lineWidth=1.5; ctx.strokeRect(bx,by,bw,bh);
+      ctx.fillStyle="#9db3c9"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="left";
+      ctx.fillText("AIR SAMPLE", bx+6, by+bh-8);
+
+      // thermometer
+      var tx=W*0.78, tTop=by+6, tBot=by+bh-6, tH=tBot-tTop;
+      ctx.strokeStyle="rgba(150,190,225,0.4)"; ctx.lineWidth=8; ctx.lineCap="round";
+      ctx.beginPath(); ctx.moveTo(tx,tBot); ctx.lineTo(tx,tTop); ctx.stroke();
+      function tempY(t){ return tBot - (t+10)/48*tH; } // -10..38
+      // fill to T
+      ctx.strokeStyle="#ff6a45"; ctx.lineWidth=8; ctx.beginPath(); ctx.moveTo(tx,tBot); ctx.lineTo(tx,tempY(st.T)); ctx.stroke();
+      // dew point tick
+      ctx.strokeStyle="#34d399"; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(tx-11,tempY(st.Td)); ctx.lineTo(tx+11,tempY(st.Td)); ctx.stroke();
+      ctx.fillStyle="#34d399"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="left";
+      ctx.fillText("dew "+st.Td.toFixed(0)+"\u00b0", tx+14, tempY(st.Td));
+      ctx.fillStyle="#ff6a45"; ctx.fillText(st.T.toFixed(0)+"\u00b0", tx+14, tempY(st.T));
+
+      // update readouts
+      document.getElementById("m-rh").innerHTML=Math.round(R)+' <small>%</small>';
+      document.getElementById("m-spread").innerHTML=spread.toFixed(1)+' <small>\u00b0C</small>';
+      var v=document.getElementById("m-verdict");
+      if(R>=99.5){ v.className="verdict hot"; v.innerHTML="<b>State \u00b7 Saturated</b>Temperature has reached the dew point. Vapor is condensing into cloud, fog, or dew."; }
+      else if(R>=88){ v.className="verdict watch"; v.innerHTML="<b>State \u00b7 Nearly saturated</b>Just a touch more cooling and cloud forms. Fog risk if the air keeps cooling."; }
+      else { v.className="verdict calm"; v.innerHTML="<b>State \u00b7 Unsaturated</b>The air holds its moisture comfortably. "+spread.toFixed(0)+"\u00b0C of cooling still needed to saturate."; }
+    }
+    function sync(){ document.getElementById("m-t-v").textContent=st.T.toFixed(0)+"\u00b0C"; document.getElementById("m-td-v").textContent=st.Td.toFixed(0)+"\u00b0C"; }
+    var bound=false;
+    function bind(){
+      var t=document.getElementById("m-t"), d=document.getElementById("m-td");
+      t.addEventListener("input",function(){ st.T=+this.value; if(st.Td>st.T){st.Td=st.T; d.value=st.Td;} sync(); draw(); });
+      d.addEventListener("input",function(){ st.Td=Math.min(+this.value, st.T); this.value=st.Td; sync(); draw(); });
+    }
+    return function(){ if(!bound){bind();bound=true;} sync(); draw(); };
+  })();
+
+  /* =====================================================================
+     LAB 3 \u2014 CORIOLIS (rotating planet)
+     ===================================================================== */
+  var Cor = (function(){
+    var cv=document.getElementById("cv-cor");
+    var st={frame:"ground", hemi:"N"};
+    var raf=0, spin=0, launch=null;
+    function draw(){
+      var f=fit(cv,0.86), ctx=f.ctx, W=f.w, H=f.h;
+      var cx=W/2, cy=H/2, R=Math.min(W,H)*0.42;
+      ctx.clearRect(0,0,W,H);
+      var dir = st.hemi==="N" ? 1 : -1; // N: CCW from above -> deflect right
+      // rotation of the disk relative to screen
+      var diskAngle = (st.frame==="space") ? spin : 0;
+      // draw disk grid
+      ctx.save(); ctx.translate(cx,cy); ctx.rotate(diskAngle*dir);
+      ctx.strokeStyle="rgba(0,191,255,0.18)"; ctx.lineWidth=1;
+      for(var r=R*0.25;r<=R;r+=R*0.25){ ctx.beginPath(); ctx.arc(0,0,r,0,7); ctx.stroke(); }
+      for(var a=0;a<12;a++){ ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(Math.cos(a/12*7)*R, Math.sin(a/12*7)*R); ctx.stroke(); }
+      // a landmark so rotation is visible
+      ctx.fillStyle="rgba(52,211,153,0.7)"; ctx.beginPath(); ctx.arc(R*0.8,0,5,0,7); ctx.fill();
+      ctx.restore();
+
+      // pole
+      ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(cx,cy,4,0,7); ctx.fill();
+      ctx.fillStyle="#63798f"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="center";
+      ctx.fillText(st.hemi==="N"?"N POLE":"S POLE", cx, cy-R-8);
+
+      // launched parcel
+      if(launch){
+        var t=launch.t;
+        // space-frame straight-line position from launch point
+        var sx=launch.x0 + launch.vx*t, sy=launch.y0 + launch.vy*t;
+        // trail
+        ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2.4; ctx.beginPath();
+        for(var i=0;i<=launch.trail.length-1;i++){ var p=launch.trail[i]; i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y); }
+        ctx.stroke();
+        // head
+        var head=launch.trail[launch.trail.length-1];
+        if(head){ ctx.fillStyle="#ff6a45"; ctx.shadowColor="#ff6a45"; ctx.shadowBlur=12; ctx.beginPath(); ctx.arc(head.x,head.y,5,0,7); ctx.fill(); ctx.shadowBlur=0; }
+        // straight reference in space view
+        if(st.frame==="space"){ ctx.strokeStyle="rgba(255,255,255,0.25)"; ctx.setLineDash([3,4]); ctx.beginPath(); ctx.moveTo(launch.x0,launch.y0); ctx.lineTo(sx,sy); ctx.stroke(); ctx.setLineDash([]); }
+      }
+    }
+    function loop(){
+      spin += 0.012;
+      if(launch){
+        launch.t += 1;
+        var t=launch.t;
+        var sx=launch.x0 + launch.vx*t, sy=launch.y0 + launch.vy*t;
+        var px,py;
+        if(st.frame==="ground"){
+          // rotate space position by -diskAngle to view from rotating ground frame
+          var dir=st.hemi==="N"?1:-1;
+          var ang=-spin*dir;
+          var dx=sx-cxG, dy=sy-cyG;
+          px=cxG + dx*Math.cos(ang)-dy*Math.sin(ang);
+          py=cyG + dx*Math.sin(ang)+dy*Math.cos(ang);
+        } else { px=sx; py=sy; }
+        launch.trail.push({x:px,y:py});
+        if(launch.trail.length>240) launch.trail.shift();
+        var R=Math.min(cv.clientWidth, parseFloat(cv.style.height))*0.42;
+        if(Math.hypot(px-cxG,py-cyG)>R*1.15){ launch=null; }
+      }
+      draw();
+      raf=requestAnimationFrame(loop);
+    }
+    var cxG,cyG;
+    function launchParcel(){
+      var W=cv.clientWidth, H=parseFloat(cv.style.height);
+      cxG=W/2; cyG=H/2; var R=Math.min(W,H)*0.42;
+      // launch from near pole outward (downward on screen)
+      launch={ x0:cxG, y0:cyG-R*0.15, vx:0, vy:(R*1.3)/160, t:0, trail:[] };
+      spin=0;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("cor-frame").addEventListener("click",function(e){ seg(this,e,"frame","f"); });
+      document.getElementById("cor-hemi").addEventListener("click",function(e){ seg(this,e,"hemi","h"); updateVerdict(); });
+      document.getElementById("cor-launch").addEventListener("click",launchParcel);
+    }
+    function seg(wrap,e,key,attr){ var b=e.target.closest("button"); if(!b)return;
+      var btns=wrap.querySelectorAll("button"); for(var i=0;i<btns.length;i++) btns[i].setAttribute("aria-pressed",btns[i]===b?"true":"false");
+      st[key]=b.getAttribute("data-"+attr); }
+    function updateVerdict(){
+      var side = st.hemi==="N" ? "right" : "left";
+      document.getElementById("cor-verdict").innerHTML="<b>What you're seeing</b>From the ground, a parcel fired in a straight line curves to the <b>"+side+"</b> \u2014 the Coriolis deflection in the "+(st.hemi==="N"?"Northern":"Southern")+" Hemisphere.";
+    }
+    return function(){ if(!bound){bind();bound=true;} var W=cv.clientWidth||520,H; cxG=W/2; updateVerdict();
+      cancelAnimationFrame(raf); if(!REDUCED){ launchParcel(); loop(); } else { fitStatic(); } };
+    function fitStatic(){ launchParcel(); for(var i=0;i<160;i++){ launch.t++; var t=launch.t; var sx=launch.x0+launch.vx*t, sy=launch.y0+launch.vy*t; var px,py; var dir=st.hemi==="N"?1:-1; var ang=-(t*0.012)*dir; var dx=sx-cxG,dy=sy-cyG; px=cxG+dx*Math.cos(ang)-dy*Math.sin(ang); py=cyG+dx*Math.sin(ang)+dy*Math.cos(ang); launch.trail.push({x:px,y:py}); } draw(); }
+  })();
+
+  /* =====================================================================
+     LAB 4 \u2014 GEOSTROPHIC BALANCE
+     ===================================================================== */
+  var Geo=(function(){
+    var cv=document.getElementById("cv-geo");
+    var st={grad:5, hemi:"N"};
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      // isobars: horizontal lines, HIGH at top, LOW at bottom
+      var n=5;
+      ctx.font="11px ui-monospace, monospace";
+      for(var i=0;i<n;i++){
+        var y=H*0.16 + i*(H*0.68/(n-1));
+        ctx.strokeStyle="rgba(150,190,225,0.28)"; ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.moveTo(W*0.08,y); ctx.lineTo(W*0.92,y); ctx.stroke();
+        ctx.fillStyle="#63798f"; ctx.textAlign="left";
+        ctx.fillText((1024-i*4)+" hPa", W*0.08, y-6);
+      }
+      ctx.fillStyle="#4a90ff"; ctx.textAlign="center"; ctx.font="bold 12px ui-monospace, monospace";
+      ctx.fillText("HIGH PRESSURE", W/2, H*0.10);
+      ctx.fillStyle="#ff6a45"; ctx.fillText("LOW PRESSURE", W/2, H*0.95);
+
+      // parcel in the middle
+      var px=W/2, py=H/2;
+      var L=clamp(st.grad,1,10);
+      var pgfLen=18+L*7;              // pressure force downward (toward low)
+      var windLen=18+L*7;            // geostrophic wind magnitude
+      var dir = st.hemi==="N" ? 1 : -1;
+      // wind runs along isobars: N-hemi with low to the south, wind points to the...
+      // PGF points down (+y). Coriolis balances (points up, -y). Wind is perpendicular: to the right of PGF in N.
+      // right of "down" vector is "-x" ... choose wind pointing left(N)/right(S) for clarity along isobar.
+      var windDX = -dir*windLen, windDY=0;
+
+      function arrow(x,y,dx,dy,color,label){
+        ctx.strokeStyle=color; ctx.fillStyle=color; ctx.lineWidth=3; ctx.lineCap="round";
+        ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+dx,y+dy); ctx.stroke();
+        var ang=Math.atan2(dy,dx);
+        ctx.beginPath(); ctx.moveTo(x+dx,y+dy);
+        ctx.lineTo(x+dx-9*Math.cos(ang-0.4), y+dy-9*Math.sin(ang-0.4));
+        ctx.lineTo(x+dx-9*Math.cos(ang+0.4), y+dy-9*Math.sin(ang+0.4));
+        ctx.closePath(); ctx.fill();
+        if(label){ ctx.font="bold 10px ui-monospace, monospace"; ctx.textAlign="center";
+          ctx.fillText(label, x+dx*0.5+ (dy!==0?26:0), y+dy*0.5 + (dy!==0?4:-8)); }
+      }
+      // PGF down toward low
+      arrow(px,py,0,pgfLen,"#ff6a45","PGF");
+      // Coriolis up
+      arrow(px,py,0,-pgfLen,"#00bfff","CORIOLIS");
+      // Wind along isobar
+      arrow(px,py,windDX,windDY,"#34d399",null);
+      // wind label + big dot
+      ctx.fillStyle="#34d399"; ctx.beginPath(); ctx.arc(px,py,5,0,7); ctx.fill();
+      ctx.font="bold 11px ui-monospace, monospace"; ctx.textAlign="center";
+      ctx.fillText("WIND", px+windDX*0.6, py-10);
+
+      var spd=Math.round(L*7);
+      document.getElementById("g-spd").innerHTML=spd+' <small>kt</small>';
+      document.getElementById("g-grad-v").textContent = L<=3?"Weak":(L<=6?"Moderate":(L<=8?"Strong":"Tight"));
+      document.getElementById("g-flow").textContent = st.hemi==="N" ? "low on left" : "low on right";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("g-grad").addEventListener("input",function(){ st.grad=+this.value; draw(); });
+      document.getElementById("geo-hemi").addEventListener("click",function(e){ var b=e.target.closest("button"); if(!b)return;
+        var btns=this.querySelectorAll("button"); for(var i=0;i<btns.length;i++) btns[i].setAttribute("aria-pressed",btns[i]===b?"true":"false");
+        st.hemi=b.getAttribute("data-h"); draw(); });
+    }
+    return function(){ if(!bound){bind();bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB 5 \u2014 FOUR MODES OF HEAT TRANSFER
+     ===================================================================== */
+  var HeatModes = (function(){
+    var cv=document.getElementById("cv-modes");
+    var st={mode:"radiation"}, t=0, raf=0, running=false, D=null;
+    var CAP={
+      radiation:["Radiation","Energy from the sun crosses empty space as radiation and is soaked up by the ground. It's the only mode that needs no material to travel through."],
+      conduction:["Conduction","Air molecules touching the hot ground pick up energy by direct contact. It's slow, and only warms the very lowest sliver of air."],
+      convection:["Convection","Heated air is buoyant, so it rises in bubbles and thermals. Convection lofts heat \u2014 and moisture \u2014 up to build clouds."],
+      advection:["Advection","Wind carries warm or cold air in sideways from somewhere else. A warm front's mild air arrives this way, with no local sunshine required."]
+    };
+    function ar(ctx,x,y,len,color){ ctx.strokeStyle=color; ctx.fillStyle=color; ctx.lineWidth=3; ctx.lineCap="round";
+      ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+len,y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x+len,y); ctx.lineTo(x+len-9,y-5); ctx.lineTo(x+len-9,y+5); ctx.closePath(); ctx.fill(); }
+    function draw(){
+      if(!D) return; var ctx=D.ctx,W=D.w,H=D.h; ctx.clearRect(0,0,W,H);
+      var gY=H*0.72, sunx=W*0.15, suny=H*0.17;
+      var sky=ctx.createLinearGradient(0,0,0,gY); sky.addColorStop(0,"#081a2c"); sky.addColorStop(1,"#123049");
+      ctx.fillStyle=sky; ctx.fillRect(0,0,W,gY);
+      var gr=ctx.createLinearGradient(0,gY,0,H); gr.addColorStop(0,"#5b3d24"); gr.addColorStop(1,"#291a0f");
+      ctx.fillStyle=gr; ctx.fillRect(0,gY,W,H-gY);
+      ctx.save(); ctx.shadowColor="#ffcf5a"; ctx.shadowBlur=26; ctx.fillStyle="#ffd36b";
+      ctx.beginPath(); ctx.arc(sunx,suny,17,0,7); ctx.fill(); ctx.restore();
+      var m=st.mode, i, x, y;
+      if(m==="radiation"){
+        for(i=0;i<7;i++){ var fx=W*(0.12+i*0.125); var ph=((t*0.02)+i*0.14)%1;
+          ctx.strokeStyle="rgba(255,211,107,"+(0.22+0.5*Math.abs(Math.sin(ph*Math.PI)))+")"; ctx.lineWidth=2;
+          ctx.setLineDash([9,9]); ctx.lineDashOffset=-t*0.7;
+          ctx.beginPath(); ctx.moveTo(sunx,suny); ctx.lineTo(fx,gY); ctx.stroke(); }
+        ctx.setLineDash([]); ctx.fillStyle="rgba(255,150,60,0.18)"; ctx.fillRect(0,gY,W,6);
+      } else if(m==="conduction"){
+        ctx.fillStyle="rgba(255,120,60,0.45)"; ctx.fillRect(0,gY-2,W,4);
+        for(i=0;i<28;i++){ x=(i+0.5)/28*W; var lvl=i%3; var wob=Math.sin(t*0.16+i*0.7)*3;
+          y=gY-9-lvl*7-Math.abs(wob); var heat=1-lvl/3;
+          ctx.fillStyle="rgba(255,"+Math.round(110+heat*110)+",80,"+(0.35+0.4*heat)+")";
+          ctx.beginPath(); ctx.arc(x,y,3,0,7); ctx.fill(); }
+        ctx.fillStyle="rgba(220,235,247,0.4)"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="right";
+        ctx.fillText("only the lowest layer warms", W-8, gY-H*0.33);
+      } else if(m==="convection"){
+        ctx.fillStyle="rgba(255,120,60,0.35)"; ctx.fillRect(0,gY-2,W,4);
+        for(i=0;i<8;i++){ x=W*(0.11+i*0.11); var span=gY-24; var rise=((t*1.5)+(i*span/8))%span;
+          y=gY-4-rise; var a=1-rise/span;
+          ctx.fillStyle="rgba(255,140,80,"+(0.12+0.42*a)+")";
+          ctx.beginPath(); ctx.arc(x,y,5+9*(1-a),0,7); ctx.fill(); }
+      } else {
+        ctx.fillStyle="rgba(255,150,90,0.06)"; ctx.fillRect(0,gY*0.26,W,gY*0.52);
+        for(i=0;i<5;i++){ y=gY*0.30+i*(gY*0.5/4); x=((t*2.4)+(i*84))%(W+140)-70; ar(ctx,x,y,34,"rgba(255,152,92,0.85)"); }
+      }
+      ctx.fillStyle="rgba(220,235,247,0.5)"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="left";
+      ctx.fillText("GROUND", 8, H-8);
+    }
+    function loop(){ if(!document.getElementById("view-heat").classList.contains("active")){ running=false; return; }
+      t+=1; draw(); raf=requestAnimationFrame(loop); }
+    function start(){ if(REDUCED){ draw(); return; } if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); }
+    function verdict(){ var c=CAP[st.mode]; document.getElementById("modes-verdict").innerHTML="<b>"+c[0]+"</b>"+c[1]; }
+    var bound=false;
+    function bind(){
+      document.getElementById("modes-seg").addEventListener("click",function(e){ var b=e.target.closest("button"); if(!b) return;
+        var btns=this.querySelectorAll("button"); for(var i=0;i<btns.length;i++) btns[i].setAttribute("aria-pressed",btns[i]===b?"true":"false");
+        st.mode=b.getAttribute("data-m"); verdict(); t=0; draw(); });
+    }
+    return function(){ if(!bound){bind();bound=true;} D=fit(cv,0.62); verdict(); start(); };
+  })();
+
+  /* =====================================================================
+     LAB 6 \u2014 DIURNAL RADIATION BALANCE
+     ===================================================================== */
+  var HeatRad = (function(){
+    var cv=document.getElementById("cv-rad");
+    var SURF={ grass:{alb:0.22,C:2.2,tsky:6}, desert:{alb:0.30,C:1.0,tsky:8}, ocean:{alb:0.08,C:12,tsky:14}, snow:{alb:0.62,C:2.4,tsky:-12} };
+    var st={surf:"grass", sky:"clear", hum:"dry", minute:900};
+    var sim=null, D=null;
+    function solar(t,alb,cloud){ if(t<6||t>18) return 0; return 30*(1-alb)*(1-0.72*cloud)*Math.sin(Math.PI*(t-6)/12); }
+    function simulate(){
+      var s=SURF[st.surf], cloud=st.sky==="cloud"?1:0, hum=st.hum==="humid"?1:0;
+      var tsky=s.tsky+cloud*5+hum*4, L=1.0, C=s.C, dt=0.02, T=s.tsky, day, t;
+      for(day=0;day<4;day++){ for(t=0;t<24;t+=dt){ T += (solar(t,s.alb,cloud)-L*(T-tsky))/C*dt; } }
+      var pts=[], hi={T:-1e9,t:0}, lo={T:1e9,t:0}, maxS=0;
+      for(t=0;t<24;t+=dt){ var S=solar(t,s.alb,cloud); T += (S-L*(T-tsky))/C*dt;
+        var tt=t+dt; pts.push({t:tt,T:T,S:S}); if(S>maxS)maxS=S;
+        if(T>hi.T){hi={T:T,t:tt};} if(T<lo.T){lo={T:T,t:tt};} }
+      sim={pts:pts,hi:hi,lo:lo,maxS:Math.max(maxS,1)};
+    }
+    function Tat(hour){ if(!sim) return {T:0}; var i=clamp(Math.round(hour/0.02)-1,0,sim.pts.length-1); return sim.pts[i]; }
+    function fmt(min){ min=Math.round(min/10)*10; var h=Math.floor(min/60)%24, m=min%60; var ap=h<12?"AM":"PM"; var hh=h%12; if(hh===0)hh=12; return hh+":"+(m<10?"0":"")+m+" "+ap; }
+    function draw(){
+      if(!D||!sim) return; var ctx=D.ctx,W=D.w,H=D.h; var ml=42,mr=14,mt=14,mb=28, pw=W-ml-mr, ph=H-mt-mb;
+      var loT=sim.lo.T-2, hiT=sim.hi.T+3; if(hiT-loT<6){hiT=loT+6;}
+      function X(t){ return ml+t/24*pw; } function Y(T){ return mt+(1-(T-loT)/(hiT-loT))*ph; }
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(4,10,18,0.55)"; ctx.fillRect(X(0),mt,X(6)-X(0),ph); ctx.fillRect(X(18),mt,X(24)-X(18),ph);
+      ctx.lineWidth=1; ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      var h,k,i,p;
+      ctx.textAlign="center";
+      for(h=0;h<=24;h+=6){ ctx.strokeStyle="rgba(150,190,225,0.08)"; ctx.beginPath(); ctx.moveTo(X(h),mt); ctx.lineTo(X(h),mt+ph); ctx.stroke();
+        ctx.fillStyle="#00bfff"; ctx.fillText((h%24===0?"12a":(h===6?"6a":(h===12?"12p":(h===18?"6p":"")))), X(h), mt+ph+14); }
+      ctx.textAlign="right";
+      for(k=0;k<=4;k++){ var Tg=loT+(hiT-loT)*k/4, yy=Y(Tg); ctx.strokeStyle="rgba(150,190,225,0.06)"; ctx.beginPath(); ctx.moveTo(ml,yy); ctx.lineTo(ml+pw,yy); ctx.stroke();
+        ctx.fillStyle="#00bfff"; ctx.fillText(Math.round(Tg)+"\u00b0", ml-6, yy); }
+      ctx.strokeStyle="rgba(255,207,90,0.35)"; ctx.setLineDash([3,4]); ctx.beginPath(); ctx.moveTo(X(12),mt); ctx.lineTo(X(12),mt+ph); ctx.stroke(); ctx.setLineDash([]);
+      var band=ph*0.42;
+      ctx.beginPath(); ctx.moveTo(X(0),mt+band);
+      for(i=0;i<sim.pts.length;i+=3){ p=sim.pts[i]; ctx.lineTo(X(p.t), mt+band-(p.S/sim.maxS)*band*0.95); }
+      ctx.lineTo(X(24),mt+band); ctx.closePath(); ctx.fillStyle="rgba(255,207,90,0.13)"; ctx.fill();
+      ctx.strokeStyle="rgba(255,207,90,0.7)"; ctx.lineWidth=1.5; ctx.beginPath();
+      for(i=0;i<sim.pts.length;i+=3){ p=sim.pts[i]; var sx=X(p.t), sy=mt+band-(p.S/sim.maxS)*band*0.95; i===0?ctx.moveTo(sx,sy):ctx.lineTo(sx,sy); } ctx.stroke();
+      ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2.6; ctx.beginPath();
+      for(i=0;i<sim.pts.length;i+=2){ p=sim.pts[i]; var tx=X(p.t), ty=Y(p.T); i===0?ctx.moveTo(tx,ty):ctx.lineTo(tx,ty); } ctx.stroke();
+      function mk(pt,label,color,up){ var mx=X(pt.t),my=Y(pt.T); ctx.fillStyle=color; ctx.beginPath(); ctx.arc(mx,my,4,0,7); ctx.fill();
+        ctx.font="bold 10px ui-monospace, monospace"; ctx.textAlign=(pt.t>19?"right":"left"); ctx.fillText(label, mx+(pt.t>19?-8:8), my+(up?-9:13)); }
+      mk(sim.hi,"HIGH "+fmt(sim.hi.t*60),"#ff8a5a",true);
+      mk(sim.lo,"LOW "+fmt(sim.lo.t*60),"#7fb0ff",false);
+      var hour=st.minute/60, cur=Tat(hour), cx=X(hour), cy=Y(cur.T);
+      ctx.strokeStyle="rgba(224,238,247,0.35)"; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(cx,mt); ctx.lineTo(cx,mt+ph); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(cx,cy,5,0,7); ctx.fill(); ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2; ctx.stroke();
+      document.getElementById("rad-hi").innerHTML=Math.round(sim.hi.T)+'\u00b0<small>C \u00b7 '+fmt(sim.hi.t*60)+'</small>';
+      document.getElementById("rad-lo").innerHTML=Math.round(sim.lo.T)+'\u00b0<small>C \u00b7 '+fmt(sim.lo.t*60)+'</small>';
+      document.getElementById("rad-range").innerHTML=Math.round(sim.hi.T-sim.lo.T)+'\u00b0<small>C</small>';
+      document.getElementById("rad-now").innerHTML=Math.round(cur.T)+'\u00b0<small>C</small>';
+    }
+    function sync(){ document.getElementById("rad-time-v").textContent=fmt(st.minute); }
+    function seg(wrap,e,key,attr){ var b=e.target.closest("button"); if(!b) return;
+      var btns=wrap.querySelectorAll("button"); for(var i=0;i<btns.length;i++) btns[i].setAttribute("aria-pressed",btns[i]===b?"true":"false");
+      st[key]=b.getAttribute("data-"+attr); simulate(); draw(); }
+    var bound=false;
+    function bind(){
+      document.getElementById("rad-surf").addEventListener("click",function(e){ seg(this,e,"surf","s"); });
+      document.getElementById("rad-sky").addEventListener("click",function(e){ seg(this,e,"sky","k"); });
+      document.getElementById("rad-hum").addEventListener("click",function(e){ seg(this,e,"hum","h"); });
+      document.getElementById("rad-time").addEventListener("input",function(){ st.minute=+this.value; sync(); draw(); });
+    }
+    return function(){ if(!bound){bind();bound=true;} D=fit(cv,0.62); simulate(); sync(); draw(); };
+  })();
+
+  /* =====================================================================
+     LAB 7 \u2014 THE INTEGRAL MACHINE (calculus of CAPE)
+     ===================================================================== */
+  var CapeIntegral = (function(){
+    var cv=document.getElementById("cv-integral");
+    var DRY=9.8, MOIST=5.5, DEWL=1.8, ZTOP=14, T0=33, Td0=23;
+    var env=[[0,33],[1,25.5],[2,17.5],[3,10],[4,3],[6,-11],[8,-27],[10,-43],[11,-53],[14,-56]];
+    var st={H:14, N:40}, D=null;
+    function envT(z){ if(z<=env[0][0])return env[0][1]; for(var i=1;i<env.length;i++){ if(z<=env[i][0]){ var t=(z-env[i-1][0])/(env[i][0]-env[i-1][0]); return lerp(env[i-1][1],env[i][1],t);} } return env[env.length-1][1]; }
+    function parcelT(z){ var lcl=(T0-Td0)/(DRY-DEWL); if(lcl<0)lcl=0; if(z<=lcl) return T0-DRY*z; return (T0-DRY*lcl)-MOIST*(z-lcl); }
+    function Bz(z){ return parcelT(z)-envT(z); }
+    function ez(z){ return 9.81*(parcelT(z)-envT(z))/(envT(z)+273.15); }
+    function exact(H){ var s=0,dz=0.01,z; for(z=0;z<H;z+=dz){ s+=ez(z+dz/2)*dz*1000; } return s; }
+    function riemann(H,N){ var s=0,w=H/N,i; for(i=0;i<N;i++){ s+=ez((i+0.5)*w)*w*1000; } return s; }
+    function lfc(){ var lcl=(T0-Td0)/(DRY-DEWL); for(var z=lcl;z<ZTOP;z+=0.02){ if(Bz(z)>0) return z; } return null; }
+    function draw(){
+      if(!D) return; var ctx=D.ctx,W=D.w,H=D.h, ml=40,mr=12,mt=16,mb=26, pw=W-ml-mr, ph=H-mt-mb;
+      var bmin=99,bmax=-99,z,i;
+      for(z=0;z<=ZTOP;z+=0.1){ var b=Bz(z); if(b<bmin)bmin=b; if(b>bmax)bmax=b; }
+      bmin=Math.min(bmin,-1)-1; bmax+=1.5;
+      function X(zz){ return ml+zz/ZTOP*pw; } function Y(b){ return mt+(1-(b-bmin)/(bmax-bmin))*ph; }
+      var y0=Y(0);
+      ctx.clearRect(0,0,W,H);
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.textAlign="center"; ctx.fillStyle="#00bfff";
+      for(var zk=0;zk<=ZTOP;zk+=2){ ctx.strokeStyle="rgba(150,190,225,0.08)"; ctx.beginPath(); ctx.moveTo(X(zk),mt); ctx.lineTo(X(zk),mt+ph); ctx.stroke(); ctx.fillText(zk+(zk===0?"km":""),X(zk),mt+ph+13); }
+      var Hh=st.H, N=st.N, w=Hh/N;
+      for(i=0;i<N;i++){ var zc=(i+0.5)*w, bb=Bz(zc), x=X(i*w), xw=X((i+1)*w)-X(i*w), yTop=Y(bb), pos=bb>=0;
+        ctx.fillStyle= pos?"rgba(255,106,69,0.30)":"rgba(74,144,255,0.30)";
+        ctx.fillRect(x, Math.min(y0,yTop), xw, Math.abs(yTop-y0));
+        ctx.strokeStyle= pos?"rgba(255,106,69,0.55)":"rgba(74,144,255,0.55)"; ctx.lineWidth=1; ctx.strokeRect(x, Math.min(y0,yTop), xw, Math.abs(yTop-y0)); }
+      ctx.strokeStyle="rgba(224,238,247,0.5)"; ctx.lineWidth=1.2; ctx.setLineDash([4,3]); ctx.beginPath(); ctx.moveTo(ml,y0); ctx.lineTo(ml+pw,y0); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="#8da5bc"; ctx.textAlign="left"; ctx.fillText("parcel = environment", ml+4, y0-9);
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.4; ctx.beginPath();
+      for(i=0;i<=160;i++){ z=i/160*ZTOP; var xx=X(z),yy=Y(Bz(z)); i===0?ctx.moveTo(xx,yy):ctx.lineTo(xx,yy); } ctx.stroke();
+      var L=lfc();
+      if(L!==null){ ctx.strokeStyle="rgba(255,138,90,0.6)"; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(X(L),mt); ctx.lineTo(X(L),mt+ph); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle="#ff8a5a"; ctx.font="bold 10px ui-monospace, monospace"; ctx.textAlign="center"; ctx.fillText("LFC", X(L), mt+7); }
+      ctx.strokeStyle="#00bfff"; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(X(Hh),mt); ctx.lineTo(X(Hh),mt+ph); ctx.stroke();
+      var rEst=riemann(Hh,N), ex=exact(Hh), gap=Math.abs(rEst-ex);
+      document.getElementById("ig-area").innerHTML=Math.round(rEst)+' <small>J/kg</small>';
+      document.getElementById("ig-cape").innerHTML=Math.round(ex)+' <small>J/kg</small>';
+      var below = (L!==null && Hh < L), v=document.getElementById("ig-verdict"), msg;
+      if(Hh<0.2){ msg="Slide right to integrate the buoyancy \u2014 watch the running total dip negative through the cap, then climb through the CAPE."; }
+      else if(below){ msg="Still below the LFC, so the area is negative \u2014 this is CIN, the energy the parcel spends fighting the cap."; }
+      else { msg="Past the LFC the area turns positive and stacks up: that growing number is CAPE. With "+N+" slices the estimate misses the exact area by "+Math.round(gap)+" J/kg \u2014 add slices to shrink the gap."; }
+      v.className="verdict "+(below?"calm":"hot");
+      v.innerHTML="<b>"+(below?"Accumulating CIN":"Accumulating CAPE")+"</b>"+msg;
+    }
+    function sync(){ document.getElementById("ig-h-v").textContent=st.H.toFixed(1)+" km"; document.getElementById("ig-n-v").textContent=st.N; }
+    var bound=false;
+    function bind(){
+      document.getElementById("ig-h").addEventListener("input",function(){ st.H=(+this.value)/10; sync(); draw(); });
+      document.getElementById("ig-n").addEventListener("input",function(){ st.N=+this.value; sync(); draw(); });
+      var det=document.getElementById("capecalc");
+      det.addEventListener("toggle",function(){ if(det.open){ D=fit(cv,0.6); sync(); draw(); } });
+    }
+    return function(){ if(!bound){bind();bound=true;} var det=document.getElementById("capecalc"); if(det&&det.open){ D=fit(cv,0.6); sync(); draw(); } };
+  })();
+
+  /* ---------------- lab registry (per view) ---------------- */
+  var LABS = {
+    heat:      function(){ HeatModes(); HeatRad(); },
+    stability: function(){ Parcel(); CapeIntegral(); },
+    moisture:  function(){ Moist(); },
+    wind:      function(){ Cor(); Geo(); }
+  };
+
+  /* ---------------- hero ambient flow field ---------------- */
+  (function heroFlow(){
+    var cv=document.getElementById("heroCanvas"); if(!cv) return;
+    var ctx, W, H, parts=[], raf=0;
+    function size(){ var r=cv.parentElement.getBoundingClientRect(); var dpr=Math.min(window.devicePixelRatio||1,2);
+      W=r.width; H=r.height; cv.width=W*dpr; cv.height=H*dpr; ctx=cv.getContext("2d"); ctx.setTransform(dpr,0,0,dpr,0,0);
+      ctx.fillStyle="rgba(8,19,31,1)"; ctx.fillRect(0,0,W,H); seed(); }
+    function fld(x,y){ return Math.sin(x*0.0045 + y*0.002) + Math.cos(y*0.006 - x*0.001)*0.8; }
+    function seed(){ parts=[]; var n=Math.round(W/9); for(var i=0;i<n;i++) parts.push(mk()); }
+    function mk(){ return {x:Math.random()*W, y:Math.random()*H, life:40+Math.random()*90}; }
+    function frame(){
+      ctx.fillStyle="rgba(8,19,31,0.10)"; ctx.fillRect(0,0,W,H);
+      ctx.lineWidth=1;
+      for(var i=0;i<parts.length;i++){ var p=parts[i];
+        var a=fld(p.x,p.y)*Math.PI;
+        var nx=p.x+Math.cos(a)*1.4, ny=p.y+Math.sin(a)*1.4;
+        var edge = p.x<W*0.62; // fade toward text side
+        ctx.strokeStyle="rgba(0,191,255,"+(edge?0.05:0.16)+")";
+        ctx.beginPath(); ctx.moveTo(p.x,p.y); ctx.lineTo(nx,ny); ctx.stroke();
+        p.x=nx; p.y=ny; p.life--;
+        if(p.life<0||p.x<0||p.x>W||p.y<0||p.y>H){ parts[i]=mk(); }
+      }
+      raf=requestAnimationFrame(frame);
+    }
+    size();
+    if(REDUCED){ for(var k=0;k<260;k++) frameStatic(); } else { frame(); }
+    function frameStatic(){ ctx.lineWidth=1; for(var i=0;i<parts.length;i++){ var p=parts[i]; var a=fld(p.x,p.y)*Math.PI; var nx=p.x+Math.cos(a)*1.4, ny=p.y+Math.sin(a)*1.4; ctx.strokeStyle="rgba(0,191,255,0.10)"; ctx.beginPath(); ctx.moveTo(p.x,p.y); ctx.lineTo(nx,ny); ctx.stroke(); p.x=nx;p.y=ny;p.life--; if(p.life<0||p.x<0||p.x>W||p.y<0||p.y>H) parts[i]=mk(); } }
+    var rt; window.addEventListener("resize",function(){ clearTimeout(rt); rt=setTimeout(size,180); });
+  })();
+
+  /* ---------------- resize: redraw active labs ---------------- */
+  var rz;
+  window.addEventListener("resize",function(){ clearTimeout(rz); rz=setTimeout(function(){
+    var active=document.querySelector(".view.active");
+    if(!active) return;
+    var name=active.id.replace("view-","");
+    if(LABS[name]) LABS[name]();
+  },200); });
+
+})();
+</script>

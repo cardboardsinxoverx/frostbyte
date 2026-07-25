@@ -1,0 +1,97 @@
+\chapter{Geostationary Navigation and Resampling}
+\label{ch:geonav}
+
+A geostationary imager scans in angular coordinates fixed to the satellite; turning
+those scan angles into Earth latitude/longitude requires intersecting the line of
+sight with the reference ellipsoid. FrostByte hand-codes this inversion for the
+water-vapour retrieval path and delegates the forward projection to \textsc{pyproj}
+elsewhere.
+
+\section{The fixed-grid coordinate system}
+
+The ABI fixed grid parameterizes each pixel by the north--south and east--west scan
+angles $(x,y)$ from the sub-satellite point. The satellite sits at geocentric radius
+$H=h_{\text{pph}}+a_{\text{eq}}\approx42\,164\,160\,\si{\meter}$ above an ellipsoid
+of equatorial and polar radii $a_{\text{eq}}=6\,378\,137\,\si{\meter}$,
+$b_{\text{pol}}=6\,356\,752.31\,\si{\meter}$, at sub-satellite longitude
+$\lambda_0$. The line of sight for scan angles $(x,y)$ meets the ellipsoid at slant
+range $r_s$, the smaller root of a quadratic:
+
+\begin{modelbox}[Model — ABI fixed-grid inversion (GOES-R PUG)]
+\begin{align}
+  a_q&=\sin^{2}x+\cos^{2}x\Bigl(\cos^{2}y+\tfrac{a_{\text{eq}}^{2}}{b_{\text{pol}}^{2}}\sin^{2}y\Bigr),\quad
+  b_q=-2H\cos x\cos y,\quad c_q=H^{2}-a_{\text{eq}}^{2},\\[3pt]
+  r_s&=\frac{-b_q-\sqrt{b_q^{2}-4a_qc_q}}{2a_q},\qquad
+  (s_x,s_y,s_z)=r_s\,(\cos x\cos y,\,-\sin x,\,\cos x\sin y),
+\end{align}
+\begin{equation}
+  \phi=\arctan\!\left(\frac{a_{\text{eq}}^{2}}{b_{\text{pol}}^{2}}\,
+       \frac{s_z}{\sqrt{(H-s_x)^{2}+s_y^{2}}}\right),\qquad
+  \lambda=\lambda_0-\arctan\!\frac{s_y}{H-s_x}.
+  \label{eq:abinav}
+\end{equation}
+\end{modelbox}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  % Earth ellipse
+  \draw[frostblue,line width=1.2pt] (0,0) ellipse (2.1 and 1.85);
+  \fill[frostblue!8] (0,0) ellipse (2.1 and 1.85);
+  \node[frostblue,font=\footnotesize] at (-1.4,-1.2){Earth};
+  \fill[frostslate] (0,0) circle (1.2pt) node[below left,font=\scriptsize]{$O$};
+  % satellite
+  \coordinate (S) at (5.6,0);
+  \fill[frostgold!85!black] (S) circle (2.4pt);
+  \node[above,font=\footnotesize,frostgold!45!black] at (S){satellite};
+  % line O-S with H
+  \draw[frostrule,dashed] (0,0)--(S) node[midway,below,font=\scriptsize]{$H$};
+  % line of sight to a surface point P
+  \coordinate (P) at (1.55,1.25);
+  \fill[frostcyan] (P) circle (1.8pt) node[above right,font=\scriptsize]{$P(\phi,\lambda)$};
+  \draw[-{Latex[length=2mm]},frostgold!85!black,line width=1.1pt] (S)--(P)
+     node[midway,above,font=\scriptsize,sloped]{slant $r_s$};
+  % scan angle at satellite between O-line and LOS
+  \draw[frostslate] (S)++(200:0.9) arc (200:150:0.9);
+  \node[font=\scriptsize,frostslate] at ($(S)+(178:1.25)$){$x,y$};
+  % radius to P
+  \draw[frostslate,line width=0.3pt] (0,0)--(P);
+\end{tikzpicture}
+\caption{Geostationary navigation geometry. The imager measures scan angles
+$(x,y)$; the line of sight is intersected with the ellipsoid at slant range $r_s$,
+Eq.~\eqref{eq:abinav}, to recover the sub-point latitude/longitude of $P$.}
+\label{fig:geonav}
+\end{figure}
+
+\section{Forward navigation and resampling}
+
+Everywhere except the retrieval path, the ellipsoid mathematics is delegated to the
+\texttt{proj=geos} projection (via \textsc{pyproj}/\textsc{Cartopy}), parameterized
+from the file's own projection metadata: the perspective height
+$h_{\text{pph}}=35\,785\,831\,\si{\meter}$, the sub-point longitude, and the sweep
+axis (\texttt{x} for GOES ABI, \texttt{y} for Himawari/Meteosat). A nearest-neighbour
+resampler computes the pixel indices once and reuses them across channels.
+
+\section{Anti-streak rendering}
+
+Plotting a curved geostationary grid with per-cell quadrilaterals
+(\texttt{pcolormesh}) smears the limb into horizontal streaks. FrostByte instead
+blits regular fixed grids with a single \texttt{imshow} under the geostationary
+transform---an inverse warp---using nearest-neighbour interpolation and the correct
+row origin, reserving \texttt{pcolormesh} only for genuinely irregular
+latitude/longitude grids. RGB cubes always take the raster path.
+
+\begin{prodbox}
+\textbf{Products.} All GOES/Himawari/Meteosat imagery in \texttt{sat.py} (full-disk,
+CONUS, mesoscale, regional crops, floaters), the multi-bird composite mosaics, and
+the GOES-19 total-precipitable-water retrieval feeding the moisture correction of
+Chapter~\ref{ch:radar}.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} The hand-coded inversion \eqref{eq:abinav} lives in
+\texttt{fetch\_goes\_tpw} (\texttt{weather\_maps.py} 3815--3837); note that $H$ there
+is the full geocentric radius ($h_{\text{pph}}+a_{\text{eq}}$), distinct from the
+$35\,785\,831\,\si{\meter}$ perspective height used for the projection plane. The
+resampler is \texttt{\_resample\_geos\_indices}; the raster path is \texttt{plot\_goes}.
+\end{implnote}

@@ -195,6 +195,9 @@ def _fetch_isobaric(lat_min, level, valid_dt=None, want_thermo=False):
     lon2d, lat2d, hgt, u, v, temp, rh = _dedupe_seam(lon2d, lat2d, hgt, u, v, temp, rh)
     out = {'lon': lon2d, 'lat': lat2d, 'hgt': hgt, 'u': u, 'v': v,
            'temp': temp, 'rh': rh}
+    # Blend the pole-safe ICON global (13 km) high-res tier over GFS on a finer
+    # cap grid; no-op back to GFS if ICON is unavailable.
+    out = wm.icon_polar_upper(out, level, [w, e, s, n])
     _CACHE[key] = out
     return out
 
@@ -482,37 +485,27 @@ def _isotherms(ax, proj, lon, lat, field, levels, cmap, norm, fmt='%d°'):
 
 
 def _shortwave_axes(ax, d, level, max_axes=9):
-    """Engine trough/ridge axes on the disc — the height-curvature spine method
-    (κ > 0 = trough in BOTH hemispheres, so no SH flip needed). Called with
-    variable='height' deliberately: the engine's PVA-shading branch contourfs
-    WITHOUT a transform (a rectangular-sector assumption that draws garbage on
-    a projected axes) and gates on NH-signed vorticity — and the polar charts
-    carry their own fills anyway. Axis LINES draw with transform=PlateCarree,
-    which is exactly right here. max_axes raised from the sector 6: a
-    hemispheric disc legitimately holds more waves than a CONUS box.
-    Known seam nit: the ±180 grid edge counts as a 'domain edge', so an axis
-    crossing the dateline is clipped there (stricter edge depth gate applies).
-    Non-fatal by design — an overlay must never cost the chart.
+    """Engine trough/ridge axes on the disc — the plane height-curvature
+    spine method (κ > 0 = trough in BOTH hemispheres, so no SH flip needed).
+    Called with variable='height' deliberately: the engine's PVA-shading
+    branch contourfs WITHOUT a transform (a rectangular-sector assumption
+    that draws garbage on a projected axes) and gates on NH-signed vorticity
+    — and the polar charts carry their own fills anyway. max_axes raised
+    from the sector 6: a hemispheric disc legitimately holds more waves than
+    a CONUS box. Non-fatal by design — an overlay must never cost the chart.
 
-    TWO grid preps are load-bearing:
-      * lat must be ASCENDING — the engine's _trace builds
-        RegularGridInterpolators, which hard-require ascending axes. Raw GFS
-        rows run north→south; the sector engine never hits this because it
-        regrids onto an ascending arange mesh. Unflipped, every trace dies
-        inside the engine's guarded scope → silently zero axes.
-      * rows poleward of 80°N are dropped: cos(lat)→0 blows up the metric
-        derivatives, and no synoptic wave axis lives there anyway."""
+    The v1 grid preps are gone on purpose: the plane engine sorts lat rows
+    itself, detects on the polar-stereographic plane (the pole is a regular
+    interior point, so no 80° row cull), samples the grid cyclically (an
+    axis crosses the dateline freely — the old 'seam nit'), and detects on
+    the EDDY height so the vortex's own closed-contour curvature can't
+    swallow the wave axes. Pass the grid whole."""
     try:
-        lon_a, lat_a = np.asarray(d['lon']), np.asarray(d['lat'])
-        u_a = np.asarray(d['u'], dtype='float64')
-        v_a = np.asarray(d['v'], dtype='float64')
-        h_a = np.asarray(d['hgt'], dtype='float64')
-        if lat_a[0, 0] > lat_a[-1, 0]:
-            lon_a, lat_a, u_a, v_a, h_a = [np.flip(x, axis=0)
-                                           for x in (lon_a, lat_a, u_a, v_a, h_a)]
-        keep = lat_a[:, 0] <= 80.0
-        return wm.draw_shortwave_axes(ax, lon_a[keep], lat_a[keep],
-                                      u_a[keep], v_a[keep], h_a[keep],
+        return wm.draw_shortwave_axes(ax, np.asarray(d['lon']),
+                                      np.asarray(d['lat']),
+                                      np.asarray(d['u'], dtype='float64'),
+                                      np.asarray(d['v'], dtype='float64'),
+                                      np.asarray(d['hgt'], dtype='float64'),
                                       level, 'height', max_axes=max_axes)
     except Exception as e:
         logging.warning(f"shortwave axes skipped: {e}")
@@ -579,7 +572,8 @@ def _cbar(fig, ax, cf, label, ticks=None):
     pos = ax.get_position()
     cax = fig.add_axes([pos.x0, 0.042, pos.width, 0.020])
     cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extendfrac=0.012)
-    cb.set_label(label, fontsize=13, fontweight='bold', color='white', labelpad=8)
+    cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT,
+                 labelpad=8, path_effects=wm.TEXT_OUTLINE)
     cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
     if ticks is not None:
         vmin, vmax = cf.get_clim()
@@ -670,26 +664,21 @@ def render_z500(lat_min, lon0, valid_dt):
     if not d:
         logging.error("z500 fetch failed."); return
     lon, lat, hgt, u, v = d['lon'], d['lat'], d['hgt'], d['u'], d['v']
-    # compute_vorticity leaves NaN wherever it can't centre-difference: the pole
-    # rows AND the first/last longitude COLUMNS. Zeroing the columns would paint
-    # a fabricated calm stripe down the ±180 meridian that smoothing then smears
-    # — so compute on a cyclically PADDED grid and slice the pads off: the ±180
-    # columns get real derivatives, and only the true pole singularity remains
-    # for nan_to_num. (A NaN hole is what once carved the radial spoke.)
-    k = 4
-    lonp = np.concatenate([lon[:, -k:] - 360.0, lon, lon[:, :k] + 360.0], axis=1)
-    latp = np.concatenate([lat[:, -k:], lat, lat[:, :k]], axis=1)
-    up = np.concatenate([u[:, -k:], u, u[:, :k]], axis=1)
-    vp = np.concatenate([v[:, -k:], v, v[:, :k]], axis=1)
-    # NOTE: compute_vorticity already returns display units (×10⁻⁵ s⁻¹ — the
-    # ×1e5 is inside it). An extra ×1e5 here once saturated the whole fill into
-    # binary red/blue and printed million-scale vort-max values.
-    vort = wm.compute_vorticity(up, vp, latp, lonp)[:, k:-k]
+    # Vorticity on the polar-stereographic PLANE: the pole is a regular interior
+    # point there, so the lat/lon meridian-convergence singularity — the radial
+    # spoke the old cyclic-pad curl + 6-deg pole taper fought — never forms, and
+    # real vorticity now extends cleanly through the pole. NH: cyclonic = +zeta
+    # (reds = cyclones). Falls back to the lat/lon curl if the resample fails.
+    _vproj = ccrs.NorthPolarStereo(central_longitude=lon0)
+    vort = wm.polar_vorticity(lon, lat, u, v, _vproj)
+    if vort is None or not np.isfinite(vort).any():
+        k = 4
+        lonp = np.concatenate([lon[:, -k:] - 360.0, lon, lon[:, :k] + 360.0], axis=1)
+        latp = np.concatenate([lat[:, -k:], lat, lat[:, :k]], axis=1)
+        up = np.concatenate([u[:, -k:], u, u[:, :k]], axis=1)
+        vp = np.concatenate([v[:, -k:], v, v[:, :k]], axis=1)
+        vort = wm.compute_vorticity(up, vp, latp, lonp)[:, k:-k]
     vort = np.nan_to_num(vort, nan=0.0, posinf=0.0, neginf=0.0)
-    # Taper the innermost ~6° to zero: the dx→0 singularity paints a meaningless
-    # radial pinwheel around the pole (a 3° taper still let spray reach ~82°N;
-    # finite-difference vorticity is numerically junk that close to the pole).
-    vort *= np.clip((90.0 - np.asarray(lat)) / 6.0, 0.0, 1.0)
     vs = gaussian_filter(vort, sigma=3.2, mode=_SMODE)   # unclipped — marker source
     vfill = np.clip(vs, -20.0, 20.0)                     # clipped — fill only
     lon_c, lat_c, vfill_c, hgt_c, vs_c = _cyclic(lon, lat, vfill, hgt, vs)

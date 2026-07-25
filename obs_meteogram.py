@@ -619,12 +619,12 @@ def generate_meteogram(icao, hoursback):
             plt.plot(df['time'], df['wet_bulb'], label='Wet Bulb (°F)', linewidth=3, linestyle='dotted', color='#4D96FF')
             plt.plot(df['time'], df['heat_index'], label='Heat Index (°F)', linestyle='--', color='#C780FA')
             plt.plot(df['time'], df['wind_chill'], label='Wind Chill (°F)', linestyle='--', color='cyan')
-            axs[0].set_ylabel('Temperature (°F)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[0].set_ylabel('Temperature (°F)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             legend0 = axs[0].legend(loc='upper left', fontsize=10, frameon=True, title='Temperature / Dewpoint')
             style_legend(legend0)
         else:
             axs[0].axhline(0, color='white')
-            axs[0].set_ylabel('Temperature (°F)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[0].set_ylabel('Temperature (°F)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         # 1. Wind Plot (Upgraded Gusts)
         valid_wind_data = df.dropna(subset=['wind_direction', 'wind_speed'], how='any')
@@ -666,7 +666,7 @@ def generate_meteogram(icao, hoursback):
                                 weight='bold', path_effects=TEXT_OUTLINE)
 
             cbar = fig.colorbar(scatter, cax=cax)
-            cbar.set_label('Wind Speed (knots)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            cbar.set_label('Wind Speed (knots)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             cbar.ax.tick_params(colors='white')
             cbar.outline.set_edgecolor(GLASS_ACCENT)
             cbar.outline.set_linewidth(2.0)
@@ -677,30 +677,30 @@ def generate_meteogram(icao, hoursback):
             axs[1].set_yticks([0, 90, 180, 270, 360])
             axs[1].set_yticklabels(['N', 'E', 'S', 'W', 'N'])
             axs[1].set_ylim(0, 360)
-            axs[1].set_ylabel('Wind Direction (°)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[1].set_ylabel('Wind Direction (°)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             legend1 = axs[1].legend(loc='upper left', fontsize=10, frameon=True, title='Wind')
             style_legend(legend1)
         else:
             axs[1].axhline(0, color='white')
-            axs[1].set_ylabel('Wind Direction (°)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[1].set_ylabel('Wind Direction (°)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         # 2. Pressure Plot
         if not df['pressure'].isnull().all():
             axs[2].plot(df['time'], df['pressure'], label='Pressure (hPa)', linewidth=3, color='#E066FF')
-            axs[2].set_ylabel('Pressure (hPa)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[2].set_ylabel('Pressure (hPa)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             axs[2].yaxis.set_major_formatter(FormatStrFormatter('%.2f'))
             legend2 = axs[2].legend(loc='upper left', fontsize=10, frameon=True, title='Pressure')
             style_legend(legend2)
         else:
             axs[2].axhline(0, color='white')
-            axs[2].set_ylabel('Pressure (hPa)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[2].set_ylabel('Pressure (hPa)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         # 3. Cloud Plot
         axs[3].scatter(df['time'], df['low_clouds'], color='#6BCB77', label='Low Clouds', marker='s')
         axs[3].scatter(df['time'], df['mid_clouds'], color='#4D96FF', label='Mid Clouds', marker='o')
         axs[3].scatter(df['time'], df['high_clouds'], color='#FF6B6B', label='High Clouds', marker='^')
         axs[3].scatter(df['time'], df['vertical_visibility'], color='#C780FA', label='Vertical Visibility', marker='v')
-        axs[3].set_ylabel('Cloud Cover (ft)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+        axs[3].set_ylabel('Cloud Cover (ft)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
         legend3 = axs[3].legend(loc='upper left', fontsize=10, frameon=True, title='Cloud Cover')
         style_legend(legend3)
         axs[3].set_ylim(0)
@@ -718,7 +718,7 @@ def generate_meteogram(icao, hoursback):
                 elif any(code in weather_codes for code in ['FZRA', 'FZDZ']): color = '#C780FA'
                 elif any(code in weather_codes for code in ['PL', 'GS']): color = '#FF6B6B'
                 axs[4].bar(timestamp, precip_amount, width=bar_width, color=color, zorder=2)
-            axs[4].set_ylabel('Precipitation (in)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[4].set_ylabel('Precipitation (in)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             axs[4].set_ylim(bottom=0)
 
             legend_elements = [
@@ -731,7 +731,7 @@ def generate_meteogram(icao, hoursback):
             style_legend(legend4)
         else:
             axs[4].axhline(0, color='white')
-            axs[4].set_ylabel('Precipitation (in)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[4].set_ylabel('Precipitation (in)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         icon_y_offset = 0.07
         icon_size = 0.07
@@ -765,13 +765,13 @@ def generate_meteogram(icao, hoursback):
             rh_upper = np.minimum(100, rh_array + rh_band)
             axs[5].fill_between(df['time'], rh_lower, rh_upper, color='#4D96FF', alpha=0.3, label='RH Range')
             axs[5].plot(df['time'], rh_array, color='#4D96FF', label='Relative Humidity (%)', linewidth=2)
-            axs[5].set_ylabel('Relative Humidity (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[5].set_ylabel('Relative Humidity (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             legend5 = axs[5].legend(loc='upper left', fontsize=10, frameon=True, title='Relative Humidity')
             style_legend(legend5)
             axs[5].set_ylim(0, 100)
         else:
             axs[5].axhline(0, color='white')
-            axs[5].set_ylabel('Relative Humidity (%)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
+            axs[5].set_ylabel('Relative Humidity (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         # Summary Text Box
         if not df.empty:

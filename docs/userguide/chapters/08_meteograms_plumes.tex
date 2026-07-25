@@ -1,0 +1,47 @@
+\chapter{Meteograms, Plumes, and Wind Rose}
+\label{ch:meteograms}
+
+Where maps show one moment over a wide area, these charts show one \emph{place} over time.
+
+\begin{findbox}
+\textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Meteograms} and
+\menu{Windrose} sub-tabs.
+\end{findbox}
+
+\section{Meteograms}
+
+A meteogram is a time series of the weather at a point. The \menu{Meteograms} sub-tab has
+three:
+
+\begin{optbox}[Meteogram types]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Meteogram}    & Observed conditions at a station over the recent past---temperature, dewpoint, wind, pressure, sky, and precipitation.\\
+\menu{Fcst Meteo}   & The model-forecast meteogram at a point, stepping through the run.\\
+\menu{Ens Plume}    & The GEFS ensemble plume: every member's forecast for the point, with the spread envelope, the mean, and the climatological normal band.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Enter an ICAO or click a spot on the map-picker, and \uikey{Run}.
+
+\shot[0.72]{meteogram.png}{A meteogram---each stacked panel is one variable through time
+for a single station.}{fig:meteogram}
+
+\shot[0.6]{meteogram_marine.png}{A marine/ocean meteogram. The ensemble plume version instead
+draws all 31 GEFS members so you can read the forecast uncertainty directly.}{fig:plume}
+
+\section{Wind rose}
+
+The \menu{Windrose} sub-tab summarizes wind climatology at a station: a polar histogram
+showing how often the wind blows from each direction, and how strong it is, with the calm
+percentage in the centre.
+
+\shot[0.5]{windrose.png}{A wind rose---petal length is frequency of that direction, colour is
+speed. The centre reports the fraction of calm observations.}{fig:windrose}
+
+\begin{tipbox}
+\textbf{Get a plume without typing.} The fastest way to a plume or meteogram is to
+\emph{click the map}: in the \menu{Preview}, click any georeferenced map and choose
+\emph{GEFS ensemble plume here} or \emph{Forecast meteogram here}, and FrostByte runs it for
+that exact latitude/longitude (Chapter~\ref{ch:interactive}).
+\end{tipbox}

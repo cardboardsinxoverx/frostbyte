@@ -12,9 +12,12 @@ box reads the same on radar as it does on the state map.
 Distribution-safe: no API key, no bundled shapefiles, one HTTPS GET, and a clean
 no-op on any failure (offline, timeout, throttle) so the host map still renders.
 
-Zone-based products (most winter/heat watches & advisories) carry no geometry in
-the alerts feed -- they reference UGC zones -- so they're skipped here; resolving
-those needs the NWS zone shapefile, a separate follow-up.
+Many products (the winter/cold suite, the flood/heat/fire/wind/air-quality
+families and the marine advisories/warnings) carry NO geometry in the alerts feed
+-- they reference UGC zones -- so they're resolved to geometry separately via
+fetch_zone_alerts (per-zone endpoint, disk-cached) and merged in by fetch_alerts
+when winter=True. The whole active feed is fetched once and split into the
+polygon and zone passes.
 
 Entry points:
     alerts, valid = fetch_active_alerts(extent)      # network
@@ -48,9 +51,17 @@ _ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
 # NWS asks every client to send a descriptive User-Agent with contact info.
 _UA = "FrostByte-WX/1.0 (weather map overlay; usmclane92@gmail.com)"
 
-# Winter/cold WWAs are ZONE-based (no polygon in the alerts feed -- they list
-# forecast/county zones), so they're fetched + resolved separately from the
-# storm-based warnings. This is the winter suite the radar overlay adds.
+# Many WWAs are ZONE-based -- they carry NO polygon in the alerts feed and
+# instead list forecast/county (UGC) zones: the whole winter/cold suite, the
+# flood watches, the heat suite, air quality, wind, fire, fog, surf, and the
+# marine advisories/warnings. All of them go silently missing unless we resolve
+# their zones to geometry, so the overlay pulls EVERY zone-based W/W/A rather
+# than an allowlist -- an event is a zone WWA if it ends in Warning/Watch/
+# Advisory (the WWA triad) or is one of a few non-triad hazard products below,
+# minus the non-weather civil/AMBER products the alerts feed also carries.
+#
+# WINTER_ZONE_EVENTS is kept as documentation of the winter/cold suite and for
+# callers that want to fetch a specific subset via fetch_zone_alerts(events=...).
 WINTER_ZONE_EVENTS = [
     "Winter Storm Warning", "Winter Storm Watch", "Winter Weather Advisory",
     "Ice Storm Warning", "Blizzard Warning", "Blizzard Watch",
@@ -61,6 +72,35 @@ WINTER_ZONE_EVENTS = [
     "Freeze Warning", "Freeze Watch", "Hard Freeze Warning", "Hard Freeze Watch",
     "Frost Advisory",
 ]
+
+# Zone-based hazard products that do NOT end in Warning/Watch/Advisory but still
+# belong on the chart.
+_ZONE_WWA_EXTRA = {"Air Quality Alert"}
+
+# Products the alerts feed carries that are NOT weather hazards -- civil / AMBER /
+# administrative. Several end in "Warning" (Civil Danger Warning, ...), so the
+# WWA-triad suffix test would wrongly include them; this denylist keeps them off
+# a weather map.
+_NON_WX_EVENTS = {
+    "Law Enforcement Warning", "Civil Danger Warning", "Civil Emergency Message",
+    "Nuclear Power Plant Warning", "Radiological Hazard Warning",
+    "Shelter In Place Warning", "Hazardous Materials Warning",
+    "Local Area Emergency", "911 Telephone Outage Emergency",
+    "Child Abduction Emergency", "Administrative Message", "Test Message",
+    "Evacuation Immediate", "Fire Warning",
+}
+
+
+def _is_zone_wwa(event):
+    """True if `event` is a zone-based Watch/Warning/Advisory we should draw --
+    any WWA-triad product (plus a few named non-triad hazards), excluding the
+    non-weather civil/AMBER products the feed also carries."""
+    e = event or ""
+    if e in _NON_WX_EVENTS:
+        return False
+    if e.endswith(("Warning", "Watch", "Advisory")):
+        return True
+    return e in _ZONE_WWA_EXTRA
 
 # ---------------------------------------------------------------------------
 # Color scheme -- ported verbatim from state maps/ga_wx_old.py so the radar
@@ -85,6 +125,7 @@ _SEVERITY_RANK = {
     "Severe Thunderstorm Warning": 80, "Snow Squall Warning": 78,
     "Flash Flood Warning": 70, "Special Marine Warning": 60,
     "Dust Storm Warning": 55, "Flood Warning": 40, "Flood Advisory": 20,
+    "Flash Flood Watch": 38, "Flood Watch": 35,
     # winter / cold (below convective)
     "Blizzard Warning": 52, "Ice Storm Warning": 50, "Winter Storm Warning": 45,
     "Lake Effect Snow Warning": 44, "Freezing Rain Advisory": 36,
@@ -93,6 +134,17 @@ _SEVERITY_RANK = {
     "Extreme Cold Warning": 27, "Wind Chill Warning": 26, "Hard Freeze Warning": 24,
     "Freeze Warning": 22, "Wind Chill Advisory": 18, "Cold Weather Advisory": 16,
     "Freeze Watch": 15, "Hard Freeze Watch": 15, "Frost Advisory": 14,
+    # heat / fire / wind / marine / air-quality / fog / surf (broad zone areas;
+    # ranked below the convective + flood warnings so they read as backdrop).
+    "Extreme Heat Warning": 41, "Excessive Heat Warning": 41,
+    "Extreme Heat Watch": 31, "Excessive Heat Watch": 31, "Heat Advisory": 19,
+    "Red Flag Warning": 47, "Fire Weather Watch": 33,
+    "Hurricane Force Wind Warning": 62, "Storm Warning": 58, "Gale Warning": 46,
+    "High Wind Warning": 43, "High Wind Watch": 33, "Wind Advisory": 19,
+    "Lake Wind Advisory": 17, "Small Craft Advisory": 12, "Brisk Wind Advisory": 12,
+    "Coastal Flood Warning": 40, "Coastal Flood Watch": 33, "Coastal Flood Advisory": 18,
+    "High Surf Warning": 39, "High Surf Advisory": 18,
+    "Dense Fog Advisory": 15, "Dense Smoke Advisory": 13, "Air Quality Alert": 11,
 }
 
 
@@ -136,6 +188,20 @@ def decide_alert_color(event, severity, headline="", description=""):
         return "#FF7F50"
     if "Freezing Fog" in event: return "#008080"
     if "Fog" in event:          return "#808080"
+    # Marine wind hazards (Small Craft / Gale / (marine) Storm / Hurricane Force
+    # Wind / Brisk Wind) -> a slate-purple band, distinct from the land palette.
+    if ("Small Craft" in event or "Gale" in event or event == "Storm Warning"
+            or "Hurricane Force Wind" in event or "Brisk Wind" in event
+            or "Marine" in event):
+        return "#7A4FBF" if "Warning" in event else "#8E7CC3"
+    # Non-marine wind (High Wind / Wind Advisory / Lake Wind) -> tan/goldenrod.
+    if "Wind" in event:
+        return "#8B6914" if "Warning" in event else "#C19A6B"
+    if "Air Quality" in event: return "#8F9779"
+    if "Smoke" in event or "Dust" in event or "Ashfall" in event:
+        return "#B5651D" if "Warning" in event else "#C89060"
+    if "Surf" in event:
+        return "#2E8B8B" if "Warning" in event else "#6FC0C0"
     return ALERT_COLORS.get(severity, ALERT_COLORS["Unknown"])
 
 
@@ -200,6 +266,80 @@ def wwa_style(event, base_color):
 
 
 # ---------------------------------------------------------------------------
+# SPC products (keyless, from IEM -- the same host the METAR/radar feeds use):
+# Mesoscale Discussions carry polygon geometry; watches are parallelogram boxes.
+# Ported from the state WWA maps (state maps/*_wwa.py) so the CONUS/sector WWA
+# product can carry them too -- here EXTENT-FILTERED but UNCLIPPED (the state
+# maps clip each polygon to their state; a CONUS/sector chart keeps the whole
+# polygon of anything that touches the view).
+# ---------------------------------------------------------------------------
+SPC_MCD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
+SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
+MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
+
+# WPC Mesoscale Precipitation Discussions -- the heavy-rain / flash-flood
+# counterpart to the SPC MCDs, from the same IEM host. Drawn as dashed teal
+# polygons with 'MPD ###' tags; teal reads as "water" and stays clear of the
+# violet MCDs, the flood-green WWAs, and the cyan geography.
+WPC_MPD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/wpc_mpd.geojson"
+MPD_COLOR = "#00E5B4"   # aqua-teal
+
+
+def fetch_spc_mcds(timeout=15):
+    """Active SPC Mesoscale Discussions (GeoJSON polygon features) from IEM.
+    Returns [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(SPC_MCD_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC MCD fetch failed: %s", e)
+    return []
+
+
+def fetch_wpc_mpds(timeout=15):
+    """Active WPC Mesoscale Precipitation Discussions (GeoJSON polygon features)
+    from IEM -- the heavy-rain / flash-flood counterpart to the SPC MCDs. Returns
+    [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(WPC_MPD_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("WPC MPD fetch failed: %s", e)
+    return []
+
+
+def fetch_spc_watches(timeout=15):
+    """Active SPC watches (parallelogram GeoJSON features) from IEM. [] on error.
+    WFO county-based watches already arrive via the NWS alerts feed; this adds the
+    SPC-issued watch OUTLINE (the classic tornado/severe box)."""
+    try:
+        r = requests.get(SPC_WATCH_URL, timeout=timeout, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC watch fetch failed: %s", e)
+    return []
+
+
+def _watch_style(props):
+    """(color, legend label) for an SPC watch, robust to the exact schema:
+    prefer a 'type' field (TOR/SVR), else scan the properties for keywords."""
+    t = str(props.get("type", "")).upper()
+    if t == "TOR" or "TORNADO" in t:
+        return "#FF0000", "Tornado Watch (SPC)"
+    if t == "SVR" or "SEVERE" in t:
+        return "#FF9900", "Svr T-storm Watch (SPC)"
+    blob = " ".join(str(v) for v in props.values()).upper()
+    if "TORNADO" in blob:
+        return "#FF0000", "Tornado Watch (SPC)"
+    if "SEVERE" in blob or "SVR" in blob:
+        return "#FF9900", "Svr T-storm Watch (SPC)"
+    return "#FF8C00", "SPC Watch"
+
+
+# ---------------------------------------------------------------------------
 # Fetch
 # ---------------------------------------------------------------------------
 def _geojson_rings(geom):
@@ -222,21 +362,35 @@ def _ring_hits_extent(ring, extent):
                 or max(ys) < lat_min or min(ys) > lat_max)
 
 
-def fetch_active_alerts(extent, timeout=15, events=None, include_statements=False):
-    """Return (alerts, valid_str) for active NWS alerts with polygon geometry
-    intersecting `extent` (lon_min, lon_max, lat_min, lat_max). Each alert is
-    {event, severity, headline, color, rank, rings:[[(lon,lat),...]]}. `events`
-    optionally restricts to a comma-joined NWS event list (lighter payload).
-    Informational "... Statement" products (Special/Marine/Severe Weather
-    Statement) are dropped unless include_statements=True -- they aren't WWAs and
-    would just add gray boxes. Raises on network error -- callers wrap this."""
-    params = {"status": "actual", "message_type": "alert"}
+def _fetch_active_features(events=None, timeout=15):
+    """Raw GeoJSON features from the active-alerts feed (one HTTPS GET). `events`
+    optionally restricts to a comma-joined NWS event list (lighter payload); with
+    no filter it returns the whole national feed, which fetch_alerts partitions
+    into polygon- and zone-based alerts so both share this single download.
+    Raises on network error -- callers wrap this."""
+    # status=actual drops test/exercise/system/draft alerts. We deliberately do
+    # NOT filter message_type: /alerts/active returns the CURRENT in-effect alert,
+    # and one that was later updated/expanded carries messageType=Update (or
+    # Correction), not Alert. Filtering message_type=alert silently dropped every
+    # such updated WWA -- e.g. a Flood Watch that Peachtree City expanded went
+    # missing on the regional/radar overlays while the state map (unfiltered)
+    # still showed it, so the two never matched. A cancelled alert is not active,
+    # so it can't slip through here.
+    params = {"status": "actual"}
     if events:
         params["event"] = ",".join(events)
     r = requests.get(ALERTS_URL, params=params, timeout=timeout,
                      headers={"User-Agent": _UA, "Accept": "application/geo+json"})
     r.raise_for_status()
-    feats = r.json().get("features", [])
+    return r.json().get("features", [])
+
+
+def _build_polygon_alerts(feats, extent, include_statements=False):
+    """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
+    {event, severity, headline, color, rank, rings:[[(lon,lat),...]]}, sorted so
+    severe paints last. Informational "... Statement" products (Special/Marine/
+    Severe Weather Statement) are dropped unless include_statements=True. Pure --
+    no network."""
     alerts = []
     for f in feats:
         p = f.get("properties", {}) or {}
@@ -257,14 +411,24 @@ def fetch_active_alerts(extent, timeout=15, events=None, include_statements=Fals
             "rings": rings,
         })
     alerts.sort(key=lambda a: a["rank"])           # low rank first -> severe on top
+    return alerts
+
+
+def fetch_active_alerts(extent, timeout=15, events=None, include_statements=False):
+    """Return (alerts, valid_str) for active NWS alerts with polygon geometry
+    intersecting `extent` (lon_min, lon_max, lat_min, lat_max). `events`
+    optionally restricts to a comma-joined NWS event list (lighter payload).
+    Raises on network error -- callers wrap this."""
+    feats = _fetch_active_features(events, timeout)
+    alerts = _build_polygon_alerts(feats, extent, include_statements)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     return alerts, valid
 
 
 # ---------------------------------------------------------------------------
-# Zone-based alerts (winter/cold): resolve UGC forecast/county zones to geometry
-# via the per-zone endpoint (the /zones list endpoint drops geometry), cached to
-# disk since zone shapes are static.
+# Zone-based alerts (winter/cold, heat, wind, marine, air quality, ...): resolve
+# UGC forecast/county zones to geometry via the per-zone endpoint (the /zones
+# list endpoint drops geometry), cached to disk since zone shapes are static.
 # ---------------------------------------------------------------------------
 _zone_cache = None
 
@@ -281,12 +445,23 @@ def _load_zone_cache():
 
 
 def _save_zone_cache():
+    # Atomic write (temp file in the same dir + os.replace) so two GUI map jobs
+    # rendering at once can't interleave into a half-written file -- a torn
+    # nws_zone_geom.json would fail to parse next load and silently drop the whole
+    # accumulated cache. os.replace is atomic on the same filesystem.
     try:
-        os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
-        with open(_ZONE_CACHE_FILE, "w") as f:
+        d = os.path.dirname(_ZONE_CACHE_FILE)
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             json.dump(_zone_cache, f)
+        os.replace(tmp, _ZONE_CACHE_FILE)
     except Exception as e:
         log.debug("zone cache save skipped (%s)", e)
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
 
 
 def _zone_type(zid):
@@ -334,22 +509,21 @@ def _shape_rings(geom):
     return []
 
 
-def fetch_zone_alerts(extent, timeout=20, events=None):
-    """Return the zone-based (winter/cold) alerts intersecting `extent`. Each
-    alert's affected forecast/county zones are resolved to geometry and UNIONED
-    (so the warning area shows as one clean boundary, not a mesh of county lines).
-    Raises on the alerts fetch -- callers wrap this."""
-    events = events or WINTER_ZONE_EVENTS
-    r = requests.get(ALERTS_URL, timeout=timeout,
-                     params={"status": "actual", "message_type": "alert",
-                             "event": ",".join(events)},
-                     headers={"User-Agent": _UA, "Accept": "application/geo+json"})
-    r.raise_for_status()
+def _build_zone_alerts(feats, extent, timeout=15, keep=None):
+    """Zone-based (non-polygon) alerts from raw `feats` intersecting `extent`.
+    Each alert's affected forecast/county zones are resolved to geometry and
+    UNIONED (so the area shows as one clean boundary, not a mesh of county lines).
+    `keep(event)` filters which products to include (default: every zone WWA).
+    Does the per-zone geometry fetch; raises only if that fetch is wrapped by the
+    caller. Otherwise pure over `feats`."""
+    keep = keep or _is_zone_wwa
     per_alert, ids = [], set()
-    for f in r.json().get("features", []):
+    for f in feats:
         if f.get("geometry") is not None:
             continue                              # polygon-carrying -> storm path
         p = f.get("properties", {}) or {}
+        if not keep(p.get("event", "") or ""):
+            continue
         zids = [u.rstrip("/").split("/")[-1] for u in (p.get("affectedZones") or [])]
         zids = [z for z in zids if z]
         if not zids:
@@ -389,17 +563,37 @@ def fetch_zone_alerts(extent, timeout=20, events=None):
     return alerts
 
 
+def fetch_zone_alerts(extent, timeout=20, events=None):
+    """Return the zone-based alerts intersecting `extent`. With no `events` the
+    whole active feed is pulled and every zone WWA kept (see _is_zone_wwa); pass
+    `events` to restrict to a specific comma-joined NWS event list. Raises on the
+    alerts fetch -- callers wrap this."""
+    feats = _fetch_active_features(events, timeout)
+    keep = None if not events else (lambda e: True)   # explicit list -> keep all
+    return _build_zone_alerts(feats, extent, timeout=min(timeout, 15), keep=keep)
+
+
 def fetch_alerts(extent, timeout=15, winter=True):
-    """Merged (storm-based polygon + optional winter/cold zone-based) alerts for
-    `extent`, sorted so severe paints last. Returns (alerts, valid_str). The
-    storm-based fetch's failure propagates; winter is best-effort (logged, then
-    skipped) so a zone-endpoint hiccup never blanks the convective warnings."""
-    alerts, valid = fetch_active_alerts(extent, timeout=timeout)
+    """Merged (storm-based polygon + optional zone-based) alerts for `extent`,
+    sorted so severe paints last. Returns (alerts, valid_str). When `winter` is
+    set, the zone-resolved pass adds EVERY zone-based W/W/A that carries no
+    polygon -- the winter/cold suite, the flood/heat/fire/wind/marine/air-quality
+    families, etc. -- which would otherwise be dropped. The whole active feed is
+    downloaded ONCE and partitioned into the polygon and zone passes. The
+    polygon fetch's failure propagates; the zone pass is best-effort (logged,
+    then skipped) so a zone-endpoint hiccup never blanks the convective warnings.
+
+    (`winter` is a legacy name -- it now toggles ALL zone-based alerts, not just
+    the winter suite; kept for the existing callers.)"""
+    feats = _fetch_active_features(timeout=timeout)
+    alerts = _build_polygon_alerts(feats, extent)
+    valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if winter:
         try:
-            alerts = alerts + fetch_zone_alerts(extent, timeout=max(timeout, 20))
+            alerts = alerts + _build_zone_alerts(feats, extent,
+                                                 timeout=max(timeout, 20))
         except Exception as e:
-            log.warning("Winter zone alerts skipped (%s)", e)
+            log.warning("Zone-based alerts skipped (%s)", e)
     alerts.sort(key=lambda a: a["rank"])
     return alerts, valid
 
@@ -407,6 +601,21 @@ def fetch_alerts(extent, timeout=15, winter=True):
 # ---------------------------------------------------------------------------
 # Draw
 # ---------------------------------------------------------------------------
+def alert_legend_handles(alerts, limit=8):
+    """Ordered (most-severe-first) legend Patches for pre-fetched `alerts`, plus
+    the count of events beyond `limit`. Shared by draw_alerts' own legend and by
+    callers that build ONE combined legend (e.g. the CONUS WWA product, which
+    merges these with the SPC watch/MD handles)."""
+    seen = {}
+    for a in alerts:
+        seen.setdefault(a["event"], wwa_style(a["event"], a["color"]))
+    ordered = sorted(seen.items(), key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
+    handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35), edgecolor=c,
+                              linewidth=2, hatch=h, label=ev)
+               for ev, (c, h) in ordered[:limit]]
+    return handles, max(0, len(ordered) - limit)
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF"):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
@@ -437,13 +646,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             ax.add_patch(outline)
 
     if legend and seen:
-        # Most-severe events first in the legend, capped so it never sprawls.
-        ordered = sorted(seen.items(),
-                         key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
-        handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35),
-                                  edgecolor=c, linewidth=2, hatch=h, label=ev)
-                   for ev, (c, h) in ordered[:8]]
-        extra = len(ordered) - 8
+        handles, extra = alert_legend_handles(alerts)
         leg = ax.legend(handles=handles, loc="lower left", fontsize=8,
                         title=f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}",
                         framealpha=0.82, facecolor="#0b1016", edgecolor=accent,
@@ -473,3 +676,250 @@ def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
         return 0, valid
     log.info("WWA overlay: %d active hazard polygon(s) drawn.", n)
     return n, valid
+
+
+# ---------------------------------------------------------------------------
+# SPC watches + Mesoscale Discussions -- draw. Watches belong on the CONUS/sector
+# WWA product (they're official hazard products). The Mesoscale Discussions (SPC
+# MCDs + WPC MPDs) are drawn on the dedicated Mesoscale Discussions chart instead
+# (draw_spc_mcds + draw_wpc_mpds) so the hazard maps stay uncluttered.
+# ---------------------------------------------------------------------------
+def draw_spc_watches(ax, extent, *, watch_zorder=6.2):
+    """Fetch + draw active SPC watches (parallelogram outlines) onto PlateCarree
+    axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
+    clipped -- a box that touches the view is drawn whole. Returns
+    {'watches': n, 'handles': [Patch, ...]} so the caller can fold the legend
+    entries into a combined 'Active Hazards' legend. Never raises: on any failure
+    it logs and returns what it managed to draw."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}                                    # label -> Patch (dedup)
+    n_watch = 0
+    for feat in fetch_spc_watches():
+        props = feat.get("properties", {}) or {}
+        color, label = _watch_style(props)
+        drew = False
+        for ring in _geojson_rings(feat.get("geometry")):
+            if len(ring) < 3 or not _ring_hits_extent(ring, extent):
+                continue
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=color, edgecolor="none",
+                alpha=0.08, zorder=watch_zorder, transform=ccrs.PlateCarree()))
+            box = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=color,
+                linewidth=2.8, alpha=0.95, zorder=watch_zorder + 0.02,
+                transform=ccrs.PlateCarree())
+            box.set_path_effects(stroke)
+            ax.add_patch(box)
+            drew = True
+        if drew:
+            n_watch += 1
+            handles.setdefault(label, mpatches.Patch(
+                facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
+                linewidth=2.2, label=label))
+    log.info("SPC watches: %d in view.", n_watch)
+    return {"watches": n_watch, "handles": list(handles.values())}
+
+
+def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
+    """Fetch + draw active SPC Mesoscale Discussions (dashed violet polygons with
+    'MD ###' tags) onto PlateCarree axis `ax`, filtered to `extent` but NOT
+    clipped. The severe-convective counterpart to the teal WPC MPDs; both are the
+    content of the dedicated Mesoscale Discussions chart. Returns
+    {'mds': n, 'handles': [Patch, ...]}. Never raises."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}
+    n_md = 0
+    for feat in fetch_spc_mcds():
+        props = feat.get("properties", {}) or {}
+        num = props.get("num", "")
+        rings = [r for r in _geojson_rings(feat.get("geometry"))
+                 if len(r) >= 3 and _ring_hits_extent(r, extent)]
+        if not rings:
+            continue
+        for ring in rings:
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=MD_COLOR, edgecolor="none",
+                alpha=0.05, zorder=md_zorder, transform=ccrs.PlateCarree()))
+            out = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=MD_COLOR,
+                linewidth=2.2, linestyle="--", alpha=0.95,
+                zorder=md_zorder + 0.02, transform=ccrs.PlateCarree())
+            out.set_path_effects(stroke)
+            ax.add_patch(out)
+        # One 'MD ###' tag per discussion, at the centroid of its largest piece.
+        if label_mds and num != "":
+            try:
+                cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
+                ax.text(cen.x, cen.y, f"MD {num}", ha="center", va="center",
+                        fontsize=8, fontweight="bold", color="white",
+                        zorder=md_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
+                                  edgecolor="white", linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+            except Exception:
+                pass
+        n_md += 1
+        handles.setdefault("SPC Mesoscale Discussion", mpatches.Patch(
+            facecolor=mcolors.to_rgba(MD_COLOR, 0.10), edgecolor=MD_COLOR,
+            linewidth=2.0, linestyle="--", label="SPC Mesoscale Discussion"))
+    log.info("SPC MCD overlay: %d mesoscale discussion(s) in view.", n_md)
+    return {"mds": n_md, "handles": list(handles.values())}
+
+
+def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
+    """Fetch + draw active WPC Mesoscale Precipitation Discussions (dashed teal
+    polygons with 'MPD ###' tags) onto PlateCarree axis `ax`, filtered to `extent`
+    (lon_min, lon_max, lat_min, lat_max) but NOT clipped -- a polygon that touches
+    the view is drawn whole. These are WPC's heavy-rain / flash-flood counterpart
+    to the violet SPC MCDs. Returns {'mpds': n, 'handles': [Patch, ...]} so the
+    caller can fold the legend entry into one combined 'Active Hazards' legend.
+    Never raises: on any failure it logs and returns what it managed to draw."""
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    handles = {}
+    n_mpd = 0
+    for feat in fetch_wpc_mpds():
+        props = feat.get("properties", {}) or {}
+        num = props.get("num", "")
+        rings = [r for r in _geojson_rings(feat.get("geometry"))
+                 if len(r) >= 3 and _ring_hits_extent(r, extent)]
+        if not rings:
+            continue
+        for ring in rings:
+            ax.add_patch(mpatches.Polygon(
+                ring, closed=True, facecolor=MPD_COLOR, edgecolor="none",
+                alpha=0.05, zorder=mpd_zorder, transform=ccrs.PlateCarree()))
+            out = mpatches.Polygon(
+                ring, closed=True, facecolor="none", edgecolor=MPD_COLOR,
+                linewidth=2.2, linestyle="--", alpha=0.95,
+                zorder=mpd_zorder + 0.02, transform=ccrs.PlateCarree())
+            out.set_path_effects(stroke)
+            ax.add_patch(out)
+        # One 'MPD ###' tag per discussion, at the centroid of its largest piece.
+        if label_mpds and num != "":
+            try:
+                cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
+                ax.text(cen.x, cen.y, f"MPD {num}", ha="center", va="center",
+                        fontsize=8, fontweight="bold", color="white",
+                        zorder=mpd_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=MPD_COLOR,
+                                  edgecolor="white", linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+            except Exception:
+                pass
+        n_mpd += 1
+        handles.setdefault("WPC Mesoscale Precip Disc.", mpatches.Patch(
+            facecolor=mcolors.to_rgba(MPD_COLOR, 0.10), edgecolor=MPD_COLOR,
+            linewidth=2.0, linestyle="--", label="WPC Mesoscale Precip Disc."))
+
+    log.info("WPC MPD overlay: %d mesoscale precip discussion(s) in view.", n_mpd)
+    return {"mpds": n_mpd, "handles": list(handles.values())}
+
+
+# ---------------------------------------------------------------------------
+# Mesoscale-discussion TEXT -- fetch the raw product narrative (IEM nwstext) and
+# distill a compact terminal summary (number, issuing center, valid window,
+# 'Concerning', and the SUMMARY paragraph). The GeoJSON feeds carry only
+# metadata, so the narrative needs one extra GET per discussion. Best-effort:
+# these never raise, so a text hiccup can't blank the map that called them.
+# ---------------------------------------------------------------------------
+IEM_TEXT_URL = "https://mesonet.agron.iastate.edu/api/1/nwstext/{pid}"
+
+
+def _feature_product_id(props):
+    """The IEM text-product id for a discussion feature, across schema variants."""
+    for k in ("product_id", "prod_id", "productid", "product"):
+        v = props.get(k)
+        if v:
+            return str(v)
+    return ""
+
+
+def fetch_product_text(product_id, timeout=15):
+    """Raw NWS text-product body for `product_id` (IEM nwstext API), or '' on any
+    error / empty id. Pure network read -- never raises."""
+    if not product_id:
+        return ""
+    try:
+        r = requests.get(IEM_TEXT_URL.format(pid=product_id), timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.text or ""
+    except Exception as e:
+        log.debug("product-text fetch failed for %s: %s", product_id, e)
+    return ""
+
+
+def _extract_summary(text):
+    """The 'SUMMARY...' paragraph of a mesoscale discussion, whitespace-collapsed,
+    or '' if none. Stops at the next blank line or the following '...' heading
+    (e.g. 'DISCUSSION...')."""
+    if not text:
+        return ""
+    import re
+    m = re.search(r"SUMMARY\.\.\.(.*?)(?:\n\s*\n|\n[A-Z][A-Z ]+\.\.\.)", text,
+                  re.S | re.I)
+    if not m:
+        return ""
+    return " ".join(m.group(1).split())
+
+
+def _fmt_z(iso):
+    """'HH:MMZ' from an ISO8601 UTC timestamp, or '' if unparseable."""
+    if not iso:
+        return ""
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        return datetime.fromisoformat(s).astimezone(timezone.utc).strftime("%H:%MZ")
+    except Exception:
+        return ""
+
+
+def discussion_summaries(extent, *, fetch_text=True):
+    """Active SPC MCDs + WPC MPDs intersecting `extent`, as compact summary dicts
+    (ordered SPC then WPC) for the terminal / a chart panel:
+        {kind, center, num, issued, expires, concerning, summary}
+    `kind` is 'SPC MCD' or 'WPC MPD'. With fetch_text=False the SUMMARY paragraph
+    is skipped (no per-discussion text GET). Never raises."""
+    out = []
+    for kind, center, feats in (
+            ("SPC MCD", "SPC", fetch_spc_mcds()),
+            ("WPC MPD", "WPC", fetch_wpc_mpds())):
+        for feat in feats:
+            rings = [r for r in _geojson_rings(feat.get("geometry"))
+                     if len(r) >= 3 and _ring_hits_extent(r, extent)]
+            if not rings:
+                continue
+            p = feat.get("properties", {}) or {}
+            summary = ""
+            if fetch_text:
+                summary = _extract_summary(fetch_product_text(_feature_product_id(p)))
+            out.append({
+                "kind": kind, "center": center,
+                "num": p.get("num", ""),
+                "issued": _fmt_z(p.get("issue")),
+                "expires": _fmt_z(p.get("expire")),
+                "concerning": " ".join(str(p.get("concerning") or "").split()),
+                "summary": summary,
+            })
+    return out
+
+
+def print_discussion_summaries(extent, *, printer=print, fetch_text=True):
+    """Print a compact terminal summary block for every active SPC MCD / WPC MPD
+    intersecting `extent`. Returns the number printed. Never raises."""
+    try:
+        items = discussion_summaries(extent, fetch_text=fetch_text)
+    except Exception as e:
+        log.warning("Discussion summary skipped (%s)", e)
+        return 0
+    if not items:
+        printer("  (no active SPC/WPC mesoscale discussions in view)")
+        return 0
+    for d in items:
+        valid = f"{d['issued']} - {d['expires']}".strip(" -")
+        printer(f"  ▶ {d['kind']} #{d['num']}   valid {valid}".rstrip())
+        if d["concerning"]:
+            printer(f"      Concerning: {d['concerning']}")
+        if d["summary"]:
+            printer(f"      Summary: {d['summary']}")
+    return len(items)

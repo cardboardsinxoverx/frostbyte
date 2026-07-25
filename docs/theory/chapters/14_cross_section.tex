@@ -1,0 +1,91 @@
+\chapter{Vertical Cross-Section Diagnostics}
+\label{ch:xsection}
+
+A cross section resamples the model onto a great-circle route and a log-pressure
+vertical axis, then diagnoses turbulence, static stability, and the tropopause along
+it. The turbulence index is the analytical heart of the product.
+
+\section{The route and its distance axis}
+
+A multi-waypoint route is densified along the geodesic and each leg regridded by
+\textsc{MetPy}'s great-circle \texttt{cross\_section}. The along-track distance axis
+is the cumulative WGS84 geodesic length converted to nautical miles,
+\begin{equation}
+  s_i=\frac{1}{1852}\sum_{k\le i}\big\lVert\text{geod}(\lambda_{k},\phi_{k}\to\lambda_{k+1},\phi_{k+1})\big\rVert,
+  \label{eq:trackdist}
+\end{equation}
+computed with \texttt{pyproj.Geod(ellps='WGS84')} rather than a spherical haversine.
+
+\section{Shear, stability, and the Richardson number}
+
+Working in geopotential-height coordinates, with potential temperature
+$\theta=T(10^{5}/p)^{0.2854}$ and $g=9.80665$, the engine forms the vertical wind
+shear, the Brunt--Väisälä frequency, and their ratio:
+\begin{align}
+  s^{2}&=\Bigl(\dd{u}{z}\Bigr)^{2}+\Bigl(\dd{v}{z}\Bigr)^{2}, &
+  N^{2}&=\frac{g}{\theta}\dd{\theta}{z}, &
+  \mathrm{Ri}&=\frac{N^{2}}{\max(s^{2},10^{-12})}.
+  \label{eq:richardson}
+\end{align}
+Small Richardson number---strong shear relative to stability---flags the
+Kelvin--Helmholtz instability responsible for clear-air turbulence.
+
+\section{The Ellrod turbulence index}
+
+Clear-air turbulence is diagnosed with the \citet{ellrod1992} index: the product of
+vertical wind shear and total deformation, here modulated by a Richardson gate:
+
+\begin{modelbox}[Model — Richardson-gated Ellrod index (\texttt{cross\_section.py})]
+\begin{equation}
+  \mathrm{TI}=\sqrt{s^{2}}\;\cdot\;\mathrm{DEF}\;\cdot\;
+  \underbrace{\operatorname{clip}\!\Bigl(\frac{4-\mathrm{Ri}}{4-1},\,0.3,\,1\Bigr)}_{\text{Ri gate}}
+  \;\cdot\;10^{7},
+  \label{eq:ellrod}
+\end{equation}
+\end{modelbox}
+
+\noindent
+where $\mathrm{DEF}$ is the total deformation $\sqrt{D_{\text{st}}^{2}+D_{\text{sh}}^{2}}$
+computed by \textsc{MetPy} on the native grid (stretching plus shearing
+deformation). The gate ramps the index from a floor of $0.3$ at $\mathrm{Ri}=4$ to
+full weight at $\mathrm{Ri}=1$. Where deformation is unavailable, a fallback uses the
+Ri-gated raw shear in knots per kilofoot with a tighter gate (full at
+$\mathrm{Ri}=0.25$, off by $\mathrm{Ri}=2$).
+
+\section{Tropopause and isentropes}
+
+The tropopause is located by the WMO thermal definition: the lowest level at or above
+$500\,\si{\hecto\pascal}$ where the lapse rate $-\mathrm{d}T/\mathrm{d}z$ falls to
+$2\,\si{\kelvin\per\kilo\meter}$ and the mean lapse over the $2\,\si{\kilo\meter}$
+layer above also stays $\le2\,\si{\kelvin\per\kilo\meter}$. Isentropes are drawn as
+$\theta$ contours at an $8$- or $16\,\si{\kelvin}$ interval; secondary fields include a
+$500$--$850\,\si{\hecto\pascal}$ bulk-shear line and layered icing and contrail masks.
+
+\begin{constbox}[Constants — cross section]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Geodesy & WGS84 \texttt{Geod}; $1\ \si{\nmi}=1852\ \si{\meter}$ \\
+Ri gate (Ellrod) & full at $\mathrm{Ri}=1$, floor $0.3$ by $\mathrm{Ri}=4$ \\
+Ri gate (fallback) & full at $\mathrm{Ri}=0.25$, off by $2$ \\
+Tropopause & WMO $2\ \si{\kelvin\per\kilo\meter}$, above $500\ \si{\hecto\pascal}$ \\
+Isentrope interval & $8$ or $16\ \si{\kelvin}$ \\
+Vertical axis & log-pressure, levels $1000$--$100\ \si{\hecto\pascal}$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} Multi-model (GFS/RAP/HRRR) vertical cross sections along arbitrary
+waypoint routes, with turbulence, Richardson number, isentropes, tropopause, jet
+cores, and icing/contrail layers (\texttt{cross\_section.py}), including date/time
+and animation modes.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} Diagnostics differentiate in geopotential-height space
+(columns re-sorted by height); the tropopause returns \texttt{None} unless at least
+half the columns resolve, then is gap-filled and smoothed. HRRR feeds top near
+$500\,\si{\hecto\pascal}$ and carry fewer isobaric levels, so the vertical axis is
+capped accordingly.
+\end{implnote}

@@ -174,6 +174,21 @@ def _finalize_plot(label_axes, line_axes, legends):
             leg.set_zorder(1000)
 
 
+def _zulu_date_axis(ax, maxticks=12):
+    """UTC date x-axis labeled with the Zulu hour (e.g. 'Jul-20 12Z'), shared by
+    the consensus / shear / Dvorak charts so their axes match. A bare '%b-%d'
+    printed the same day twice under the auto-locator's 12-hourly ticks
+    (Jul-20, Jul-20, ...); adding the hour makes every tick unique and keeps the
+    axis explicitly in UTC. Tick density stays adaptive (AutoDateLocator) so it
+    reads well for both the few-day real-time ADT list and multi-week best
+    tracks, always anchored on synoptic hours."""
+    ax.xaxis_date()
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=maxticks))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d %HZ"))
+    for lb in ax.get_xticklabels():
+        lb.set_rotation(30); lb.set_ha("right"); lb.set_rotation_mode("anchor")
+
+
 def _dbg(msg):
     """Visible [tcdiag] progress line on stderr (terminal + GUI job log)."""
     print(f"[tcdiag] {msg}", file=sys.stderr, flush=True)
@@ -663,12 +678,12 @@ def plot_consensus(ids, out_path, metric="vmax"):
                 path_effects=[pe.withStroke(linewidth=5, foreground="black")])
 
     ax.set_ylabel("Minimum Central Pressure (hPa)" if is_mslp
-                  else "Maximum Sustained Wind (kt)", weight="bold")
-    ax.set_xlabel("Date (UTC)", weight="bold")
+                  else "Maximum Sustained Wind (kt)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
-    for lb in ax.get_xticklabels():
-        lb.set_rotation(0); lb.set_weight("bold")
+    _zulu_date_axis(ax)
     for sp in ax.spines.values():
         sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
     leg = ax.legend(loc="upper left", framealpha=0.9)
@@ -913,11 +928,13 @@ def plot_shear(ids, out_path, hoursfwd=0):
         ax.plot(mdates.date2num(datetime.now(UTC)), snap["vmag_kt"], marker="*",
                 ms=19, color="#FF3DFF", mec="white", mew=1.1, zorder=8)
 
-    ax.set_ylabel("Vertical Wind Shear (kt)", weight="bold")
-    ax2.set_ylabel("Best-Track Intensity (kt)", weight="bold", color="white")
-    ax.set_xlabel("Date (UTC)", weight="bold")
-    ax.xaxis_date()
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
+    ax.set_ylabel("Vertical Wind Shear (kt)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax2.set_ylabel("Best-Track Intensity (kt)", weight="bold",
+                   color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    _zulu_date_axis(ax)
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
     ax.set_xlim(x.min() - 0.4, x.max() + 0.4)
     for a in (ax, ax2):
@@ -1015,7 +1032,15 @@ def fetch_adt_scenes(ids):
             except Exception:
                 return None
         ci = _n(2)
-        if ci is None:
+        # The ADT list writes CI=0.0 / Vmax=0.0 / adjT=0.0 (scene N/A) as its "no
+        # fix this frame" sentinel -- bad image, data gap, or no classifiable
+        # scene. Dvorak CI is floored at 1.0, so a sub-1.0 value is never a real
+        # estimate; drop the record. Left in, _n() passes the finite 0.0 through
+        # and the CI/adjT lines plot AT 0.0, i.e. spike straight down to the y=1
+        # floor and back (same failure as a missing ob plotted as a real 0 --
+        # cf. the meteogram, where missing METAR temp/dewpoint are coerced to NaN
+        # and dropped rather than drawn). Dropping keeps the trend continuous.
+        if ci is None or ci < 1.0:
             continue
         m = re.search(r"\b(EYE|PINHLE|MEYE|LGEYE|CRVBND|IRRCDO|UNIFRM|EMBC|CDO|SHEAR)\b", ln)
         recs.append({"t": t, "ci": ci, "adjT": _n(6), "vmax": _n(4),
@@ -1100,10 +1125,11 @@ def plot_dvorak(ids, out_path):
 
     ax.set_ylim(1, 9)
     ax.set_yticks(range(1, 10))
-    ax.set_ylabel("Dvorak  T# / CI#", weight="bold")
-    ax.set_xlabel("Date (UTC)", weight="bold")
-    ax.xaxis_date()
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%d"))
+    ax.set_ylabel("Dvorak  T# / CI#", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    ax.set_xlabel("Date (UTC)", weight="bold",
+                  color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
+    _zulu_date_axis(ax)
     ax.grid(True, color=GRID_COLOR, linestyle=":", alpha=0.5, zorder=0)
 
     # Right axis = MSW (kt) via the Dvorak table: ticks at 0.5-CI steps, labeled in kt.
@@ -1111,7 +1137,8 @@ def plot_dvorak(ids, out_path):
     ci2 = np.arange(1.5, 9.001, 0.5)
     ax2.set_yticks(ci2)
     ax2.set_yticklabels([str(int(round(_ci_to_kt(c)))) for c in ci2])
-    ax2.set_ylabel("MSW (kt, Dvorak scale)", weight="bold", color="white")
+    ax2.set_ylabel("MSW (kt, Dvorak scale)", weight="bold",
+                   color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
     ax2.tick_params(colors="white")
 
     xs = [mdates.date2num(r["t"]) for r in (adt or aidt)]
@@ -1120,20 +1147,25 @@ def plot_dvorak(ids, out_path):
         for sp in a.spines.values():
             sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
 
+    # --- COMBINED LEGEND: one box, top-left. Both groups -- the intensity
+    # curves, then the ADT scene-type color key -- stacked in a single frame,
+    # separated by bold, handle-less header rows (was two separate legends).
     scene_h = [Line2D([0], [0], color=c, lw=3.2, label=lab) for lab, c in _SCENE_LEGEND]
     scene_h.append(Line2D([0], [0], color="#9AA0A6", lw=2.4, ls=(0, (4, 3)), label="Land"))
     other_h = [Line2D([0], [0], color="#00E5FF", lw=1.4, label="ADT T# Adj"),
                Line2D([0], [0], color="#B24BF3", lw=2.0, label="AiDT"),
                Line2D([0], [0], color="white", lw=2.4, label="Best Track")]
-    leg1 = ax2.legend(handles=scene_h, loc="lower right", title="ADT Scene Types",
-                      framealpha=0.9, fontsize=8.5)
-    leg1.get_title().set_color("white")
-    style_legend(leg1); ax2.add_artist(leg1)
-    leg2 = ax2.legend(handles=other_h, loc="upper left", title="Other Intensities",
-                      framealpha=0.9, fontsize=8.5)
-    leg2.get_title().set_color("white")
-    style_legend(leg2)
-    _finalize_plot([ax, ax2], [ax], [leg1, leg2])
+    _HDRS = ("Other Intensities", "ADT Scene Types")
+    def _hdr(text):                        # blank-handle row used as a group header
+        return Line2D([], [], linestyle="none", marker="none", label=text)
+    handles = [_hdr(_HDRS[0]), *other_h, _hdr(_HDRS[1]), *scene_h]
+    leg = ax2.legend(handles=handles, loc="upper left", framealpha=0.9,
+                     fontsize=8.5, labelspacing=0.4, borderpad=0.8)
+    style_legend(leg)
+    for t in leg.get_texts():              # bold the two group headers
+        if t.get_text() in _HDRS:
+            t.set_fontweight("bold")
+    _finalize_plot([ax, ax2], [ax], [leg])
 
     title = f"Dvorak Intensity Trend  —  {name} ({ids['short']}, {ids['year']})"
     try:

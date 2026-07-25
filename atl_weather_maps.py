@@ -87,6 +87,10 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
@@ -94,13 +98,20 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # 1. ATLANTIC REGION CONFIG
 # ====================================================================
 # [W, E, S, N] in degrees_east / north. Gulf of Mexico & US East Coast across
-# the tropical MDR to the eastern Atlantic, tropics through NH midlatitudes.
-# East edge at +5 (past Greenwich): waves are analyzed from the moment they
-# exit Africa. Displayable on 500wv because that product now rides the
-# GOES-East + Meteosat-0° cross-agency WV composite (GOES-East alone is limb
-# mush out east); GFS is global so the data side doesn't care, and
-# _clamped_box already allowed east of 0.
-ATL_EXTENT = [-100.0, 5.0, 10.0, 50.0]
+# the tropical MDR to the West African coast, tropics through NH midlatitudes.
+# The box is sized to the SAME ~1.87 aspect ratio as the WPac/EPac/CPac adapters
+# (84° wide x 45° tall) so it fills the 18x11 figure identically instead of
+# rendering as a letterboxed wide strip — the east edge lands at 16W (past
+# Dakar / the Cape Verde genesis region, the eastern edge of the hurricane MDR)
+# and the south edge drops to 5N so the tropical-wave / ITCZ belt is captured.
+ATL_EXTENT = [-100.0, -16.0, 5.0, 50.0]
+
+# Tropical waves are a deep-tropical feature — cap their drawn northern extent so
+# a wave with no explicit "from A to B" latitudes in the TWD can't default to the
+# map top (50N) and paint a full-height line down the chart. NHC waves rarely
+# reach past ~25N before losing their identity to the subtropical ridge.
+WAVE_LAT_N_MAX = 25.0
+WAVE_LAT_N_DEFAULT = 20.0
 
 # GFS 0.25 deg global — the drop-in replacement for RAP/HRRR/RTMA over any basin.
 GFS_CATALOG = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
@@ -442,6 +453,8 @@ def fetch_gfs_surface(extent):
         g_p = regrid(mslp_hpa, 2.0)
 
         logging.info("GFS surface fields regridded to 0.1 deg.")
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = wm.blend_icon_surface(
+            grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent)
         return grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p
     except Exception as e:
         logging.error(f"GFS surface fetch failed: {e}")
@@ -513,7 +526,8 @@ def parse_twd_tropical_waves(twd_text, default_south=None):
             lat_n, lat_s = float(sm.group(1)), default_south
         else:
             nm = re.search(r'(\d{1,2}(?:\.\d)?)\s*N', p)
-            lat_n, lat_s = (float(nm.group(1)), default_south) if nm else (ATL_EXTENT[3], default_south)
+            lat_n, lat_s = (float(nm.group(1)), default_south) if nm else (WAVE_LAT_N_DEFAULT, default_south)
+        lat_n = min(lat_n, WAVE_LAT_N_MAX)   # never let a wave axis climb out of the tropics
         mm = re.search(r'moving\s+([a-z\- ]+?\s+(?:at\s+|near\s+|about\s+)?\d{1,2}(?:\s*to\s*\d{1,2})?\s*kt)', p, re.I)
         waves.append({'lon': round(lon, 1), 'lat_north': lat_n, 'lat_south': lat_s,
                       'motion': (mm.group(1) if mm else ''), 'raw': p})
@@ -534,7 +548,7 @@ def _crosscheck_waves_700(waves, tol_deg=5.0, vort_thresh=4.0):
     vort = wm.compute_vorticity(d['u'], d['v'], lat2d, lon2d)
     for w in waves:
         ls = max(w['lat_south'] if w['lat_south'] is not None else ATL_EXTENT[2], ATL_EXTENT[2])
-        ln = min(w['lat_north'] if w['lat_north'] is not None else ATL_EXTENT[3], ATL_EXTENT[3])
+        ln = min(w['lat_north'] if w['lat_north'] is not None else WAVE_LAT_N_MAX, WAVE_LAT_N_MAX)
         band = (lat2d >= ls) & (lat2d <= ln) & (np.abs(lon2d - w['lon']) <= tol_deg)
         if np.any(band):
             w['confirmed'] = bool(np.nanmax(np.where(band, vort, np.nan)) >= vort_thresh)
@@ -552,7 +566,7 @@ def plot_tropical_waves(ax, waves, color='#FFC400'):
     for w in waves:
         lon = w['lon']
         ls = max(w['lat_south'] if w['lat_south'] is not None else ATL_EXTENT[2], ATL_EXTENT[2])
-        ln = min(w['lat_north'] if w['lat_north'] is not None else ATL_EXTENT[3], ATL_EXTENT[3])
+        ln = min(w['lat_north'] if w['lat_north'] is not None else WAVE_LAT_N_MAX, WAVE_LAT_N_MAX)
         if ln <= ls or not (ATL_EXTENT[0] <= lon <= ATL_EXTENT[1]):
             continue
         lats = np.linspace(ls, ln, 60)
@@ -951,12 +965,24 @@ def _apply_region_patches():
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_atl_cities
 
-    # TC-aware midlatitude shortwave axes (tropical waves get the TWD overlay).
-    wm.draw_shortwave_axes = draw_shortwave_axes_atl
+    # Shortwave axes: the engine's plane height-curvature spine method
+    # supersedes the v=0 port this module carried (draw_shortwave_axes_atl
+    # above is retained as reference only, mideast-style). The two regional
+    # contracts survive as engine knobs: min_seed_lat keeps axes out of
+    # tropical-wave country (the TWD overlay owns south of 18N), and
+    # tc_suppress vetoes anchoring/axes through hurricanes — a closed low
+    # whose smoothed vorticity core reaches TC strength gets a 900-km
+    # exclusion instead of an axis.
+    import functools
+    wm.draw_shortwave_axes = functools.partial(wm.draw_shortwave_axes,
+                                               min_seed_lat=18.0,
+                                               tc_suppress=True)
 
-    # Collapse the vertical letterbox bands the 2.6:1 Atlantic box leaves in the
-    # shared 18x11 figure (pipeline products; run_mslp calls it directly).
-    wm.POST_SAVE_HOOK = _compact_rows
+    # The Atlantic box is now the same ~1.87 aspect as the Pacific adapters, so
+    # it fills the 18x11 figure the same way — trim the thin side bands with the
+    # shared _crop_sides (as WPac/EPac/CPac do) instead of the old row-compact
+    # the wide 2.6:1 box needed. _compact_rows is kept above for reference only.
+    wm.POST_SAVE_HOOK = wm._crop_sides
 
 
 # ====================================================================
@@ -1145,7 +1171,7 @@ def run_mslp():
     if FHR <= 0:
         wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=ATL_EXTENT)
 
-    fig = plt.figure(figsize=(17, 11), facecolor=wm.FIG_BG_COLOR)
+    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(ATL_EXTENT, crs=ccrs.PlateCarree())
 
@@ -1250,9 +1276,18 @@ def run_mslp():
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(
         wm.OUTPUT_DIR, f"atl_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
-    _compact_rows(out_path)   # saved outside the pipeline -> hook won't fire
+    # Now the box fills the frame (same ~1.87 aspect as the Pacific adapters),
+    # so use the shared side-crop like them instead of the old row-compact that
+    # the too-wide 2.6:1 box needed. Saved outside the pipeline -> invoke the hook.
+    if callable(wm.POST_SAVE_HOOK):
+        try:
+            wm.POST_SAVE_HOOK(out_path)
+        except Exception as _e:
+            logging.warning(f"Side-crop skipped for {os.path.basename(out_path)}: {_e}")
     logging.info(f"✅ Atlantic surface analysis saved: {out_path}")
 
 
@@ -1613,6 +1648,7 @@ def main():
     for i, h in enumerate(hours):
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
         if len(hours) > 1:
             print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
                   f"Rendering F{h:03d}...", flush=True)

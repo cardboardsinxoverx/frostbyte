@@ -1,0 +1,109 @@
+\chapter{Radio Meteorology and Space Weather}
+\label{ch:radio}
+
+The radio and space-weather suite mixes one genuinely computed physical field---the
+tropospheric refractivity that governs radar and VHF ducting---with solar geometry and
+a set of ingested ionospheric products. This chapter is explicit about which is which.
+
+\section{Tropospheric refractivity and ducting}
+\label{sec:ducting}
+
+Radio waves bend toward higher refractivity. The atmospheric radio refractivity, in
+$N$-units, combines a dry (density) term and a wet (vapour) term
+\citep{beandutton1966}:
+
+\begin{modelbox}[Model — radio refractivity (\texttt{compute\_ducting\_index})]
+\begin{equation}
+  N=77.6\,\frac{p}{T}+3.73\times10^{5}\,\frac{e}{T^{2}},
+  \label{eq:refractivity}
+\end{equation}
+\end{modelbox}
+
+\noindent
+with $p$ and vapour pressure $e$ in hectopascals and $T$ in kelvin; $e$ comes from the
+Bolton saturation pressure and the relative humidity. Because the Earth curves, the
+propagation-relevant quantity is the \emph{modified} refractivity
+\begin{equation}
+  M = N + \frac{h}{a}\times10^{6} = N + 0.157\,h\quad(h\ \text{in metres}),
+  \label{eq:modrefract}
+\end{equation}
+and a trapping duct forms wherever $M$ decreases with height, i.e.\ where the
+refractivity lapse exceeds the curvature term:
+\begin{equation}
+  -\dd{N}{z}\ \ge\ 157\ \frac{N\text{-units}}{\si{\kilo\meter}}
+  \quad\Longleftrightarrow\quad \dd{M}{z}<0.
+  \label{eq:ductcrit}
+\end{equation}
+The ducting index is the maximum refractivity lapse over the lowest
+$\sim2\,\si{\kilo\meter}$; the standard atmosphere sits near
+$40\,N\text{-units}/\si{\kilo\meter}$, superrefraction begins at $79$, and trapping at
+$157$.
+
+\section{Solar geometry}
+
+Both the greyline and terminator products, and the satellite reflectance correction of
+\S\ref{sec:solzen}, share the \citet{spencer1971} Fourier series for the Sun's
+position. With fractional year angle $\gamma=\tfrac{2\pi}{365}(d_{\text{yr}}-1+
+\tfrac{h-12}{24})$, the declination and equation of time are
+\begin{align}
+  \delta &= 0.006918 - 0.399912\cos\gamma + 0.070257\sin\gamma \nonumber\\
+  &\quad - 0.006758\cos2\gamma + 0.000907\sin2\gamma - 0.002697\cos3\gamma + 0.00148\sin3\gamma,\\
+  \mathrm{EoT} &= 229.18\,(0.000075 + 0.001868\cos\gamma - 0.032077\sin\gamma \nonumber\\
+  &\quad - 0.014615\cos2\gamma - 0.040849\sin2\gamma)\ \si{\minute},
+  \label{eq:spencer}
+\end{align}
+and with the true solar time $\text{tst}=60h+\mathrm{EoT}+4\lambda$ giving hour angle
+$H=\text{tst}/4-180\degree$, the solar altitude follows from
+\begin{equation}
+  \sin\alpha = \sin\phi\sin\delta + \cos\phi\cos\delta\cos H.
+  \label{eq:solalt}
+\end{equation}
+Night shading is banded on $\alpha$ at $0/-6/-12/-18\degree$ (civil, nautical,
+astronomical twilight); the greyline enhancement is the civil band
+$-6\le\alpha\le+6\degree$.
+
+\section{Ionospheric products (ingested)}
+
+The high-frequency propagation and space-weather fields are \emph{not} computed from
+first principles; they are ingested as finished products and only reconstructed from
+their contour or grid representation:
+\begin{itemize}
+\item \textbf{MUF / foF2}: the maximum usable frequency and F2 critical frequency are
+pulled as GeoJSON contour fields (GIRO ionosondes assimilated into IRI-2020) and
+reconstructed by linear interpolation---no secant law or $M(3000)$F2 factor is applied
+in-repo.
+\item \textbf{D-region absorption}: the highest affected frequency is SWPC's
+pre-computed DRAP2 grid; no absorption-versus-flux formula is evaluated.
+\item \textbf{Aurora}: the oval is SWPC's OVATION-Prime probability grid, smoothed and
+upsampled; the viewline is drawn at the $10\%$ contour. No $K_p$-to-latitude relation is
+used.
+\end{itemize}
+The dashboard's only computed classifiers are the GOES X-ray flare class
+($X{=}F/10^{-4}$, $M{=}F/10^{-5}$, $\dots$) and the NOAA scale colour bins.
+
+\begin{constbox}[Constants — radio meteorology]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Refractivity & $77.6\,p/T + 3.73\times10^{5}\,e/T^{2}$ \\
+Modified refractivity & $M=N+0.157\,h$ \\
+Ducting bands & superrefraction $79$, trapping $157\ N/\si{\kilo\meter}$ \\
+Twilight & $0/-6/-12/-18\degree$; greyline $-6$ to $+6\degree$ \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The tropospheric-ducting maps (\texttt{compute\_ducting\_index} in
+\texttt{weather\_maps.py}, wired region-wide), the HF MUF/foF2/DRAP/greyline nowcasts
+(\texttt{radio\_hf.py}), and the space-weather dashboard, aurora oval, and band
+openings (\texttt{space\_wx.py}).
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} The refractivity/ducting engine is
+\texttt{weather\_maps.py} 7144--7168 (attributed to Bean \& Dutton); the code embeds
+the $M$-gradient criterion as the fixed $157\ N/\si{\kilo\meter}$ threshold rather than
+forming $M$ explicitly. Solar geometry is duplicated in \texttt{radio\_hf.py} and
+\texttt{space\_wx.py}; ionospheric fields come from \texttt{prop.kc2g.com} and SWPC.
+\end{implnote}

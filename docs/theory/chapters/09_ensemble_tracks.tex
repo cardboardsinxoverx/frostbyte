@@ -1,0 +1,71 @@
+\chapter{Ensemble Track and Genesis Guidance}
+\label{ch:ensemble_tracks}
+
+Ensemble prediction systems supply not one track but a distribution. FrostByte
+decodes the ECMWF open-data cyclone BUFR into per-member tracks, with special care
+for pre-genesis systems whose identity is not shared across members.
+
+\section{Rank-major BUFR decoding}
+
+The ECMWF tropical-cyclone BUFR encodes each member's track as a sequence of
+position, pressure, and wind fixes $(\phi,\lambda,p,V_{\max})$. Because the
+format collapses ranks that are identical across members, the decoder reassembles
+tracks rank-major and discards the ATCF missing sentinel (a pressure of zero) rather
+than plotting it as a $0\,\si{\hecto\pascal}$ centre.
+
+\section{Genesis pooling}
+
+A pre-genesis identifier such as \texttt{71L} is not a single physical system: it is
+``the $N$th low that each member happens to track in that basin,'' so member~A's
+\texttt{71L} may be a Gulf low while member~B's is an open-Atlantic wave. Joining by
+identifier would splice unrelated storms into one spaghetti bundle. FrostByte instead
+pools every genesis message in the basin and keeps, per member, the single track
+closest to the current best-track fix that passes a two-part gate:
+
+\begin{modelbox}[Model — genesis member selection (\texttt{\_assemble})]
+\begin{equation}
+  \text{keep member's track} \iff
+  t_0\le 36\ \si{\hour}\ \wedge\ d\le 6\degree,
+  \label{eq:genesisgate}
+\end{equation}
+\end{modelbox}
+
+\noindent
+where $t_0$ is the first-fix lead time and $d$ is the great-circle distance from the
+observed fix; among candidates passing the gate, the one minimizing $(t_0,d)$ is
+retained. Named or numbered storms instead match as whole messages by name or by a
+nearest-fix radius of $5\degree$. An ensemble is emitted only if at least three
+members survive the gate.
+
+\section{Ensemble products}
+
+The decoder emits a control member (\texttt{EE00}), up to fifty perturbed members
+(\texttt{EP01}--\texttt{EP50}) keyed by true member number, and an ensemble mean
+(\texttt{EEMN}) computed over the gated members while skipping ATCF missing values.
+The same pattern drives the FBYT ensembles of Chapter~\ref{ch:fbyt}, which apply the
+intensity relaxation to each member's environment.
+
+\begin{constbox}[Constants — genesis gating]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Distance gate & $6\degree$ great circle \\
+First-fix time gate & $36\ \si{\hour}$ \\
+Named-storm match radius & $5\degree$ \\
+Minimum members & $3$ (ECMWF) / $8$ (GEFS) \\
+\bottomrule
+\end{tabular}
+\end{constbox}
+
+\begin{prodbox}
+\textbf{Products.} The ECMWF open-data spaghetti and ensemble-mean tracks
+(\texttt{ecmwf\_od.py}), and the FBYT GEFS/ECMWF intensity ensembles that build on
+them.
+\end{prodbox}
+
+\begin{implnote}
+\textbf{Implementation.} \texttt{ecmwf\_od.py} lines 303--466. The genesis pooling
+was calibrated against a measured case in which a single genesis identifier mixed
+Gulf and open-Atlantic members. Distances use a great-circle approximation in
+degrees; the gate is applied before any track is joined.
+\end{implnote}

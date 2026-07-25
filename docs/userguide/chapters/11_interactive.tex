@@ -1,0 +1,79 @@
+\chapter{Interactive Tools}
+\label{ch:interactive}
+
+FrostByte's maps are not just pictures---the georeferenced ones know their coordinates, so
+you can point at a spot and ask for more. These features turn a finished map into a
+launchpad.
+
+\section{Click-to-inspect}
+
+In the \menu{Preview}, click anywhere on a georeferenced map. FrostByte reads the exact
+latitude and longitude under your cursor and pops a menu of point products for that spot.
+
+\begin{stepbox}[The map-click menu]
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{GEFS ensemble plume here} --- run an ensemble plume for the clicked point.
+\item \textbf{Forecast meteogram here} --- run a model meteogram there.
+\item \textbf{River gauge here} --- pull the hydrograph for the nearest river gauge.
+\item \textbf{Weather briefing here} --- generate a plain-language briefing (below).
+\item \textbf{Watch this location} --- open the watch dialog (below).
+\item \textbf{Copy lat, lon} --- copy the coordinates to the clipboard.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+This works on any map that was drawn with georeferencing---the analysis, forecast, and
+regional maps---because each one saves a small sidecar file recording how its pixels map to
+the Earth.
+
+\subsection{Pick a point without making a map first}
+
+You do not need a rendered product just to click a location. The \uikey{Pick a point}
+button on the Preview deck bar drops a plain, clickable \textbf{locator basemap} onto the
+deck---choose \menu{CONUS}, \menu{World}, or one of the SPC mesoscale sectors---and then
+click it exactly as you would any other map. The locator is georeferenced like every other
+FrostByte map, so the same point menu (briefing, meteogram, GEFS plume, river gauge, watch)
+opens straight away. It is cached after the first draw, so it reappears almost instantly.
+
+\begin{tipbox}
+Briefings and river gauges are US-only; meteograms and GEFS plumes are global, so the
+\menu{World} locator is the quick way to pick an overseas point.
+\end{tipbox}
+
+\section{Weather briefings}
+
+Choosing \emph{Weather briefing here} produces a written forecast discussion for the point,
+pulling the current NWS and SPC data. With an Anthropic API key set (Chapter~\ref{ch:settings}),
+the briefing is written as flowing, forecaster-style prose; without a key, it falls back to a
+clean templated summary---so the feature works either way.
+
+\section{Location watches}
+
+A \textbf{watch} is a standing alert for a place. From the map-click menu (or the watch
+manager), \emph{Watch this location} opens a dialog where you name the spot and set up to
+three threshold rules---for example, ``wind gust above 40\,mph in the next 24 hours.''
+
+\begin{optbox}[Managing watches]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Add}    & Name the location and define its threshold rules and forecast window.\\
+\textbf{Manage} & List and remove watches, run a check now, or enable an hourly background check.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+When a watched threshold is forecast to be crossed, the watch flags it---so you can leave
+FrostByte keeping an eye on the places you care about.
+
+\section{GIS export}
+
+Any map in the \menu{Preview} can leave the app and enter a GIS. Press the \uikey{GIS} button
+on the Preview deck bar and FrostByte writes the current map as a \textbf{GeoTIFF}, a
+\textbf{KMZ} (for Google Earth), and a \textbf{world file}---all correctly georeferenced in
+WGS84---into a \texttt{gis/} folder beside the image.
+
+\section{Clickable picker maps}
+
+Throughout the app, controls that choose a place carry a small \textbf{map-picker button}.
+Instead of guessing a sector name or ICAO code, click the button to open a locator map and
+pick the sector, domain, state, station, or route visually. The satellite, radar, CONUS,
+polar, skew-T, cross-section, and meteogram cards all have one.

@@ -54,7 +54,8 @@ FILE STRUCTURE (all verified against live 18z/00z BUFRs, 2026-07-19):
 
 Deps: pip install eccodes  (the ecmwf-opendata client is NOT used here: it
 retries a 429 up to 500x with no off switch; plain requests against the
-portal + the AWS mirror with a hard timeout does the same job predictably).
+Google/AWS buckets first and the ECMWF portal last -- each with a hard
+timeout and one shot per mirror -- does the same job predictably).
 """
 
 import math
@@ -97,9 +98,16 @@ MIN_MEMBERS = 3                  # fewer gated members than this -> no ensemble 
 _BASIN_SUFFIXES = {'AL': ('L',), 'EP': ('E',), 'CP': ('C',), 'WP': ('W',),
                    'IO': ('A', 'B'), 'SH': ('S', 'P', 'U')}
 
-_PORTALS = (
-    'https://data.ecmwf.int/forecasts',
-    'https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com',
+# Open-data mirrors, tried in order for EACH tf. The Google/AWS buckets are replicas that
+# are NOT behind the ECMWF portal's 500-simultaneous-connection throttle and (benchmarked
+# 2026-07-23) serve the same bytes at least as fast -- Google fastest -- so we hit the
+# buckets FIRST and keep the portal only as a last resort. A portal 429 thus becomes a
+# cycle we skip past rather than one we stall on. (All three verified serving the identical
+# {date}/{H}z/ifs/0p25/{stream}/... layout, 2026-07-24.)
+_MIRRORS = (
+    'https://storage.googleapis.com/ecmwf-open-data',          # Google bucket (fastest)
+    'https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com',   # AWS mirror
+    'https://data.ecmwf.int/forecasts',                        # ECMWF portal (throttled; last resort)
 )
 
 
@@ -124,12 +132,12 @@ def _ens_step(hour):
 # ------------------------------- fetch --------------------------------------------------
 def _download_tf(cyc, stream, step, timeout=45):
     """One tf BUFR -> temp path, or None. A missing tf (404) is NORMAL (no active TC,
-    or the cycle isn't posted yet). Portal first, AWS mirror second."""
+    or the cycle isn't posted yet). Buckets first, ECMWF portal last (see _MIRRORS)."""
     import requests
     tf = tempfile.NamedTemporaryFile(suffix='.bufr', delete=False)
     tf.close()
     last = None
-    for base in _PORTALS:
+    for base in _MIRRORS:
         url = (f"{base}/{cyc:%Y%m%d}/{cyc:%H}z/ifs/0p25/{stream}/"
                f"{cyc:%Y%m%d%H}0000-{step}h-{stream}-tf.bufr")
         try:

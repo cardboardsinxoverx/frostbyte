@@ -77,6 +77,118 @@ def resolve_watermark(alpha=None):
     return arr
 
 
+# ---------------------------------------------------------------------------
+# Dynamic (anti-tamper) background
+# ---------------------------------------------------------------------------
+# A flat figure/panel colour is trivially defeated: a thief eyedrops the fill
+# colour in MS Paint and paints over the emblem + byline, leaving no trace. A
+# smoothly-VARYING background makes any flat paint-over show up as a dead patch.
+# Three layers stack for tamper-evidence that reads as premium design, not noise:
+#   1. a diagonal multi-stop gradient (large fills obviously break it),
+#   2. subtle per-pixel grain (a flat fill can't be eyedropped to match it —
+#      this is what defeats a SMALL local patch the gradient alone would miss),
+#   3. faint tiled micro-text of the brand/byline baked across the whole canvas
+#      (banknote-style — removing the mark means repainting the entire surface).
+# It is tamper-EVIDENT, not tamper-proof; a skilled editor could still rebuild
+# it, but the casual MS-Paint theft the emblem guards against is made obvious.
+_BG_CACHE = {}
+
+
+def _dynamic_bg_array(h, w, grain=0.014, seed=7,
+                      c0=(0x25, 0x2c, 0x3a), c1=(0x17, 0x1b, 0x26),
+                      c2=(0x2c, 0x24, 0x38)):
+    """Diagonal 3-stop gradient + vignette + per-pixel grain, as an (h,w,3)
+    float array in [0,1]. Colours default to on-theme dark blues/plum."""
+    import numpy as np
+    key = (h, w, round(grain, 4), seed, c0, c1, c2)
+    if key in _BG_CACHE:
+        return _BG_CACHE[key]
+    c0 = np.array(c0) / 255.0
+    c1 = np.array(c1) / 255.0
+    c2 = np.array(c2) / 255.0
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    t = np.clip((xx / max(w - 1, 1)) * 0.55 + (1.0 - yy / max(h - 1, 1)) * 0.45, 0, 1)
+    a = np.clip(t * 2.0, 0, 1)[..., None]
+    b = np.clip(t * 2.0 - 1.0, 0, 1)[..., None]
+    img = (c0 * (1 - a) + c1 * a) * (1 - b) + c2 * b
+    cy, cx = h / 2.0, w / 2.0
+    r = np.sqrt(((yy - cy) / cy) ** 2 + ((xx - cx) / cx) ** 2)
+    img = img * (1.0 - 0.10 * np.clip(r, 0, 1.4))[..., None]
+    img = img + np.random.default_rng(seed).standard_normal((h, w, 1)) * grain
+    img = np.clip(img, 0, 1)
+    _BG_CACHE[key] = img
+    return img
+
+
+def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
+                            microtext='FROSTBYTE  ·  METOC',
+                            micro_alpha=0.05, px=(720, 1000), seed=7):
+    """Paint the tamper-evident dynamic background onto `fig` (see notes above).
+
+    Draws one continuous gradient+grain image behind everything, tiles faint
+    brand micro-text across it, and (so the texture also protects the in-plot
+    ghost watermark) makes the data panels semi-transparent to let it bleed
+    through subtly.
+
+    panels       -- axes to make semi-transparent so the texture shows through:
+                    'auto' = every opaque, non-trivial axes present now; a list
+                    of Axes to target them explicitly; or None to leave panels
+                    fully opaque (texture only in the figure margins).
+    panel_alpha  -- facecolor alpha applied to those panels (lower = more texture
+                    bleed; 0.5 keeps panels predominantly dark for legibility).
+    micro_alpha  -- opacity of the tiled micro-text (keep low; it must not fight
+                    the data).
+    Guarded: any failure is swallowed so a product never dies on chrome.
+    """
+    try:
+        import numpy as np  # noqa: F401
+        if getattr(fig, '_fb_dynbg_done', False):
+            return None                      # already drawn on this figure
+        fig._fb_dynbg_done = True
+        # Match the figure facecolor to the texture's darkest (vignetted-edge)
+        # tone. Under bbox_inches='tight' the pad border sits OUTSIDE this
+        # full-figure texture axes and is painted with the savefig facecolor
+        # (almost every product passes fig.get_facecolor()); a gray figure color
+        # leaves that border as a bare gray ring the anti-tamper overlay can't
+        # reach. Retoning it to the texture's dark edge makes any such ring blend
+        # into the vignette suite-wide with no per-product change. Invisible
+        # in-figure: the zorder=-100 texture axes covers the whole canvas.
+        fig.set_facecolor('#171b26')
+        bgax = fig.add_axes([0, 0, 1, 1], zorder=-100)
+        bgax.set_navigate(False)
+        bgax.set_facecolor('none')
+        bgax.imshow(_dynamic_bg_array(px[0], px[1], grain=grain, seed=seed),
+                    extent=[0, 1, 0, 1], aspect='auto', interpolation='bilinear',
+                    zorder=-100)
+        bgax.set_xlim(0, 1)
+        bgax.set_ylim(0, 1)
+        bgax.axis('off')
+        # tiled brand micro-text (banknote-style) across the whole canvas
+        if microtext and micro_alpha > 0:
+            for j, yy in enumerate(np.linspace(0.04, 0.98, 9)):
+                xs = np.linspace(0.02, 0.98, 5) + (0.09 if j % 2 else 0.0)
+                for xx in xs:
+                    bgax.text(xx, yy, microtext, transform=bgax.transAxes,
+                              ha='center', va='center', rotation=28,
+                              fontsize=11, fontweight='bold', color='white',
+                              alpha=micro_alpha, zorder=-99, clip_on=True)
+        # let the texture bleed through the data panels too
+        if panels is not None:
+            if panels == 'auto':
+                panels = [a for a in fig.axes
+                          if a is not bgax and a.get_visible()
+                          and a.patch.get_alpha() in (None, 1.0)]
+            for a in panels:
+                try:
+                    a.set_zorder(max(a.get_zorder(), 0.1))
+                    a.patch.set_alpha(panel_alpha)
+                except Exception:
+                    pass
+        return bgax
+    except Exception:
+        return None
+
+
 def draw_map_watermark(ax, frac=0.10, pad_frac=0.25, corner='bl', alpha=None,
                        zorder=11):
     """Anchor the FrostByte watermark inside `ax` (bottom-left by default).
@@ -97,6 +209,19 @@ def draw_map_watermark(ax, frac=0.10, pad_frac=0.25, corner='bl', alpha=None,
     try:
         if ax is None:
             return None
+        # Universal anti-tamper background: every product watermarks right
+        # before saving, so hooking here paints the dynamic background (margins-
+        # only, once per figure) across the whole suite with no per-product
+        # wiring. Products wanting panel texturing call draw_dynamic_background
+        # themselves BEFORE watermarking (the once-per-figure guard makes this a
+        # no-op). Drawn before the emblem resolve so it still appears if the
+        # emblem art is missing.
+        _fig = ax.figure
+        if _fig is not None:
+            try:
+                draw_dynamic_background(_fig, panels=None)
+            except Exception:
+                pass
         wm = resolve_watermark(alpha=alpha)
         if wm is None:
             return None

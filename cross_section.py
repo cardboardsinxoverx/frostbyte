@@ -40,6 +40,10 @@ from matplotlib.colors import LinearSegmentedColormap
 from pyproj import Geod, Transformer
 import requests
 import scipy.ndimage as ndimage
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 
 # --- Standalone FrostByte Logging Configuration ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -578,7 +582,7 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     ax1.get_yaxis().set_major_formatter(ticker.FixedFormatter(tick_labels))
     ax1.get_yaxis().set_minor_formatter(ticker.NullFormatter())
 
-    ax1.set_ylabel('Pressure Altitude (Flight Level)', weight='bold', path_effects=TEXT_OUTLINE)
+    ax1.set_ylabel('Pressure Altitude (Flight Level)', color='#00BFFF', weight='bold', path_effects=TEXT_OUTLINE)
 
     # --- WAYPOINT MARKERS (intermediate waypoints only) ---
     for wp, d in zip(waypoints[1:-1], wp_dists[1:-1]):
@@ -661,8 +665,8 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     for d in wp_dists[1:-1]:
         ax2.axvline(d, color='#EAEAEA', linestyle=(0, (4, 2)), linewidth=1.2, alpha=0.4, zorder=1)
 
-    ax2.set_ylabel('Shear (knots)', color='white', weight='bold', path_effects=TEXT_OUTLINE)
-    ax2.set_xlabel('Along-Track Distance (nm)', weight='bold', path_effects=TEXT_OUTLINE)
+    ax2.set_ylabel('Shear (knots)', color='#00BFFF', weight='bold', path_effects=TEXT_OUTLINE)
+    ax2.set_xlabel('Along-Track Distance (nm)', color='#00BFFF', weight='bold', path_effects=TEXT_OUTLINE)
     ax2.grid(True, color='#555555', linestyle=':', alpha=0.5)
 
     for label in ax2.get_xticklabels() + ax2.get_yticklabels():
@@ -777,6 +781,8 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     base_name = os.path.splitext(os.path.basename(output_file))[0]
     final_output_path = os.path.join(fb_paths.OUTPUT_DIR, f"{base_name}_{coord_tag(waypoints)}_{timestamp_str}.png")
 
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)   # filled cross-section → margins only
     plt.savefig(final_output_path, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
     logger.info(f"✅ Cross-section plot saved to: {final_output_path}")
     print(f"✅ Generated {final_output_path}", flush=True)
