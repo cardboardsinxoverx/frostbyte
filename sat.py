@@ -284,20 +284,24 @@ def _add_counties(ax, bounds=None, zorder=2.3):
         if not any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
                    for bx0, bx1, by0, by1 in us_boxes):
             return
-        feat = _county_feature('20m' if span > 26 else
-                               ('5m' if span > 11 else '500k'))
+        scale = '20m' if span > 26 else ('5m' if span > 11 else '500k')
+        feat = _county_feature(scale)
         if feat is None:
             return
+        # Line weight by tier: on a wide view the counties are small on screen
+        # and need the weight to register at all; on a tight 500k view they are
+        # already big, and the same stroke would read as clutter.
+        lw = {'20m': 0.55, '5m': 0.5, '500k': 0.4}[scale]
         # Halo first, like every other line on a sat product. Imagery runs the
         # full range from white cloud tops to near-black land, so a single flat
         # color loses one end or the other: bare steel vanished into bright IR
         # cloud (which is most of an Alaska frame). The dark under-stroke keeps
         # the mesh legible on white without making it shout on dark.
         ax.add_feature(feat, facecolor='none', edgecolor=COAST_HALO,
-                       linestyle=':', linewidth=0.9, alpha=0.35,
+                       linestyle=':', linewidth=lw * 2.6, alpha=0.5,
                        zorder=zorder - 0.05)
         ax.add_feature(feat, facecolor='none', edgecolor=COUNTY_COLOR,
-                       linestyle=':', linewidth=0.35, alpha=0.55, zorder=zorder)
+                       linestyle=':', linewidth=lw, alpha=0.9, zorder=zorder)
     except Exception as _e:
         logging.warning(f"County draw skipped ({type(_e).__name__}: {_e})")
 
