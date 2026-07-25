@@ -64,6 +64,7 @@ dependencies:
 
   # --- utilities ---
   - requests
+  - qrcode               # city 7-day posters (state maps/7dayrome.py + 7dayjax.py)
   - aiohttp
   - beautifulsoup4
   - s3fs

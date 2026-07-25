@@ -661,6 +661,10 @@ SCRIPT_FILES = {
     "pa_spc": "state maps/pa_spc.py",
     "pa_wwa": "state maps/pa_wwa.py",
     "pa_ndfd_fcst": "state maps/pa_wx_fcst.py",
+    # City 7-day broadcast posters (shared engine lives in 7dayrome.py;
+    # 7dayjax.py is a thin --city jax launcher of the same renderer).
+    "city7day_rome": "state maps/7dayrome.py",
+    "city7day_jax": "state maps/7dayjax.py",
     # Temporarily disabled — these states have not been updated to the latest
     # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
     # once they've been ported.
@@ -3096,6 +3100,7 @@ class WeatherLauncherApp(QMainWindow):
             # State Maps
             ("State Weather Map", "State Maps", "combo_states", "on_generate_state_map"),
             ("State NDFD Forecast", "State Maps", "combo_ndfd", "on_generate_ndfd_map"),
+            ("City 7-Day Forecast Poster", "State Maps", "combo_city7day", "on_generate_city7day"),
             ("State Severe Outlook (SPC)", "State Maps", "combo_states", _run_state_spc),
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
             # Regional Maps — satellite / radar / lightning
@@ -3715,7 +3720,19 @@ class WeatherLauncherApp(QMainWindow):
         c2.addWidget(sp_map_b)
         g.addWidget(col2, 0, 2)
 
-        g.setColumnStretch(3, 1)
+        # City 7-day broadcast posters (NWS point forecast + hourly charts).
+        col3 = QFrame(); col3.setObjectName("Card")
+        c3 = QVBoxLayout(col3)
+        c3.addWidget(_section_header(
+            "City 7-Day Poster", "Broadcast-style 7-day forecast poster for a "
+            "city — highs/lows, icons, hourly temp and rain-chance charts."))
+        self.combo_city7day = _combo(["Rome, GA", "Jacksonville, FL"],
+                                     default="Rome, GA")
+        c3.addWidget(self.combo_city7day)
+        c3.addWidget(_btn("Generate Poster", self.on_generate_city7day))
+        g.addWidget(col3, 0, 3)
+
+        g.setColumnStretch(4, 1)
 
     def on_generate_state_map(self):
         state = self.combo_states.currentText().split()[-1].strip("()").lower()
@@ -3760,6 +3777,17 @@ class WeatherLauncherApp(QMainWindow):
             self.run_simple_script(f"{code}_md", "DYNAMIC_CONUS")
         else:
             self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
+
+    # City 7-day poster card: combo label -> SCRIPT_FILES key.
+    _CITY7DAY_KEYS = {"Rome, GA": "city7day_rome",
+                      "Jacksonville, FL": "city7day_jax"}
+
+    def on_generate_city7day(self):
+        key = self._CITY7DAY_KEYS.get(self.combo_city7day.currentText())
+        if key:
+            self.run_simple_script(key, "DYNAMIC_CONUS")
+        else:
+            self._error("Selected city is not configured.")
 
     # ----------------------------------------------------------------------
     # Regional Maps tab (analysis/forecast cards + satellite catalog)

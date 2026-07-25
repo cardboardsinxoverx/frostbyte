@@ -36,13 +36,53 @@ ACCENT_GREEN = '#7FFF00'
 ACCENT_RED = '#FF4500'
 ACCENT_BLUE = '#00BFFF'
 
-# Change these to your actual current paths
-LOGO_PATH = "/media/evan/Main/frostbyte/frostbyte_project/boxlogo4.png"
-OUTPUT_DIR = "/media/evan/Main/frostbyte/frostbyte_project/output"
-ICON_DIR = "/media/evan/Main/frostbyte/frostbyte_project/icons/new icons"
+# --- FrostByte portable paths (auto-added) ---
+import sys as _sys
+_fb_root = os.environ.get('FROSTBYTE_HOME') or os.path.dirname(os.path.abspath(__file__))
+while not os.path.isfile(os.path.join(_fb_root, 'fb_paths.py')) and _fb_root != os.path.dirname(_fb_root):
+    _fb_root = os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_paths
+# --- end FrostByte paths ---
 
-LAT = "34.2570"
-LON = "-85.1647"
+# FrostByte anti-tamper background. Guarded so a missing module never takes
+# a poster render down. (No in-panel ghost emblem here — the header carries
+# the opaque FrostByte icon instead.)
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
+
+ICON_DIR = os.path.join(fb_paths.ICONS_DIR, "new icons")
+LOGO_PATH = os.path.join(ICON_DIR, "frostbyte_metoc_icon.png")
+
+# City 7-day poster presets. The whole renderer reads the module globals set by
+# _apply_city(), so 7dayjax.py can run this engine with a different preset.
+CITIES = {
+    "rome": {"title": "ROME, GA", "station": "KRMG",
+             "lat": "34.2570", "lon": "-85.1647",
+             "loc": "Rome", "region": "Georgia", "tz": "US/Eastern"},
+    "jax":  {"title": "JACKSONVILLE, FL", "station": "KJAX",
+             "lat": "30.4941", "lon": "-81.6879",
+             "loc": "Jacksonville", "region": "Florida", "tz": "US/Eastern"},
+}
+
+
+def _apply_city(key):
+    global CITY_KEY, CITY_TITLE, STATION_ID, LAT, LON, LOC_NAME, REGION_NAME, TZ_NAME
+    cfg = CITIES[key]
+    CITY_KEY = key
+    CITY_TITLE = cfg["title"]
+    STATION_ID = cfg["station"]
+    LAT = cfg["lat"]
+    LON = cfg["lon"]
+    LOC_NAME = cfg["loc"]
+    REGION_NAME = cfg["region"]
+    TZ_NAME = cfg["tz"]
+
+
+_apply_city("rome")
 
 WIND_DIRS = {
     "N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5,
@@ -64,9 +104,11 @@ def get_font(size):
             continue
     return ImageFont.load_default()
 
-def create_silver_gloss_header():
+def create_ice_gloss_header():
+    # FrostByte ice-glass gloss: deep navy edges, frosted cyan highlight band
+    # (kept below full white so the QR + white text stay readable on it).
     height, width = 256, 1
-    stops = [(0.0, (0.2,0.2,0.2)), (0.3, (0.7,0.7,0.7)), (0.5, (1.0,1.0,1.0)), (0.7, (0.7,0.7,0.7)), (1.0, (0.2,0.2,0.2))]
+    stops = [(0.0, (0.04,0.07,0.13)), (0.3, (0.10,0.19,0.32)), (0.5, (0.42,0.66,0.86)), (0.7, (0.10,0.19,0.32)), (1.0, (0.04,0.07,0.13))]
     gradient = np.zeros((height, width, 3))
     y_points = np.linspace(0, 1, height)
     for i in range(len(stops) - 1):
@@ -128,6 +170,7 @@ def create_gradient_text_image(text, size, gradient_type='hot'):
     if gradient_type == 'hot': c_top, c_bot = (255, 69, 0), (255, 215, 0)
     elif gradient_type == 'cold': c_top, c_bot = (0, 0, 139), (0, 255, 255)
     elif gradient_type == 'green': c_top, c_bot = (127, 255, 0), (0, 100, 0)
+    elif gradient_type == 'ice': c_top, c_bot = (224, 255, 255), (0, 145, 255)
     elif gradient_type == 'white': c_top, c_bot = (255, 255, 255), (180, 180, 180)
     else: c_top, c_bot = (80, 80, 80), (255, 255, 255)
 
@@ -419,7 +462,7 @@ def process_logo(path):
     if not os.path.exists(path): return None
     try:
         img = Image.open(path).convert("RGBA")
-        stroke_size = 6; shadow_blur = 12; shadow_offset = (8, 8); padding = 40; shadow_color = (34, 139, 34, 255) 
+        stroke_size = 6; shadow_blur = 12; shadow_offset = (8, 8); padding = 40; shadow_color = (0, 191, 255, 255)
         w, h = img.size; new_w, new_h = w + padding*2, h + padding*2
         original_layer = Image.new("RGBA", (new_w, new_h), (0,0,0,0)); original_layer.paste(img, (padding, padding))
         alpha = original_layer.split()[-1]; grown_shape = alpha.filter(ImageFilter.MaxFilter(stroke_size * 2 + 1))
@@ -448,13 +491,13 @@ def get_accurate_moon_phase(date_obj):
 
 def get_sun_times(lat_str, lon_str, date_obj):
     try:
-        loc = LocationInfo("Rome", "Georgia", "US/Eastern", float(LAT), float(LON)); s = sun(loc.observer, date=date_obj.date(), tzinfo=loc.timezone)
+        loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON)); s = sun(loc.observer, date=date_obj.date(), tzinfo=loc.timezone)
         return f"{s['sunrise'].strftime('%I:%M %p').lstrip('0')} ↑ {s['sunset'].strftime('%I:%M %p').lstrip('0')} ↓"
     except: return "Sun Data N/A"
 
 def get_current_metar():
     try:
-        r = requests.get("https://api.weather.gov/stations/KRMG/observations/latest", headers={"User-Agent": "(rome_fcst)"}, timeout=12)
+        r = requests.get(f"https://api.weather.gov/stations/{STATION_ID}/observations/latest", headers={"User-Agent": f"({CITY_KEY}_fcst)"}, timeout=12)
         if r.status_code != 200: return {"temp": None, "condition": "N/A"} 
         d = r.json()["properties"]
         t_c, d_c, w_ms, w_gust_ms = d["temperature"]["value"], d["dewpoint"]["value"], d["windSpeed"]["value"], d.get("windGust", {}).get("value")
@@ -507,7 +550,11 @@ def get_extra_open_meteo_data():
 
 def get_hourly_forecast():
     try:
-        r = requests.get("https://api.weather.gov/gridpoints/FFC/52,79/forecast/hourly", headers={"User-Agent": "(rome_fcst)"}, timeout=15)
+        headers = {"User-Agent": f"({CITY_KEY}_fcst)"}
+        r = requests.get(f"https://api.weather.gov/points/{LAT},{LON}", headers=headers, timeout=10)
+        if r.status_code != 200: return {}
+        hourly_url = r.json()["properties"]["forecastHourly"]
+        r = requests.get(hourly_url, headers=headers, timeout=15)
         if r.status_code != 200: return {}
         hourly_map = {}
         for p in r.json()['properties']['periods']:
@@ -527,7 +574,7 @@ def get_hourly_forecast():
 
 def get_weather_data():
     try:
-        headers = {"User-Agent": "(rome_fcst)"}
+        headers = {"User-Agent": f"({CITY_KEY}_fcst)"}
         r = requests.get(f"https://api.weather.gov/points/{LAT},{LON}", headers=headers, timeout=10)
         r.raise_for_status()
         forecast_url = r.json()["properties"]["forecast"]
@@ -608,11 +655,12 @@ def draw_hourly_curve(ax, hours, temps):
     # Position: SHIFTED HIGHER (0.20 start) with taller height (0.15)
     chart_ax = ax.inset_axes([0.05, 0.20, 0.9, 0.15], transform=ax.transAxes); chart_ax.set_facecolor('#00000000') 
     chart_ax.grid(True, color='#444444', linestyle='--', linewidth=0.5, alpha=0.5)
-    line_effects = [pe.withStroke(linewidth=3, foreground='white')]; text_effects = [pe.withStroke(linewidth=2.5, foreground='white')]
+    # Suite convention: tick labels cyan #00BFFF with a black outline.
+    line_effects = [pe.withStroke(linewidth=3, foreground='white')]; text_effects = [pe.withStroke(linewidth=2.5, foreground='black')]
     for spine_name, spine in chart_ax.spines.items():
         if spine_name in ['top', 'right']: spine.set_visible(False)
         else: spine.set_visible(True); spine.set_linewidth(1.0); spine.set_edgecolor('black'); spine.set_path_effects(line_effects)
-    chart_ax.tick_params(axis='both', colors='black', labelsize=6, width=1.0, length=2, pad=1)
+    chart_ax.tick_params(axis='both', colors='black', labelcolor='#00BFFF', labelsize=6, width=1.0, length=2, pad=1)
     for label in chart_ax.get_xticklabels(): label.set_fontweight('bold'); label.set_path_effects(text_effects)
     for label in chart_ax.get_yticklabels(): label.set_fontweight('bold'); label.set_path_effects(text_effects)
     for tick in chart_ax.xaxis.get_major_ticks() + chart_ax.yaxis.get_major_ticks(): tick.tick1line.set_path_effects(line_effects); tick.tick2line.set_path_effects(line_effects)
@@ -620,7 +668,7 @@ def draw_hourly_curve(ax, hours, temps):
     chart_ax.yaxis.set_major_locator(MaxNLocator(nbins=3, integer=True)); chart_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
     try: x_new = np.linspace(min(hours), max(hours), 100); spl = make_interp_spline(hours, temps, k=3); y_new = spl(x_new)
     except: x_new, y_new = hours, temps
-    chart_ax.plot(x_new, y_new, color=ACCENT_GREEN, linewidth=2, alpha=1.0); chart_ax.plot(x_new, y_new, color=ACCENT_GREEN, linewidth=6, alpha=0.3)
+    chart_ax.plot(x_new, y_new, color=ACCENT_CYAN, linewidth=2, alpha=1.0); chart_ax.plot(x_new, y_new, color=ACCENT_CYAN, linewidth=6, alpha=0.3)
     h_idx, l_idx = np.argmax(temps), np.argmin(temps)
     chart_ax.plot(hours[h_idx], temps[h_idx], 'o', color=ACCENT_RED, markersize=4, zorder=10, markeredgecolor='white', markeredgewidth=0.5)
     chart_ax.plot(hours[l_idx], temps[l_idx], 'o', color=ACCENT_BLUE, markersize=4, zorder=10, markeredgecolor='white', markeredgewidth=0.5)
@@ -646,20 +694,20 @@ def draw_precip_bars(ax, precip_data, hours):
         
     vals = [min(p, 100) for p in precip_data]
     
-    # Bold Axis Lines (White with stroke)
+    # Bold Axis Lines (White with stroke); labels cyan + black outline (suite convention)
     line_effects = [pe.withStroke(linewidth=3, foreground='white')]
-    text_effects = [pe.withStroke(linewidth=2.5, foreground='white')]
+    text_effects = [pe.withStroke(linewidth=2.5, foreground='black')]
 
     for spine_name, spine in bar_ax.spines.items():
-        if spine_name in ['top', 'right']: 
+        if spine_name in ['top', 'right']:
             spine.set_visible(False)
-        else: 
-            spine.set_visible(True); spine.set_linewidth(1.5); spine.set_edgecolor('white') 
+        else:
+            spine.set_visible(True); spine.set_linewidth(1.5); spine.set_edgecolor('white')
             spine.set_path_effects([pe.withStroke(linewidth=2, foreground='black')])
-            
+
     # Tick styling - Visible Y ticks and X ticks (RESTORED & STYLED)
-    bar_ax.tick_params(axis='x', colors='black', width=1.5, length=3, labelsize=5, labelbottom=True, pad=1)
-    bar_ax.tick_params(axis='y', colors='black', width=1.5, length=3, labelsize=5, labelleft=True, pad=1)
+    bar_ax.tick_params(axis='x', colors='black', labelcolor='#00BFFF', width=1.5, length=3, labelsize=5, labelbottom=True, pad=1)
+    bar_ax.tick_params(axis='y', colors='black', labelcolor='#00BFFF', width=1.5, length=3, labelsize=5, labelleft=True, pad=1)
     
     for label in bar_ax.get_xticklabels() + bar_ax.get_yticklabels():
         label.set_fontweight('bold')
@@ -724,17 +772,19 @@ def draw_full_graphic():
     fig = plt.figure(figsize=(16, 9), facecolor=FIG_BG_COLOR, dpi=130)
     
     # --- HEADER ---
-    ax_header = fig.add_axes([0.0, 0.85, 1.0, 0.15]); ax_header.axis('off'); ax_header.imshow(create_silver_gloss_header(), aspect='auto', extent=[0, 1, 0, 1])
+    ax_header = fig.add_axes([0.0, 0.85, 1.0, 0.15]); ax_header.axis('off'); ax_header.imshow(create_ice_gloss_header(), aspect='auto', extent=[0, 1, 0, 1])
     if os.path.exists(LOGO_PATH):
         # SHRINK LOGO
         ax_logo = fig.add_axes([0.015, 0.86, 0.08, 0.12], zorder=10); ax_logo.axis('off')
         logo_data = process_logo(LOGO_PATH); 
         if logo_data is not None: ax_logo.imshow(logo_data)
         
-    center_x = 0.28; title_img = create_gradient_text_image("ROME, GA", 26, 'green'); ax_header.add_artist(AnnotationBbox(OffsetImage(title_img, zoom=0.5), (center_x, 0.65), frameon=False))
-    sub_img = create_gradient_text_image("7-DAY FORECAST", 18, 'green'); ax_header.add_artist(AnnotationBbox(OffsetImage(sub_img, zoom=0.45), (center_x, 0.30), frameon=False))
+    center_x = 0.28; title_img = create_gradient_text_image(CITY_TITLE, 26, 'ice'); ax_header.add_artist(AnnotationBbox(OffsetImage(title_img, zoom=0.5), (center_x, 0.65), frameon=False))
+    sub_img = create_gradient_text_image("7-DAY FORECAST", 18, 'ice'); ax_header.add_artist(AnnotationBbox(OffsetImage(sub_img, zoom=0.45), (center_x, 0.30), frameon=False))
     qr = qrcode.QRCode(box_size=4, border=1); qr.add_data(f"https://forecast.weather.gov/MapClick.php?lat={LAT}&lon={LON}"); qr.make(fit=True)
-    ax_qr = fig.add_axes([0.56, 0.86, 0.08, 0.13], zorder=10); ax_qr.axis('off'); ax_qr.imshow(np.array(qr.make_image(fill_color="white", back_color="#00000000").convert("RGBA")) / 255.0)
+    # back_color must be the literal string "transparent" — qrcode's PIL
+    # backend special-cases it into RGBA; "#00000000" comes out opaque black.
+    ax_qr = fig.add_axes([0.56, 0.86, 0.08, 0.13], zorder=10); ax_qr.axis('off'); ax_qr.imshow(np.array(qr.make_image(fill_color="white", back_color="transparent").convert("RGBA")) / 255.0)
     
     # --- GLASS PANEL ---
     ax_glass = fig.add_axes([0.66, 0.86, 0.33, 0.13], zorder=10); ax_glass.axis('off'); ax_glass.imshow(create_glass_panel(), aspect='auto', extent=[0, 1, 0, 1])
@@ -748,7 +798,7 @@ def draw_full_graphic():
     # --- HEAD WEATHER ICON (UPDATED FOR SPLIT LOGIC) ---
     now = datetime.now()
     try:
-        loc = LocationInfo("Rome", "Georgia", "US/Eastern", float(LAT), float(LON))
+        loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON))
         s = sun(loc.observer, date=now.date(), tzinfo=loc.timezone)
         is_day_now = s['sunrise'].replace(tzinfo=None) < now < s['sunset'].replace(tzinfo=None)
     except: 
@@ -764,7 +814,7 @@ def draw_full_graphic():
         ax_glass.add_artist(AnnotationBbox(OffsetImage(head_icon, zoom=zoom_val), (0.48, 0.5), frameon=False, zorder=12))
 
     # TEMP & SKY (LEFT ALIGNED)
-    t_str = f"{live_now['temp']}°F" if live_now['temp'] else "--°F"; t_img = create_gradient_text_image(t_str, 18, 'green'); ax_glass.add_artist(AnnotationBbox(OffsetImage(t_img, zoom=0.45), (0.15, 0.65), frameon=False, zorder=12))
+    t_str = f"{live_now['temp']}°F" if live_now['temp'] else "--°F"; t_img = create_gradient_text_image(t_str, 18, 'ice'); ax_glass.add_artist(AnnotationBbox(OffsetImage(t_img, zoom=0.45), (0.15, 0.65), frameon=False, zorder=12))
     c_img = create_gradient_text_image(live_now['condition'][:20], 14, 'white'); ax_glass.add_artist(AnnotationBbox(OffsetImage(c_img, zoom=0.35), (0.15, 0.30), frameon=False, zorder=12))
     
     # TWO-COLUMN STATS LAYOUT (FAR RIGHT)
@@ -788,12 +838,12 @@ def draw_full_graphic():
     
     y = 0.80
     for txt in col1:
-        ax_glass.text(0.65, y, txt, color=ACCENT_GREEN, fontsize=7, fontweight='bold', path_effects=stat_effects, zorder=12, ha='left')
+        ax_glass.text(0.65, y, txt, color=ACCENT_CYAN, fontsize=7, fontweight='bold', path_effects=stat_effects, zorder=12, ha='left')
         y -= 0.18
-        
+
     y = 0.80
     for txt in col2:
-        c = ACCENT_GREEN
+        c = ACCENT_CYAN
         if "AQI" in txt:
             val = extras.get('aqi', 0)
             if val > 50: c = '#FFFF00'
@@ -820,21 +870,22 @@ def draw_full_graphic():
     for i, day in enumerate(data):
         # Create the panel and IMMEDIATELY turn off the axis/ticks to remove the 0.0-1.0 marks
         ax = fig.add_axes([i*w, 0.05, w, 0.78])
-        ax.axis('off') 
-        
+        ax.axis('off')
+
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
-        
-        # Draw background color
+
+        # Draw background color — slightly translucent so the FrostByte
+        # anti-tamper gradient/grain texture bleeds through the panels.
         bg = TODAY_BG_COLOR if i == 0 else PANEL_BG_COLOR
-        ax.add_patch(mpatches.Rectangle((0,0), 1, 1, color=bg, zorder=0))
+        ax.add_patch(mpatches.Rectangle((0,0), 1, 1, color=bg, alpha=0.82, zorder=0))
         
         if i == 0: 
             add_today_glow(ax)
 
         # Day Label & Sun Times
         lbl = datetime.now().strftime("%a").upper() if i == 0 else day['day_label']
-        day_img = create_gradient_text_image(lbl, 16, 'green')
+        day_img = create_gradient_text_image(lbl, 16, 'ice')
         ax.add_artist(AnnotationBbox(OffsetImage(day_img, zoom=0.5), (0.5, 0.97), frameon=False, zorder=10))
         
         astro_img = create_gradient_text_image(day['astro_text'], 9, 'white')
@@ -913,11 +964,26 @@ def draw_full_graphic():
         if i > 0: 
             ax.plot([0, 0], [0.05, 0.95], color='#444444', lw=1, zorder=2, transform=ax.transAxes)
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    path = os.path.join(OUTPUT_DIR, f"rome_7day_SPLIT_{datetime.now():%Y-%m-%d_%H%M%S}.png")
-    plt.savefig(path, dpi=130, facecolor=FIG_BG_COLOR, bbox_inches='tight')
-    print(f"Saved: {path}")
+    # --- FrostByte chrome: quiet credit + anti-tamper bg ---
+    try:
+        fig.text(0.99, 0.006, "created by: Evan J. Lane",
+                 ha='right', va='bottom', fontsize=8, color='#9AA0A6', zorder=50)
+    except Exception:
+        pass
+    if draw_dynamic_background:
+        draw_dynamic_background(fig, panels=None)
+
+    out_dir = fb_paths.output_dir("city7day")
+    path = os.path.join(out_dir, f"{CITY_KEY}_7day.png")
+    plt.savefig(path, dpi=130, facecolor=fig.get_facecolor(), bbox_inches='tight')
+    print(f"✅ Saved: {path}")
     plt.close()
 
 if __name__ == "__main__":
+    if "--city" in _sys.argv:
+        want = _sys.argv[_sys.argv.index("--city") + 1].lower()
+        if want not in CITIES:
+            raise SystemExit(f"Unknown city '{want}' — choices: {', '.join(CITIES)}")
+        _apply_city(want)
+    print(f"FrostByte City 7-Day: {CITY_TITLE}")
     draw_full_graphic()
