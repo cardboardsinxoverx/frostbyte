@@ -2868,8 +2868,8 @@ class WeatherLauncherApp(QMainWindow):
             ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
             ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
             ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
-            ("Polar Chart (Antarctic)", "Specialty Plots", "polar_product", "on_run_antarctica_polar"),
-            ("Polar Chart (Arctic)", "Specialty Plots", "arc_polar_product", "on_run_arctic_polar"),
+            ("Polar Chart (Antarctic)", "Regional Maps", "polar_product", "on_run_antarctica_polar"),
+            ("Polar Chart (Arctic)", "Regional Maps", "arc_polar_product", "on_run_arctic_polar"),
             ("Mesoscale (W. Pacific)", "Specialty Plots", "meso_product", "on_run_meso"),
             ("Ocean Waves (GFS-Wave)", "Specialty Plots", "wave_product", "on_run_gfswave"),
             # Utilities
@@ -3818,12 +3818,12 @@ class WeatherLauncherApp(QMainWindow):
         # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card. 🗺 opens the clickable
         # domain map, which also carries the POLAR whole-continent pseudo-box
-        # (jumps to Specialty → Polar).
+        # (jumps to the S-POLAR row just below).
         cell = QHBoxLayout(); _rtag(cell, "ANTARCTICA")
         self.ant_domain = _combo(["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=65)
         self.ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Specialty Plots → Polar (or click 🗺 and pick POLAR).")
+            "use the S-POLAR row below (or click 🗺 and pick POLAR).")
         cell.addWidget(self.ant_domain)
         ant_map_b = _btn("🗺", self.on_ant_domain_map, width=32, kind="outline")
         ant_map_b.setToolTip("Pick the Antarctic domain on a map — the big "
@@ -3838,12 +3838,12 @@ class WeatherLauncherApp(QMainWindow):
         # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
         # forecasts live in the Forecast card. 🗺 opens the clickable domain
         # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
-        # Specialty → Polar).
+        # the N-POLAR row just below).
         cell = QHBoxLayout(); _rtag(cell, "ARCTIC")
         self.arc_domain = _combo(["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=65)
         self.arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Specialty Plots → Polar (or click 🗺 and pick POLAR).")
+            "use the N-POLAR row below (or click 🗺 and pick POLAR).")
         cell.addWidget(self.arc_domain)
         arc_map_b = _btn("🗺", self.on_arc_domain_map, width=32, kind="outline")
         arc_map_b.setToolTip("Pick the Arctic domain on a map — the big "
@@ -3855,6 +3855,58 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
+        # ARCTIC circumpolar — round North-Polar whole-Arctic overview
+        # (arctic_polar.py). Sits directly beneath the ARCTIC sector row (row 9,
+        # left column) as its whole-hemisphere counterpart; these were formerly
+        # the Specialty Plots → Polar sub-tab. Own product list + optional F-hr
+        # (0/blank = analysis) and lat-edge / lon-at-top disc framing.
+        cell = QHBoxLayout(); _rtag(cell, "N-POLAR")
+        self.arc_polar_product = _combo(
+            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
+             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
+        self.arc_polar_product.setToolTip(
+            "Round North-Polar whole-Arctic overview (arctic_polar.py)")
+        cell.addWidget(self.arc_polar_product)
+        self.arc_polar_fhr = _entry("F-hr", width=64)
+        self.arc_polar_fhr.setToolTip("Forecast hour — 0 or blank = analysis; "
+                                      "e.g. 24 = +24 h")
+        cell.addWidget(self.arc_polar_fhr)
+        self.arc_polar_latmin = _entry("Lat edge", width=84)
+        self.arc_polar_latmin.setToolTip("Equatorward lat edge of the disc "
+                                         "(default 50°N)")
+        cell.addWidget(self.arc_polar_latmin)
+        self.arc_polar_lon0 = _entry("Lon top", width=78)
+        self.arc_polar_lon0.setToolTip("Longitude placed at the top of the disc "
+                                       "(default 0°)")
+        cell.addWidget(self.arc_polar_lon0)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_arctic_polar, width=90))
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 0)
+        # ANTARCTICA circumpolar — round South-Polar whole-continent overview
+        # (antarctica_polar.py). Row 9, right column, beneath the ANTARCTICA
+        # sector row as its whole-continent counterpart.
+        cell = QHBoxLayout(); _rtag(cell, "S-POLAR")
+        self.polar_product = _combo(
+            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
+             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
+        self.polar_product.setToolTip(
+            "Round South-Polar whole-continent overview (antarctica_polar.py)")
+        cell.addWidget(self.polar_product)
+        self.polar_fhr = _entry("F-hr", width=64)
+        self.polar_fhr.setToolTip("Forecast hour — 0 or blank = analysis; "
+                                  "e.g. 24 = +24 h")
+        cell.addWidget(self.polar_fhr)
+        self.polar_latmax = _entry("Lat edge", width=84)
+        self.polar_latmax.setToolTip("Poleward lat edge of the disc "
+                                     "(default -50°S)")
+        cell.addWidget(self.polar_latmax)
+        self.polar_lon0 = _entry("Lon top", width=78)
+        self.polar_lon0.setToolTip("Longitude placed at the top of the disc "
+                                   "(default 0°)")
+        cell.addWidget(self.polar_lon0)
+        cell.addStretch(1)
+        cell.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=90))
+        cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 1)
         # Category dividers (each spans both columns) — the two regions on the
         # row directly beneath each header belong to that section.
         _section(0, "AMERICAS · ATLANTIC")
@@ -4034,7 +4086,7 @@ class WeatherLauncherApp(QMainWindow):
             ["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=60)
         self.fcst_ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Specialty Plots → Polar (analysis + F-hr forecasts).")
+            "use Regional Maps → POLAR (S-POLAR row; analysis + F-hr forecasts).")
         self.fcst_ant_domain.setVisible(False)
         top.addWidget(self.fcst_ant_domain)
         self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
@@ -4048,7 +4100,7 @@ class WeatherLauncherApp(QMainWindow):
             ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
         self.fcst_arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Specialty Plots → Polar (analysis + F-hr forecasts).")
+            "use Regional Maps → POLAR (N-POLAR row; analysis + F-hr forecasts).")
         self.fcst_arc_domain.setVisible(False)
         top.addWidget(self.fcst_arc_domain)
         self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
@@ -6182,10 +6234,10 @@ class WeatherLauncherApp(QMainWindow):
         lay = page.layout()
         sub = QTabWidget()
         lay.addWidget(sub)
-        self.specialty_subtabs = sub   # _goto_polar_tab jumps here
+        self.specialty_subtabs = sub
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
-                     "Polar", "Space & Astro", "Climate", "Hydrology", "Snow"):
+                     "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
@@ -6502,32 +6554,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_windrose, width=60))
 
-        # --- Polar: Antarctica circumpolar overview (antarctica_polar.py) ---
-        polar = sub_pages["Polar"]
-        r = _hrow(polar)
-        r.addWidget(_bold("Antarctic Polar"))
-        self.polar_product = _combo(
-            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
-             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
-        r.addWidget(self.polar_product)
-        self.polar_fhr = _entry("F-hr (0=analysis)", width=130); r.addWidget(self.polar_fhr)
-        self.polar_latmax = _entry("Lat edge (dflt -50)", width=140); r.addWidget(self.polar_latmax)
-        self.polar_lon0 = _entry("Lon at top (dflt 0)", width=150); r.addWidget(self.polar_lon0)
-        r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=60))
-
-        # --- Polar: Arctic circumpolar overview (arctic_polar.py) ---
-        r = _hrow(polar)
-        r.addWidget(_bold("Arctic Polar"))
-        self.arc_polar_product = _combo(
-            ["z500", "t500", "wind500", "jet300", "divcon300", "rh700",
-             "wind850", "mslp", "t2m", "pwat", "all"], "jet300", width=96)
-        r.addWidget(self.arc_polar_product)
-        self.arc_polar_fhr = _entry("F-hr (0=analysis)", width=130); r.addWidget(self.arc_polar_fhr)
-        self.arc_polar_latmin = _entry("Lat edge (dflt 50)", width=140); r.addWidget(self.arc_polar_latmin)
-        self.arc_polar_lon0 = _entry("Lon at top (dflt 0)", width=150); r.addWidget(self.arc_polar_lon0)
-        r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_arctic_polar, width=60))
+        # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
+        # arctic_polar.py) moved to Regional Maps → POLAR section, where they sit
+        # beneath their ANTARCTICA / ARCTIC sector counterparts. Their widgets
+        # (self.polar_* / self.arc_polar_*) and handlers live there now.
 
         # --- Space & Astro: sun/moon/twilight (astro.py) + SWPC aurora disc
         #     + space-weather charts + HF propagation maps -------------------
@@ -6756,38 +6786,35 @@ class WeatherLauncherApp(QMainWindow):
             if dlg.generate_now:
                 self.on_run_au()
 
-    def _goto_polar_tab(self):
-        """Navigate to Specialty Plots → Polar (the round South-Polar charts)."""
-        for i in range(self.tabs.count()):
-            if self.tabs.tabText(i) == "Specialty Plots":
-                self.tabs.setCurrentIndex(i)
-                break
-        st = getattr(self, "specialty_subtabs", None)
-        if st is not None:
-            for i in range(st.count()):
-                if st.tabText(i) == "Polar":
-                    st.setCurrentIndex(i)
-                    break
+    def _goto_polar_tab(self, arctic=False):
+        """Navigate to Regional Maps → POLAR section (the round circumpolar
+        charts). `arctic` picks which counterpart row to scroll to / flash:
+        the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar overview."""
+        self._goto_tab("Regional Maps")
+        w = getattr(self, "arc_polar_product" if arctic else "polar_product", None)
+        if w is not None:
+            self._ensure_visible(w)
+            self._flash_widget(w)
 
     def on_ant_domain_map(self, fcst=False):
         """Antarctica rows (analysis + forecast): pick the sector on a map.
         A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to Specialty Plots → Polar, where the round whole-continent
-        charts live (this is THE discoverable path to the polar products)."""
+        it jumps to Regional Maps → POLAR (the S-POLAR row), where the round
+        whole-continent charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_ant_domains().items()}
         # Big background box: clickable anywhere the sectors aren't (most of
         # the interior). SectorBoxItem z-orders by 1/area, so it never covers
         # the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Specialty → Polar)", [-180.0, 180.0, -90.0, -50.0])
+                          "(Regional Maps → POLAR)", [-180.0, 180.0, -90.0, -50.0])
         dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
                                  boxes=boxes,
                                  note="Sectors → antarctica charts · POLAR box "
                                       "→ round South-Polar suite")
         if dlg.exec() and dlg.picked_key:
             if dlg.picked_key == "POLAR":
-                self._goto_polar_tab()
+                self._goto_polar_tab(arctic=False)
                 return
             (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
             if dlg.generate_now:
@@ -6796,21 +6823,21 @@ class WeatherLauncherApp(QMainWindow):
     def on_arc_domain_map(self, fcst=False):
         """Arctic rows (analysis + forecast): pick the sector on a map. A
         full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to Specialty Plots → Polar, where the round whole-Arctic charts
-        live (this is THE discoverable path to the polar products)."""
+        jumps to Regional Maps → POLAR (the N-POLAR row), where the round
+        whole-Arctic charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_arc_domains().items()}
         # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
         # z-orders by 1/area, so it never covers the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Specialty → Polar)", [-180.0, 180.0, 50.0, 90.0])
+                          "(Regional Maps → POLAR)", [-180.0, 180.0, 50.0, 90.0])
         dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
                                  boxes=boxes,
                                  note="Sectors → arctic charts · POLAR box "
                                       "→ round North-Polar suite")
         if dlg.exec() and dlg.picked_key:
             if dlg.picked_key == "POLAR":
-                self._goto_polar_tab()
+                self._goto_polar_tab(arctic=True)
                 return
             (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)
             if dlg.generate_now:
