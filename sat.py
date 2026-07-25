@@ -7097,6 +7097,9 @@ if __name__ == "__main__":
                         help="overpass prediction horizon in hours (default 24)")
     parser.add_argument("--list-products", action="store_true",
                         help="print the NRL tcweb passive-microwave product guide and exit")
+    parser.add_argument("--mw-availability", action="store_true",
+                        help="print which tcweb products actually exist for --storm "
+                             "(machine-readable, drives the GUI's product gating) and exit")
     parser.add_argument("--ledger", action="store_true",
                         help="print the EUMETSAT download ledger (spend gauge) and exit")
 
@@ -7124,6 +7127,28 @@ if __name__ == "__main__":
     if args.list_products:
         import sat_tcweb
         print(sat_tcweb.sensor_guide_text())
+        sys.exit(0)
+
+    # --- What passive-microwave imagery this storm actually has, then exit. ---
+    # A storm only carries the products its overpasses happened to deliver: an
+    # ATMS-only system has no 37 GHz, an ASCAT-less one has no windspeed. The GUI
+    # runs this to gray out products it can't render for the selected cyclone.
+    # machine-readable: MWPROD <product>|<platform>|<sensor>|<count>|<latest>
+    if args.mw_availability:
+        import sat_tcweb
+        if not args.storm:
+            print("--mw-availability needs --storm (e.g. --mw-availability --storm WP092026)")
+            sys.exit(1)
+        st = sat_tcweb.resolve_storm(args.storm, basin=args.basin)
+        if not st:
+            print(f"No active NRL tcweb storm matches '{args.storm}'.")
+            sys.exit(1)
+        rows = sat_tcweb.available_products(st["id"])
+        print(f"MWSTORM {st['id']}|{st.get('name', '')}", flush=True)
+        for r in rows:
+            print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"
+                  f"{r.get('count') or 0}|{r.get('latest') or ''}", flush=True)
+        print(f"Found {len(rows)} product record(s) for {st['id']}.")
         sys.exit(0)
 
     # --- Predicted microwave overpasses for a storm, then exit. ---
