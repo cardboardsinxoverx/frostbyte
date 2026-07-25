@@ -666,6 +666,8 @@ SCRIPT_FILES = {
     "city7day_rome": "state maps/7dayrome.py",
     "city7day_jax": "state maps/7dayjax.py",
     "city7day_biloxi": "state maps/7daybiloxi.py",
+    "city7day_atlanta": "state maps/7dayatlanta.py",
+    "city7day_savannah": "state maps/7daysavannah.py",
     # Temporarily disabled — these states have not been updated to the latest
     # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
     # once they've been ported.
@@ -3727,7 +3729,8 @@ class WeatherLauncherApp(QMainWindow):
         c3.addWidget(_section_header(
             "City 7-Day Poster", "Broadcast-style 7-day forecast poster for a "
             "city — highs/lows, icons, hourly temp and rain-chance charts."))
-        self.combo_city7day = _combo(["Rome, GA", "Jacksonville, FL",
+        self.combo_city7day = _combo(["Rome, GA", "Atlanta, GA",
+                                      "Savannah, GA", "Jacksonville, FL",
                                       "Biloxi, MS"],
                                      default="Rome, GA")
         c3.addWidget(self.combo_city7day)
@@ -3782,6 +3785,8 @@ class WeatherLauncherApp(QMainWindow):
 
     # City 7-day poster card: combo label -> SCRIPT_FILES key.
     _CITY7DAY_KEYS = {"Rome, GA": "city7day_rome",
+                      "Atlanta, GA": "city7day_atlanta",
+                      "Savannah, GA": "city7day_savannah",
                       "Jacksonville, FL": "city7day_jax",
                       "Biloxi, MS": "city7day_biloxi"}
 

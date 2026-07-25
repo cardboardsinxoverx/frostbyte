@@ -7,6 +7,7 @@ import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 from matplotlib.path import Path
+from matplotlib.collections import LineCollection
 import matplotlib.patches as patches
 from matplotlib.ticker import MaxNLocator
 import numpy as np
@@ -54,6 +55,15 @@ try:
 except Exception:
     draw_dynamic_background = None
 
+# astro.py's photoreal moon renderer (ephem-driven, textured disc + bloom) —
+# replaces the flat wedge icon. Guarded: missing astro/ephem falls back to
+# the legacy create_moon_icon wedges.
+try:
+    import astro as _astro
+    import ephem as _ephem
+except Exception:
+    _astro = _ephem = None
+
 ICON_DIR = os.path.join(fb_paths.ICONS_DIR, "new icons")
 LOGO_PATH = os.path.join(ICON_DIR, "frostbyte_metoc_icon.png")
 
@@ -69,6 +79,12 @@ CITIES = {
     "biloxi": {"title": "BILOXI, MS", "station": "KBIX",
                "lat": "30.3960", "lon": "-88.8853",
                "loc": "Biloxi", "region": "Mississippi", "tz": "US/Central"},
+    "atlanta": {"title": "ATLANTA, GA", "station": "KATL",
+                "lat": "33.7490", "lon": "-84.3880",
+                "loc": "Atlanta", "region": "Georgia", "tz": "US/Eastern"},
+    "savannah": {"title": "SAVANNAH, GA", "station": "KSAV",
+                 "lat": "32.0809", "lon": "-81.0912",
+                 "loc": "Savannah", "region": "Georgia", "tz": "US/Eastern"},
 }
 
 
@@ -492,6 +508,69 @@ def get_accurate_moon_phase(date_obj):
     elif phase < 24.5: return "Last Quarter"
     else: return "Waning Crescent"
 
+def _lunar_eclipse_tonight(date_obj):
+    """Scan this calendar day's night (local noon +24h, 20-min steps) for an
+    umbral lunar eclipse visible from the city. Returns a make_moon_image
+    eclipse dict at max coverage, or None. Geometry mirrors astro.py's
+    detect_eclipses (umbra from lunar+solar parallax minus solar radius);
+    the ~1 deg moon-parallax refinement is skipped — good enough to flag the
+    night and set partial-vs-total for a badge-sized glyph."""
+    if _ephem is None:
+        return None
+    try:
+        obs = _ephem.Observer()
+        obs.lat, obs.lon = LAT, LON      # strings -> ephem parses as degrees
+        obs.elevation = 0
+        start = _ephem.Date(date_obj.strftime('%Y/%m/%d 12:00'))
+        best = None
+        for k in range(73):
+            obs.date = _ephem.Date(start + k / 72.0)
+            s = _ephem.Sun(obs); mo = _ephem.Moon(obs)
+            if mo.alt <= 0:
+                continue
+            r_sun = (float(s.size) / 3600.0) / 2.0
+            r_moon = (float(mo.size) / 3600.0) / 2.0
+            dist_km = float(mo.earth_distance) * 149597870.7
+            pi_moon = np.degrees(np.arcsin(min(1.0, 6378.137 / dist_km)))
+            umbra = 1.02 * (pi_moon + 0.00244 - r_sun)
+            anti = ((float(s.az) + np.pi) % (2 * np.pi), -float(s.alt))
+            sep = np.degrees(float(_ephem.separation((mo.az, mo.alt), anti)))
+            if sep < umbra + r_moon:                     # umbral contact
+                depth = umbra + r_moon - sep
+                if best is None or depth > best[0]:
+                    best = (depth, dict(ox=sep / r_moon, oy=0.0, ur=umbra / r_moon,
+                                        total=bool(sep <= umbra - r_moon)))
+        return best[1] if best else None
+    except Exception:
+        return None
+
+
+def get_moon_disc(date_obj):
+    """Moon-phase icon for a calendar day via astro.py's photoreal renderer
+    (textured disc, correct terminator, bloom; blood-tinted when that night
+    carries an umbral lunar eclipse). Returns (rgba_array, is_eclipse), or
+    (None, False) when astro/ephem are unavailable (caller falls back)."""
+    if _astro is None or _ephem is None:
+        return None, False
+    try:
+        d = _ephem.Date(date_obj.strftime('%Y/%m/%d 12:00'))
+        m = _ephem.Moon(); m.compute(d)
+        illum = float(m.phase) / 100.0
+        waning = _ephem.next_new_moon(d) < _ephem.next_full_moon(d)
+        ecl = _lunar_eclipse_tonight(date_obj)
+        img = _astro.make_moon_image(illum, waning, px=360, with_glow=True, eclipse=ecl)
+        # The bloom's gaussian tail runs to the square canvas edge, which shows
+        # as a faint box on the dark poster panels — fade it out radially.
+        n = img.shape[0]
+        lin = np.linspace(-_astro.GLYPH_SPAN, _astro.GLYPH_SPAN, n)
+        gx, gy = np.meshgrid(lin, lin)
+        rr = np.sqrt(gx * gx + gy * gy)
+        img[..., 3] *= np.clip((_astro.GLYPH_SPAN - rr) / (_astro.GLYPH_SPAN - 1.55), 0.0, 1.0)
+        return img, ecl is not None
+    except Exception:
+        return None, False
+
+
 def get_sun_times(lat_str, lon_str, date_obj):
     try:
         loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON)); s = sun(loc.observer, date=date_obj.date(), tzinfo=loc.timezone)
@@ -550,6 +629,40 @@ def get_extra_open_meteo_data():
         }
     except: 
         return {}
+
+def get_active_alerts():
+    """Active NWS alerts for the city point (keyless API), as
+    [{event, onset, ends}] with tz-naive local datetimes (None when the feed
+    omits them). Duplicate events (e.g. day-by-day advisories for one heat
+    event) are merged into a single widest onset..ends window."""
+    try:
+        r = requests.get(f"https://api.weather.gov/alerts/active?point={LAT},{LON}",
+                         headers={"User-Agent": f"({CITY_KEY}_fcst)"}, timeout=10)
+        if r.status_code != 200: return []
+        merged = {}
+        for f in r.json().get('features', []):
+            p = f.get('properties') or {}
+            ev = p.get('event')
+            if not ev: continue
+            def _dt(*keys):
+                for k in keys:
+                    v = p.get(k)
+                    if v:
+                        try:
+                            return datetime.fromisoformat(v).astimezone().replace(tzinfo=None)
+                        except Exception: pass
+                return None
+            onset = _dt('onset', 'effective')
+            ends = _dt('ends', 'expires')
+            cur = merged.get(ev)
+            if cur:
+                if onset and cur['onset']: cur['onset'] = min(cur['onset'], onset)
+                if ends and cur['ends']: cur['ends'] = max(cur['ends'], ends)
+            else:
+                merged[ev] = {'event': ev, 'onset': onset, 'ends': ends}
+        return list(merged.values())
+    except: return []
+
 
 def get_hourly_forecast():
     try:
@@ -653,8 +766,10 @@ def get_weather_data():
         print(f"Error: {e}")
         return None, []
 
-def draw_hourly_curve(ax, hours, temps, x0=0.05, xw=0.9):
+def draw_hourly_curve(ax, hours, temps, dews=None, night=None, x0=0.05, xw=0.9):
     if len(temps) < 3: return
+    # Paired dew-point series (may carry None gaps from the NWS feed).
+    dew_pts = [(h, d) for h, d in zip(hours, dews or []) if d is not None]
     # Position: SHIFTED HIGHER (0.20 start) with taller height (0.15).
     # x0/xw: the first panel sits flush on the figure edge, so its y-tick
     # labels need extra left inset or they clip at the canvas border.
@@ -669,11 +784,34 @@ def draw_hourly_curve(ax, hours, temps, x0=0.05, xw=0.9):
     for label in chart_ax.get_xticklabels(): label.set_fontweight('bold'); label.set_path_effects(text_effects)
     for label in chart_ax.get_yticklabels(): label.set_fontweight('bold'); label.set_path_effects(text_effects)
     for tick in chart_ax.xaxis.get_major_ticks() + chart_ax.yaxis.get_major_ticks(): tick.tick1line.set_path_effects(line_effects); tick.tick2line.set_path_effects(line_effects)
-    y_min, y_max = min(temps) - 2, max(temps) + 2; chart_ax.set_ylim(y_min, y_max); chart_ax.set_xlim(min(hours), max(hours))
+    y_lo = min([min(temps)] + [d for _, d in dew_pts]) - 2
+    y_hi = max([max(temps)] + [d for _, d in dew_pts]) + 2
+    chart_ax.set_ylim(y_lo, y_hi); chart_ax.set_xlim(min(hours), max(hours))
     chart_ax.yaxis.set_major_locator(MaxNLocator(nbins=3, integer=True)); chart_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
-    try: x_new = np.linspace(min(hours), max(hours), 100); spl = make_interp_spline(hours, temps, k=3); y_new = spl(x_new)
-    except: x_new, y_new = hours, temps
-    chart_ax.plot(x_new, y_new, color=ACCENT_CYAN, linewidth=2, alpha=1.0); chart_ax.plot(x_new, y_new, color=ACCENT_CYAN, linewidth=6, alpha=0.3)
+
+    # Overnight shading: dim the hours before sunrise / after sunset so the
+    # diurnal dip reads at a glance. `night` = (sunrise_hr, sunset_hr) floats.
+    if night and night[0] is not None:
+        sr, ss = night
+        xa, xb = chart_ax.get_xlim()
+        for a, b in ((xa, min(sr, xb)), (max(ss, xa), xb)):
+            if b > a:
+                chart_ax.axvspan(a, b, color='#08182E', alpha=0.55, zorder=0.45, lw=0)
+
+    def _smooth(xs, ys):
+        try:
+            xn = np.linspace(min(xs), max(xs), 100)
+            return xn, make_interp_spline(xs, ys, k=3)(xn)
+        except: return xs, ys
+
+    # Dew point (green, under) then temperature (red, on top), each with a
+    # soft glow pass. Colors match the "Feels/Dew" caption key above the chart.
+    if len(dew_pts) >= 3:
+        dx, dy = _smooth([p[0] for p in dew_pts], [p[1] for p in dew_pts])
+        chart_ax.plot(dx, dy, color='#00FF00', linewidth=1.6, alpha=0.95)
+        chart_ax.plot(dx, dy, color='#00FF00', linewidth=5, alpha=0.22)
+    x_new, y_new = _smooth(hours, temps)
+    chart_ax.plot(x_new, y_new, color=ACCENT_RED, linewidth=2, alpha=1.0); chart_ax.plot(x_new, y_new, color=ACCENT_RED, linewidth=6, alpha=0.3)
     h_idx, l_idx = np.argmax(temps), np.argmin(temps)
     chart_ax.plot(hours[h_idx], temps[h_idx], 'o', color=ACCENT_RED, markersize=4, zorder=10, markeredgecolor='white', markeredgewidth=0.5)
     chart_ax.plot(hours[l_idx], temps[l_idx], 'o', color=ACCENT_BLUE, markersize=4, zorder=10, markeredgecolor='white', markeredgewidth=0.5)
@@ -685,9 +823,15 @@ def add_reflection(ax, icon_img, x, y):
         if refl.shape[2] == 4: refl = refl.copy(); refl[:, :, 3] = refl[:, :, 3] * alpha_mask[:, 0]; ax.add_artist(AnnotationBbox(OffsetImage(refl, zoom=0.28), (x, y - 0.08), frameon=False, zorder=5))
     except: pass
 
-def draw_precip_bars(ax, precip_data, hours, x0=0.05, xw=0.9):
+def draw_precip_bars(ax, precip_data, hours, ptype_text='', x0=0.05, xw=0.9):
     # Position: TALLER (Height 0.15), ALIGNED X-AXIS, STYLED
     bar_ax = ax.inset_axes([x0, 0.02, xw, 0.15], transform=ax.transAxes)
+    # Precip-type tint from the day's forecast wording: rain blue, snow pink,
+    # ice/mix purple (broadcast p-type convention). Summer = always blue.
+    t = (ptype_text or '').lower()
+    if any(k in t for k in ('freezing', 'sleet', 'ice')): bar_col = '#C77DFF'
+    elif 'snow' in t or 'flurr' in t:                     bar_col = '#FF9EDB'
+    else:                                                 bar_col = '#00BFFF'
     bar_ax.set_facecolor('#00000000')
     
     if not precip_data: precip_data = [0] * len(hours)
@@ -722,40 +866,106 @@ def draw_precip_bars(ax, precip_data, hours, x0=0.05, xw=0.9):
     bar_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
     bar_ax.grid(axis='y', linestyle=':', alpha=0.3, color='white')
 
-    bar_ax.bar(x, vals, color='#00BFFF', alpha=0.7, width=0.8)
+    bar_ax.bar(x, vals, color=bar_col, alpha=0.7, width=0.8)
     bar_ax.set_ylim(0, 100)
 
 # ==========================================
 # STATIC PARTICLE LOGIC
 # ==========================================
 
+def _draw_rain(ax, count, col='#9FD4FF', zorder=1):
+    """Layered rain: many faint thin background streaks + fewer brighter
+    foreground ones, slightly slanted with round caps — reads as depth
+    instead of the old uniform hard cyan strokes."""
+    for _ in range(int(count * 1.5)):          # far layer: fine drizzle veil
+        x = np.random.uniform(0.02, 0.98); y_top = np.random.uniform(0.22, 0.88)
+        ln = np.random.uniform(0.025, 0.06)
+        ax.plot([x, x - ln * 0.18], [y_top, y_top - ln], color=col,
+                lw=np.random.uniform(0.6, 1.0), alpha=np.random.uniform(0.06, 0.16),
+                zorder=zorder, solid_capstyle='round')
+    for _ in range(int(count * 0.6)):          # near layer: heavier drops
+        x = np.random.uniform(0.02, 0.98); y_top = np.random.uniform(0.22, 0.88)
+        ln = np.random.uniform(0.05, 0.10)
+        ax.plot([x, x - ln * 0.18], [y_top, y_top - ln], color=col,
+                lw=np.random.uniform(1.0, 1.5), alpha=np.random.uniform(0.18, 0.35),
+                zorder=zorder, solid_capstyle='round')
+
+
+def _bolt_pts(x0, y0, x1, y1, disp, rounds=4):
+    """Fractal midpoint-displacement path between two points. Horizontal
+    displacement dominates (and halves each round) so the channel is ragged
+    at every scale — the signature look of a real return stroke."""
+    pts = [(x0, y0), (x1, y1)]
+    d = disp
+    for _ in range(rounds):
+        out = [pts[0]]
+        for a, b in zip(pts, pts[1:]):
+            out.append(((a[0] + b[0]) / 2 + np.random.uniform(-d, d),
+                        (a[1] + b[1]) / 2 + np.random.uniform(-d, d) * 0.3))
+            out.append(b)
+        pts = out
+        d *= 0.55
+    return pts
+
+
+def _draw_channel(ax, pts, lw_core, alpha_scale=1.0, zorder=2):
+    """Layered tapered strokes: violet-blue corona -> pale sheath -> white-hot
+    core, each thinning toward the tip like a real channel."""
+    segs = [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+    taper = np.linspace(1.0, 0.30, len(segs))
+    for mult, col, a in ((5.5, '#8FA8FF', 0.10), (2.5, '#DCEBFF', 0.40), (1.0, '#FFFFFF', 0.95)):
+        ax.add_collection(LineCollection(
+            segs, linewidths=lw_core * mult * taper, colors=col,
+            alpha=min(1.0, a * alpha_scale), capstyle='round', zorder=zorder))
+
+
+def _draw_bolt(ax, x0, y0, length, zorder=2):
+    """Fractal lightning: a midpoint-displaced main channel and recursive
+    dimmer side branches — the branches fork again, like the real thing.
+    (No cloud-base flash: with random bolt origins it read as a stray
+    translucent disc whenever it missed the cloud icons — Evan vetoed.)"""
+    main = _bolt_pts(x0, y0, x0 + np.random.uniform(-0.10, 0.10), y0 - length, disp=0.09)
+    _draw_channel(ax, main, lw_core=0.95, zorder=zorder)
+
+    def _branch(pts, lw, alpha_scale, depth):
+        n = len(pts)
+        if n < 6 or depth <= 0:
+            return
+        for _ in range(np.random.randint(2, 4) if depth == 2 else 1):
+            bi = np.random.randint(int(n * 0.15), int(n * 0.75))
+            bx, by = pts[bi]
+            blen = length * np.random.uniform(0.25, 0.55) * (1.0 if depth == 2 else 0.6)
+            ex = bx + np.random.choice([-1.0, 1.0]) * blen * np.random.uniform(0.3, 0.8)
+            bpts = _bolt_pts(bx, by, ex, by - blen, disp=0.05, rounds=3)
+            _draw_channel(ax, bpts, lw_core=lw, alpha_scale=alpha_scale, zorder=zorder)
+            _branch(bpts, lw * 0.6, alpha_scale * 0.7, depth - 1)
+
+    _branch(main, 0.6, 0.75, depth=2)
+
+
 def add_particles(ax, text, count=30):
     t = text.lower()
-    # Z-ORDER CHANGED: 6 -> 1 (Sit behind text)
+    # Z-ORDER: 1-2, behind all text/icons (zorder 10)
     if "blowing snow" in t:
         for _ in range(count):
             x = np.random.uniform(0, 1); y = np.random.uniform(0.2, 0.8)
-            ax.plot([x, x+0.1], [y, y-0.01], color='white', lw=1, alpha=0.5, zorder=1)
+            ax.plot([x, x + np.random.uniform(0.05, 0.12)], [y, y - 0.01],
+                    color='white', lw=np.random.uniform(0.6, 1.2),
+                    alpha=np.random.uniform(0.15, 0.45), zorder=1, solid_capstyle='round')
     elif "snow" in t or "flurries" in t or "sleet" in t:
-        c = 'white' if "snow" in t else '#aaffff' 
-        ax.scatter(np.random.rand(count), np.random.rand(count)*0.7+0.2, s=15, c=c, marker='*', edgecolors='none', zorder=1, alpha=0.7)
+        c = 'white' if "snow" in t else '#aaffff'
+        half = count // 2
+        ax.scatter(np.random.rand(half), np.random.rand(half) * 0.7 + 0.2,
+                   s=np.random.uniform(2, 7, half), c=c, edgecolors='none', zorder=1, alpha=0.25)
+        ax.scatter(np.random.rand(count - half), np.random.rand(count - half) * 0.7 + 0.2,
+                   s=np.random.uniform(6, 16, count - half), c=c, edgecolors='none', zorder=1, alpha=0.55)
     elif "thunder" in t or "storm" in t:
-        for _ in range(count):
-            x = np.random.uniform(0.1, 0.9); y_top = np.random.uniform(0.3, 0.8)
-            length = np.random.uniform(0.05, 0.15); y_bot = y_top - length
-            ax.plot([x, x - 0.02], [y_top, y_bot], color='#00E5FF', lw=1.5, alpha=np.random.uniform(0.4, 0.8), zorder=1)
-        for _ in range(3):
-            bx = np.random.uniform(0.2, 0.8); by = np.random.uniform(0.5, 0.8)
-            bolt_x = [bx, bx-0.02, bx+0.01, bx-0.01]; bolt_y = [by, by-0.05, by-0.10, by-0.15]
-            # Lightning slightly higher (2) but still behind text
-            ax.plot(bolt_x, bolt_y, color='#FFD700', lw=2, zorder=2, alpha=0.9, path_effects=[pe.withStroke(linewidth=3, foreground='white')])
+        _draw_rain(ax, count)
+        for _ in range(np.random.randint(2, 4)):
+            _draw_bolt(ax, np.random.uniform(0.15, 0.85), np.random.uniform(0.55, 0.85),
+                       np.random.uniform(0.18, 0.30))
     elif "rain" in t or "shower" in t or "drizzle" in t:
-        col = '#00E5FF'
-        if "freezing" in t: col = '#E0FFFF' 
-        for _ in range(count):
-            x = np.random.uniform(0.1, 0.9); y_top = np.random.uniform(0.3, 0.8)
-            length = np.random.uniform(0.05, 0.15); y_bot = y_top - length
-            ax.plot([x, x - 0.02], [y_top, y_bot], color=col, lw=1.5, alpha=np.random.uniform(0.4, 0.8), zorder=1)
+        _draw_rain(ax, count, col='#E0FFFF' if "freezing" in t else '#9FD4FF')
 
 # ==========================================
 # MAIN RENDERER
@@ -766,6 +976,7 @@ def draw_full_graphic():
     curr, data = get_weather_data(); hourly_data = get_hourly_forecast(); extras = get_extra_open_meteo_data()
     if not data: return
     live_now = get_current_metar(); moon_phases = [get_accurate_moon_phase(datetime.now() + timedelta(days=i)) for i in range(7)]
+    moon_discs = [get_moon_disc(datetime.now() + timedelta(days=i)) for i in range(7)]
     
     print("Generating Static Image...")
     fig = plt.figure(figsize=(16, 9), facecolor=FIG_BG_COLOR, dpi=130)
@@ -785,6 +996,55 @@ def draw_full_graphic():
     # backend special-cases it into RGBA; "#00000000" comes out opaque black.
     ax_qr = fig.add_axes([0.56, 0.86, 0.08, 0.13], zorder=10); ax_qr.axis('off'); ax_qr.imshow(np.array(qr.make_image(fill_color="white", back_color="transparent").convert("RGBA")) / 255.0)
     
+    # --- ACTIVE ALERT TIMELINE BAND ---
+    # Each alert draws ONLY over the horizontal span of the 7-day timeline its
+    # onset..ends window covers (sub-day precision: a Saturday-afternoon
+    # advisory shades just mid-Saturday). Time-overlapping alerts stack into
+    # up to two rows, most severe on top; anything unplaceable counts into a
+    # "+N" chip at the band's right edge.
+    _SEV_COLS = {0: '#B3001B', 1: '#D97700', 2: '#946800'}
+    _sev = lambda e: 0 if 'Warning' in e else (1 if 'Watch' in e else 2)
+    alerts = get_active_alerts()
+    if alerts:
+        alerts.sort(key=lambda a: _sev(a['event']))
+        t0 = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        span_hours = 24.0 * 7
+
+        def _x(dt, default):
+            if dt is None: return default
+            return min(max((dt - t0).total_seconds() / 3600.0 / span_hours, 0.0), 1.0)
+
+        rows = [[], []]; overflow = 0
+        for a in alerts:
+            x0 = _x(a['onset'], 0.0); x1 = _x(a['ends'], 1.0)
+            if x1 - x0 < 0.004: x1 = min(1.0, x0 + 0.004)   # hairline floor
+            for r in range(2):
+                if all(x1 <= p0 or x0 >= p1 for p0, p1, _ in rows[r]):
+                    rows[r].append((x0, x1, a['event'])); break
+            else:
+                overflow += 1
+
+        nrows = 2 if rows[1] else 1
+        ax_band = fig.add_axes([0.0, 0.829, 1.0, 0.021], zorder=9); ax_band.axis('off')
+        ax_band.set_xlim(0, 1); ax_band.set_ylim(0, 1)
+        for r in range(nrows):
+            ry0 = 1.0 - (r + 1) / nrows
+            for x0, x1, ev in rows[r]:
+                rect = mpatches.Rectangle((x0, ry0), x1 - x0, 1.0 / nrows,
+                                          color=_SEV_COLS[_sev(ev)], alpha=0.92, lw=0)
+                ax_band.add_patch(rect)
+                if x1 - x0 > 0.035:            # too narrow -> color-only sliver
+                    txt = ax_band.text((x0 + x1) / 2, ry0 + 0.5 / nrows, ev.upper(),
+                                       ha='center', va='center',
+                                       fontsize=8 if nrows == 1 else 6, fontweight='bold',
+                                       color='white',
+                                       path_effects=[pe.withStroke(linewidth=1.8, foreground='black')])
+                    txt.set_clip_path(rect)
+        if overflow:
+            ax_band.text(0.998, 0.5, f"+{overflow}", ha='right', va='center',
+                         fontsize=7, fontweight='bold', color='white',
+                         path_effects=[pe.withStroke(linewidth=1.8, foreground='black')])
+
     # --- GLASS PANEL ---
     ax_glass = fig.add_axes([0.66, 0.86, 0.33, 0.13], zorder=10); ax_glass.axis('off'); ax_glass.imshow(create_glass_panel(), aspect='auto', extent=[0, 1, 0, 1])
     
@@ -935,8 +1195,19 @@ def draw_full_graphic():
                 ax.add_artist(AnnotationBbox(OffsetImage(n_dat['icon_img'], zoom=zoom_val_n), (0.5, 0.50), frameon=False, zorder=10))
                 add_reflection(ax, n_dat['icon_img'], 0.5, 0.50)
 
-            m_icon = create_moon_icon(phase_map.get(moon_phases[i], "new"))
-            ax.add_artist(AnnotationBbox(OffsetImage(m_icon, zoom=0.12), (0.85, 0.58), frameon=False, zorder=10))
+            m_disc, m_ecl = moon_discs[i]
+            if m_disc is not None:
+                # astro.py glyph: the disc spans ~45% of the 360px canvas, so
+                # zoom 0.13 lands ~2x the old wedge icon's on-poster size.
+                ax.add_artist(AnnotationBbox(OffsetImage(m_disc, zoom=0.13), (0.85, 0.58), frameon=False, zorder=10))
+                if m_ecl:
+                    ax.text(0.85, 0.545, "ECLIPSE", fontsize=5.5, color='#FF6A4D',
+                            fontweight='bold', ha='center', va='top', zorder=10,
+                            transform=ax.transAxes,
+                            path_effects=[pe.withStroke(linewidth=1.5, foreground='black')])
+            else:
+                m_icon = create_moon_icon(phase_map.get(moon_phases[i], "new"))
+                ax.add_artist(AnnotationBbox(OffsetImage(m_icon, zoom=0.24), (0.85, 0.58), frameon=False, zorder=10))
             
             desc_img_n = create_gradient_text_image("\n".join(textwrap.wrap((n_dat['text']).upper(), 16)[:2]), 11, 'white')
             ax.add_artist(AnnotationBbox(OffsetImage(desc_img_n, zoom=0.35), (0.5, 0.42), frameon=False, zorder=10))
@@ -945,8 +1216,17 @@ def draw_full_graphic():
         check_date = (datetime.now() + timedelta(days=i)).date()
         if check_date in hourly_data:
             cx0, cxw = (0.145, 0.815) if i == 0 else (0.05, 0.9)
-            draw_hourly_curve(ax, hourly_data[check_date]["hours"], hourly_data[check_date]["temps"], x0=cx0, xw=cxw)
-            draw_precip_bars(ax, hourly_data[check_date]["precip"], hourly_data[check_date]["hours"], x0=cx0, xw=cxw)
+            try:
+                _loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON))
+                _s = sun(_loc.observer, date=check_date, tzinfo=_loc.timezone)
+                night_span = (_s['sunrise'].hour + _s['sunrise'].minute / 60.0,
+                              _s['sunset'].hour + _s['sunset'].minute / 60.0)
+            except:
+                night_span = None
+            draw_hourly_curve(ax, hourly_data[check_date]["hours"], hourly_data[check_date]["temps"],
+                              dews=hourly_data[check_date]["dew"], night=night_span, x0=cx0, xw=cxw)
+            draw_precip_bars(ax, hourly_data[check_date]["precip"], hourly_data[check_date]["hours"],
+                             ptype_text=full_text, x0=cx0, xw=cxw)
             
             app_temps = hourly_data[check_date]["app_temp"]
             dews = [d for d in hourly_data[check_date]["dew"] if d is not None]
