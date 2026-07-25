@@ -43,7 +43,17 @@ from PyQt6.QtWidgets import (
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
+# Basemap cache must be USER-WRITABLE. In the installed app HERE is
+# /opt/frostbyte/app (root-owned, read-only), so rendering the cache PNG here
+# raises PermissionError -- which the loader surfaced as a bogus "Map background
+# unavailable (offline?)". Route it through fb_paths: a per-user data dir when
+# installed, and the identical in-tree path (<repo>/cache/sector_maps) on a dev
+# checkout. Fallback keeps this module runnable standalone.
+try:
+    import fb_paths
+    CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "sector_maps")
+except Exception:
+    CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
 _PAL_VERSION = 3   # bump to invalidate cached basemaps after a palette change
 
 
@@ -593,7 +603,11 @@ class MapPanel:
                 try:
                     _ensure_basemap_png(path, e2, p2)
                     loader.ready.emit(path)
-                except Exception as exc:            # offline / cartopy failure
+                except Exception as exc:            # offline / cartopy / perms
+                    # Log the REAL cause -- the on-screen fallback says "offline?"
+                    # but a read-only cache dir or missing shapefile looks the same.
+                    print(f"[sector_map] basemap render failed ({type(exc).__name__}): "
+                          f"{exc}  (cache={CACHE_DIR})", file=sys.stderr)
                     loader.failed.emit(str(exc))
             threading.Thread(target=_work, daemon=True).start()
 
