@@ -4287,12 +4287,14 @@ class WeatherLauncherApp(QMainWindow):
                                     "fills. Ignored by every non-outlook "
                                     "product.")
         overlayrow.addWidget(self.conus_hatch)
-        # WWA chart only: underlay live MRMS base reflectivity beneath the
-        # hazards. Off by default (clean base); on appends --radar to `wwa`.
-        self.conus_wwa_radar = _switch("WWA radar")
-        self.conus_wwa_radar.setToolTip("Watches/Warnings/Advisories chart "
-                                        "only: underlay live MRMS base "
-                                        "reflectivity beneath the hazard "
+        # WWA + Mesoscale Discussions charts only: underlay live MRMS base
+        # reflectivity beneath the polygons. Off by default (clean base); on
+        # appends --radar to `wwa` / `md`.
+        self.conus_wwa_radar = _switch("Radar (WWA/MD charts)")
+        self.conus_wwa_radar.setToolTip("Watches/Warnings/Advisories and "
+                                        "Mesoscale Discussions charts only: "
+                                        "underlay live MRMS base reflectivity "
+                                        "beneath the hazard / discussion "
                                         "polygons. Ignored by every other "
                                         "product.")
         overlayrow.addWidget(self.conus_wwa_radar)
@@ -5557,7 +5559,7 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_hatch", None) is not None
                 and not self.conus_hatch.isChecked()):
             cmd += ["--no-hatch"]
-        if (subcommand == "wwa"
+        if (subcommand in ("wwa", "md")
                 and getattr(self, "conus_wwa_radar", None) is not None
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]

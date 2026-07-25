@@ -9181,8 +9181,9 @@ _OUTLOOK_HATCH = True   # --no-hatch / the GUI switch clears this: outlook
 _OUTLOOK_CITIES = True  # --no-cities clears this: the SPC-issued outlook
                         # charts then skip the impacted-cities table under
                         # the map.
-_WWA_RADAR = False      # --radar sets this: the CONUS/sector WWA product then
-                        # underlays live MRMS reflectivity beneath the hazards.
+_HAZARD_RADAR = False   # --radar sets this: the CONUS/sector WWA and Mesoscale
+                        # Discussions products then underlay live MRMS
+                        # reflectivity beneath their polygons.
 
 
 def _outlook_json(url):
@@ -11342,7 +11343,7 @@ def generate_wwa_map(radar=False):
     return out_path
 
 
-def run_wwa(): generate_wwa_map(radar=_WWA_RADAR)
+def run_wwa(): generate_wwa_map(radar=_HAZARD_RADAR)
 
 
 def _draw_md_list_panel(ax, items, *, limit=8):
@@ -11371,7 +11372,7 @@ def _draw_md_list_panel(ax, items, *, limit=8):
                       boxstyle='round,pad=0.5', alpha=0.85))
 
 
-def generate_md_map():
+def generate_md_map(radar=False):
     """Render the dedicated Mesoscale Discussions chart on the FrostByte base map:
     active SPC Mesoscale Discussions (violet, 'MD ###') and WPC Mesoscale
     Precipitation Discussions (teal, 'MPD ###'), each tagged with its number, plus
@@ -11379,8 +11380,10 @@ def generate_md_map():
     pulled OFF the busy WWA hazard maps and given their own uncluttered chart here.
     A summary of each in-view discussion (number, valid window, 'Concerning', and
     the SUMMARY paragraph) is also printed to the terminal -- the natural home for
-    the multi-paragraph narrative. Honors --sector via the module EXTENT and saves
-    through save_map_buf (side/row crop + the GUI '✅ Saved:' line)."""
+    the multi-paragraph narrative. `radar=True` underlays live MRMS base
+    reflectivity beneath the discussion boxes (same as the WWA chart). Honors
+    --sector via the module EXTENT and saves through save_map_buf (side/row crop
+    + the GUI '✅ Saved:' line)."""
     import matplotlib.patches as mpatches
     try:
         import wwa_overlay as _wwa
@@ -11422,6 +11425,18 @@ def generate_md_map():
     gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
 
     _tray = add_map_glass_tray(fig, ax)
+
+    # Optional live MRMS reflectivity UNDER the discussion boxes (zorder 2 <<
+    # MCD/MPD 6.3-6.4), mirroring the WWA chart. Never raises -- a radar hiccup
+    # can't blank the discussions chart.
+    radar_valid = None
+    if radar:
+        try:
+            import radar_mrms
+            radar_valid = radar_mrms.overlay_reflectivity(ax, extent, zorder=2.0,
+                                                          alpha=0.85)
+        except Exception as e:
+            logging.warning(f"MD radar underlay skipped: {e}")
 
     # --- SPC Mesoscale Discussions (violet) + WPC MPDs (teal) ---
     try:
@@ -11471,7 +11486,11 @@ def generate_md_map():
     ax.add_artist(leg)
 
     # Source / valid-time stamp, bottom-left.
-    ax.text(0.008, 0.012, f"SPC MCDs · WPC MPDs via IEM   ·   {run_date:%H:%MZ}",
+    stamps = ["SPC MCDs · WPC MPDs via IEM"]
+    if radar_valid is not None:
+        stamps.append(f"MRMS {radar_valid:%H:%MZ}")
+    stamps.append(f"{run_date:%H:%MZ}")
+    ax.text(0.008, 0.012, "   ·   ".join(stamps),
             transform=ax.transAxes, fontsize=8.5, color='white', fontweight='bold',
             va='bottom', ha='left', zorder=10,
             path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
@@ -11500,7 +11519,7 @@ def generate_md_map():
     return out_path
 
 
-def run_md(): generate_md_map()
+def run_md(): generate_md_map(radar=_HAZARD_RADAR)
 
 
 # --- NWS outlook products (CONUS + --sector) ------------------------
@@ -11719,8 +11738,10 @@ def main():
                                    help='Watches/Warnings/Advisories + SPC watches (CONUS + --sector)')
     _wwa_p.add_argument('--radar', action='store_true',
                         help='underlay live MRMS base reflectivity beneath the hazards')
-    subparsers.add_parser('md', parents=[sector_parent],
-                          help='Mesoscale Discussions: SPC MCDs + WPC MPDs, with terminal summary (CONUS + --sector)')
+    _md_p = subparsers.add_parser('md', parents=[sector_parent],
+                                  help='Mesoscale Discussions: SPC MCDs + WPC MPDs, with terminal summary (CONUS + --sector)')
+    _md_p.add_argument('--radar', action='store_true',
+                       help='underlay live MRMS base reflectivity beneath the discussion boxes')
     subparsers.add_parser('sbcape', parents=[sector_parent], help='Surface-Based CAPE & CIN (RAP)')
     subparsers.add_parser('mlcape', parents=[sector_parent], help='100-mb Mixed-Layer CAPE & CIN (computed from RAP profiles)')
     subparsers.add_parser('mucape', parents=[sector_parent], help='Most-Unstable CAPE & CIN (RAP 255-0 mb layer)')
@@ -11775,8 +11796,8 @@ def main():
         _BUOY_PLOTS = True
 
     if getattr(args, 'radar', False):
-        global _WWA_RADAR
-        _WWA_RADAR = True
+        global _HAZARD_RADAR
+        _HAZARD_RADAR = True
 
     command_functions = {
         'wind300': run_wind300,
