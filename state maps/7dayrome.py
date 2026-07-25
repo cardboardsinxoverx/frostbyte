@@ -66,6 +66,9 @@ CITIES = {
     "jax":  {"title": "JACKSONVILLE, FL", "station": "KJAX",
              "lat": "30.4941", "lon": "-81.6879",
              "loc": "Jacksonville", "region": "Florida", "tz": "US/Eastern"},
+    "biloxi": {"title": "BILOXI, MS", "station": "KBIX",
+               "lat": "30.3960", "lon": "-88.8853",
+               "loc": "Biloxi", "region": "Mississippi", "tz": "US/Central"},
 }
 
 
@@ -650,10 +653,12 @@ def get_weather_data():
         print(f"Error: {e}")
         return None, []
 
-def draw_hourly_curve(ax, hours, temps):
+def draw_hourly_curve(ax, hours, temps, x0=0.05, xw=0.9):
     if len(temps) < 3: return
-    # Position: SHIFTED HIGHER (0.20 start) with taller height (0.15)
-    chart_ax = ax.inset_axes([0.05, 0.20, 0.9, 0.15], transform=ax.transAxes); chart_ax.set_facecolor('#00000000') 
+    # Position: SHIFTED HIGHER (0.20 start) with taller height (0.15).
+    # x0/xw: the first panel sits flush on the figure edge, so its y-tick
+    # labels need extra left inset or they clip at the canvas border.
+    chart_ax = ax.inset_axes([x0, 0.20, xw, 0.15], transform=ax.transAxes); chart_ax.set_facecolor('#00000000')
     chart_ax.grid(True, color='#444444', linestyle='--', linewidth=0.5, alpha=0.5)
     # Suite convention: tick labels cyan #00BFFF with a black outline.
     line_effects = [pe.withStroke(linewidth=3, foreground='white')]; text_effects = [pe.withStroke(linewidth=2.5, foreground='black')]
@@ -680,9 +685,9 @@ def add_reflection(ax, icon_img, x, y):
         if refl.shape[2] == 4: refl = refl.copy(); refl[:, :, 3] = refl[:, :, 3] * alpha_mask[:, 0]; ax.add_artist(AnnotationBbox(OffsetImage(refl, zoom=0.28), (x, y - 0.08), frameon=False, zorder=5))
     except: pass
 
-def draw_precip_bars(ax, precip_data, hours):
+def draw_precip_bars(ax, precip_data, hours, x0=0.05, xw=0.9):
     # Position: TALLER (Height 0.15), ALIGNED X-AXIS, STYLED
-    bar_ax = ax.inset_axes([0.05, 0.02, 0.9, 0.15], transform=ax.transAxes)
+    bar_ax = ax.inset_axes([x0, 0.02, xw, 0.15], transform=ax.transAxes)
     bar_ax.set_facecolor('#00000000')
     
     if not precip_data: precip_data = [0] * len(hours)
@@ -752,12 +757,6 @@ def add_particles(ax, text, count=30):
             length = np.random.uniform(0.05, 0.15); y_bot = y_top - length
             ax.plot([x, x - 0.02], [y_top, y_bot], color=col, lw=1.5, alpha=np.random.uniform(0.4, 0.8), zorder=1)
 
-def add_today_glow(ax):
-    glow = mpatches.Circle((0.5, 0.5), 0.48, color='#00ffea', alpha=0.15, transform=ax.transAxes, zorder=-1)
-    ax.add_patch(glow)
-    glow2 = mpatches.Circle((0.5, 0.5), 0.42, color='#00ffea', alpha=0.25, transform=ax.transAxes, zorder=-1)
-    ax.add_patch(glow2)
-
 # ==========================================
 # MAIN RENDERER
 # ==========================================
@@ -800,8 +799,11 @@ def draw_full_graphic():
     try:
         loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON))
         s = sun(loc.observer, date=now.date(), tzinfo=loc.timezone)
-        is_day_now = s['sunrise'].replace(tzinfo=None) < now < s['sunset'].replace(tzinfo=None)
-    except: 
+        # Compare tz-aware so cities outside the machine's zone (Biloxi is
+        # US/Central) pick the right day/night header icon.
+        now_loc = datetime.now(s['sunrise'].tzinfo)
+        is_day_now = s['sunrise'] < now_loc < s['sunset']
+    except:
         is_day_now = 6 <= now.hour < 20
         
     # Use the smart split-logic function instead of the single icon function
@@ -879,9 +881,6 @@ def draw_full_graphic():
         # anti-tamper gradient/grain texture bleeds through the panels.
         bg = TODAY_BG_COLOR if i == 0 else PANEL_BG_COLOR
         ax.add_patch(mpatches.Rectangle((0,0), 1, 1, color=bg, alpha=0.82, zorder=0))
-        
-        if i == 0: 
-            add_today_glow(ax)
 
         # Day Label & Sun Times
         lbl = datetime.now().strftime("%a").upper() if i == 0 else day['day_label']
@@ -944,9 +943,10 @@ def draw_full_graphic():
 
         # Hourly and Precip Charts
         check_date = (datetime.now() + timedelta(days=i)).date()
-        if check_date in hourly_data: 
-            draw_hourly_curve(ax, hourly_data[check_date]["hours"], hourly_data[check_date]["temps"])
-            draw_precip_bars(ax, hourly_data[check_date]["precip"], hourly_data[check_date]["hours"])
+        if check_date in hourly_data:
+            cx0, cxw = (0.145, 0.815) if i == 0 else (0.05, 0.9)
+            draw_hourly_curve(ax, hourly_data[check_date]["hours"], hourly_data[check_date]["temps"], x0=cx0, xw=cxw)
+            draw_precip_bars(ax, hourly_data[check_date]["precip"], hourly_data[check_date]["hours"], x0=cx0, xw=cxw)
             
             app_temps = hourly_data[check_date]["app_temp"]
             dews = [d for d in hourly_data[check_date]["dew"] if d is not None]
@@ -975,7 +975,11 @@ def draw_full_graphic():
 
     out_dir = fb_paths.output_dir("city7day")
     path = os.path.join(out_dir, f"{CITY_KEY}_7day.png")
-    plt.savefig(path, dpi=130, facecolor=fig.get_facecolor(), bbox_inches='tight')
+    # No bbox_inches='tight': the tight pass expands the saved image past the
+    # figure canvas (edge tick labels poke out) and paints that ring with the
+    # flat facecolor, so the anti-tamper texture visibly stopped short of the
+    # borders. The layout is full-bleed by design — save the exact canvas.
+    plt.savefig(path, dpi=130, facecolor=fig.get_facecolor())
     print(f"✅ Saved: {path}")
     plt.close()
 
