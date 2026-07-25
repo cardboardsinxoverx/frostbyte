@@ -288,8 +288,16 @@ def _add_counties(ax, bounds=None, zorder=2.3):
                                ('5m' if span > 11 else '500k'))
         if feat is None:
             return
+        # Halo first, like every other line on a sat product. Imagery runs the
+        # full range from white cloud tops to near-black land, so a single flat
+        # color loses one end or the other: bare steel vanished into bright IR
+        # cloud (which is most of an Alaska frame). The dark under-stroke keeps
+        # the mesh legible on white without making it shout on dark.
+        ax.add_feature(feat, facecolor='none', edgecolor=COAST_HALO,
+                       linestyle=':', linewidth=0.9, alpha=0.35,
+                       zorder=zorder - 0.05)
         ax.add_feature(feat, facecolor='none', edgecolor=COUNTY_COLOR,
-                       linestyle=':', linewidth=0.35, alpha=0.4, zorder=zorder)
+                       linestyle=':', linewidth=0.35, alpha=0.55, zorder=zorder)
     except Exception as _e:
         logging.warning(f"County draw skipped ({type(_e).__name__}: {_e})")
 
@@ -1336,6 +1344,48 @@ HIMAWARI_SECTORS = {
 }
 CUSTOM_REGIONS.update(HIMAWARI_SECTORS)   # so plot_goes can crop to Himawari sectors
 
+# --- High-latitude crops render on PlateCarree ------------------------------
+# A geostationary bird sees high latitudes at a steep slant, so a northern crop
+# arrives FORESHORTENED and curved -- Alaska comes out a squashed band with its
+# north edge smeared toward the limb, which is hard to read and hard to place
+# features on. Cartopy's imshow inverse-warps the raster into whatever CRS the
+# AXES carry, so the fix is just to build the axes in PlateCarree for those
+# regions: the imagery is reprojected on the way in and the coast / county /
+# road overlays land where a reader expects them. (This is the same imshow warp
+# the WPac 500 mb WV product relies on -- pcolormesh would streak instead.)
+#
+# Picked by the CENTER latitude of the region's lon/lat box, so a crop that
+# merely reaches north (ca_e_national, 41-72) is judged on where its weight
+# actually sits. Full disks and the hemisphere crops are excluded by design --
+# those are MEANT to look like the disk.
+PLATECARREE_MIN_CENTER_LAT = 50.0
+_NATIVE_DISK_REGIONS = ('west_fulldisk', 'goes_east_fd', 'himawari')
+
+
+def _region_lonlat_box(region):
+    """The (W, E, S, N) box a region crops to, or None for the native-scan
+    sectors (conus / mesoscale) and the full disks, which have no box."""
+    if not region:
+        return None
+    for table in (CUSTOM_REGIONS, HEMISPHERE_REGIONS):
+        box = table.get(region)
+        if box:
+            return box
+    return None
+
+
+def _prefers_platecarree(region, extent=None):
+    """True when a crop sits far enough north/south that the native
+    geostationary view would foreshorten it (see PLATECARREE_MIN_CENTER_LAT).
+    `extent` supplies the box directly for the paths that carry their own
+    (SEVIRI custom crops, storm floaters)."""
+    if region in HEMISPHERE_REGIONS or region in _NATIVE_DISK_REGIONS:
+        return False
+    box = extent or _region_lonlat_box(region)
+    if not box:
+        return False
+    return abs(box[2] + box[3]) / 2.0 >= PLATECARREE_MIN_CENTER_LAT
+
 # ---------------------------------------------------------------------------
 # HIMAWARI-9 GeoColor (CIRA SLIDER) — matches the tropical WPAC scripts.
 # Instead of raw single-band L1b/L2 netCDF + a colormap, this grabs the
@@ -2290,10 +2340,16 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     
     fig = plt.figure(figsize=(15, 10))
     fig.set_facecolor(FIG_BG_COLOR)
-    ax = fig.add_subplot(1, 1, 1, projection=proj)
+    # Same high-latitude rule as the GOES path: Meteosat sits at 0 deg, so the
+    # northern European crops (scandinavia, north_sea, uk_ireland) are the most
+    # slanted views in the whole suite.
+    ax = fig.add_subplot(1, 1, 1,
+                         projection=(ccrs.PlateCarree()
+                                     if _prefers_platecarree(region, custom_extent)
+                                     else proj))
     ax.set_facecolor(AXES_BG_COLOR)
-    
-    arr = var.values  
+
+    arr = var.values
     units_str = str(var.units) if hasattr(var, 'units') else 'UNKNOWN'
 
     ext = 5568748.2757
@@ -3445,7 +3501,12 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 
     fig = plt.figure(figsize=(15, 10))
     fig.set_facecolor(FIG_BG_COLOR)
-    ax = fig.add_subplot(1, 1, 1, projection=proj)
+    # Native geostationary axes, EXCEPT for the high-latitude crops, which get
+    # PlateCarree so they aren't foreshortened (see _prefers_platecarree). The
+    # imagery is drawn with transform=proj either way -- imshow warps it.
+    ax = fig.add_subplot(1, 1, 1,
+                         projection=(ccrs.PlateCarree()
+                                     if _prefers_platecarree(region) else proj))
     ax.set_facecolor(AXES_BG_COLOR)
 
     if 'x' in ds and 'y' in ds:
@@ -3649,9 +3710,18 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         origin = 'upper' if y_arr[0] > y_arr[-1] else 'lower'
         img_extent = (float(x_arr.min()), float(x_arr.max()),
                       float(y_arr.min()), float(y_arr.max()))
+        # When the axes CRS differs from the data CRS (the high-latitude
+        # PlateCarree crops), imshow REPROJECTS -- and cartopy's default
+        # regrid_shape=750 resamples to 750 px across, which turns 2 km imagery
+        # into visible blocks on a 15 in figure. Regrid near the source's own
+        # column count instead (capped so a full-res VIS crop can't blow up
+        # memory); same-CRS draws are a straight blit and take neither branch.
+        warp_kw = {}
+        if ax.projection != proj:
+            warp_kw['regrid_shape'] = int(np.clip(x_arr.size, 750, 3000))
         mesh = ax.imshow(arr_plot, origin=origin, extent=img_extent,
                          transform=proj, cmap=cmap, norm=norm,
-                         interpolation='nearest')
+                         interpolation='nearest', **warp_kw)
     else:
         mesh = ax.pcolormesh(x_vals, y_vals, arr_plot,
                              cmap=cmap, norm=norm, transform=proj, rasterized=True)
@@ -3690,9 +3760,13 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     # crops where a worldwide road net would just be clutter.
     if not full_disk and region not in HEMISPHERE_REGIONS:
         draw_major_roads_intl(ax)
-        # Same gate, same reason -- and county lines need the FINAL extent to
-        # pick their resolution (and to know they're over the US at all).
-        _add_counties(ax)
+        # Same gate, same reason. Hand counties the region's OWN lon/lat box when
+        # we have one: these axes are geostationary, so set_extent stores a
+        # PROJECTED box whose corners bulge when read back as lon/lat -- an
+        # off-nadir, high-latitude crop like Alaska reports a span far wider than
+        # the box actually is, and the layer would gate itself off. Falls back to
+        # the axes for the native-scan sectors, which have no box to quote.
+        _add_counties(ax, bounds=current_extent_lonlat)
 
     # --- Optional MRMS radar blend (US GOES regions only) ------------------
     # Drawn after the extent is final so we crop MRMS to the actual view, and at
