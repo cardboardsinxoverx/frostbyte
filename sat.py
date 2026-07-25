@@ -2619,6 +2619,16 @@ def _goes_s3_latest(satellite_name, dirname, prefix_fmt, frame_offset=0, min_loo
         all_files = []
         for s3_dir in recent_dirs:
             try:
+                # s3fs.S3FileSystem(anon=True) is a process-wide SINGLETON and its
+                # directory listing cache is keyed by directory and never expires,
+                # which bites two ways here: (1) a prior prefix-scoped glob caches a
+                # PARTIAL listing for this dir -- e.g. the meso-1 CMIPM1 files -- so a
+                # sibling prefix in the SAME dir (meso-2 CMIPM2, or a different
+                # channel) then reads back empty; (2) in a long-lived process (the
+                # GUI) the cached listing goes stale so we keep serving the same
+                # "newest" frame forever. Drop this dir's cache first so every lookup
+                # re-lists against the true current S3 contents.
+                fs.invalidate_cache(s3_dir)
                 hits = fs.glob(f"{s3_dir}{prefix}*.nc")
                 if hits:
                     all_files.extend(hits)
