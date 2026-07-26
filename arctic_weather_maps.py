@@ -992,6 +992,14 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, ARC_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
+
+    # Optional WMO station models (--metar-plots): the METARs are already
+    # fetched and assimilated above; this only draws them.
+    if wm._METAR_PLOTS:
+        try:
+            wm.draw_metar_obs(ax)
+        except Exception as _me:
+            logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8,
                                 label=('MSLP (mb, obs-nudged)' if nudged else 'MSLP (mb)'),
@@ -1302,6 +1310,11 @@ def main():
     #   antarctica_weather_maps.py <subcommand> --domain <code>
     # (flag after the subcommand), which a main-parser argument can't see.
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--metar-plots', action='store_true',
+                        help="surface analysis: also draw AWC-style station "
+                             "plots (flight-category sky cover, T/Td, vis, "
+                             "ceiling, altimeter, barb) from the global AWC METAR cache. Density "
+                             "follows the zoom, like the city labels.")
     common.add_argument("--domain", default="GR", metavar="CODE",
                         help="domain: " + ", ".join(f"{k} ({v['name']})" for k, v in DOMAINS.items()))
     common.add_argument('--fhr', default='0', metavar='SPEC',
@@ -1368,6 +1381,9 @@ def main():
         sub.add_parser(name, help=help_text, parents=[common])
 
     args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    if getattr(args, 'metar_plots', False):
+        wm._METAR_PLOTS = True
 
     code = str(getattr(args, "domain", "GR")).upper()
     if code not in DOMAINS:

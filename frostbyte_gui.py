@@ -4350,6 +4350,21 @@ class WeatherLauncherApp(QMainWindow):
                                       "where a coherent axis exists, so it's "
                                       "silent when there isn't one.")
         overlayrow.addWidget(self.regional_itcz)
+        # Full WMO station models on ANY region's Surface Analysis (CONUS +
+        # all 9 regional adapters). Off by default; on appends --metar-plots.
+        self.metar_models = _switch("Station models (sfc obs)")
+        self.metar_models.setToolTip("Surface Analysis only, every region: "
+                                     "AWC-style METAR station plots — sky "
+                                     "cover colored by flight category "
+                                     "(green VFR / blue MVFR / red IFR / "
+                                     "magenta LIFR), temp/dewpoint, present "
+                                     "wx, restricted visibility, ceiling, "
+                                     "altimeter and wind barb per station. "
+                                     "Collision-free: density follows the "
+                                     "zoom like the city labels. The obs are "
+                                     "assimilated into the contours either "
+                                     "way; this only draws them.")
+        overlayrow.addWidget(self.metar_models)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
         # until one is the current CONUS selection. The group combo repopulates
@@ -5574,6 +5589,16 @@ class WeatherLauncherApp(QMainWindow):
                 and self.regional_itcz.isChecked()):
             cmd.append("--itcz")
 
+    def _maybe_metar_plots(self, cmd, subcommand):
+        """Append --metar-plots to a surface-analysis command (CONUS or any
+        regional adapter) when the shared station-models toggle is on. No-op
+        for any non-mslp product — mslp is the only subcommand that accepts
+        the flag everywhere."""
+        if (subcommand == "mslp"
+                and getattr(self, "metar_models", None) is not None
+                and self.metar_models.isChecked()):
+            cmd.append("--metar-plots")
+
     def _sync_hatch_enabled(self):
         """Enable the Hatching toggle only when an SPC/WPC outlook — the only
         products that draw hatched overlays — is the current CONUS selection;
@@ -5642,6 +5667,7 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_wwa_radar", None) is not None
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_conus_past(self):
@@ -5698,6 +5724,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_antarctica(self):
@@ -5712,6 +5739,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_arctic(self):
@@ -5726,6 +5754,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_wpac(self):
@@ -5738,6 +5767,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_epac(self):
@@ -5750,6 +5780,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_cpac(self):
@@ -5762,6 +5793,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_eu(self):
@@ -5772,8 +5804,9 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        self._spawn_job([sys.executable, script_name, subcommand],
-                        output_image_name="DYNAMIC_CONUS")
+        cmd = [sys.executable, script_name, subcommand]
+        self._maybe_metar_plots(cmd, subcommand)
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_mideast(self):
         # Analysis only (0-hr latest run). MIDEAST forecasts run from the Forecast card.
@@ -5785,6 +5818,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
+        self._maybe_metar_plots(cmd, subcommand)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def _read_fhr(self, entry):

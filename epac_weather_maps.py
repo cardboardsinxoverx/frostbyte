@@ -1081,6 +1081,14 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, EPAC_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
+
+    # Optional WMO station models (--metar-plots): the METARs are already
+    # fetched and assimilated above; this only draws them.
+    if wm._METAR_PLOTS:
+        try:
+            wm.draw_metar_obs(ax)
+        except Exception as _me:
+            logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
@@ -1378,6 +1386,11 @@ def main():
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--metar-plots', action='store_true',
+                        help="surface analysis: also draw AWC-style station "
+                             "plots (flight-category sky cover, T/Td, vis, "
+                             "ceiling, altimeter, barb) from the global AWC METAR cache. Density "
+                             "follows the zoom, like the city labels.")
     common.add_argument('--fhr', default='0', metavar='SPEC',
                         help="forecast hour(s) 0-384 off the latest GFS run: "
                              "'24', '0,24,48', or '0-120/24' (range step defaults "
@@ -1440,6 +1453,9 @@ def main():
         sub.add_parser(name, help=help_text, parents=[common])
 
     args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    if getattr(args, 'metar_plots', False):
+        wm._METAR_PLOTS = True
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the East Pacific before any pipeline runs.

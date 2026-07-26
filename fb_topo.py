@@ -31,9 +31,15 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 _NCEI_URL = ("https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/"
-             "DEM_all/ImageServer/exportImage"
+             "{svc}/ImageServer/exportImage"
              "?bbox={w},{s},{e},{n}&bboxSR=4326&size={px_w},{px_h}"
              "&imageSR=4326&format=tiff&pixelType=F32&f=image")
+
+# Tried in order, whole-fetch each: the two mosaics render the same ETOPO
+# ground but degrade independently server-side (DEM_all has been seen shipping
+# sparse tiled exports while DEM_global_mosaic exported clean, and retrying a
+# degraded service returns the identical broken bytes).
+_NCEI_SERVICES = ("DEM_all", "DEM_global_mosaic")
 
 # ~0.017 deg/px (≈ ETOPO 60 arc-sec native); capped so a CONUS-wide box stays
 # at the render's own pixel scale (map box ≈ 2300 px at 150 dpi) instead of
@@ -91,9 +97,10 @@ def get_dem(extent):
     px_total = min(int((e - w) / 0.017), _MAX_PX)
     px_h = max(int(px_total * (n - s) / (e - w)), 8)
 
-    def _panel(pw, pe):
+    def _panel(pw, pe, svc):
         px_w = max(int(round(px_total * (pe - pw) / (e - w))), 8)
-        url = _NCEI_URL.format(w=pw, s=s, e=pe, n=n, px_w=px_w, px_h=px_h)
+        url = _NCEI_URL.format(svc=svc, w=pw, s=s, e=pe, n=n,
+                               px_w=px_w, px_h=px_h)
         with urllib.request.urlopen(url, timeout=90) as r:
             raw = r.read()
         if not raw.startswith(b'II') and not raw.startswith(b'MM'):
@@ -111,25 +118,34 @@ def get_dem(extent):
                                "(unrendered tiles; service degraded)")
         return np.asarray(im).astype(np.float32)
 
-    try:
-        if e > 180.0:                        # dateline: [w,180] + [-180,e-360]
-            dem = np.hstack([_panel(w, 180.0), _panel(-180.0, e - 360.0)])
-        else:
-            dem = _panel(w, e)
-        # Earth spans about -11 km..+9 km; anything outside is decode garbage
-        # (sparse tiles, nodata sentinels). Never let it into the forever-cache.
-        junk = ~np.isfinite(dem) | (np.abs(dem) > 2e4)
-        if junk.any():
-            raise RuntimeError(f"implausible elevations in "
-                               f"{junk.mean():.1%} of pixels (corrupt export)")
-        np.savez_compressed(path, dem=dem)
-        logging.info(f"topo: cached ETOPO {key} {dem.shape[1]}x{dem.shape[0]}")
-        return dem
-    except Exception as exc:                                 # noqa: BLE001
-        _FAILED.add(key)
-        logging.warning(f"topo: DEM fetch failed for {key} ({exc}); "
-                        "terrain shading skipped this run")
-        return None
+    last_exc = None
+    for svc in _NCEI_SERVICES:
+        try:
+            if e > 180.0:                    # dateline: [w,180] + [-180,e-360]
+                dem = np.hstack([_panel(w, 180.0, svc),
+                                 _panel(-180.0, e - 360.0, svc)])
+            else:
+                dem = _panel(w, e, svc)
+            # Earth spans about -11 km..+9 km; anything outside is decode
+            # garbage (sparse tiles, nodata sentinels). Never let it into the
+            # forever-cache.
+            junk = ~np.isfinite(dem) | (np.abs(dem) > 2e4)
+            if junk.any():
+                raise RuntimeError(f"implausible elevations in "
+                                   f"{junk.mean():.1%} of pixels (corrupt export)")
+            np.savez_compressed(path, dem=dem)
+            logging.info(f"topo: cached ETOPO {key} "
+                         f"{dem.shape[1]}x{dem.shape[0]} ({svc})")
+            return dem
+        except Exception as exc:                             # noqa: BLE001
+            last_exc = exc
+            logging.info(f"topo: {svc} export unusable for {key} ({exc}); "
+                         + ("trying fallback service"
+                            if svc != _NCEI_SERVICES[-1] else "giving up"))
+    _FAILED.add(key)
+    logging.warning(f"topo: DEM fetch failed for {key} ({last_exc}); "
+                    "terrain shading skipped this run")
+    return None
 
 
 # ---------------------------------------------------------------------------

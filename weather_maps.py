@@ -582,14 +582,17 @@ def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
     _feat = (lambda f: f.with_scale(res)) if res else (lambda f: f)
     ax.add_feature(_feat(cfeature.OCEAN), facecolor=OCEAN_COLOR, zorder=0)
     ax.add_feature(_feat(cfeature.LAND), facecolor=LAND_COLOR, zorder=0)
-    # ETOPO hillshade over land, zorder 1.5: above the data fill (contourf's
-    # default 1), below contour lines (2) and the coast/border stack (3), so
-    # terrain texture never dims line work or labels. DEM is fetched once per
-    # extent then cached; any failure logs and skips, never breaks a map.
+    # ETOPO hillshade over land, zorder 1.75: above EVERY data fill — the
+    # surface analyses run their contourf at an explicit 1.5, which is level
+    # with fb_topo's old default and, being added later, painted straight
+    # over the shade (terrain never showed on the MSLP charts) — while still
+    # below contour lines (2) and the coast/border stack (3), so terrain
+    # texture never dims line work or labels. DEM is fetched once per extent
+    # then cached; any failure logs and skips, never breaks a map.
     if DRAW_TERRAIN:
         try:
             import fb_topo
-            fb_topo.draw_terrain_shading(ax)
+            fb_topo.draw_terrain_shading(ax, zorder=1.75)
         except Exception as _e:                              # noqa: BLE001
             logging.warning(f"terrain shading skipped: {_e}")
     if GEO_HALO:
@@ -2516,6 +2519,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
 # glyph. The classic station plots are still available behind --buoy-plots.
 _BUOY_OBS = True          # ingest buoy obs at all — --no-buoys clears this
 _BUOY_PLOTS = False       # ALSO draw station plots — --buoy-plots sets this
+_METAR_PLOTS = False      # draw full WMO station models for the METARs that
+                          # are already fetched and assimilated — --metar-plots
+                          # sets this (see draw_metar_obs). Worldwide: the AWC
+                          # cache behind fetch_metar_obs is the global network.
 _BUOY_URL = 'https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt'
 _MS_TO_KT = 1.94384
 
@@ -3023,6 +3030,220 @@ def draw_buoy_obs(ax, extent, obs=None):
     return len(kept)
 
 
+def _shim_metpy_textcollection():
+    """metpy 1.7 TextCollection.draw unpacks matplotlib's private
+    Text._get_layout entries as (line, _, x, y); matplotlib 3.11 reshaped
+    them to (line, (w, a, d), (x, y)) and every StationPlot text/symbol
+    layer dies at savefig with 'not enough values to unpack'. Re-flatten
+    to the old shape on the TextCollection subclass ONLY, so matplotlib's
+    own Text instances keep the layout their draw() expects."""
+    from metpy.plots.text import TextCollection
+    if getattr(TextCollection, '_fb_layout_shim', False):
+        return
+    base = TextCollection._get_layout          # inherited from Text
+
+    def _get_layout(self, renderer):
+        bbox, info, rest = base(self, renderer)
+        if info and len(info[0]) == 3:
+            info = [(line, wad, x, y) for line, wad, (x, y) in info]
+        return bbox, info, rest
+
+    TextCollection._get_layout = _get_layout
+    TextCollection._fb_layout_shim = True
+
+
+# AWC flight-category palette (aviationweather.gov METAR display). The colored
+# element is the sky-cover symbol at the model's centre, exactly as AWC does it.
+_FLTCAT_COLORS = {'VFR': '#00D26A', 'MVFR': '#35A7FF',
+                  'IFR': '#FF4D4D', 'LIFR': '#D65CFF'}
+
+
+def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5, zorder=6.5):
+    """OPT-IN (--metar-plots) AWC-style METAR station plots.
+
+    Mirrors aviationweather.gov's METAR display rather than the classic WMO
+    analyst model: the sky-cover symbol at the centre is COLORED BY FLIGHT
+    CATEGORY (green VFR / blue MVFR / red IFR / magenta LIFR), temperature
+    (°F) NW, dewpoint (°F) SW, present weather to the west with restricted
+    visibility (statute mi) beyond it, the altimeter's last three digits
+    (inHg hundredths) NE, ceiling in hundreds of feet east, station id SE,
+    and an outlined wind barb. Visibility, ceiling and weather draw only when
+    reported/restricted, so a fair-weather station stays a quiet four-corner
+    plot the way AWC's do. Worldwide by construction -- the AWC decoded cache
+    behind fetch_metar_obs is the global network in one file.
+
+    COLLISION-FREE BY CONSTRUCTION: candidates are projected into the axes'
+    display frame and greedily packed with a reserve the size of the drawn
+    model (measured in points, the same units the text is sized in), so two
+    plots cannot overlap at any zoom, projection or dpi -- and density still
+    follows the zoom like the city labels, because a tighter view simply fits
+    more reserves. Richer reports win a slot first, freshest breaks ties.
+
+    Never fatal: any failure logs and returns 0, leaving the chart untouched.
+    Returns how many stations were drawn, so the caller can skip the legend."""
+    try:
+        from metpy.plots import StationPlot
+        from metpy.plots.wx_symbols import sky_cover, current_weather, wx_code_to_numeric
+        _shim_metpy_textcollection()
+    except Exception as e:                                    # noqa: BLE001
+        logging.warning(f"METAR station plots skipped (metpy unavailable: {e}).")
+        return 0
+    # extent=None -> ask the axes, so every caller is the same one-liner and a
+    # sector zoom is handled without the caller knowing its own region global.
+    if extent is None:
+        try:
+            extent = tuple(ax.get_extent(ccrs.PlateCarree()))
+        except Exception:                                     # noqa: BLE001
+            extent = tuple(EXTENT)
+    if obs is None:
+        obs = fetch_metar_obs(extent)
+    obs = [o for o in obs
+           if any(o.get(k) is not None
+                  for k in ('wspd_kt', 'pres', 'altim_inhg', 'atmp_f',
+                            'dewp_f', 'sky', 'fltcat'))]
+    if not obs:
+        return 0
+
+    # --- Collision-free packing in the axes' display frame ----------------
+    # The reserve is the drawn model's true footprint: text at `fontsize` pts
+    # reaching ~2.4 em either side of the circle (vis at W2 is the far edge)
+    # and ~1.6 em above/below, plus breathing room. Points, not degrees, so
+    # the same code packs a CONUS view, a sector zoom and a polar stereo map.
+    # Intra-plot spacing: the corner text must clear the centre sky/wx glyphs,
+    # which render ~3 pts LARGER than the text — so the offset grid follows
+    # the glyph size, not the text size, plus breathing room.
+    spacing = fontsize + 2.75
+    foot_w = 9.0 * fontsize
+    foot_h = 6.2 * fontsize
+    pts_per_px = 72.0 / ax.figure.dpi
+    try:
+        prj = ax.projection.transform_points(
+            ccrs.PlateCarree(),
+            np.array([o['lon'] for o in obs]),
+            np.array([o['lat'] for o in obs]))
+        disp = ax.transData.transform(prj[:, :2]) * pts_per_px
+        bb = ax.bbox
+        vx0, vy0 = bb.x0 * pts_per_px, bb.y0 * pts_per_px
+        vx1, vy1 = bb.x1 * pts_per_px, bb.y1 * pts_per_px
+    except Exception as e:                                    # noqa: BLE001
+        logging.warning(f"METAR station plots skipped (projection: {e}).")
+        return 0
+
+    def richness(o):
+        return (sum(o.get(k) is not None
+                    for k in ('atmp_f', 'dewp_f', 'wspd_kt', 'altim_inhg',
+                              'sky', 'fltcat', 'ceil_hft'))
+                + (1 if o.get('wx') else 0))
+
+    margin_x, margin_y = 0.45 * foot_w, 0.45 * foot_h
+    order = sorted(range(len(obs)),
+                   key=lambda i: (-richness(obs[i]), obs[i]['age_h']))
+    kept, kept_xy = [], []
+    for i in order:
+        x, y = disp[i]
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue                       # outside the projection's domain
+        if not (vx0 + margin_x <= x <= vx1 - margin_x
+                and vy0 + margin_y <= y <= vy1 - margin_y):
+            continue                       # would draw half off the map
+        if all(abs(x - kx) >= foot_w or abs(y - ky) >= foot_h
+               for kx, ky in kept_xy):
+            kept.append(obs[i])
+            kept_xy.append((x, y))
+    if not kept:
+        return 0
+
+    lons = np.array([o['lon'] for o in kept])
+    lats = np.array([o['lat'] for o in kept])
+
+    def _sub(mask):
+        return lons[mask], lats[mask]
+
+    def _splot(slon, slat, fs):
+        return StationPlot(ax, slon, slat, transform=ccrs.PlateCarree(),
+                           fontsize=fs, spacing=spacing, clip_on=True)
+
+    # --- Wind barbs: drawn twice, black under white = the outline. Path
+    #     effects on a Barbs collection silently drop the stroke, so the
+    #     underlay pass is the only reliable way to get one.
+    have_w = np.array([o.get('wspd_kt') is not None and o.get('wdir') is not None
+                       and o['wspd_kt'] >= 0.5 for o in kept])
+    if have_w.any():
+        th = np.deg2rad(np.array([o['wdir'] for o, m in zip(kept, have_w) if m]))
+        spd = np.array([o['wspd_kt'] for o, m in zip(kept, have_w) if m])
+        u, v = -spd * np.sin(th), -spd * np.cos(th)
+        wlon, wlat = _sub(have_w)
+        for lw, col, zo in ((2.4, 'black', zorder - 0.15),
+                            (0.9, 'white', zorder - 0.1)):
+            _splot(wlon, wlat, fontsize).plot_barb(
+                u, v, color=col, linewidth=lw, length=5.5, zorder=zo)
+
+    # --- Corner text: temp NW, dewpoint SW (white, like AWC), altimeter's
+    #     last three digits NE (29.92" -> 992), ceiling in hundreds of feet
+    #     east (BKN010 -> 10), restricted visibility (mi) at far west.
+    def _alt3(v):
+        return f"{int(round(v * 100)) % 1000:03d}"
+
+    for loc, key, cond, fmt, color in (
+            ('NW', 'atmp_f', None, lambda v: f"{v:.0f}", 'white'),
+            ('SW', 'dewp_f', None, lambda v: f"{v:.0f}", 'white'),
+            ('NE', 'altim_inhg', None, _alt3, '#E0E0E0'),
+            ((1, 0), 'ceil_hft', None, lambda v: f"{v:.0f}", 'white'),
+            ((-2, 0), 'vis_mi', lambda v: v < 6.0, lambda v: f"{v:g}", 'white')):
+        mask = np.array([o.get(key) is not None
+                         and (cond is None or cond(o[key])) for o in kept])
+        if not mask.any():
+            continue
+        vals = [fmt(o[key]) for o, m in zip(kept, mask) if m]
+        slon, slat = _sub(mask)
+        _splot(slon, slat, fontsize).plot_text(
+            loc, vals, color=color, fontweight='bold',
+            path_effects=TEXT_OUTLINE, zorder=zorder + 0.1)
+
+    # --- Sky cover at the centre, colored by flight category (the AWC
+    #     signature). One pass per category -- a station plot takes a single
+    #     color per call. Stations with no category plot white; stations with
+    #     no layer info get metpy's "missing" glyph (code 10) so the flight-
+    #     category color is never silently dropped.
+    for cat, col in list(_FLTCAT_COLORS.items()) + [(None, 'white')]:
+        mask = np.array([o.get('fltcat') == cat for o in kept])
+        if not mask.any():
+            continue
+        codes = np.array([o['sky'] if o.get('sky') is not None else 10
+                          for o, m in zip(kept, mask) if m])
+        slon, slat = _sub(mask)
+        _splot(slon, slat, fontsize + 3.0).plot_symbol(
+            'C', codes, sky_cover, color=col,
+            path_effects=TEXT_OUTLINE, zorder=zorder)
+
+    # --- Present weather, west. wx_code_to_numeric returns the WMO 4677
+    #     code; the thunderstorm-with-precip family comes back offset by 1000
+    #     (+TSRA -> 1097), so fold it back into 0-99 where metpy's symbol
+    #     font lives. Code 0 means "nothing reported" and draws no glyph.
+    wx_raw = [o.get('wx') or '' for o in kept]
+    try:
+        wx_num = np.asarray(wx_code_to_numeric(wx_raw)) % 100
+    except Exception:                                          # noqa: BLE001
+        wx_num = np.zeros(len(kept), dtype=int)
+    wx_mask = wx_num > 0
+    if wx_mask.any():
+        slon, slat = _sub(wx_mask)
+        _splot(slon, slat, fontsize + 3.0).plot_symbol(
+            'W', wx_num[wx_mask], current_weather, color='#FFD166',
+            path_effects=TEXT_OUTLINE, zorder=zorder + 0.05)
+
+    # --- Station id (SE), quiet: identification, not data -----------------
+    ids = [str(o.get('id') or '') for o in kept]
+    if any(ids):
+        _splot(lons, lats, max(3.5, fontsize - 1.0)).plot_text(
+            'SE', ids, color='#9FB3C8', path_effects=TEXT_OUTLINE,
+            zorder=zorder + 0.1)
+
+    logging.info(f"Plotted {len(kept)} METAR station plots "
+                 f"({len(obs) - len(kept)} thinned for overlap).")
+    return len(kept)
+
+
 # ====================================================================
 # METAR SURFACE OBSERVATIONS (assimilated into the surface chart's grids)
 # ====================================================================
@@ -3052,6 +3273,13 @@ _METAR_URL = 'https://aviationweather.gov/data/cache/metars.cache.csv.gz'
 # shares it), so MSLP is not assimilated there. Directly-measured 2 m temp
 # and dewpoint are always kept — they have no reduction.
 _METAR_MSLP_MAX_ELEV_M = 1000.0
+
+# METAR sky-cover token -> WMO oktas code for metpy's sky_cover symbol font
+# (0 clear, 1-7 partial eighths, 8 overcast, 9 sky obscured). FEW is 1-2/8 and
+# SCT 3-4/8; the lower of each pair is used so the symbol never overstates the
+# cloud. CAVOK/CLR/SKC/NSC all mean "nothing to report" at their own thresholds.
+_METAR_SKY_CODE = {'SKC': 0, 'CLR': 0, 'CAVOK': 0, 'NSC': 0, 'NCD': 0,
+                   'FEW': 1, 'SCT': 3, 'BKN': 6, 'OVC': 8, 'OVX': 9, 'VV': 9}
 
 
 def fetch_metar_obs(extent, max_age_h=2.0):
@@ -3096,6 +3324,15 @@ def fetch_metar_obs(extent, max_age_h=2.0):
     col = {}
     for j, name in enumerate(rows[hdr_i]):
         col.setdefault(name, j)
+    # sky_cover repeats once per cloud layer (up to 4), so col[] -- which keeps
+    # the FIRST index for a name -- only ever sees the lowest layer. The station
+    # model wants TOTAL sky cover, i.e. the greatest coverage reported by any
+    # layer, so collect every column index for the name.
+    sky_cols = [j for j, name in enumerate(rows[hdr_i]) if name == 'sky_cover']
+    # cloud_base_ft_agl repeats alongside sky_cover, pairwise in layer order —
+    # zip(sky_cols, base_cols) walks the layers for the ceiling search.
+    base_cols = [j for j, name in enumerate(rows[hdr_i])
+                 if name == 'cloud_base_ft_agl']
     need = ('station_id', 'latitude', 'longitude', 'temp_c', 'dewpoint_c',
             'sea_level_pressure_mb', 'wind_dir_degrees', 'wind_speed_kt',
             'elevation_m', 'observation_time')
@@ -3153,6 +3390,30 @@ def fetch_metar_obs(extent, max_age_h=2.0):
         wspd = num(cell(row, 'wind_speed_kt'), 0, 250)     # already knots
         if atmp is None and dewp is None and pres is None and altim is None:
             continue                                       # nothing assimilable
+        # --- Station-model extras (plot-only; never assimilated) -------------
+        # Total sky cover = the greatest coverage any layer reports, mapped to
+        # the WMO oktas code metpy's sky_cover font expects (0 clear .. 8
+        # overcast, 9 obscured). Nothing here can fail a row: a station that
+        # reports no clouds simply plots no circle.
+        sky = None
+        for j in sky_cols:
+            tok = (row[j] if j < len(row) else '').strip().upper()
+            code = _METAR_SKY_CODE.get(tok)
+            if code is not None and (sky is None or code > sky):
+                sky = code
+        # Ceiling = lowest broken-or-worse layer base (or a reported vertical
+        # visibility), in hundreds of feet — the AWC plot's east-side number.
+        ceil_ft = None
+        for js, jb in zip(sky_cols, base_cols):
+            tok = (row[js] if js < len(row) else '').strip().upper()
+            base = num(row[jb] if jb < len(row) else '', 0, 50000)
+            if tok in ('BKN', 'OVC', 'OVX') and base is not None:
+                ceil_ft = base if ceil_ft is None else min(ceil_ft, base)
+        vv = num(cell(row, 'vert_vis_ft'), 0, 20000) if 'vert_vis_ft' in col else None
+        if vv is not None:
+            ceil_ft = vv if ceil_ft is None else min(ceil_ft, vv)
+        fltcat = (cell(row, 'flight_category') or '').strip().upper() \
+            if 'flight_category' in col else ''
         obs.append({
             'id': cell(row, 'station_id'), 'lat': lat, 'lon': lon, 'age_h': age_h,
             'wdir': wdir if wdir is not None else None,
@@ -3161,6 +3422,18 @@ def fetch_metar_obs(extent, max_age_h=2.0):
             'atmp_f': atmp * 1.8 + 32.0 if atmp is not None else None,
             'dewp_f': dewp * 1.8 + 32.0 if dewp is not None else None,
             'wtmp_f': None,
+            'sky': sky,
+            'wx': (cell(row, 'wx_string') or '').strip(),
+            # AWC writes unlimited visibility as "6+" / "10+" — strip the '+'
+            # so those parse (they're ≥6 and the plot omits them anyway).
+            'vis_mi': num((cell(row, 'visibility_statute_mi') or '')
+                          .strip().rstrip('+'), 0, 200),
+            'gust_kt': num(cell(row, 'wind_gust_kt'), 0, 250),
+            'ceil_hft': ceil_ft / 100.0 if ceil_ft is not None else None,
+            'fltcat': fltcat if fltcat in _FLTCAT_COLORS else None,
+            # plot-only altimeter (kept regardless of elevation; the NE corner
+            # of the AWC plot is the altimeter's last three digits)
+            'altim_inhg': altim,
             # kept for the altimeter→SLP fallback below; harmless to QC/Cressman.
             '_altim_inhg': altim if low_enough else None,
             '_elev_m': elev,
@@ -6634,6 +6907,15 @@ def generate_mslp_temp_map():
         except Exception as e:
             logging.error(f"Failed to plot NDBC buoy obs on Surface Map: {e}")
 
+    # --- Optional METAR station models (--metar-plots). Same contract as the
+    #     buoy plots: the obs are already IN the grids, this only draws them.
+    n_metars = 0
+    if _METAR_PLOTS:
+        try:
+            n_metars = draw_metar_obs(ax, EXTENT)
+        except Exception as e:
+            logging.error(f"Failed to plot METAR station models on Surface Map: {e}")
+
     # --- CUSTOM LEGEND ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)', 
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
@@ -6669,6 +6951,11 @@ def generate_mslp_temp_map():
             mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
                           markerfacecolor='#101820', markeredgecolor='white',
                           markeredgewidth=1.2, label='NDBC Buoy / C-MAN Obs'))
+    if n_metars:
+        legend_elements.append(
+            mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
+                          markerfacecolor='none', markeredgecolor='white',
+                          markeredgewidth=1.2, label='METAR Obs (AWC style)'))
 
     leg = ax.legend(handles=legend_elements, handler_map=front_handler_map,
                     loc='lower right', facecolor=LAND_COLOR, edgecolor='black',
@@ -11870,6 +12157,11 @@ def main():
         _p.add_argument('--buoy-plots', action='store_true',
                         help='also draw the individual buoy station plots '
                              '(obs are assimilated into the contours either way)')
+        _p.add_argument('--metar-plots', action='store_true',
+                        help='surface analysis: also draw AWC-style station '
+                             'plots (flight-category sky cover, T/Td, vis, '
+                             'ceiling, altimeter, barb) for the METARs already being assimilated. '
+                             'Density follows the zoom, like the city labels.')
     subparsers.add_parser('wind300', parents=[sector_parent], help='300 hPa Wind Speed')
     subparsers.add_parser('wind200', parents=[sector_parent], help='200 hPa Wind Speed / Jet')
     subparsers.add_parser('wind500', parents=[sector_parent], help='500 hPa Wind Speed')
@@ -12000,6 +12292,10 @@ def main():
     if getattr(args, 'buoy_plots', False):
         global _BUOY_PLOTS
         _BUOY_PLOTS = True
+
+    if getattr(args, 'metar_plots', False):
+        global _METAR_PLOTS
+        _METAR_PLOTS = True
 
     if getattr(args, 'radar', False):
         global _HAZARD_RADAR
