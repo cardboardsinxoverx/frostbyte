@@ -525,7 +525,8 @@ PRODUCT_SYNONYMS = {
     "SPC Fire Wx Outlook (Day 1)": ["fire danger", "wildfire", "red flag"],
     "Watches / Warnings / Advisories": ["warnings", "alerts", "watch", "tornado warning", "flood warning"],
     "Mesoscale Discussions (SPC + WPC)": ["mesoscale discussion", "mcd", "mpd", "md", "spc discussion", "wpc discussion", "flash flood"],
-    "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad"],
+    "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad",
+                              "world", "global", "international", "europe", "japan"],
     "Satellite Imagery": ["satellite", "clouds", "goes", "himawari", "visible", "infrared"],
     "Storm Tracker / Hurricanes": ["hurricane", "typhoon", "cyclone", "tropical storm", "cone", "spaghetti", "track"],
     "Tropical Outlook (7-Day)": ["hurricane", "formation", "development", "tropical wave", "invest"],
@@ -723,6 +724,7 @@ SCRIPT_FILES = {
     "airsigmet": "airsigmet_map.py",
     "sat": "sat.py",
     "radar": "radar_mrms.py",
+    "radar_world": "radar_world.py",
     "main_cli": "frostbyte.py",
     "fcst_meteogram": "forecast_meteogram.py",
     "obs_meteogram": "obs_meteogram.py",
@@ -3635,7 +3637,10 @@ class WeatherLauncherApp(QMainWindow):
 
     # --- validators ---
     def validate_icao(self, icao):
-        return bool(re.match(r'^[A-Z]{3,4}$', icao.upper()))
+        # Digits are legal in a station identifier — plenty of the BUFKIT
+        # forecast sites are FAA codes like 2I0, 8V7 or K13K — but require at
+        # least one letter so a bare number never reads as a station.
+        return bool(re.match(r'^(?=.*[A-Z])[A-Z0-9]{3,4}$', icao.upper()))
 
     def validate_lat_lon(self, loc_str):
         return bool(re.match(r'^-?\d+(\.\d+)?, *-?\d+(\.\d+)?$', loc_str.strip()))
@@ -4963,8 +4968,11 @@ class WeatherLauncherApp(QMainWindow):
         self._on_sat_change()
 
     def _build_radar_card(self, lay):
-        """Self-rendered NOAA MRMS radar (no API key). Mirrors the satellite card's
-        animation setup: region + product, plus an Animate switch with Frames/FPS."""
+        """Self-rendered radar: NOAA MRMS for the US/territories plus the
+        RainViewer worldwide composite (both keyless). Mirrors the satellite
+        card's animation setup: region + product, plus an Animate switch with
+        Frames/FPS. World regions run radar_world.py (reflectivity only, no NWS
+        warnings), everything else radar_mrms.py."""
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
@@ -4972,14 +4980,21 @@ class WeatherLauncherApp(QMainWindow):
         # Row 1: region / product / Generate
         r1 = _hrow(v)
         r1.addWidget(_bold("Region"))
-        self.radar_region = _combo(
-            ["conus", "chase", "nw", "sw", "gb", "nplains", "cplains", "splains",
-             "mw", "gl", "ne", "ec", "se",
-             "alaska", "hawaii", "pr", "guam"], "conus", width=120)
+        mrms_regions = ["conus", "chase", "nw", "sw", "gb", "nplains", "cplains",
+                        "splains", "mw", "gl", "ne", "ec", "se",
+                        "alaska", "hawaii", "pr", "guam"]
+        self.radar_region = _combo(mrms_regions, "conus", width=120)
+        # Worldwide composite regions (keys MUST match radar_world.WORLD_REGIONS;
+        # kept behind a separator so the US/MRMS block stays visually distinct).
+        self.radar_region.insertSeparator(self.radar_region.count())
+        self.radar_region.addItems(list(self.WORLD_RADAR_REGIONS))
+        self.radar_region.currentTextChanged.connect(self._on_radar_region_changed)
         self.radar_region.setToolTip(
-            "MRMS mosaic region. For smaller, more-zoomed views, click 🗺 Map and "
-            "use the ‘Sub-sectors’ dropdown to split a sector into a 2×2 / 3×3 / "
-            "4×4 grid — or SHIFT-drag your own box.")
+            "US regions render NOAA MRMS; the regions below the divider render "
+            "the RainViewer worldwide composite (1000+ radars, 150+ countries — "
+            "reflectivity only, ~10-min cadence). For smaller US views, click "
+            "🗺 Map and use the ‘Sub-sectors’ dropdown to split a sector into a "
+            "2×2 / 3×3 / 4×4 grid — or SHIFT-drag your own box.")
         r1.addWidget(self.radar_region)
         rmap_b = _btn("🗺 Map", self.on_radar_map_pick, width=66, kind="outline")
         rmap_b.setToolTip("Pick the MRMS region on a map — CONUS sectors plus "
@@ -5010,10 +5025,35 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_frames = _entry(width=52, text="12"); r2.addWidget(self.radar_frames)
         r2.addWidget(QLabel("FPS"))
         self.radar_fps = _entry(width=46, text="5"); r2.addWidget(self.radar_fps)
-        note = QLabel("(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
-        note.setObjectName("Muted"); r2.addWidget(note); r2.addStretch(1)
+        self.radar_note = QLabel("(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
+        self.radar_note.setObjectName("Muted")
+        r2.addWidget(self.radar_note); r2.addStretch(1)
 
         lay.addWidget(card)
+
+    # Worldwide-composite region keys — MUST stay in sync with
+    # radar_world.WORLD_REGIONS (hardcoded here so the GUI never imports the
+    # render stack, same pattern as the product alias maps).
+    WORLD_RADAR_REGIONS = (
+        "world", "europe", "uk", "centeuro", "iberia", "italy", "balkans",
+        "nordics", "japan", "korea", "taiwan",
+        "china", "nechina", "nchina", "echina", "schina", "swchina",
+        "sea", "india", "mideast",
+        "australia", "seaus", "nz", "canada", "mexico", "samerica", "safrica")
+
+    def _on_radar_region_changed(self, text):
+        """Gate the MRMS-only controls when a worldwide-composite region is
+        selected: RainViewer has no QPE product and NWS warnings are US-only.
+        The note swaps to the composite's cadence/limits so Frames=12 makes
+        sense (RainViewer keeps 13 past frames ≈ 2 h)."""
+        world = text in self.WORLD_RADAR_REGIONS
+        self.radar_product.setEnabled(not world)
+        if getattr(self, "radar_wwa", None):
+            self.radar_wwa.setEnabled(not world)
+        self.radar_note.setText(
+            "(RainViewer · 10-min cadence · max 13 frames ≈ 2 h · MP4 auto-saved)"
+            if world else
+            "(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
 
     # ---- COD-style map pickers (sector_map.py) ----
     def on_sat_map_pick(self):
@@ -5578,8 +5618,11 @@ class WeatherLauncherApp(QMainWindow):
             if not (script_name and os.path.exists(script_name)):
                 self._error(f"Script not found: {script_name}")
                 return
-            self._spawn_job([sys.executable, script_name, hazard],
-                            output_image_name="DYNAMIC_CONUS")
+            cmd = [sys.executable, script_name, hazard]
+            sector = self._CONUS_SECTORS.get(self.conus_sector.currentText())
+            if sector:
+                cmd += ["--sector", sector]
+            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -5616,6 +5659,10 @@ class WeatherLauncherApp(QMainWindow):
                 return
             cmd = [sys.executable, script_name, hazard,
                    "--animate", "--fps", self._read_fps(self.conus_fps, 2)]
+            sector = self._CONUS_SECTORS.get(
+                self.conus_past_sector.currentText())
+            if sector:
+                cmd += ["--sector", sector]
             self._anim_reset()
             self._spawn_job(cmd, want_anim=True)
             return
@@ -6748,8 +6795,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.skewt_type)
         self.skewt_icao = _entry("ICAO", width=60); r.addWidget(self.skewt_icao)
         skewt_map_b = _btn("🗺 Map", self.on_skewt_map_pick, width=66, kind="outline")
-        skewt_map_b.setToolTip("Pick the sounding site on a map — every station "
-                               "in skewt.py, hover for city/ICAO")
+        skewt_map_b.setToolTip("Pick the sounding site on a map — hover for "
+                               "city/ICAO.\nObserved shows the radiosonde "
+                               "network; Forecast adds every BUFKIT model site")
         r.addWidget(skewt_map_b)
         self.skewt_time = _combo(["00Z", "06Z", "12Z", "18Z"], "12Z", width=70)
         r.addWidget(self.skewt_time)
@@ -7242,8 +7290,12 @@ class WeatherLauncherApp(QMainWindow):
     def on_skewt_map_pick(self):
         """Clickable sounding-site map (sector_map.py): dots for every station
         in skewt.py. A pick fills the ICAO box with the station code and, if
-        the dialog's checkbox is on, plots straight away."""
-        dlg = StationMapDialog(self)
+        the dialog's checkbox is on, plots straight away.
+
+        The type combo gates the network: Observed shows only the radiosonde
+        sites (the only ones that can answer an observed request), Forecast
+        adds the ~1300 model BUFKIT sites from skewt_fcst_sites.py."""
+        dlg = StationMapDialog(self, mode=self.skewt_type.currentText())
         if not dlg.exec() or not dlg.picked_key:
             return
         self.skewt_icao.setText(dlg.picked_key)
@@ -7439,6 +7491,16 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     # Skew-T (in-process Figure -> scrollable Qt canvas popup)
     # ----------------------------------------------------------------------
+    @staticmethod
+    def _skewt_station_code(icao):
+        """skewt.py keys US sites on the ICAO minus its K (KATL -> ATL) and
+        keeps everything else whole. Drop exactly one leading K — lstrip() ate
+        both of KKLS's, and it would maul K13K too."""
+        code = icao.strip().upper()
+        if len(code) == 4 and code.startswith("K"):
+            return code[1:]
+        return code
+
     def on_run_skewt(self):
         obs_type = self.skewt_type.currentText()
         icao = self.skewt_icao.text().strip()
@@ -7446,14 +7508,14 @@ class WeatherLauncherApp(QMainWindow):
             self._error("Valid ICAO required.")
             return
         if obs_type == "Observed":
-            args = [icao.upper().lstrip("K"), self.skewt_time.currentText()]
+            args = [self._skewt_station_code(icao), self.skewt_time.currentText()]
         else:
             model = self.skewt_model.currentText().lower()
             fhr = self.skewt_fhr.text().strip()
             if not fhr or not fhr.isdigit():
                 self._error("Forecast Hour (FHR) must be a valid number.")
                 return
-            args = [icao.upper().lstrip("K"), model, fhr]
+            args = [self._skewt_station_code(icao), model, fhr]
 
         card = self._make_job_card(f"skewt · {icao.upper()}", closable=True)
         card.set_status(f"Generating {obs_type} Skew-T…")
@@ -8316,6 +8378,9 @@ class WeatherLauncherApp(QMainWindow):
         self._run_radar(region, extent=extent, label=label)
 
     def _run_radar(self, region, extent=None, label=None):
+        if region in self.WORLD_RADAR_REGIONS:
+            self._run_radar_world(region)
+            return
         prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
                     "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
         product = prod_map.get(self.radar_product.currentText(), "reflectivity")
@@ -8348,6 +8413,35 @@ class WeatherLauncherApp(QMainWindow):
             out = os.path.join(fb_paths.output_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--out", out]
+            self._spawn_job(cmd, output_image_name=out)
+
+    def _run_radar_world(self, region):
+        """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity
+        only; no --product/--wwa flags and no custom-extent path (the 🗺 Map
+        picker draws MRMS boxes). Same animate contract as the MRMS branch, but
+        frames cap at RainViewer's 13-deep history."""
+        script = SCRIPT_FILES["radar_world"]
+        if self.radar_animate.isChecked():
+            self._anim_reset()
+            try:
+                n = int(self.radar_frames.text())
+            except (ValueError, TypeError):
+                n = 12
+            n = max(2, min(13, n))
+            try:
+                fps = int(self.radar_fps.text())
+            except (ValueError, TypeError):
+                fps = 5
+            fps = max(1, min(30, fps))
+            out_dir = os.path.join(fb_paths.output_dir("radar_world"),
+                                   f"anim_radar_world_{region}")
+            cmd = [sys.executable, script, region,
+                   "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
+            self._spawn_job(cmd, want_anim=True)
+        else:
+            out = os.path.join(fb_paths.output_dir("radar_world"),
+                               f"radar_world_{region}.png")
+            cmd = [sys.executable, script, region, "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
     def on_run_alerts(self):
