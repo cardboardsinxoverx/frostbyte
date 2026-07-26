@@ -5060,7 +5060,7 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         ax.set_extent(WORLD, crs=ccrs.PlateCarree())
         # Ocean/land fill (z=0) + coast/border lines (z=3) come from here; the
         # twilight shading below sits BETWEEN them so geography stays legible.
-        wm._draw_geo_features(ax)
+        wm.draw_geo_cyan(ax)
 
         # ---- Graticule: 30° lat/lon lines, labelled on the sides (lat) and the
         #      bottom (lon). Top labels are off (they'd run into the header); the

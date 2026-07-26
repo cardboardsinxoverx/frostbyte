@@ -1100,10 +1100,10 @@ def _surface_to_display(raw, extent):
 
 
 def run_mslp():
-    """CONUS surface FORECAST: MSLP isobars, temperature fill, tiered dewpoint
-    isodrosotherms, 10 m barbs — FROSTBYTE glass theme. The WPC fronts /
-    pressure-center overlays are analysis products and intentionally absent
-    at forecast valid times."""
+    """CONUS surface FORECAST: MSLP isobars, temperature fill, 10 m barbs —
+    FROSTBYTE glass theme. Dewpoint lives on its own chart (surfdew), so no Td
+    contours here. The WPC fronts / pressure-center overlays are analysis
+    products and intentionally absent at forecast valid times."""
     md = _md()
     extent = list(wm.EXTENT)
     logging.info(f"CONUS surface forecast ({md['label']}, F{FHR:03d})...")
@@ -1130,9 +1130,10 @@ def run_mslp():
     ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
 
-    # Shared FrostByte base geography (tropical_atl.py dotted-boundary theme:
-    # crisp 10m coasts, fine dotted country + state/province borders).
-    wm._draw_geo_features(ax)
+    # Surface-analysis boundary theme: cyan-over-black, heavier than the shared
+    # dotted default, so the geography survives the temperature fill (see
+    # wm.draw_geo_cyan). Matches the CONUS + regional surface analyses.
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -1150,8 +1151,6 @@ def run_mslp():
                           extend='both', alpha=0.85, zorder=1.5)
 
     wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(940, 1064, 4), fmt='%d mb')
-    if g_dp is not None:
-        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
     skip = 13
@@ -1166,13 +1165,7 @@ def run_mslp():
 
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65\u00b0F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74\u00b0F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td \u2265 75\u00b0F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    handles = [isobar_line]
     if fronts:
         FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
                         'warm': ('red', 'Warm Front (synth)'),
@@ -1195,7 +1188,7 @@ def run_mslp():
     ax.add_artist(leg)
 
     wm.draw_glass_map_header(
-        fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Dewpoint "
+        fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
              f"({md['label']})",
         run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=0.085, width=0.855,
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
@@ -2319,7 +2312,7 @@ def _open_chart():
     fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(wm.EXTENT, crs=ccrs.PlateCarree())
-    wm._draw_geo_features(ax)
+    wm.draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False
@@ -3780,7 +3773,7 @@ def main():
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
-        ('mslp', 'Surface MSLP / temperature / dewpoint forecast'),
+        ('mslp', 'Surface MSLP / temperature / winds forecast'),
         ('surfrh', 'Surface 2 m relative humidity'),
         ('surfdew', 'Surface 2 m dewpoint'),
         ('wind300', '300 hPa wind + jet axes'),

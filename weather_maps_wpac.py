@@ -971,8 +971,8 @@ def run_divcon300():
 # 5. WEST PACIFIC SURFACE ANALYSIS
 # ====================================================================
 def run_mslp():
-    """West Pacific surface analysis: GFS-fed MSLP isobars, temperature fill,
-    tiered dewpoint isodrosotherms, and 10 m wind barbs, in the FROSTBYTE glass
+    """West Pacific surface analysis: GFS-fed MSLP isobars, temperature fill, and
+    10 m wind barbs, in the FROSTBYTE glass
     theme. The CONUS WPC fronts/pressure-center overlays are intentionally
     omitted (US-only ArcGIS service); everything else reuses your engine's
     helpers so the styling is identical."""
@@ -998,7 +998,7 @@ def run_mslp():
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
     # over the temperature fill) though the region theme is otherwise cyan.
-    wm.draw_geo_black(ax)
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -1020,9 +1020,6 @@ def run_mslp():
     if g_p is not None:
         # Tropical MSLP is a tight band; 2 mb isobars from ~996-1016 read well.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(980, 1040, 2), fmt='%d mb')
-
-    if g_dp is not None:
-        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
@@ -1046,16 +1043,10 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, WPAC_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
-    # --- Legend (isobars + dewpoint tiers; no US fronts) ---
+    # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
     leg = ax.legend(handles=surf_handles,
@@ -1067,9 +1058,9 @@ def run_mslp():
     ax.add_artist(leg)
 
     wm.draw_glass_map_header(
-        fig, ("West Pacific Surface Analysis — MSLP, Temperature & Dewpoint (GFS)"
+        fig, ("West Pacific Surface Analysis — MSLP, Temperature & Winds (GFS)"
               if FHR <= 0 else
-              f"West Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Dewpoint (GFS)"),
+              f"West Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Winds (GFS)"),
         run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -1367,7 +1358,7 @@ def main():
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
-        ('mslp', 'Surface MSLP / temperature / dewpoint (GFS)'),
+        ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
         ('wind300', '300 hPa wind + jet axes'),

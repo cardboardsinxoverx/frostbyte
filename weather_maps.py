@@ -298,7 +298,14 @@ def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
     between the header and the map frame and below the map; every run of
     >= min_gap consecutive all-background rows (within tol of the corner
     pixel) collapses to pad_px. Rows containing ANY drawn pixel are kept, so
-    element order/content are untouched — only dead space shrinks."""
+    element order/content are untouched — only dead space shrinks.
+
+    NOTE: the corner-pixel test means this is effectively INERT under the
+    anti-tamper textured background (fb_watermark's gradient + grain), where no
+    row matches the corner — the same thing that broke the old _crop_sides. It
+    is deliberately left that way: switching it to _crop_sides' content test
+    would activate row collapsing everywhere at once, and because row content
+    varies frame to frame it would give animation frames differing heights."""
     try:
         from PIL import Image
         im = Image.open(path).convert('RGB')
@@ -400,6 +407,10 @@ DRAW_US_ROADS   = False
 # default -- a US chart without counties reads as a floating blob; an adapter
 # or a one-off render clears this to opt out.
 DRAW_US_COUNTIES = True
+# ETOPO terrain hillshading over land, drawn through _draw_geo_features on
+# every product (fb_topo.draw_terrain_shading). ON by default suite-wide;
+# --no-topo or FB_NO_TOPO=1 clears it for a run.
+DRAW_TERRAIN = os.environ.get('FB_NO_TOPO', '') not in ('1', 'true', 'yes')
 # Counties are their OWN tier, so they get their own color instead of
 # inheriting STATE_COLOR: a dim steel blue that sits a step below both the
 # cyan accent (outlook/WWA state lines) and the black analysis geography, and
@@ -427,7 +438,34 @@ def _county_feature(scale):
     return _COUNTY_FEATURES[scale]
 
 
-def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
+def _is_us_view(ax, extent=None):
+    """True when the axes shows a US, regional-scale view -- the gate for the
+    county layer AND for the heavier state-line weight (US states carry the
+    political read that national borders carry abroad; foreign provinces are a
+    reference tier and stay light). Two conditions, same as the county layer
+    has always used: a <=70 deg lon span (counties/states at hemispheric scale
+    are ink, not information), and an intersection with a US box.
+
+    ``extent`` (lon W, lon E, lat S, lat N) states the view instead of asking
+    the axes, for panels whose own answer is useless (see _draw_us_counties).
+    Never raises: a projection that can't report a PlateCarree extent (the
+    polar axes) answers False."""
+    try:
+        x0, x1, y0, y1 = extent if extent else ax.get_extent(ccrs.PlateCarree())
+        if not (0 < x1 - x0 <= 70):
+            return False
+        # lon W, lon E, lat S, lat N -- Aleutians past the dateline get their
+        # own box so an AK view isn't rejected for sitting in the E hemisphere.
+        us_boxes = [(-125.5, -66.0, 23.5, 49.8), (-170.0, -129.0, 51.0, 72.0),
+                    (168.0, 180.0, 50.0, 56.0), (-161.0, -154.5, 18.5, 22.5),
+                    (-68.0, -64.5, 17.5, 18.7)]
+        return any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
+                   for bx0, bx1, by0, by1 in us_boxes)
+    except Exception:
+        return False
+
+
+def _draw_us_counties(ax, alpha=0.55, linewidth=0.45, zorder=3.0, halo_lw=None,
                       extent=None, scale=None, color=None):
     """Dotted-accent US county lines on any axes whose view is a US one.
 
@@ -464,18 +502,10 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
     if not DRAW_US_COUNTIES:
         return
     try:
+        if not _is_us_view(ax, extent):
+            return
         x0, x1, y0, y1 = extent if extent else ax.get_extent(ccrs.PlateCarree())
         span = x1 - x0
-        if not (0 < span <= 70):
-            return
-        # lon W, lon E, lat S, lat N -- Aleutians past the dateline get their
-        # own box so an AK view isn't rejected for sitting in the E hemisphere.
-        us_boxes = [(-125.5, -66.0, 23.5, 49.8), (-170.0, -129.0, 51.0, 72.0),
-                    (168.0, 180.0, 50.0, 56.0), (-161.0, -154.5, 18.5, 22.5),
-                    (-68.0, -64.5, 17.5, 18.7)]
-        if not any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
-                   for bx0, bx1, by0, by1 in us_boxes):
-            return
         if color is None:
             color = COUNTY_COLOR
             if color == 'auto':
@@ -487,6 +517,20 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
         feat = _county_feature(scale)
         if feat is None:
             return
+        # Black casing first, same trick the coast/borders use: #8FA9BC sits at
+        # mid luminance, so against a mid-tone data fill the bare line measures
+        # 1.0-1.5:1 -- invisible -- and raising alpha barely moves it (1.04 on
+        # the 110 F tan even at 0.70). The casing is what makes it read, and it
+        # keeps counties a quiet reference tier instead of forcing a loud color.
+        # halo_lw=None -> the line plus ~0.5 px of casing on each side. Scaling
+        # the MARGIN rather than fixing a width is what keeps the small-panel
+        # callers honest: the CPC insets draw at lw 0.28, where a fixed 1.5
+        # casing would read as black county lines with a steel core.
+        _halo = (linewidth + 1.05) if halo_lw is None else halo_lw
+        if GEO_HALO and _halo:
+            ax.add_feature(_county_feature(scale), facecolor='none', linestyle=':',
+                           edgecolor=GEO_HALO, linewidth=_halo,
+                           alpha=min(1.0, alpha * 0.9), zorder=zorder - 0.05)
         ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=':',
                        linewidth=linewidth, alpha=alpha, zorder=zorder)
     except Exception as _ce:
@@ -494,7 +538,8 @@ def _draw_us_counties(ax, alpha=0.38, linewidth=0.32, zorder=3.0,
 
 
 def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
-                       state_lw=0.6, state_alpha=0.75, halo_lw=2.0):
+                       state_lw=0.6, state_alpha=0.75, halo_lw=2.0,
+                       coast_lw=1.4, coast_halo_lw=3.0, state_halo_lw=1.8):
     """Ocean/land fill + coastline / country-border / state lines, colored from
     the module constants. When GEO_HALO is set, a wider halo of that color is
     laid under the coast + borders first, so cyan lines read cleanly over bright
@@ -511,21 +556,42 @@ def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
                    None falls back to cartopy's 110m default.
       border_lw / border_alpha   country-border dotted line width / opacity.
       state_lw  / state_alpha    state/province dotted line width / opacity.
-      halo_lw      width of the GEO_HALO under-stroke on the borders (the coast
-                   halo stays 3.0); keep it near ~2x border_lw so a thin accent
-                   isn't swallowed by a fat halo."""
+      halo_lw      width of the GEO_HALO under-stroke on the borders; keep it
+                   near ~2x border_lw so a thin accent isn't swallowed by a fat
+                   halo.
+      coast_lw / coast_halo_lw   same pair for the coastline (the surface
+                   analyses run these heavier -- see draw_geo_cyan)."""
     _feat = (lambda f: f.with_scale(res)) if res else (lambda f: f)
     ax.add_feature(_feat(cfeature.OCEAN), facecolor=OCEAN_COLOR, zorder=0)
     ax.add_feature(_feat(cfeature.LAND), facecolor=LAND_COLOR, zorder=0)
+    # ETOPO hillshade over land, zorder 1.5: above the data fill (contourf's
+    # default 1), below contour lines (2) and the coast/border stack (3), so
+    # terrain texture never dims line work or labels. DEM is fetched once per
+    # extent then cached; any failure logs and skips, never breaks a map.
+    if DRAW_TERRAIN:
+        try:
+            import fb_topo
+            fb_topo.draw_terrain_shading(ax)
+        except Exception as _e:                              # noqa: BLE001
+            logging.warning(f"terrain shading skipped: {_e}")
     if GEO_HALO:
-        ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=GEO_HALO, linewidth=3.0, zorder=2.9)
+        ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=GEO_HALO, linewidth=coast_halo_lw, zorder=2.9)
         ax.add_feature(_feat(cfeature.BORDERS), edgecolor=GEO_HALO, linestyle=':', linewidth=halo_lw, zorder=2.9)
-    ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=COAST_COLOR, linewidth=1.4, zorder=3)
+    ax.add_feature(_feat(cfeature.COASTLINE), edgecolor=COAST_COLOR, linewidth=coast_lw, zorder=3)
     ax.add_feature(_feat(cfeature.BORDERS), edgecolor=BORDER_COLOR, linestyle=':', linewidth=border_lw, zorder=3, alpha=border_alpha)
     # State / province boundaries. facecolor='none' so only the lines draw over
     # the fills; wrapped because the 10m admin_1 shapefile downloads on first use
     # (mirrors tropical_atl.py's guard).
+    #
+    # These get the SAME black casing as the coast/borders. They went without
+    # one for a long time, which is why they read weak on a filled chart no
+    # matter how the color was chosen: bare cyan measures 1.5-1.7:1 against the
+    # 50-70 F band and 1.25:1 against the 110 F tan. Width was never the fix.
     try:
+        if GEO_HALO:
+            ax.add_feature(_feat(cfeature.STATES), facecolor='none', edgecolor=GEO_HALO,
+                           linestyle=':', linewidth=state_halo_lw, zorder=2.9,
+                           alpha=min(1.0, state_alpha * 0.95))
         ax.add_feature(_feat(cfeature.STATES), facecolor='none', edgecolor=STATE_COLOR,
                        linestyle=':', linewidth=state_lw, zorder=3, alpha=state_alpha)
     except Exception as _e:
@@ -555,6 +621,61 @@ def draw_geo_black(ax, **kw):
     _prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
     COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'black'
     GEO_HALO = None
+    try:
+        _draw_geo_features(ax, **kw)
+    finally:
+        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _prev
+
+
+def draw_geo_cyan(ax, color=None, **kw):
+    """`_draw_geo_features` in the shared accent boundary theme: CYAN coast +
+    borders over a BLACK halo, run heavier than the raw defaults. This is the
+    suite-wide treatment -- surface, upper-air, CAPE, PWAT, outlooks, WWA, the
+    polar discs -- so geography reads the same everywhere. ``color`` overrides
+    the accent (the jet-level / WV upper-air charts pass 'red').
+
+    Why not plain black (what these charts used to do): the surface temperature
+    colormap runs white -> navy -> magenta -> cyan -> green -> yellow -> red ->
+    tan -> white, so NO single line color clears 3:1 contrast across it. Black
+    vanishes into the dark navy (-20 F, 1.34:1) and the dark reds that cover a
+    summer desert (100 F, 2.91:1) -- which is exactly how a Mideast chart ends
+    up with invisible countries. Cyan alone is no better: it dies on the tan
+    110 F fill (1.25:1) and at 50 F the fill IS cyan (1.69:1).
+
+    The PAIR is what works. Where cyan fails the fill is bright, so the black
+    halo carries the line; where black fails the fill is dark, so the cyan
+    carries it. Worst case for the pair is ~3.4:1 (the 90-100 F dark reds),
+    above the 3:1 floor for line work. White scores higher still, but the MSLP
+    isobars already own white -- cyan keeps the boundaries a distinct tier and
+    matches the suite's cyan accent (GLASS_ACCENT, same as the axis labels).
+
+    Only the NATIONAL borders get the big width bump (1.6 vs the shared 0.9):
+    the dotted pattern loses ~half its ink to the gaps, so a hairline dotted
+    line reads far weaker than its linewidth suggests over a busy fill. The
+    coast stays near its old weight (1.5) on purpose -- scaled up with the
+    borders it became the loudest thing on the map, pulling the eye before the
+    pressure pattern and fighting the cyan city/axis labels for the same visual
+    channel. Provinces stay a faint reference tier. Order of loudness, top
+    down: national borders > coast > provinces. Callers can override any knob.
+
+    The same argument covers the charts with no full-field fill at all (the
+    outlooks, WWA, MD, the sparse smoke/dust plumes): they sit on the suite's
+    own dark basemap, and LAND_COLOR/OCEAN_COLOR score 1.48/1.44 against black
+    -- so black boundaries were never really visible on those either."""
+    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+    _prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = (color or GLASS_ACCENT)
+    GEO_HALO = 'black'
+    # US views run their states heavier: inside CONUS there is barely any
+    # national border in frame, so the STATE line is the political read that
+    # the country border carries abroad. A foreign province (Saudi governorate,
+    # Australian state) is a reference tier and stays light -- bumping those
+    # globally just re-clutters the regional charts.
+    _states = ({'state_lw': 1.15, 'state_alpha': 0.95, 'state_halo_lw': 2.4}
+               if _is_us_view(ax) else
+               {'state_lw': 0.8, 'state_alpha': 0.70, 'state_halo_lw': 1.8})
+    kw = {'border_lw': 1.6, 'border_alpha': 1.0, 'halo_lw': 3.2,
+          'coast_lw': 1.5, 'coast_halo_lw': 3.0, **_states, **kw}
     try:
         _draw_geo_features(ax, **kw)
     finally:
@@ -1910,7 +2031,7 @@ def rh_from_temp_dewpoint(temp_f, dp_f):
     Magnus form (a=17.67, b=243.5) — the exact inverse of compute_dewpoint():
     RH = 100·es(Td)/es(T) = 100·exp(γ(Td) − γ(T)) with γ(x)=a·x/(b+x). Feed it
     the same 2 m T/Td the surface (MSLP) charts already blend, so surface RH is
-    consistent with the dewpoint isodrosotherms on those maps. Clipped to
+    consistent with the dedicated 2 m dewpoint chart. Clipped to
     [0, 100] since interpolation can nudge Td a hair above T."""
     a, b = 17.67, 243.5
     t_c = (np.asarray(temp_f, dtype='float64') - 32.0) / 1.8
@@ -2372,9 +2493,9 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
 # blended fields: NDBC's latest_obs.txt (every moored buoy + C-MAN
 # coastal station in one keyless fetch) is QC'd against the blend, then a
 # Cressman-style correction pass nudges the 2 m temp / dewpoint / MSLP
-# grids toward each ob over water, so the drawn isobars, isotherms and
-# isodrosotherms carry the buoys without a single extra glyph. The
-# classic station plots are still available behind --buoy-plots.
+# grids toward each ob over water, so the drawn isobars and isotherms (and
+# the dewpoint chart's own Td contours) carry the buoys without a single extra
+# glyph. The classic station plots are still available behind --buoy-plots.
 _BUOY_OBS = True          # ingest buoy obs at all — --no-buoys clears this
 _BUOY_PLOTS = False       # ALSO draw station plots — --buoy-plots sets this
 _BUOY_URL = 'https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt'
@@ -6265,10 +6386,10 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
                         casing_lw=3.0, fontsize=10, alpha=1.0, sigma=2.0,
                         label_interval=None, label_zorder=None):
     """Draws tiered, dashed dew point contours (isodrosotherms): blue < 65 °F,
-    green 65–74 °F, orange ≥ 75 °F. The style knobs default to the bold
-    surface-analysis look (the MSLP/temperature map); the surface-dewpoint
-    product calls it with a thin, 2 °F, SST-isotherm-style overlay to contour
-    its own dewpoint fill.
+    green 65–74 °F, orange ≥ 75 °F. The surface-dewpoint product is now the
+    only caller, using a thin, 2 °F, SST-isotherm-style overlay to contour its
+    own dewpoint fill; the bold defaults below are the old MSLP/temperature
+    surface-analysis look, kept for anyone who wants that style back.
 
     Levels come off one even-anchored grid (…62, 64, 66…) rather than each
     tier's own np.arange(65,…)/np.arange(75,…). At the 2 °F interval the old
@@ -6319,19 +6440,25 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
     plot_tier(lv[lv >= 75], '#FFA500')                   # Orange      (≥ 75 °F)
 
 
-def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5):
+def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
+                           linewidth=1.1, halo_lw=2.2):
     """Surface isotherms with inline numeric labels — the temperature counterpart
     to the dew-point contours, but INVERSE: the line and the number both take
     their colour from the temperature colormap (so each isotherm matches its
-    value on the colorbar), and they're outlined in WHITE instead of black."""
+    value on the colorbar), and they're outlined in WHITE instead of black.
+
+    Run lighter than they once were (1.1/2.2, was 1.4/3.0): the white halo means
+    every isotherm lays down a ~3 px white stroke, and at a 5 °F interval over a
+    summer continent that white mesh was drowning the political boundaries
+    underneath it. The boundaries won the zorder (3.0 vs 2.25) but not the ink."""
     smoothed = gaussian_filter(temp_f, sigma=1.5)
     levels = np.arange(-40, 121, interval)
 
     cs = ax.contour(grid_x, grid_y, smoothed, levels=levels, cmap=cmap, norm=norm,
-                    linewidths=1.4, zorder=2.25, transform=ccrs.PlateCarree())
+                    linewidths=linewidth, zorder=2.25, transform=ccrs.PlateCarree())
     # White halo (the inverse of the dew points' black one) so the colorbar-hued
     # lines read against the same-hued temperature fill.
-    cs.set_path_effects([pe.Stroke(linewidth=3.0, foreground='white'), pe.Normal()])
+    cs.set_path_effects([pe.Stroke(linewidth=halo_lw, foreground='white'), pe.Normal()])
 
     white_outline = [pe.withStroke(linewidth=3, foreground='white'), pe.Normal()]
     clabels = ax.clabel(cs, fmt='%d°F', inline=True, inline_spacing=8, fontsize=10)
@@ -6428,7 +6555,7 @@ def generate_mslp_temp_map():
 
     # --- SURFACE OBS: fold the measured marine (NDBC buoy / C-MAN) AND land
     #     (METAR) surface into the blended grids BEFORE anything is contoured,
-    #     so the isobars / isotherms / isodrosotherms carry the obs without
+    #     so the isobars / isotherms carry the obs without
     #     station-plot clutter. METARs are always masked; --buoy-plots
     #     re-enables the classic buoy plots. ---
     buoy_obs = ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
@@ -6437,7 +6564,7 @@ def generate_mslp_temp_map():
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -6456,9 +6583,6 @@ def generate_mslp_temp_map():
     if g_p is not None:
         draw_isobars(ax, grid_x, grid_y, g_p, np.arange(950, 1050, 2), fmt='%d mb')
         
-    if g_dp is not None:
-        draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
-
     if g_temp is not None:
         draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
                                mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
@@ -6495,13 +6619,7 @@ def generate_mslp_temp_map():
     # --- CUSTOM LEGEND ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)', 
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    
+
     # Black line casing + normal colored symbols for the legend keys (the map's
     # multi-pass symbol halo can't be reproduced in a single legend line).
     cold_front_line = mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), ColdFront(size=6, spacing=1.0)])
@@ -6527,7 +6645,7 @@ def generate_mslp_temp_map():
         else:
             front_handles.append(fallback)
 
-    legend_elements = [isobar_line, dp_blue, dp_green, dp_orange] + front_handles
+    legend_elements = [isobar_line] + front_handles
     if n_buoys:
         legend_elements.append(
             mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
@@ -6596,7 +6714,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
         ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-        _draw_geo_features(ax)
+        draw_geo_cyan(ax)
 
         gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                           alpha=0.4, linestyle='--')
@@ -6728,8 +6846,8 @@ def generate_surface_rh_map():
 
 def generate_surface_dewpoint_map():
     """CONUS surface 2 m dewpoint analysis. Same RAP/HRRR/RTMA blend as the MSLP
-    surface analysis (which already draws Td isodrosotherms), rendered here as a
-    filled 2 m Td field. Honors --sector / --past via the shared blend and EXTENT
+    surface analysis, rendered here as a filled 2 m Td field — this chart is
+    where dewpoint lives now; the MSLP map no longer draws Td contours. Honors --sector / --past via the shared blend and EXTENT
     globals. Returns (buf, run_date)."""
     logging.info("Starting Surface 2 m Dewpoint Generator...")
     run_date = analysis_stamp()
@@ -6798,7 +6916,7 @@ def generate_pwat_map():
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -6883,7 +7001,7 @@ def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -7112,7 +7230,7 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -7465,7 +7583,7 @@ def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -8543,7 +8661,7 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -8754,7 +8872,7 @@ def render_tropo_chart(grid_x, grid_y, field, valid_date, title, file_tag,
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -8886,7 +9004,7 @@ def render_shear_chart(grid_x, grid_y, mag_kt, kind, valid_date, title,
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -9013,7 +9131,7 @@ def render_muli_chart(grid_x, grid_y, li, valid_date, title, file_tag,
     fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    _draw_geo_features(ax)
+    draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
     gl.top_labels = False; gl.right_labels = False
@@ -10030,18 +10148,9 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
                        9.46 / (11 + table_h)], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-    # Outlook geography in FrostByte cyan over a black halo (the sat.py
-    # look): the translucent risk fills sit ON the map, so the boundaries
-    # must stay legible through them — plain black lines vanish under the
-    # darker fills. Restored in a finally so other products keep their theme.
-    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
-    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
-    GEO_HALO = 'black'
-    try:
-        _draw_geo_features(ax)
-    finally:
-        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+    # Shared accent geography: the translucent risk fills sit ON the map, so
+    # the boundaries must stay legible through them.
+    draw_geo_cyan(ax)
 
     # (Counties ride along inside _draw_geo_features; the CPC AK/Aleutian/HI
     # insets get their own pass through _inset_geo, which doesn't call here.)
@@ -10201,21 +10310,15 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-        # 200/300-hPa jet charts: draw political boundaries RED over a black
-        # halo — the same treatment the 500-hPa vort/WV product and sat.py's WV
-        # charts use. The bright cyan->magenta wind fill washes out black/cyan
-        # geography, and nothing else on a jet chart is a red line. Restored in
-        # a finally so a later product in the same process keeps its own theme.
-        global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
+        # Shared accent geography, except on the 200/300-hPa jet charts and any
+        # WV-satellite background, which go RED over the black halo — the same
+        # treatment sat.py's WV charts use. The bright cyan->magenta wind fill
+        # washes out cyan specifically (the fill IS cyan at its low end), and a
+        # greyscale WV image gives cyan nothing to bite on; nothing else on
+        # either chart is a red line. Both cases are decided HERE — the caller
+        # (run_upper_air_pipeline) no longer has to pre-set the globals.
         _jet_level = level in (30000, 20000) and variable == 'wind_speed'
-        _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-        if _jet_level and not wv_background:
-            COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'red'
-            GEO_HALO = 'black'
-        try:
-            _draw_geo_features(ax)   # tropical_atl.py dotted-boundary theme (module default)
-        finally:
-            COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+        draw_geo_cyan(ax, color='red' if (_jet_level or wv_background) else None)
 
         gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
         gl.top_labels = False; gl.right_labels = False
@@ -10760,26 +10863,17 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
             sat_ds, sat_var = fetch_goes_ch9()
 
     if grid_x is not None:
-        # WV products (every region -- CONUS + all adapters route through here):
-        # draw geography RED over a black halo. The usual theme colors disappear
-        # into the WV palette -- its cold end IS teal/light-blue (kills the
-        # adapters' cyan), most of the map is blue (kills black), and white
-        # reads as height contours. Nothing else on a WV chart is a red line.
-        # Set/restore around the render only, so every other product keeps its
-        # region's theme.
-        global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
-        _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-        if wv_background:
-            COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'red'
-            GEO_HALO = 'black'
-        try:
-            buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
-                                         level, variable, cmap, title, cb_label, levels,
-                                         wv_background=wv_background, plot_vort_max=plot_vort_max,
-                                         sat_ds=sat_ds, sat_var=sat_var, wv_composite=wv_composite)
-        finally:
-            if wv_background:
-                COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+        # WV products (every region -- CONUS + all adapters route through here)
+        # draw geography RED over a black halo: the usual theme colors disappear
+        # into the WV palette -- its cold end IS teal/light-blue (kills cyan),
+        # most of the map is blue (kills black), and white reads as height
+        # contours. That decision now lives in generate_upper_air_map, which
+        # passes the accent straight to draw_geo_cyan, so nothing here has to
+        # pre-set (and restore) the module globals.
+        buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
+                                     level, variable, cmap, title, cb_label, levels,
+                                     wv_background=wv_background, plot_vort_max=plot_vort_max,
+                                     sat_ds=sat_ds, sat_var=sat_var, wv_composite=wv_composite)
         if buf:
             os.makedirs(OUTPUT_DIR, exist_ok=True)
             stem = file_tag if file_tag else variable
@@ -10981,7 +11075,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-        _draw_geo_features(ax)
+        draw_geo_cyan(ax)
 
         gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
         gl.top_labels = False; gl.right_labels = False
@@ -11334,17 +11428,9 @@ def generate_wwa_map(radar=False):
     ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-    # Cyan geography over a black halo (the sat.py / outlook look) so boundaries
-    # stay legible under the translucent hazard fills. Restored in a finally so
-    # a later product in the same process keeps its own theme.
-    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
-    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
-    GEO_HALO = 'black'
-    try:
-        _draw_geo_features(ax)
-    finally:
-        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+    # Shared accent geography so boundaries stay legible under the translucent
+    # hazard fills.
+    draw_geo_cyan(ax)
 
     # (Counties -- which is how the watches/warnings/advisories on this chart are
     # written -- come in through _draw_geo_features above, at z3.0: over the
@@ -11508,15 +11594,8 @@ def generate_md_map(radar=False):
     ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
-    # Cyan geography over a black halo (matches the WWA chart); restored after.
-    global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
-    _geo_prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-    COAST_COLOR = BORDER_COLOR = STATE_COLOR = GLASS_ACCENT
-    GEO_HALO = 'black'
-    try:
-        _draw_geo_features(ax)
-    finally:
-        COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO = _geo_prev
+    # Shared accent geography (matches the WWA chart).
+    draw_geo_cyan(ax)
 
     # (Counties come in through _draw_geo_features, so a discussion box ties to
     # the ground it covers.)
@@ -11754,6 +11833,9 @@ def main():
     sector_parent.add_argument('--no-nam', action='store_true',
                                help='upper-air maps: skip the NAM 3 km nest '
                                     'high-res tier and render pure RAP')
+    sector_parent.add_argument('--no-topo', action='store_true',
+                               help='skip the ETOPO terrain hillshading '
+                                    'drawn under every map fill')
 
     # Surface analysis: NDBC buoy (water) and METAR (land) obs are both
     # assimilated into the grids by default (live-obs only, so --past skips
@@ -11884,6 +11966,10 @@ def main():
     if getattr(args, 'no_nam', False):
         global _NAM_BLEND
         _NAM_BLEND = False
+
+    if getattr(args, 'no_topo', False):
+        global DRAW_TERRAIN
+        DRAW_TERRAIN = False
 
     if getattr(args, 'no_buoys', False):
         global _BUOY_OBS

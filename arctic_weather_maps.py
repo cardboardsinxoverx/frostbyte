@@ -798,8 +798,8 @@ def run_divcon300():
 # 6. Arctic SURFACE ANALYSIS
 # ====================================================================
 def run_mslp():
-    """Arctic surface analysis: GFS-fed MSLP isobars, temperature fill, tiered
-    dewpoint isodrosotherms, and 10 m wind barbs (NH convention), in the
+    """Arctic surface analysis: GFS-fed MSLP isobars, temperature fill, and
+    10 m wind barbs (NH convention), in the
     FROSTBYTE glass theme. Deep North Atlantic / Nordic Seas lows bottom out
     near 920-950 hPa, so the isobar range runs 920-1052 (4 mb wide domains /
     2 mb narrow domains).
@@ -834,7 +834,7 @@ def run_mslp():
     # over the temperature fill). Over the mostly-ocean Arctic the coastline is
     # the dominant feature; the few national borders (AK-Canada, Fennoscandia)
     # draw as faint dotted lines and don't clutter the seas.
-    wm.draw_geo_black(ax)
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -941,9 +941,6 @@ def run_mslp():
             lb.set_path_effects([pe.withStroke(linewidth=2.4, foreground='black'), pe.Normal()])
         drew_sp = True
 
-    if g_dp is not None:
-        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
-
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
                                   mcolors.Normalize(vmin=-90.0, vmax=70.0), interval=5)
@@ -995,17 +992,11 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, ARC_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
-    # --- Legend (isobars + dewpoint tiers; no US fronts) ---
+    # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8,
                                 label=('MSLP (mb, obs-nudged)' if nudged else 'MSLP (mb)'),
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65\u00b0F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74\u00b0F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td \u2265 75\u00b0F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    surf_handles = [isobar_line]
     if drew_sp:
         surf_handles.insert(1, mlines.Line2D([], [], color='#8fb8e8', lw=1.2,
                                              label='surface P (plateau, hPa)'))
@@ -1024,9 +1015,9 @@ def run_mslp():
     ax.add_artist(leg)
 
     wm.draw_glass_map_header(
-        fig, (f"{DOMAIN_NAME} Surface Analysis \u2014 MSLP, Temperature & Dewpoint (GFS)"
+        fig, (f"{DOMAIN_NAME} Surface Analysis \u2014 MSLP, Temperature & Winds (GFS)"
               if FHR <= 0 else
-              f"{DOMAIN_NAME} Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Dewpoint (GFS)"),
+              f"{DOMAIN_NAME} Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds (GFS)"),
         run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -1334,7 +1325,7 @@ def main():
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
-        ('mslp', 'Surface MSLP / temperature / dewpoint (GFS)'),
+        ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
         ('wind300', '300 hPa wind + jet axes'),

@@ -282,7 +282,7 @@ def _make_disc(lat_max, lon0):
             _sp.set_visible(False)
 
     # Frost geography (ocean/land fill + haloed coastline; no borders in Antarctica).
-    wm._draw_geo_features(ax)
+    wm.draw_geo_cyan(ax)
 
     # Graticule: lon spokes every 30°, lat rings — family gridline recipe. Open
     # intervals: ±180 is the same meridian (don't draw it twice) and a ring at
