@@ -566,6 +566,57 @@ COMMON_PRODUCTS = [
     "Astronomy (Sun & Moon)",
 ]
 
+# Curated one-click starters for the chip row under the search bar. Shown to a
+# fresh install (no launch history yet) and used to pad the row when the user
+# has fewer recents than slots. Every title MUST exist in the product index and
+# be runnable with its default picker settings (no ICAO / storm-id required).
+QUICKSTART_PRODUCTS = [
+    "Radar (Rain & Storms)",
+    "Satellite Imagery",
+    "Surface Analysis (MSLP)",
+    "500 mb Relative Vorticity",
+    "SB CAPE / 0-6km Shear",
+]
+
+# Plain-language translations for the common ways a render job dies. Matched
+# top-down against the log tail (plus an "[exit N]" first line); first hit
+# wins. The raw traceback stays available behind the dialog's Details button —
+# this exists because a urllib stack trace reads as "the app is broken" to
+# anyone who didn't build it, when 9 times out of 10 it's the data source.
+_ERROR_PATTERNS = [
+    (re.compile(r"Temporary failure in name resolution|getaddrinfo|"
+                r"Name or service not known|NewConnectionError|"
+                r"Network is unreachable|Connection refused", re.I),
+     "Couldn't reach the data server.",
+     "This is a connectivity problem, not a product problem — check the "
+     "internet connection (or the source may be down) and run it again."),
+    (re.compile(r"timed out|TimeoutError|ReadTimeout|Connection reset|"
+                r"ConnectionResetError|RemoteDisconnected|IncompleteRead", re.I),
+     "The data server was slow or dropped the connection mid-download.",
+     "Usually transient on the source's side — try the run again in a few "
+     "minutes."),
+    (re.compile(r"HTTP Error 40[34]|status(?:\s+code)?[:=]?\s*40[34]|"
+                r"\b40[34]\b.*(?:Forbidden|Not Found)|Not Found", re.I),
+     "The data isn't posted (or isn't accessible) for the requested time.",
+     "Model cycles and satellite slots lag real time — often by 1-4 hours. "
+     "Try an earlier cycle/hour, or try again later. (A 403 on sub-hourly "
+     "EUMETSAT imagery means the account lacks the NRT licence.)"),
+    (re.compile(r"\b429\b|Too Many Requests|status(?:\s+code)?[:=]?\s*503|"
+                r"HTTP Error 503|Service Unavailable", re.I),
+     "The data source is throttling or temporarily overloaded.",
+     "Wait a few minutes and re-run — hammering it immediately usually "
+     "extends the throttle."),
+    (re.compile(r"MemoryError|Cannot allocate memory|\[exit -9\]|"
+                r"\[exit 137\]|Killed", re.I),
+     "The render ran out of memory and was stopped.",
+     "Close other running jobs (or other heavy apps) and run it again; for "
+     "regional products, a smaller domain also helps."),
+    (re.compile(r"ModuleNotFoundError|ImportError", re.I),
+     "A Python package this product needs is missing from the environment.",
+     "This is an install problem, not a data problem — reinstalling / "
+     "updating the FrostByte environment should fix it."),
+]
+
 # Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
 TAB_GLYPH = {
     "State Maps": "🗺", "Regional Maps": "🌎", "Specialty Plots": "📈",
@@ -961,7 +1012,10 @@ class ScriptRunner(QObject):
                 finish(False)
                 tail = "\n".join(stdout_lines[-25:]) if stdout_lines else "Unknown error."
                 self.sig_log.emit(f"\nError (exit {returncode}):\n{tail}\n")
-                self.sig_error_box.emit(tail[:1000])
+                # "[exit N]" header lets the friendly-error classifier see the
+                # exit code (e.g. -9/137 = OOM-killed) even when the log tail
+                # doesn't mention it; the raw tail rides along for Details.
+                self.sig_error_box.emit(f"[exit {returncode}]\n{tail[-4000:]}")
 
         except FileNotFoundError:
             self._set_bar(0.0)
@@ -1084,6 +1138,7 @@ class ProductRenderWorker(QObject):
 # ============================================================================
 class JobCard(QFrame):
     request_close = pyqtSignal(object)
+    sig_finished = pyqtSignal(bool)      # fires on every mark_done(ok)
 
     def __init__(self, title, closable=True):
         super().__init__()
@@ -1106,6 +1161,12 @@ class JobCard(QFrame):
         self.status_label.setObjectName("Muted")
         self.status_label.setStyleSheet(f"color:{C('text_muted')}; font-size:11px;")
         head.addWidget(self.status_label)
+        # "usually ~2 min" — filled from the duration ledger when this product
+        # has run before, so a long render reads as expected, not frozen.
+        self.eta_label = QLabel("")
+        self.eta_label.setStyleSheet(f"color:{C('text_faint')}; font-size:11px; "
+                                     f"font-style:italic;")
+        head.addWidget(self.eta_label)
         head.addStretch(1)
 
         # Minimize (collapse) — a blue underscore. Plain ASCII so it renders in
@@ -1188,9 +1249,13 @@ class JobCard(QFrame):
             "Restore this job's terminal" if self._collapsed
             else "Minimize this job's terminal")
 
+    def set_eta(self, text):
+        self.eta_label.setText(text)
+
     def mark_done(self, ok):
         self.done = True
         self._set_border(C("success") if ok else C("danger"))
+        self.sig_finished.emit(ok)
 
 
 # ============================================================================
@@ -2212,6 +2277,17 @@ class WeatherLauncherApp(QMainWindow):
         self._search_bar.clicked.connect(self._open_palette)
         outer.addWidget(self._search_bar)
 
+        # One-click launch chips: the user's recent products (padded with the
+        # curated QUICKSTART_PRODUCTS on a fresh install). Populated in
+        # _refresh_chips() once the product index exists — a click sets the
+        # pickers AND runs, so a returning forecaster's daily maps are one
+        # click and a first launch has an obvious "start here".
+        chip_host = QWidget()
+        self._chip_bar = QHBoxLayout(chip_host)
+        self._chip_bar.setContentsMargins(2, 0, 2, 0)
+        self._chip_bar.setSpacing(6)
+        outer.addWidget(chip_host)
+
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
         self.tabs = QTabWidget()
@@ -2357,6 +2433,11 @@ class WeatherLauncherApp(QMainWindow):
         # Ctrl+K opens the global product search from anywhere in the window.
         self._palette_sc = QShortcut(QKeySequence("Ctrl+K"), self)
         self._palette_sc.activated.connect(self._open_palette)
+
+        self._refresh_chips()
+        # Restore last session's picker selections (combos/switches/station
+        # fields) so regulars pick up exactly where they left off.
+        self._restore_ui_state()
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -3173,6 +3254,52 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(recent_products=self._recent_products)
         except Exception:
             pass
+        self._refresh_chips()
+
+    def _refresh_chips(self):
+        """Rebuild the one-click launch chips under the search bar: the user's
+        recents first, padded to five with curated starters. A chip click arms
+        the product's pickers and runs it immediately."""
+        if getattr(self, "_chip_bar", None) is None \
+                or getattr(self, "_product_index", None) is None:
+            return
+        while self._chip_bar.count():
+            item = self._chip_bar.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        by_title = {e["title"]: e for e in self._product_index}
+        titles = [t for t in getattr(self, "_recent_products", [])
+                  if t in by_title][:5]
+        for t in QUICKSTART_PRODUCTS:
+            if len(titles) >= 5:
+                break
+            if t in by_title and t not in titles:
+                titles.append(t)
+        if not titles:
+            return
+
+        lab = QLabel("⚡ " + ("Recent:" if self._recent_products else "Start here:"))
+        lab.setStyleSheet(f"color:{C('text_muted')}; font-size:11px; font-weight:bold;")
+        self._chip_bar.addWidget(lab)
+        for t in titles:
+            entry = by_title[t]
+            b = QPushButton(t)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton {"
+                f"  background:{C('surface')}; color:{C('cyan')};"
+                f"  border:1px solid {C('border')}; border-radius:10px;"
+                "   padding:2px 10px; font-size:11px;"
+                "}"
+                f"QPushButton:hover {{ border:1px solid {C('cyan')}; }}")
+            gloss = entry.get("plain") or ""
+            b.setToolTip((gloss + "\n\n" if gloss else "")
+                         + "Click to set up and run this product now.")
+            b.clicked.connect(lambda _c=False, e=entry: self._reveal_entry(e, launch=True))
+            self._chip_bar.addWidget(b)
+        self._chip_bar.addStretch(1)
 
     def _open_palette(self):
         if getattr(self, "_product_index", None) is None:
@@ -3229,6 +3356,56 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:
             return "job"
 
+    # --- duration ledger ("usually ~2 min" on job cards) -------------------
+    def _duration_estimate(self, key):
+        """Median of this product's banked runtimes, as a friendly string
+        (None until it has run successfully at least once)."""
+        samples = [s for s in self._job_durations.get(key, [])
+                   if isinstance(s, (int, float)) and s > 0]
+        if not samples:
+            return None
+        med = sorted(samples)[len(samples) // 2]
+        if med < 75:
+            return f"usually ~{max(5, int(round(med / 5.0)) * 5)} sec"
+        return f"usually ~{int(round(med / 60.0))} min"
+
+    def _on_job_finished(self, card, ok):
+        """Bank a successful run's duration for its product key (newest 5)."""
+        t0 = getattr(card, "_dur_t0", None)
+        key = getattr(card, "_dur_key", None)
+        if not ok or t0 is None or key is None or getattr(card, "_dur_saved", False):
+            return
+        card._dur_saved = True
+        elapsed = time.time() - t0
+        if elapsed < 2:           # instant exits teach the ledger nothing
+            return
+        hist = [s for s in self._job_durations.get(key, [])
+                if isinstance(s, (int, float))]
+        self._job_durations[key] = [round(elapsed, 1)] + hist[:4]
+        try:
+            self._update_config(job_durations=self._job_durations)
+        except Exception:
+            pass
+
+    # --- friendly job-failure dialog ---------------------------------------
+    def _job_error(self, raw):
+        """Translate a failed job's log tail into plain language; the raw
+        output stays one click away behind the dialog's Details button."""
+        headline, advice = "The job failed.", \
+            "The last lines of its output are under Details — the full log is " \
+            "on the job's card."
+        for rx, head, adv in _ERROR_PATTERNS:
+            if rx.search(raw):
+                headline, advice = head, adv
+                break
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("Job failed")
+        box.setText(headline)
+        box.setInformativeText(advice)
+        box.setDetailedText(raw)
+        box.exec()
+
     @staticmethod
     def _jobs_toggle_style(color):
         return ("QPushButton { background:transparent; border:none; padding:0 2px; "
@@ -3275,6 +3452,7 @@ class WeatherLauncherApp(QMainWindow):
     def _make_job_card(self, title, closable=True):
         card = JobCard(title, closable=closable)
         card.request_close.connect(self._close_job_card)
+        card.sig_finished.connect(lambda ok, c=card: self._on_job_finished(c, ok))
         # Insert before the trailing stretch.
         self._jobs_layout.insertWidget(self._jobs_layout.count() - 1, card)
         self._job_cards.append(card)
@@ -3326,6 +3504,7 @@ class WeatherLauncherApp(QMainWindow):
                   avail.y() + (avail.height() - h) // 2)
 
     def closeEvent(self, ev):
+        self._save_ui_state()
         self._kill_all_jobs()
         super().closeEvent(ev)
 
@@ -3476,6 +3655,14 @@ class WeatherLauncherApp(QMainWindow):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
         own progress on it, and then hand the real run to the SAME card."""
+        # Timing starts at dispatch (post-pre-flight) so the banked duration is
+        # the render itself; the estimate from past runs shows immediately.
+        card._dur_key = self._job_title(command)
+        card._dur_t0 = time.time()
+        card._dur_saved = False
+        est = self._duration_estimate(card._dur_key)
+        if est:
+            card.set_eta(est)
         if (getattr(self, "interactive_mode", None) is not None
                 and self.interactive_mode.isChecked() and not want_anim):
             self._run_interactive(card, command, output_image_name, want_anim)
@@ -3566,7 +3753,7 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
         runner.sig_anim.connect(
             lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
-        runner.sig_error_box.connect(self._error)
+        runner.sig_error_box.connect(self._job_error)
         runner.sig_done.connect(lambda _ok, r=runner: self._runners.discard(r))
         runner.start()
 
@@ -6635,6 +6822,14 @@ class WeatherLauncherApp(QMainWindow):
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
         self._recent_products = [str(x) for x in rp][:8] if isinstance(rp, list) else []
+        # Per-product runtime ledger {job title: [newest N durations, seconds]}
+        # — powers the "usually ~2 min" note on job cards.
+        jd = data.get("job_durations", {})
+        self._job_durations = jd if isinstance(jd, dict) else {}
+        # Last session's picker state, applied by _restore_ui_state() once the
+        # tabs exist.
+        ui = data.get("ui_state", {})
+        self._saved_ui_state = ui if isinstance(ui, dict) else {}
         if self.eumetsat_key:
             os.environ["EUMETSAT_KEY"] = self.eumetsat_key
         if self.eumetsat_secret:
@@ -6646,6 +6841,69 @@ class WeatherLauncherApp(QMainWindow):
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
+
+    # --- picker-state persistence ------------------------------------------
+    # Every combo / switch / station field on the four product tabs is saved on
+    # close and re-applied on launch, keyed by tab + widget class + creation
+    # order. A per-tab widget-count fingerprint guards against a layout change
+    # between versions: counts differ -> that tab's saved state is discarded
+    # wholesale rather than restored one slot off. Settings/Preview/Guides are
+    # deliberately excluded (credentials live there).
+    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Specialty Plots", "Utilities")
+
+    def _ui_state_widgets(self, tab):
+        page = self._tab_pages.get(tab)
+        if page is None:
+            return []
+        return [w for w in page.findChildren((QComboBox, QCheckBox, QLineEdit))
+                if not isinstance(w, QLineEdit)
+                or w.echoMode() == QLineEdit.EchoMode.Normal]
+
+    def _capture_ui_state(self):
+        state = {}
+        for tab in self._UI_STATE_TABS:
+            widgets = self._ui_state_widgets(tab)
+            entries = []
+            for w in widgets:
+                if isinstance(w, QComboBox):
+                    entries.append(["combo", w.currentText()])
+                elif isinstance(w, QCheckBox):
+                    entries.append(["check", bool(w.isChecked())])
+                else:
+                    entries.append(["line", w.text()])
+            state[tab] = entries
+        return state
+
+    def _restore_ui_state(self):
+        saved = getattr(self, "_saved_ui_state", None) or {}
+        for tab in self._UI_STATE_TABS:
+            entries = saved.get(tab)
+            widgets = self._ui_state_widgets(tab)
+            if not isinstance(entries, list) or len(entries) != len(widgets):
+                continue                      # layout changed since last save
+            for w, ent in zip(widgets, entries):
+                try:
+                    kind, val = ent[0], ent[1]
+                    if kind == "combo" and isinstance(w, QComboBox):
+                        # Only restore values still in the menu — cascaded
+                        # combos repopulate as earlier ones are set, so
+                        # ordering (creation order) matters and stale labels
+                        # are skipped instead of forced.
+                        if val and w.findText(str(val)) >= 0:
+                            w.setCurrentText(str(val))
+                    elif kind == "check" and isinstance(w, QCheckBox):
+                        w.setChecked(bool(val))
+                    elif kind == "line" and isinstance(w, QLineEdit):
+                        if str(val).strip():  # never wipe a prefilled default
+                            w.setText(str(val))
+                except Exception:
+                    continue
+
+    def _save_ui_state(self):
+        try:
+            self._update_config(ui_state=self._capture_ui_state())
+        except Exception:
+            pass
 
     def _save_settings(self):
         key = self.settings_key_entry.text().strip()

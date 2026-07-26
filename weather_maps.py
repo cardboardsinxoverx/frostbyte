@@ -465,15 +465,18 @@ def _is_us_view(ax, extent=None):
         return False
 
 
-def _draw_us_counties(ax, alpha=0.55, linewidth=0.45, zorder=3.0, halo_lw=None,
+def _draw_us_counties(ax, alpha=0.95, linewidth=0.9, zorder=3.0, halo_lw=None,
                       extent=None, scale=None, color=None):
-    """Dotted-accent US county lines on any axes whose view is a US one.
+    """Dash-accent US county lines on any axes whose view is a US one.
 
     The suite's shared ground truth: counties are how every US warning, LSR and
     forecast-office product is written, so a chart that stops at state lines
-    makes the reader guess. Drawn dotted at low alpha so it stays a reference
-    layer, never a subject -- and UNDER the data (z3.0 sits below the outlook
-    bands / WWA polygons, above the analysis fills). See the color note below.
+    makes the reader guess. Drawn as the state lines' own two-tone treatment
+    (line over a black casing) one tier quieter: FINE DASHES where the states
+    are dotted, steel blue where the states are cyan, a weight step thinner --
+    so counties are legible over any fill yet never read as state borders.
+    Z3.0 sits below the outlook bands / WWA polygons, above the analysis fills.
+    See the color note below.
 
     Two gates keep it off the charts it would only clutter:
       * the view must intersect a US box (CONUS / AK+Aleutians / HI / PR) --
@@ -518,38 +521,52 @@ def _draw_us_counties(ax, alpha=0.55, linewidth=0.45, zorder=3.0, halo_lw=None,
         if feat is None:
             return
         # Weight follows the ZOOM, the way the city labels do: more as you zoom
-        # in, less as you zoom out. There are ~3000 counties, so a treatment
-        # that reads as a helpful mesh on a state-sized view turns the eastern
-        # US into dark texture on a CONUS-wide one -- the lines stop being a
-        # reference layer and become noise on top of the data. Only the tight
-        # views get the full weight; a CONUS view stays a whisper.
-        #   >26 deg  CONUS-wide  : whisper, no casing (the mesh is too dense
-        #                          for a casing to be anything but grime)
-        #   11-26    state/sector: light casing, mid weight
+        # in, less as you zoom out. Evan's calls (2026-07-26): counties at
+        # state-like weight on the SECTOR views -- but NONE at all on the
+        # CONUS-wide charts. There are ~3000 counties; at national scale even
+        # a promoted mesh turned the eastern US into texture, and the earlier
+        # "whisper" compromise was invisible -- so the wide tier draws nothing.
+        # The CPC AK/Aleutian insets live in the same >26 deg span band but
+        # keep their thin mesh (Evan asked for it, 2026-07-25): they announce
+        # their view via `extent`, so an explicit extent opts out of the skip.
+        #   >26 deg  CONUS-wide  : NO counties (unless extent= says otherwise)
+        #   11-26    state/sector: ~0.77 lw, cased -- near state weight
         #   <=11     tight zoom  : full weight, counties are the subject
-        # Explicit caller values (the CPC insets) still win.
+        # The defaults ARE the tight-zoom treatment; tiers scale DOWN from
+        # there multiplicatively, so explicit caller values (the CPC insets)
+        # scale with the same intent.
         if span > 26:
-            lw_z, a_z, halo_z = min(linewidth, 0.30), min(alpha, 0.34), 0.0
+            if extent is None:
+                return
+            lw_z, a_z = linewidth * 0.62, alpha * 0.82
         elif span > 11:
-            lw_z, a_z, halo_z = linewidth * 0.85, alpha * 0.85, None
+            lw_z, a_z = linewidth * 0.85, alpha * 0.92
         else:
-            lw_z, a_z, halo_z = linewidth, alpha, None
-        if halo_lw is not None:
-            halo_z = halo_lw
+            lw_z, a_z = linewidth, alpha
         # halo None -> the line plus ~0.5 px of casing on each side. Scaling the
         # MARGIN rather than fixing a width keeps the small-panel callers honest:
-        # the CPC insets draw at lw 0.28, where a fixed 1.5 casing would read as
+        # the CPC insets draw thin, where a fixed 1.5 casing would read as
         # black county lines with a steel core.
         #
         # The casing matters because #8FA9BC sits at mid luminance: against a
         # mid-tone data fill the bare line measures 1.0-1.5:1 (invisible), and
         # raising alpha barely moves it (1.04 on the 110 F tan even at 0.70).
-        _halo = (lw_z + 1.05) if halo_z is None else halo_z
-        if GEO_HALO and _halo:
-            ax.add_feature(_county_feature(scale), facecolor='none', linestyle=':',
-                           edgecolor=GEO_HALO, linewidth=_halo,
+        _halo = (lw_z + 0.95) if halo_lw is None else halo_lw
+        # Fine dashes, not the states' dots: dashes keep ~60% of their ink
+        # (dots keep ~half), so the same width reads a touch stronger AND the
+        # texture difference keeps a county line from ever being mistaken for
+        # a state line where they run parallel.
+        _dash = (0, (2.4, 1.6))
+        # Counties keep their casing even on the black-geography analysis
+        # charts (draw_geo_black clears GEO_HALO): there the casing is the
+        # ONLY thing separating a steel county line from the black state
+        # lines, and the un-cased line was the invisible layer Evan flagged.
+        _halo_color = GEO_HALO or 'black'
+        if _halo:
+            ax.add_feature(_county_feature(scale), facecolor='none', linestyle=_dash,
+                           edgecolor=_halo_color, linewidth=_halo,
                            alpha=min(1.0, a_z * 0.9), zorder=zorder - 0.05)
-        ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=':',
+        ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=_dash,
                        linewidth=lw_z, alpha=a_z, zorder=zorder)
     except Exception as _ce:
         logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
@@ -10296,8 +10313,11 @@ def _inset_geo(axi, scale='50m', counties_ll=None):
         # Forced to the coarse set: at panel size the span-derived tier would
         # hand the little HI box the full '500k' shapefile for lines that are
         # island-coincident anyway.
-        _draw_us_counties(axi, alpha=0.45, linewidth=0.28, extent=counties_ll,
-                          scale='20m')
+        # alpha/lw sized so the >26-deg tier's 0.82/0.62 scaling lands on the
+        # inset's long-standing look (~0.34 alpha, 0.28 lw); halo_lw=0 keeps
+        # the panel-sized mesh un-cased now that the main charts always case.
+        _draw_us_counties(axi, alpha=0.42, linewidth=0.45, extent=counties_ll,
+                          scale='20m', halo_lw=0.0)
 
 
 def _add_cpc_insets(fig, ax, by_key, cat_table, drawn_main):
