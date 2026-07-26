@@ -64,6 +64,18 @@ STEER_WEIGHTS = {                                       # sums to 1.0 each
     'deep':   (0.20, 0.21, 0.24, 0.15, 0.10, 0.10),     # vmax >  90 kt : deep layer
 }
 ANNULUS_NM = (180.0, 420.0)    # steering annulus 3-7 deg -- outside the core, inside the env
+# Per-class annulus override {cls: (r_in, r_out)} (ADOPTED 2026-07-26): a strong RESOLVED
+# storm's own outer circulation contaminates the fixed ring (rotational flow aliases into
+# the steering mean), and the contamination scales with the vortex -- so mid/deep sample a
+# TIGHTER ring while weak keeps the stock one. Verified on the WP11 Noul hindcast
+# (fbyt_replay.py ZAC1, cross-validated on EP06 + AL02, 27 common forecasts): pooled 48-h
+# track error -15%, 48-h intensity -18%, 72-h intensity -40%; the only give-back was +16%
+# on AL02 -- the storm the 2026-07-24 round tuned ON (XOLD showed that round bought -40%
+# in-sample vs -6%/-0% out-of-sample, so AL02's control score was partly artifact).
+# NOT adopted: beta-bearing rotation (ZD28/ZX1) -- huge on WP11 alone (-37%) but the
+# cross-track bias SIGN flips per storm, and stacked on ZAC1 it degraded 72-h track +27%.
+# Set to None for the pre-2026-07-26 fixed-annulus behavior.
+ANNULUS_NM_BY_CLASS = {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)}
 ANNULUS_AZ, ANNULUS_R = 24, 4  # sampling: 24 azimuths x 4 radii
 
 # --- beta drift ---
@@ -405,12 +417,13 @@ class Environment:
 def _steering_kt(env, t_h, la, lo, vmax_kt):
     cls_ = 'weak' if vmax_kt < 50 else ('mid' if vmax_kt <= 90 else 'deep')
     w = STEER_WEIGHTS[cls_]
+    ann = (ANNULUS_NM_BY_CLASS or {}).get(cls_, ANNULUS_NM)
     us = vs = 0.0
     for wi, lev in zip(w, STEER_LEVELS):
         if wi <= 0:
             continue
-        us += wi * env.annulus_mean(env.u[lev], t_h, la, lo, *ANNULUS_NM)
-        vs += wi * env.annulus_mean(env.v[lev], t_h, la, lo, *ANNULUS_NM)
+        us += wi * env.annulus_mean(env.u[lev], t_h, la, lo, *ann)
+        vs += wi * env.annulus_mean(env.v[lev], t_h, la, lo, *ann)
     return us * 1.94384, vs * 1.94384          # m/s -> kt
 
 

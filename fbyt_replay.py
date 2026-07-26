@@ -60,6 +60,7 @@ VARIANTS = {
     # Pre-2026-07-24 physics (what shipped before the Bertha hindcast tuning) -- keep as
     # the regression baseline so future experiments can still A/B against the old model.
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
+             'ANNULUS_NM_BY_CLASS': None,   # pre-2026-07-26 fixed annulus
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
              'STEER_WEIGHTS': {
                  'weak': (0.36, 0.30, 0.24, 0.10, 0.00, 0.00),
@@ -107,6 +108,76 @@ VARIANTS = {
                 'weak': (0.30, 0.27, 0.25, 0.13, 0.05, 0.00),
                 'mid':  (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),
                 'deep': (0.20, 0.21, 0.24, 0.15, 0.10, 0.10)}},
+
+    # ================= WP11 2026 (Guangdong landfall) experiment block =============
+    # WP11 verified RIGHT of track on 10/10 cycles: xt +110.9 nm @24 h, +188.2 @48 h.
+    # Unlike AL02 Bertha this was a MATURE storm (60-85 kt = 'mid' class, beta factor
+    # saturated at 1.0), so the V-scaled beta fix could not touch it. Beta at 4.3 kt
+    # toward 315 projects only cos(315-30) = 0.26 onto the cross-track axis of a
+    # 300-deg-moving storm -> ~27 nm @24 h, ~53 @48 h, i.e. only ~25% of the observed
+    # error. The other ~75% must be the steering flow itself. ZB00 measures that split
+    # directly; the rest bracket depth/annulus in BOTH directions so truth picks.
+    'ZB00': {'BETA_DRIFT_KT': 0.0},                        # diagnostic: pure steering
+    'ZB25': {'BETA_DRIFT_KT': 2.5},                        # weaker drift, same bearing
+    'ZD28': {'BETA_DRIFT_DIR': 285.0},                     # bearing W of the track heading
+    # --- steering column depth, bracketed both ways (all rows sum to 1.0) ---
+    'ZSLO': {'STEER_WEIGHTS': {                            # shallower: weight to 850/700
+        'weak': (0.40, 0.32, 0.22, 0.06, 0.00, 0.00),
+        'mid':  (0.36, 0.30, 0.22, 0.09, 0.03, 0.00),
+        'deep': (0.28, 0.26, 0.24, 0.12, 0.06, 0.04)}},
+    'ZSHI': {'STEER_WEIGHTS': {                            # deeper: weight aloft
+        'weak': (0.24, 0.23, 0.25, 0.16, 0.08, 0.04),
+        'mid':  (0.20, 0.21, 0.24, 0.17, 0.10, 0.08),
+        'deep': (0.16, 0.18, 0.23, 0.17, 0.13, 0.13)}},
+    # --- steering annulus radius, bracketed both ways ---
+    'ZATT': {'ANNULUS_NM': (120.0, 330.0)},                # tighter, more core-proximal
+    'ZAWW': {'ANNULUS_NM': (240.0, 520.0)},                # wider, more environmental
+
+    # --- round 2: bracket the two winners + combine -------------------------------
+    # Round 1 on WP11 (12 cycles): ZD28 -37.3% and ZATT -34.5% at 48 h; ZB00 (beta OFF)
+    # only -2.0% with xt UNCHANGED (+239 vs +233) -- so the drift MAGNITUDE was never the
+    # problem, its BEARING was. 315 deg puts cos(315-30)=0.26 of the drift on the
+    # cross-track axis but 315 is also what supplies forward speed: killing beta made the
+    # track 80 nm too SLOW (at48 -79.5). Rotating toward 285 keeps the westward push
+    # (sin285 = -0.97) while halving the poleward one. ZSLO (shallower) was WORSE (+4.7%),
+    # so the column depth is NOT the error -- hypothesis rejected.
+    'ZD30': {'BETA_DRIFT_DIR': 300.0},
+    'ZD95': {'BETA_DRIFT_DIR': 295.0},
+    'ZA15': {'ANNULUS_NM': (150.0, 380.0)},                # intermediate annulus
+    'ZC1':  {'BETA_DRIFT_DIR': 285.0, 'ANNULUS_NM': (120.0, 330.0)},
+    'ZC2':  {'BETA_DRIFT_DIR': 295.0, 'ANNULUS_NM': (150.0, 380.0)},
+    'ZC3':  {'BETA_DRIFT_DIR': 300.0, 'ANNULUS_NM': (150.0, 380.0)},
+
+    # --- round 3: cross-validated bearing scan ------------------------------------
+    # Round 2 cross-validation REJECTED ZC1: it was -68% on WP11 and -36% on EP06 but
+    # +197% on AL02, because the control's cross-track bias SIGN differs per storm
+    # (WP11 +233, EP06 +129, AL02 -29 nm at 48 h). A single global constant cannot fix a
+    # sign-flipping bias, so ZC1 was a bias-cancelling hack, not a physics fix.
+    # BUT: AL02 was the IN-SAMPLE storm for the 2026-07-24 round, while WP11 and EP06 are
+    # both out-of-sample and both right-biased -- evidence the true global bias is mildly
+    # rightward and AL02's left bias is the in-sample artifact. Scan for the bearing that
+    # minimizes POOLED error over all three storms rather than winning any single one.
+    'ZD05': {'BETA_DRIFT_DIR': 305.0},
+    'ZD10': {'BETA_DRIFT_DIR': 310.0},
+
+    # --- round 4: class-conditional annulus --------------------------------------
+    # Round 3 verdict: bearing rotation pools to only ~-7% because AL02 pays back what
+    # WP11/EP06 gain. But ZATT's per-storm pattern lines up with FORECAST-WINDOW storm
+    # strength, not basin: it helped the storms that were strong while integrating
+    # (WP11 spins up to 60-85 kt by tau 24, EP06 rides 70-80 kt) and hurt the one that
+    # stayed weak (AL02, 20-50 kt). That is annulus contamination by the storm's own
+    # resolved outer circulation -- which scales with the vortex. So condition the
+    # annulus on the SAME intensity class the steering weights already use: weak keeps
+    # the stock (180,420) ring (AL02 untouched), mid/deep sample tighter/differently.
+    'ZAC1': {'ANNULUS_NM_BY_CLASS': {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)}},
+    'ZAC2': {'ANNULUS_NM_BY_CLASS': {'mid': (150.0, 380.0), 'deep': (120.0, 330.0)}},
+    # ZAC1 pooled (n-wt, 27 fc): trk48 -15%, int48 -18%, trk24 flat; only cost is AL02
+    # +15.7% at 48 h -- and XOLD showed AL02's control is in-sample-inflated (the 07-24
+    # tuning bought -40% on AL02 but just -6% WP11 / -0% EP06 out-of-sample). Stack test:
+    'ZX1': {'ANNULUS_NM_BY_CLASS': {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)},
+            'BETA_DRIFT_DIR': 300.0},
+    'ZX2': {'ANNULUS_NM_BY_CLASS': {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)},
+            'BETA_DRIFT_DIR': 305.0},
 }
 
 
