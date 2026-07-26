@@ -4992,24 +4992,29 @@ class WeatherLauncherApp(QMainWindow):
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
-        # Row 1: region / product / Generate
+        # Row 1: continent → sublocation cascade / product / Generate
         r1 = _hrow(v)
         r1.addWidget(_bold("Region"))
-        mrms_regions = ["conus", "chase", "nw", "sw", "gb", "nplains", "cplains",
-                        "splains", "mw", "gl", "ne", "ec", "se",
-                        "alaska", "hawaii", "pr", "guam"]
-        self.radar_region = _combo(mrms_regions, "conus", width=120)
-        # Worldwide composite regions (keys MUST match radar_world.WORLD_REGIONS;
-        # kept behind a separator so the US/MRMS block stays visually distinct).
-        self.radar_region.insertSeparator(self.radar_region.count())
-        self.radar_region.addItems(list(self.WORLD_RADAR_REGIONS))
-        self.radar_region.currentTextChanged.connect(self._on_radar_region_changed)
+        self.radar_continent = _combo(
+            [name for name, _ in self.RADAR_CONTINENTS], "CONUS", width=104)
+        self.radar_continent.setToolTip(
+            "Pick the part of the world first, then the view in the next box. "
+            "CONUS + N. America's AK/HI/PR/Guam render NOAA MRMS; everywhere "
+            "else renders the RainViewer worldwide composite.")
+        self.radar_continent.currentTextChanged.connect(
+            self._on_radar_continent_changed)
+        r1.addWidget(self.radar_continent)
+        self.radar_region = _combo(width=168)
+        self.radar_region.currentIndexChanged.connect(
+            self._on_radar_region_changed)
         self.radar_region.setToolTip(
-            "US regions render NOAA MRMS; the regions below the divider render "
-            "the RainViewer worldwide composite (1000+ radars, 150+ countries — "
-            "reflectivity only, ~10-min cadence). For smaller US views, click "
-            "🗺 Map and use the ‘Sub-sectors’ dropdown to split a sector into a "
-            "2×2 / 3×3 / 4×4 grid — or SHIFT-drag your own box.")
+            "MRMS regions (CONUS sectors + AK/HI/PR/Guam) render NOAA MRMS; "
+            "everything else renders the RainViewer worldwide composite "
+            "(1000+ radars, 150+ countries — reflectivity only, ~10-min "
+            "cadence). For smaller US views, click 🗺 Map and use the "
+            "‘Sub-sectors’ dropdown to split a sector into a 2×2 / 3×3 / 4×4 "
+            "grid — or SHIFT-drag your own box.")
+        self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         rmap_b = _btn("🗺 Map", self.on_radar_map_pick, width=66, kind="outline")
         rmap_b.setToolTip("Pick the MRMS region on a map — CONUS sectors plus "
@@ -5056,12 +5061,112 @@ class WeatherLauncherApp(QMainWindow):
         "sea", "india", "mideast",
         "australia", "seaus", "nz", "canada", "mexico", "samerica", "safrica")
 
-    def _on_radar_region_changed(self, text):
+    # Continent → sublocation catalog for the two-stage radar picker. Each
+    # entry is (key, display label); keys are radar_mrms.REGIONS /
+    # radar_world.WORLD_REGIONS names, so routing (MRMS vs RainViewer) stays
+    # purely key-based via WORLD_RADAR_REGIONS above. CONUS gets its own
+    # top-level slot; AK/HI/PR ride with N. America, Guam with Oceania.
+    RADAR_CONTINENTS = (
+        ("CONUS", (
+            ("conus",   "CONUS (full US)"),
+            ("chase",   "Chase Alley (C Plains)"),
+            ("nw",      "Northwest"),
+            ("sw",      "Southwest"),
+            ("gb",      "Great Basin"),
+            ("nplains", "Northern Plains"),
+            ("cplains", "Central Plains"),
+            ("splains", "Southern Plains"),
+            ("mw",      "Midwest"),
+            ("gl",      "Great Lakes"),
+            ("ne",      "Northeast"),
+            ("ec",      "East Coast"),
+            ("se",      "Southeast"))),
+        ("N. America", (
+            ("alaska",  "Alaska"),
+            ("hawaii",  "Hawaii"),
+            ("pr",      "Puerto Rico + USVI"),
+            ("canada",  "Canada"),
+            ("mexico",  "Mexico"))),
+        ("S. America", (
+            ("samerica", "South America"),)),
+        ("Europe", (
+            ("europe",   "Europe (full)"),
+            ("uk",       "UK & Ireland"),
+            ("centeuro", "Central Europe"),
+            ("iberia",   "Iberia"),
+            ("italy",    "Italy"),
+            ("balkans",  "Balkans & Greece"),
+            ("nordics",  "Nordics & Baltics"))),
+        ("Africa", (
+            ("safrica",  "Southern Africa"),)),
+        ("Asia", (
+            ("china",    "China (full)"),
+            ("nechina",  "Northeast China"),
+            ("nchina",   "North China"),
+            ("echina",   "East China"),
+            ("schina",   "South China"),
+            ("swchina",  "Southwest China"),
+            ("japan",    "Japan"),
+            ("korea",    "Korean Peninsula"),
+            ("taiwan",   "Taiwan"),
+            ("sea",      "SE Asia"),
+            ("india",    "India"),
+            ("mideast",  "Middle East"))),
+        ("Oceania", (
+            ("australia", "Australia"),
+            ("seaus",     "SE Australia"),
+            ("nz",        "New Zealand"),
+            ("guam",      "Guam + Marianas"))),
+        ("World", (
+            ("world", "Global Composite"),)),
+    )
+
+    def _populate_radar_regions(self, continent):
+        """Fill the sublocation combo for `continent`. Display labels are
+        friendly names; the real region key rides in itemData. The map-picked
+        custom box re-appears under CONUS whenever one has been drawn."""
+        entries = dict(self.RADAR_CONTINENTS).get(
+            continent, self.RADAR_CONTINENTS[0][1])
+        self.radar_region.blockSignals(True)
+        self.radar_region.clear()
+        for key, label in entries:
+            self.radar_region.addItem(label, key)
+        if continent == "CONUS" and getattr(self, "_radar_custom", None):
+            self.radar_region.addItem(self._RADAR_CUSTOM_ITEM,
+                                      self._RADAR_CUSTOM_ITEM)
+        self.radar_region.setCurrentIndex(0)
+        self.radar_region.blockSignals(False)
+        self._on_radar_region_changed()
+
+    def _radar_region_key(self):
+        """The selected region's real key (itemData; text as a fallback)."""
+        return self.radar_region.currentData() or self.radar_region.currentText()
+
+    def _set_radar_region(self, key):
+        """Select `key` in the cascade: flip the continent combo to the group
+        holding it (repopulating the sublocation combo), then pick it."""
+        for continent, entries in self.RADAR_CONTINENTS:
+            if any(k == key for k, _ in entries):
+                if self.radar_continent.currentText() != continent:
+                    self.radar_continent.setCurrentText(continent)
+                else:
+                    self._populate_radar_regions(continent)
+                idx = self.radar_region.findData(key)
+                if idx >= 0:
+                    self.radar_region.setCurrentIndex(idx)
+                return
+
+    def _on_radar_continent_changed(self, continent):
+        self._populate_radar_regions(continent)
+
+    def _on_radar_region_changed(self, *_):
         """Gate the MRMS-only controls when a worldwide-composite region is
         selected: RainViewer has no QPE product and NWS warnings are US-only.
         The note swaps to the composite's cadence/limits so Frames=12 makes
         sense (RainViewer keeps 13 past frames ≈ 2 h)."""
-        world = text in self.WORLD_RADAR_REGIONS
+        if not getattr(self, "radar_note", None):
+            return   # card still under construction (initial populate)
+        world = self._radar_region_key() in self.WORLD_RADAR_REGIONS
         self.radar_product.setEnabled(not world)
         if getattr(self, "radar_wwa", None):
             self.radar_wwa.setEnabled(not world)
@@ -5096,13 +5201,19 @@ class WeatherLauncherApp(QMainWindow):
             return
         if dlg.picked_extent:
             self._radar_custom = (dlg.picked_extent, dlg.picked_label)
-            if self.radar_region.findText(self._RADAR_CUSTOM_ITEM) < 0:
-                self.radar_region.addItem(self._RADAR_CUSTOM_ITEM)
-            self.radar_region.setCurrentText(self._RADAR_CUSTOM_ITEM)
+            # Custom boxes live under the CONUS group; repopulating it appends
+            # the custom entry now that _radar_custom exists.
+            if self.radar_continent.currentText() != "CONUS":
+                self.radar_continent.setCurrentText("CONUS")
+            else:
+                self._populate_radar_regions("CONUS")
+            idx = self.radar_region.findData(self._RADAR_CUSTOM_ITEM)
+            if idx >= 0:
+                self.radar_region.setCurrentIndex(idx)
             self.radar_region.setToolTip(
                 f"{dlg.picked_label}: {dlg.picked_extent}")
         else:
-            self.radar_region.setCurrentText(dlg.picked_key)
+            self._set_radar_region(dlg.picked_key)
         if dlg.generate_now:
             self.on_run_radar()
 
@@ -8399,7 +8510,7 @@ class WeatherLauncherApp(QMainWindow):
     _RADAR_CUSTOM_ITEM = "custom (map)"
 
     def on_run_radar(self):
-        region = self.radar_region.currentText()
+        region = self._radar_region_key()
         extent = label = None
         if region == self._RADAR_CUSTOM_ITEM:
             if not getattr(self, "_radar_custom", None):
