@@ -517,22 +517,40 @@ def _draw_us_counties(ax, alpha=0.55, linewidth=0.45, zorder=3.0, halo_lw=None,
         feat = _county_feature(scale)
         if feat is None:
             return
-        # Black casing first, same trick the coast/borders use: #8FA9BC sits at
-        # mid luminance, so against a mid-tone data fill the bare line measures
-        # 1.0-1.5:1 -- invisible -- and raising alpha barely moves it (1.04 on
-        # the 110 F tan even at 0.70). The casing is what makes it read, and it
-        # keeps counties a quiet reference tier instead of forcing a loud color.
-        # halo_lw=None -> the line plus ~0.5 px of casing on each side. Scaling
-        # the MARGIN rather than fixing a width is what keeps the small-panel
-        # callers honest: the CPC insets draw at lw 0.28, where a fixed 1.5
-        # casing would read as black county lines with a steel core.
-        _halo = (linewidth + 1.05) if halo_lw is None else halo_lw
+        # Weight follows the ZOOM, the way the city labels do: more as you zoom
+        # in, less as you zoom out. There are ~3000 counties, so a treatment
+        # that reads as a helpful mesh on a state-sized view turns the eastern
+        # US into dark texture on a CONUS-wide one -- the lines stop being a
+        # reference layer and become noise on top of the data. Only the tight
+        # views get the full weight; a CONUS view stays a whisper.
+        #   >26 deg  CONUS-wide  : whisper, no casing (the mesh is too dense
+        #                          for a casing to be anything but grime)
+        #   11-26    state/sector: light casing, mid weight
+        #   <=11     tight zoom  : full weight, counties are the subject
+        # Explicit caller values (the CPC insets) still win.
+        if span > 26:
+            lw_z, a_z, halo_z = min(linewidth, 0.30), min(alpha, 0.34), 0.0
+        elif span > 11:
+            lw_z, a_z, halo_z = linewidth * 0.85, alpha * 0.85, None
+        else:
+            lw_z, a_z, halo_z = linewidth, alpha, None
+        if halo_lw is not None:
+            halo_z = halo_lw
+        # halo None -> the line plus ~0.5 px of casing on each side. Scaling the
+        # MARGIN rather than fixing a width keeps the small-panel callers honest:
+        # the CPC insets draw at lw 0.28, where a fixed 1.5 casing would read as
+        # black county lines with a steel core.
+        #
+        # The casing matters because #8FA9BC sits at mid luminance: against a
+        # mid-tone data fill the bare line measures 1.0-1.5:1 (invisible), and
+        # raising alpha barely moves it (1.04 on the 110 F tan even at 0.70).
+        _halo = (lw_z + 1.05) if halo_z is None else halo_z
         if GEO_HALO and _halo:
             ax.add_feature(_county_feature(scale), facecolor='none', linestyle=':',
                            edgecolor=GEO_HALO, linewidth=_halo,
-                           alpha=min(1.0, alpha * 0.9), zorder=zorder - 0.05)
+                           alpha=min(1.0, a_z * 0.9), zorder=zorder - 0.05)
         ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=':',
-                       linewidth=linewidth, alpha=alpha, zorder=zorder)
+                       linewidth=lw_z, alpha=a_z, zorder=zorder)
     except Exception as _ce:
         logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
 
