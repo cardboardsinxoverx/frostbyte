@@ -91,6 +91,53 @@ except Exception as _we:                                   # pragma: no cover
 # Dark map bed the radar echoes glow over (masked cells show this, not white).
 MAP_BG = '#0b1016'
 
+# --- ETOPO terrain under the echoes (fb_topo, same DEM/cache as the map
+#     engine). Placement differs from weather_maps on purpose: there the
+#     hillshade rides ABOVE the contourf fill (1.75) so terrain texture shows
+#     through the data; here it sits BELOW the echo mesh (1.5) so dBZ colors
+#     stay exactly what the colorbar says — terrain is context, echoes are the
+#     product. The bed is near-black, which would swallow the shadow half of
+#     the signed-alpha shade, so land gets a faint tint lift first (also a
+#     subtle land/sea split the flat bed never had) and the shade runs a bit
+#     stronger than the suite's 0.65. Gated per-call on FB_NO_TOPO so --no-topo
+#     set in main() propagates to the spawn-pool workers via the env. ---
+LAND_TINT = '#141b23'
+
+
+def _topo_off():
+    return os.environ.get('FB_NO_TOPO', '') in ('1', 'true', 'yes')
+
+
+def draw_radar_terrain(ax):
+    """Faint land tint + ETOPO hillshade under the radar echoes. Shared by
+    radar_mrms and radar_world (which imports this module as `rm`). Any
+    failure logs and skips — never breaks a frame."""
+    if _topo_off():
+        return
+    try:
+        import cartopy.feature as cfeature
+        ax.add_feature(cfeature.LAND.with_scale('50m'), facecolor=LAND_TINT,
+                       edgecolor='none', zorder=0.5)
+        import fb_topo
+        # zorder 1.35: above the land tint (0.5) and radar_world's coverage
+        # fog (1.2), below the echo mesh / winterized paint (1.5).
+        fb_topo.draw_terrain_shading(ax, strength=0.8, zorder=1.35)
+    except Exception as _te:                                 # noqa: BLE001
+        log.warning("terrain shading skipped: %s", _te)
+
+
+def warm_terrain_cache(extent):
+    """Parent-side DEM prefetch before an animation pool spawns, so N workers
+    hit the forever-cached .npz instead of racing NCEI for the same extent
+    (concurrent writers could tear the cache file)."""
+    if _topo_off():
+        return
+    try:
+        import fb_topo
+        fb_topo.get_dem(extent)
+    except Exception:                                        # noqa: BLE001
+        pass                     # workers will log their own skip
+
 NCEP_BASE = "https://mrms.ncep.noaa.gov/data/2D"
 DEFAULT_PRODUCT = "MergedReflectivityQCComposite"
 
@@ -725,6 +772,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                       projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     ax.set_facecolor(MAP_BG)
+    draw_radar_terrain(ax)
 
     # Winterize (precip-type recolor) when requested and HRRR ptype covers this
     # CONUS view. OCONUS domains (Alaska/Hawaii/PR/Guam) have no HRRR, so they
@@ -978,6 +1026,9 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
     n_frames = max(2, int(n_frames))
     fps = max(1, int(fps))
 
+    # DEM into the shared cache BEFORE the pool spawns (see warm_terrain_cache).
+    warm_terrain_cache(_extent)
+
     # One WWA fetch for the whole loop (not per frame).
     wwa_alerts = None
     if wwa and _HAVE_WWA:
@@ -1174,7 +1225,15 @@ def main(argv=None):
                               "(default: on)")
     cty_grp.add_argument('--no-counties', dest='counties', action='store_false',
                          help="Disable the county boundary overlay")
+    p.add_argument('--no-topo', action='store_true',
+                   help="Disable the ETOPO terrain shading under the echoes "
+                        "(default: on; FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
+
+    if args.no_topo:
+        # Env, not a module flag: spawn-pool workers re-import this module and
+        # inherit the environment, so the gate reaches every frame.
+        os.environ['FB_NO_TOPO'] = '1'
 
     if args.extent is not None:
         # Register the box as a runtime region: everything downstream

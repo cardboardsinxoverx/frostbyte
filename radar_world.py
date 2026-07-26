@@ -422,6 +422,10 @@ def render_from_grid(lon_c, lat_c, dbz, region, out_path, valid,
                       projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     ax.set_facecolor(rm.MAP_BG)
+    # ETOPO terrain + land tint under the echoes (shared with radar_mrms;
+    # sits at 1.35, above the coverage fog below so relief still reads in
+    # radar-void zones). FB_NO_TOPO / --no-topo disables.
+    rm.draw_radar_terrain(ax)
 
     # Faint steel FOG over the zones no ground radar sees: "clear skies" stays
     # dark bed, "no radar for 2000 km" reads as fog. Echoes inside fog zones are
@@ -522,6 +526,8 @@ def animate(region, out_dir, n_frames=12, fps=5, make_mp4=True,
     n_frames = max(2, min(int(n_frames), RV_FRAME_COUNT))
     fps = max(1, int(fps))
     _sweep_tile_cache()
+    # DEM into the shared cache BEFORE the pool spawns (see rm.warm_terrain_cache).
+    rm.warm_terrain_cache(extent)
 
     run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     base_tag = f"{region}_{run_stamp}"
@@ -681,7 +687,14 @@ def main(argv=None):
                    help="Disable the city/roads reference overlay")
     p.add_argument('--no-coverage', dest='coverage', action='store_false', default=True,
                    help="Disable the faint radar-coverage tint")
+    p.add_argument('--no-topo', action='store_true',
+                   help="Disable the ETOPO terrain shading under the echoes "
+                        "(default: on; FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
+
+    if args.no_topo:
+        # Env, not a module flag, so the spawn-pool render workers inherit it.
+        os.environ['FB_NO_TOPO'] = '1'
 
     if args.extent is not None:
         lon0, lon1 = sorted(args.extent[:2])
