@@ -3748,17 +3748,27 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         # generous on purpose: broad planetary ridges turn gently
                         # (radius > 1500 km) yet carry the deepest axes on the map;
                         # the flank-depth gate below does the significance filtering.
-                        longwave_km=1500.0,          # regional high-pass scale: the
-                        # product is SHORTWAVE troughs/ridges, so on a bounded
-                        # (non-wrapping) domain the longwave background (structure
-                        # broader than ~this) is removed before curvature detection
-                        # — otherwise one axis traces the whole continental trough
-                        # end to end. None/0 disables it (raw synoptic axes).
+                        longwave_km=1500.0,          # detrend switch: truthy =
+                        # bounded (non-wrapping) domains detect on the zonal-mean
+                        # EDDY z' = z − rowmean_lat(z), the same field the
+                        # wrapped/polar path uses. (Historically this was the
+                        # scale of a Gaussian high-pass — that kernel is one-sided
+                        # at the data boundary, and the poleward height drop
+                        # biased the residual into phantom rim axes that
+                        # out-scored every real wave; a per-latitude mean has no
+                        # kernel and no edge bias, so the magnitude is now
+                        # unused.) None/0 disables it (raw synoptic axes).
                         trace_step_km=25.0,
                         min_len_km=500.0,
                         min_area_km2=150000.0,
                         max_axes=6,
                         min_seed_lat=None,
+                        seed_lat_only=False,         # True = min_seed_lat gates
+                        # SEEDS only (spine + closed-centre): junk subtropical
+                        # shear axes never start, but a legitimately-seeded
+                        # trough may still dig/anchor equatorward of the floor.
+                        # False keeps the tropical adapters' belt contract: no
+                        # DRAWN pixel below the floor (TWD overlay owns it).
                         min_depth_m=None, debug_rejects=False,
                         tc_suppress=False,
                         tc_vort_thresh=8.0,          # x1e-5 s^-1, compute_vorticity units
@@ -3784,6 +3794,10 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
 
     Method (Schemm/Rüdisühli/Sprenger 2020-style, numpy/scipy only):
       1. Smooth z at ~smooth_km — the synoptic field the drawn contours show.
+         Detection then runs on the zonal-mean EDDY z' = z − rowmean_lat(z)
+         (wrapped domains subtract it at the source grid, bounded domains per
+         plane node from the source-row profile — see longwave_km above);
+         the FULL smoothed field is kept alongside for the depth gate.
       2. Signed isoline curvature κ = (zxx·zy² − 2·zx·zy·zxy + zyy·zx²)/|∇z|³
          on the plane. κ > 0 on height VALLEYS (troughs), κ < 0 on crests
          (ridges) — hemisphere-independent (zy enters squared).
@@ -3798,9 +3812,18 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
          ridge. Terminate where |κ| falls below kappa0/2, |∇z| dies, the data
          ends, or a matching closed centre is reached.
       6. Gate by physical significance: arc length ≥ min_len_km AND cross-axis
-         flank amplitude (weaker flank, sampled ±300/±500 earth-km
-         perpendicular) ≥ 40% of the plotted contour interval.
+         flank amplitude ≥ 40% of the plotted contour interval. Flanks are
+         sampled ±300/±500 (bounded domains also ±800) earth-km perpendicular
+         on the FULL smoothed field — the gate judges what the viewer's
+         contours show; the eddy residual keeps only a dozen metres of a
+         broad ridge's amplitude and once depth-gated away every ridge on
+         the CONUS map.
       7. Dedup overlapping same-kind axes (keep the deeper), cap at max_axes.
+         Bounded domains soften this two ways a hand analyst would: a kept
+         axis mostly contained in a much longer candidate adopts the longer
+         geometry, and same-kind axes that merely TOUCH (two arms meeting at
+         a shared parent low) both survive when the candidate's bulk runs
+         >400 km from the kept axis.
 
     tc_suppress (for the TC-basin adapters): a closed low whose smoothed
     relative vorticity — via the module-global compute_vorticity, so the
@@ -3813,7 +3836,10 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
     but do not steer placement: axes land on the height trough the viewer
     sees. `level` (Pa) sets the plotted contour interval (60 m at 500 hPa,
     40 m at 700 hPa) used by the closure and depth gates. min_seed_lat floors
-    seed |latitude| (monsoon-trough country on regional adapters). Lat rows
+    seed |latitude| (monsoon-trough country on regional adapters); with
+    seed_lat_only=True it stops only the SEEDING (the native CONUS chart
+    floors junk subtropical shear axes at 28N without clipping real southward
+    digs — see the generate_upper_air_map call site). Lat rows
     and lon columns may arrive in either order (sorted internally); NaN holes
     in hgt (e.g. rh700's high-terrain mask) read as missing data the axes
     stop at. Returns (trough_count, ridge_count)."""
@@ -4024,27 +4050,39 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
         ww = gaussian_filter(w_val, sigma=sig)
         with np.errstate(invalid='ignore', divide='ignore'):
             z_s = np.where(ww > 0.02, zw / np.maximum(ww, 1e-9), np.nan)
-        # HIGH-PASS the detection field on bounded (non-wrapping) domains:
-        # subtract the LONGWAVE background (z heavily smoothed at ~longwave_km)
-        # so only SHORTWAVE perturbations carry curvature. Without it the trace
-        # follows a continental longwave trough from Canada to the Gulf as ONE
-        # axis — but the product is shortwave troughs/ridges: the mobile kinks
-        # embedded in the longwave flow, exactly what the residual field keeps.
-        # Wrapped/polar domains already detect on the zonal-mean eddy (their own
-        # longwave removal) and stay long-wave-rich by design, so skip them.
-        # NaN-aware (same G(z·w)/G(w) trick) so the plane's empty corners and
-        # terrain holes don't bleed a phantom background into the residual.
+        # Bounded (non-wrapping) domains detect on the ZONAL-MEAN EDDY, the
+        # same field the wrapped/polar path uses: z' = z − rowmean_lat(z).
+        # This replaces the old ~longwave_km Gaussian high-pass, which was
+        # structurally biased at the data boundary — the one-sided kernel
+        # there averages interior points only, and since 500-hPa heights drop
+        # poleward on every chart, the residual grew a phantom trough valley
+        # along the poleward rim and a phantom ridge crest along the
+        # equatorward rim whose κ spines out-scored every real wave (the
+        # v2.0 engine drew those rim fakes and depth-gated away the real
+        # axes). A per-latitude mean has no kernel and no edge: it is exactly
+        # as trustworthy at the rim as in the interior, it cannot manufacture
+        # curvature (each row loses a constant), and it splits same-latitude
+        # ridge/trough pairs into crest/valley eddies a hand analyst would
+        # mark. The row-mean profile comes from the SOURCE grid (true
+        # latitude rows — plane rows bow across latitudes on a wide domain),
+        # is lightly smoothed in lat so its own noise can't inject κ, and is
+        # subtracted at each plane node by latitude. z_disp keeps the full
+        # smoothed field for the display-derived flank-depth gate.
+        z_disp = z_s          # full smoothed field — what the drawn contours show
         detrended = wraps
-        if not wraps and longwave_km:
-            slong = min(longwave_km * mmed / dstep, pny / 2.2, pnx / 2.2)
-            if slong > sig * 1.5:                # background must be broader
-                fin = np.isfinite(z_s)           #   than the synoptic smooth
-                fw = fin.astype(float)
-                bgw = gaussian_filter(np.where(fin, z_s, 0.0), sigma=slong)
-                bww = gaussian_filter(fw, sigma=slong)
-                with np.errstate(invalid='ignore', divide='ignore'):
-                    bg = np.where(bww > 0.02, bgw / np.maximum(bww, 1e-9), 0.0)
-                z_s = np.where(fin, z_s - bg, np.nan)
+        if not wraps and longwave_km:   # falsy longwave_km = raw synoptic axes
+            zfin_b = np.isfinite(z_src)
+            cnt_b = zfin_b.sum(axis=1)
+            zsum_b = np.where(zfin_b, z_src, 0.0).sum(axis=1)
+            prof = np.where(cnt_b > 0, zsum_b / np.maximum(cnt_b, 1), np.nan)
+            okp = np.isfinite(prof)
+            if okp.sum() >= 8:
+                prof_s = prof.copy()
+                prof_s[okp] = gaussian_filter(prof[okp], sigma=3.0,
+                                              mode='nearest')
+                f_lat = np.interp(np.where(np.isfinite(plat), plat, lat_src[0]),
+                                  lat_src[okp], prof_s[okp])
+                z_s = z_s - np.where(pok, f_lat, 0.0)
                 detrended = True
         zx = np.gradient(z_s, dstep, axis=1)
         zy = np.gradient(z_s, dstep, axis=0)
@@ -4173,6 +4211,28 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
         # side); the trace also stops when z_s goes NaN under it.
         I_zs = RegularGridInterpolator((ys, xs), np.where(valid, z_s, np.nan),
                                        bounds_error=False, fill_value=np.nan)
+        # Flank depth judges DISPLAY significance, so it samples the FULL
+        # smoothed field the drawn contours show — not the high-passed
+        # residual. A broad ridge (the viewer's most obvious feature) keeps
+        # only a ~dozen metres of residual amplitude at ±300/500 km once the
+        # longwave background is subtracted, so gating depth on the residual
+        # rejected every ridge on the map against a floor (0.4·cint) derived
+        # from the FULL field's contour interval. Tracing/κ stay residual.
+        I_zdep = RegularGridInterpolator((ys, xs),
+                                         np.where(valid, z_disp, np.nan),
+                                         bounds_error=False, fill_value=np.nan) \
+            if not wraps else I_zs
+        I_edge = None
+        if not wraps:
+            # Earth-km distance to the nearest data/plane boundary (zero-pad
+            # so the outer rim counts as boundary) — the drawn-point margin
+            # trim below samples it.
+            from scipy.ndimage import distance_transform_edt
+            dist_cells = distance_transform_edt(
+                np.pad(valid, 1, constant_values=False))[1:-1, 1:-1]
+            I_edge = RegularGridInterpolator(
+                (ys, xs), dist_cells * dstep / np.maximum(m, 0.05),
+                bounds_error=False, fill_value=0.0)
         I_lat = RegularGridInterpolator((ys, xs),
                                         np.where(np.isfinite(plat), plat, 0.0),
                                         bounds_error=False, fill_value=0.0)
@@ -4270,14 +4330,19 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             nx_[ok] = -t[ok, 1] / nrm[ok]
             ny_[ok] = t[ok, 0] / nrm[ok]
             ml = np.asarray(I_m(p[:, ::-1]), float)
-            z_axis = I_zs(p[:, ::-1])
+            z_axis = I_zdep(p[:, ::-1])
             best = 0.0
-            for off_km in (300.0, 500.0):
+            # Bounded domains add an 800 km probe: a planetary-scale ridge
+            # keeps its ±300/500 km flanks inside its own dome (the Rockies
+            # ridge measured 9 m there) — the broadest waves only show their
+            # amplitude further out. Wrapped/polar domains keep the original
+            # probes: they already carry the eddy-amplitude broad-wave credit.
+            for off_km in (300.0, 500.0) if wraps else (300.0, 500.0, 800.0):
                 op = off_km * ml
-                zp = I_zs(np.column_stack([p[:, 1] + op * ny_,
-                                           p[:, 0] + op * nx_]))
-                zm = I_zs(np.column_stack([p[:, 1] - op * ny_,
-                                           p[:, 0] - op * nx_]))
+                zp = I_zdep(np.column_stack([p[:, 1] + op * ny_,
+                                             p[:, 0] + op * nx_]))
+                zm = I_zdep(np.column_stack([p[:, 1] - op * ny_,
+                                             p[:, 0] - op * nx_]))
                 # fmin is the pairwise nanmin: NaN only when BOTH flanks are
                 # off the data (no all-NaN-slice warnings)
                 with np.errstate(invalid='ignore'):
@@ -4398,34 +4463,94 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     # Perturbation-amplitude end-trim: κ alone is BLIND to
                     # amplitude (near-flat contours wiggle tightly, so weak-
                     # gradient noise κ matches true-spine κ) and a tail can
-                    # hook 1000+ km past the wave. Ends must also carry ≥15%
-                    # of the axis's own perturbation amplitude — z_s IS the
-                    # perturbation field on a detrended domain (the zonal-mean
-                    # eddy when wrapped, the longwave high-pass residual
-                    # otherwise), so this is what keeps a shortwave axis to
-                    # its own extent instead of the whole longwave trough.
+                    # hook 1000+ km past the wave. Ends must also carry a
+                    # fraction of the axis's own perturbation amplitude —
+                    # z_s IS the perturbation field on a detrended domain
+                    # (the zonal-mean eddy), so this is what keeps a
+                    # shortwave axis to its own extent instead of the whole
+                    # longwave trough. Bounded domains trim harder (30%):
+                    # their product is SHORTWAVE kinks, and at 15% the east-
+                    # coast eddy valley kept a single Quebec-to-27N axis
+                    # (~2200 km) — the continental-arc failure mode again.
+                    # Wrapped/polar keep 15% (long-wave-rich by design).
                     ezl = -sgn * np.asarray(I_zs(Pk), float)
                     with np.errstate(invalid='ignore'):
                         ea = float(np.nanmax(ezl)) if np.isfinite(ezl).any() \
                             else 0.0
                     if ea > 0.0:
                         keepm &= np.where(np.isfinite(ezl),
-                                          ezl >= 0.15 * ea, False)
-                if min_seed_lat is not None:
+                                          ezl >= (0.15 if wraps else 0.30)
+                                          * ea, False)
+                if os.environ.get('FB_AXES_DEBUG'):
+                    print(f"      keepm kappa-trim: {int(keepm.sum())}/"
+                          f"{len(keepm)} thr_end/k0={thr_end / k0:.2f}")
+                if not wraps:
+                    # Boundary-margin trim on DRAWN POINTS: within ~120 earth-
+                    # km of the data edge an axis point's outboard flank is
+                    # invisible, so its existence can't be verified against
+                    # the contours — and edge-hugging stubs (the coastal
+                    # troughs' "vertical extensions" riding the west rim)
+                    # read as artifacts. Clipped real waves keep their
+                    # interior run; a stub living entirely in the margin
+                    # falls below min_len_km and dies.
+                    dedge = np.asarray(I_edge(Pk), float)
+                    keepm &= dedge >= 120.0
+                    if os.environ.get('FB_AXES_DEBUG'):
+                        print(f"      keepm edge-margin: {int(keepm.sum())}"
+                              f"/{len(keepm)}")
+                if min_seed_lat is not None and not seed_lat_only:
                     # The belt floor is a contract on DRAWN PIXELS, not just
                     # seeds — the v=0 forks hard-clipped every axis point
                     # equatorward of the floor (the TWD overlay owns the
                     # tropical belt), and a trace seeded poleward of it can
-                    # otherwise march deep inside.
+                    # otherwise march deep inside. seed_lat_only skips this:
+                    # the CONUS floor only stops junk from SEEDING in the
+                    # deep subtropics, real digs may still reach south.
                     lat_pts = np.abs(np.asarray(I_lat(Pk), float))
                     keepm &= lat_pts >= float(min_seed_lat)
                 strong = np.where(keepm)[0]
                 if len(strong) < 3:
                     continue
                 pts = pts[int(strong[0]):int(strong[-1]) + 1]
+                kv = kv[int(strong[0]):int(strong[-1]) + 1]
+                if kind == 'TROUGH' and detrended and not wraps \
+                        and len(pts) > 3:   # raw mode (longwave_km=None) uncapped
+                    # SHORTWAVE length focus (troughs, bounded domains): the
+                    # eddy valley of a continental trough is uniformly deep
+                    # and uniformly curved, so neither the amplitude nor the
+                    # κ end-trim can shorten an axis riding it end to end
+                    # (the east-coast axis drew Quebec→27N as one ~2200 km
+                    # line). A shortwave IS a bounded-scale kink: when the
+                    # trace runs past ~1550 km, keep the contiguous ~1400 km
+                    # window with the greatest ∫κ ds — the axis collapses
+                    # onto the wave the vorticity lobes mark. Ridges are
+                    # exempt on purpose: the drawn ridge follows the full
+                    # crest of a broad dome (Evan: "ridge looks fine" at
+                    # 2800 km) and a cap would amputate it.
+                    Pw = np.asarray(pts)
+                    seg = np.hypot(np.diff(Pw[:, 0]), np.diff(Pw[:, 1]))
+                    midw = 0.5 * (Pw[1:] + Pw[:-1])
+                    seg_e = seg / np.maximum(
+                        np.asarray(I_m(midw[:, ::-1]), float), 0.05)
+                    cum = np.concatenate([[0.0], np.cumsum(seg_e)])
+                    if cum[-1] > 1550.0:
+                        kmid = 0.5 * (np.nan_to_num(kv[1:])
+                                      + np.nan_to_num(kv[:-1]))
+                        score = kmid * seg_e
+                        best_i, best_s = 0, -np.inf
+                        for i0 in range(len(cum) - 1):
+                            j0 = int(np.searchsorted(cum, cum[i0] + 1400.0))
+                            s = float(np.sum(score[i0:j0]))
+                            if s > best_s:
+                                best_i, best_s = i0, s
+                        j1 = int(np.searchsorted(cum, cum[best_i] + 1400.0))
+                        pts = pts[best_i:j1 + 1]
+                        kv = kv[best_i:j1 + 1]
+                        if len(pts) < 3:
+                            continue
                 # mean spine strength — the dedup tie-breaker: the true axis
                 # rides the κ ridge crest, a parallel fan leg runs on lower κ
-                kbar = float(np.mean(kv[int(strong[0]):int(strong[-1]) + 1]))
+                kbar = float(np.nanmean(kv))   # kv already end-trimmed/capped
                 # closed-centre anchoring: extend whichever end reached a
                 # matching closed region to its centre (axis INTO the cutoff)
                 want = 'low' if kind == 'TROUGH' else 'high'
@@ -4435,7 +4560,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     for ckind, cx, cy, cla, reg in closed_regions:
                         if ckind != want:
                             continue
-                        if min_seed_lat is not None \
+                        if min_seed_lat is not None and not seed_lat_only \
                                 and abs(cla) < float(min_seed_lat):
                             continue              # don't extend INTO the belt
                         if (cx, cy) in anchored_to:
@@ -4481,6 +4606,14 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         ax.text(Pr[0, 0], Pr[0, 1], f"{kind[0]}{depth:.0f}m",
                                 color='#aaaaaa', fontsize=7, transform=work)
                     continue
+                if os.environ.get('FB_AXES_DEBUG'):
+                    mp = np.asarray(pts).mean(axis=0)
+                    ll = pc.transform_points(
+                        work, np.array([mp[0] * 1000.0]),
+                        np.array([mp[1] * 1000.0]))[0]
+                    print(f"    cand {kind} ~({ll[1]:.1f}N,{ll[0]:.1f}E) "
+                          f"len {length:.0f} km depth {depth:.0f} m "
+                          f"kbar/k0 {kbar / k0:.1f}")
                 axes_found.append({'kind': kind, 'pts': pts, 'depth': depth,
                                    'len': length, 'kbar': kbar,
                                    'anchors': anchored_to})
@@ -4534,6 +4667,19 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 fQ = (D.min(axis=0) / np.maximum(mQ, 0.05) < 250.0).mean()
                 overlap = max(fP, fQ) > 0.4
                 converge = float(D.min()) / mmed < 300.0
+                if converge and not overlap and not wraps \
+                        and (D.min(axis=1) / np.maximum(mP, 0.05)
+                             > 400.0).mean() > 0.5:
+                    # Distinct ARM, not a duplicate: the paths merely touch
+                    # (usually at a shared parent low/high) while most of the
+                    # candidate runs >400 km from the kept axis. A hand
+                    # analyst draws both — e.g. a Great Lakes trough and the
+                    # offshore east-coast trough meeting at one Ontario low
+                    # are two axes, and the old rule silently killed the one
+                    # the viewer was staring at. Genuine fan legs still die:
+                    # they hug the kept axis (overlap) or rank below it in
+                    # depth and fail elsewhere.
+                    converge = False
                 shared = (cand_ax['anchors'] & k_ax['anchors']) \
                     if (cand_ax.get('anchors') and k_ax.get('anchors')) \
                     else set()
@@ -4553,10 +4699,73 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     k_ax['anchors'] = k_ax['anchors'] | cand_ax['anchors']
                     dup = True
                     break
+                if overlap and not wraps and fQ > 0.6 \
+                        and cand_ax['len'] > 1.3 * k_ax['len']:
+                    # Containment upgrade: the kept axis is the deep CORE of
+                    # this longer candidate (depth-first sort keeps the short
+                    # deep segment first; the full-length arm through the same
+                    # wave then reads as a duplicate). Dropping the candidate
+                    # amputated the drawn trough at its deepest kink — adopt
+                    # the longer geometry, keep the deeper depth credit.
+                    k_ax['pts'] = cand_ax['pts']
+                    k_ax['len'] = cand_ax['len']
+                    k_ax['anchors'] = k_ax['anchors'] | cand_ax['anchors']
+                    if os.environ.get('FB_AXES_DEBUG'):
+                        print(f"    dedup extend {k_ax['kind']} -> "
+                              f"len {k_ax['len']:.0f} km (containment)")
+                    dup = True
+                    break
                 if overlap or converge:
+                    if os.environ.get('FB_AXES_DEBUG'):
+                        mp = np.asarray(cand_ax['pts']).mean(axis=0)
+                        ll = pc.transform_points(
+                            work, np.array([mp[0] * 1000.0]),
+                            np.array([mp[1] * 1000.0]))[0]
+                        print(f"    dedup drop {cand_ax['kind']} "
+                              f"~({ll[1]:.1f}N,{ll[0]:.1f}E) depth "
+                              f"{cand_ax['depth']:.0f} m "
+                              f"({'overlap' if overlap else 'converge'})")
                     dup = True
                     break
             if not dup:
+                if not wraps and kept_ax:
+                    # Analyst gap: a kept distinct ARM may still touch an
+                    # already-kept same-kind axis at their shared parent
+                    # low/high — drawn as-is the two fuse into one
+                    # continental megaline (Quebec→30N read as ONE trough).
+                    # Drop the candidate's points within 250 earth-km of any
+                    # kept same-kind axis (territory that axis already
+                    # marks) and keep the longest remaining run, so the
+                    # chart shows two separate axes with a visible break.
+                    Pq2 = np.asarray(cand_ax['pts'], float)
+                    mP2 = np.asarray(I_m(Pq2[:, ::-1]), float)
+                    bad2 = np.zeros(len(Pq2), dtype=bool)
+                    for k_ax in kept_ax:
+                        if k_ax['kind'] != cand_ax['kind']:
+                            continue
+                        Qq2 = np.asarray(k_ax['pts'], float)
+                        D2 = np.hypot(Pq2[:, None, 0] - Qq2[None, :, 0],
+                                      Pq2[:, None, 1] - Qq2[None, :, 1])
+                        bad2 |= (D2.min(axis=1)
+                                 / np.maximum(mP2, 0.05)) < 250.0
+                    if bad2.any():
+                        best2, run2, st2 = (0, 0), 0, 0
+                        for idx2 in range(len(Pq2) + 1):
+                            if idx2 < len(Pq2) and not bad2[idx2]:
+                                if run2 == 0:
+                                    st2 = idx2
+                                run2 += 1
+                                if run2 > best2[1] - best2[0]:
+                                    best2 = (st2, st2 + run2)
+                            else:
+                                run2 = 0
+                        if best2[1] - best2[0] < 3:
+                            continue
+                        cand_ax['pts'] = [tuple(p) for p in
+                                          Pq2[best2[0]:best2[1]]]
+                        cand_ax['len'] = _arc_km(cand_ax['pts'])
+                        if cand_ax['len'] < min_len_km:
+                            continue
                 kept_ax.append(cand_ax)
         return kept_ax[:max_axes], work, mmed
 
@@ -4675,6 +4884,14 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
     ax.add_artist(leg_waves)
 
     return trough_count, ridge_count
+
+
+# Reference to the native axes engine (the _NATIVE_UA_FETCH pattern): the
+# basin/regional adapters monkeypatch wm.draw_shortwave_axes with partials
+# binding their own min_seed_lat/tc_suppress, and partial keywords LOSE to
+# call-time kwargs — so generate_upper_air_map only passes the native CONUS
+# seed floor when the engine is still this unpatched function.
+_NATIVE_AXES_ENGINE = draw_shortwave_axes
 
 # ====================================================================
 # 3. Model Fetchers (Surface & Upper-Air)
@@ -11116,7 +11333,20 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
         # 4. Shortwave Troughs & Ridges (plane height-curvature spine)
         if level in [50000, 70000]:
-            draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable)
+            _axes_kw = {}
+            if SECTOR_KEY is None \
+                    and draw_shortwave_axes is _NATIVE_AXES_ENGINE:
+                # Native full-CONUS chart: floor SEEDS at 28N — the summer
+                # subtropical shear band SW of Baja grows zonal 500-hPa eddy
+                # valleys (TUTT-ish) that read as junk trough stubs in the
+                # bottom-left ocean corner (Evan vetoed them). Seed-only, so
+                # a real winter trough seeded in the midlatitudes may still
+                # dig south of the floor. Skipped for SPC sub-sectors (a
+                # Florida sector legitimately seeds below 28N) and for any
+                # adapter-patched engine (they bind their own belt floors).
+                _axes_kw = dict(min_seed_lat=28.0, seed_lat_only=True)
+            draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
+                                **_axes_kw)
 
         # =========================================================
 
