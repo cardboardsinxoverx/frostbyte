@@ -422,6 +422,7 @@ NWS_STATIONS = {
     'MAF': 'KMAF', 'LBB': 'KLBB', 'ELP': 'KELP', 'GGG': 'KGGG'
 }
 
+
 # Recognizable location derived from the ICAO (used for the header badge)
 ICAO_LOCATIONS = {
     'KATL': 'Atlanta, GA',      'KOUN': 'Norman, OK',        'KHOU': 'Houston, TX',
@@ -447,6 +448,21 @@ ICAO_LOCATIONS = {
     'KLBB': 'Lubbock, TX',      'KELP': 'El Paso, TX',       'KGGG': 'Longview, TX'
 }
 
+
+# The three dicts above are the OBSERVED network — sites that actually launch a
+# radiosonde (plus the handful of extras). Model forecast profiles exist for a
+# far wider set: NCEP writes a BUFKIT sounding for every NWS BUFR site, ~1300 of
+# which resolve to a real ICAO. That table lives in skewt_fcst_sites.py (it
+# would drown this file) and is folded in below; existing entries always win, so
+# the hand-tuned observed mappings (FFC -> KATL) are never overwritten.
+try:
+    import skewt_fcst_sites
+    skewt_fcst_sites.merge_into(STATIONS, NWS_STATIONS, ICAO_LOCATIONS)
+    FORECAST_ONLY = set(skewt_fcst_sites.FORECAST_SITES)
+except Exception as _e:                                   # optional companion
+    skewt_fcst_sites = None
+    FORECAST_ONLY = set()
+    logger.warning(f"skewt_fcst_sites unavailable, forecast sites limited: {_e}")
 
 def station_location_label(station_code):
     """Return a recognizable place name for the header badge, derived from the
@@ -528,6 +544,88 @@ def parse_bufkit_text(bufkit_text, forecast_hour):
     
     return df, valid_time
 
+# Per-model BUFKIT file layout on the two raw-file mirrors. Both are
+# <root>/<cycle>/<prefix>_<site>.buf, but the dir and prefix spellings differ
+# between them (MTArchive calls the NAM nest nam4km, Penn State calls it
+# namnest), so each carries its own pair:
+#   {mtarchive dir}, {mtarchive prefix}, {psu dir}, {psu prefix}, {cycle hours}
+# The stride matters for the cycle walk-back: GFS/NAM run 4x/day, RAP and the
+# HRRR run hourly.
+BUFKIT_LAYOUT = {
+    'gfs':  ('gfs', 'gfs3', 'GFS', 'gfs3', 6),
+    'gfsm': ('gfs', 'gfs3', 'GFS', 'gfs3', 6),
+    'nam':  ('nam', 'nam', 'NAM', 'nam', 6),
+    'namm': ('nam4km', 'nam4km', 'NAMNEST', 'namnest', 6),
+    'rap':  ('rap', 'rap', 'RAP', 'rap', 1),
+    'hrrr': ('hrrr', 'hrrr', 'HRRR', 'hrrr', 1),
+}
+
+
+def bufkit_run_time(text):
+    """The model run stamped in a BUFKIT file's `TIME = yymmdd/hhmm` line."""
+    m = re.search(r'TIME\s*=\s*(\d{6})/(\d{2})\d{2}', text)
+    if not m:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1) + m.group(2),
+                                          "%y%m%d%H").replace(tzinfo=pytz.UTC)
+    except ValueError:
+        return None
+
+
+async def fetch_bufkit_file_async(site_id, model_lower, cycles_back=6):
+    """Pull a raw BUFKIT file straight from the mirrors, newest cycle first.
+
+    This is the wide net behind the IEM webservice: MTArchive carries a .buf
+    for every site NCEP writes (~2200 of them), whereas the IEM API only
+    answers for the subset in its own station table — so a perfectly valid
+    site like AKO 422s there while gfs3_ako.buf sits on the mirror. Returns
+    the file text or None."""
+    import urllib.request
+    layout = BUFKIT_LAYOUT.get(model_lower)
+    if not layout:
+        return None
+    sub, prefix, psu_sub, psu_prefix, stride = layout
+    sid = site_id.lower()
+    utc_now = datetime.datetime.now(pytz.UTC)
+    # Snap to the model's cycle grid, then step back one cycle at a time.
+    anchor = utc_now.replace(minute=0, second=0, microsecond=0)
+    anchor -= datetime.timedelta(hours=anchor.hour % stride)
+
+    for step in range(cycles_back):
+        cycle_time = anchor - datetime.timedelta(hours=step * stride)
+        cycle_str = f"{cycle_time.hour:02d}"
+        date_path = cycle_time.strftime("%Y/%m/%d")
+
+        url = (f"https://mtarchive.geol.iastate.edu/{date_path}/bufkit/"
+               f"{cycle_str}/{sub}/{prefix}_{sid}.buf")
+        try:
+            response = await asyncio.to_thread(requests.get, url, timeout=8)
+            if response.status_code == 200 and 'TIME =' in response.text:
+                return response.text
+        except Exception:
+            pass
+
+        # Penn State's tree is cycle-only — no date — so the hourly models keep
+        # 24 rolling dirs and "10" means YESTERDAY's 10Z until today's run
+        # lands. Fetching blind there silently hands back a day-old sounding,
+        # so the run stamp inside the file has to match the cycle we asked for.
+        ftp_url = (f"ftp://ftp.meteo.psu.edu/pub/bufkit/{psu_sub}/"
+                   f"{cycle_str}/{psu_prefix}_{sid}.buf")
+        try:
+            def fetch_ftp():
+                req = urllib.request.Request(ftp_url)
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    return resp.read().decode('utf-8', errors='replace')
+            text = await asyncio.to_thread(fetch_ftp)
+            if bufkit_run_time(text) == cycle_time:
+                return text
+        except Exception:
+            pass
+
+    return None
+
+
 async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retries=10, retry_delay=2):
     nws_station = NWS_STATIONS.get(station_code)
     if not nws_station:
@@ -535,6 +633,11 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
 
     bufkit_text = None
     model_lower = model.lower()
+
+    if skewt_fcst_sites and not skewt_fcst_sites.has_model(station_code, model_lower):
+        logger.warning(f"{station_code} isn't in the {model.upper()} BUFKIT set "
+                       f"(it carries {skewt_fcst_sites.FORECAST_SITES[station_code][4]}) "
+                       "— trying anyway.")
 
     # ROUTE 1: Iowa State IEM API (Extremely fast & reliable for core models)
     if model_lower in ['gfs', 'gfsm', 'nam', 'namm', 'rap']:
@@ -548,47 +651,19 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
                 if response.status_code == 200 and 'TIME =' in response.text:
                     bufkit_text = response.text
                     break
+                # 422 is IEM's "unknown station for this model" — a hard no,
+                # not a transient. Stop burning retries and let ROUTE 2 (which
+                # carries far more sites) answer instead.
+                if response.status_code == 422:
+                    break
             except Exception:
                 pass
             await asyncio.sleep(retry_delay)
 
-    # ROUTE 2: Iowa State MTArchive + Penn State FTP (Dual-layer specifically for the HRRR)
-    elif model_lower == 'hrrr':
-        import urllib.request
-        utc_now = datetime.datetime.now(pytz.UTC)
-        
-        # The HRRR runs hourly. Search backwards up to 6 hours to find the latest uploaded cycle.
-        for hour_offset in range(6):
-            cycle_time = utc_now - datetime.timedelta(hours=hour_offset)
-            cycle_str = f"{cycle_time.hour:02d}"
-            date_path = cycle_time.strftime("%Y/%m/%d")
-            
-            # Primary: MTArchive HTTPS structure
-            url = f"https://mtarchive.geol.iastate.edu/{date_path}/bufkit/{cycle_str}/hrrr/hrrr_{nws_station.lower()}.buf"
-            try:
-                response = await asyncio.to_thread(requests.get, url, timeout=5)
-                if response.status_code == 200 and 'TIME =' in response.text:
-                    bufkit_text = response.text
-                    break
-            except Exception:
-                pass
-
-            # Secondary: Penn State FTP Fallback
-            ftp_url = f"ftp://ftp.meteo.psu.edu/pub/bufkit/HRRR/{cycle_str}/hrrr_{nws_station.lower()}.buf"
-            try:
-                def fetch_ftp():
-                    req = urllib.request.Request(ftp_url)
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        return resp.read().decode('utf-8', errors='replace')
-                text = await asyncio.to_thread(fetch_ftp)
-                if 'TIME =' in text:
-                    bufkit_text = text
-                    break
-            except Exception:
-                pass
-                
-            if bufkit_text:
-                break
+    # ROUTE 2: raw .buf off MTArchive / Penn State. The only route for the HRRR,
+    # and the safety net for every other model when IEM doesn't know the site.
+    if not bufkit_text:
+        bufkit_text = await fetch_bufkit_file_async(nws_station, model_lower)
 
     if not bufkit_text:
         raise ValueError(f"Failed to fetch BUFKIT file. Ensure {model.upper()} provides data for {station_code}.")
@@ -3083,13 +3158,20 @@ async def generate_skewt_plot(args):
 
             # Create a completely transparent axes in the bottom-right corner of the Hodograph
             ax_barbs = fig.add_axes([0.74, 0.19, 0.22, 0.11])
-            ax_barbs.axis('off')  
+            ax_barbs.axis('off')
             ax_barbs.set_xlim(0, 1)
             ax_barbs.set_ylim(0, 1)
-            
+
             # Define new barb properties
             barb_len = 11
             barb_lw = 2.2
+            # The barb shaft is far longer than this little host axes is tall,
+            # so with the default clipping the tops were being sliced off at
+            # the axes edge. Draw them unclipped and anchor high enough that a
+            # southerly (downward-pointing) barb still lands inside the
+            # hodograph frame instead of over its tick labels.
+            barb_y = 0.72
+            barb_kw = dict(length=barb_len, linewidth=barb_lw, clip_on=False)
 
             # Visibility styling: barbs/labels are drawn IN their own height
             # color (sampled from the hodograph cmap) and haloed in white so
