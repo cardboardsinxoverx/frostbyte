@@ -3166,11 +3166,10 @@ async def generate_skewt_plot(args):
             barb_len = 11
             barb_lw = 2.2
             # The barb shaft is far longer than this little host axes is tall,
-            # so with the default clipping the tops were being sliced off at
-            # the axes edge. Draw them unclipped and anchor high enough that a
-            # southerly (downward-pointing) barb still lands inside the
-            # hodograph frame instead of over its tick labels.
-            barb_y = 0.72
+            # so with the default clipping the tops get sliced off flat at the
+            # axes edge. Every barbs() call below must go through barb_kw so
+            # the shafts render unclipped.
+            barb_y = 0.55
             barb_kw = dict(length=barb_len, linewidth=barb_lw, clip_on=False)
 
             # Visibility styling: barbs/labels are drawn IN their own height
@@ -3185,9 +3184,9 @@ async def generate_skewt_plot(args):
             # ==========================================
             # 1km & 6km Column
             # ==========================================
-            # Draw both barbs slightly higher at [0.25, 0.55]
-            ax_barbs.barbs([0.25], [0.55], [u_kt[idx_6km]], [v_kt[idx_6km]], color=c_6km, length=barb_len, linewidth=barb_lw, path_effects=white_halo(ring=5.2, rim=6.8))
-            ax_barbs.barbs([0.25], [0.55], [u_kt[idx_1km]], [v_kt[idx_1km]], color=c_1km, length=barb_len, linewidth=barb_lw, path_effects=white_halo(ring=5.2, rim=6.8))
+            # Draw both barbs slightly higher at [0.25, barb_y]
+            ax_barbs.barbs([0.25], [barb_y], [u_kt[idx_6km]], [v_kt[idx_6km]], color=c_6km, path_effects=white_halo(ring=5.2, rim=6.8), **barb_kw)
+            ax_barbs.barbs([0.25], [barb_y], [u_kt[idx_1km]], [v_kt[idx_1km]], color=c_1km, path_effects=white_halo(ring=5.2, rim=6.8), **barb_kw)
 
             # Title Text (Anchored to the left of the labels)
             ax_barbs.text(0.15, 0.125, "1km & 6km AGL\nWind Barbs", ha='right', va='center', fontsize=9, color='white', weight='bold', path_effects=text_outline)
@@ -3199,9 +3198,9 @@ async def generate_skewt_plot(args):
             # ==========================================
             # 3km & 9km Column
             # ==========================================
-            # Draw both barbs slightly higher at [0.75, 0.55]
-            ax_barbs.barbs([0.75], [0.55], [u_kt[idx_9km]], [v_kt[idx_9km]], color=c_9km, length=barb_len, linewidth=barb_lw, path_effects=white_halo(ring=5.2, rim=6.8))
-            ax_barbs.barbs([0.75], [0.55], [u_kt[idx_3km]], [v_kt[idx_3km]], color=c_3km, length=barb_len, linewidth=barb_lw, path_effects=white_halo(ring=5.2, rim=6.8))
+            # Draw both barbs slightly higher at [0.75, barb_y]
+            ax_barbs.barbs([0.75], [barb_y], [u_kt[idx_9km]], [v_kt[idx_9km]], color=c_9km, path_effects=white_halo(ring=5.2, rim=6.8), **barb_kw)
+            ax_barbs.barbs([0.75], [barb_y], [u_kt[idx_3km]], [v_kt[idx_3km]], color=c_3km, path_effects=white_halo(ring=5.2, rim=6.8), **barb_kw)
 
             # Title Text (Anchored to the left of the labels)
             ax_barbs.text(0.65, 0.125, "3km & 9km AGL\nWind Barbs", ha='right', va='center', fontsize=9, color='white', weight='bold', path_effects=text_outline)
