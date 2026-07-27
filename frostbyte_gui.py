@@ -2595,9 +2595,11 @@ class WeatherLauncherApp(QMainWindow):
         loop; one cached dialog per guide."""
         pages = _guide_pages(base)
         if not any(os.path.exists(p) for p in pages):
+            builder = ("make_radio_guide.py" if base == "radiowx"
+                       else "make_rgb_guides.py")
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
-                       "    python make_rgb_guides.py\n\n"
+                       f"    python {builder}\n\n"
                        f"They land in {GUIDES_DIR}.")
             return
         dlgs = getattr(self, "_guide_dlgs", None)
@@ -7094,10 +7096,11 @@ class WeatherLauncherApp(QMainWindow):
 
     def setup_guides_tab(self):
         """The Guides tab collects the illustrated 'how do I read this?' reference
-        guides for the satellite RGB products. Each button pops a scrollable page
-        view with an Open-PDF button; the guides themselves are built by
-        make_rgb_guides.py. (The User Guide and Theory & Math PDFs keep their own
-        buttons on the Jobs bar, per Evan's request.)"""
+        guides — the satellite RGB products plus the Radio Wx chart guide. Each
+        button pops a scrollable page view with an Open-PDF button; the guides
+        themselves are built by make_rgb_guides.py / make_radio_guide.py. (The
+        User Guide and Theory & Math PDFs keep their own buttons on the Jobs
+        bar, per Evan's request.)"""
         page = self._tab_pages["Guides"]
         lay = page.layout()
 
@@ -7133,6 +7136,24 @@ class WeatherLauncherApp(QMainWindow):
         grid.setColumnStretch(1, 1)
 
         lay.addWidget(card)
+
+        # --- Radio Wx reading guide (built by make_radio_guide.py) ---
+        rcard = QFrame(); rcard.setObjectName("Card")
+        rv = QVBoxLayout(rcard)
+        rv.setContentsMargins(10, 8, 10, 8)
+        rv.addWidget(_section_header(
+            "Radio Wx Reading Guide",
+            "How to read and apply the radio-weather charts — MUF/foF2 "
+            "ceilings, D-RAP blackouts, greyline, the space-weather dashboard "
+            "and band conditions, the aurora disc, and VHF/UHF tropo ducting."))
+        rb = _btn("📻  Radio Wx Charts (HF · VHF · space weather)",
+                  lambda _=False: self._show_guide("radiowx", "Radio Wx Charts"),
+                  kind="outline")
+        rb.setToolTip("Four-page guide: the propagation chain, each chart's "
+                      "reading rules, and the operator's workflow.")
+        rb.setMinimumHeight(38)
+        rv.addWidget(rb)
+        lay.addWidget(rcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):
