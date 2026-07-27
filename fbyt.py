@@ -75,8 +75,63 @@ ANNULUS_NM = (180.0, 420.0)    # steering annulus 3-7 deg -- outside the core, i
 # NOT adopted: beta-bearing rotation (ZD28/ZX1) -- huge on WP11 alone (-37%) but the
 # cross-track bias SIGN flips per storm, and stacked on ZAC1 it degraded 72-h track +27%.
 # Set to None for the pre-2026-07-26 fixed-annulus behavior.
+#
+# KNOWN RISK, 2026-07-27 -- 'deep' is retained but is NOT actually validated, and it has a
+# real failure mechanism. Two findings, which are separate and must not be conflated:
+#   (1) Coverage. No storm in the ZAC1 sample passed 99 kt, so the >90-kt branch carried
+#       50 of 10080 integration steps (0.5%) while 'mid' carried 30.4% and every measured
+#       gain -- re-scoring with deep reverted (fbyt_replay ZADP) reproduces the adopted
+#       config to the decimal on EP06/AL02 and to +0.1% on WP11. The deep branch was
+#       adopted on essentially no evidence either way.
+#   (2) Mechanism. Once the integrated center separates from the GFS's OWN resolved vortex
+#       (163 nm at tau 48 on EP07), the 120-nm inner edge re-enters that vortex and its
+#       cyclonic flow aliases into the steering mean -- on the vortex's west flank the
+#       residual points SOUTH. It is a positive feedback (track error -> ring clips vortex
+#       -> spurious left steering -> more error) and it scales with vortex strength. The
+#       tell is that it only misbehaves off-center: at tau 48 a (120,330) ring centered on
+#       the GFS vortex reads 293 deg, the same ring on the model center reads 243 deg.
+# What it is NOT: evidence the deep branch forecasts worse. On EP07 Genevieve (140 kt, the
+# only out-of-sample major we have) scored against a 13-aid consensus at matching valid
+# times -- global-only and hurricane-only subsets agree to 0.1 deg, so the target is tight
+# -- mid+deep tight was CLOSEST at 92 nm mean, mid-only 133 nm, full revert 145 nm and
+# 3.5 deg north of a consensus whose whole spread is 2 deg. An ugly mechanism can still
+# land in the right place. Consensus is not truth: settle this on Genevieve's best track
+# once fbyt_verify banks it (EP072026), which is the deep-class sample WP11 never had.
+# NOTE 'mid' shows the SAME left-bias signature (xt48 shifts left in all three hindcast
+# storms; helps WP11/EP06 where the bias was right, hurts AL02 where it was already left).
+# Both branches ride on the same open question.
 ANNULUS_NM_BY_CLASS = {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)}
 ANNULUS_AZ, ANNULUS_R = 24, 4  # sampling: 24 azimuths x 4 radii
+
+# --- steering-annulus vortex guard (ADDED 2026-07-27) ---------------------------------
+# A tight ring is only valid while it CLEARS the model's own resolved vortex. Measured on
+# EP07 Genevieve: at tau 48 a (120,330) ring centered ON the GFS vortex reads 293 deg, the
+# same ring centered on the integrated position -- 163 nm away by then -- reads 243 deg.
+# Nothing about the environment changed; only the sampling geometry did. The guard widens
+# the ring back toward stock as separation approaches the inner radius, so the tight ring
+# survives where it is defensible and switches itself off where it is not.
+# Thresholds are the PHYSICAL ones: hold the tight ring while separation is inside the
+# inner radius (the ring genuinely clears the vortex), start widening exactly when it stops
+# clearing, full stock by 1.5x. Swept against the WP11+EP06+AL02 hindcast (fbyt_replay
+# ZGOF pins the guard off) and against the EP07 artifacts on BOTH the GFS and ECMWF envs:
+#   clear/full   pathology killed?   pooled trk48 vs guard-off
+#   0.60 / 1.00        yes                 +8.3%   <- over-eager: engages while still clear
+#   1.00 / 1.50        yes                 +2.3%   <- adopted
+#   1.20 / 2.00        NO (loop returns)   +1.9%
+#   1.50 / 2.50        NO (loop returns)   +1.2%
+# The cliff sits right at 1.0-1.2: nothing looser removes the artifact, and tightening past
+# 1.0 buys no extra correctness while costing 4x the skill.
+# The +2.3% at 48 h is confined to WP11 (+8.4%; EP06 -4.1%, AL02 -0.5%), and at 72 h the
+# guard WINS on all three -- WP11 -1.9%, EP06 -18.8%, AL02 -7.4%. That is the shape you
+# expect: separation grows with lead time, so the guard does most of its work where the
+# contamination is worst. See the ANNULUS_NM_BY_CLASS note above on why part of the tight
+# ring's 48-h gain is bias cancellation -- which is precisely what the guard declines to keep.
+VORTEX_GUARD      = True       # False restores ungated class-conditional sampling
+GUARD_CLEAR_FRAC  = 1.00       # sep <= this x r_in : ring clears the vortex, stay tight
+GUARD_FULL_FRAC   = 1.50       # sep >= this x r_in : ring is in the vortex, full stock
+VORTEX_MIN_ZETA   = 5e-5       # 1/s; below this there is no resolved vortex to contaminate
+VORTEX_SEARCH_DEG = 5.0        # half-width of the 850-mb vorticity search box
+VORTEX_SEARCH_N   = 25         # mesh points per side (0.4 deg at a 5 deg half-width)
 
 # --- beta drift ---
 BETA_DRIFT_KT = 4.3            # classic NW-ward drift, ~2.2 m/s
@@ -225,6 +280,42 @@ class Environment:
     def annulus_mean(self, fld3d, t_h, la, lo, r0_nm, r1_nm, naz=ANNULUS_AZ, nr=ANNULUS_R):
         las, los = self._ring_pts(la, lo, r0_nm, r1_nm, naz, nr)
         return float(np.nanmean(self.sample(fld3d, t_h, las, los)))
+
+    def resolved_vortex(self, t_h, la, lo):
+        """Where THIS environment puts the storm's own circulation near (la, lo): the
+        850-mb relative-vorticity extremum inside VORTEX_SEARCH_DEG. Returns
+        (lat, lon, zeta), or (nan, nan, 0.0) if the box holds nothing coherent.
+
+        Signed by hemisphere -- a SH cyclone is a vorticity MINIMUM, and hunting the max
+        there would lock onto whatever anticyclone happened to share the box.
+
+        Cached per (time, rounded seed): _steering_kt asks twice per integrator step, and
+        the answer depends only on the environment, so the cache is safe to keep for the
+        life of the env (including across the replay harness's variant re-runs)."""
+        key = (round(float(t_h), 1), round(float(la), 1), round(float(lo), 1))
+        cache = getattr(self, '_vtx_cache', None)
+        if cache is None:
+            cache = self._vtx_cache = {}
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        n, rad = VORTEX_SEARCH_N, VORTEX_SEARCH_DEG
+        las = np.linspace(la - rad, la + rad, n)
+        los = np.linspace(lo - rad, lo + rad, n)
+        LO, LA = np.meshgrid(los, las)
+        u = np.asarray(self.sample(self.u[850], t_h, LA.ravel(), LO.ravel())).reshape(LA.shape)
+        v = np.asarray(self.sample(self.v[850], t_h, LA.ravel(), LO.ravel())).reshape(LA.shape)
+        dy = (las[1] - las[0]) * 111e3
+        dx = (los[1] - los[0]) * 111e3 * max(0.2, math.cos(math.radians(la)))
+        zeta = np.gradient(v, axis=1) / dx - np.gradient(u, axis=0) / dy
+        zeta = zeta * (1.0 if la >= 0 else -1.0)          # cyclonic-positive in both hemis
+        if not np.any(np.isfinite(zeta)):
+            out = (float('nan'), float('nan'), 0.0)
+        else:
+            k = np.unravel_index(np.nanargmax(zeta), zeta.shape)
+            out = (float(LA[k]), float(LO[k]), float(zeta[k]))
+        cache[key] = out
+        return out
 
     def disk_mean_static(self, fld2d, la, lo, r_nm, naz=12, nr=3):
         las, los = self._ring_pts(la, lo, r_nm / nr, r_nm, naz, nr)
@@ -414,10 +505,49 @@ class Environment:
 
 
 # ================================== PHYSICS ====================================
+def _guarded_annulus(env, t_h, la, lo, ann):
+    """Widen a tight steering ring back toward stock once the integrated center has
+    drifted off the environment's OWN resolved vortex.
+
+    The class-conditional ring assumes the sampling center sits on that vortex, so the
+    ring's near edge clears it and the vortex's rotational flow cancels in the azimuthal
+    mean. Nothing enforces that. The integrated center is a beta-advection estimate and the
+    resolved vortex is the host model's, so they separate with lead time -- 163 nm by tau 48
+    on EP07 Genevieve against a 120-nm inner edge. Past that point the ring's near side is
+    INSIDE the resolved circulation, its rotational flow no longer cancels, and because the
+    relative geometry rotates as the center orbits the vortex, the spurious residual rotates
+    with it. That is a positive feedback (error -> deeper clipping -> more error) and it is
+    what bent FBYT 62 deg left of the stock ring at tau 48 and drew an outright LOOP in
+    FBYT-e once separation reached 152 nm.
+
+    Blends by RADIUS rather than averaging two annulus means: one sampling pass instead of
+    two, and the steering stays continuous in separation. A hard switch would kink the
+    track on its own, which is the failure mode we are here to remove.
+
+    No-ops when the class ring is already the stock ring (weak class, or
+    ANNULUS_NM_BY_CLASS = None), so the pre-2026-07-26 configuration is untouched.
+    """
+    r_in, r_out = ann
+    if not VORTEX_GUARD or (r_in, r_out) == tuple(ANNULUS_NM):
+        return ann
+    vla, vlo, zeta = env.resolved_vortex(t_h, la, lo)
+    if not math.isfinite(vla) or abs(zeta) < VORTEX_MIN_ZETA:
+        return ann                      # no coherent vortex -> nothing to contaminate it
+    sep = math.hypot((vla - la) * 60.0,
+                     (vlo - lo) * 60.0 * max(0.2, math.cos(math.radians(la))))
+    w = ((sep / max(r_in, 1e-6) - GUARD_CLEAR_FRAC)
+         / max(GUARD_FULL_FRAC - GUARD_CLEAR_FRAC, 1e-6))
+    w = min(1.0, max(0.0, w))
+    if w <= 0.0:
+        return ann
+    return (r_in + w * (ANNULUS_NM[0] - r_in), r_out + w * (ANNULUS_NM[1] - r_out))
+
+
 def _steering_kt(env, t_h, la, lo, vmax_kt):
     cls_ = 'weak' if vmax_kt < 50 else ('mid' if vmax_kt <= 90 else 'deep')
     w = STEER_WEIGHTS[cls_]
-    ann = (ANNULUS_NM_BY_CLASS or {}).get(cls_, ANNULUS_NM)
+    ann = _guarded_annulus(env, t_h, la, lo,
+                           (ANNULUS_NM_BY_CLASS or {}).get(cls_, ANNULUS_NM))
     us = vs = 0.0
     for wi, lev in zip(w, STEER_LEVELS):
         if wi <= 0:

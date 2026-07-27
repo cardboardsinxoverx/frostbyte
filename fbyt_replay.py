@@ -178,6 +178,32 @@ VARIANTS = {
             'BETA_DRIFT_DIR': 300.0},
     'ZX2': {'ANNULUS_NM_BY_CLASS': {'mid': (120.0, 330.0), 'deep': (120.0, 330.0)},
             'BETA_DRIFT_DIR': 305.0},
+
+    # --- round 5: does ZAC1 reduce error, or just inject a LEFT bias? ---------------
+    # EP07 Genevieve (140 kt, 06z 27 Jul) exposed the failure mode live: the tight ring
+    # steered SW (243 deg at tau 48) while every other aid went WNW. Traced to the ring's
+    # 120-nm inner edge re-entering the GFS's OWN resolved vortex once the integrated
+    # center separates from it -- at tau 48 the offset was 163 nm, so the ring's east
+    # side sat on the vortex's west flank, whose cyclonic flow is southward. That is a
+    # POSITIVE FEEDBACK: track error -> ring clips the vortex -> spurious left steering
+    # -> more track error. It also inverts the round-4 rationale: to escape the storm's
+    # own circulation the ring has to move OUT, not in. ZAOF reverts ONLY the annulus
+    # (everything else stays live) so xt48 isolates bias injection from error reduction.
+    'ZAOF': {'ANNULUS_NM_BY_CLASS': None},
+    # The 'deep' half of ZAC1 was adopted on 50 of 10080 integration steps (0.5%) -- no
+    # storm in the validation set passed 99 kt, so the >90-kt branch is untested, while
+    # 'mid' carries 30.4% and the real WP11/EP06 gains. ZADP keeps mid tight and reverts
+    # deep to stock: if the pooled scores hold, the gains were never the deep branch's.
+    'ZADP': {'ANNULUS_NM_BY_CLASS': {'mid': (120.0, 330.0)}},
+
+    # --- round 6: vortex-separation guard -------------------------------------------
+    # The tight ring is valid only while it clears the environment's own resolved vortex;
+    # past that the rotational flow aliases in and, since the geometry rotates as the
+    # center orbits, the residual rotates too (FBYT-e drew a closed LOOP). fbyt.py now
+    # widens the ring back toward stock as separation approaches r_in. FBXC = guard ON
+    # (live). ZGOF pins it OFF so the pair isolates the guard's cost on the storms the
+    # tight ring was adopted for -- if the WP11/EP06 gains survive, the guard is free.
+    'ZGOF': {'VORTEX_GUARD': False},
 }
 
 
