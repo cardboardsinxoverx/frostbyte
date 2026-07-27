@@ -7596,41 +7596,61 @@ def draw_major_cities(ax):
     except Exception as e:
         logging.warning(f"Reference overlay draw failed ({e})")
 
-def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb'):
+def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
+                 line_color='white', casing_color='black',
+                 linewidth=2.4, casing_lw=4.5):
+    """Default white-on-black suits the surface products' saturated fills; the
+    upper-air heights flip to black-on-white (NCEP style) because white lines
+    vanished into the pale fill ends (dry-white BuGn, seismic's center) and
+    read as one more road among the white interstates. The 2.4/4.5 weight is
+    the DEFAULT (was 1.8/3.5): isobars/heights are the primary synoptic line
+    on every chart that draws them, and the old weight lost out to the dashed
+    overlay families."""
     smoothed_p = gaussian_filter(grid_p, sigma=3.0)
-    
-    cs = ax.contour(grid_x, grid_y, smoothed_p, levels=levels, 
-                    colors='white', linewidths=1.8, zorder=2.0, transform=ccrs.PlateCarree())
-    cs.set_path_effects([pe.Stroke(linewidth=3.5, foreground='black'), pe.Normal()])
-    
-    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=12, fontsize=10, colors='white')
+
+    cs = ax.contour(grid_x, grid_y, smoothed_p, levels=levels,
+                    colors=line_color, linewidths=linewidth, zorder=2.0, transform=ccrs.PlateCarree())
+    cs.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
+
+    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=12, fontsize=10, colors=line_color)
     for label in clabels:
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
         label.set_fontweight('bold')
     return cs
 
-def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2):
+def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
+                   cold_color='#00BFFF', warm_color='#FF4500',
+                   casing_color='black'):
+    """alpha fades the LINES only (labels stay full-strength); the RH charts
+    use it (with a 4 °C interval) to demote their isotherms to a background
+    layer under the isohumes. Colors and the casing are per-chart overridable
+    for fills that swallow the defaults (see generate_upper_air_map): the
+    temperature charts keep cyan/red but flip the casing to WHITE (the halo
+    carries the contrast where line hue == fill hue, same trick as the surface
+    draw_labeled_isotherms), and the vorticity chart runs both tiers gold."""
     levels_cold = np.arange(-90, 1, levels_interval)
     levels_warm = np.arange(levels_interval, 60, levels_interval)
-    
+
     cs_cold = ax.contour(grid_x, grid_y, temp_c, levels=levels_cold,
-                         colors='#00BFFF', linestyles='--', linewidths=1.5,
-                         zorder=2.2, transform=ccrs.PlateCarree())
-    cs_cold.set_path_effects([pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    
-    clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors='#00BFFF')
+                         colors=cold_color, linestyles='--', linewidths=1.5,
+                         alpha=alpha, zorder=2.2, transform=ccrs.PlateCarree())
+    cs_cold.set_path_effects([pe.Stroke(linewidth=3.0, foreground=casing_color), pe.Normal()])
+
+    clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors=cold_color)
     for label in clabels_cold:
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_alpha(1.0)
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
         label.set_fontweight('bold')
 
     cs_warm = ax.contour(grid_x, grid_y, temp_c, levels=levels_warm,
-                         colors='#FF4500', linestyles='--', linewidths=1.5,
-                         zorder=2.2, transform=ccrs.PlateCarree())
-    cs_warm.set_path_effects([pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    
-    clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors='#FF4500')
+                         colors=warm_color, linestyles='--', linewidths=1.5,
+                         alpha=alpha, zorder=2.2, transform=ccrs.PlateCarree())
+    cs_warm.set_path_effects([pe.Stroke(linewidth=3.0, foreground=casing_color), pe.Normal()])
+
+    clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors=warm_color)
     for label in clabels_warm:
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+        label.set_alpha(1.0)
+        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
         label.set_fontweight('bold')
 
 def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
@@ -7689,6 +7709,58 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
     plot_tier(lv[lv < 65], '#87CEFA')                    # Light Blue  (< 65 °F)
     plot_tier(lv[(lv >= 65) & (lv < 75)], '#32CD32')     # Lime Green  (65–74 °F)
     plot_tier(lv[lv >= 75], '#FFA500')                   # Orange      (≥ 75 °F)
+
+
+def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.7,
+                  casing_lw=1.8, fontsize=9, sigma=1.0,
+                  label_interval=20, label_zorder=None, alpha=1.0):
+    """Tiered, dashed relative-humidity contours (isohumes) with inline '%'
+    labels — the RH counterpart to draw_isodrosotherms, and the surface-RH
+    product is its caller (tracing its own BuGn fill the way surfdew traces
+    its dewpoint fill). Fixed tier colours rather than the temperature map's
+    colorbar-hued lines: BuGn is near-white at its dry end, so cmap-coloured
+    lines would vanish exactly where the map matters (fire weather).
+
+      orange < 40 %  (critically dry)  ·  gold 40–60 %  ·  lime ≥ 70 %
+
+    Levels every `interval` (10 %) sit on the 5 % fill-band boundaries; labels
+    only on multiples of label_interval (20 % → every other line) so the
+    overlay reads without crowding the isobar 'mb' numbers. Dashed hairlines
+    keep them visually distinct from the solid white MSLP isobars sharing the
+    map. label_zorder as in draw_isodrosotherms (lift above Interstate
+    shields)."""
+    smoothed = gaussian_filter(rh, sigma=sigma)
+    rmin, rmax = float(np.nanmin(smoothed)), float(np.nanmax(smoothed))
+    if not (np.isfinite(rmin) and np.isfinite(rmax)):
+        return
+
+    def plot_tier(levels, color):
+        levels = levels[(levels >= rmin) & (levels <= rmax)]
+        if len(levels) == 0:
+            return
+        cs = ax.contour(grid_x, grid_y, smoothed, levels=levels,
+                        colors=color, linestyles='--', linewidths=linewidth,
+                        alpha=alpha, zorder=2.3, transform=ccrs.PlateCarree())
+        cs.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground='black'), pe.Normal()])
+
+        if label_interval is None:
+            lab_levels = levels
+        else:
+            lab_levels = levels[np.round(levels).astype(int) % label_interval == 0]
+        if len(lab_levels) == 0:
+            return
+        clabels = ax.clabel(cs, levels=lab_levels, fmt='%d%%', inline=True,
+                            inline_spacing=8, fontsize=fontsize, colors=color)
+        for label in clabels:
+            label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+            label.set_fontweight('bold')
+            if label_zorder is not None:
+                label.set_zorder(label_zorder)
+
+    lv = np.arange(10, 100, interval)                    # 10…90, on the 5 % fill-band grid
+    plot_tier(lv[lv < 40], '#FFA500')                    # Orange  (< 40 %, critically dry)
+    plot_tier(lv[(lv >= 40) & (lv < 70)], '#FFD700')     # Gold    (40–60 %)
+    plot_tier(lv[lv >= 70], '#32CD32')                   # Lime    (≥ 70 %, moist)
 
 
 def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
@@ -7965,7 +8037,8 @@ def get_dewpoint_cmap():
 
 def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, title,
                          cmap, levels, norm, cb_label, extend='neither',
-                         dewpoint_contours=False):
+                         dewpoint_contours=False, rh_contours=False,
+                         fill_alpha=0.85):
     """Shared surface-field renderer (FROSTBYTE glass theme): a filled 2 m field
     with MSLP isobars and hemisphere-aware 10 m wind barbs, over the module
     geography/cities. The surface RH and dewpoint products are thin wrappers over
@@ -7990,7 +8063,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
 
         cf = ax.contourf(grid_x, grid_y, field, levels=levels, cmap=cmap, norm=norm,
                          transform=ccrs.PlateCarree(), extend=extend,
-                         alpha=0.85, zorder=1.5)
+                         alpha=fill_alpha, zorder=1.5)
 
         if mslp is not None:
             # 920–1064 spans deep Southern-Ocean/AU lows through continental
@@ -8008,6 +8081,13 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
             draw_isodrosotherms(ax, grid_x, grid_y, field, interval=2,
                                 linewidth=0.7, casing_lw=1.8, fontsize=9,
                                 sigma=1.0, label_interval=4, label_zorder=11.7)
+
+        # RH product: same treatment — hairline dashed isohumes tracing the
+        # RH fill, every 10 %, tier-colored, '%'-labeled every 20 %.
+        if rh_contours:
+            draw_isohumes(ax, grid_x, grid_y, field, interval=10,
+                          linewidth=0.7, casing_lw=1.8, fontsize=9,
+                          sigma=1.0, label_interval=20, label_zorder=11.7)
 
         reset_label_anchors()
         draw_interstates_from_shapefile(ax)
@@ -8044,13 +8124,15 @@ def render_surface_rh(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp, run_date,
                       title, cb_label='Relative Humidity (%)'):
     """Shared 2 m relative-humidity surface renderer. RH (%) fill derived from
     2 m T + Td (both °F) via rh_from_temp_dewpoint(), on the shared surface
-    scaffolding (MSLP isobars + 10 m barbs). See _render_surface_fill."""
+    scaffolding (MSLP isobars + 10 m barbs), overlaid with tiered dashed
+    isohumes ('%'-labeled, every 10 %) tracing the fill the way the dewpoint
+    product contours its own Td. See _render_surface_fill."""
     rh = rh_from_temp_dewpoint(temp_f, dp_f)
     return _render_surface_fill(
         grid_x, grid_y, rh, u_kt, v_kt, mslp, run_date, title,
         cmap='BuGn', levels=np.arange(0, 101, 5),
         norm=mcolors.Normalize(vmin=0.0, vmax=100.0), cb_label=cb_label,
-        extend='neither')
+        extend='neither', rh_contours=True, fill_alpha=0.70)
 
 def render_surface_dewpoint(grid_x, grid_y, temp_f, dp_f, u_kt, v_kt, mslp, run_date,
                             title, cb_label='Surface Dewpoint (°F)'):
@@ -11776,10 +11858,14 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 cf = ax.pcolormesh(grid_x, grid_y, data, cmap=cmap, norm=anorm,
                                    transform=ccrs.PlateCarree(), shading='auto', alpha=0.85, zorder=1.5)
             else:
+                # RH fill runs lighter than the rest (0.70 vs 0.85): the BuGn
+                # wash reads better with the terrain shading showing through,
+                # and the overlay families sit on top more cleanly.
+                _fill_alpha = 0.70 if variable == 'relative_humidity' else 0.85
                 if levels is None:
-                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), extend='both', alpha=0.85)
+                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), extend='both', alpha=_fill_alpha)
                 else:
-                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), levels=levels, extend='both', alpha=0.85)
+                    cf = ax.contourf(grid_x, grid_y, data, cmap=cmap, transform=ccrs.PlateCarree(), levels=levels, extend='both', alpha=_fill_alpha)
                 try:
                     cf.set_edgecolor('face')
                 except Exception:
@@ -11797,11 +11883,42 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         else: h_levels = None
 
         if h_levels is not None:
-            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')
+            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam',
+                         line_color='black', casing_color='white')
 
         if level in [92500, 85000, 70000, 50000]:
             temp_c = temp - 273.15
-            draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2)
+            if variable == 'relative_humidity':
+                # RH charts: the isotherms are the secondary field here, and at
+                # 2 °C they buried the isohumes over Western terrain. 4 °C +
+                # faded lines (labels stay bold) demote them to background.
+                draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=4,
+                               alpha=0.6)
+            elif variable == 'temperature':
+                # Same-hue trap: cyan/red lines + labels vanish into the
+                # RdYlBu_r fill's own blue/red ends. White casing carries the
+                # contrast instead (heights stay white-SOLID-black-cased, so
+                # the families remain distinct).
+                draw_isotherms(ax, grid_x, grid_y, temp_c,
+                               casing_color='white')
+            elif variable == 'vorticity':
+                # Seismic fill is saturated blue/red everywhere the chart
+                # matters; the (all-cold at 500 hPa) cyan tier sank into the
+                # blue. Gold contrasts against BOTH lobes; black casing.
+                draw_isotherms(ax, grid_x, grid_y, temp_c,
+                               cold_color='#FFD700', warm_color='#FFD700')
+            else:
+                draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2)
+
+        # RH charts (any level, analysis + forecast + adapters): tiered dashed
+        # isohumes tracing the BuGn fill with inline '%' labels, mirroring the
+        # surface RH product. Same knobs as there; the orange/gold/lime tiers
+        # stay distinct from the cyan/red dashed isotherms sharing the map.
+        if variable == 'relative_humidity':
+            draw_isohumes(ax, grid_x, grid_y, data, interval=10,
+                          linewidth=0.7, casing_lw=1.8, fontsize=9,
+                          sigma=1.0, label_interval=20, label_zorder=11.7,
+                          alpha=0.55)
 
         # =========================================================
         # --- DERIVED JET DYNAMICS & SHORTWAVES ---
