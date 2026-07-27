@@ -62,7 +62,15 @@ if ($Recreate -and $have) {
     & $Conda env remove -n $EnvName -y 2>$null; $have = $false
 }
 if ($have) {
-    Write-Host "[1/5] reusing existing '$EnvName' env (use -Recreate to rebuild)"
+    # Do NOT blindly reuse: a stale env silently ships broken products. Sync it
+    # to the current environment.yml -- still fast when nothing changed.
+    Write-Host "[1/5] syncing existing '$EnvName' env to environment.yml (use -Recreate for a clean rebuild)..."
+    if ($Conda -eq "conda") { & conda env update -n $EnvName -f environment.yml }
+    else { & $Conda install -y -n $EnvName -f environment.yml }
+    if ($LASTEXITCODE) { throw "env sync failed" }
+    # The conda front-ends can skip the yml's pip: section on an existing env.
+    $pipReqs = Invoke-InEnv python packaging/env_pip_list.py
+    if ($pipReqs) { Invoke-InEnv python -m pip install -q @($pipReqs) }
 } else {
     Write-Host "[1/5] creating '$EnvName' env from environment.yml (one-time, a few GB)..."
     if ($Conda -eq "conda") { & conda env create -n $EnvName -f environment.yml }
@@ -75,6 +83,8 @@ Write-Host "[2/5] adding conda-pack + vendored wheels..."
 & $Conda install -n $EnvName -y conda-pack; if ($LASTEXITCODE) { throw "conda-pack install failed" }
 $wheels = Get-ChildItem "packaging\wheels\*.whl" -ErrorAction SilentlyContinue
 if ($wheels) { Invoke-InEnv python -m pip install --no-deps @($wheels.FullName) }
+# Fail fast if any product script imports something this env doesn't have.
+Invoke-InEnv python -s packaging/check_env_imports.py
 
 # --- 3. conda-pack ----------------------------------------------------------
 Write-Host "[3/5] packing the environment -> fb-env.tar ..."

@@ -62,7 +62,18 @@ if [ "$RECREATE" = 1 ] && env_exists; then
     "$CONDA" env remove -n "$ENV_NAME" -y 2>/dev/null || "$CONDA" remove -n "$ENV_NAME" --all -y
 fi
 if env_exists; then
-    echo "[1/5] reusing existing '$ENV_NAME' env (pass --recreate to rebuild)"
+    # Do NOT blindly reuse: a stale env silently ships broken products (the
+    # 2026-07 .deb was missing airportsdata/qrcode this way). Sync it to the
+    # current environment.yml -- still fast when nothing changed.
+    echo "[1/5] syncing existing '$ENV_NAME' env to environment.yml (pass --recreate for a clean rebuild)..."
+    if [ "$CONDA" = micromamba ]; then
+        micromamba install -y -n "$ENV_NAME" -f environment.yml
+    else
+        "$CONDA" env update -n "$ENV_NAME" -f environment.yml
+    fi
+    # The conda front-ends can skip the yml's pip: section on an existing env.
+    PIP_REQS="$(run python packaging/env_pip_list.py)"
+    [ -n "$PIP_REQS" ] && run python -m pip install -q $PIP_REQS
 else
     echo "[1/5] creating '$ENV_NAME' env from environment.yml (one-time, a few GB)..."
     if [ "$CONDA" = conda ]; then
@@ -79,6 +90,9 @@ else "$CONDA" install -n "$ENV_NAME" -y conda-pack; fi
 if compgen -G "packaging/wheels/*.whl" >/dev/null; then
     run python -m pip install --no-deps packaging/wheels/*.whl
 fi
+# Fail fast if any product script imports something this env doesn't have --
+# far better than shipping a "package missing from the environment" dialog.
+run python -s packaging/check_env_imports.py
 
 # --- 3. conda-pack ----------------------------------------------------------
 echo "[3/5] packing the environment -> fb-env.tar.gz ..."
