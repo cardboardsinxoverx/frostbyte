@@ -80,6 +80,14 @@ except Exception as _e:                                    # pragma: no cover
     def draw_us_overlays(*_a, **_k):   # no sat.py -> no cities/roads overlay
         pass
 
+# How far the shared point-reference layer (sat.draw_us_overlays' city dots,
+# Interstate shields and city names, natively 10 / 11.5 / 12) is lifted on a
+# radar frame. The WWA polygons paint at 12.0 with their hatch at 12.02, so
+# without a lift the names tie the hazard fill and lose it on insertion order --
+# a warning box would swallow "Birmingham". +3 puts them at 13 / 14.5 / 15,
+# clear of the whole hazard band and still far below the legends (50).
+_REF_Z_LIFT = 3.0
+
 # NWS Watch/Warning/Advisory polygon overlay (shared module; keyless NWS API).
 try:
     import wwa_overlay
@@ -88,8 +96,63 @@ except Exception as _we:                                   # pragma: no cover
     log.warning("WWA overlay unavailable (%s); radar renders without warnings.", _we)
     _HAVE_WWA = False
 
+# Which hazard tiers the radar overlay carries. Radar is a nowcast view, so it
+# ships the actionable WATCH/WARNING tier -- which includes the Special/Marine
+# Weather Statements, the sub-severe rung below a Severe Tstorm Warning. The
+# ADVISORY tier (heat, fog, wind, air quality) is broad and numerous enough to
+# bury the storm boxes and has its own chart (weather_maps.py wwaadv);
+# --wwa-advisories adds it back here. None = all tiers.
+WWA_TIERS = wwa_overlay.WATCH_WARN_TIERS if _HAVE_WWA else None
+
 # Dark map bed the radar echoes glow over (masked cells show this, not white).
 MAP_BG = '#0b1016'
+
+# --- ETOPO terrain under the echoes (fb_topo, same DEM/cache as the map
+#     engine). Placement differs from weather_maps on purpose: there the
+#     hillshade rides ABOVE the contourf fill (1.75) so terrain texture shows
+#     through the data; here it sits BELOW the echo mesh (1.5) so dBZ colors
+#     stay exactly what the colorbar says — terrain is context, echoes are the
+#     product. The bed is near-black, which would swallow the shadow half of
+#     the signed-alpha shade, so land gets a faint tint lift first (also a
+#     subtle land/sea split the flat bed never had) and the shade runs a bit
+#     stronger than the suite's 0.65. Gated per-call on FB_NO_TOPO so --no-topo
+#     set in main() propagates to the spawn-pool workers via the env. ---
+LAND_TINT = '#141b23'
+
+
+def _topo_off():
+    return os.environ.get('FB_NO_TOPO', '') in ('1', 'true', 'yes')
+
+
+def draw_radar_terrain(ax):
+    """Faint land tint + ETOPO hillshade under the radar echoes. Shared by
+    radar_mrms and radar_world (which imports this module as `rm`). Any
+    failure logs and skips — never breaks a frame."""
+    if _topo_off():
+        return
+    try:
+        import cartopy.feature as cfeature
+        ax.add_feature(cfeature.LAND.with_scale('50m'), facecolor=LAND_TINT,
+                       edgecolor='none', zorder=0.5)
+        import fb_topo
+        # zorder 1.35: above the land tint (0.5) and radar_world's coverage
+        # fog (1.2), below the echo mesh / winterized paint (1.5).
+        fb_topo.draw_terrain_shading(ax, strength=0.8, zorder=1.35)
+    except Exception as _te:                                 # noqa: BLE001
+        log.warning("terrain shading skipped: %s", _te)
+
+
+def warm_terrain_cache(extent):
+    """Parent-side DEM prefetch before an animation pool spawns, so N workers
+    hit the forever-cached .npz instead of racing NCEI for the same extent
+    (concurrent writers could tear the cache file)."""
+    if _topo_off():
+        return
+    try:
+        import fb_topo
+        fb_topo.get_dem(extent)
+    except Exception:                                        # noqa: BLE001
+        pass                     # workers will log their own skip
 
 NCEP_BASE = "https://mrms.ncep.noaa.gov/data/2D"
 DEFAULT_PRODUCT = "MergedReflectivityQCComposite"
@@ -124,11 +187,21 @@ REGIONS = {
     "ne":      ( -89.75,  -64.00, 36.50, 51.75, ""),
     "ec":      ( -92.75,  -71.00, 30.00, 44.00, ""),
     "se":      ( -97.25,  -76.50, 24.25, 38.50, ""),
+    # Northern half of Georgia + northern half of Alabama (I-20 north to the TN
+    # border); same box as sat.py's 'north_ga_al' crop so the two line up.
+    "north_ga_al": (-89.00, -81.50, 32.20, 35.60, ""),
     # OCONUS mosaics (separate MRMS domains, still no API key)
     "alaska": (-172.0, -129.0, 51.0, 72.0, "ALASKA"),
     "hawaii": (-161.0, -154.0, 18.4, 22.6, "HAWAII"),
     "pr":     (-68.0, -64.5, 17.3, 19.0, "CARIB"),    # Puerto Rico + USVI
     "guam":   (144.0, 146.4, 12.8, 15.6, "GUAM"),     # Guam + Marianas
+}
+
+
+# Header names for regions whose key doesn't read well upper-cased. Anything
+# missing falls back to region.upper() (CONUS, SE, GL... already read fine).
+REGION_TITLES = {
+    "north_ga_al": "North Georgia & North Alabama",
 }
 
 
@@ -640,8 +713,14 @@ def crop_region(lon180, lat, data, extent):
 
 # County boundaries: metpy's US county shapefile, cached per scale so a loop of
 # frames pays the load once. The finest layer under the state/coast lines -- a
-# thin, faint cyan mesh that lets a viewer place an echo down to the county
-# without competing with the (bolder, dotted) state borders above it.
+# thin, faint mesh that lets a viewer place an echo down to the county without
+# competing with the (bolder, dotted) state borders above it.
+#
+# Steel blue, NOT the cyan accent, and the same value the weather_maps and
+# sat.py county layers use so the three engines match: cyan is the state/coast
+# tier, and on a radar frame it also sits in the reflectivity ramp's own blues,
+# where a reference line has no business being.
+COUNTY_COLOR = '#8FA9BC'
 _COUNTY_FEATURES = {}
 
 
@@ -661,12 +740,12 @@ def _county_feature(scale):
     return feat
 
 
-def _add_counties(ax, extent, color=GLASS_ACCENT):
+def _add_counties(ax, extent, color=COUNTY_COLOR):
     """Draw US county lines over `ax`, resolution scaled to the view width so a
     CONUS frame stays light (coarse 20m) while a tight sector gets crisp detail
     (500k). Drawn above the radar mesh but below the state/coast lines (and the
-    WWA polygons), styled as a faint cyan mesh. Best-effort: any failure is
-    swallowed so the frame still renders."""
+    WWA polygons), styled as a faint steel mesh (see COUNTY_COLOR). Best-effort:
+    any failure is swallowed so the frame still renders."""
     lon_span = abs(extent[1] - extent[0])
     scale = '20m' if lon_span > 26 else ('5m' if lon_span > 11 else '500k')
     feat = _county_feature(scale)
@@ -719,6 +798,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                       projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     ax.set_facecolor(MAP_BG)
+    draw_radar_terrain(ax)
 
     # Winterize (precip-type recolor) when requested and HRRR ptype covers this
     # CONUS view. OCONUS domains (Alaska/Hawaii/PR/Guam) have no HRRR, so they
@@ -744,7 +824,12 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         # Primary roads + population-decluttered city dots/labels + Interstate
         # shields -- the identical reference overlay the satellite frames carry, so
         # a radar frame reads like a sat frame. Cities thin themselves by zoom.
-        draw_us_overlays(ax, extent)
+        # z_lift raises the POINT reference (dots 13 / shields 14.5 / names 15)
+        # clear of the WWA band below, so a warning's hatch can never bury the
+        # place name that tells you where it is. Applied unconditionally so a
+        # frame looks identical with and without --wwa; the roads stay at 10/11,
+        # under the hazard fills, where they still read through.
+        draw_us_overlays(ax, extent, z_lift=_REF_Z_LIFT)
     else:                                                  # pragma: no cover
         import cartopy.feature as cfeature
         ax.add_feature(cfeature.COASTLINE.with_scale('50m'), edgecolor=GLASS_ACCENT, lw=1.0)
@@ -754,16 +839,19 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         ax.add_feature(cfeature.STATES.with_scale('10m'), edgecolor=GLASS_ACCENT,
                        linestyle=':', lw=0.5, alpha=0.5)
 
-    # --- Active NWS Watch/Warning/Advisory polygons (zorder 12: above the radar
-    #     + reference overlay so the warning boxes stay prominent; fills stay
-    #     translucent so echoes and city labels read through). Single frames
-    #     fetch here; animations pass a pre-fetched list so the API is hit once. ---
+    # --- Active NWS Watch/Warning/Advisory polygons (zorder 12/12.02: above the
+    #     radar + the roads so the warning boxes stay prominent; fills stay
+    #     translucent so echoes read through. City dots/shields/names ride ABOVE
+    #     at 13/14.5/15 via _REF_Z_LIFT -- geography you navigate by outranks the
+    #     hazard hatch). Single frames fetch here; animations pass a pre-fetched
+    #     list so the API is hit once. ---
     n_wwa = 0
     if wwa and _HAVE_WWA:
         alerts = wwa_alerts
         if alerts is None:
             try:
-                alerts, _ = wwa_overlay.fetch_alerts(extent, winter=True)
+                alerts, _ = wwa_overlay.fetch_alerts(extent, winter=True,
+                                                     tiers=WWA_TIERS)
             except Exception as e:
                 log.warning("WWA fetch failed (%s); rendering without warnings.", e)
                 alerts = []
@@ -809,7 +897,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     # Header.
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
     label = PRODUCT_TITLE.get(product, "Base Reflectivity")
-    title_top = f"MRMS {label} — {region.upper()}"
+    title_top = f"MRMS {label} — {REGION_TITLES.get(region, region.upper())}"
     title_bot = f"{vstr}  ·  {product}  ·  NOAA/MRMS"
     if winter_types:
         title_bot += "  ·  winterized (HRRR p-type)"
@@ -972,11 +1060,15 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
     n_frames = max(2, int(n_frames))
     fps = max(1, int(fps))
 
+    # DEM into the shared cache BEFORE the pool spawns (see warm_terrain_cache).
+    warm_terrain_cache(_extent)
+
     # One WWA fetch for the whole loop (not per frame).
     wwa_alerts = None
     if wwa and _HAVE_WWA:
         try:
-            wwa_alerts, _ = wwa_overlay.fetch_alerts(_extent, winter=True)
+            wwa_alerts, _ = wwa_overlay.fetch_alerts(_extent, winter=True,
+                                                     tiers=WWA_TIERS)
             log.info("WWA: %d active hazard polygon(s) for the loop.", len(wwa_alerts))
         except Exception as e:
             log.warning("WWA fetch failed (%s); loop renders without warnings.", e)
@@ -1152,6 +1244,11 @@ def main(argv=None):
                               "(default: on)")
     wwa_grp.add_argument('--no-wwa', dest='wwa', action='store_false',
                          help="Disable the NWS warning overlay")
+    p.add_argument('--wwa-advisories', action='store_true',
+                   help="Also overlay the ADVISORY tier (heat/fog/wind/air "
+                        "quality). Off by default: the overlay carries watches, "
+                        "warnings and Special Weather Statements only, so the "
+                        "broad advisory areas can't bury the storm boxes.")
     win_grp = p.add_mutually_exclusive_group()
     win_grp.add_argument('--winterize', dest='winterize', action='store_const',
                          const='on', default='auto',
@@ -1168,7 +1265,19 @@ def main(argv=None):
                               "(default: on)")
     cty_grp.add_argument('--no-counties', dest='counties', action='store_false',
                          help="Disable the county boundary overlay")
+    p.add_argument('--no-topo', action='store_true',
+                   help="Disable the ETOPO terrain shading under the echoes "
+                        "(default: on; FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
+
+    if args.no_topo:
+        # Env, not a module flag: spawn-pool workers re-import this module and
+        # inherit the environment, so the gate reaches every frame.
+        os.environ['FB_NO_TOPO'] = '1'
+
+    if args.wwa_advisories and _HAVE_WWA:
+        global WWA_TIERS
+        WWA_TIERS = None                       # every tier, advisories included
 
     if args.extent is not None:
         # Register the box as a runtime region: everything downstream

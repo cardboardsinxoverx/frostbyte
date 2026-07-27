@@ -328,19 +328,25 @@ def _panels(P):
 # ===========================================================================
 # FIGURE
 # ===========================================================================
-def _plume_panel(ax, times, data, control_idx, color, fill_lo_hi=True):
-    """Draw one plume: member spaghetti + 10-90% envelope + mean + control."""
+def _plume_panel(ax, times, data, control_idx, color, fill_lo_hi=True,
+                 show_median=False):
+    """Draw one plume: member spaghetti + 10-90% envelope + mean + control.
+    `show_median` adds a dotted per-step median — used on cumulative precip,
+    where the mean alone overstates rain when only a wet minority of members
+    fires (the mean of an accumulation can only ever climb)."""
     finite = np.isfinite(data)
     # Spread envelope (per step percentiles over members present).
     p10 = np.full(data.shape[1], np.nan)
     p90 = np.full(data.shape[1], np.nan)
     p25 = np.full(data.shape[1], np.nan)
     p75 = np.full(data.shape[1], np.nan)
+    p50 = np.full(data.shape[1], np.nan)
     mean = np.full(data.shape[1], np.nan)
     for s in range(data.shape[1]):
         col = data[finite[:, s], s]
         if col.size:
-            p10[s], p25[s], p75[s], p90[s] = np.percentile(col, [10, 25, 75, 90])
+            p10[s], p25[s], p50[s], p75[s], p90[s] = \
+                np.percentile(col, [10, 25, 50, 75, 90])
             mean[s] = col.mean()
     if fill_lo_hi:
         ax.fill_between(times, p10, p90, color=color, alpha=0.14, zorder=1,
@@ -358,6 +364,10 @@ def _plume_panel(ax, times, data, control_idx, color, fill_lo_hi=True):
                 linestyle=(0, (5, 2)), zorder=3, label='Control')
     ax.plot(times, mean, color=color, linewidth=2.8, zorder=4,
             path_effects=TEXT_OUTLINE, label='Ensemble mean')
+    if show_median:
+        ax.plot(times, p50, color=color, linewidth=2.0, zorder=4.2,
+                linestyle=(0, (1, 1.4)), path_effects=TEXT_OUTLINE,
+                label='Ensemble median')
     return mean
 
 
@@ -399,7 +409,8 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
             ax.plot(times, mn, color='#c8d2df', alpha=0.7, linewidth=1.2,
                     linestyle=(0, (1, 1.5)), zorder=0.5, label='Normal mean')
         _plume_panel(ax, times, series[key], control_idx, colors[key],
-                     fill_lo_hi=(key != "Cumulative precip (in)"))
+                     fill_lo_hi=(key != "Cumulative precip (in)"),
+                     show_median=(key == "Cumulative precip (in)"))
         ax.set_ylabel(key, color='#00BFFF', fontsize=11, fontweight='bold',
                       path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
         if i == 0:
@@ -423,7 +434,8 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
              f"{P['cycle']:%Y-%m-%d %HZ} cycle   ·   {nmem} members")
     draw_frostbyte_header(fig, title, x0=0.07, x1=0.965, band_bottom=0.955)
     fig.text(0.07, 0.938, "Shaded = 10–90% & 25–75% inter-member spread   ·   "
-             "bold = ensemble mean   ·   dashed white = control",
+             "bold = ensemble mean   ·   dotted = precip median   ·   "
+             "dashed white = control",
              fontsize=10, color=GLASS_ACCENT, fontweight='bold',
              path_effects=TEXT_OUTLINE, ha='left', va='center')
 

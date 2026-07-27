@@ -8,7 +8,9 @@ the active NWS alert polygons on top. Keeps the reactive header banner (flips to
 "TORNADO WARNING" red mode, etc.) that used to live on the main map.
 
 Run:
-    .venv-1/bin/python ga_wwa.py
+    .venv-1/bin/python ga_wwa.py                    # convective hazards
+    .venv-1/bin/python ga_wwa.py --non-convective   # synoptic watches + warnings
+    .venv-1/bin/python ga_wwa.py --advisories       # advisories only
 """
 import os
 import sys
@@ -115,6 +117,86 @@ def _flood_style(event):
 # reads as a thunderstorm.
 TROPICAL_COLOR = "#FF00FF"
 
+# --- Statement products (SPS / MWS) --------------------------------------------
+# The Special Weather Statement is the sub-severe heads-up -- "a strong
+# thunderstorm will impact ...", 40-50 mph gusts and pea hail, plus snow squalls,
+# dense fog and gusty winds. It isn't part of the Warning/Watch/Advisory triad,
+# but it ships the same storm-based polygon a warning does, so it belongs on this
+# map. The Marine Weather Statement is its over-water counterpart. Both get their
+# own CHARTREUSE band -- nowhere near the severe-thunderstorm dark red (#A50000),
+# the tornado red or the SPC watch orange -- and draw DASHED (see the plot loop),
+# so a statement can never be read as a severe warning at a glance. Matches the
+# shared wwa_overlay.STATEMENT_COLORS the radar/CONUS charts use.
+STATEMENT_COLORS = {
+    "Special Weather Statement": "#7FFF00",   # chartreuse
+    "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
+}
+STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+
+
+def _is_statement(event):
+    """True for the statement products this map styles (SPS / MWS)."""
+    return (event or "") in STATEMENT_COLORS
+
+
+# --- Product TIERS -------------------------------------------------------------
+# Watches + warnings are the actionable hazards; advisories (plus the non-triad
+# alerts like Air Quality) are the broad, low-urgency tier. The two ride SEPARATE
+# maps (bare run vs. --advisories), because together the sprawling advisory areas
+# bury the tight storm boxes. The SPS/MWS statements group with the WATCHES AND
+# WARNINGS: a strong-storm SPS is the sub-severe rung right below a Severe
+# Thunderstorm Warning, so it belongs beside the warning boxes. Mirrors
+# wwa_overlay.alert_tier, the shared source of truth the CONUS/radar charts use.
+TIER_WARNING, TIER_WATCH, TIER_ADVISORY, TIER_STATEMENT = (
+    "warning", "watch", "advisory", "statement")
+WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH, TIER_STATEMENT)
+ADVISORY_TIERS = (TIER_ADVISORY,)
+
+
+def _alert_tier(event):
+    """'warning' | 'watch' | 'statement' | 'advisory' for an NWS event name."""
+    e = event or ""
+    if _is_statement(e):
+        return TIER_STATEMENT
+    if e.endswith("Warning"):
+        return TIER_WARNING
+    if e.endswith("Watch"):
+        return TIER_WATCH
+    return TIER_ADVISORY
+
+
+# --- CONVECTIVE vs NON-CONVECTIVE ----------------------------------------------
+# The second split axis: thunderstorm-driven, short-fused, storm-based products
+# (what you watch radar for) vs. the broad synoptic hazards (winter, heat/cold,
+# wind, fog, fire, marine, tropical, coastal). Flash flooding rides with
+# convection -- same storm, same timescale; areal/river/coastal flooding is
+# hydrology and stays non-convective. There is no convective ADVISORY: NWS has
+# no "Severe Thunderstorm Advisory" -- the sub-severe convective rung is the SPS
+# (a Statement), so the advisory tier is non-convective by construction.
+# Mirrors wwa_overlay.is_convective.
+CONVECTIVE_EVENTS = {
+    "Tornado Warning", "Tornado Watch",
+    "Severe Thunderstorm Warning", "Severe Thunderstorm Watch",
+    "Special Marine Warning",          # thunderstorm over water
+    "Snow Squall Warning",             # convective snow band, short-fused polygon
+    "Flash Flood Warning", "Flash Flood Watch",
+    "Dust Storm Warning",              # haboob = convective outflow
+}
+
+
+def _is_convective(alert):
+    """True if this alert is a thunderstorm-driven hazard.
+
+    Statements need more than the name: NWS files BOTH the strong-thunderstorm
+    SPS and the non-convective one (dense fog, gusty winds) under the same
+    "Special Weather Statement" event. The convective one is issued as its own
+    storm-based POLYGON, the other by UGC zone -- and get_nws_alerts resolves
+    zone products through the UGC lookup, flagging them 'zone'."""
+    event = alert.get("event", "") or ""
+    if _is_statement(event):
+        return not alert.get("zone")
+    return event in CONVECTIVE_EVENTS
+
 
 def _tier_hatch(event):
     """Product-tier hatch shared by every non-flood event so the tier reads at a
@@ -141,6 +223,8 @@ def _wwa_style(event, base_color):
     fstyle = _flood_style(event)
     if fstyle:
         return fstyle
+    if _is_statement(event):
+        return STATEMENT_COLORS[event], STATEMENT_HATCH
     hatch = _tier_hatch(event)
     if event == "Tornado Warning":
         return "#FF0000", hatch
@@ -177,9 +261,25 @@ def _clip_polygon_to_ga(poly_coords, ga_poly):
         return [poly_coords]
 
 
-def generate_ga_wwa_map():
+def generate_ga_wwa_map(kind='conv'):
+    """Render ONE slice of the Georgia hazard picture:
+        kind='conv'     -> the thunderstorm hazards: tornado / severe tstorm
+                           watches + warnings, flash flood, snow squall, special
+                           marine, dust storm, and the storm-based Special /
+                           Marine Weather Statements, plus the SPC watch boxes.
+                           Every tier -- no convective ADVISORY product exists.
+        kind='nonconv'  -> synoptic watches + warnings: winter, heat and cold,
+                           wind, fire, marine, tropical, coastal.
+        kind='advisory' -> the advisory tier (all non-convective).
+    Same base map, radar stack and clipping in every case -- only the alert set,
+    the banner/badge and the output name change."""
+    advisory = (kind == 'advisory')
+    conv = (kind == 'conv')
     print("\n" + "=" * 40)
-    print(" ⚠  GEORGIA WATCHES / WARNINGS / ADVISORIES MAP ")
+    kind_label = {'conv': 'CONVECTIVE HAZARDS',
+                  'nonconv': 'NON-CONVECTIVE WATCHES / WARNINGS',
+                  'advisory': 'ADVISORIES'}[kind]
+    print(f" ⚠  GEORGIA {kind_label} MAP ")
     print("=" * 40)
 
     now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
@@ -198,17 +298,33 @@ def generate_ga_wwa_map():
     for a in alerts:
         a['color'] = decide_alert_color(a.get('event', ''), a.get('severity', ''),
                                         a.get('headline', ''))
-    print(f"  {len(alerts)} active alert polygons.")
+    # Split the tiers: this map carries ONE of them (the shared 2-min alert
+    # cache above holds every active alert, so both maps ride the same fetch).
+    # Convective chart takes every tier (no convective advisory exists); the
+    # other two are the non-convective half, split warn/watch vs. advisory.
+    tiers = None if conv else (ADVISORY_TIERS if advisory else WATCH_WARN_TIERS)
+    alerts = [a for a in alerts
+              if (tiers is None or _alert_tier(a.get('event', '')) in tiers)
+              and _is_convective(a) is conv]
+    print(f"  {len(alerts)} active {kind_label.lower()} polygon(s).")
 
     # --- Reactive banner (same logic the main map used to carry) ---
     head_title, head_bg, head_text = determine_headline(alerts, None)
-    if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> WWA title
-        head_title = "Georgia · Watches · Warnings · Advisories"
+    if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> tier title
+        head_title = {
+            'conv': "Georgia · Convective Watches, Warnings & Statements",
+            'nonconv': "Georgia · Non-Convective Watches & Warnings",
+            'advisory': "Georgia · Advisories"}[kind]
 
     print("• Building FrostByte GA base map...", flush=True)
     fig, ax, clip_patch = build_ga_base_map(
         head_title, f"NWS Active Alerts · Generated: {now}",
-        header_bg=head_bg, header_text=head_text, right_badge="WWA")
+        header_bg=head_bg, header_text=head_text,
+        right_badge={'conv': "WWA", 'nonconv': "SYN", 'advisory': "ADV"}[kind],
+        # Interstate shields ride at 5.5 -- ABOVE the alert fills/hatches (5.0-5.25)
+        # so the highway reference reads through a hazard, but still UNDER the
+        # non-state gray veil (6.5) so out-of-state shields stay dimmed.
+        shield_zorder=5.5)
 
     # --- Live radar + left-margin reflectivity colorbars (the same winterized
     #     MRMS stack the main GA surface map carries). Radar paints at zorder 3.5:
@@ -236,18 +352,23 @@ def generate_ga_wwa_map():
             # Per-product WWA styling (see _wwa_style): flood greens, tornado/tropical
             # color splits, and a Warning/Watch/Advisory tier hatch for everything else.
             base_color, hatch = _wwa_style(event_name, base_color)
+            # Statements draw dashed at a lighter fill -- informational, a notch
+            # below the solid watch/warning boxes.
+            is_stmt = _is_statement(event_name)
+            fill_a = 0.15 if is_stmt else 0.22
+            ls = (0, (6, 3)) if is_stmt else '-'
             drew_any = False
             for poly_coords in alert.get('polygons', []):
                 for ga_ring in _clip_polygon_to_ga(poly_coords, ga_poly):
                     if len(ga_ring) < 3:
                         continue
                     p_fill = mpatches.Polygon(ga_ring, closed=True, facecolor=base_color,
-                                              edgecolor='none', alpha=0.22, zorder=5,
+                                              edgecolor='none', alpha=fill_a, zorder=5,
                                               transform=ccrs.PlateCarree())
                     ax.add_patch(p_fill)
                     p_hatch = mpatches.Polygon(ga_ring, closed=True, facecolor='none',
                                                edgecolor=base_color, linewidth=2.5, alpha=0.85,
-                                               hatch=hatch, zorder=5.01,
+                                               hatch=hatch, zorder=5.01, linestyle=ls,
                                                transform=ccrs.PlateCarree())
                     ax.add_patch(p_hatch)
                     if clip_patch:
@@ -259,7 +380,8 @@ def generate_ga_wwa_map():
                 if event_name not in alert_handles:
                     alert_handles[event_name] = mpatches.Patch(
                         facecolor=mcolors.to_rgba(base_color, 0.3), edgecolor=base_color,
-                        linewidth=2, hatch=hatch, label=event_name)
+                        linewidth=2, hatch=hatch, label=event_name,
+                        linestyle='--' if is_stmt else '-')
         except Exception as e:
             logging.warning(f"Failed to plot alert polygon: {e}")
     print(f"  {ga_alert_count} alert(s) with Georgia coverage.")
@@ -268,8 +390,11 @@ def generate_ga_wwa_map():
     #     already arrive via the NWS alerts feed above; this adds the
     #     SPC-issued watch OUTLINE, GA-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
-    print("• Fetching SPC watches...", flush=True)
-    spc_watches = fetch_spc_watches()
+    # SPC watches are convective by definition -- convective map only.
+    spc_watches = []
+    if conv:
+        print("• Fetching SPC watches...", flush=True)
+        spc_watches = fetch_spc_watches()
 
     n_watch = 0
     for feat in spc_watches:
@@ -298,7 +423,8 @@ def generate_ga_wwa_map():
                 alert_handles[label] = mpatches.Patch(
                     facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
                     linewidth=2.2, label=label)
-    print(f"  {n_watch} SPC watch(es) over GA.")
+    if not advisory:
+        print(f"  {n_watch} SPC watch(es) over GA.")
 
     # --- Legend (or an "all clear" banner if nothing is active) ---
     if alert_handles:
@@ -318,7 +444,9 @@ def generate_ga_wwa_map():
         outline_legend(leg, accent='red')
         ax.add_artist(leg)
     else:
-        ax.text(0.5, 0.5, "No Active Watches,\nWarnings, or Advisories",
+        ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
+                           'nonconv': "No Active Non-Convective\nWatches or Warnings",
+                           'advisory': "No Active\nAdvisories"}[kind],
                 transform=ax.transAxes, ha='center', va='center', fontsize=20,
                 fontweight='bold', color='white', zorder=100,
                 bbox=dict(boxstyle="round,pad=0.6", facecolor='#006400',
@@ -326,13 +454,22 @@ def generate_ga_wwa_map():
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
     print("• Saving...", flush=True)
-    save_frostbyte_figure(fig, "ga_wwa_alerts")
-    print("✅ WWA map complete.\n")
+    save_frostbyte_figure(fig, {'conv': "ga_wwa_alerts",
+                                'nonconv': "ga_wwanc_alerts",
+                                'advisory': "ga_wwaadv_alerts"}[kind])
+    print(f"✅ {kind_label.title()} map complete.\n")
 
 
 if __name__ == "__main__":
+    # Bare run = the convective map; --non-convective and --advisories render
+    # the other two slices (see generate_ga_wwa_map).
+    _args = sys.argv[1:]
+    _kind = ('advisory' if '--advisories' in _args
+             else 'nonconv' if ('--non-convective' in _args
+                                or '--nonconvective' in _args)
+             else 'conv')
     try:
-        generate_ga_wwa_map()
+        generate_ga_wwa_map(_kind)
     except KeyboardInterrupt:
         logging.info("WWA map cancelled by user.")
     except Exception as e:

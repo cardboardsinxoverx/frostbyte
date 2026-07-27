@@ -3302,7 +3302,11 @@ FROSTBYTE_FEATURES = ('flat-haze-alpha', 'SHIPS/LGEM/ICON', 'FBYT+FBY2', 'FBYT-e
                       'DeepMind-FGN', 'GenCast+whitelist', 'COAMPS-splice', 'swath-cal',
                       'per-tech-grace')
 
-async def fetch_nhc_atcf(storm_id, session):
+# aids=True merges every supplementary model aid into the returned deck (what the cone,
+# spaghetti and intensity charts need). aids=False stops after the official sources -- RAL
+# b-deck, aid_public a-deck for OFCL + wind radii, TCM/TCP, cone/track KMZ -- for products
+# that draw no model guidance.
+async def fetch_nhc_atcf(storm_id, session, aids=True):
     print(f"\n[DEBUG] --- ATCF PARSING INITIATED FOR {storm_id} ---")
     print(f"[DEBUG] FrostByte features wired: {', '.join(FROSTBYTE_FEATURES)}")
     obs_lats, obs_lons, lat, lon, vmax, mslp, storm_name = [], [], np.nan, np.nan, 'N/A', 'N/A', 'INVEST'
@@ -3607,167 +3611,175 @@ async def fetch_nhc_atcf(storm_id, session):
                 atcf_a_data = _refetched
     print(f"[DEBUG] A-deck phase took {time.monotonic() - _t0:.1f}s")
 
-    # Public UCAR a-deck omits the hurricane models for WPac; pull HAFS-A/-B straight from
-    # NOMADS and splice the atcfunix lines into the raw a-deck so they flow through the same
-    # parser/registry. Best-effort: empty result just leaves the Atkinson-Holliday fallback.
-    _th = time.monotonic()
-    hafs_txt = await asyncio.to_thread(_fetch_hafs_nomads, storm_id)
-    if hafs_txt:
-        atcf_a_data = ((atcf_a_data or '') + '\n' + hafs_txt).strip()
-        print(f"[DEBUG] HAFS merge: +{len(hafs_txt.splitlines())} atcfunix lines from NOMADS "
-              f"({time.monotonic() - _th:.1f}s).")
-    else:
-        print(f"[DEBUG] HAFS merge: nothing from NOMADS ({time.monotonic() - _th:.1f}s).")
+    # Supplementary model-aid merges: HAFS/HWRF/HMON, the GFS tracker, COAMPS-TC, the whole
+    # FBYT family (GFS-driven, ECMWF-driven, GEFS ensemble), ECMWF open-data HRES+ENS, and
+    # DeepMind FGN. Every one of them exists to populate df_a for the spaghetti / consensus /
+    # intensity products -- nothing below this block reads them for the observed track, the
+    # official forecast or the wind radii. Products that draw only those (marine key
+    # messages) pass aids=False and skip ~8 minutes of network here, most of it FBYT-e's
+    # ECMWF HRES GRIB pull, for guidance that would never reach their canvas.
+    if aids:
+        # Public UCAR a-deck omits the hurricane models for WPac; pull HAFS-A/-B straight from
+        # NOMADS and splice the atcfunix lines into the raw a-deck so they flow through the same
+        # parser/registry. Best-effort: empty result just leaves the Atkinson-Holliday fallback.
+        _th = time.monotonic()
+        hafs_txt = await asyncio.to_thread(_fetch_hafs_nomads, storm_id)
+        if hafs_txt:
+            atcf_a_data = ((atcf_a_data or '') + '\n' + hafs_txt).strip()
+            print(f"[DEBUG] HAFS merge: +{len(hafs_txt.splitlines())} atcfunix lines from NOMADS "
+                  f"({time.monotonic() - _th:.1f}s).")
+        else:
+            print(f"[DEBUG] HAFS merge: nothing from NOMADS ({time.monotonic() - _th:.1f}s).")
 
-    _tg = time.monotonic()
-    gfs_txt = await asyncio.to_thread(_fetch_gfs_tracker_nomads, storm_id)
-    if gfs_txt:
-        atcf_a_data = ((atcf_a_data or '') + '\n' + gfs_txt).strip()
-        print(f"[DEBUG] GFS tracker merge: +{len(gfs_txt.splitlines())} AVNO lines from NOMADS "
-              f"({time.monotonic() - _tg:.1f}s).")
-    else:
-        print(f"[DEBUG] GFS tracker merge: nothing from NOMADS ({time.monotonic() - _tg:.1f}s).")
+        _tg = time.monotonic()
+        gfs_txt = await asyncio.to_thread(_fetch_gfs_tracker_nomads, storm_id)
+        if gfs_txt:
+            atcf_a_data = ((atcf_a_data or '') + '\n' + gfs_txt).strip()
+            print(f"[DEBUG] GFS tracker merge: +{len(gfs_txt.splitlines())} AVNO lines from NOMADS "
+                  f"({time.monotonic() - _tg:.1f}s).")
+        else:
+            print(f"[DEBUG] GFS tracker merge: nothing from NOMADS ({time.monotonic() - _tg:.1f}s).")
 
-    # Navy COAMPS-TC (CTCX/CTCI): absent from the public feeds, present in TCGP's fnmoc/ +
-    # nrlmry/ side-channels (and the Navy's own ATCF dirs). Splice like HAFS/AVNO above; the
-    # existing 'COAMPS-TC' entry in DETERMINISTIC_MODEL_IDS then lights up with no other change.
-    _tc = time.monotonic()
-    coamps_txt = await asyncio.to_thread(_fetch_coamps_tc_adeck, storm_id, atcf_a_data or '')
-    if coamps_txt:
-        atcf_a_data = ((atcf_a_data or '') + '\n' + coamps_txt).strip()
-        print(f"[DEBUG] COAMPS-TC merge complete: +{len(coamps_txt.splitlines())} CTCX/CTCI "
-              f"lines ({time.monotonic() - _tc:.1f}s).")
-    else:
-        print(f"[DEBUG] COAMPS-TC merge: no Navy tracker lines from any source "
-              f"({time.monotonic() - _tc:.1f}s).")
+        # Navy COAMPS-TC (CTCX/CTCI): absent from the public feeds, present in TCGP's fnmoc/ +
+        # nrlmry/ side-channels (and the Navy's own ATCF dirs). Splice like HAFS/AVNO above; the
+        # existing 'COAMPS-TC' entry in DETERMINISTIC_MODEL_IDS then lights up with no other change.
+        _tc = time.monotonic()
+        coamps_txt = await asyncio.to_thread(_fetch_coamps_tc_adeck, storm_id, atcf_a_data or '')
+        if coamps_txt:
+            atcf_a_data = ((atcf_a_data or '') + '\n' + coamps_txt).strip()
+            print(f"[DEBUG] COAMPS-TC merge complete: +{len(coamps_txt.splitlines())} CTCX/CTCI "
+                  f"lines ({time.monotonic() - _tc:.1f}s).")
+        else:
+            print(f"[DEBUG] COAMPS-TC merge: no Navy tracker lines from any source "
+                  f"({time.monotonic() - _tc:.1f}s).")
 
-    # FBYT -- the FrostByte HOUSE aid (fbyt.py): beta-advection track on GFS deep-layer
-    # steering + LGEM-style intensity, initialized from the b-deck fix parsed above. Emits
-    # standard ATCF lines spliced like every merge above; the 'FBYT' registry entry, the
-    # intensity-chart color, and the a-deck audit then treat it as a first-class aid.
-    # Best-effort like the rest: any failure just means no purple line this cycle.
-    _tf = time.monotonic()
-    try:
-        from fbyt import fetch_fbyt_atcf as _fbyt_fetch
-        _fb_init = None
-        if np.isfinite(lat) and np.isfinite(lon) and vmax != 'N/A':
-            try:
-                _fb_dtg = (_bd['time'][-1].strftime('%Y%m%d%H')
-                           if (_bd is not None and len(_bd.get('time', [])))
-                           else datetime.now(timezone.utc).replace(
-                               minute=0, second=0, microsecond=0).strftime('%Y%m%d%H'))
-            except Exception:
-                _fb_dtg = datetime.now(timezone.utc).strftime('%Y%m%d%H')
-            _fb_init = {'dtg': _fb_dtg, 'lat': float(lat), 'lon': float(lon),
-                        'vmax': float(vmax), 'mslp': (float(mslp) if mslp != 'N/A' else None)}
-        if _fb_init:
-            fbyt_txt = await asyncio.to_thread(_fbyt_fetch, storm_id, _fb_init)
-            if fbyt_txt:
-                atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_txt).strip()
-                print(f"[DEBUG] FBYT merge: +{len(fbyt_txt.splitlines())} house-aid lines "
-                      f"({time.monotonic() - _tf:.1f}s).")
-            else:
-                print(f"[DEBUG] FBYT merge: house aid produced nothing "
-                      f"({time.monotonic() - _tf:.1f}s).")
-            # FBYT-e: the SAME house model, but its steering/intensity environment is the
-            # ECMWF HRES (open-data) instead of GFS -- a genuinely independent deterministic
-            # house aid (fbyt_e.py -> tech FBYE). Best-effort like every merge here.
-            _tfE = time.monotonic()
-            try:
-                from fbyt_e import fetch_fbyt_e_atcf as _fbyt_e_fetch
-                fbyt_e_txt = await asyncio.to_thread(_fbyt_e_fetch, storm_id, _fb_init)
-                if fbyt_e_txt:
-                    atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_e_txt).strip()
-                    print(f"[DEBUG] FBYT-e merge: +{len(fbyt_e_txt.splitlines())} ECMWF-driven "
-                          f"house-aid lines ({time.monotonic() - _tfE:.0f}s).")
+        # FBYT -- the FrostByte HOUSE aid (fbyt.py): beta-advection track on GFS deep-layer
+        # steering + LGEM-style intensity, initialized from the b-deck fix parsed above. Emits
+        # standard ATCF lines spliced like every merge above; the 'FBYT' registry entry, the
+        # intensity-chart color, and the a-deck audit then treat it as a first-class aid.
+        # Best-effort like the rest: any failure just means no purple line this cycle.
+        _tf = time.monotonic()
+        try:
+            from fbyt import fetch_fbyt_atcf as _fbyt_fetch
+            _fb_init = None
+            if np.isfinite(lat) and np.isfinite(lon) and vmax != 'N/A':
+                try:
+                    _fb_dtg = (_bd['time'][-1].strftime('%Y%m%d%H')
+                               if (_bd is not None and len(_bd.get('time', [])))
+                               else datetime.now(timezone.utc).replace(
+                                   minute=0, second=0, microsecond=0).strftime('%Y%m%d%H'))
+                except Exception:
+                    _fb_dtg = datetime.now(timezone.utc).strftime('%Y%m%d%H')
+                _fb_init = {'dtg': _fb_dtg, 'lat': float(lat), 'lon': float(lon),
+                            'vmax': float(vmax), 'mslp': (float(mslp) if mslp != 'N/A' else None)}
+            if _fb_init:
+                fbyt_txt = await asyncio.to_thread(_fbyt_fetch, storm_id, _fb_init)
+                if fbyt_txt:
+                    atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_txt).strip()
+                    print(f"[DEBUG] FBYT merge: +{len(fbyt_txt.splitlines())} house-aid lines "
+                          f"({time.monotonic() - _tf:.1f}s).")
                 else:
-                    print(f"[DEBUG] FBYT-e merge: nothing this cycle "
-                          f"({time.monotonic() - _tfE:.0f}s).")
-            except ImportError:
-                print("[DEBUG] FBYT-e merge: fbyt_e.py not present; skipping.")
-            except Exception as _fee2:
-                print(f"[DEBUG] FBYT-e merge failed ({type(_fee2).__name__}: {_fee2}); continuing.")
-            # FBYT-ens: the house aid re-run through each GEFS member's atmosphere.
-            _tfe = time.monotonic()
-            try:
-                from fbyt_ensemble import fetch_fbyt_ens_atcf as _fbyt_ens_fetch
-                fbyt_ens_txt = await asyncio.to_thread(_fbyt_ens_fetch, storm_id, _fb_init)
-                if fbyt_ens_txt:
-                    atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_ens_txt).strip()
-                    print(f"[DEBUG] FBYT-ens merge: +{len(fbyt_ens_txt.splitlines())} lines "
-                          f"({time.monotonic() - _tfe:.0f}s).")
-                else:
-                    print(f"[DEBUG] FBYT-ens merge: nothing this cycle "
-                          f"({time.monotonic() - _tfe:.0f}s).")
-            except ImportError:
-                print("[DEBUG] FBYT-ens merge: fbyt_ensemble.py not present; skipping.")
-            except Exception as _fee:
-                print(f"[DEBUG] FBYT-ens merge failed ({type(_fee).__name__}: {_fee}); continuing.")
-        else:
-            print("[DEBUG] FBYT merge: skipped (no usable initial fix).")
-    except ImportError:
-        print("[DEBUG] FBYT merge: fbyt.py not present alongside this script; skipping.")
-    except Exception as _fe:
-        print(f"[DEBUG] FBYT merge failed ({type(_fe).__name__}: {_fe}); continuing.")
-
-    # ECMWF Open Data (IFS HRES + ENS) cyclone tracks -> ECMF deterministic (real oper-tf
-    # HRES), EP01..EP50 perturbed + EE00 control (EPS family), EEMN mean. CC-BY-4.0 open
-    # feed, ~4h lagged, 0.25 deg. Never raises; '' on any failure. Rows are stamped with
-    # the ECMWF CYCLE dtg (so "@18z" labels + the freshness gate stay honest), and the
-    # current deck text is passed so official EEMN/EP## rows (NCEP tracker, classified
-    # storms) win over the open-data copy instead of interleaving into zigzag tracks.
-    _te = time.monotonic()
-    try:
-        from ecmwf_od import fetch_ecmwf_od_atcf as _ecmwf_fetch
-        _ec_init = None
-        if np.isfinite(lat) and np.isfinite(lon) and vmax != 'N/A':
-            try:
-                _ec_dtg = (_bd['time'][-1].strftime('%Y%m%d%H')
-                           if (_bd is not None and len(_bd.get('time', [])))
-                           else datetime.now(timezone.utc).replace(
-                               minute=0, second=0, microsecond=0).strftime('%Y%m%d%H'))
-            except Exception:
-                _ec_dtg = datetime.now(timezone.utc).strftime('%Y%m%d%H')
-            _ec_init = {'dtg': _ec_dtg, 'lat': float(lat), 'lon': float(lon),
-                        'vmax': float(vmax), 'mslp': (float(mslp) if mslp != 'N/A' else None),
-                        'name': storm_name}
-        if _ec_init:
-            ecmwf_txt = await asyncio.to_thread(
-                lambda: _ecmwf_fetch(storm_id, _ec_init, existing_deck=atcf_a_data or ''))
-            if ecmwf_txt:
-                atcf_a_data = ((atcf_a_data or '') + '\n' + ecmwf_txt).strip()
-                print(f"[DEBUG] ECMWF-OD merge: +{len(ecmwf_txt.splitlines())} lines "
-                      f"({time.monotonic() - _te:.1f}s).")
+                    print(f"[DEBUG] FBYT merge: house aid produced nothing "
+                          f"({time.monotonic() - _tf:.1f}s).")
+                # FBYT-e: the SAME house model, but its steering/intensity environment is the
+                # ECMWF HRES (open-data) instead of GFS -- a genuinely independent deterministic
+                # house aid (fbyt_e.py -> tech FBYE). Best-effort like every merge here.
+                _tfE = time.monotonic()
+                try:
+                    from fbyt_e import fetch_fbyt_e_atcf as _fbyt_e_fetch
+                    fbyt_e_txt = await asyncio.to_thread(_fbyt_e_fetch, storm_id, _fb_init)
+                    if fbyt_e_txt:
+                        atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_e_txt).strip()
+                        print(f"[DEBUG] FBYT-e merge: +{len(fbyt_e_txt.splitlines())} ECMWF-driven "
+                              f"house-aid lines ({time.monotonic() - _tfE:.0f}s).")
+                    else:
+                        print(f"[DEBUG] FBYT-e merge: nothing this cycle "
+                              f"({time.monotonic() - _tfE:.0f}s).")
+                except ImportError:
+                    print("[DEBUG] FBYT-e merge: fbyt_e.py not present; skipping.")
+                except Exception as _fee2:
+                    print(f"[DEBUG] FBYT-e merge failed ({type(_fee2).__name__}: {_fee2}); continuing.")
+                # FBYT-ens: the house aid re-run through each GEFS member's atmosphere.
+                _tfe = time.monotonic()
+                try:
+                    from fbyt_ensemble import fetch_fbyt_ens_atcf as _fbyt_ens_fetch
+                    fbyt_ens_txt = await asyncio.to_thread(_fbyt_ens_fetch, storm_id, _fb_init)
+                    if fbyt_ens_txt:
+                        atcf_a_data = ((atcf_a_data or '') + '\n' + fbyt_ens_txt).strip()
+                        print(f"[DEBUG] FBYT-ens merge: +{len(fbyt_ens_txt.splitlines())} lines "
+                              f"({time.monotonic() - _tfe:.0f}s).")
+                    else:
+                        print(f"[DEBUG] FBYT-ens merge: nothing this cycle "
+                              f"({time.monotonic() - _tfe:.0f}s).")
+                except ImportError:
+                    print("[DEBUG] FBYT-ens merge: fbyt_ensemble.py not present; skipping.")
+                except Exception as _fee:
+                    print(f"[DEBUG] FBYT-ens merge failed ({type(_fee).__name__}: {_fee}); continuing.")
             else:
-                print(f"[DEBUG] ECMWF-OD merge: nothing this cycle "
-                      f"({time.monotonic() - _te:.1f}s).")
-        else:
-            print("[DEBUG] ECMWF-OD merge: skipped (no usable initial fix).")
-    except ImportError:
-        print("[DEBUG] ECMWF-OD merge: ecmwf_od.py not present; skipping.")
-    except Exception as _ee:
-        print(f"[DEBUG] ECMWF-OD merge failed ({type(_ee).__name__}: {_ee}); continuing.")
+                print("[DEBUG] FBYT merge: skipped (no usable initial fix).")
+        except ImportError:
+            print("[DEBUG] FBYT merge: fbyt.py not present alongside this script; skipping.")
+        except Exception as _fe:
+            print(f"[DEBUG] FBYT merge failed ({type(_fe).__name__}: {_fe}); continuing.")
 
-    # Google DeepMind FGN (GDMN mean + F000-F049 members): NHC's public decks carry it for
-    # AL/EP, but JTWC's WPac deck is gated, so it never reaches the open RAL feed. The
-    # deepmind_fgn module pulls it from Weather Lab's public object storage (hint-URL
-    # driven, one-time DevTools harvest -- see the module docstring) and converts whatever
-    # format it finds (ATCF/CSV/JSON) into the GDMN/F0xx techs the registry already knows.
-    _tg2 = time.monotonic()
-    try:
-        from deepmind_fgn import fetch_fgn_atcf as _fgn_fetch
-        fgn_txt = await asyncio.to_thread(_fgn_fetch, storm_id, storm_name)
-        if fgn_txt:
-            atcf_a_data = ((atcf_a_data or '') + '\n' + fgn_txt).strip()
-            print(f"[DEBUG] DeepMind FGN merge: +{len(fgn_txt.splitlines())} GDMN/F0xx lines "
-                  f"({time.monotonic() - _tg2:.1f}s).")
-        else:
-            print(f"[DEBUG] DeepMind FGN merge: no Weather Lab data "
-                  f"({time.monotonic() - _tg2:.1f}s).")
-    except ImportError:
-        print("[DEBUG] DeepMind FGN merge: deepmind_fgn.py not present; skipping.")
-    except Exception as _ge:
-        print(f"[DEBUG] DeepMind FGN merge failed ({type(_ge).__name__}: {_ge}); continuing.")
+        # ECMWF Open Data (IFS HRES + ENS) cyclone tracks -> ECMF deterministic (real oper-tf
+        # HRES), EP01..EP50 perturbed + EE00 control (EPS family), EEMN mean. CC-BY-4.0 open
+        # feed, ~4h lagged, 0.25 deg. Never raises; '' on any failure. Rows are stamped with
+        # the ECMWF CYCLE dtg (so "@18z" labels + the freshness gate stay honest), and the
+        # current deck text is passed so official EEMN/EP## rows (NCEP tracker, classified
+        # storms) win over the open-data copy instead of interleaving into zigzag tracks.
+        _te = time.monotonic()
+        try:
+            from ecmwf_od import fetch_ecmwf_od_atcf as _ecmwf_fetch
+            _ec_init = None
+            if np.isfinite(lat) and np.isfinite(lon) and vmax != 'N/A':
+                try:
+                    _ec_dtg = (_bd['time'][-1].strftime('%Y%m%d%H')
+                               if (_bd is not None and len(_bd.get('time', [])))
+                               else datetime.now(timezone.utc).replace(
+                                   minute=0, second=0, microsecond=0).strftime('%Y%m%d%H'))
+                except Exception:
+                    _ec_dtg = datetime.now(timezone.utc).strftime('%Y%m%d%H')
+                _ec_init = {'dtg': _ec_dtg, 'lat': float(lat), 'lon': float(lon),
+                            'vmax': float(vmax), 'mslp': (float(mslp) if mslp != 'N/A' else None),
+                            'name': storm_name}
+            if _ec_init:
+                ecmwf_txt = await asyncio.to_thread(
+                    lambda: _ecmwf_fetch(storm_id, _ec_init, existing_deck=atcf_a_data or ''))
+                if ecmwf_txt:
+                    atcf_a_data = ((atcf_a_data or '') + '\n' + ecmwf_txt).strip()
+                    print(f"[DEBUG] ECMWF-OD merge: +{len(ecmwf_txt.splitlines())} lines "
+                          f"({time.monotonic() - _te:.1f}s).")
+                else:
+                    print(f"[DEBUG] ECMWF-OD merge: nothing this cycle "
+                          f"({time.monotonic() - _te:.1f}s).")
+            else:
+                print("[DEBUG] ECMWF-OD merge: skipped (no usable initial fix).")
+        except ImportError:
+            print("[DEBUG] ECMWF-OD merge: ecmwf_od.py not present; skipping.")
+        except Exception as _ee:
+            print(f"[DEBUG] ECMWF-OD merge failed ({type(_ee).__name__}: {_ee}); continuing.")
+
+        # Google DeepMind FGN (GDMN mean + F000-F049 members): NHC's public decks carry it for
+        # AL/EP, but JTWC's WPac deck is gated, so it never reaches the open RAL feed. The
+        # deepmind_fgn module pulls it from Weather Lab's public object storage (hint-URL
+        # driven, one-time DevTools harvest -- see the module docstring) and converts whatever
+        # format it finds (ATCF/CSV/JSON) into the GDMN/F0xx techs the registry already knows.
+        _tg2 = time.monotonic()
+        try:
+            from deepmind_fgn import fetch_fgn_atcf as _fgn_fetch
+            fgn_txt = await asyncio.to_thread(_fgn_fetch, storm_id, storm_name)
+            if fgn_txt:
+                atcf_a_data = ((atcf_a_data or '') + '\n' + fgn_txt).strip()
+                print(f"[DEBUG] DeepMind FGN merge: +{len(fgn_txt.splitlines())} GDMN/F0xx lines "
+                      f"({time.monotonic() - _tg2:.1f}s).")
+            else:
+                print(f"[DEBUG] DeepMind FGN merge: no Weather Lab data "
+                      f"({time.monotonic() - _tg2:.1f}s).")
+        except ImportError:
+            print("[DEBUG] DeepMind FGN merge: deepmind_fgn.py not present; skipping.")
+        except Exception as _ge:
+            print(f"[DEBUG] DeepMind FGN merge failed ({type(_ge).__name__}: {_ge}); continuing.")
 
     df_a = pd.DataFrame()
     official_forecast = None
@@ -3796,53 +3808,61 @@ async def fetch_nhc_atcf(storm_id, session):
         df_a['mslp'] = pd.to_numeric(df_a['mslp'], errors='coerce')
         df_a['model'] = df_a['model'].astype(str).str.strip()
 
-        # A-deck source audit. The a-deck is fetched into memory (never written to disk), so
-        # there's nothing local to grep. Dump the raw feed next to the outputs and print every
-        # tech ID it actually carries, flagging whether the hurricane models / NAVGEM that JTWC
-        # cites are even present in THIS (public UCAR) mirror. If they're missing here, no
-        # registry change will surface them -- the feed itself doesn't have them.
-        try:
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
-            _raw_path = os.path.join(OUTPUT_DIR, f'adeck_{storm_id.lower()}.dat')
-            with open(_raw_path, 'w') as _fh:
-                _fh.write(atcf_a_data)
-            # Roll a numbered snapshot into the per-storm archive under data/, so the
-            # deck's whole evolution is kept (not just this run's latest) for verification
-            # and replays. Best-effort; a full DATA_DIR must never break the render.
+        # With aids=False the deck carries only the official forecast + radii, so writing
+        # it out would leave a thin adeck_*.dat next to the outputs and -- worse -- bank a
+        # guidance-free snapshot in the rolling archive that no verification pass can
+        # compare against a full one. Skip the dump, the archive roll and the tech audit.
+        if aids:
+            # A-deck source audit. The a-deck is fetched into memory (never written to disk), so
+            # there's nothing local to grep. Dump the raw feed next to the outputs and print every
+            # tech ID it actually carries, flagging whether the hurricane models / NAVGEM that JTWC
+            # cites are even present in THIS (public UCAR) mirror. If they're missing here, no
+            # registry change will surface them -- the feed itself doesn't have them.
             try:
-                import fb_adeck_archive
-                _arch = fb_adeck_archive.archive_adeck(atcf_a_data, storm_id)
-                if _arch:
-                    _apath, _created = _arch
-                    print(f"[DEBUG] A-deck archive: "
-                          f"{'+snapshot' if _created else 'unchanged since last run'} "
-                          f"-> {_apath}")
-            except Exception as _ae:
-                print(f"[DEBUG] A-deck archive skipped: {_ae}")
-            _ids = sorted(df_a['model'].dropna().astype(str).str.strip().unique())
-            _wanted = {'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'HFAI': 'HAFS-A(int)',
-                       'HFBI': 'HAFS-B(int)', 'NVGM': 'NAVGEM', 'NVGI': 'NAVGEM(int)',
-                       'AVNO': 'GFS', 'HWRF': 'HWRF', 'HMON': 'HMON', 'ECMF': 'ECMWF',
-                       'CTCX': 'COAMPS-TC', 'CTCI': 'COAMPS-TC(int)',
-                       'COTC': 'COAMPS-TC(NAVGEM)', 'FBYT': 'FBYT (house)',
-                       'FBYE': 'FBYT-e',
-                       'GDMN': 'DeepMind', 'GDMI': 'DeepMind(int)', 'GNCM': 'GenCast',
-                       'FBY2': 'FBYT-dry', 'FEMN': 'FBYT ens mean',
-                       'DSHP': 'Decay-SHIPS', 'SHIP': 'SHIPS', 'LGEM': 'LGEM',
-                       'ICON': 'Int consensus', 'IVCN': 'Int consensus'}
-            _found = {k: v for k, v in _wanted.items() if k in _ids}
-            _missing = {k: v for k, v in _wanted.items() if k not in _ids}
-            _has_fbyt = 'FBYT' in _ids
-            print("\n" + "=" * 68)
-            print(f"  A-DECK DATA FILE  ->  {_raw_path}")
-            print(f"  Raw ATCF model guidance for {storm_id}: {len(_ids)} tech IDs"
-                  f"{', including FBYT' if _has_fbyt else ''}. Open in any text editor.")
-            print("=" * 68 + "\n")
-            print(f"[DEBUG] A-deck tech IDs present: {_ids}")
-            print(f"[DEBUG] Key aids FOUND in feed:   {sorted(set(_found.values()))}")
-            print(f"[DEBUG] Key aids MISSING in feed: {sorted(set(_missing.values()))}")
-        except Exception as _e:
-            print(f"[DEBUG] A-deck audit skipped: {_e}")
+                os.makedirs(OUTPUT_DIR, exist_ok=True)
+                _raw_path = os.path.join(OUTPUT_DIR, f'adeck_{storm_id.lower()}.dat')
+                with open(_raw_path, 'w') as _fh:
+                    _fh.write(atcf_a_data)
+                # Roll a numbered snapshot into the per-storm archive under data/, so the
+                # deck's whole evolution is kept (not just this run's latest) for verification
+                # and replays. Best-effort; a full DATA_DIR must never break the render.
+                try:
+                    import fb_adeck_archive
+                    _arch = fb_adeck_archive.archive_adeck(atcf_a_data, storm_id)
+                    if _arch:
+                        _apath, _created = _arch
+                        print(f"[DEBUG] A-deck archive: "
+                              f"{'+snapshot' if _created else 'unchanged since last run'} "
+                              f"-> {_apath}")
+                except Exception as _ae:
+                    print(f"[DEBUG] A-deck archive skipped: {_ae}")
+                _ids = sorted(df_a['model'].dropna().astype(str).str.strip().unique())
+                _wanted = {'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'HFAI': 'HAFS-A(int)',
+                           'HFBI': 'HAFS-B(int)', 'NVGM': 'NAVGEM', 'NVGI': 'NAVGEM(int)',
+                           'AVNO': 'GFS', 'HWRF': 'HWRF', 'HMON': 'HMON', 'ECMF': 'ECMWF',
+                           'CTCX': 'COAMPS-TC', 'CTCI': 'COAMPS-TC(int)',
+                           'COTC': 'COAMPS-TC(NAVGEM)', 'FBYT': 'FBYT (house)',
+                           'FBYE': 'FBYT-e',
+                           'GDMN': 'DeepMind', 'GDMI': 'DeepMind(int)', 'GNCM': 'GenCast',
+                           'FBY2': 'FBYT-dry', 'FEMN': 'FBYT ens mean',
+                           'DSHP': 'Decay-SHIPS', 'SHIP': 'SHIPS', 'LGEM': 'LGEM',
+                           'ICON': 'Int consensus', 'IVCN': 'Int consensus'}
+                _found = {k: v for k, v in _wanted.items() if k in _ids}
+                _missing = {k: v for k, v in _wanted.items() if k not in _ids}
+                _has_fbyt = 'FBYT' in _ids
+                print("\n" + "=" * 68)
+                print(f"  A-DECK DATA FILE  ->  {_raw_path}")
+                print(f"  Raw ATCF model guidance for {storm_id}: {len(_ids)} tech IDs"
+                      f"{', including FBYT' if _has_fbyt else ''}. Open in any text editor.")
+                print("=" * 68 + "\n")
+                print(f"[DEBUG] A-deck tech IDs present: {_ids}")
+                print(f"[DEBUG] Key aids FOUND in feed:   {sorted(set(_found.values()))}")
+                print(f"[DEBUG] Key aids MISSING in feed: {sorted(set(_missing.values()))}")
+            except Exception as _e:
+                print(f"[DEBUG] A-deck audit skipped: {_e}")
+        else:
+            print("[DEBUG] A-deck dump / archive / audit skipped "
+                  "(aids=False: official forecast + radii only).")
 
         df_a = df_a[(df_a['lat'].notna()) & (df_a['lon'].notna())]
         df_a = df_a[(df_a['lat'] != 0.0) | (df_a['lon'] != 0.0)]
@@ -7647,7 +7667,7 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
     async with aiohttp.ClientSession() as session:
         try:
             print(f"\n[DEBUG] === STARTING MARINE ROUTINE FOR {storm_id} ===")
-            obs_lats, obs_lons, lat, lon, vmax, mslp, storm_name, df, official_forecast, r34, r64, kmz_file, obs_vmax = await fetch_nhc_atcf(storm_id, session)
+            obs_lats, obs_lons, lat, lon, vmax, mslp, storm_name, df, official_forecast, r34, r64, kmz_file, obs_vmax = await fetch_nhc_atcf(storm_id, session, aids=False)
             
             if len(obs_lats) == 0:
                 print(f"[DEBUG] No active storm found with ID {storm_id}. Exiting marine routine."); return

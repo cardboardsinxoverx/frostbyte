@@ -690,9 +690,10 @@ def draw_mideast_cities(ax):
                 ME_EXTENT[2] <= lat <= ME_EXTENT[3]):
             continue
         ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
-                markersize=5, transform=ccrs.PlateCarree(), zorder=5)
+                markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
         wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=ME_EXTENT, fontsize=10)
+                           extent=ME_EXTENT, fontsize=10,
+                           zorder=wm.Z_CITY_LABEL)
 
 
 def _no_op(*args, **kwargs):
@@ -700,34 +701,19 @@ def _no_op(*args, **kwargs):
     return None
 
 
-def _crop_sides(path, tol=12, pad_px=10):
+def _crop_sides(path, **kw):
     """Trim the dark figure-background bands from the LEFT and RIGHT of a saved
     PNG. The Mideast box (aspect ~1.28) is far squarer than the shared 18x11
     figure, so cartopy's equal-aspect shrink centres the map and leaves wide
-    background margins on both sides; every other regional box is close enough
-    to the figure aspect that they don't. Only whole columns that are ENTIRELY
-    background (within `tol`, sampled from the top-left corner) are dropped, so
-    the widest drawn element — map frame, header bar or colorbar, all mutually
-    flush after the WV-colorbar re-anchor — sets the crop and can never be
-    clipped. Top and bottom are left untouched (the header/emblem/colorbar sit
-    near the figure edges). A no-op if there's nothing uniform to trim, so it's
-    safe to call unconditionally."""
-    try:
-        from PIL import Image
-        im = Image.open(path).convert('RGB')
-        a = np.asarray(im)
-        bg = a[0, 0].astype(np.int16)
-        col_is_bg = (np.abs(a.astype(np.int16) - bg).max(axis=2) <= tol).all(axis=0)
-        cols = np.where(~col_is_bg)[0]
-        if cols.size == 0:
-            return
-        left = max(int(cols[0]) - pad_px, 0)
-        right = min(int(cols[-1]) + 1 + pad_px, a.shape[1])
-        if left <= 0 and right >= a.shape[1]:
-            return                      # nothing to trim
-        im.crop((left, 0, right, a.shape[0])).save(path)
-    except Exception as e:
-        logging.warning(f"Side-crop skipped for {os.path.basename(path)}: {e}")
+    background margins on both sides.
+
+    Delegates to the shared `wm._crop_sides`. This adapter used to carry its own
+    copy that dropped only columns matching the top-left corner pixel, which the
+    anti-tamper textured background (fb_watermark's gradient + grain + microtext)
+    silently defeated — no two columns match, so every Mideast product shipped
+    with its bands intact. The shared version keys on DRAWN CONTENT instead, and
+    carries the georeference re-map the local copy never had."""
+    wm._crop_sides(path, **kw)
 
 
 def draw_shortwave_axes_mideast(ax, grid_x, grid_y, u, v, hgt, level, variable,
@@ -1215,8 +1201,8 @@ def run_divcon300():
 # 5. MIDDLE EAST SURFACE ANALYSIS
 # ====================================================================
 def run_mslp():
-    """Middle East surface analysis: GFS-fed MSLP isobars, temperature fill,
-    tiered dewpoint isodrosotherms, and 10 m wind barbs, in the FROSTBYTE glass
+    """Middle East surface analysis: GFS-fed MSLP isobars, temperature fill, and
+    10 m wind barbs, in the FROSTBYTE glass
     theme. The CONUS WPC fronts/pressure-center overlays are intentionally
     omitted (US-only ArcGIS service); everything else reuses your engine's
     helpers so the styling is identical."""
@@ -1242,7 +1228,7 @@ def run_mslp():
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
     # over the temperature fill) though the region theme is otherwise cyan.
-    wm.draw_geo_black(ax)
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -1267,9 +1253,6 @@ def run_mslp():
         # low; 4 mb isobars keep all of those legible without crowding.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(952, 1056, 4), fmt='%d mb')
 
-    if g_dp is not None:
-        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
-
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
                                   mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
@@ -1291,17 +1274,18 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, ME_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
-    # --- Legend (isobars + dewpoint tiers; no US fronts). The Td >= 75°F tier
-    # is not academic here: Gulf-coast dewpoints top 80°F in summer. ---
+
+    # Optional WMO station models (--metar-plots): the METARs are already
+    # fetched and assimilated above; this only draws them.
+    if wm._METAR_PLOTS:
+        try:
+            wm.draw_metar_obs(ax)
+        except Exception as _me:
+            logging.error(f"METAR station models skipped: {_me}")
+    # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
     leg = ax.legend(handles=surf_handles,
@@ -1314,9 +1298,9 @@ def run_mslp():
 
     # Title kept <= ~55 chars: see the header-width note in run_wind300.
     wm.draw_glass_map_header(
-        fig, ("Mideast Surface Analysis — MSLP, Temp & Dewpoint (GFS)"
+        fig, ("Mideast Surface Analysis — MSLP, Temp & Winds (GFS)"
               if FHR <= 0 else
-              f"Mideast Surface F{FHR:03d} — MSLP, Temp & Dewpoint (GFS)"),
+              f"Mideast Surface F{FHR:03d} — MSLP, Temp & Winds (GFS)"),
         run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -1468,7 +1452,7 @@ def run_dust():
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
     # over the temperature fill) though the region theme is otherwise cyan.
-    wm.draw_geo_black(ax)
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -1631,9 +1615,9 @@ def _run_cape(kind, prod_title):
 def run_sbcape(): _run_cape('sbcape', 'SB CAPE & CIN')
 def run_mlcape(): _run_cape('mlcape', 'ML CAPE & CIN')
 def run_mucape(): _run_cape('mucape', 'MU CAPE & CIN')
-def run_ncape(): _run_cape('ncape', 'Normalized CAPE')
+def run_ncape(): _run_cape('ncape', 'Normalized CAPE & MUCIN')
 def run_dcape(): _run_cape('dcape', 'Downdraft CAPE')
-def run_cape3(): _run_cape('cape3', '0-3 km ML CAPE')
+def run_cape3(): _run_cape('cape3', '0-3 km ML CAPE & CIN')
 
 
 def run_tropo():
@@ -1811,6 +1795,11 @@ def main():
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--metar-plots', action='store_true',
+                        help="surface analysis: also draw AWC-style station "
+                             "plots (flight-category sky cover, T/Td, vis, "
+                             "ceiling, altimeter, barb) from the global AWC METAR cache. Density "
+                             "follows the zoom, like the city labels.")
     common.add_argument('--fhr', default='0', metavar='SPEC',
                         help="forecast hour(s) 0-384 off the latest GFS run: "
                              "'24', '0,24,48', or '0-120/24' (range step defaults "
@@ -1829,7 +1818,7 @@ def main():
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
-        ('mslp', 'Surface MSLP / temperature / dewpoint (GFS)'),
+        ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
         ('dust', 'Dust / shamal potential (gusts over dry ground)'),
@@ -1874,6 +1863,9 @@ def main():
         sub.add_parser(name, help=help_text, parents=[common])
 
     args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    if getattr(args, 'metar_plots', False):
+        wm._METAR_PLOTS = True
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the Middle East before any pipeline runs.

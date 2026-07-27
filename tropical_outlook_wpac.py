@@ -805,6 +805,7 @@ async def tropical_outlook_WPAC(output_path):
 
             map_top = ax_y0 + ax_h
             band_bottom = map_top + 0.012          # common baseline for all three boxes
+            band_top = band_bottom + BADGE_SIZE    # common TOP line: plate, legend, badge
             right_edge = ax_x0 + ax_w              # align badge to the map's right edge
 
             # FROSTBYTE emblem badge (right edge flush with the map). Falls back to
@@ -827,7 +828,7 @@ async def tropical_outlook_WPAC(output_path):
                         color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
             # Title plate (left), bottom-aligned
-            plate_h, plate_w = 0.122, 0.46
+            plate_h, plate_w = BADGE_SIZE, 0.46
             plate_x = ax_x0 - 0.006
             plate_cy = band_bottom + plate_h / 2
             fig.add_artist(FancyBboxPatch((plate_x, band_bottom), plate_w, plate_h,
@@ -839,7 +840,11 @@ async def tropical_outlook_WPAC(output_path):
             fig.text(ax_x0 + 0.005, plate_cy - 0.034, valid_str, fontsize=11.5, fontweight='bold',
                      color=GLASS_ACCENT, va='center', ha='left', path_effects=text_outline, zorder=9)
 
-            # --- LEGEND (mid-right), bottom-aligned with the band, taller spacing ---
+            # --- LEGEND (mid-right), TOP-aligned with the title plate / badge ---
+            # It used to hang off the band's bottom baseline and grow upward, which
+            # ran its top off the canvas. Anchor the top to `band_top` instead, then
+            # shrink the type just enough to clear the map frame (the legend is the
+            # only box in the band whose height isn't fixed).
             td_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('tropical_depression'))
             ts_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('tropical_storm'))
             ty_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('typhoon'))
@@ -861,17 +866,49 @@ async def tropical_outlook_WPAC(output_path):
                            label='SUB-TROPICAL: monitoring for TC transition'),
                 td_handle, ts_handle, ty_handle,
             ]
-            leg = ax.legend(handles=legend_elements,
-                            labels=[h.get_label() if h not in legend_labels else legend_labels[h] for h in legend_elements],
-                            handler_map=handler_map, loc='lower right',
-                            bbox_to_anchor=(badge_left - 0.012, band_bottom), bbox_transform=fig.transFigure,
-                            fontsize=8, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
-                            fancybox=True, labelspacing=0.6, borderpad=0.8, handletextpad=0.5,
-                            handlelength=1.4, handleheight=1.4)
-            leg.get_frame().set_linewidth(1.6)
+            legend_labels_final = [h.get_label() if h not in legend_labels else legend_labels[h]
+                                   for h in legend_elements]
             legend_outline = [patheffects.Stroke(linewidth=1.2, foreground='black'), patheffects.Normal()]
-            for t in leg.get_texts():
-                t.set_color('white'); t.set_fontweight('bold'); t.set_path_effects(legend_outline)
+
+            def _build_legend(fontsize):
+                l = ax.legend(handles=legend_elements, labels=legend_labels_final,
+                              handler_map=handler_map, loc='upper right',
+                              bbox_to_anchor=(badge_left - 0.015, band_top), bbox_transform=fig.transFigure,
+                              fontsize=fontsize, facecolor=GLASS_FILL, framealpha=0.82,
+                              edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.6,
+                              borderpad=0.8, handletextpad=0.5, handlelength=1.4,
+                              handleheight=1.4, borderaxespad=0.0)
+                l.get_frame().set_linewidth(1.6)
+                for t in l.get_texts():
+                    t.set_color('white'); t.set_fontweight('bold'); t.set_path_effects(legend_outline)
+                return l
+
+            # Where the imagery actually starts: the map axes keeps an equal aspect,
+            # so it letterboxes and its box top sits ABOVE the drawn cyan frame. Fit
+            # against the frame we can see, not the axes rectangle.
+            def _visible_map_top():
+                try:
+                    (xd0, xd1), (yd0, yd1) = ax.get_xlim(), ax.get_ylim()
+                    pos = ax.get_position()
+                    fw_in, fh_in = fig.get_size_inches()
+                    drawn_h_in = min(pos.height * fh_in,
+                                     pos.width * fw_in * (yd1 - yd0) / (xd1 - xd0))
+                    return pos.y0 + pos.height / 2 + (drawn_h_in / fh_in) / 2
+                except Exception:
+                    return map_top
+
+            leg = _build_legend(8)
+            try:
+                avail = band_top - (_visible_map_top() + 0.006)   # 0.006 = clearance
+                fig_h_px = fig.dpi * fig.get_size_inches()[1]
+                leg_h = leg.get_window_extent(fig.canvas.get_renderer()).height / fig_h_px
+                # Every spacing knob above is in font-size units, so height scales
+                # linearly with the point size -- one corrective rebuild is exact.
+                if leg_h > avail > 0:
+                    leg.remove()
+                    leg = _build_legend(max(5.5, 8 * (avail / leg_h) * 0.98))
+            except Exception as _le:
+                logging.debug(f"legend autofit skipped ({_le})")
 
             # Creator credit, bottom right: the badge-left slot the other
             # FrostByte charts use is occupied by the legend on this layout.

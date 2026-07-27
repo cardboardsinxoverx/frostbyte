@@ -346,7 +346,7 @@ def _render_global(gx, gy, fld, *, cmap, levels, label, title, subtitle,
     fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes([0.035, 0.13, 0.93, 0.78], projection=ccrs.PlateCarree())
     ax.set_extent(WORLD, crs=ccrs.PlateCarree())
-    wm._draw_geo_features(ax)
+    wm.draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.35, linestyle='--')
     gl.top_labels = False; gl.right_labels = False

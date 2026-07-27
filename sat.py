@@ -235,6 +235,84 @@ def _add_frost_map_features(ax, res='50m', states=True, borders=True, wv=False,
             print(f"[DEBUG] province boundaries unavailable ({type(_e).__name__}); skipping.")
 
 
+# US county mesh, sat.py's own copy of the layer the weather-map engine and
+# radar_mrms carry (sat.py is standalone -- no weather_maps import -- exactly
+# like the GLOBAL_MAJOR_ROAD_GEOMS road overlay).
+#
+# AMBER here, where the map/radar engines use steel blue. Sat imagery is
+# fundamentally GREYSCALE (IR, visible, and the warm end of every enhancement),
+# and steel is a grey-blue -- tested against a black->white ramp it disappears
+# across the entire range, brightest end worst. Amber holds contrast from black
+# to white. Pink and lime hold contrast too but both sit INSIDE the IR
+# enhancement palette (magenta ~-15/-28, green ~-45/-55) and would read as
+# data; amber's only overlap is a narrow band deep inside cold tops, where a
+# dotted hairline is still clearly not a cloud.
+COUNTY_COLOR = '#E8B23A'
+_COUNTY_FEATURES = {}
+
+
+def _county_feature(scale):
+    """metpy USCOUNTIES at `scale` ('20m'/'5m'/'500k'), memoized so an animation
+    pays the shapefile load once. None if metpy or the download is unavailable,
+    so the caller skips counties instead of failing the frame."""
+    if scale not in _COUNTY_FEATURES:
+        try:
+            from metpy.plots import USCOUNTIES
+            _COUNTY_FEATURES[scale] = USCOUNTIES.with_scale(scale)
+        except Exception as _e:
+            logging.warning(f"County boundaries unavailable ({_e}); skipping.")
+            _COUNTY_FEATURES[scale] = None
+    return _COUNTY_FEATURES[scale]
+
+
+def _add_counties(ax, bounds=None, zorder=2.3):
+    """Faint county lines under the coast/state lines, so a sector viewer can
+    place a cell down to the county the warning will name.
+
+    `bounds` is (lon0, lon1, lat0, lat1); when None the view is read off the
+    axes -- so call this AFTER the set_extent block, never from inside
+    _add_frost_map_features, which plot_goes calls while the axes still carry
+    the raw data extent (the same ordering trap the road overlay hit).
+
+    Self-gating, since sat sectors range from a mesoscale box to a full disk:
+    the view must intersect a US box (CONUS / AK+Aleutians / HI / PR) and span
+    <=70 deg of longitude. Resolution follows the span like the radar mesh.
+    Best-effort throughout: any failure just skips the layer."""
+    try:
+        if bounds is None:
+            bounds = ax.get_extent(ccrs.PlateCarree())
+        x0, x1, y0, y1 = bounds
+        span = x1 - x0
+        if not (0 < span <= 70):
+            return
+        us_boxes = [(-125.5, -66.0, 23.5, 49.8), (-170.0, -129.0, 51.0, 72.0),
+                    (168.0, 180.0, 50.0, 56.0), (-161.0, -154.5, 18.5, 22.5),
+                    (-68.0, -64.5, 17.5, 18.7)]
+        if not any(x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0
+                   for bx0, bx1, by0, by1 in us_boxes):
+            return
+        scale = '20m' if span > 26 else ('5m' if span > 11 else '500k')
+        feat = _county_feature(scale)
+        if feat is None:
+            return
+        # Line weight by tier: on a wide view the counties are small on screen
+        # and need the weight to register at all; on a tight 500k view they are
+        # already big, and the same stroke would read as clutter.
+        lw = {'20m': 0.55, '5m': 0.5, '500k': 0.4}[scale]
+        # Halo first, like every other line on a sat product. Imagery runs the
+        # full range from white cloud tops to near-black land, so a single flat
+        # color loses one end or the other: bare steel vanished into bright IR
+        # cloud (which is most of an Alaska frame). The dark under-stroke keeps
+        # the mesh legible on white without making it shout on dark.
+        ax.add_feature(feat, facecolor='none', edgecolor=COAST_HALO,
+                       linestyle=':', linewidth=lw * 2.6, alpha=0.5,
+                       zorder=zorder - 0.05)
+        ax.add_feature(feat, facecolor='none', edgecolor=COUNTY_COLOR,
+                       linestyle=':', linewidth=lw, alpha=0.9, zorder=zorder)
+    except Exception as _e:
+        logging.warning(f"County draw skipped ({type(_e).__name__}: {_e})")
+
+
 def _dedupe_gridliner_labels(gl):
     """On a curved (Geostationary) crop, cartopy's Gridliner draws each parallel/
     meridian's EDGE label twice -- e.g. '40°N' appears stacked twice on the left
@@ -452,9 +530,13 @@ if getattr(sys, 'frozen', False):
     except Exception as e:
         logging.warning(f"Could not configure cartopy cache dir: {e}")
 
-# Archived plots. Relative path is fine in dev (writes under the project folder);
-# when you freeze, swap to: os.path.join(_writable_data_dir(), 'output_sat').
-DYNAMIC_OUTPUT_DIR = 'output_sat' # New folder for archived plots
+# Archived plots go to the shared dated per-product folder --
+# <OUTPUT_DIR>/sat/<YYYYMMDD>/ -- which is where the GUI already sends animation
+# run-folders, so a still and a loop of the same region land side by side instead
+# of the still dropping into a flat legacy 'output_sat' next to the code.
+# Resolved per call, not at import, so a long-lived process rolls over at midnight.
+def archive_dir():
+    return fb_paths.output_dir("sat")
 
 # --- Setup logging
 logging.basicConfig(level=logging.INFO,
@@ -736,9 +818,187 @@ cities = [
     {'name': 'Las Palmas',    'lat': 28.1235, 'lon': -15.4363, 'pop': 830_000},
     {'name': 'Bermuda',       'lat': 32.2949, 'lon': -64.7814, 'pop': 65_000},
     {'name': 'Ponta Delgada', 'lat': 37.7412, 'lon': -25.6756, 'pop': 68_000},
+    # --- Europe (east of the Atlantic set; worldwide radar + full-disk views) ---
+    {'name': 'Istanbul',      'lat': 41.0082, 'lon': 28.9784,  'pop': 15_800_000},
+    {'name': 'Moscow',        'lat': 55.7558, 'lon': 37.6173,  'pop': 12_700_000},
+    {'name': 'St Petersburg', 'lat': 59.9311, 'lon': 30.3609,  'pop': 5_600_000},
+    {'name': 'Barcelona',     'lat': 41.3874, 'lon': 2.1686,   'pop': 5_600_000},
+    {'name': 'Berlin',        'lat': 52.5200, 'lon': 13.4050,  'pop': 4_700_000},
+    {'name': 'Rome',          'lat': 41.9028, 'lon': 12.4964,  'pop': 4_300_000},
+    {'name': 'Milan',         'lat': 45.4642, 'lon': 9.1900,   'pop': 4_300_000},
+    {'name': 'Athens',        'lat': 37.9838, 'lon': 23.7275,  'pop': 3_600_000},
+    {'name': 'Kyiv',          'lat': 50.4501, 'lon': 30.5234,  'pop': 3_000_000},
+    {'name': 'Warsaw',        'lat': 52.2297, 'lon': 21.0122,  'pop': 3_100_000},
+    {'name': 'Naples',        'lat': 40.8518, 'lon': 14.2681,  'pop': 3_000_000},
+    {'name': 'Manchester',    'lat': 53.4808, 'lon': -2.2426,  'pop': 2_900_000},
+    {'name': 'Vienna',        'lat': 48.2082, 'lon': 16.3738,  'pop': 2_900_000},
+    {'name': 'Munich',        'lat': 48.1351, 'lon': 11.5820,  'pop': 2_900_000},
+    {'name': 'Amsterdam',     'lat': 52.3676, 'lon': 4.9041,   'pop': 2_900_000},
+    {'name': 'Frankfurt',     'lat': 50.1109, 'lon': 8.6821,   'pop': 2_700_000},
+    {'name': 'Hamburg',       'lat': 53.5511, 'lon': 9.9937,   'pop': 2_700_000},
+    {'name': 'Prague',        'lat': 50.0755, 'lon': 14.4378,  'pop': 2_700_000},
+    {'name': 'Brussels',      'lat': 50.8503, 'lon': 4.3517,   'pop': 2_500_000},
+    {'name': 'Budapest',      'lat': 47.4979, 'lon': 19.0402,  'pop': 2_500_000},
+    {'name': 'Stockholm',     'lat': 59.3293, 'lon': 18.0686,  'pop': 2_400_000},
+    {'name': 'Lyon',          'lat': 45.7640, 'lon': 4.8357,   'pop': 2_300_000},
+    {'name': 'Bucharest',     'lat': 44.4268, 'lon': 26.1025,  'pop': 2_300_000},
+    {'name': 'Copenhagen',    'lat': 55.6761, 'lon': 12.5683,  'pop': 2_100_000},
+    {'name': 'Marseille',     'lat': 43.2965, 'lon': 5.3698,   'pop': 1_800_000},
+    {'name': 'Belgrade',      'lat': 44.7866, 'lon': 20.4489,  'pop': 1_700_000},
+    {'name': 'Oslo',          'lat': 59.9139, 'lon': 10.7522,  'pop': 1_600_000},
+    {'name': 'Helsinki',      'lat': 60.1699, 'lon': 24.9384,  'pop': 1_500_000},
+    {'name': 'Zurich',        'lat': 47.3769, 'lon': 8.5417,   'pop': 1_400_000},
+    {'name': 'Sofia',         'lat': 42.6977, 'lon': 23.3219,  'pop': 1_300_000},
+    {'name': 'Zagreb',        'lat': 45.8150, 'lon': 15.9819,  'pop': 1_100_000},
+    {'name': 'Riga',          'lat': 56.9496, 'lon': 24.1052,  'pop': 990_000},
+    {'name': 'Edinburgh',     'lat': 55.9533, 'lon': -3.1883,  'pop': 900_000},
+    {'name': 'Vilnius',       'lat': 54.6872, 'lon': 25.2797,  'pop': 700_000},
+    {'name': 'Reykjavik',     'lat': 64.1466, 'lon': -21.9426, 'pop': 230_000},
+    # --- East & South Asia ---
+    {'name': 'Tokyo',         'lat': 35.6762, 'lon': 139.6503, 'pop': 37_000_000},
+    {'name': 'Jakarta',       'lat': -6.2088, 'lon': 106.8456, 'pop': 33_000_000},
+    {'name': 'Delhi',         'lat': 28.7041, 'lon': 77.1025,  'pop': 32_000_000},
+    {'name': 'Shanghai',      'lat': 31.2304, 'lon': 121.4737, 'pop': 28_000_000},
+    {'name': 'Seoul',         'lat': 37.5665, 'lon': 126.9780, 'pop': 25_000_000},
+    {'name': 'Dhaka',         'lat': 23.8103, 'lon': 90.4125,  'pop': 22_000_000},
+    {'name': 'Mumbai',        'lat': 19.0760, 'lon': 72.8777,  'pop': 21_000_000},
+    {'name': 'Beijing',       'lat': 39.9042, 'lon': 116.4074, 'pop': 21_000_000},
+    {'name': 'Osaka',         'lat': 34.6937, 'lon': 135.5023, 'pop': 19_000_000},
+    {'name': 'Bangkok',       'lat': 13.7563, 'lon': 100.5018, 'pop': 17_000_000},
+    {'name': 'Karachi',       'lat': 24.8607, 'lon': 67.0011,  'pop': 16_000_000},
+    {'name': 'Kolkata',       'lat': 22.5726, 'lon': 88.3639,  'pop': 15_000_000},
+    {'name': 'Manila',        'lat': 14.5995, 'lon': 120.9842, 'pop': 14_000_000},
+    {'name': 'Guangzhou',     'lat': 23.1291, 'lon': 113.2644, 'pop': 14_000_000},
+    {'name': 'Shenzhen',      'lat': 22.5431, 'lon': 114.0579, 'pop': 13_000_000},
+    {'name': 'Bangalore',     'lat': 12.9716, 'lon': 77.5946,  'pop': 13_000_000},
+    {'name': 'Lahore',        'lat': 31.5204, 'lon': 74.3587,  'pop': 13_000_000},
+    {'name': 'Ho Chi Minh',   'lat': 10.8231, 'lon': 106.6297, 'pop': 13_000_000},
+    {'name': 'Chennai',       'lat': 13.0827, 'lon': 80.2707,  'pop': 11_000_000},
+    {'name': 'Hyderabad',     'lat': 17.3850, 'lon': 78.4867,  'pop': 10_000_000},
+    {'name': 'Nagoya',        'lat': 35.1815, 'lon': 136.9066, 'pop': 9_400_000},
+    {'name': 'Hanoi',         'lat': 21.0285, 'lon': 105.8542, 'pop': 8_000_000},
+    {'name': 'Kuala Lumpur',  'lat': 3.1390,  'lon': 101.6869, 'pop': 8_000_000},
+    {'name': 'Hong Kong',     'lat': 22.3193, 'lon': 114.1694, 'pop': 7_500_000},
+    {'name': 'Taipei',        'lat': 25.0330, 'lon': 121.5654, 'pop': 7_000_000},
+    {'name': 'Singapore',     'lat': 1.3521,  'lon': 103.8198, 'pop': 6_000_000},
+    {'name': 'Fukuoka',       'lat': 33.5904, 'lon': 130.4017, 'pop': 5_500_000},
+    {'name': 'Yangon',        'lat': 16.8409, 'lon': 96.1735,  'pop': 5_400_000},
+    {'name': 'Chittagong',    'lat': 22.3569, 'lon': 91.7832,  'pop': 5_000_000},
+    {'name': 'Busan',         'lat': 35.1796, 'lon': 129.0756, 'pop': 3_400_000},
+    {'name': 'Cebu',          'lat': 10.3157, 'lon': 123.8854, 'pop': 3_000_000},
+    {'name': 'Kaohsiung',     'lat': 22.6273, 'lon': 120.3014, 'pop': 2_700_000},
+    {'name': 'Sapporo',       'lat': 43.0618, 'lon': 141.3545, 'pop': 2_600_000},
+    {'name': 'Sendai',        'lat': 38.2682, 'lon': 140.8694, 'pop': 2_300_000},
+    {'name': 'Colombo',       'lat': 6.9271,  'lon': 79.8612,  'pop': 2_300_000},
+    {'name': 'Phnom Penh',    'lat': 11.5564, 'lon': 104.9282, 'pop': 2_300_000},
+    {'name': 'Davao',         'lat': 7.1907,  'lon': 125.4553, 'pop': 1_800_000},
+    {'name': 'Kathmandu',     'lat': 27.7172, 'lon': 85.3240,  'pop': 1_500_000},
+    {'name': 'Hiroshima',     'lat': 34.3853, 'lon': 132.4553, 'pop': 1_400_000},
+    {'name': 'Islamabad',     'lat': 33.6844, 'lon': 73.0479,  'pop': 1_200_000},
+    # --- China interior (the coastal megacities are in the block above) ---
+    {'name': 'Chongqing',     'lat': 29.5630, 'lon': 106.5516, 'pop': 17_000_000},
+    {'name': 'Chengdu',       'lat': 30.5728, 'lon': 104.0668, 'pop': 16_000_000},
+    {'name': 'Tianjin',       'lat': 39.3434, 'lon': 117.3616, 'pop': 13_000_000},
+    {'name': "Xi'an",         'lat': 34.3416, 'lon': 108.9398, 'pop': 12_000_000},
+    {'name': 'Wuhan',         'lat': 30.5928, 'lon': 114.3055, 'pop': 11_000_000},
+    {'name': 'Zhengzhou',     'lat': 34.7466, 'lon': 113.6254, 'pop': 10_000_000},
+    {'name': 'Hangzhou',      'lat': 30.2741, 'lon': 120.1551, 'pop': 10_000_000},
+    {'name': 'Nanjing',       'lat': 32.0603, 'lon': 118.7969, 'pop': 9_000_000},
+    {'name': 'Changsha',      'lat': 28.2282, 'lon': 112.9388, 'pop': 8_000_000},
+    {'name': 'Hefei',         'lat': 31.8206, 'lon': 117.2272, 'pop': 8_000_000},
+    {'name': 'Jinan',         'lat': 36.6512, 'lon': 117.1201, 'pop': 7_000_000},
+    {'name': 'Shenyang',      'lat': 41.8057, 'lon': 123.4315, 'pop': 7_000_000},
+    {'name': 'Ningbo',        'lat': 29.8683, 'lon': 121.5440, 'pop': 6_500_000},
+    {'name': 'Qingdao',       'lat': 36.0671, 'lon': 120.3826, 'pop': 6_000_000},
+    {'name': 'Harbin',        'lat': 45.8038, 'lon': 126.5349, 'pop': 6_000_000},
+    {'name': 'Kunming',       'lat': 25.0389, 'lon': 102.7183, 'pop': 5_700_000},
+    {'name': 'Xiamen',        'lat': 24.4798, 'lon': 118.0894, 'pop': 4_600_000},
+    {'name': 'Changchun',     'lat': 43.8171, 'lon': 125.3235, 'pop': 4_500_000},
+    {'name': 'Dalian',        'lat': 38.9140, 'lon': 121.6147, 'pop': 4_500_000},
+    {'name': 'Nanning',       'lat': 22.8170, 'lon': 108.3665, 'pop': 4_500_000},
+    {'name': 'Shijiazhuang',  'lat': 38.0428, 'lon': 114.5149, 'pop': 4_400_000},
+    {'name': 'Fuzhou',        'lat': 26.0745, 'lon': 119.2965, 'pop': 4_300_000},
+    {'name': 'Guiyang',       'lat': 26.6470, 'lon': 106.6302, 'pop': 4_300_000},
+    {'name': 'Taiyuan',       'lat': 37.8706, 'lon': 112.5489, 'pop': 4_000_000},
+    {'name': 'Ürümqi',        'lat': 43.8256, 'lon': 87.6168,  'pop': 4_000_000},
+    {'name': 'Lanzhou',       'lat': 36.0611, 'lon': 103.8343, 'pop': 3_600_000},
+    {'name': 'Hohhot',        'lat': 40.8414, 'lon': 111.7519, 'pop': 3_000_000},
+    {'name': 'Lhasa',         'lat': 29.6520, 'lon': 91.1721,  'pop': 500_000},
+    # --- Middle East & Central Asia ---
+    {'name': 'Cairo',         'lat': 30.0444, 'lon': 31.2357,  'pop': 21_000_000},
+    {'name': 'Tehran',        'lat': 35.6892, 'lon': 51.3890,  'pop': 9_500_000},
+    {'name': 'Baghdad',       'lat': 33.3152, 'lon': 44.3661,  'pop': 7_500_000},
+    {'name': 'Riyadh',        'lat': 24.7136, 'lon': 46.6753,  'pop': 7_500_000},
+    {'name': 'Ankara',        'lat': 39.9334, 'lon': 32.8597,  'pop': 5_800_000},
+    {'name': 'Jeddah',        'lat': 21.4858, 'lon': 39.1925,  'pop': 4_900_000},
+    {'name': 'Tel Aviv',      'lat': 32.0853, 'lon': 34.7818,  'pop': 4_400_000},
+    {'name': 'Dubai',         'lat': 25.2048, 'lon': 55.2708,  'pop': 3_600_000},
+    {'name': 'Kuwait City',   'lat': 29.3759, 'lon': 47.9774,  'pop': 3_200_000},
+    {'name': 'Izmir',         'lat': 38.4237, 'lon': 27.1428,  'pop': 3_100_000},
+    {'name': 'Damascus',      'lat': 33.5138, 'lon': 36.2765,  'pop': 2_500_000},
+    {'name': 'Doha',          'lat': 25.2854, 'lon': 51.5310,  'pop': 2_400_000},
+    {'name': 'Baku',          'lat': 40.4093, 'lon': 49.8671,  'pop': 2_400_000},
+    {'name': 'Beirut',        'lat': 33.8938, 'lon': 35.5018,  'pop': 2_400_000},
+    {'name': 'Amman',         'lat': 31.9454, 'lon': 35.9284,  'pop': 2_200_000},
+    {'name': 'Tashkent',      'lat': 41.2995, 'lon': 69.2401,  'pop': 2_600_000},
+    {'name': 'Almaty',        'lat': 43.2220, 'lon': 76.8512,  'pop': 2_100_000},
+    # --- Oceania ---
+    {'name': 'Sydney',        'lat': -33.8688, 'lon': 151.2093, 'pop': 5_400_000},
+    {'name': 'Melbourne',     'lat': -37.8136, 'lon': 144.9631, 'pop': 5_200_000},
+    {'name': 'Brisbane',      'lat': -27.4698, 'lon': 153.0251, 'pop': 2_700_000},
+    {'name': 'Perth',         'lat': -31.9505, 'lon': 115.8605, 'pop': 2_200_000},
+    {'name': 'Auckland',      'lat': -36.8509, 'lon': 174.7645, 'pop': 1_700_000},
+    {'name': 'Adelaide',      'lat': -34.9285, 'lon': 138.6007, 'pop': 1_400_000},
+    {'name': 'Gold Coast',    'lat': -28.0167, 'lon': 153.4000, 'pop': 720_000},
+    {'name': 'Canberra',      'lat': -35.2809, 'lon': 149.1300, 'pop': 470_000},
+    {'name': 'Wellington',    'lat': -41.2866, 'lon': 174.7756, 'pop': 420_000},
+    {'name': 'Christchurch',  'lat': -43.5321, 'lon': 172.6362, 'pop': 390_000},
+    {'name': 'Port Moresby',  'lat': -9.4438,  'lon': 147.1803, 'pop': 400_000},
+    {'name': 'Hobart',        'lat': -42.8821, 'lon': 147.3272, 'pop': 250_000},
+    {'name': 'Townsville',    'lat': -19.2590, 'lon': 146.8169, 'pop': 180_000},
+    {'name': 'Suva',          'lat': -18.1416, 'lon': 178.4419, 'pop': 180_000},
+    {'name': 'Cairns',        'lat': -16.9186, 'lon': 145.7781, 'pop': 155_000},
+    {'name': 'Darwin',        'lat': -12.4634, 'lon': 130.8456, 'pop': 150_000},
+    # --- Africa (beyond the NW set) ---
+    {'name': 'Lagos',         'lat': 6.5244,  'lon': 3.3792,   'pop': 16_000_000},
+    {'name': 'Kinshasa',      'lat': -4.4419, 'lon': 15.2663,  'pop': 16_000_000},
+    {'name': 'Luanda',        'lat': -8.8390, 'lon': 13.2894,  'pop': 8_900_000},
+    {'name': 'Dar es Salaam', 'lat': -6.7924, 'lon': 39.2083,  'pop': 7_000_000},
+    {'name': 'Khartoum',      'lat': 15.5007, 'lon': 32.5599,  'pop': 6_000_000},
+    {'name': 'Johannesburg',  'lat': -26.2041, 'lon': 28.0473, 'pop': 6_000_000},
+    {'name': 'Abidjan',       'lat': 5.3600,  'lon': -4.0083,  'pop': 5_500_000},
+    {'name': 'Addis Ababa',   'lat': 9.0250,  'lon': 38.7469,  'pop': 5_200_000},
+    {'name': 'Nairobi',       'lat': -1.2921, 'lon': 36.8219,  'pop': 5_000_000},
+    {'name': 'Cape Town',     'lat': -33.9249, 'lon': 18.4241, 'pop': 4_700_000},
+    {'name': 'Accra',         'lat': 5.6037,  'lon': -0.1870,  'pop': 4_200_000},
+    {'name': 'Durban',        'lat': -29.8587, 'lon': 31.0218, 'pop': 3_500_000},
+    {'name': 'Algiers',       'lat': 36.7538, 'lon': 3.0588,   'pop': 2_800_000},
+    {'name': 'Tunis',         'lat': 36.8065, 'lon': 10.1815,  'pop': 2_400_000},
+    # --- South America ---
+    {'name': 'São Paulo',     'lat': -23.5505, 'lon': -46.6333, 'pop': 22_000_000},
+    {'name': 'Buenos Aires',  'lat': -34.6037, 'lon': -58.3816, 'pop': 15_000_000},
+    {'name': 'Rio de Janeiro','lat': -22.9068, 'lon': -43.1729, 'pop': 13_000_000},
+    {'name': 'Bogotá',        'lat': 4.7110,  'lon': -74.0721, 'pop': 11_000_000},
+    {'name': 'Lima',          'lat': -12.0464, 'lon': -77.0428, 'pop': 11_000_000},
+    {'name': 'Santiago',      'lat': -33.4489, 'lon': -70.6693, 'pop': 6_900_000},
+    {'name': 'Brasília',      'lat': -15.8267, 'lon': -47.9218, 'pop': 4_800_000},
+    {'name': 'Recife',        'lat': -8.0476,  'lon': -34.8770, 'pop': 4_200_000},
+    {'name': 'Fortaleza',     'lat': -3.7319,  'lon': -38.5267, 'pop': 4_100_000},
+    {'name': 'Porto Alegre',  'lat': -30.0346, 'lon': -51.2177, 'pop': 4_100_000},
+    {'name': 'Salvador',      'lat': -12.9714, 'lon': -38.5014, 'pop': 3_900_000},
+    {'name': 'Curitiba',      'lat': -25.4284, 'lon': -49.2733, 'pop': 3_700_000},
+    {'name': 'Guayaquil',     'lat': -2.1710,  'lon': -79.9224, 'pop': 3_000_000},
+    {'name': 'Caracas',       'lat': 10.4806, 'lon': -66.9036, 'pop': 2_900_000},
+    {'name': 'Manaus',        'lat': -3.1190,  'lon': -60.0217, 'pop': 2_300_000},
+    {'name': 'Asunción',      'lat': -25.2637, 'lon': -57.5759, 'pop': 2_300_000},
+    {'name': 'Quito',         'lat': -0.1807,  'lon': -78.4678, 'pop': 2_000_000},
+    {'name': 'La Paz',        'lat': -16.4897, 'lon': -68.1193, 'pop': 1_900_000},
+    {'name': 'Montevideo',    'lat': -34.9011, 'lon': -56.1645, 'pop': 1_800_000},
+    {'name': 'Córdoba',       'lat': -31.4201, 'lon': -64.1888, 'pop': 1_600_000},
+    {'name': 'Mendoza',       'lat': -32.8895, 'lon': -68.8458, 'pop': 1_200_000},
 ]
 
-def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10):
+def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0):
     """City name labels that stay INSIDE the map. The old fixed offset
     (lon+0.5, lat-0.5, ha=left/va=top) let names near an edge spill onto the
     figure margin -- e.g. Havana, 0.1 deg above the CONUS composite's south
@@ -764,9 +1024,11 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10):
         # zorder 12 keeps the name (which carries a black halo) ON TOP of the
         # Interstate shields (11.5) so it stays readable in any residual overlap;
         # the shields already try to dodge the labels via draw_us_overlays.
+        # `z_lift` raises the whole reference layer as one block (see
+        # draw_us_overlays) for callers that paint hazard polygons above 12.
         ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
                 transform=ccrs.PlateCarree(), color='white', fontsize=fontsize,
-                weight='bold', ha=ha, va=va, zorder=12, clip_on=True,
+                weight='bold', ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
                 path_effects=text_outline)
 
 
@@ -898,6 +1160,24 @@ INTERSTATE_LOCS = {
     "26": [(-82.05, 34.90), (-81.40, 34.20), (-82.45, 35.35)],
 }
 
+# --- Route geometry index: shields placed ON the line, not near it ----------
+# The table above is hand-typed, so an anchor is only ever as good as the eye
+# that typed it -- at sector zoom the shields visibly float off their highway.
+# fb_shields indexes the TIGER primary-roads file the maps ALREADY draw (every
+# Interstate segment is RTTYP == 'I' with FULLNAME like 'I- 20') and interpolates
+# each shield onto the route's own line, sliding it ALONG the highway when a spot
+# is blocked. INTERSTATE_LOCS above stays wired in as the fallback for a bundle
+# whose shapefile is missing, keeping the old national even/odd median pick.
+# The same module backs the state maps, so all of them place shields identically.
+import fb_shields
+try:
+    import fb_signs                    # FHWA M1-1 / M1-4 sign artwork
+except Exception as _e:                                        # noqa: BLE001
+    fb_signs = None
+    logging.warning(f"FHWA sign artwork unavailable ({_e}); "
+                    "shields fall back to the drawn icon.")
+
+
 _SHIELD_IMG = None   # generated once, cached for every subsequent map
 
 
@@ -939,109 +1219,127 @@ INTERSTATE_SPLIT_LAT = 40.0     # odd  (N-S) routes: one shield each side of her
 INTERSTATE_SHIELD_ZOOM = 0.10   # was 0.14
 
 
-def draw_interstate_shields(ax, extent, avoid_boxes=None):
-    """Stamp Interstate shields (icon + number) on `ax`, filtered to `extent`
-    (lon_min, lon_max, lat_min, lat_max). Each route is marked at most TWICE,
-    following the Interstate numbering convention: EVEN routes run E-W, so they
-    get one shield on each side of 100°W; ODD routes run N-S, so they get one on
-    each side of 40°N. A route that only appears on one side of its divider (or
-    only one side is in view) gets a single shield. The per-side pick is the
-    anchor nearest that side's median so it lands on a representative stretch, not
-    the route's tip. No-op at hemispheric scale.
+def _deg_per_inch(ax, extent):
+    """Degrees of map per drawn inch. PlateCarree holds a 1:1 aspect, so the
+    scale is isotropic and set by whichever axis fills its side of the box first
+    (the map is letterboxed in the other) -- hence the max()."""
+    lon_min, lon_max, lat_min, lat_max = extent
+    fig_w, fig_h = ax.figure.get_size_inches()
+    pos = ax.get_position()
+    return max((lon_max - lon_min) / max(fig_w * pos.width, 1e-6),
+               (lat_max - lat_min) / max(fig_h * pos.height, 1e-6))
+
+
+def draw_interstate_shields(ax, extent, avoid_boxes=None, z_lift=0.0):
+    """Stamp highway route markers (icon + number) on `ax`, filtered to `extent`
+    (lon_min, lon_max, lat_min, lat_max). No-op at hemispheric scale.
+
+    Two tiers, both from fb_shields: Interstates (FHWA M1-1) at every scale, and
+    U.S. routes (M1-4) once the view is tight enough to want them -- roughly a
+    state box or an SPC sub-sector. Interstates are placed first and the two
+    share one collision set, so a U.S. marker only takes space the Interstate
+    net didn't want.
+
+    Every shield sits ON its highway: the anchors are interpolated along the
+    route's own TIGER geometry, the same lines the map draws, so there is no
+    eyeballed offset between marker and road. Each route gets at most TWO
+    shields -- the middle of its two longest visible runs -- and when a spot is
+    blocked the shield slides along the route to the next position rather than
+    being nudged off it. Trunk routes are placed first; 3-digit auxiliaries only
+    appear once the view is tight enough to read them.
+
+    Falls back to the legacy INTERSTATE_LOCS waypoint table (with the old
+    off-road nudge ring) when the shapefile index can't be built.
 
     `avoid_boxes` is an optional list of (cx, cy, half_w, half_h) rectangles (in
     degrees) that a shield must not land inside -- draw_us_overlays passes the
     city label boxes here so a shield never stamps on top of a city name."""
-    global _SHIELD_IMG
     from matplotlib.offsetbox import OffsetImage, AnnotationBbox
     lon_min, lon_max, lat_min, lat_max = extent
     if (lon_max - lon_min) > 75:      # hemispheric+ scale: shields would be specks
         return
-    if _SHIELD_IMG is None:
-        _SHIELD_IMG = generate_base_shield_image()
-    # Marker geometry, all driven by INTERSTATE_SHIELD_ZOOM so one knob resizes it.
-    _fs = 48.0 * INTERSTATE_SHIELD_ZOOM                       # number font size
-    _stroke = 8.0 * INTERSTATE_SHIELD_ZOOM                    # number outline width
-    dy = (lat_max - lat_min) * 0.026 * INTERSTATE_SHIELD_ZOOM  # nudge onto the blue
+    # Marker geometry, all driven by INTERSTATE_SHIELD_ZOOM so one knob resizes
+    # it. The 150 is the legacy hand-drawn icon's pixel size, kept so the knob
+    # still means the same on-map size now that the artwork renders larger.
+    pts = 150.0 * INTERSTATE_SHIELD_ZOOM              # shield height, points
+    _stroke = 8.0 * INTERSTATE_SHIELD_ZOOM            # number outline width
+    dpi_deg = _deg_per_inch(ax, extent)
 
-    def _median_pick(side_pts, k):
-        """Anchor nearest the median coordinate (index k: 0=lon, 1=lat) on a side."""
-        vals = sorted(p[k] for p in side_pts)
-        med = vals[len(vals) // 2]
-        return min(side_pts, key=lambda p: abs(p[k] - med))
-
-    # 1) Collect the <=2 picks per route (dict order = priority: trunks first).
-    candidates = []   # (lon, lat, label)
-    for route_key, coords_list in INTERSTATE_LOCS.items():
-        route_label = ''.join(filter(str.isdigit, route_key))
-        if not route_label:
-            continue
-        pts = [(lon, lat) for (lon, lat) in coords_list
-               if lon_min <= lon <= lon_max and lat_min <= lat <= lat_max]
-        if not pts:
-            continue
-        if int(route_label) % 2 == 0:   # E-W -> split on longitude at 100°W
-            lo = [p for p in pts if p[0] < INTERSTATE_SPLIT_LON]
-            hi = [p for p in pts if p[0] >= INTERSTATE_SPLIT_LON]
-            picks = [_median_pick(s, 0) for s in (lo, hi) if s]
-        else:                           # N-S -> split on latitude at 40°N
-            lo = [p for p in pts if p[1] < INTERSTATE_SPLIT_LAT]
-            hi = [p for p in pts if p[1] >= INTERSTATE_SPLIT_LAT]
-            picks = [_median_pick(s, 1) for s in (lo, hi) if s]
-        for (lon, lat) in picks:
-            candidates.append((lon, lat, route_label))
-
-    # 2) Anti-collision: place greedily; a shield that lands within one shield-width
-    # of an already-placed one is nudged (small offsets, staying near its road) and,
-    # if it still can't clear, dropped. PlateCarree keeps 1°lon == 1°lat on-screen,
-    # so a plain degree radius is isotropic. sep scales with the view so it tracks
-    # the shields' on-screen size at any zoom.
+    # Anti-collision: place greedily; a shield that lands within one shield-width
+    # of an already-placed one moves to its route's next candidate spot and, if
+    # none clears, is dropped. PlateCarree keeps 1°lon == 1°lat on-screen, so a
+    # plain degree radius is isotropic. sep scales with the view so it tracks the
+    # shields' on-screen size at any zoom.
     sep = (lon_max - lon_min) * 0.028
-    placed = []
-    avoid_boxes = avoid_boxes or []
 
-    def _clear(lo, la):
-        return all((lo - px) ** 2 + (la - py) ** 2 >= sep * sep for px, py in placed)
+    global _SHIELD_IMG
+    if fb_signs is None and _SHIELD_IMG is None:   # drawn-shield fallback
+        _SHIELD_IMG = generate_base_shield_image()
 
-    def _off_labels(lo, la):
-        return all(abs(lo - cx) >= hw or abs(la - cy) >= hh
-                   for (cx, cy, hw, hh) in avoid_boxes)
-
-    _nudges = [(0, 0), (sep * .7, 0), (-sep * .7, 0), (0, sep * .7), (0, -sep * .7),
-               (sep * .6, sep * .6), (-sep * .6, sep * .6),
-               (sep * .6, -sep * .6), (-sep * .6, -sep * .6)]
-    for (lon, lat, label) in candidates:
-        spot = None
-        for dxy in _nudges:
-            clo, cla = lon + dxy[0], lat + dxy[1]
-            if (lon_min <= clo <= lon_max and lat_min <= cla <= lat_max
-                    and _clear(clo, cla) and _off_labels(clo, cla)):
-                spot = (clo, cla)
-                break
-        if spot is None:      # too crowded even after nudging -> drop it
-            continue
-        placed.append(spot)
-        clon, clat = spot
-        ab = AnnotationBbox(OffsetImage(_SHIELD_IMG, zoom=INTERSTATE_SHIELD_ZOOM), (clon, clat),
-                            frameon=False, pad=0.0, zorder=11.5,
+    for kind, label, clon, clat in fb_shields.place_shields(
+            extent, sep, avoid_boxes=avoid_boxes, fallback_locs=INTERSTATE_LOCS,
+            fallback_per_side_median=True,
+            kinds=('interstate',) if fb_signs is None else ('interstate', 'us')):
+        if fb_signs is None:
+            img = _SHIELD_IMG
+            meta = {'num_dy': -0.17, 'num_frac': 0.32,
+                    'num_color': 'white', 'num_outline': '#003399'}
+        else:
+            img, meta = fb_signs.shield_image(kind)
+        # U.S. markers ride a touch smaller than the Interstates they hang off,
+        # which is the hierarchy a reader expects between the two classes.
+        k_pts = pts * (0.92 if kind == 'us' else 1.0)
+        h_deg = (k_pts / 72.0) * dpi_deg              # icon height in degrees
+        zoom = (k_pts / 150.0 if fb_signs is None
+                else fb_signs.zoom_for_points(k_pts))
+        ab = AnnotationBbox(OffsetImage(img, zoom=zoom), (clon, clat),
+                            frameon=False, pad=0.0, zorder=11.5 + z_lift,
                             xycoords=ccrs.PlateCarree()._as_mpl_transform(ax))
         ax.add_artist(ab)
-        ax.text(clon, clat - dy, label,
-                color='white', fontsize=_fs, fontweight='bold',
-                ha='center', va='center', transform=ccrs.PlateCarree(), zorder=11.6,
-                path_effects=[pe.withStroke(linewidth=_stroke, foreground="#003399")])
+        # Number sized to the shield and dropped where the sign puts it; 3-digit
+        # routes squeeze so the numerals still fit inside the shield.
+        ax.text(clon, clat + meta['num_dy'] * h_deg, label,
+                color=meta['num_color'], fontweight='bold',
+                fontsize=k_pts * meta['num_frac'] * (0.72 if len(label) > 2 else 1.0),
+                ha='center', va='center', transform=ccrs.PlateCarree(),
+                zorder=11.6 + z_lift,
+                path_effects=[pe.withStroke(linewidth=_stroke,
+                                            foreground=meta['num_outline'])])
 
 
-def draw_us_overlays(ax, bounds, text_outline=None, roads=True):
+def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0):
     """Draw the shared US reference layer -- primary roads, population-decluttered
     city dots+labels, and Interstate shields -- onto `ax`, all self-filtered to
     `bounds` (lon_min, lon_max, lat_min, lat_max). This is the one place the
     satellite maps and radar_mrms both call so the two carry an IDENTICAL overlay.
     `roads` gates the (heavy) TIGER primary-roads lines; cities and shields already
-    thin themselves by zoom. No-ops cleanly wherever the geometries are missing."""
+    thin themselves by zoom. No-ops cleanly wherever the geometries are missing.
+
+    `z_lift` raises the POINT reference (city dots -> shields -> names, normally
+    the 11.2/11.5/12 band) by a constant, for callers that paint hazard polygons
+    above z12 -- radar_mrms draws WWA fills/hatches at 12.0/12.02, which would
+    otherwise bury the place names that say WHERE the warning is. The road lines
+    deliberately stay put: they read fine through a translucent hatch, and
+    lifting them would just fight the echoes underneath."""
     if text_outline is None:
         text_outline = TEXT_OUTLINE
     if roads and GLOBAL_ROAD_GEOMS:
+        # Zoomed in far enough to want them, the per-state TIGER secondary
+        # routes go UNDER the primary net at a lighter weight -- the tier that
+        # carries the old US routes, and the geometry the shield placer indexes
+        # at this zoom, so a US marker sits on a line that is actually drawn.
+        try:
+            detail = fb_shields.detail_road_geoms(bounds)
+        except Exception as _de:                               # noqa: BLE001
+            detail = []
+            logging.debug(f"Detail road net skipped ({_de})")
+        if detail:
+            ax.add_geometries(detail, ccrs.PlateCarree(), edgecolor='black',
+                              facecolor='none', linewidth=0.7, zorder=9.8,
+                              alpha=0.9)
+            ax.add_geometries(detail, ccrs.PlateCarree(), edgecolor='white',
+                              facecolor='none', linewidth=0.35, zorder=9.9,
+                              alpha=0.9)
         ax.add_geometries(GLOBAL_ROAD_GEOMS, ccrs.PlateCarree(), edgecolor='black',
                           facecolor='none', linewidth=1.0, zorder=10)
         ax.add_geometries(GLOBAL_ROAD_GEOMS, ccrs.PlateCarree(), edgecolor='white',
@@ -1049,10 +1347,13 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True):
     vis = select_visible_cities(cities, bounds)
     avoid_boxes = []
     if vis:
+        # z 11.2: ABOVE the road lines (10/11) that used to paint over the dots,
+        # under the shields/station plots/names -- the shared reference band
+        # documented at weather_maps.Z_CITY_DOT.
         ax.scatter([c['lon'] for c in vis], [c['lat'] for c in vis],
                    color=CITY_DOT_COLOR, s=25, edgecolors='black', linewidths=0.5,
-                   transform=ccrs.PlateCarree(), zorder=10)
-        draw_city_labels(ax, vis, bounds, text_outline)
+                   transform=ccrs.PlateCarree(), zorder=11.2 + z_lift)
+        draw_city_labels(ax, vis, bounds, text_outline, z_lift=z_lift)
         # The rectangle each label occupies (name reads rightward off its dot),
         # handed to the shield placer so shields dodge the city names. The box is
         # padded by ~one shield half-size (m_x/m_y) because the placer tests the
@@ -1067,7 +1368,7 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True):
             avoid_boxes.append((c['lon'] + 0.45 * w, c['lat'], 0.65 * w + m_x, half_h))
     if GLOBAL_ROAD_GEOMS:
         try:
-            draw_interstate_shields(ax, bounds, avoid_boxes=avoid_boxes)
+            draw_interstate_shields(ax, bounds, avoid_boxes=avoid_boxes, z_lift=z_lift)
         except Exception as _se:
             logging.warning(f"Interstate shields skipped ({_se})")
 
@@ -1101,6 +1402,10 @@ CUSTOM_REGIONS = {
     'northwest':       [-127, -108, 40, 51],
     'florida':         [-88, -78, 23, 32],
     'texas':           [-107, -93, 25, 37],
+    # Northern half of Georgia + northern half of Alabama (roughly I-20 north to
+    # the TN border): Atlanta / Athens / Augusta / Macon / Columbus and
+    # Birmingham / Huntsville / Tuscaloosa, with Chattanooga on the north edge.
+    'north_ga_al':     [-89, -81.5, 32.2, 35.6],
     'great_lakes':     [-93, -74, 40, 50],
     'rocky_mountains': [-117, -101, 35, 49],
 
@@ -1154,7 +1459,7 @@ CUSTOM_REGIONS = {
 US_REGIONAL_CROPS = (
     'southeast', 'westcoast', 'northeast', 'gulfcoast',
     'midwest', 'southwest', 'northwest', 'florida',
-    'texas', 'great_lakes', 'rocky_mountains',
+    'texas', 'great_lakes', 'rocky_mountains', 'north_ga_al',
     # GOES-East SPC mesoanalysis sectors (East CONUS/CMIPC scan, full res + MRMS radar)
     'east_nplains', 'east_cplains', 'east_splains', 'east_mw',
     'east_gl', 'east_ne', 'east_ec', 'east_se',
@@ -1276,6 +1581,48 @@ HIMAWARI_SECTORS = {
     'himawari_sh': [80, 200, -60, 0],
 }
 CUSTOM_REGIONS.update(HIMAWARI_SECTORS)   # so plot_goes can crop to Himawari sectors
+
+# --- High-latitude crops render on PlateCarree ------------------------------
+# A geostationary bird sees high latitudes at a steep slant, so a northern crop
+# arrives FORESHORTENED and curved -- Alaska comes out a squashed band with its
+# north edge smeared toward the limb, which is hard to read and hard to place
+# features on. Cartopy's imshow inverse-warps the raster into whatever CRS the
+# AXES carry, so the fix is just to build the axes in PlateCarree for those
+# regions: the imagery is reprojected on the way in and the coast / county /
+# road overlays land where a reader expects them. (This is the same imshow warp
+# the WPac 500 mb WV product relies on -- pcolormesh would streak instead.)
+#
+# Picked by the CENTER latitude of the region's lon/lat box, so a crop that
+# merely reaches north (ca_e_national, 41-72) is judged on where its weight
+# actually sits. Full disks and the hemisphere crops are excluded by design --
+# those are MEANT to look like the disk.
+PLATECARREE_MIN_CENTER_LAT = 50.0
+_NATIVE_DISK_REGIONS = ('west_fulldisk', 'goes_east_fd', 'himawari')
+
+
+def _region_lonlat_box(region):
+    """The (W, E, S, N) box a region crops to, or None for the native-scan
+    sectors (conus / mesoscale) and the full disks, which have no box."""
+    if not region:
+        return None
+    for table in (CUSTOM_REGIONS, HEMISPHERE_REGIONS):
+        box = table.get(region)
+        if box:
+            return box
+    return None
+
+
+def _prefers_platecarree(region, extent=None):
+    """True when a crop sits far enough north/south that the native
+    geostationary view would foreshorten it (see PLATECARREE_MIN_CENTER_LAT).
+    `extent` supplies the box directly for the paths that carry their own
+    (SEVIRI custom crops, storm floaters)."""
+    if region in HEMISPHERE_REGIONS or region in _NATIVE_DISK_REGIONS:
+        return False
+    box = extent or _region_lonlat_box(region)
+    if not box:
+        return False
+    return abs(box[2] + box[3]) / 2.0 >= PLATECARREE_MIN_CENTER_LAT
 
 # ---------------------------------------------------------------------------
 # HIMAWARI-9 GeoColor (CIRA SLIDER) — matches the tropical WPAC scripts.
@@ -2231,10 +2578,16 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     
     fig = plt.figure(figsize=(15, 10))
     fig.set_facecolor(FIG_BG_COLOR)
-    ax = fig.add_subplot(1, 1, 1, projection=proj)
+    # Same high-latitude rule as the GOES path: Meteosat sits at 0 deg, so the
+    # northern European crops (scandinavia, north_sea, uk_ireland) are the most
+    # slanted views in the whole suite.
+    ax = fig.add_subplot(1, 1, 1,
+                         projection=(ccrs.PlateCarree()
+                                     if _prefers_platecarree(region, custom_extent)
+                                     else proj))
     ax.set_facecolor(AXES_BG_COLOR)
-    
-    arr = var.values  
+
+    arr = var.values
     units_str = str(var.units) if hasattr(var, 'units') else 'UNKNOWN'
 
     ext = 5568748.2757
@@ -2453,6 +2806,9 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
         # a portrait rectangle, matching the GOES/Himawari floaters.
         if title_region:
             _square_axes_extent(ax)
+        # Extent is final -- counties self-gate, so a Europe/Africa Meteosat
+        # crop is a no-op and only a westward floater reaching PR draws them.
+        _add_counties(ax)
     else:
         ax.set_global()
 
@@ -3383,7 +3739,12 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 
     fig = plt.figure(figsize=(15, 10))
     fig.set_facecolor(FIG_BG_COLOR)
-    ax = fig.add_subplot(1, 1, 1, projection=proj)
+    # Native geostationary axes, EXCEPT for the high-latitude crops, which get
+    # PlateCarree so they aren't foreshortened (see _prefers_platecarree). The
+    # imagery is drawn with transform=proj either way -- imshow warps it.
+    ax = fig.add_subplot(1, 1, 1,
+                         projection=(ccrs.PlateCarree()
+                                     if _prefers_platecarree(region) else proj))
     ax.set_facecolor(AXES_BG_COLOR)
 
     if 'x' in ds and 'y' in ds:
@@ -3587,14 +3948,31 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         origin = 'upper' if y_arr[0] > y_arr[-1] else 'lower'
         img_extent = (float(x_arr.min()), float(x_arr.max()),
                       float(y_arr.min()), float(y_arr.max()))
+        # When the axes CRS differs from the data CRS (the high-latitude
+        # PlateCarree crops), imshow REPROJECTS -- and cartopy's default
+        # regrid_shape=750 resamples to 750 px across, which turns 2 km imagery
+        # into visible blocks on a 15 in figure. Regrid near the source's own
+        # column count instead (capped so a full-res VIS crop can't blow up
+        # memory); same-CRS draws are a straight blit and take neither branch.
+        warp_kw = {}
+        if ax.projection != proj:
+            warp_kw['regrid_shape'] = int(np.clip(x_arr.size, 750, 3000))
         mesh = ax.imshow(arr_plot, origin=origin, extent=img_extent,
                          transform=proj, cmap=cmap, norm=norm,
-                         interpolation='nearest')
+                         interpolation='nearest', **warp_kw)
     else:
         mesh = ax.pcolormesh(x_vals, y_vals, arr_plot,
                              cmap=cmap, norm=norm, transform=proj, rasterized=True)
 
-    res = '110m' if full_disk else '50m'
+    # Coastline / border resolution. 110m on a full disk, 50m for a regional
+    # view -- but 10m on a TIGHT crop: the 50m Natural Earth coast drops small
+    # islands outright (Kahoolawe is simply absent from it) and renders the rest
+    # as blobs once a box is only a few degrees across, which is most of what a
+    # Hawaii-sized view contains. Cartopy clips to the extent, so the finer set
+    # costs little on a box this small.
+    _box = _region_lonlat_box(region)
+    _tight = bool(_box) and (_box[1] - _box[0]) <= 15 and (_box[3] - _box[2]) <= 15
+    res = '110m' if full_disk else ('10m' if _tight else '50m')
     _add_frost_map_features(ax, res=res, wv=is_wv_channel)
 
     # Skip the (heavy) interstate overlay at hemispheric scale where it's invisible.
@@ -3628,6 +4006,13 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     # crops where a worldwide road net would just be clutter.
     if not full_disk and region not in HEMISPHERE_REGIONS:
         draw_major_roads_intl(ax)
+        # Same gate, same reason. Hand counties the region's OWN lon/lat box when
+        # we have one: these axes are geostationary, so set_extent stores a
+        # PROJECTED box whose corners bulge when read back as lon/lat -- an
+        # off-nadir, high-latitude crop like Alaska reports a span far wider than
+        # the box actually is, and the layer would gate itself off. Falls back to
+        # the axes for the native-scan sectors, which have no box to quote.
+        _add_counties(ax, bounds=current_extent_lonlat)
 
     # --- Optional MRMS radar blend (US GOES regions only) ------------------
     # Drawn after the extent is final so we crop MRMS to the actual view, and at
@@ -3725,6 +4110,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         'texas': 'Texas',
         'great_lakes': 'Great Lakes',
         'rocky_mountains': 'Rocky Mountains',
+        'north_ga_al': 'North Georgia & North Alabama',
         'caribbean': 'Caribbean',
         'central_america': 'Central America',
         # SPC mesoanalysis sectors (GOES-East single-bird, CMIPC + radar)
@@ -5016,6 +5402,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
     # International major roads for the multi-bird composites that reach beyond the
     # US (e.g. the Atlantic GOES-E + Meteosat blend spanning W.Europe / Africa).
     draw_major_roads_intl(ax, bounds=(lon0, lon1, lat0, lat1))
+    _add_counties(ax, bounds=(lon0, lon1, lat0, lat1))
 
     gl = ax.gridlines(draw_labels=True, color=GRIDLINE_COLOR, linestyle='--', alpha=0.4,
                       zorder=10, linewidth=1.0, xlocs=range(-180, 181, 10), ylocs=range(-90, 91, 10))
@@ -5691,7 +6078,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         basin: str = 'wpac', sat_override: str = None, storm_obj: dict = None,
         source: str = 'auto', rt_product: str = TC_RT_PRODUCT,
         slider_product: str = None, mw_product: str = None, mw_platform: str = None,
-        radar_overlay: bool = False):
+        radar_overlay: bool = False, announce: bool = True):
     logging.info("=== SAT.PY START ===")
     logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}")
     region = region.lower()
@@ -5779,10 +6166,14 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
 
     timestamp = dt.now().strftime("%Y%m%d_%H%M%S")
     dynamic_filename = f"sat_{orig_region}_{product_code}_{timestamp}.jpg"
-    output_path_archive = os.path.join(DYNAMIC_OUTPUT_DIR, dynamic_filename) if archive else None
+    _archive_dir = archive_dir() if archive else None
+    output_path_archive = os.path.join(_archive_dir, dynamic_filename) if archive else None
+    # Suffix on the Success line. Empty when the caller opted out of the stamped
+    # copy (--no-archive: it writes its own image into the dated folder already).
+    _arch_note = f" (Archive: {dynamic_filename})" if archive else ""
 
     if archive:
-        os.makedirs(DYNAMIC_OUTPUT_DIR, exist_ok=True)
+        os.makedirs(_archive_dir, exist_ok=True)
 
     # --- NRL tcweb passive-microwave / scatterometer / rain floater -------------
     # Storm-centered imagery from the NRL Tropical Cyclone Web (SSMIS/AMSR2/GMI/
@@ -5805,7 +6196,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         ok = sat_tcweb.render(
             mw_product, storm_id, basin=basin, output_path=output_path_preview,
             archive=archive, offset=frame_offset, platform=mw_platform,
-            archive_dir=DYNAMIC_OUTPUT_DIR, frost_header=_frost_title_header,
+            archive_dir=_archive_dir or archive_dir(), frost_header=_frost_title_header,
             fig_bg=FIG_BG_COLOR, axes_bg=AXES_BG_COLOR, accent=GLASS_ACCENT,
             progress_cb=progress)
         logging.info("=== SAT.PY END ===")
@@ -5825,10 +6216,10 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                             offset=frame_offset, radar_overlay=radar_overlay,
                             glm_overlay=overlay_glm, sector=_sector, progress=progress)
         progress(1.0, "Done")
-        if archive:
+        if announce:
             _pc = product_codes.get(region, {}).get(product_code, f"Product {product_code}")
-            print(f"Success: {_pc} for {region.upper()} saved to {output_path_preview} "
-                  f"(Archive: {dynamic_filename})")
+            print(f"Success: {_pc} for {region.upper()} saved to {output_path_preview}"
+                  f"{_arch_note}")
         logging.info("=== SAT.PY END ===")
         return
 
@@ -5860,9 +6251,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                                timestamp_str=ts_str, title_region=_nm,
                                storm=None, sat_name=SLIDER_SAT, product_label=label)
         progress(1.0, "Done")
-        if archive:
-            print(f"Success: Himawari {label} ({_nm}) saved to {output_path_preview} "
-                  f"(Archive: {dynamic_filename})")
+        if announce:
+            print(f"Success: Himawari {label} ({_nm}) saved to {output_path_preview}"
+                  f"{_arch_note}")
         logging.info("=== SAT.PY END ===")
         return
 
@@ -5963,9 +6354,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                         title_region=_floater_title, bd=_is_bd)
 
         progress(1.0, "Done")
-        if archive:
+        if announce:
             _nm = _floater_title or region.upper()
-            print(f"Success: {_nm} saved to {output_path_preview} (Archive: {dynamic_filename})")
+            print(f"Success: {_nm} saved to {output_path_preview}{_arch_note}")
         logging.info("=== SAT.PY END ===")
         return
 
@@ -6018,9 +6409,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                                          output_path_preview,
                                          output_path_archive=output_path_archive)
                 progress(1.0, "Done")
-                if archive:
+                if announce:
                     print(f"Success: RAMMB {rt_prod} floater ({storm.get('name', 'storm')}) "
-                          f"saved to {output_path_preview} (Archive: {dynamic_filename})")
+                          f"saved to {output_path_preview}{_arch_note}")
                 logging.info("=== SAT.PY END ===")
                 return
             if source == 'rt':
@@ -6075,9 +6466,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                                storm=storm, sat_name=slider_sat, product_label=_product_label,
                                ds_glm=ds_glm)
         progress(1.0, "Done")
-        if archive:
-            print(f"Success: {sat_label} GeoColor ({title_region}) saved to {output_path_preview} "
-                  f"(Archive: {dynamic_filename})")
+        if announce:
+            print(f"Success: {sat_label} GeoColor ({title_region}) saved to {output_path_preview}"
+                  f"{_arch_note}")
         logging.info("=== SAT.PY END ===")
         return
 
@@ -6489,8 +6880,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         pc_dict = product_codes.get(region, {})
         product_desc = pc_dict.get(product_code, f"Product {product_code}")
         progress(1.0, "Done")
-        if archive:
-            print(f"Success: {product_desc} for {region.upper()} saved to {output_path_preview} (Archive: {dynamic_filename}) (GLM: {'On' if ds_glm else 'Off'})")
+        if announce:
+            print(f"Success: {product_desc} for {region.upper()} saved to {output_path_preview}{_arch_note} (GLM: {'On' if ds_glm else 'Off'})")
         return
         
     logging.info("=== SAT.PY END ===")
@@ -6659,6 +7050,7 @@ def _render_frame_task(payload):
     try:
         sat(payload["region"], payload["product_code"], payload["tmp_path"],
             overlay_glm=payload["overlay_glm"], frame_offset=k, archive=False,
+            announce=False,
             storm_id=payload["storm_id"], storm_lat=payload["storm_lat"],
             storm_lon=payload["storm_lon"], geo_zoom=payload["geo_zoom"],
             box_deg=payload["box_deg"], basin=payload["basin"],
@@ -6947,7 +7339,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
             _PROGRESS_ENABLED = False
             try:
                 sat(region, product_code, tmp_path, overlay_glm=overlay_glm,
-                    frame_offset=k, archive=False,
+                    frame_offset=k, archive=False, announce=False,
                     storm_id=storm_id, storm_lat=storm_lat, storm_lon=storm_lon,
                     geo_zoom=geo_zoom, box_deg=box_deg,
                     basin=basin, sat_override=sat_override, storm_obj=storm_obj,
@@ -7102,6 +7494,9 @@ if __name__ == "__main__":
                              "(machine-readable, drives the GUI's product gating) and exit")
     parser.add_argument("--ledger", action="store_true",
                         help="print the EUMETSAT download ledger (spend gauge) and exit")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="skip the stamped archive copy in the dated output folder "
+                             "(for callers that already write their image there)")
 
     args = parser.parse_args()
 
@@ -7209,6 +7604,7 @@ if __name__ == "__main__":
                         radar_overlay=args.radar)
         else:
             result = sat(region, product_code, output_path, overlay_glm,
+                         archive=not args.no_archive,
                          storm_id=args.storm, storm_lat=args.lat, storm_lon=args.lon,
                          geo_zoom=args.zoom, box_deg=args.box,
                          basin=args.basin, sat_override=args.sat,

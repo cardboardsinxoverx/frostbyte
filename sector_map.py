@@ -23,6 +23,7 @@ Standalone demo:
     .venv-1/bin/python sector_map.py            # satellite picker (all birds)
     .venv-1/bin/python sector_map.py radar      # MRMS radar picker
     .venv-1/bin/python sector_map.py skewt      # Skew-T sounding-site picker
+    .venv-1/bin/python sector_map.py skewtfc    # ... incl. forecast-only sites
 """
 
 import ast
@@ -218,6 +219,20 @@ def load_skewt_stations():
     return out
 
 
+def load_skewt_fcst_sites():
+    """The forecast-only BUFKIT sites from skewt_fcst_sites.py, in the same
+    {code: (lat, lon, city, icao)} shape as load_skewt_stations(), plus
+    {region name: extent} for the picker's framing combo. ~1300 sites — model
+    profiles exist far beyond the radiosonde network."""
+    got = _literal_assigns(os.path.join(HERE, "skewt_fcst_sites.py"),
+                           {"FORECAST_SITES", "MAP_REGIONS"})
+    sites = {code: (lat, lon, city, bid)
+             for code, (lat, lon, city, bid, _models)
+             in got.get("FORECAST_SITES", {}).items()}
+    regions = {k: list(v) for k, v in got.get("MAP_REGIONS", {}).items()}
+    return sites, regions
+
+
 def load_gui_satellites():
     """The GUI's SATELLITES {bird: {'pos':…, 'sectors': {label: key}}} dict,
     for the standalone demo (the GUI passes its own live dict). The 'prods'
@@ -387,34 +402,55 @@ class SectorBoxItem(QGraphicsRectItem):
 
 class StationDotItem(QGraphicsEllipseItem):
     """A point site (sounding station): constant-size dot + code tag that
-    don't scale with zoom, hover ring, click to pick."""
+    don't scale with zoom, hover ring, click to pick.
+
+    `secondary` draws the quieter variant used for the ~1300 forecast-only
+    BUFKIT sites: a smaller, dimmer dot whose tag stays hidden until the view
+    is zoomed in far enough for the labels not to collide."""
 
     R = 4.0
+    R_SECONDARY = 2.6
 
-    def __init__(self, code, city, icao, lat, lon, pos, owner):
-        super().__init__(-self.R, -self.R, 2 * self.R, 2 * self.R)
+    def __init__(self, code, city, icao, lat, lon, pos, owner,
+                 secondary=False):
+        r = self.R_SECONDARY if secondary else self.R
+        super().__init__(-r, -r, 2 * r, 2 * r)
+        self.r = r
+        self.secondary = secondary
         self.key, self.label, self.owner = code, code, owner
         self.city, self.icao, self.lat, self.lon = city, icao, lat, lon
         self.setPos(pos)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-        self.setZValue(5e6)                      # above every sector box
+        self.setZValue(4e6 if secondary else 5e6)   # above every sector box
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"{code} — {city} ({icao})")
-        p = QColor(PAL["cyan"]); p.setAlpha(220)
-        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.2)
+        p = QColor(PAL["cyan"]); p.setAlpha(120 if secondary else 220)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.0 if secondary else 1.2)
         self._pen_hot = QPen(QColor(PAL["cyan_hi"])); self._pen_hot.setWidthF(2.2)
-        c = QColor(PAL["cyan"]); c.setAlpha(110)
+        c = QColor(PAL["cyan"]); c.setAlpha(60 if secondary else 110)
         self._brush_idle = QBrush(c)
         self._brush_hot = QBrush(QColor(PAL["cyan_hi"]))
         self._tag = QGraphicsSimpleTextItem(code, self)
         f = QFont(); f.setPointSizeF(7.5); self._tag.setFont(f)
-        self._tag.setPos(self.R + 2, -self.R - 3)
+        self._tag.setPos(r + 2, -r - 3)
+        self._tag.setVisible(not secondary)
         self.set_hot(False)
+
+    def set_tag_visible(self, on):
+        """Show/hide the code label — the zoom-declutter for dense networks.
+        A hovered dot always keeps its label."""
+        self._tag.setVisible(bool(on))
 
     def set_hot(self, hot):
         self.setPen(self._pen_hot if hot else self._pen_idle)
         self.setBrush(self._brush_hot if hot else self._brush_idle)
+        if self.secondary:
+            self.setZValue(6e6 if hot else 4e6)
+            if hot:
+                self._tag.setVisible(True)
+            elif not getattr(self.owner, "_tags_on", True):
+                self._tag.setVisible(False)
         self._tag.setBrush(QBrush(QColor(
             PAL["cyan_hi"] if hot else PAL["muted"])))
 
@@ -685,6 +721,14 @@ class SectorMapView(QGraphicsView):
         r = self.scene().itemsBoundingRect().adjusted(-8, -8, 8, 8)
         self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
         self._fitted = True
+        self._notify_zoom()
+
+    def _notify_zoom(self):
+        """Tell the owner the current magnification, for dialogs that thin out
+        their labels when zoomed out (the Skew-T forecast-site map)."""
+        cb = getattr(self.owner, "on_view_zoom", None)
+        if cb:
+            cb(self.transform().m11())
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -699,6 +743,7 @@ class SectorMapView(QGraphicsView):
         self._fitted = False
         s = 1.18 if ev.angleDelta().y() > 0 else 1 / 1.18
         self.scale(s, s)
+        self._notify_zoom()
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.MiddleButton:
@@ -1074,6 +1119,7 @@ _RADAR_LABELS = {
     "nplains": "Northern Plains", "cplains": "Central Plains",
     "splains": "Southern Plains", "mw": "Midwest", "gl": "Great Lakes",
     "ne": "Northeast", "ec": "East Central", "se": "Southeast",
+    "north_ga_al": "North GA + North AL",
     "alaska": "Alaska", "hawaii": "Hawaii", "pr": "Puerto Rico / USVI",
     "guam": "Guam / Marianas",
 }
@@ -1271,20 +1317,59 @@ class RadarMapDialog(_BaseMapDialog):
 class StationMapDialog(_BaseMapDialog):
     """Pick a Skew-T sounding site (COD sounding-page style): every station in
     skewt.py STATIONS as a hoverable dot with its code tag; non-CONUS sites go
-    to the side list. picked_key is the station code the GUI's ICAO box takes."""
+    to the side list. picked_key is the station code the GUI's ICAO box takes.
 
-    def __init__(self, parent=None):
+    `mode` gates how much of the network is on offer, matching the GUI's
+    Skew-T type combo. "observed" shows only the radiosonde sites — the ones
+    that can actually answer an observed request. "forecast" adds the ~1300
+    forecast-only BUFKIT sites from skewt_fcst_sites.py (dimmer, smaller dots),
+    framed by a region combo since they don't fit one useful view."""
+
+    def __init__(self, parent=None, mode="observed"):
         super().__init__(parent, "Select Skew-T sounding site on map")
+        self.mode = "forecast" if str(mode).lower().startswith("f") else "observed"
         self._hint = ("Hover a site for its station · click to select · "
                       "wheel zooms (dots stay put), middle-drag pans")
         self.readout.setText(self._hint)
         self.generate_chk.setText("Plot immediately on pick")
-        self.top_row.addWidget(QLabel("Skew-T sounding sites — skewt.py station list"))
-        self.top_row.addStretch(1)
+        self._obs = load_skewt_stations()
+        self._tags_on = True
+        self._tag_scale_min = None     # zoom (px/deg) at which tags appear
+        self._dots = []
 
-        stations = load_skewt_stations()
+        if self.mode == "observed":
+            self.top_row.addWidget(
+                QLabel("Skew-T sounding sites — skewt.py station list"))
+            self.top_row.addStretch(1)
+            self._build_observed()
+            return
+
+        try:
+            self._fcst, self._regions = load_skewt_fcst_sites()
+        except Exception as e:                              # noqa: BLE001
+            print(f"[sector_map] forecast sites unavailable: {e}")
+            self._fcst, self._regions = {}, {}
+        # Observed sites are forecast sites too (BUFKIT profiles exist for the
+        # RAOB network), so they stay on the map — just brighter and tagged.
+        self._all = dict(self._fcst)
+        self._all.update(self._obs)
+
+        self.top_row.addWidget(QLabel("Forecast sounding sites — region"))
+        self.region_combo = QComboBox()
+        self.region_combo.addItems(list(self._regions.keys()) or ["CONUS"])
+        self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.top_row.addWidget(self.region_combo)
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet(f"color:{PAL['muted']};")
+        self.top_row.addWidget(self.count_lbl)
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+        self._rebuild()
+
+    # -- observed: the small hand-curated network, one fixed frame -----------
+    def _build_observed(self):
         conus, side = {}, []
-        for code, (lat, lon, city, icao) in sorted(stations.items()):
+        for code, (lat, lon, city, icao) in sorted(self._obs.items()):
             if -130 <= lon <= -60 and 20 <= lat <= 55:
                 conus[code] = (lat, lon, city, icao)
             else:
@@ -1306,6 +1391,76 @@ class StationMapDialog(_BaseMapDialog):
         self.side_scroll.setVisible(bool(side))
         self.side_box.addStretch(1)
         self.view.fit_all()
+
+    # -- forecast: the full BUFKIT network, reframed per region --------------
+    def _rebuild(self):
+        # Retire any prior panel so its in-flight basemap render can't repaint
+        # into (or crash on) the scene we're about to clear.
+        for p in getattr(self, "_live_map_panels", []):
+            p._cancelled = True
+        self.scene.clear()
+        self._dots = []
+        self._tags_on = False
+        self._tag_scale_min = None
+
+        name = self.region_combo.currentText()
+        ext = list(self._regions.get(name, (-126.0, -66.0, 23.5, 50.0)))
+
+        def inside(box, v):
+            return box[0] <= v[1] <= box[1] and box[2] <= v[0] <= box[3]
+
+        sub = {c: v for c, v in self._all.items() if inside(ext, v)}
+        # The catch-all region spans the globe: show only what the named
+        # regions DON'T already cover, then tighten the frame onto it — those
+        # few overseas sites would otherwise be three pixels apart on a
+        # whole-world map that's mostly empty ocean.
+        if ext[1] - ext[0] > 180:
+            others = [b for n, b in self._regions.items()
+                      if n != name and b[1] - b[0] <= 180]
+            sub = {c: v for c, v in sub.items()
+                   if not any(inside(b, v) for b in others)}
+            if sub:
+                lons = [v[1] for v in sub.values()]
+                lats = [v[0] for v in sub.values()]
+                ext = [max(-180.0, min(lons) - 6), min(180.0, max(lons) + 6),
+                       max(-90.0, min(lats) - 5), min(90.0, max(lats) + 5)]
+        if not sub:
+            self.readout.setText(f"No forecast sites in {name}.")
+            return
+
+        n_obs = sum(1 for c in sub if c in self._obs)
+        self.count_lbl.setText(
+            f"· {len(sub)} sites ({n_obs} with observed soundings)")
+        self.readout.setText(self._hint)
+
+        panel = MapPanel(self.scene, self, ext, {},
+                         1500.0 / (ext[1] - ext[0]))
+        # Code tags stay hidden until a degree of longitude is ~35 screen px
+        # wide — below that the labels of a 1000-site network just collide.
+        self._tag_scale_min = 35.0 / panel.ppd
+        for code, (lat, lon, city, icao) in sorted(sub.items()):
+            dot = StationDotItem(code, city, icao, lat, lon,
+                                 panel.pos_for(lon, lat), self,
+                                 secondary=code not in self._obs)
+            self.scene.addItem(dot)
+            if dot.secondary:
+                self._dots.append(dot)
+        self.view.fit_all()
+
+    def on_view_zoom(self, scale):
+        """SectorMapView hands us its zoom factor; reveal the forecast-site
+        code tags once the view is magnified enough for them to be legible
+        instead of a wall of overlapping text. The threshold is in on-screen
+        px per degree (a fixed multiple of the fitted scale doesn't work — the
+        fit changes when the basemap pixmap lands and grows the scene rect)."""
+        if not self._dots or not self._tag_scale_min:
+            return
+        show = scale >= self._tag_scale_min
+        if show == self._tags_on:
+            return
+        self._tags_on = show
+        for d in self._dots:
+            d.set_tag_visible(show)
 
 
 # ---------------------------------------------------------------------------
@@ -1926,7 +2081,7 @@ if __name__ == "__main__":
     if mode.startswith("rad"):
         dlg = RadarMapDialog()
     elif mode.startswith("skew"):
-        dlg = StationMapDialog()
+        dlg = StationMapDialog(mode="forecast" if "fc" in mode else "observed")
     elif mode.startswith("sec"):
         dlg = SimpleBoxMapDialog(
             title="Select CONUS sector",

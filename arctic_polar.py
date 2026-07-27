@@ -283,7 +283,7 @@ def _make_disc(lat_min, lon0):
             _sp.set_visible(False)
 
     # Frost geography (ocean/land fill + haloed coastline; faint dotted borders).
-    wm._draw_geo_features(ax)
+    wm.draw_geo_cyan(ax)
 
     # Graticule: lon spokes every 30°, lat rings — family gridline recipe. Open
     # intervals: ±180 is the same meridian (don't draw it twice) and a ring at
@@ -1256,7 +1256,11 @@ def render_rh700(lat_min, lon0, valid_dt):
     _barbs(ax, d['lon'], d['lat'],
            np.asarray(d['u']) * 1.94384, np.asarray(d['v']) * 1.94384,
            length=6, zorder=4)
-    _shortwave_axes(ax, d, 70000)
+    # engine must see the SAME masked heights the contours show —
+    # unmasked, it happily finds 'valleys' in underground heights
+    # over the >2800 m domes and draws axes the drawn field can't
+    # support (the pole-to-60E phantom trough, 2026-07-27)
+    _shortwave_axes(ax, {**d, 'hgt': hgt}, 70000)
     _finish(fig, ax, cf, 'Relative Humidity (%)',
             _fx('GFS Analysis — Arctic: 700-hPa Relative Humidity and Heights'),
             valid_dt, 'rh700', lat_min,

@@ -34,6 +34,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -47,9 +48,24 @@ MEMBERS = ['c00'] + [f'p{i:02d}' for i in range(1, 31)]   # gec00 + gep01..gep30
 TECH_MEAN = 'FEMN'
 GRIB_STEP_H = 12
 HALF_DEG = 27.5
-MAX_WORKERS = 4            # concurrent NOMADS fetches (politer after the 500s)
+
+def _env_num(name, default, cast=float):
+    try:
+        return cast(os.environ.get(name, '') or default)
+    except Exception:
+        return cast(default)
+
+
+# Concurrency: 31 members x 13 frames = ~400 small NOMADS filter requests. The pool
+# width and the request RATE are separate knobs on purpose -- workers alone do nothing
+# if every thread is queued behind the same pacing. _RateGate holds the aggregate rate
+# at REQ_PER_SEC no matter how wide the pool is, and halves it on the first 403/429/5xx,
+# so a wide pool degrades into a polite one instead of earning an IP block.
+MAX_WORKERS = int(_env_num('FB_FBYT_ENS_WORKERS', 10, int))
+REQ_PER_SEC = _env_num('FB_FBYT_ENS_RPS', 6.0)   # aggregate ceiling across all workers
+MIN_RPS = 1.0              # adaptive backoff floor
 MIN_MEMBERS = 8            # emit nothing below this -- a 3-member "ensemble" misleads
-BUDGET_S = 300.0
+BUDGET_S = _env_num('FB_FBYT_ENS_BUDGET', 300.0)
 _GEFS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gefs_atmos_0p50a.pl"
 _GFS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 _GEFS_LEVELS = (850, 700, 500, 250, 200)                  # pgrb2a wind levels we request
@@ -60,6 +76,45 @@ def _tech_for(mem):
 
 
 # ------------------------------ fetch helpers ------------------------------------------
+class _RateGate:
+    """Token bucket shared by every worker thread. Workers block HERE rather than the
+    submit loop sleeping between submissions -- that old pacing capped throughput at the
+    sleep interval and left the pool starved, so widening it changed nothing. With the
+    gate, N threads stay saturated up to a fixed aggregate requests/sec. `penalize()`
+    halves the rate on a throttle response (floor MIN_RPS): the run backs itself down
+    instead of hammering NOMADS into blocking us."""
+
+    def __init__(self, rps, burst=None):
+        self._rps = max(MIN_RPS, float(rps))
+        self._burst = float(burst if burst is not None else max(1.0, self._rps))
+        self._tokens = self._burst
+        self._t = time.monotonic()
+        self._lock = threading.Lock()
+
+    @property
+    def rps(self):
+        with self._lock:
+            return self._rps
+
+    def wait(self):
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._tokens = min(self._burst, self._tokens + (now - self._t) * self._rps)
+                self._t = now
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return
+                nap = (1.0 - self._tokens) / self._rps
+            time.sleep(min(nap, 1.0))
+
+    def penalize(self):
+        with self._lock:
+            self._rps = max(MIN_RPS, self._rps * 0.5)
+            self._burst = max(1.0, self._rps)
+            return self._rps
+
+
 def _box(center_lat, center_lon):
     lo0 = max(0.0, (center_lon % 360.0) - HALF_DEG)
     lo1 = min(359.5, (center_lon % 360.0) + HALF_DEG)
@@ -103,18 +158,30 @@ def _decode_grib(content, want_surface=False):
             pass
 
 
-def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs):
+def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=1):
     import requests
     lev_q = "".join(f"&lev_{l}_mb=on" for l in sorted(set(_GEFS_LEVELS) | {700}))
     q = (f"?dir=%2Fgefs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos%2Fpgrb2ap5"
          f"&file=ge{mem}.t{cyc:%H}z.pgrb2a.0p50.f{fhr:03d}"
          f"&var_UGRD=on&var_VGRD=on&var_RH=on{lev_q}{boxq}")
-    r = requests.get(_GEFS_FILTER + q, headers=hdrs, timeout=45)
-    if r.status_code in (403, 429) or r.status_code >= 500:
-        raise ConnectionError(f"HTTP {r.status_code}")      # throttle/server-side, NOT missing
-    if r.status_code != 200 or len(r.content) < 3000 or r.content[:1] == b'<':
-        raise RuntimeError(f"{r.status_code}")               # genuinely not posted / malformed
-    return _decode_grib(r.content)
+    for attempt in range(retries + 1):
+        if gate is not None:
+            gate.wait()
+        r = requests.get(_GEFS_FILTER + q, headers=hdrs, timeout=45)
+        if r.status_code in (403, 429) or r.status_code >= 500:
+            # Throttle/server-side, NOT missing. Back the whole pool off, then give this
+            # frame one more go through the (now slower) gate -- a wider pool trades a few
+            # more transient 5xx for speed, and one member frame lost drops a whole member.
+            if gate is not None:
+                new_rps = gate.penalize()
+                if attempt < retries:
+                    print(f"[DEBUG] FBYT-ens: HTTP {r.status_code} on {mem} f{fhr:03d}; "
+                          f"pacing down to {new_rps:.1f} req/s and retrying once.")
+                    continue
+            raise ConnectionError(f"HTTP {r.status_code}")
+        if r.status_code != 200 or len(r.content) < 3000 or r.content[:1] == b'<':
+            raise RuntimeError(f"{r.status_code}")           # genuinely not posted / malformed
+        return _decode_grib(r.content)
 
 
 def _fetch_static(cyc_hint_lat, cyc_hint_lon, hdrs):
@@ -265,23 +332,27 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
             print("[DEBUG] FBYT-ens: no complete GEFS cycle reachable.")
             return ''
         print(f"[DEBUG] FBYT-ens: GEFS {chosen:%Y%m%d/%Hz} -- fetching "
-              f"{len(MEMBERS)} members x {len(fhrs)} frames ({MAX_WORKERS} workers)...")
+              f"{len(MEMBERS)} members x {len(fhrs)} frames "
+              f"({MAX_WORKERS} workers, <={REQ_PER_SEC:.1f} req/s)...")
 
         frames = {m: {} for m in MEMBERS}
         failed = set()
-        import random
+        gate = _RateGate(REQ_PER_SEC)
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             futs = {}
             for m in MEMBERS:
                 for fh in fhrs:
-                    futs[pool.submit(_fetch_member_frame, chosen, m, fh, boxq, hdrs)] = (m, fh)
-                    time.sleep(0.15 + random.random() * 0.2)   # pace submissions (NOMADS-polite)
+                    futs[pool.submit(_fetch_member_frame, chosen, m, fh,
+                                     boxq, hdrs, gate)] = (m, fh)
             for fut in as_completed(futs):
                 m, fh = futs[fut]
                 if m in failed:
                     continue
                 if time.monotonic() - t0 > budget_s:
                     print("[DEBUG] FBYT-ens: budget reached; finishing with what we have.")
+                    # Cancel what hasn't started -- a bare `break` still blocks in the
+                    # pool's shutdown(wait=True) on exit, so the budget bought nothing.
+                    pool.shutdown(wait=False, cancel_futures=True)
                     break
                 try:
                     frames[m][fh] = fut.result()

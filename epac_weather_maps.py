@@ -476,9 +476,10 @@ def draw_epac_cities(ax):
                 EPAC_EXTENT[2] <= lat <= EPAC_EXTENT[3]):
             continue
         ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
-                markersize=5, transform=ccrs.PlateCarree(), zorder=5)
+                markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
         wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=EPAC_EXTENT, fontsize=10)
+                           extent=EPAC_EXTENT, fontsize=10,
+                           zorder=wm.Z_CITY_LABEL)
 
 
 def _no_op(*args, **kwargs):
@@ -1009,8 +1010,8 @@ def run_divcon300():
 # 5. EAST PACIFIC SURFACE ANALYSIS
 # ====================================================================
 def run_mslp():
-    """East Pacific surface analysis: GFS-fed MSLP isobars, temperature fill,
-    tiered dewpoint isodrosotherms, and 10 m wind barbs, in the FROSTBYTE glass
+    """East Pacific surface analysis: GFS-fed MSLP isobars, temperature fill, and
+    10 m wind barbs, in the FROSTBYTE glass
     theme. The CONUS WPC fronts/pressure-center overlays are intentionally
     omitted (US-only ArcGIS service); everything else reuses your engine's
     helpers so the styling is identical."""
@@ -1036,7 +1037,7 @@ def run_mslp():
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
     # over the temperature fill) though the region theme is otherwise cyan.
-    wm.draw_geo_black(ax)
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -1058,9 +1059,6 @@ def run_mslp():
     if g_p is not None:
         # Tropical MSLP is a tight band; 2 mb isobars from ~996-1016 read well.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(980, 1040, 2), fmt='%d mb')
-
-    if g_dp is not None:
-        wm.draw_isodrosotherms(ax, grid_x, grid_y, g_dp, interval=5)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
@@ -1084,16 +1082,18 @@ def run_mslp():
             itcz_n = wm.overlay_itcz(ax, EPAC_EXTENT, d850['lon'], d850['lat'],
                                      d850['u'], d850['v'])
 
-    # --- Legend (isobars + dewpoint tiers; no US fronts) ---
+
+    # Optional WMO station models (--metar-plots): the METARs are already
+    # fetched and assimilated above; this only draws them.
+    if wm._METAR_PLOTS:
+        try:
+            wm.draw_metar_obs(ax)
+        except Exception as _me:
+            logging.error(f"METAR station models skipped: {_me}")
+    # --- Legend (isobars; no US fronts) ---
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_blue = mlines.Line2D([], [], color='#87CEFA', linestyle='--', linewidth=1.5, label='Td < 65°F',
-                            path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_green = mlines.Line2D([], [], color='#32CD32', linestyle='--', linewidth=1.5, label='Td 65-74°F',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    dp_orange = mlines.Line2D([], [], color='#FFA500', linestyle='--', linewidth=1.5, label='Td ≥ 75°F',
-                              path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line, dp_blue, dp_green, dp_orange]
+    surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
     leg = ax.legend(handles=surf_handles,
@@ -1105,9 +1105,9 @@ def run_mslp():
     ax.add_artist(leg)
 
     wm.draw_glass_map_header(
-        fig, ("East Pacific Surface Analysis — MSLP, Temperature & Dewpoint (GFS)"
+        fig, ("East Pacific Surface Analysis — MSLP, Temperature & Winds (GFS)"
               if FHR <= 0 else
-              f"East Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Dewpoint (GFS)"),
+              f"East Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Winds (GFS)"),
         run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -1204,9 +1204,9 @@ def _run_cape(kind, prod_title):
 def run_sbcape(): _run_cape('sbcape', 'SB CAPE & CIN')
 def run_mlcape(): _run_cape('mlcape', 'ML CAPE & CIN')
 def run_mucape(): _run_cape('mucape', 'MU CAPE & CIN')
-def run_ncape(): _run_cape('ncape', 'Normalized CAPE')
+def run_ncape(): _run_cape('ncape', 'Normalized CAPE & MUCIN')
 def run_dcape(): _run_cape('dcape', 'Downdraft CAPE')
-def run_cape3(): _run_cape('cape3', '0-3 km ML CAPE')
+def run_cape3(): _run_cape('cape3', '0-3 km ML CAPE & CIN')
 
 
 def run_tropo():
@@ -1387,6 +1387,11 @@ def main():
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--metar-plots', action='store_true',
+                        help="surface analysis: also draw AWC-style station "
+                             "plots (flight-category sky cover, T/Td, vis, "
+                             "ceiling, altimeter, barb) from the global AWC METAR cache. Density "
+                             "follows the zoom, like the city labels.")
     common.add_argument('--fhr', default='0', metavar='SPEC',
                         help="forecast hour(s) 0-384 off the latest GFS run: "
                              "'24', '0,24,48', or '0-120/24' (range step defaults "
@@ -1405,7 +1410,7 @@ def main():
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
-        ('mslp', 'Surface MSLP / temperature / dewpoint (GFS)'),
+        ('mslp', 'Surface MSLP / temperature / winds (GFS)'),
         ('surfrh', 'Surface 2 m relative humidity (GFS)'),
         ('surfdew', 'Surface 2 m dewpoint (GFS)'),
         ('wind300', '300 hPa wind + jet axes'),
@@ -1449,6 +1454,9 @@ def main():
         sub.add_parser(name, help=help_text, parents=[common])
 
     args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+
+    if getattr(args, 'metar_plots', False):
+        wm._METAR_PLOTS = True
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the East Pacific before any pipeline runs.

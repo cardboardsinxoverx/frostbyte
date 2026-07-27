@@ -19,7 +19,9 @@ Products (one PNG each):
 
 CLI:  severe_outlook.py {thunder|wind|hail|torn|any|all} [--animate]
           [--fps N] [--members N] [--cycle YYYYMMDDHH] [--days N]
-          [--no-spc] [--workers N]
+          [--no-spc] [--workers N] [--sector KEY]
+--sector crops to a weather_maps SPC mesoscale sector (nw..se); the GEFS
+fetch and probability grids stay CONUS-wide, only the view/titles change.
 'all' renders every hazard's calendar, any-severe LAST (the GUI previews the
 last-saved PNG of a job).
 """
@@ -339,6 +341,7 @@ def render_calendar(hazard, data, overlays_by_day):
     except Exception:                   # noqa: BLE001
         pass
 
+    # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
     title = f"14-Day Severe Outlook — {style['title']}"
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(
@@ -349,8 +352,8 @@ def render_calendar(hazard, data, overlays_by_day):
     plt.savefig(buf, format="png", facecolor=fig.get_facecolor(), dpi=110)
     plt.close(fig)
     buf.seek(0)
-    out = os.path.join(wm.OUTPUT_DIR,
-                       f"severe14_{hazard}_{data['cycle']:%Y%m%d%H}.png")
+    out = os.path.join(wm.OUTPUT_DIR, wm.sector_filename(
+        f"severe14_{hazard}_{data['cycle']:%Y%m%d%H}.png"))
     wm.save_map_buf(buf, out)
     return out
 
@@ -365,14 +368,7 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
                       projection=ccrs.PlateCarree())
     ax.set_extent(wm.EXTENT, crs=ccrs.PlateCarree())
 
-    _geo_prev = (wm.COAST_COLOR, wm.BORDER_COLOR, wm.STATE_COLOR, wm.GEO_HALO)
-    wm.COAST_COLOR = wm.BORDER_COLOR = wm.STATE_COLOR = wm.GLASS_ACCENT
-    wm.GEO_HALO = "black"
-    try:
-        wm._draw_geo_features(ax)
-    finally:
-        (wm.COAST_COLOR, wm.BORDER_COLOR, wm.STATE_COLOR,
-         wm.GEO_HALO) = _geo_prev
+    wm.draw_geo_cyan(ax)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
                       alpha=0.4, linestyle="--")
@@ -417,6 +413,7 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
             bbox=dict(facecolor=wm.LAND_COLOR, edgecolor="black",
                       boxstyle="round,pad=0.35", alpha=0.85))
 
+    # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
     title = (f"Severe Outlook Day {day + 1} — {style['title']}")
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(
@@ -429,9 +426,8 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
     plt.close(fig)
     buf.seek(0)
     if out_path is None:
-        out_path = os.path.join(
-            wm.OUTPUT_DIR,
-            f"severe14_{hazard}_d{day + 1:02d}_{data['cycle']:%Y%m%d%H}.png")
+        out_path = os.path.join(wm.OUTPUT_DIR, wm.sector_filename(
+            f"severe14_{hazard}_d{day + 1:02d}_{data['cycle']:%Y%m%d%H}.png"))
     _prev_hook = wm.POST_SAVE_HOOK
     wm.POST_SAVE_HOOK = wm._crop_sides_and_rows
     try:
@@ -508,10 +504,17 @@ def main():
     p.add_argument("--no-spc", action="store_true",
                    help="skip the official SPC overlay fetches")
     p.add_argument("--workers", type=int)
+    p.add_argument("--sector", choices=list(wm.SPC_SECTORS),
+                   help="SPC mesoscale sector crop (default full CONUS)")
     a = p.parse_args()
     if a.animate and a.days < 2:
         p.error("--animate needs --days >= 2 (the GUI player refuses "
                 "single-frame manifests)")
+    # The GEFS grid is fetched on a fixed CONUS-with-margin box (gefs_severe),
+    # so a sector only re-crops the VIEW: apply_sector re-targets wm.EXTENT,
+    # which both renderers and the overlay clip read at call time.
+    if a.sector:
+        wm.apply_sector(a.sector)
 
     cyc = gs.resolve_cycle(a.cycle)
     print(f"GEFS cycle {cyc:%Y%m%d %HZ}", flush=True)
@@ -532,7 +535,8 @@ def main():
         overlays = build_overlays(hz, data["windows"], want_spc=not a.no_spc)
         if a.animate:
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            frames_dir = os.path.join(wm.OUTPUT_DIR, f"anim_severe14_{hz}_{ts}")
+            frames_dir = os.path.join(
+                wm.OUTPUT_DIR, wm.sector_filename(f"anim_severe14_{hz}_{ts}"))
             os.makedirs(frames_dir, exist_ok=True)
             frames = []
             for d in range(len(data["windows"])):

@@ -400,12 +400,23 @@ def t7_shortwave_length():
         if abs(np.median(P[:, 0]) + 83.0) < 8.0:
             clat = float(np.median(P[:, 1]))
             break
-    check("raw engine traces the whole continental trough (>2200 km)",
-          len_off > 2200.0, f"raw length {len_off:.0f} km")
-    check("high-pass keeps a shortwave trough", len_on > 400.0,
+    # NB 2026-07-26: the original ">2200 km raw" assertion was measuring an
+    # artifact — the raw axis only reached the lat-22/52 domain edges via
+    # smoothing-boundary κ spikes (gaussian reflect-mode curvature junk in
+    # the outer ~120 km), the same artifact family that produced phantom rim
+    # axes on real CONUS charts. The engine now trims drawn points inside
+    # that boundary margin, so the checks assert the actual INTENT: the raw
+    # engine keeps more of the continental trough than the default detrended
+    # engine, and the default collapses onto the embedded shortwave at
+    # shortwave scale.
+    check("raw engine finds the continental trough", len_off > 1000.0,
+          f"raw length {len_off:.0f} km")
+    check("detrended keeps a shortwave trough", len_on > 400.0,
           f"length {len_on:.0f} km")
-    check("high-pass shortens the trough to <60% of raw",
-          len_on < 0.6 * len_off, f"{len_on:.0f} vs {len_off:.0f} km")
+    check("detrended is shorter than raw (shortwave focus)",
+          len_on < len_off, f"{len_on:.0f} vs {len_off:.0f} km")
+    check("detrended stays shortwave-scale (<1600 km)", len_on < 1600.0,
+          f"{len_on:.0f} km")
     check("shortwave collapses onto the dig (lat 42 ± 8)",
           np.isfinite(clat) and abs(clat - 42.0) < 8.0, f"center {clat:.0f}N")
     plt.close('all')

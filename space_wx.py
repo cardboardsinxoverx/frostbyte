@@ -258,7 +258,7 @@ def _make_disc(hemi, lat_edge, top_lon):
         if _name != 'geo':
             _sp.set_visible(False)
 
-    wm._draw_geo_features(ax)
+    wm.draw_geo_cyan(ax)
 
     # Graticule: lon spokes every 30°, lat rings. xlocs start at -150: listing
     # -180 draws the seam meridian on both branch edges and the interleaved

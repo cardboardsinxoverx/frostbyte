@@ -928,33 +928,119 @@ def generate_base_shield_image():
     plt.close(fig)
     return img
 
-def draw_interstate_shields(ax):
+
+# --- Interstate shield placement -------------------------------------------------
+# Sized in INCHES -- what matplotlib actually draws in -- and converted to degrees
+# per figure, so one set of numbers is right on the square 16x16 state maps and on
+# the 18x10.5 PA landscape alike. The shield icon is a 150px array placed through
+# OffsetImage at SHIELD_ZOOM, which matplotlib renders at zoom * px / 72 inches.
+# The city-badge numbers are measured off the 10pt bold UPPERCASE style
+# _plot_reference_cities draws (a round bbox with pad=0.25).
+SHIELD_IMG_PX = 150              # generate_base_shield_image() renders 1in @ 150dpi
+SHIELD_ZOOM = 0.15               # OffsetImage zoom -- "road sign" size
+SHIELD_GAP = 1.3                 # min shield-to-shield spacing, in shield widths
+CITY_BADGE_W_PER_CHAR_IN = 0.0965   # badge width per character
+CITY_BADGE_PAD_IN = 0.155           # the round bbox's fixed padding
+CITY_BADGE_H_IN = 0.208             # badge height
+CITY_BADGE_DX_DEG = 0.06            # deg the badge sits off its star
+
+
+def _deg_per_inch(ax, extent):
+    """Degrees of map per drawn inch. PlateCarree holds a 1:1 aspect, so the scale
+    is isotropic and set by whichever axis fills its side of the box first (the map
+    is letterboxed in the other) -- hence the max()."""
+    lon_min, lon_max, lat_min, lat_max = extent
+    fig_w, fig_h = ax.figure.get_size_inches()
+    pos = ax.get_position()
+    return max((lon_max - lon_min) / max(fig_w * pos.width, 1e-6),
+               (lat_max - lat_min) / max(fig_h * pos.height, 1e-6))
+
+
+def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     """
-    Draws Interstate markers using the custom Red/Blue Shield shape.
+    Draws highway route markers -- FHWA Standard Highway Signs artwork, stamped
+    on the routes themselves.
+
+    `zorder` is the shield icon's layer (the route number rides at zorder+0.1).
+    The 3.5 default keeps it in the base-geography stack; the WWA map lifts it to
+    5.5 so a hazard hatch can't bury the highway reference.
+
+    TWO TIERS, both from the shared fb_shields index, which reads the TIGER
+    primary-roads file this map already draws and interpolates each marker ONTO
+    its own route line: Interstates (sign M1-1) always, and U.S. routes (M1-4)
+    because a state box is exactly the zoom where "which highway is that" is
+    worth answering. Interstates are placed first and the tiers share one
+    collision set, so a U.S. marker only takes space the Interstate net didn't
+    want. A marker can no longer float off its highway the way the hand-typed
+    INTERSTATE_LOCS anchors did, and when a spot is blocked the shield slides
+    ALONG the route rather than being nudged into open country -- a route whose
+    whole visible run is crowded is dropped instead of stamped somewhere wrong,
+    which is what keeps two routes off the same interchange (the "552" pile-up
+    where I-55 meets I-12 at Hammond). INTERSTATE_LOCS stays wired in as the
+    fallback for a bundle whose shapefile is missing, and generate_base_shield_
+    image() below is the fallback icon if the artwork module can't be imported.
+    sat.py's satellite/radar frames run the very same placer and artwork.
+
+    `avoid_boxes` is an optional list of (cx, cy, half_w, half_h) rectangles in
+    degrees a shield must not land inside -- the base map passes the city name
+    badges there. Markers outside `extent` (default MAP_EXTENT) are dropped.
     """
-    # 1. Generate the Shield Image ONCE (Performance optimization)
-    shield_img_array = generate_base_shield_image()
-    
-    # 2. Plot Loop
-    for route_key, coords_list in INTERSTATE_LOCS.items():
-        # Clean the text (Turn "75N" or "85SC" into just "75" or "85")
-        route_label = ''.join(filter(str.isdigit, route_key))
-        
-        for (lon, lat) in coords_list:
-            # A. Create the Image Box (The Shield Icon)
-            # Zoom 0.15 matches the map scale well
-            imagebox = OffsetImage(shield_img_array, zoom=0.15) 
-            
-            # B. Place the Image
-            ab = AnnotationBbox(imagebox, (lon, lat), frameon=False, pad=0.0, zorder=3.5)
-            ax.add_artist(ab)
-            
-            # C. The Text (The Number)
-            # Nudge text slightly down (lat - 0.02) to center it in the Blue area
-            ax.text(lon, lat - 0.02, route_label, 
-                    color='white', fontsize=7, fontweight='bold',
-                    ha='center', va='center', transform=ccrs.PlateCarree(), zorder=3.6,
+    import fb_shields
+    try:
+        import fb_signs
+    except Exception as _e:                                    # noqa: BLE001
+        fb_signs = None
+        logging.warning(f"FHWA sign artwork unavailable ({_e}); "
+                        "falling back to the drawn shield.")
+
+    lon_min, lon_max, lat_min, lat_max = extent if extent else MAP_EXTENT
+    ext = (lon_min, lon_max, lat_min, lat_max)
+    # Sized in DEGREES from the shield's real drawn size, so it tracks the icon
+    # at any figure aspect or state box instead of being tuned per map.
+    dpi_deg = _deg_per_inch(ax, ext)
+    pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
+    sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
+    legacy_img = None if fb_signs else generate_base_shield_image()
+    # Every stamped shield is hung off the axes so the city-card placer can
+    # treat them as fixed obstacles -- the cards are laid out at the very end
+    # of the map, long after this runs, and would otherwise settle on top of
+    # a marker that has nowhere left to slide.
+    stamped = []
+    ax._fb_shield_artists = stamped
+
+    for kind, route_label, clon, clat in fb_shields.place_shields(
+            ext, sep, avoid_boxes=avoid_boxes, fallback_locs=INTERSTATE_LOCS):
+
+        if fb_signs is None:                        # drawn-shield fallback
+            stamped.append(ax.add_artist(
+                AnnotationBbox(OffsetImage(legacy_img, zoom=SHIELD_ZOOM),
+                               (clon, clat), frameon=False, pad=0.0,
+                               zorder=zorder)))
+            ax.text(clon, clat - 0.02, route_label, color='white', fontsize=7,
+                    fontweight='bold', ha='center', va='center',
+                    transform=ccrs.PlateCarree(), zorder=zorder + 0.1,
                     path_effects=[pe.withStroke(linewidth=1.0, foreground="#003399")])
+            continue
+
+        # U.S. markers ride a touch smaller than the Interstates they hang off,
+        # which is the hierarchy a reader expects between the two classes.
+        img, meta = fb_signs.shield_image(kind)
+        k_pts = pts * (0.92 if kind == 'us' else 1.0)
+        h_deg = (k_pts / 72.0) * dpi_deg            # icon height, in degrees
+        stamped.append(ax.add_artist(AnnotationBbox(
+            OffsetImage(img, zoom=fb_signs.zoom_for_points(k_pts)),
+            (clon, clat), frameon=False, pad=0.0, zorder=zorder)))
+        # Number sized to the shield and dropped where the sign puts it; 3-digit
+        # routes squeeze so the numerals still fit inside the shield.
+        ax.text(clon, clat + meta['num_dy'] * h_deg, route_label,
+                color=meta['num_color'], fontweight='bold',
+                fontsize=k_pts * meta['num_frac'] * (0.72 if len(route_label) > 2 else 1.0),
+                ha='center', va='center', transform=ccrs.PlateCarree(),
+                zorder=zorder + 0.1,
+                path_effects=[pe.withStroke(linewidth=1.0,
+                                            foreground=meta['num_outline'])])
+    return stamped
+
 
 def fetch_and_plot_wpc_pressure_centers(ax):
     """
