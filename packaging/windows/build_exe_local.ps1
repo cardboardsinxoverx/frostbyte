@@ -88,6 +88,10 @@ Write-Host "[2/5] adding conda-pack + vendored wheels..."
 & $Conda install -n $EnvName -y conda-pack; if ($LASTEXITCODE) { throw "conda-pack install failed" }
 $wheels = Get-ChildItem "packaging\wheels\*.whl" -ErrorAction SilentlyContinue
 if ($wheels) { Invoke-InEnv python -s -m pip install --no-deps @($wheels.FullName) }
+# QtWebEngine BINDINGS: --no-deps is load-bearing (with deps this wheel pulls
+# the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
+Invoke-InEnv python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
+if ($LASTEXITCODE) { throw "PyQt6-WebEngine install failed" }
 # Fail fast if any product script imports something this env doesn't have.
 Invoke-InEnv python -s packaging/check_env_imports.py
 

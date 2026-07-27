@@ -98,6 +98,9 @@ else "$CONDA" install -n "$ENV_NAME" -y conda-pack; fi
 if compgen -G "packaging/wheels/*.whl" >/dev/null; then
     run python -s -m pip install --no-deps packaging/wheels/*.whl
 fi
+# QtWebEngine BINDINGS: --no-deps is load-bearing (with deps this wheel pulls
+# the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
+run python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
 # Fail fast if any product script imports something this env doesn't have --
 # far better than shipping a "package missing from the environment" dialog.
 run python -s packaging/check_env_imports.py

@@ -41,6 +41,8 @@ import sys
 import json
 import time
 import atexit
+import pathlib
+import webbrowser
 import signal
 import threading
 import subprocess
@@ -57,7 +59,7 @@ from datetime import datetime, timezone
 os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          pyqtSignal)
+                          pyqtSignal, QUrl)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -66,6 +68,41 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
 )
+
+# QtWebEngine (in-app HTML/JS panes: Weather School, interactive products).
+# Guarded: without it every HTML product falls back to the system browser, so
+# the app runs fine on an env that lacks the bindings. NOTE Qt6 requires this
+# import to happen BEFORE the QApplication is created — keep it module-level.
+#
+# The packaged env pairs conda-forge qt6-webengine (Chromium libs + helper +
+# resources) with the pip bindings wheel installed --no-deps (see
+# environment.yml). The pip bindings look for the helper/resources in the pip
+# wheel layout, so point them at the conda layout when one exists. setdefault +
+# existence-gated: a pip-wheel dev env (no conda layout) is untouched, and the
+# Windows Library\ paths are simply skipped on Linux.
+for _wevar, _wecands in (
+    ("QTWEBENGINEPROCESS_PATH", (
+        ("lib", "qt6", "QtWebEngineProcess"),
+        ("Library", "bin", "QtWebEngineProcess.exe"))),
+    ("QTWEBENGINE_RESOURCES_PATH", (
+        ("share", "qt6", "resources"),
+        ("Library", "resources"))),
+    ("QTWEBENGINE_LOCALES_PATH", (
+        ("share", "qt6", "translations", "qtwebengine_locales"),
+        ("Library", "translations", "qtwebengine_locales"))),
+):
+    if _wevar not in os.environ:
+        for _wec in _wecands:
+            _wep = os.path.join(sys.prefix, *_wec)
+            if os.path.exists(_wep):
+                os.environ[_wevar] = _wep
+                break
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    HAVE_WEBENGINE = True
+except Exception:
+    QWebEngineView = None
+    HAVE_WEBENGINE = False
 
 # Fuzzy scoring for the Ctrl+K product search — stdlib only (no new deps).
 import difflib
@@ -1552,6 +1589,39 @@ class GuideDialog(QDialog):
             pass
 
 
+class HtmlWindow(QDialog):
+    """In-app browser pane (QWebEngineView) for local HTML/JS content — Weather
+    School and the interactive regional/specialty product outputs. Non-modal so
+    it can sit next to a live loop; callers cache one instance per document.
+    Only constructed when HAVE_WEBENGINE is True — callers must check and fall
+    back to webbrowser.open otherwise."""
+
+    def __init__(self, title, path, parent=None, size=(1280, 860)):
+        super().__init__(parent)
+        self._path = path
+        self._mtime = None
+        self.setWindowTitle(title)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self._view = QWebEngineView()
+        lay.addWidget(self._view, 1)
+        self.reload_page()
+
+    def reload_page(self):
+        """Load from disk, but only when the file actually changed — so
+        re-opening a static page (Weather School) keeps the reader's place,
+        while a product run that rewrites its HTML shows the fresh copy."""
+        try:
+            mtime = os.path.getmtime(self._path)
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == self._mtime:
+            return
+        self._mtime = mtime
+        self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
+
+
 # small helpers to keep the tab builders readable ----------------------------
 def _hrow(parent_layout, spacing=6):
     w = QWidget()
@@ -2611,6 +2681,46 @@ class WeatherLauncherApp(QMainWindow):
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def _show_html(self, path, title, key=None):
+        """Open a local HTML/JS document in an in-app HtmlWindow (one cached
+        window per key, like the guide dialogs). Falls back to the system
+        browser when the env lacks QtWebEngine, so HTML products never hard-
+        require the bindings."""
+        if not os.path.exists(path):
+            self._info(f"{title} not found",
+                       f"The page is missing from the app folder.\n\n"
+                       f"Expected it at:\n    {path}")
+            return
+        if HAVE_WEBENGINE:
+            wins = getattr(self, "_html_wins", None)
+            if wins is None:
+                wins = self._html_wins = {}
+            key = key or path
+            win = wins.get(key)
+            if win is None:
+                win = wins[key] = HtmlWindow(title, path, self)
+            else:
+                win.reload_page()
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            return
+        try:
+            opened = webbrowser.open(pathlib.Path(path).resolve().as_uri())
+        except Exception:
+            opened = False
+        if not opened:
+            self._info("Couldn't open a browser",
+                       "No web browser could be launched. Open this file "
+                       f"manually:\n    {path}")
+
+    def _open_weather_school(self):
+        """Weather School course page — in-app when QtWebEngine is present,
+        default browser otherwise. Single self-contained HTML file, works
+        offline from the installed app tree."""
+        self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
+                        "FrostByte Weather School", key="weather-school")
 
     def _preview_avail(self):
         """Usable (w, h) inside the preview frame; falls back to the window size
@@ -7103,6 +7213,25 @@ class WeatherLauncherApp(QMainWindow):
         bar, per Evan's request.)"""
         page = self._tab_pages["Guides"]
         lay = page.layout()
+
+        # --- Weather School (interactive HTML course, opens in the browser) ---
+        wcard = QFrame(); wcard.setObjectName("Card")
+        wv = QVBoxLayout(wcard)
+        wv.setContentsMargins(10, 8, 10, 8)
+        wv.addWidget(_section_header(
+            "FrostByte Weather School",
+            "A free self-paced meteorology course — nine Foundations modules "
+            "plus the Math Behind the Weather and Tropical specialty tracks. "
+            "No calculus required for the core track. Opens in your web "
+            "browser; everything runs locally, no internet needed."))
+        wb = _btn("🎓  Open Weather School",
+                  lambda _=False: self._open_weather_school(),
+                  kind="outline")
+        wb.setToolTip("Interactive course page (GUIDES/weather-school.html) — "
+                      "opens in your default web browser.")
+        wb.setMinimumHeight(38)
+        wv.addWidget(wb)
+        lay.addWidget(wcard)
 
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
