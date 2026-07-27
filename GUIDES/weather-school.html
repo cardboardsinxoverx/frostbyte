@@ -293,6 +293,25 @@
   .eqn sub{font-size:0.72em}
   .eqn .note{display:block;color:var(--ink-faint);font-size:11px;margin-top:7px;letter-spacing:0.03em;font-style:normal}
 
+  /* ---------- medical notice / emergency card ---------- */
+  .mednote{
+    max-width:var(--read);margin:8px 0;border-radius:12px;padding:16px 18px;
+    border:1px solid rgba(0,191,255,0.35);background:linear-gradient(180deg, rgba(0,191,255,0.07), rgba(0,191,255,0.02));
+    display:flex;flex-direction:column;gap:7px;
+  }
+  .mednote .ttl{font-family:var(--font-mono);font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:var(--accent-2)}
+  .mednote p{color:var(--ink-dim);font-size:14.5px;line-height:1.55}
+  .mednote b{color:var(--ink)}
+  .emerg{
+    max-width:var(--read);margin:8px 0;border-radius:12px;padding:16px 18px;
+    border:1px solid rgba(255,106,69,0.55);background:linear-gradient(180deg, rgba(255,106,69,0.10), rgba(255,106,69,0.03));
+    display:flex;flex-direction:column;gap:8px;
+  }
+  .emerg .ttl{font-family:var(--font-mono);font-size:11.5px;letter-spacing:0.14em;text-transform:uppercase;color:var(--warm);font-weight:700}
+  .emerg p{color:var(--ink);font-size:15px;line-height:1.55}
+  .emerg ul{margin:0;padding-left:20px;color:var(--ink);display:flex;flex-direction:column;gap:5px;font-size:14.5px}
+  .emerg b{color:var(--warm)}
+
   /* ---------- footer ---------- */
   footer{border-top:1px solid var(--line);padding:34px 0 46px;margin-top:30px}
   footer .wrap{display:flex;flex-wrap:wrap;gap:16px 30px;align-items:center;justify-content:space-between}
@@ -372,12 +391,21 @@
         </div>
       </div>
       <div class="map-grid" id="synGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>Applied &amp; Human</h2>
+          <p>The track about <b>you</b>: how heat, cold, air, and pressure act on a human body &#8212; and why the same afternoon is survivable for one person and dangerous for another. General education, not medical advice.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="humGrid"></div>
     </div>
   </section>
 
   <footer>
     <div class="wrap">
-      <p class="disc">Educational prototype for the FrostByte weather suite. Physics here is simplified for teaching &#8212; real forecasting uses the full soundings and models inside the app. Not for operational or flight-planning use.</p>
+      <p class="disc">Educational prototype for the FrostByte weather suite. Physics here is simplified for teaching &#8212; real forecasting uses the full soundings and models inside the app. Not for operational or flight-planning use. The Applied &amp; Human track is <b>general health education, not medical advice</b>: never start, stop, or change a medication based on it &#8212; ask your doctor or pharmacist, and call emergency services for any suspected heat stroke or hypothermia.</p>
       <p>FROSTBYTE &#183; WEATHER SCHOOL &#183; v0.2</p>
     </div>
   </footer>
@@ -2192,6 +2220,384 @@
   </div>
 </div>
 
+<!-- ============ APPLIED H1: HEAT & THE BODY ============ -->
+<div class="view" id="view-hheat">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">APPLIED H1</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Heat &amp; the Body</h1>
+      <p class="sub">You are a 37&#176;C machine that must constantly dump waste heat into the air. When the air stops accepting it, the machine has hours &#8212; sometimes less.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Your body sheds heat four ways &#8212; the same four modes from Module 02. <b>Radiation</b> and <b>convection</b> work only while the air is cooler than your skin; above about 35&#176;C they reverse and start <em>adding</em> heat. That leaves <b>evaporation</b>: sweat. And sweat only cools you when it <b>evaporates</b>, which depends entirely on Module 03's dew point. Sweat that drips off you does nothing but cost water.</p>
+
+      <div class="defn">
+        <span class="term">Why humidity is the real villain</span>
+        <p>At 35&#176;C and 20% humidity you're fine &#8212; sweat flashes off and takes its latent heat with it. At 35&#176;C and 80% humidity the air is nearly full, evaporation crawls, and your only working cooling system stalls. That's what the <b>heat index</b> is trying to tell you: it's the temperature that <em>feels</em> equivalent once humidity has sabotaged your sweat.</p>
+      </div>
+
+      <p>Athletes and the military use something stricter: <b>WBGT</b> (wet-bulb globe temperature), which blends humidity, air temperature, <b>sun</b>, and <b>wind</b> into one number, because a shaded breezy 32&#176;C and a sunny still 32&#176;C are different worlds. And the terrifying limit case is the <b>wet-bulb temperature</b> itself &#8212; the coldest you can possibly get by evaporation. If wet-bulb reaches about <b>35&#176;C</b>, a healthy resting human in the shade cannot cool at all. No amount of fitness helps.</p>
+    </div>
+
+    <!-- HEAT LAB -->
+    <div class="lab" id="lab-hh">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Cooling Budget</span>
+        <span class="s">Instrument H1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-hh" aria-label="A body's heat-loss budget: bars for radiation, convection and evaporation against the heat being produced, with the balance shown as a core-temperature trend."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Air temperature <span class="v" id="hh-t-v">35&#176;C</span></label>
+            <input type="range" id="hh-t" min="20" max="45" step="1" value="35">
+          </div>
+          <div class="ctl">
+            <label>Humidity <span class="v" id="hh-rh-v">50%</span></label>
+            <input type="range" id="hh-rh" min="10" max="95" step="5" value="50">
+          </div>
+          <div class="ctl">
+            <label>Activity</label>
+            <div class="seg" id="hh-act">
+              <button data-a="rest" aria-pressed="true">Resting</button>
+              <button data-a="work" aria-pressed="false">Working</button>
+              <button data-a="hard" aria-pressed="false">Hard labour</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Heat index</span><span class="val" id="hh-hi">&#8212;</span></div>
+            <div class="ro"><span class="k">Wet-bulb</span><span class="val" id="hh-wb">&#8212;</span></div>
+            <div class="ro"><span class="k">Heat balance</span><span class="val" id="hh-bal" style="font-size:13px">&#8212;</span></div>
+            <div class="ro"><span class="k">Sweat that evaporates</span><span class="val" id="hh-swt">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="hh-verdict"><b>Balance the budget</b>Green means you're shedding as much heat as you make. Red means your core temperature is climbing on a clock.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="emerg">
+      <span class="ttl">&#9888; Know the difference &#183; this is the lifesaving part</span>
+      <p><b>Heat exhaustion:</b> heavy sweating, cool clammy skin, weakness, nausea, headache, fast weak pulse. <b>The person is still sweating and still makes sense.</b> Move them somewhere cool, loosen clothing, sip water, cool cloths. Improvement should start within 30 minutes.</p>
+      <p><b>Heat stroke is a medical emergency &#8212; call emergency services (911) immediately.</b> The tell is <b>confusion, slurred speech, agitation, or unconsciousness</b>, with a core temperature above about 40&#176;C. Skin may be hot and dry <em>or</em> still sweaty &#8212; the old &#8220;dry skin&#8221; rule misses exertional heat stroke, so <b>judge by the mental state, not the skin</b>.</p>
+      <p>While waiting for help: get them into shade, remove excess clothing, and <b>cool aggressively</b> &#8212; cold water immersion if possible, otherwise wet the skin and fan hard, ice packs at the neck, armpits and groin. Do not give fluids to someone who is confused or not fully awake.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Heat kills quietly and unequally. The people who die in heat waves are disproportionately <b>elderly, alone, on the top floor, and without air conditioning</b> &#8212; and the deaths cluster on the <b>second and third day</b>, when nights stop cooling off and the body never gets to recover. A hot night is more dangerous than a hot afternoon. Check on people.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface temp &amp; dew point</span><span class="pd">The two inputs to everything above &#8212; and dew point is the one people forget to check.</span></div>
+        <div class="prod"><span class="pn">WWA overlay</span><span class="pd">Heat advisories and excessive-heat warnings, drawn on the map as they're issued.</span></div>
+        <div class="prod"><span class="pn">City 7-day posters</span><span class="pd">Watch for consecutive hot days with warm nights &#8212; the pattern that actually kills.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="hmeds">Next: Medications &amp; Weather &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ APPLIED H2: MEDICATIONS ============ -->
+<div class="view" id="view-hmeds">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">APPLIED H2</span><span class="eyebrow">Track flagship</span></div>
+      <h1>Medications &amp; Weather</h1>
+      <p class="sub">Your prescription bottle says &#8220;avoid excessive heat&#8221; and never explains why. Here's the why &#8212; because knowing the mechanism is what turns a warning label into a plan.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="mednote">
+      <span class="ttl">Read this first</span>
+      <p>This lesson is <b>general education about how drug classes interact with weather</b> &#8212; the same information on public heat-safety guidance and in your pharmacy leaflets, explained properly. It is <b>not medical advice</b>, and it can't account for your particular health, doses, or combinations.</p>
+      <p><b>Never stop, skip, or change a prescribed medication because of the weather.</b> Doing that is often far more dangerous than the heat &#8212; the risk here is managed by <em>adjusting behaviour</em> (shade, timing, hydration, air conditioning), not by adjusting doses. Bring anything here to <b>your doctor or pharmacist</b>; a pharmacist will happily walk through your specific list, free, in about five minutes.</p>
+    </div>
+
+    <div class="prose">
+      <p class="lead">Lesson H1 gave you the body's cooling system: sweat, skin blood flow, and a hypothalamic thermostat deciding when to run them. Every one of those three is a <b>drug target</b> &#8212; not usually on purpose, but as a side effect of drugs aimed at something else. A medication can quietly remove one of your cooling tools, and you won't notice until the day the weather demands all three.</p>
+
+      <div class="defn">
+        <span class="term">The four ways a drug raises heat risk</span>
+        <p><b>1. It stops you sweating</b> &#8212; anticholinergic effects block the signal to sweat glands. <b>2. It blunts the thermostat</b> &#8212; the hypothalamus never orders a proper response. <b>3. It limits circulation</b> &#8212; you can't push blood to the skin to dump heat. <b>4. It costs you water and salt</b> &#8212; you start the day already behind. Most real risk comes from <b>stacking</b> two or three of these, which is exactly what the instrument below is built to show.</p>
+      </div>
+
+      <h2>The classes worth knowing</h2>
+      <ul>
+        <li><b>Anticholinergics</b> (many antihistamines, some bladder and Parkinson's drugs, tricyclic antidepressants, some antipsychotics) &#8212; the biggest single heat risk, because they can shut down sweating outright. The classic teaching line is &#8220;<em>dry as a bone</em>.&#8221;</li>
+        <li><b>Antipsychotics</b> &#8212; combine anticholinergic effects with interference in the hypothalamic setpoint itself. Heat-wave death studies find this class over-represented again and again.</li>
+        <li><b>Diuretics</b> (&#8220;water pills&#8221;) &#8212; deliberately reduce body water and salt. On a sweating day, that's a head start on dehydration.</li>
+        <li><b>Beta-blockers</b> &#8212; hold the heart rate down, limiting the extra cardiac output needed to move blood to the skin; some also reduce skin blood flow directly.</li>
+        <li><b>Stimulants</b> (ADHD medication, decongestants, and illicit stimulants) &#8212; increase heat <em>production</em> and constrict skin vessels: more heat in, less heat out.</li>
+        <li><b>Opioids and sedatives</b> &#8212; blunt the thermostat and, just as importantly, blunt the <em>awareness</em> that you're overheating. Impaired judgement is itself a heat risk.</li>
+        <li><b>SSRIs</b> &#8212; can increase sweating in some people, and carry a small risk of low sodium (hyponatraemia) that heavy sweating plus plain water can worsen.</li>
+        <li><b>Photosensitizers</b> (some antibiotics like doxycycline, some diuretics, retinoids, St John's wort) &#8212; not thermoregulation, but you'll burn far faster than you expect. Sunburn also impairs sweating over the burned area.</li>
+      </ul>
+    </div>
+
+    <details class="mathbox" id="pharmdeep">
+      <summary><span class="tagopt">Optional pharmacology</span> Going deeper: the receptor-level story <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p><b>Sweating is cholinergic &#8212; and that's the quirk that matters.</b> Eccrine sweat glands are sympathetically innervated but signal through <b>acetylcholine on muscarinic (M3) receptors</b>, not noradrenaline. So any drug with <b>muscarinic antagonism</b> &#8212; first-generation antihistamines, tricyclics, oxybutynin, benztropine, low-potency antipsychotics &#8212; produces <b>anhidrosis</b> as a direct extension of its side-effect profile. The anticholinergic toxidrome's &#8220;dry as a bone, hot as a hare&#8221; is literally a description of failed thermoregulation.</p>
+        <p><b>The setpoint is dopaminergic and serotonergic.</b> The preoptic anterior hypothalamus integrates thermal input; <b>D2 blockade</b> shifts heat-dissipation behaviour and response thresholds, which is why antipsychotics impair heat tolerance beyond their anticholinergic load &#8212; and, at the extreme, why <b>neuroleptic malignant syndrome</b> presents with hyperthermia and rigidity. In the opposite direction, excess serotonergic activity (<b>serotonin syndrome</b>, 5-HT<sub>2A</sub>-mediated) also produces hyperthermia with clonus and agitation. Both can be mistaken for heat stroke in a hot environment &#8212; the clinical distinction is <b>rigidity</b> (NMS, lead-pipe) versus <b>clonus and hyperreflexia</b> (serotonin syndrome) versus neither (classic heat stroke).</p>
+        <p><b>Cardiovascular ceiling.</b> Heat dissipation needs cutaneous vasodilation plus a rise in cardiac output, largely by heart rate. <b>&#946;<sub>1</sub>-blockade</b> caps the chronotropic response; non-selective agents add <b>&#946;<sub>2</sub>-mediated</b> loss of vasodilation. Layer on a <b>thiazide</b> or <b>loop diuretic</b> reducing plasma volume, and preload, stroke volume, and skin perfusion all fall together &#8212; the frail-elderly heat-wave phenotype in one sentence.</p>
+        <p><b>Renal and electrolyte handling.</b> Sweat is hypotonic but voluminous; replacing it with plain water while on an <b>SSRI</b> (SIADH-like effect) or a <b>thiazide</b> risks <b>hyponatraemia</b> &#8212; confusion that mimics heat stroke. <b>Lithium</b> deserves its own line: it's handled like sodium by the proximal tubule, so dehydration drives reabsorption and <b>lithium levels rise</b> &#8212; a genuine toxicity risk in a heat wave, and the standard advice is maintained hydration and level monitoring, decided by the prescriber.</p>
+        <p><b>Cold has its own pharmacology</b>, less discussed: <b>vasodilators</b> and <b>alcohol</b> increase heat loss while creating a false sensation of warmth; <b>beta-blockers</b> can worsen peripheral vasoconstriction and Raynaud's; sedatives blunt shivering and the behavioural drive to seek shelter, which is why hypothermia so often involves alcohol.</p>
+        <p class="mono" style="font-size:12px;color:var(--ink-faint);letter-spacing:0.02em">Mechanisms are taught here to build intuition, not to guide therapy. Dose, duration, interactions, and individual physiology all change the picture &#8212; that conversation belongs to you and your prescriber.</p>
+      </div>
+    </details>
+
+    <!-- RISK STACKER -->
+    <div class="lab" id="lab-hm">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Risk Stacker</span>
+        <span class="s">Instrument H2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-hm" aria-label="A stacked risk meter showing how weather, personal factors, and medication classes combine multiplicatively into overall heat risk, with the impaired cooling pathways highlighted."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>The day <span class="v" id="hm-day-v">33&#176;C &#183; 55% RH</span></label>
+            <input type="range" id="hm-day" min="0" max="4" step="1" value="2">
+          </div>
+          <div class="ctl">
+            <label>Person &amp; situation</label>
+            <div class="seg" id="hm-per">
+              <button data-p="age" aria-pressed="false">Over 65</button>
+              <button data-p="exert" aria-pressed="false">Exerting</button>
+              <button data-p="noac" aria-pressed="false">No A/C</button>
+              <button data-p="dehy" aria-pressed="false">Behind on fluids</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Medication classes on board</label>
+            <div class="seg" id="hm-med">
+              <button data-m="anticho" aria-pressed="false">Anticholinergic</button>
+              <button data-m="antipsy" aria-pressed="false">Antipsychotic</button>
+              <button data-m="diur" aria-pressed="false">Diuretic</button>
+              <button data-m="beta" aria-pressed="false">Beta-blocker</button>
+              <button data-m="stim" aria-pressed="false">Stimulant</button>
+              <button data-m="opioid" aria-pressed="false">Opioid / sedative</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Combined heat risk</span><span class="val" id="hm-score" style="font-size:14px">&#8212;</span></div>
+            <div class="ro"><span class="k">Cooling tools lost</span><span class="val" id="hm-lost" style="font-size:12.5px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="hm-verdict"><b>Stack the factors</b>Add a weather day, then a person, then medications &#8212; and watch risk multiply rather than add.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>The instrument's real lesson is the <b>multiplication</b>. A 33&#176;C afternoon is unremarkable. A 33&#176;C afternoon for someone over 65, on a diuretic and an anticholinergic, in an apartment without air conditioning, is a genuine emergency in slow motion &#8212; and no single one of those factors would have looked alarming on its own. <b>That's</b> why heat-wave deaths cluster in people whose individual risk factors each looked minor.</p>
+      <p>What you actually do with this: nothing about your pills. Everything about your <b>plan</b>. Move activity to early morning, find air conditioning for a few hours a day (libraries, malls, cooling centres &#8212; a few hours genuinely resets the risk), pre-hydrate rather than catching up, wear light loose clothing, and <b>check on the people on your street who match the profile</b>. Then, at your next appointment or pharmacy visit, ask the question the label never answered: <em>&#8220;which of my medications affect how I handle heat, and what should I watch for?&#8221;</em></p>
+    </div>
+
+    <div class="emerg">
+      <span class="ttl">&#9888; When it's an emergency</span>
+      <p>Everything from H1 applies, with one addition: in someone on <b>psychiatric or serotonergic medication</b>, a high fever with <b>muscle rigidity, tremor, or agitation</b> &#8212; especially after a recent dose change &#8212; can be a <b>drug reaction rather than simple heat illness</b>, and both are emergencies. <b>Call 911 / emergency services</b>, and tell the responders <b>what medications the person takes</b> and when anything changed. That single sentence changes the treatment.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Heat &amp; dew-point maps</span><span class="pd">Know the day before you plan it &#8212; especially the dew point, which decides whether sweat works.</span></div>
+        <div class="prod"><span class="pn">WWA heat products</span><span class="pd">Advisories and warnings are your cue to move activity and check on people.</span></div>
+        <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">Watch the overnight low: nights that stay warm are what turn a hot spell into a health crisis.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="hcold">Next: Cold &amp; the Body &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ APPLIED H3: COLD ============ -->
+<div class="view" id="view-hcold">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">APPLIED H3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Cold &amp; the Body</h1>
+      <p class="sub">Cold kills more slowly than heat and more often than people expect &#8212; and its most common weapon isn't frostbite. It's a snow shovel.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">In cold, your body defends its core by <b>sacrificing the shell</b>: blood vessels in the skin and limbs clamp down, keeping warm blood around the organs. Then shivering kicks in &#8212; muscle activity purely to generate heat, at real metabolic cost. Both defences work well, and both have limits. <b>Wind chill</b> is the number describing how much faster you lose the fight: wind strips away the thin layer of air your body has warmed, so 20&#176;F in a 25 mph wind takes exposed skin down as fast as a much colder calm day.</p>
+
+      <div class="defn">
+        <span class="term">Frostbite is a clock, not a threshold</span>
+        <p>Wind chill charts have a second axis people miss: <b>time to frostbite on exposed skin</b>. At &#8722;15&#176;F wind chill you have about 30 minutes; at &#8722;35&#176;F, about 10; at &#8722;60&#176;F, five. The forecast isn't telling you whether it's dangerous &#8212; it's telling you <em>how long</em> you have.</p>
+      </div>
+
+      <p>And the danger that actually fills emergency rooms: <b>cold + exertion + a heart</b>. Cold constricts vessels and raises blood pressure; heavy exertion (shovelling wet snow, pushing a car) spikes demand; cold air can also constrict coronary arteries. Snow-shovelling deaths spike within hours of heavy snowfall, and they are overwhelmingly <b>cardiac</b>, not hypothermic.</p>
+    </div>
+
+    <!-- COLD LAB -->
+    <div class="lab" id="lab-hc">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Exposure Clock</span>
+        <span class="s">Instrument H3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-hc" aria-label="A wind-chill clock showing time to frostbite on exposed skin as temperature and wind change, with a body diagram showing shell vasoconstriction protecting the core."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Air temperature <span class="v" id="hc-t-v">10&#176;F</span></label>
+            <input type="range" id="hc-t" min="-40" max="40" step="5" value="10">
+          </div>
+          <div class="ctl">
+            <label>Wind <span class="v" id="hc-w-v">20 mph</span></label>
+            <input type="range" id="hc-w" min="0" max="50" step="5" value="20">
+          </div>
+          <div class="ctl">
+            <label>Clothing / wetness</label>
+            <div class="seg" id="hc-cl">
+              <button data-c="dry" aria-pressed="true">Dry &amp; layered</button>
+              <button data-c="light" aria-pressed="false">Underdressed</button>
+              <button data-c="wet" aria-pressed="false">Wet</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Wind chill</span><span class="val" id="hc-wc">&#8212;</span></div>
+            <div class="ro"><span class="k">Frostbite in</span><span class="val" id="hc-fb" style="font-size:14px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="hc-verdict"><b>Start the clock</b>Wind chill isn't a comfort rating &#8212; it's how long exposed skin lasts.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Wet clothing loses most of its insulation &#8212; water conducts heat away roughly 25&#215; faster than air. Most hypothermia happens between 30 and 50&#176;F, wet and windy, not in blizzards.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="emerg">
+      <span class="ttl">&#9888; Hypothermia &#183; recognize the stages</span>
+      <p><b>Mild:</b> shivering, cold hands, clumsiness, slurred speech. Get to shelter, remove wet clothing, add dry layers and blankets, warm sweet drinks if fully alert.</p>
+      <p><b>Moderate to severe &#8212; call emergency services:</b> <b>shivering stops</b> (a bad sign, not a good one), confusion or apathy, drowsiness, slow weak pulse and breathing. Sometimes &#8220;paradoxical undressing.&#8221; Handle the person <b>gently</b>, insulate them from the ground, cover the head, and do not rub limbs or offer alcohol &#8212; rough handling or rewarming the limbs first can be dangerous. Someone cold and apparently lifeless can still be revived: <b>&#8220;they're not dead until they're warm and dead.&#8221;</b></p>
+      <p><b>Chest pain, pressure, or breathlessness while shovelling snow is a 911 call</b> &#8212; stop immediately, sit down, and get help. Do not &#8220;walk it off.&#8221;</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The classic hypothermia scenario isn't Arctic &#8212; it's <b>45&#176;F, raining, and windy</b>, on someone who went out in a cotton hoodie expecting to be back soon. Cotton holds water against the skin and conducts heat away; the mountaineering saying is blunt about it: <b>&#8220;cotton kills.&#8221;</b> Wool and synthetics keep insulating when wet.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface temp &amp; wind</span><span class="pd">The two wind-chill inputs, mapped &#8212; and the wind field is the part people underestimate.</span></div>
+        <div class="prod"><span class="pn">WWA overlay</span><span class="pd">Cold-weather advisories, extreme-cold warnings, and winter-storm products as issued.</span></div>
+        <div class="prod"><span class="pn">Snowfall forecasts</span><span class="pd">Heavy wet snow is the shovelling-cardiac setup &#8212; plan for help before it falls.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="hair">Next: Air Quality &amp; Pressure &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ APPLIED H4: AIR & PRESSURE ============ -->
+<div class="view" id="view-hair">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">APPLIED H4</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Air Quality &amp; Pressure</h1>
+      <p class="sub">Two invisible ways the atmosphere reaches into a body: what you breathe, and what the weight of the air does to the spaces inside you.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The dangerous part of smoke isn't the smell &#8212; it's <b>PM2.5</b>, particles under 2.5 micrometres. They're small enough to pass the nose and throat entirely and reach the deepest airways, where they trigger inflammation and cross into the bloodstream. That's why wildfire smoke shows up in emergency-room data as <b>asthma attacks and heart attacks</b>, not just coughs. <b>Ozone</b> is different chemistry, same neighbourhood: it forms on hot sunny afternoons from traffic and industrial emissions, peaks in mid-afternoon, and acts like a chemical sunburn on the airway lining.</p>
+
+      <div class="defn">
+        <span class="term">Weather decides whether pollution is a problem</span>
+        <p>Emissions are only half the story; <b>ventilation</b> is the other half. Module 06's stability decides it: a deep unstable afternoon mixes pollutants through kilometres of atmosphere and dilutes them. A <b>temperature inversion</b> &#8212; the warm-over-cold lid you met in Module 01 &#8212; caps the mixing depth to a few hundred metres, and the same emissions concentrate into an unbreathable layer. Cold clear nights with light wind build these lids beautifully, which is why valley smog and smoke are usually <em>morning</em> problems.</p>
+      </div>
+    </div>
+
+    <!-- AQ LAB -->
+    <div class="lab" id="lab-ha">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Mixing Lid</span>
+        <span class="s">Instrument H4&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-ha" aria-label="A valley where emissions either mix through a deep boundary layer or concentrate under a shallow inversion lid, with an air-quality index colour bar responding."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Mixing depth <span class="v" id="ha-mix-v">1500 m</span></label>
+            <input type="range" id="ha-mix" min="150" max="3000" step="50" value="1500">
+          </div>
+          <div class="ctl">
+            <label>Emission source</label>
+            <div class="seg" id="ha-src">
+              <button data-s="urban" aria-pressed="true">City haze</button>
+              <button data-s="smoke" aria-pressed="false">Wildfire smoke</button>
+              <button data-s="dust" aria-pressed="false">Blowing dust</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Concentration</span><span class="val" id="ha-pm">&#8212;</span></div>
+            <div class="ro"><span class="k">AQI category</span><span class="val" id="ha-aqi" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="ha-verdict"><b>Raise and lower the lid</b>Same emissions, wildly different air &#8212; the atmosphere's mixing depth does most of the work.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The pressure question</h2>
+      <p>Ask anyone with arthritis or migraines whether they can feel a storm coming and you'll get a confident yes. The physics is at least plausible: as a low approaches, pressure can drop <b>10&#8211;20 hPa over a day</b>, and gas-filled or fluid-filled spaces &#8212; joints, sinuses, the middle ear &#8212; respond to the change in the surrounding pressure. Studies are genuinely mixed on joint pain, and stronger on <b>migraine</b>, where falling pressure is a well-documented trigger for a subset of people. What's clear either way: it's the <b>rate of change</b>, not the absolute value, that people report noticing &#8212; the same falling trace you learned to read in Module 08.</p>
+    </div>
+
+    <div class="mednote">
+      <span class="ttl">A note on tracking symptoms</span>
+      <p>If you suspect weather affects your symptoms, the useful move is to <b>keep a simple log</b> &#8212; date, symptom severity, and the day's conditions &#8212; and bring it to your clinician. Personal patterns are real data about you, and they're far more informative than any general rule. As always: this is education, and treatment decisions belong with your doctor.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The one air-quality number worth memorizing is <b>AQI 150</b> &#8212; &#8220;unhealthy.&#8221; Below it, sensitive groups take precautions. Above it, <em>everyone</em> should cut outdoor exertion, because exercise multiplies your dose: hard breathing can pull <b>ten to twenty times</b> more air &#8212; and particles &#8212; into your lungs than resting. On a smoky day, the run is what hurts you, not the walk to the car.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">HRRR-Smoke &amp; dust</span><span class="pd">Near-surface smoke and blowing dust forecasts &#8212; see the plume before you plan the day.</span></div>
+        <div class="prod"><span class="pn">Soundings &amp; stability</span><span class="pd">Spot the inversion on a Skew-T: the lid that decides whether today's air disperses or stacks up.</span></div>
+        <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">The pressure trace, hour by hour &#8212; the falling limb some people feel a day ahead.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -2246,10 +2652,17 @@
   ];
   renderCards(MODULES, document.getElementById("mapGrid"), "MODULE");
   renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
+  var HUMAN = [
+    {n:"H1", id:"hheat", title:"Heat &amp; the Body", obj:"How you shed heat, why humidity breaks the system, and the difference between exhaustion and a medical emergency.", tags:["WBGT","Heat index","Sweat"], ready:true},
+    {n:"H2", id:"hmeds", title:"Medications &amp; Weather", obj:"How common drug classes change your heat and cold tolerance \u2014 the mechanisms, plainly, with the pharmacology available underneath.", tags:["Thermoregulation","Drug classes"], ready:true, flag:true},
+    {n:"H3", id:"hcold", title:"Cold &amp; the Body", obj:"Wind chill and frostbite clocks, hypothermia's stages, and why shovelling snow kills more people than the cold itself.", tags:["Wind chill","Hypothermia","Cardiac"], ready:true},
+    {n:"H4", id:"hair", title:"Air Quality &amp; Pressure", obj:"Smoke, ozone, dust and pollen \u2014 plus what falling barometric pressure does to joints, sinuses, and migraines.", tags:["PM2.5","Ozone","Barometric"], ready:true}
+  ];
   renderCards(SYNOPTIC, document.getElementById("synGrid"), "SYNOPTIC");
+  renderCards(HUMAN, document.getElementById("humGrid"), "APPLIED");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -5001,6 +5414,375 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
+  /* =====================================================================
+     APPLIED H1 -- THE COOLING BUDGET
+     ===================================================================== */
+  var HHeat = (function(){
+    var cv = document.getElementById("cv-hh");
+    var st = {T:35, rh:50, act:"rest"};
+    var MET = {rest:100, work:300, hard:550};        // watts of heat production
+    function dewpt(T,rh){ var a=17.27,b=237.7; var g=Math.log(rh/100)+a*T/(b+T); return b*g/(a-g); }
+    function wetbulb(T,rh){ // Stull approximation
+      return T*Math.atan(0.151977*Math.sqrt(rh+8.313659))+Math.atan(T+rh)-Math.atan(rh-1.676331)
+             +0.00391838*Math.pow(rh,1.5)*Math.atan(0.023101*rh)-4.686035;
+    }
+    function heatIndexF(TF,rh){
+      if(TF<80) return TF;
+      var hi=-42.379+2.04901523*TF+10.14333127*rh-0.22475541*TF*rh-0.00683783*TF*TF
+             -0.05481717*rh*rh+0.00122874*TF*TF*rh+0.00085282*TF*rh*rh-0.00000199*TF*TF*rh*rh;
+      return hi;
+    }
+    function budget(){
+      var Tsk=35, met=MET[st.act];
+      var dry=(Tsk-st.T)*9;                       // W, radiation+convection (negative = gain)
+      var Td=dewpt(st.T,st.rh);
+      var evapCap=Math.max(0,(42-Math.max(Td,0))*11);   // W the air can accept
+      var need=met-dry;
+      var evap=Math.min(evapCap, Math.max(0,need));
+      var net=need-evap;
+      return {met:met, dry:dry, evap:evap, evapCap:evapCap, net:net, Td:Td};
+    }
+    function draw(){
+      var f=fit(cv,0.66), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var b=budget();
+      var ml=16, top=20, bw=W-32, rowH=26;
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      var scale=bw/700;
+      function row(i,label,val,color){
+        var y=top+i*rowH;
+        ctx.fillStyle="rgba(150,190,225,0.65)"; ctx.textAlign="left"; ctx.fillText(label, ml, y);
+        ctx.fillStyle="rgba(255,255,255,0.05)"; ctx.fillRect(ml+108, y-7, bw-118, 14);
+        var wpx=Math.max(0,Math.min(bw-118, Math.abs(val)*scale));
+        ctx.fillStyle=color; ctx.fillRect(ml+108, y-7, wpx, 14);
+        ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.textAlign="right";
+        ctx.fillText(Math.round(val)+" W", W-18, y);
+      }
+      row(0,"HEAT MADE", b.met, "rgba(255,106,69,0.75)");
+      row(1,"RADIATION+CONV", b.dry, b.dry>=0?"rgba(74,144,255,0.7)":"rgba(255,106,69,0.85)");
+      row(2,"EVAPORATION", b.evap, "rgba(52,211,153,0.8)");
+      row(3,"AIR CAN ACCEPT", b.evapCap, "rgba(52,211,153,0.32)");
+      // balance strip
+      var by=top+4*rowH+16;
+      ctx.fillStyle="rgba(150,190,225,0.65)"; ctx.textAlign="left"; ctx.fillText("BALANCE", ml, by);
+      var over=b.net>0;
+      ctx.fillStyle=over?"rgba(255,106,69,0.85)":"rgba(52,211,153,0.85)";
+      ctx.fillRect(ml+108, by-9, Math.min(bw-118, Math.abs(b.net)*scale+3), 18);
+      ctx.fillStyle="#e4eef8"; ctx.textAlign="right"; ctx.font="700 11px ui-monospace, monospace";
+      ctx.fillText((over?"+":"")+Math.round(b.net)+" W", W-18, by);
+      // body + core temp trend
+      var cxb=W*0.5, cyb=by+58;
+      ctx.strokeStyle=over?"#ff6a45":"#39d98a"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(cxb,cyb-22,9,0,Math.PI*2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cxb,cyb-13); ctx.lineTo(cxb,cyb+14);
+      ctx.moveTo(cxb-13,cyb-4); ctx.lineTo(cxb+13,cyb-4);
+      ctx.moveTo(cxb,cyb+14); ctx.lineTo(cxb-9,cyb+30); ctx.moveTo(cxb,cyb+14); ctx.lineTo(cxb+9,cyb+30);
+      ctx.stroke();
+      // sweat drops if evaporating
+      if(b.evap>60){ ctx.fillStyle="rgba(0,191,255,0.7)";
+        for(var d=0;d<4;d++){ ctx.beginPath(); ctx.arc(cxb-20+d*13, cyb+38+(d%2)*7, 2.2, 0, Math.PI*2); ctx.fill(); } }
+      ctx.font="10px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillStyle=over?"#ff6a45":"#39d98a";
+      ctx.fillText(over ? "core temperature RISING" : "core temperature holding", cxb, cyb+46);
+      // readouts
+      var TF=st.T*9/5+32, hiF=heatIndexF(TF,st.rh), hiC=(hiF-32)*5/9;
+      var wb=wetbulb(st.T,st.rh);
+      document.getElementById("hh-hi").textContent=Math.round(hiC)+"\u00b0C / "+Math.round(hiF)+"\u00b0F";
+      document.getElementById("hh-wb").textContent=wb.toFixed(1)+"\u00b0C";
+      document.getElementById("hh-bal").textContent=over?("+"+Math.round(b.net)+" W \u00b7 rising"):"balanced";
+      document.getElementById("hh-swt").textContent=(b.evap/680).toFixed(1)+" L/hr";
+      var v=document.getElementById("hh-verdict"), msg;
+      if(wb>=33) msg="Wet-bulb near the survival limit. Evaporation can barely work at all \u2014 shade and rest are NOT enough here; this needs air conditioning or active cooling.";
+      else if(over && st.act!=="rest") msg="You're producing more heat than you can shed. Core temperature climbs from here \u2014 this is a work/rest-cycle situation, not a tough-it-out one.";
+      else if(over) msg="Even at rest the budget doesn't close: the air is too hot and too humid to take your heat. This is the setup that kills people indoors without air conditioning.";
+      else if(b.evapCap<b.met*0.5) msg="Balanced for now, but evaporation is doing nearly all the work and the air is close to full. Any exertion tips this over.";
+      else msg="Comfortable margin: dry air is accepting sweat freely and radiation is still helping. The body's cooling system has room to work.";
+      v.innerHTML="<b>"+(over?"Heat gain":"In balance")+" \u00b7 "+(b.evap/680).toFixed(1)+" L/hr evaporating</b>"+msg
+        +(over&&b.evapCap<b.met*0.6 ? " <em>You keep sweating regardless \u2014 it just runs off you, costing water without cooling you.</em>" : "");
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("hh-t").addEventListener("input", function(){ st.T=+this.value; document.getElementById("hh-t-v").textContent=st.T+"\u00b0C"; draw(); });
+      document.getElementById("hh-rh").addEventListener("input", function(){ st.rh=+this.value; document.getElementById("hh-rh-v").textContent=st.rh+"%"; draw(); });
+      document.getElementById("hh-act").addEventListener("click", function(e){
+        var b2=e.target.closest("button"); if(!b2) return;
+        st.act=b2.getAttribute("data-a");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b2?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     APPLIED H2 -- THE RISK STACKER
+     ===================================================================== */
+  var HMed = (function(){
+    var cv = document.getElementById("cv-hm");
+    var DAYS=[{t:26,rh:45,l:"26\u00b0C \u00b7 45% RH"},{t:30,rh:50,l:"30\u00b0C \u00b7 50% RH"},
+              {t:33,rh:55,l:"33\u00b0C \u00b7 55% RH"},{t:36,rh:65,l:"36\u00b0C \u00b7 65% RH"},
+              {t:39,rh:75,l:"39\u00b0C \u00b7 75% RH"}];
+    var PERSON={age:{m:1.5,l:"Over 65"}, exert:{m:1.6,l:"Exerting"}, noac:{m:1.5,l:"No A/C"}, dehy:{m:1.35,l:"Behind on fluids"}};
+    var MEDS={
+      anticho:{m:1.9, l:"Anticholinergic", tools:["sweat"]},
+      antipsy:{m:1.9, l:"Antipsychotic", tools:["sweat","thermostat"]},
+      diur:{m:1.5, l:"Diuretic", tools:["water"]},
+      beta:{m:1.4, l:"Beta-blocker", tools:["circulation"]},
+      stim:{m:1.5, l:"Stimulant", tools:["circulation"]},
+      opioid:{m:1.4, l:"Opioid / sedative", tools:["thermostat"]}
+    };
+    var st={day:2, person:{}, med:{}};
+    var TOOLS=[["sweat","SWEATING"],["thermostat","THERMOSTAT"],["circulation","CIRCULATION"],["water","WATER BALANCE"]];
+    function score(){
+      var d=DAYS[st.day];
+      var s=Math.pow(Math.max(0,(d.t-24))/6, 1.5)*(0.7+d.rh/120)+0.25;
+      var lost={};
+      for(var k in st.person) if(st.person[k]) s*=PERSON[k].m;
+      for(var m in st.med) if(st.med[m]){ s*=MEDS[m].m; MEDS[m].tools.forEach(function(t){ lost[t]=true; }); }
+      return {s:s, lost:lost};
+    }
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var r=score(), s=r.s;
+      var band = s<1.2 ? 0 : s<2.5 ? 1 : s<5 ? 2 : s<9 ? 3 : 4;
+      var BANDS=[["LOW","#39d98a"],["ELEVATED","#a3d977"],["HIGH","#ffb020"],["VERY HIGH","#ff6a45"],["EXTREME","#ff3b1f"]];
+      // gauge arc
+      var cx=W*0.5, cy=H*0.50, R=Math.min(W,H)*0.30;
+      ctx.lineWidth=15; ctx.lineCap="butt";
+      for(var i=0;i<5;i++){
+        var a0=Math.PI*0.85+i*(Math.PI*1.30/5), a1=a0+(Math.PI*1.30/5)-0.03;
+        ctx.strokeStyle = i<=band ? BANDS[i][1] : "rgba(255,255,255,0.06)";
+        ctx.beginPath(); ctx.arc(cx,cy,R,a0,a1); ctx.stroke();
+      }
+      // needle
+      var frac=clamp(Math.log(Math.max(s,0.3))/Math.log(14),0,1);
+      var na=Math.PI*0.85+frac*Math.PI*1.30;
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.4; ctx.lineCap="round";
+      ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(na)*(R-6), cy+Math.sin(na)*(R-6)); ctx.stroke();
+      ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(cx,cy,4,0,Math.PI*2); ctx.fill();
+      ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillStyle=BANDS[band][1]; ctx.font="700 15px 'Segoe UI', system-ui, sans-serif";
+      ctx.fillText(BANDS[band][0], cx, cy+R*0.52);
+      ctx.fillStyle="rgba(150,190,225,0.65)"; ctx.font="9px ui-monospace, monospace";
+      ctx.fillText("COMBINED HEAT RISK", cx, cy+R*0.52+16);
+      // cooling tools panel
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+      for(var t=0;t<TOOLS.length;t++){
+        var y=18+t*17, ok=!r.lost[TOOLS[t][0]];
+        ctx.fillStyle=ok?"rgba(52,211,153,0.85)":"#ff6a45";
+        ctx.fillText(ok?"\u25cf":"\u2715", 12, y);
+        ctx.fillStyle=ok?"rgba(150,190,225,0.6)":"rgba(255,106,69,0.9)";
+        ctx.fillText(TOOLS[t][1]+(ok?"":" impaired"), 26, y);
+      }
+      // multiplier ladder, right
+      var items=[["Weather", (Math.pow(Math.max(0,(DAYS[st.day].t-24))/6,1.5)*(0.7+DAYS[st.day].rh/120)+0.25)]];
+      for(var k2 in st.person) if(st.person[k2]) items.push([PERSON[k2].l, PERSON[k2].m]);
+      for(var m2 in st.med) if(st.med[m2]) items.push([MEDS[m2].l, MEDS[m2].m]);
+      ctx.textAlign="right";
+      for(var q=0;q<items.length && q<9;q++){
+        var yy=18+q*15;
+        ctx.fillStyle="rgba(150,190,225,0.6)"; ctx.fillText(items[q][0], W-46, yy);
+        ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.fillText("\u00d7"+items[q][1].toFixed(2), W-10, yy);
+      }
+      document.getElementById("hm-score").textContent=BANDS[band][0]+" ("+s.toFixed(1)+"\u00d7)";
+      document.getElementById("hm-score").style.color=BANDS[band][1];
+      var lostNames=TOOLS.filter(function(t){return r.lost[t[0]];}).map(function(t){return t[1].toLowerCase();});
+      document.getElementById("hm-lost").textContent= lostNames.length ? lostNames.join(", ") : "none \u2014 all four working";
+      var v=document.getElementById("hm-verdict"), msg;
+      var nMed=Object.keys(st.med).filter(function(k){return st.med[k];}).length;
+      if(band>=4) msg="Every factor is multiplying the last. This is the profile behind heat-wave death statistics \u2014 and notice how ordinary each single ingredient looked on its own. Air conditioning for even a few hours breaks the chain.";
+      else if(band===3) msg="Serious risk. The plan is behavioural: shift activity to early morning, get to a cool space midday, hydrate ahead of thirst \u2014 and have someone check in.";
+      else if(nMed>=2) msg="Two or more classes on board means more than one cooling tool is impaired at once. The same weather is a different day for this body than for someone else's.";
+      else if(band===2) msg="Meaningful risk. Note how much of it came from the person and situation, not just the thermometer.";
+      else msg="Low risk today \u2014 but add a medication class or two and watch what happens to the same weather.";
+      v.innerHTML="<b>"+BANDS[band][0]+" \u00b7 "+s.toFixed(1)+"\u00d7 baseline</b>"+msg;
+    }
+    var bound=false;
+    function toggler(id, store){
+      document.getElementById(id).addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        var key=b.getAttribute("data-p")||b.getAttribute("data-m");
+        store[key]=!store[key];
+        b.setAttribute("aria-pressed", store[key]?"true":"false");
+        draw();
+      });
+    }
+    function bind(){
+      document.getElementById("hm-day").addEventListener("input", function(){
+        st.day=+this.value; document.getElementById("hm-day-v").textContent=DAYS[st.day].l; draw();
+      });
+      toggler("hm-per", st.person);
+      toggler("hm-med", st.med);
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     APPLIED H3 -- THE EXPOSURE CLOCK
+     ===================================================================== */
+  var HCold = (function(){
+    var cv = document.getElementById("cv-hc");
+    var st = {T:10, w:20, cl:"dry"};
+    function windchillF(TF,mph){
+      if(mph<3) return TF;
+      return 35.74+0.6215*TF-35.75*Math.pow(mph,0.16)+0.4275*TF*Math.pow(mph,0.16);
+    }
+    function fbMinutes(wc){
+      if(wc>-15) return null;
+      if(wc>-35) return 30; if(wc>-50) return 10; return 5;
+    }
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var wc=windchillF(st.T, st.w);
+      var mins=fbMinutes(wc);
+      // body: shell vs core
+      var cx=W*0.24, cy=H*0.52;
+      var chill=clamp((10-wc)/70,0,1);
+      ctx.fillStyle="rgba(74,144,255,"+(0.10+0.30*chill)+")";
+      ctx.beginPath(); ctx.ellipse(cx,cy,44,64,0,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="rgba(255,106,69,"+(0.30+0.25*(1-chill))+")";
+      ctx.beginPath(); ctx.ellipse(cx,cy,44*(1-0.42*chill),64*(1-0.42*chill),0,0,Math.PI*2); ctx.fill();
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillStyle="rgba(255,106,69,0.95)"; ctx.fillText("CORE 37\u00b0", cx, cy);
+      ctx.fillStyle="rgba(150,190,225,0.75)"; ctx.fillText("shell", cx, cy+52);
+      ctx.fillStyle="rgba(150,190,225,0.55)"; ctx.textBaseline="top";
+      ctx.fillText("blood pulled inward", cx, cy+72);
+      // wind streaks
+      ctx.strokeStyle="rgba(0,191,255,"+(0.15+st.w/70)+")"; ctx.lineWidth=1.2;
+      for(var s=0;s<Math.max(1,Math.round(st.w/4));s++){
+        var y=18+((s*29)%(H-40));
+        ctx.beginPath(); ctx.moveTo(6, y); ctx.lineTo(6+18+st.w*1.1, y); ctx.stroke();
+      }
+      // clock dial
+      var gx=W*0.70, gy=H*0.48, R=Math.min(W,H)*0.27;
+      ctx.strokeStyle="rgba(255,255,255,0.08)"; ctx.lineWidth=12;
+      ctx.beginPath(); ctx.arc(gx,gy,R,0,Math.PI*2); ctx.stroke();
+      var frac = mins===null ? 1 : clamp(mins/30,0,1);
+      ctx.strokeStyle = mins===null ? "#39d98a" : mins>=30 ? "#ffb020" : mins>=10 ? "#ff6a45" : "#ff3b1f";
+      ctx.lineCap="round";
+      ctx.beginPath(); ctx.arc(gx,gy,R,-Math.PI/2, -Math.PI/2+Math.PI*2*Math.max(frac,0.06)); ctx.stroke();
+      ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillStyle="#e4eef8"; ctx.font="700 20px ui-monospace, monospace";
+      ctx.fillText(mins===null? "\u2014" : mins+"", gx, gy-6);
+      ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.font="9px ui-monospace, monospace";
+      ctx.fillText(mins===null? "no frostbite risk" : "MIN TO FROSTBITE", gx, gy+14);
+      ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.font="700 12px ui-monospace, monospace";
+      ctx.fillText("wind chill "+Math.round(wc)+"\u00b0F", gx, gy+R+16);
+      // readouts
+      document.getElementById("hc-wc").textContent=Math.round(wc)+"\u00b0F / "+Math.round((wc-32)*5/9)+"\u00b0C";
+      document.getElementById("hc-fb").textContent= mins===null ? "no direct risk" : "~"+mins+" min";
+      var v=document.getElementById("hc-verdict"), msg;
+      var wet=st.cl==="wet", light=st.cl==="light";
+      if(mins!==null && mins<=10) msg="Exposed skin freezes in minutes. Cover everything \u2014 this is the range where a short walk to the car becomes an injury.";
+      else if(wet && st.T<50) msg="Wet clothing is the hidden emergency here: water conducts heat ~25\u00d7 faster than air, so this reads mild but drains you like a far colder day. Get dry first, warm second.";
+      else if(light && wc<20) msg="Underdressed at this wind chill, you're losing heat faster than you can make it. Shivering is the warning; when it stops, you're in trouble.";
+      else if(mins!==null) msg="Frostbite is on a clock now \u2014 about "+mins+" minutes for exposed skin. Cover cheeks, ears, nose, and fingers before going out, not after.";
+      else msg="No frostbite risk at this wind chill, but hypothermia doesn't need freezing weather \u2014 wet and windy in the 40s does it every year.";
+      v.innerHTML="<b>Wind chill "+Math.round(wc)+"\u00b0F</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("hc-t").addEventListener("input", function(){ st.T=+this.value; document.getElementById("hc-t-v").textContent=st.T+"\u00b0F"; draw(); });
+      document.getElementById("hc-w").addEventListener("input", function(){ st.w=+this.value; document.getElementById("hc-w-v").textContent=st.w+" mph"; draw(); });
+      document.getElementById("hc-cl").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.cl=b.getAttribute("data-c");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     APPLIED H4 -- THE MIXING LID
+     ===================================================================== */
+  var HAir = (function(){
+    var cv = document.getElementById("cv-ha");
+    var st = {mix:1500, src:"urban"};
+    var SRC={urban:{e:34000,l:"City haze",c:"rgba(190,180,160,"},
+             smoke:{e:120000,l:"Wildfire smoke",c:"rgba(210,150,90,"},
+             dust:{e:90000,l:"Blowing dust",c:"rgba(200,170,110,"}};
+    function conc(){ return SRC[st.src].e/st.mix; }
+    function aqiCat(pm){
+      if(pm<12) return ["GOOD","#39d98a"]; if(pm<35.5) return ["MODERATE","#ffd23f"];
+      if(pm<55.5) return ["UNHEALTHY (sensitive)","#ffb020"]; if(pm<150.5) return ["UNHEALTHY","#ff6a45"];
+      if(pm<250.5) return ["VERY UNHEALTHY","#c026d3"]; return ["HAZARDOUS","#8b1a2b"];
+    }
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var gy=H-36, topY=14;
+      var lidY=gy-(st.mix/3000)*(gy-topY);
+      var pm=conc(), cat=aqiCat(pm);
+      // clean sky above lid
+      ctx.fillStyle="rgba(8,19,31,0.5)"; ctx.fillRect(0,0,W,lidY);
+      // polluted layer
+      var dens=clamp(pm/300,0.05,0.92);
+      ctx.fillStyle=SRC[st.src].c+(0.10+dens*0.55)+")";
+      ctx.fillRect(0,lidY,W,gy-lidY);
+      // inversion lid line
+      ctx.strokeStyle="rgba(255,106,69,0.75)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.8;
+      ctx.beginPath(); ctx.moveTo(0,lidY); ctx.lineTo(W,lidY); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="bottom"; ctx.textAlign="right";
+      ctx.fillStyle="rgba(255,106,69,0.9)";
+      ctx.fillText((st.mix<600?"INVERSION LID \u00b7 ":"MIXING TOP \u00b7 ")+st.mix+" m", W-8, lidY-4);
+      // valley terrain
+      ctx.fillStyle="rgba(16,30,46,0.98)";
+      ctx.beginPath(); ctx.moveTo(0,gy);
+      ctx.lineTo(0,gy-52); ctx.quadraticCurveTo(W*0.16,gy-6,W*0.30,gy-2);
+      ctx.lineTo(W*0.70,gy-2); ctx.quadraticCurveTo(W*0.85,gy-8,W,gy-58);
+      ctx.lineTo(W,H); ctx.lineTo(0,H); ctx.closePath(); ctx.fill();
+      // source
+      if(st.src==="urban"){
+        for(var b=0;b<5;b++){ var bx=W*0.38+b*17, bh=14+((b*7)%18);
+          ctx.fillStyle="rgba(120,150,180,0.5)"; ctx.fillRect(bx, gy-2-bh, 11, bh); }
+      } else if(st.src==="smoke"){
+        ctx.fillStyle="rgba(255,106,69,0.8)";
+        for(var fq=0;fq<3;fq++){ ctx.beginPath();
+          ctx.moveTo(W*0.32+fq*13, gy-2); ctx.quadraticCurveTo(W*0.34+fq*13, gy-16, W*0.36+fq*13, gy-2);
+          ctx.closePath(); ctx.fill(); }
+      } else {
+        ctx.fillStyle="rgba(200,170,110,0.5)";
+        for(var dq=0;dq<26;dq++){ ctx.fillRect(W*0.10+dq*11, gy-4-((dq*13)%22), 3, 3); }
+      }
+      // particle haze dots
+      ctx.fillStyle="rgba(255,255,255,"+(0.05+dens*0.13)+")";
+      for(var p=0;p<Math.round(30+dens*130);p++){
+        var px2=(p*97)%W, py2=lidY+((p*53)%Math.max(1,(gy-lidY)));
+        ctx.fillRect(px2, py2, 2, 2);
+      }
+      // AQI chip
+      ctx.fillStyle=cat[1]; ctx.fillRect(10, 10, 12, 12);
+      ctx.font="700 11px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+      ctx.fillStyle=cat[1]; ctx.fillText(cat[0], 28, 17);
+      ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)";
+      ctx.fillText(Math.round(pm)+" \u00b5g/m\u00b3 PM2.5 \u00b7 "+SRC[st.src].l, 28, 31);
+      document.getElementById("ha-pm").textContent=Math.round(pm)+" \u00b5g/m\u00b3";
+      var el=document.getElementById("ha-aqi"); el.textContent=cat[0]; el.style.color=cat[1];
+      var v=document.getElementById("ha-verdict"), msg;
+      if(st.mix<=400) msg="The lid has dropped to "+st.mix+" m \u2014 the same emissions are now trapped in a layer thinner than a tall building's height. Classic valley morning: worst air of the day under the calmest, clearest sky.";
+      else if(pm>=150) msg="Hazardous concentrations. Exercise multiplies your dose 10\u201320\u00d7, so the single most protective thing is to skip the outdoor workout entirely.";
+      else if(pm>=55) msg="Unhealthy air. Sensitive groups (asthma, COPD, heart disease, children, elderly) should stay in filtered air; everyone else should ease off hard exertion.";
+      else if(st.mix>=2200) msg="A deep well-mixed afternoon dilutes the same emissions through kilometres of atmosphere. Nothing changed at the source \u2014 the atmosphere just did the work.";
+      else msg="Moderate air. Watch the mixing depth as much as the smoke plume: the lid decides whether today's emissions bother you at all.";
+      v.innerHTML="<b>"+cat[0]+" \u00b7 "+Math.round(pm)+" \u00b5g/m\u00b3</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("ha-mix").addEventListener("input", function(){ st.mix=+this.value; document.getElementById("ha-mix-v").textContent=st.mix+" m"; draw(); });
+      document.getElementById("ha-src").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.src=b.getAttribute("data-s");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -5021,7 +5803,11 @@
     sbaro:     function(){ Baro(); },
     sthick:    function(){ Thk(); },
     sjet:      function(){ JetQ(); },
-    stopdown:  function(){ Stk(); }
+    stopdown:  function(){ Stk(); },
+    hheat:     function(){ HHeat(); },
+    hmeds:     function(){ HMed(); },
+    hcold:     function(){ HCold(); },
+    hair:      function(){ HAir(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
