@@ -80,7 +80,22 @@ from PyQt6.QtWidgets import (
 # wheel layout, so point them at the conda layout when one exists. setdefault +
 # existence-gated: a pip-wheel dev env (no conda layout) is untouched, and the
 # Windows Library\ paths are simply skipped on Linux.
+#
+# QT_PLUGIN_PATH is in the same boat but for the WHOLE app, not just
+# WebEngine: the conda pyqt6 build bakes a pip-layout qt.conf prefix
+# (site-packages/PyQt6/Qt6 — empty in conda envs), and the conda-packed env
+# is launched WITHOUT activation, so no activation script rescues it. Without
+# this, QApplication dies with "no Qt platform plugin could be initialized"
+# on a clean install.
 for _wevar, _wecands in (
+    ("QT_PLUGIN_PATH", (
+        ("lib", "qt6", "plugins"),
+        ("Library", "lib", "qt6", "plugins"),
+        ("Library", "plugins"))),
+    ("QT_QPA_PLATFORM_PLUGIN_PATH", (
+        ("lib", "qt6", "plugins", "platforms"),
+        ("Library", "lib", "qt6", "plugins", "platforms"),
+        ("Library", "plugins", "platforms"))),
     ("QTWEBENGINEPROCESS_PATH", (
         ("lib", "qt6", "QtWebEngineProcess"),
         ("Library", "bin", "QtWebEngineProcess.exe"))),

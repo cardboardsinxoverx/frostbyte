@@ -92,6 +92,11 @@ if ($wheels) { Invoke-InEnv python -s -m pip install --no-deps @($wheels.FullNam
 # the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
 Invoke-InEnv python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
 if ($LASTEXITCODE) { throw "PyQt6-WebEngine install failed" }
+# Fail fast if the bindings can't load. The GUI's import is guarded (browser
+# fallback), so check_env_imports can NOT catch a broken WebEngine -- this
+# explicit import is the only gate (caught missing qt6-positioning on Linux).
+Invoke-InEnv python -s -c "import PyQt6.QtWebEngineWidgets"
+if ($LASTEXITCODE) { throw "PyQt6.QtWebEngineWidgets failed to import in the env" }
 # Fail fast if any product script imports something this env doesn't have.
 Invoke-InEnv python -s packaging/check_env_imports.py
 
