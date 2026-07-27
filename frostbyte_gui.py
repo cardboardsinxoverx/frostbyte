@@ -1634,15 +1634,22 @@ class HtmlWindow(QDialog):
 
 
 class RegionPickerBridge(QObject):
-    """QWebChannel endpoint the embedded region-picker page calls into.
-    Registered as `frostbyte` on the page's channel; the page invokes
-    regionPicked(key) on click and we re-emit it as a Qt signal so the
-    main window can connect without the page holding a window reference."""
+    """QWebChannel endpoint the embedded picker pages call into. Registered
+    as `frostbyte` on each panel's channel; the pages invoke regionPicked(key)
+    (Regional Maps world map) or action(json) (Specialty hub — richer payloads
+    like {"kind":"basin","basin":"Atlantic"}) and we re-emit them as Qt
+    signals so the main window can connect without the page holding a window
+    reference."""
     picked = pyqtSignal(str)
+    acted = pyqtSignal(str)
 
     @pyqtSlot(str)
     def regionPicked(self, key):
         self.picked.emit(key)
+
+    @pyqtSlot(str)
+    def action(self, payload):
+        self.acted.emit(payload)
 
 
 # small helpers to keep the tab builders readable ----------------------------
@@ -4312,12 +4319,7 @@ class WeatherLauncherApp(QMainWindow):
             sc.ensureWidgetVisible(w, 50, 60)
         if focus is not None:
             focus.setFocus(Qt.FocusReason.OtherFocusReason)
-        # Brief cyan flash so the eye lands on the right row. Plain QWidget
-        # containers ignore background styles unless WA_StyledBackground.
-        w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        w.setStyleSheet("background:rgba(0,191,255,50); "
-                        "border:1px solid #00BFFF; border-radius:6px;")
-        QTimer.singleShot(900, lambda: w.setStyleSheet(""))
+        self._flash_row(w)
 
     def setup_regional_maps_tab(self):
         page = self._tab_pages["Regional Maps"]
@@ -7574,9 +7576,114 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     # Specialty Plots tab (sub-tabs)
     # ----------------------------------------------------------------------
+    def _build_specialty_picker_panel(self, lay):
+        """Specialty hub panel (gui_web/specialty_picker.html) atop the
+        Specialty Plots tab: tropical basin boxes that switch to the Tropical
+        sub-tab AND set the basin combos (Outlook / Shear / SST / Waves),
+        amber aurora discs that set the hemisphere on Space & Astro, and a
+        console chip per sub-tab with a hover readout of what lives inside.
+        Skipped cleanly when WebEngine is missing — the sub-tabs are
+        untouched either way."""
+        path = os.path.join(GUI_WEB_DIR, "specialty_picker.html")
+        if not (HAVE_WEBENGINE and QWebChannel is not None
+                and os.path.exists(path)):
+            return
+        card = QFrame(); card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(10, 8, 10, 8)
+        head = QHBoxLayout()
+        head.addWidget(_section_header(
+            "Specialty Hub",
+            "Click a hurricane basin to aim the Tropical rows at it, an "
+            "aurora disc for the polar view, or a chip to open that "
+            "sub-tab."), 1)
+        tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
+                   kind="outline")
+        head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(head)
+
+        view = QWebEngineView()
+        view.setFixedHeight(330)
+        view.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        self._specialty_bridge = RegionPickerBridge(self)
+        self._specialty_bridge.acted.connect(self._on_specialty_action)
+        self._specialty_channel = QWebChannel(view.page())
+        self._specialty_channel.registerObject("frostbyte",
+                                               self._specialty_bridge)
+        view.page().setWebChannel(self._specialty_channel)
+        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        v.addWidget(view)
+
+        def _toggle():
+            show = not view.isVisible()
+            view.setVisible(show)
+            tog.setText("Hide map" if show else "Show map")
+
+        lay.addWidget(card)
+
+    def _flash_row(self, w):
+        """Brief cyan flash on a row/container widget (shared by the picker
+        panels). Plain QWidget containers ignore background styles unless
+        WA_StyledBackground is set."""
+        w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        w.setStyleSheet("background:rgba(0,191,255,50); "
+                        "border:1px solid #00BFFF; border-radius:6px;")
+        QTimer.singleShot(900, lambda: w.setStyleSheet(""))
+
+    def _specialty_goto(self, tab_name):
+        """Switch the Specialty sub-tab strip to the named tab."""
+        sub = getattr(self, "specialty_subtabs", None)
+        if sub is None:
+            return
+        for i in range(sub.count()):
+            if sub.tabText(i) == tab_name:
+                sub.setCurrentIndex(i)
+                return
+
+    def _on_specialty_action(self, payload):
+        """Specialty-hub click: {"kind":"tab"|"basin"|"aurora", ...}."""
+        try:
+            d = json.loads(payload)
+        except Exception:
+            return
+        kind = d.get("kind")
+        if kind == "tab":
+            self._specialty_goto(d.get("tab", ""))
+        elif kind == "basin":
+            basin = d.get("basin", "")
+            self._specialty_goto("Tropical")
+            # Aim every basin-driven row at the clicked basin. Item text in
+            # these combos matches the payload exactly ("Atlantic",
+            # "E. Pacific", "W. Pacific"); wave_region shares the labels and
+            # recon only covers ATL/EPAC, so setCurrentText no-ops elsewhere.
+            for combo in (getattr(self, "trop_outlook_basin", None),
+                          getattr(self, "shear_basin", None),
+                          getattr(self, "sst_basin", None),
+                          getattr(self, "wave_region", None),
+                          getattr(self, "recon_basin", None)):
+                if combo is not None and combo.findText(basin) >= 0:
+                    combo.setCurrentText(basin)
+            for w in getattr(self, "_specialty_basin_rows", []):
+                self._flash_row(w)
+            focus = getattr(self, "trop_outlook_basin", None)
+            if focus is not None:
+                focus.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif kind == "aurora":
+            hemi = d.get("hemi", "north")
+            self._specialty_goto("Space & Astro")
+            combo = getattr(self, "spacewx_hemi", None)
+            if combo is not None and combo.findText(hemi) >= 0:
+                combo.setCurrentText(hemi)
+                combo.setFocus(Qt.FocusReason.OtherFocusReason)
+            row = getattr(self, "_specialty_aurora_row", None)
+            if row is not None:
+                self._flash_row(row)
+
     def setup_specialty_plots_tab(self):
         page = self._tab_pages["Specialty Plots"]
         lay = page.layout()
+        self._build_specialty_picker_panel(lay)
         sub = QTabWidget()
         lay.addWidget(sub)
         self.specialty_subtabs = sub
@@ -7774,6 +7881,9 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("Tropical Genesis"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_7day_outlook, width=60))
+        # Rows the Specialty-hub basin boxes aim + flash (_hrow's layout is
+        # owned by the row's container widget, hence parentWidget()).
+        self._specialty_basin_rows = [r.parentWidget()]
 
         # Deep-layer shear favorability map (companion to the basin outlook;
         # ATL shares the outlook's composite-IR grid cache, WPac the SLIDER
@@ -7786,6 +7896,7 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_atl_shear, width=60))
+        self._specialty_basin_rows.append(r.parentWidget())
 
         # SST + surface currents (split out of the ATL outlook 2026-07;
         # the RTOFS cache file is global, so both basins share one download).
@@ -7796,6 +7907,7 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("OISST SST + RTOFS currents"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_sst_currents, width=60))
+        self._specialty_basin_rows.append(r.parentWidget())
 
         # Ocean waves & swell — NOAA GFS-Wave (public WAVEWATCH III). One global
         # download serves every region (cached like RTOFS). fhr=0 is the analysis
@@ -7818,6 +7930,7 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("GFS-Wave / WW3"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_gfswave, width=60))
+        self._specialty_basin_rows.append(r.parentWidget())
 
         r = _hrow(trop)
         r.addWidget(_bold("Meso Model"))
@@ -7942,6 +8055,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.spacewx_lon0)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_space_wx, width=60))
+        self._specialty_aurora_row = r.parentWidget()
 
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
         r = _hrow(spacewx)
