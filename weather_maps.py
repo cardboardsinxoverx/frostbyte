@@ -1348,7 +1348,23 @@ def icon_polar_upper(gfs, level, extent, res=0.15):
         m = np.isfinite(plon) & np.isfinite(plat) & np.isfinite(vals)
         if m.sum() < 50:
             return None
-        return griddata(np.column_stack((plon[m], plat[m])), vals[m],
+        # CYCLIC PAD across the dateline: linear griddata fills only the
+        # convex hull of its source points in lon/lat space, and the
+        # sources end at ~179.85 while the target grid runs to +180.0 —
+        # every column at/near the seam fell outside the hull and came
+        # back NaN, drawing a dark pole-to-rim wedge at 180° on every
+        # polar disc (long-standing "missing slice", worst on the RH fill
+        # where the pale colormap shows the background through).
+        # Replicating the seam-adjacent points shifted ±360° closes the
+        # hull over the seam; the pad is ±10° so the linear triangles
+        # there are as well-conditioned as anywhere else on the circle.
+        lo, la, va = plon[m], plat[m], vals[m]
+        wl = lo > 170.0
+        wr = lo < -170.0
+        lo = np.concatenate([lo, lo[wl] - 360.0, lo[wr] + 360.0])
+        la = np.concatenate([la, la[wl], la[wr]])
+        va = np.concatenate([va, va[wl], va[wr]])
+        return griddata(np.column_stack((lo, la)), va,
                         (GX, GY), method='linear')
 
     glon = np.where(np.asarray(gfs['lon']) > 180, np.asarray(gfs['lon']) - 360,
