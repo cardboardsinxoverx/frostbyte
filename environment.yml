@@ -91,6 +91,11 @@ dependencies:
       - cdsapi==0.7.7
       - airportsdata==20260315
       - unlzw3==0.2.3
+      # auto_briefing.py's LLM path. Optional at runtime -- the import is lazy
+      # inside llm_briefing() and the product falls back to a template briefing
+      # without it (or without ANTHROPIC_API_KEY), but ship it so the packaged
+      # app can do the real thing.
+      - anthropic==0.118.0
       # --- vendored / editable: uncomment for the real build (paths/URLs resolve then) ---
       # - ./SHARPpy
       # - git+https://github.com/Unidata/python-awips.git@25935de9947ce827b19d9dd6e8845eb75454f681
