@@ -353,6 +353,19 @@
     </div>
   </section>
 
+  <section class="block" id="tracks" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Tropical Track</h2>
+          <p>Foundations under your belt? This track takes the same blocks into the deep tropics &#8212; the heat engine, how storms are born, what kills them, and how to read a forecast cone like a professional. It leans on FrostByte's biggest product suite.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="trackGrid"></div>
+    </div>
+  </section>
+
   <footer>
     <div class="wrap">
       <p class="disc">Educational prototype for the FrostByte weather suite. Physics here is simplified for teaching &#8212; real forecasting uses the full soundings and models inside the app. Not for operational or flight-planning use.</p>
@@ -1422,6 +1435,306 @@
   </div>
 </div>
 
+<!-- ============ TROPICAL T1: HEAT ENGINE ============ -->
+<div class="view" id="view-tengine">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T1</span><span class="eyebrow">Specialty track</span></div>
+      <h1>The Heat Engine</h1>
+      <p class="sub">A hurricane is not just a big storm. It's a machine &#8212; a heat engine with an intake, a working fluid, and an exhaust &#8212; and like any engine, its top speed is set by thermodynamics you can compute.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Mid-latitude storms (Module 09) feed on the <em>clash</em> of air masses. A hurricane has no fronts and no clash &#8212; it feeds on <b>warm ocean water</b>. Air spirals inward at the surface, loading up on heat and moisture from the sea. It rockets up the <b>eyewall</b>, where that moisture condenses and dumps its latent heat (Module 03's secret fuel). The warmed, spent air exhausts outward at the tropopause, 15 km up. Intake, combustion, exhaust: a Carnot engine the size of a state.</p>
+
+      <div class="defn">
+        <span class="term">The warm core &#8212; and why the eye is the low</span>
+        <p>All that released heat makes the storm's core <b>warmer</b> than its surroundings at every height &#8212; the signature <b>warm core</b>. Warm air is light, so the column above the centre weighs less, and Module 04 tells you exactly what that means: <b>lower surface pressure</b>. The deeper the warmth, the lower the pressure, the harder the surrounding air rushes in. The calm, clear <b>eye</b> sits in the middle &#8212; air sinking gently, warming as it compresses.</p>
+      </div>
+
+      <p>Because it's an engine, its <b>speed limit</b> comes from the temperature gap between the hot intake (sea surface) and the cold exhaust (tropopause). Meteorologists call it <b>potential intensity</b> &#8212; the strongest wind this ocean and this atmosphere can support. Real storms rarely reach it, but nothing exceeds it for long.</p>
+    </div>
+
+    <!-- ENGINE LAB -->
+    <div class="lab" id="lab-eng">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Heat Engine</span>
+        <span class="s">Instrument T1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-eng" aria-label="A hurricane cross-section with eye, eyewall, inflow and outflow that intensifies as sea-surface temperature warms and the outflow layer cools."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Sea-surface temperature <span class="v" id="eg-sst-v">29.0&#176;C</span></label>
+            <input type="range" id="eg-sst" min="24" max="32" step="0.5" value="29">
+          </div>
+          <div class="ctl">
+            <label>Outflow (exhaust) temperature <span class="v" id="eg-out-v">&#8722;70&#176;C</span></label>
+            <input type="range" id="eg-out" min="-80" max="-50" step="1" value="-70">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Potential intensity</span><span class="val" id="eg-pi">&#8212;</span></div>
+            <div class="ro"><span class="k">Central pressure</span><span class="val" id="eg-p">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="eg-verdict"><b>Run the engine</b>Warm the intake, cool the exhaust, and watch the machine spin up.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Notice the engine barely runs below ~26&#176;C &#8212; the classic threshold for tropical development. It's not magic; below it, the intake simply doesn't carry enough fuel.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Recon crews flying through the eyewall into the eye watch the temperature <b>jump</b> at flight level &#8212; the eye can run 10&#8211;15&#176;C warmer than the air outside at the same altitude. That measured warm anomaly <em>is</em> the engine's heat, and it maps directly to central pressure: the warmer the core, the deeper the low.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Ocean SST &amp; currents</span><span class="pd">The intake gauge &#8212; sea-surface temperature and warm eddies along the storm's path.</span></div>
+        <div class="prod"><span class="pn">TC diagnostics</span><span class="pd">Intensity consensus (ADT/SATCON) &#8212; how strong the engine is actually running right now.</span></div>
+        <div class="prod"><span class="pn">Storm shear close-up</span><span class="pd">The storm-centred environment check: is anything about to break the machine?</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="tgenesis">Next: Genesis &#8212; Born of Ingredients &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TROPICAL T2: GENESIS ============ -->
+<div class="view" id="view-tgenesis">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T2</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Genesis: Born of Ingredients</h1>
+      <p class="sub">Every summer, dozens of promising cloud clusters roll off Africa and across the tropics. Nearly all of them die quietly. The few that become hurricanes found five things at once.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Like severe weather in Module 09, tropical genesis is an <b>ingredients</b> problem. A would-be storm needs: <b>(1) warm water</b> &#8212; roughly 26.5&#176;C or better, deep, not just a skin; <b>(2) a moist mid-level</b> &#8212; dry air entrained into a young core kills the convection that feeds it; <b>(3) low wind shear</b> &#8212; a baby vortex is fragile, and shear decapitates it; <b>(4) a seed</b> &#8212; a tropical wave or old boundary providing initial spin and lift; and <b>(5) distance from the equator</b> &#8212; without Coriolis (Module 05), air rushes straight into the low and fills it. No spin, no storm.</p>
+
+      <div class="defn">
+        <span class="term">Why the equator makes no hurricanes</span>
+        <p>Right on the equator the Coriolis effect vanishes &#8212; there's nothing to curl the inflow into a circulation. That's why genesis maps show a quiet band from about 5&#176;S to 5&#176;N, and why no hurricane has ever crossed the equator. The tropics' greatest storms need the planet's spin, and the equator doesn't offer any.</p>
+      </div>
+    </div>
+
+    <!-- GENESIS LAB -->
+    <div class="lab" id="lab-gen">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Genesis Kitchen</span>
+        <span class="s">Instrument T2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-gen" aria-label="A satellite-style view of a tropical cloud cluster that organizes into a spiral or falls apart as the genesis ingredients are adjusted."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Sea-surface temperature <span class="v" id="gn-sst-v">28.5&#176;C</span></label>
+            <input type="range" id="gn-sst" min="24" max="31" step="0.5" value="28.5">
+          </div>
+          <div class="ctl">
+            <label>Deep-layer shear <span class="v" id="gn-shr-v">10 kt</span></label>
+            <input type="range" id="gn-shr" min="0" max="40" step="1" value="10">
+          </div>
+          <div class="ctl">
+            <label>Mid-level moisture <span class="v" id="gn-rh-v">65% RH</span></label>
+            <input type="range" id="gn-rh" min="20" max="90" step="5" value="65">
+          </div>
+          <div class="ctl">
+            <label>Latitude <span class="v" id="gn-lat-v">15&#176;N</span></label>
+            <input type="range" id="gn-lat" min="0" max="30" step="1" value="15">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Genesis odds</span><span class="val" id="gn-odds">&#8212;</span></div>
+            <div class="ro"><span class="k">Limiting factor</span><span class="val" id="gn-limit" style="font-size:12.5px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="gn-verdict"><b>Cook something</b>All four dials matter at once &#8212; max out three and starve the fourth, and watch the cluster refuse to organize.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>This is exactly the checklist behind the NHC's outlook percentages. A &#8220;yellow 20%&#8221; usually means one ingredient is missing <em>for now</em> &#8212; the wave is over warm water but fighting dry air, or shear is forecast to relax in three days. Watching which dial is the blocker teaches you to read outlooks like a forecaster instead of like a headline.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The Cabo Verde &#8220;wave train&#8221; launches roughly <b>60 tropical waves</b> off Africa every season. In a typical year, only about a dozen become named Atlantic storms &#8212; a survival rate under 20%. Genesis isn't the rule; it's the coincidence of five things that usually refuse to line up.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">7-day tropical outlooks</span><span class="pd">The GTWO maps with genesis areas and percentages &#8212; the professionals running this same checklist.</span></div>
+        <div class="prod"><span class="pn">Invest tracker &amp; spaghetti</span><span class="pd">Follow a numbered invest's model support before it ever gets a name.</span></div>
+        <div class="prod"><span class="pn">ITCZ / monsoon trough</span><span class="pd">The seed nursery &#8212; where the waves and background spin live.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="tshear">Next: Shear, Intensity &amp; RI &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TROPICAL T3: SHEAR & RI ============ -->
+<div class="view" id="view-tshear">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Shear, Intensity &amp; RI</h1>
+      <p class="sub">Track forecasts have gotten dramatically better. Intensity forecasts haven't &#8212; because intensity is a knife-fight between the ocean's fuel and the atmosphere's shear, and it can turn in hours.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">In Module 09, shear was the <em>organizer</em> that turned storms into supercells. For a hurricane it's the opposite: <b>shear is the assassin</b>. A tropical cyclone is a stacked tower of rotation that must stay <b>vertically aligned</b> over its own warm core. Wind changing with height tilts the tower, shoves the exhaust to one side, and ventilates dry air straight into the engine room. Weak storms get decapitated; strong ones wobble, gulp, and slowly grind down.</p>
+
+      <div class="defn">
+        <span class="term">Rapid intensification (RI)</span>
+        <p>When the fight goes the other way &#8212; hot deep ocean, shear near zero, moist air &#8212; the feedback loop runs away: more heat &#8594; lower pressure &#8594; faster inflow &#8594; more heat. Gain <b>30+ kt in 24 hours</b> and it's official <b>RI</b>. The scariest forecasts are RI windows just before landfall: a Category 1 at dusk, a Category 4 at dawn.</p>
+      </div>
+    </div>
+
+    <!-- SHEAR/RI LAB -->
+    <div class="lab" id="lab-shr">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Intensity Knife-Fight</span>
+        <span class="s">Instrument T3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-shr" aria-label="A 72-hour intensity trace that explodes into rapid intensification or collapses depending on ocean temperature and wind shear, beside a vortex stack that tilts with the shear."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Ocean temperature <span class="v" id="sh-sst-v">29.0&#176;C</span></label>
+            <input type="range" id="sh-sst" min="26" max="31" step="0.5" value="29">
+          </div>
+          <div class="ctl">
+            <label>Deep-layer shear <span class="v" id="sh-shr-v">8 kt</span></label>
+            <input type="range" id="sh-shr" min="0" max="35" step="1" value="8">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Peak intensity</span><span class="val" id="sh-peak">&#8212;</span></div>
+            <div class="ro"><span class="k">Best 24-h change</span><span class="val" id="sh-ri">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="sh-verdict"><b>Start the clock</b>A 35-kt storm gets 72 hours over your chosen environment. See what walks out the other side.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The stacked disks at right are the storm's low-, mid-, and high-level centres. Shear slides them apart &#8212; a tilted stack can't keep its heat over its own core.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The record book is humbling: Hurricane <b>Patricia (2015)</b> gained about <b>100 kt in 24 hours</b> over 31&#176;C water with almost zero shear &#8212; from tropical storm to the strongest hurricane ever measured in the Western Hemisphere in a day. When forecasters see that setup on the shear and SST maps, they say so loudly and early.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Tropical shear maps</span><span class="pd">Basin-wide 200&#8211;850 hPa shear with favorability shading &#8212; the assassin's whereabouts, updated every cycle.</span></div>
+        <div class="prod"><span class="pn">TC diagnostics: shear trend</span><span class="pd">Shear over the storm, GFS vs CIMSS, plotted against the intensity trace &#8212; this instrument on real data.</span></div>
+        <div class="prod"><span class="pn">FBYT intensity aid</span><span class="pd">FrostByte's house model fights exactly this fight &#8212; MPI cap, shear brake, RI rate limits.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="tcone">Next: Reading the Cone &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TROPICAL T4: THE CONE ============ -->
+<div class="view" id="view-tcone">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T4</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Reading the Cone</h1>
+      <p class="sub">The most famous graphic in weather &#8212; and the most misread. The cone is not the storm, not its size, and not a promise. Here's what it actually is.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The forecast cone is built from one humble thing: <b>history</b>. Take the official track forecast. At each lead time, draw a circle sized so that <b>two-thirds of the last five years' forecasts</b> at that lead time landed inside it. Connect the growing circles and you get the cone. That's it. It's a record of how wrong forecasts have <em>historically</em> been &#8212; small at 12 hours because short forecasts are good, wide at day 5 because long ones aren't.</p>
+
+      <div class="defn">
+        <span class="term">What the cone is NOT</span>
+        <p>It is <b>not the storm's size</b> &#8212; a compact storm can have a fat cone and a giant storm a skinny one. It is <b>not the damage area</b> &#8212; impacts routinely reach hundreds of kilometres outside it. And it is <b>not a guarantee</b>: by construction, <b>one storm in three leaves the cone</b> somewhere along the forecast. The cone answers exactly one question: <em>where might the centre go?</em></p>
+      </div>
+    </div>
+
+    <!-- CONE LAB -->
+    <div class="lab" id="lab-cone">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Cone Builder</span>
+        <span class="s">Instrument T4&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-cone" aria-label="A forecast track whose historical error circles grow with lead time and merge into the familiar cone, with optional ensemble member tracks underneath."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Forecast lead <span class="v" id="cn-lead-v">72 h</span></label>
+            <input type="range" id="cn-lead" min="12" max="120" step="12" value="72">
+          </div>
+          <div class="ctl">
+            <label>Under the hood</label>
+            <div class="seg" id="cn-show">
+              <button data-s="cone" aria-pressed="true">Cone only</button>
+              <button data-s="members" aria-pressed="false">+ Ensemble members</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Circle radius here</span><span class="val" id="cn-rad">&#8212;</span></div>
+            <div class="ro"><span class="k">Historical hit rate</span><span class="val" id="cn-hit">2 in 3</span></div>
+          </div>
+          <div class="verdict" id="cn-verdict"><b>Grow the cone</b>Slide the lead time and watch the error circles inflate &#8212; the cone is just their outline.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Flip on the ensemble members: the cone is the tidy public face of that messy bundle &#8212; Part 5 of the math track, wearing a raincoat.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>How to use it like a professional: <b>ignore the skinny black line</b> in the middle &#8212; centre-line fixation is the classic error. If you're anywhere inside the cone, prepare the same way. If you're just outside it, remember the one-in-three rule and watch the trend from advisory to advisory: a cone that keeps <em>shifting toward you</em> matters more than where any single one sits.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The deadliest cone mistake is treating its edge as a wall. In <b>Hurricane Ian (2022)</b>, early cones centred on Tampa Bay &#8212; and some coverage read the Fort Myers area as &#8220;spared&#8221; because it sat near the cone's edge. The centre came ashore there. Everyone inside the cone shares the risk; the edge is a statistic, not a shield.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Forecast cones</span><span class="pd">ATL / EPAC / WPAC cones with wind-radii detail, counties, and the intermediate-advisory stamp.</span></div>
+        <div class="prod"><span class="pn">Spaghetti &amp; ensembles</span><span class="pd">The member tracks under the hood &#8212; GEFS, ECMWF, and the multi-model consensus.</span></div>
+        <div class="prod"><span class="pn">Marine Key Messages</span><span class="pd">The hazards framed the way NHC wants them read &#8212; impacts first, centre-line last.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -1440,26 +1753,38 @@
     {n:"09", id:"severe", title:"Severe Weather &amp; Storm Systems", obj:"Cyclones, thunderstorms, and how the earlier blocks combine into big weather.", tags:["Ingredients","Storm mode","Cyclones"], ready:true}
   ];
 
-  var grid = document.getElementById("mapGrid");
-  MODULES.forEach(function(m){
-    var el = document.createElement(m.ready ? "button" : "div");
-    el.className = "mod " + (m.ready ? "ready" : "soon");
-    if(m.ready){ el.setAttribute("data-goto", m.id); }
-    var tags = m.tags.map(function(t){return '<span class="tag">'+t+'</span>';}).join("");
-    el.innerHTML =
-      '<span class="num">MODULE '+m.n+(m.flag?' \u00b7 FLAGSHIP':'')+'</span>'+
-      '<h3>'+m.title+'</h3>'+
-      '<p class="obj">'+m.obj+'</p>'+
-      '<div class="tags">'+tags+'</div>'+
-      '<div class="foot">'+
-        (m.ready ? '<span class="enter">Enter lesson \u2192</span><span class="pill ready">Ready</span>'
-                 : '<span class="mono" style="font-size:11px;color:var(--ink-faint);letter-spacing:0.08em">IN THE SYLLABUS</span><span class="pill soon">Next up</span>')+
-      '</div>';
-    grid.appendChild(el);
-  });
+  var TROPICAL = [
+    {n:"T1", id:"tengine", title:"The Heat Engine", obj:"A hurricane is a machine that runs on warm ocean and a cold tropopause. Meet the anatomy and the thermodynamics.", tags:["Warm core","Eyewall","Potential intensity"], ready:true},
+    {n:"T2", id:"tgenesis", title:"Genesis: Born of Ingredients", obj:"Why most tropical waves die and a few become hurricanes \u2014 the five-ingredient recipe forecasters check every morning.", tags:["SST","Shear","Coriolis"], ready:true},
+    {n:"T3", id:"tshear", title:"Shear, Intensity & RI", obj:"The tug-of-war between fuel and wind shear that decides whether a storm crawls or explodes.", tags:["Rapid intensification","Vortex tilt"], ready:true},
+    {n:"T4", id:"tcone", title:"Reading the Cone", obj:"What the forecast cone really is, what it is not, and the mistakes that get people hurt.", tags:["Track error","Ensembles"], ready:true},
+    {n:"T5", id:null, title:"Water Is the Killer", obj:"Storm surge, rainfall flooding, and why the category number undersells the danger.", tags:["Surge","Inland flooding"], ready:false},
+    {n:"T6", id:null, title:"Recon: Inside the Storm", obj:"Hurricane Hunters, dropsondes, and how to read the data they bring back.", tags:["HDOB","Dropsondes"], ready:false}
+  ];
+
+  function renderCards(list, gridEl, kindLabel){
+    list.forEach(function(m){
+      var el = document.createElement(m.ready ? "button" : "div");
+      el.className = "mod " + (m.ready ? "ready" : "soon");
+      if(m.ready){ el.setAttribute("data-goto", m.id); }
+      var tags = m.tags.map(function(t){return '<span class="tag">'+t+'</span>';}).join("");
+      el.innerHTML =
+        '<span class="num">'+kindLabel+' '+m.n+(m.flag?' \u00b7 FLAGSHIP':'')+'</span>'+
+        '<h3>'+m.title+'</h3>'+
+        '<p class="obj">'+m.obj+'</p>'+
+        '<div class="tags">'+tags+'</div>'+
+        '<div class="foot">'+
+          (m.ready ? '<span class="enter">Enter lesson \u2192</span><span class="pill ready">Ready</span>'
+                   : '<span class="mono" style="font-size:11px;color:var(--ink-faint);letter-spacing:0.08em">IN THE SYLLABUS</span><span class="pill soon">Next up</span>')+
+        '</div>';
+      gridEl.appendChild(el);
+    });
+  }
+  renderCards(MODULES, document.getElementById("mapGrid"), "MODULE");
+  renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -3184,6 +3509,397 @@
     return function(){ if(!bound){bind(); bound=true;} var det=document.getElementById("probcalc"); if(det&&det.open) draw(); };
   })();
 
+  /* =====================================================================
+     TROPICAL T1 -- THE HEAT ENGINE
+     ===================================================================== */
+  var Eng = (function(){
+    var cv = document.getElementById("cv-eng");
+    var st = {sst:29, out:-70};
+    function pi(){
+      var TsK=st.sst+273.15, ToK=st.out+273.15;
+      var eff=(TsK-ToK)/ToK;
+      var q=Math.exp(0.07*(st.sst-26.5));
+      var gate=Math.pow(clamp((st.sst-25.5)/1.5,0,1),0.7);
+      return 150*Math.sqrt(Math.max(0,eff*q))*gate;
+    }
+    function catName(V){
+      if(V<25) return "no storm"; if(V<34) return "depression"; if(V<64) return "tropical storm";
+      if(V<83) return "category 1"; if(V<96) return "category 2"; if(V<113) return "category 3";
+      if(V<137) return "category 4"; return "CATEGORY 5";
+    }
+    function puff(ctx,x,y,r,a){ ctx.fillStyle="rgba(219,233,246,"+a+")"; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); }
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var seaY=H-30, topY=26, cx=W/2;
+      var V=pi(), k=clamp(V/150,0,1);
+      // sky + sea (sea color warms with SST)
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,seaY);
+      var warm=clamp((st.sst-24)/8,0,1);
+      ctx.fillStyle="rgba("+Math.round(20+120*warm)+","+Math.round(80+30*(1-warm))+","+Math.round(160-60*warm)+",0.55)";
+      ctx.fillRect(0,seaY,W,H-seaY);
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.fillStyle="rgba(228,238,248,0.75)"; ctx.textAlign="left";
+      ctx.fillText("SEA "+st.sst.toFixed(1)+"\u00b0C", 8, seaY+15);
+      ctx.fillText("OUTFLOW "+st.out+"\u00b0C", 8, topY-9);
+      // tropopause line
+      ctx.strokeStyle="rgba(228,238,248,0.25)"; ctx.setLineDash([4,4]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(0,topY); ctx.lineTo(W,topY); ctx.stroke(); ctx.setLineDash([]);
+      if(V<25){
+        for(var c=0;c<5;c++) puff(ctx, W*(0.2+c*0.15), seaY-24-(c%2)*10, 11, 0.15);
+        ctx.fillStyle="rgba(150,190,225,0.6)"; ctx.textAlign="center";
+        ctx.fillText("engine off \u2014 scattered showers at best", cx, H*0.4);
+      } else {
+        var eyeW = V<50 ? 0 : lerp(46,13,k);
+        var wallTop = lerp(seaY-50, topY+8, k);
+        // rainbands
+        for(var b=1;b<=2;b++){ var bx=eyeW+34*b+18;
+          for(var pB=0;pB<4;pB++){ var yB=seaY-14-pB*lerp(16,26,k);
+            puff(ctx,cx-bx-pB*4,yB,10+k*3,0.10); puff(ctx,cx+bx+pB*4,yB,10+k*3,0.10); } }
+        // eyewall towers
+        var n=Math.max(4,Math.round((seaY-wallTop)/22));
+        for(var i=0;i<n;i++){ var y=seaY-12-i*(seaY-12-wallTop)/(n-1);
+          var r=13+k*4-i*0.35;
+          if(eyeW>0){ puff(ctx,cx-eyeW-(i%2?4:-2),y,r,0.20); puff(ctx,cx+eyeW+(i%2?4:-2),y,r,0.20); }
+          else { puff(ctx,cx+(i%2?8:-8),y,r+3,0.18); } }
+        // anvil / outflow
+        ctx.fillStyle="rgba(219,233,246,0.15)";
+        ctx.beginPath(); ctx.ellipse(cx, wallTop-4, lerp(70,W*0.42,k), 9, 0, 0, Math.PI*2); ctx.fill();
+        ctx.strokeStyle="#00bfff"; ctx.lineWidth=1.8;
+        [[-1,0],[1,0]].forEach(function(s){
+          var x0=cx+s[0]*lerp(70,W*0.34,k);
+          ctx.beginPath(); ctx.moveTo(cx+s[0]*30, wallTop-4); ctx.lineTo(x0, wallTop-4); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(x0,wallTop-4); ctx.lineTo(x0-s[0]*7,wallTop-8); ctx.moveTo(x0,wallTop-4); ctx.lineTo(x0-s[0]*7,wallTop);
+          ctx.stroke();
+        });
+        // inflow arrows
+        ctx.strokeStyle="#39d98a"; ctx.lineWidth=2;
+        [[-1],[1]].forEach(function(s){
+          var xa=cx+s[0]*(W*0.36), xb=cx+s[0]*(eyeW+26);
+          ctx.beginPath(); ctx.moveTo(xa,seaY-7); ctx.lineTo(xb,seaY-7); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(xb,seaY-7); ctx.lineTo(xb+s[0]*8,seaY-11); ctx.moveTo(xb,seaY-7); ctx.lineTo(xb+s[0]*8,seaY-3); ctx.stroke();
+        });
+        // eye: warm core + sinking arrow
+        if(eyeW>0){
+          var gcx=ctx.createLinearGradient(0,wallTop,0,seaY);
+          gcx.addColorStop(0,"rgba(255,106,69,0.28)"); gcx.addColorStop(1,"rgba(255,106,69,0.04)");
+          ctx.fillStyle=gcx; ctx.fillRect(cx-eyeW+6, wallTop, (eyeW-6)*2, seaY-wallTop-2);
+          ctx.strokeStyle="rgba(255,106,69,0.85)"; ctx.lineWidth=1.6;
+          ctx.beginPath(); ctx.moveTo(cx,wallTop+16); ctx.lineTo(cx,wallTop+40); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(cx,wallTop+40); ctx.lineTo(cx-4,wallTop+33); ctx.moveTo(cx,wallTop+40); ctx.lineTo(cx+4,wallTop+33); ctx.stroke();
+          ctx.fillStyle="rgba(255,106,69,0.8)"; ctx.textAlign="center"; ctx.font="9px ui-monospace, monospace";
+          ctx.fillText("WARM CORE", cx, wallTop+52);
+        }
+      }
+      var P = V<25 ? 1010 : 1010-Math.pow(V*0.5144/6.3,2);
+      document.getElementById("eg-pi").textContent = Math.round(V)+" kt";
+      document.getElementById("eg-p").textContent = Math.round(P)+" hPa";
+      var v=document.getElementById("eg-verdict"), cn=catName(V);
+      var msg;
+      if(V<25) msg="Below ~26\u00b0C the intake can't load enough fuel \u2014 the engine won't idle, let alone run. This is why hurricane season follows the warm water.";
+      else if(V<64) msg="The engine turns over but can't rev: a "+cn+" ceiling. Marginal water makes marginal storms.";
+      else if(V<113) msg="A solid "+cn+" ceiling \u2014 a real hurricane's worth of thermodynamic headroom. Whether a storm cashes it in depends on the next two lessons.";
+      else msg="A "+cn+" ceiling. Hot intake, frigid exhaust \u2014 maximum Carnot efficiency. Any storm that stays aligned over this water can become a monster.";
+      v.innerHTML="<b>Potential intensity: "+Math.round(V)+" kt ("+cn+")</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("eg-sst").addEventListener("input", function(){ st.sst=+this.value; document.getElementById("eg-sst-v").textContent=st.sst.toFixed(1)+"\u00b0C"; draw(); });
+      document.getElementById("eg-out").addEventListener("input", function(){ st.out=+this.value; document.getElementById("eg-out-v").textContent="\u2212"+Math.abs(st.out)+"\u00b0C"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     TROPICAL T2 -- THE GENESIS KITCHEN
+     ===================================================================== */
+  var Gen = (function(){
+    var cv = document.getElementById("cv-gen");
+    var st = {sst:28.5, shr:10, rh:65, lat:15};
+    function rnd(i,s){ var x=Math.sin(i*127.1+s*311.7)*43758.5453; return x-Math.floor(x); }
+    function scores(){
+      return {
+        fuel: clamp((st.sst-26)/3,0,1),
+        calm: clamp((25-st.shr)/20,0,1),
+        moist: clamp((st.rh-40)/35,0,1),
+        spin: st.lat<3 ? 0 : clamp((st.lat-3)/7,0,1)*(st.lat>25 ? clamp((32-st.lat)/7,0,1) : 1)
+      };
+    }
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(6,14,24,0.75)"; ctx.fillRect(0,0,W,H);
+      var s=scores();
+      var O=Math.pow(s.fuel*s.calm*s.moist*s.spin, 0.5);
+      var cx=W*0.5, cy=H*0.52;
+      var shrOff=(1-s.calm)*W*0.16;                    // convection displaced downshear
+      // dry-air tint
+      if(s.moist<0.45){ ctx.fillStyle="rgba(180,140,80,"+(0.10*(1-s.moist))+")"; ctx.fillRect(W*0.55,0,W*0.45,H); }
+      if(st.lat<3){
+        // no Coriolis: a shapeless east-west blob
+        for(var i=0;i<16;i++){ var x=W*0.16+ (i/15)*W*0.68 + (rnd(i,1)-0.5)*24;
+          var y=cy+(rnd(i,2)-0.5)*H*0.16;
+          ctx.fillStyle="rgba(219,233,246,"+(0.10+0.08*s.moist)+")";
+          ctx.beginPath(); ctx.arc(x,y,10+rnd(i,3)*8,0,Math.PI*2); ctx.fill(); }
+        ctx.strokeStyle="rgba(150,190,225,0.35)"; ctx.setLineDash([5,5]);
+        ctx.beginPath(); ctx.moveTo(0,H*0.9); ctx.lineTo(W,H*0.9); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(150,190,225,0.6)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+        ctx.fillText("EQUATOR \u2014 no spin available", W/2, H*0.95);
+      } else {
+        var ccx=cx+shrOff, arms=2;
+        // cloud field: spiral arms tighten with organization
+        var nP=Math.round(14+26*s.moist);
+        for(var i2=0;i2<nP;i2++){
+          var a0=rnd(i2,4)*6.283, rr=(0.12+rnd(i2,5)*0.9)*Math.min(W,H)*0.34;
+          var curl=O*2.6;                               // how far along the spiral it's wound
+          var ang=a0+curl*(1-rr/(Math.min(W,H)*0.36));
+          var scatter=(1-O)*0.5;
+          var x2=ccx+Math.cos(ang)*rr*(1+ (rnd(i2,6)-0.5)*scatter);
+          var y2=cy+Math.sin(ang)*rr*0.82*(1+(rnd(i2,7)-0.5)*scatter);
+          var rp=7+rnd(i2,8)*9+O*4;
+          ctx.fillStyle="rgba(219,233,246,"+(0.08+0.13*s.moist)+")";
+          ctx.beginPath(); ctx.arc(x2,y2,rp,0,Math.PI*2); ctx.fill();
+        }
+        // core + swirl once organizing
+        if(O>0.25){
+          for(var c2=0;c2<5;c2++){ ctx.fillStyle="rgba(219,233,246,"+(0.10+O*0.12)+")";
+            ctx.beginPath(); ctx.arc(ccx+(rnd(c2,9)-0.5)*20, cy+(rnd(c2,10)-0.5)*16, 13+O*6, 0, Math.PI*2); ctx.fill(); }
+          ctx.strokeStyle="rgba(0,191,255,"+(0.35+O*0.5)+")"; ctx.lineWidth=1.8;
+          for(var a2=0;a2<arms;a2++){ ctx.beginPath();
+            for(var tt=0;tt<1;tt+=0.05){ var an2=a2*Math.PI+tt*3.6*O+0.4, r2=6+tt*Math.min(W,H)*0.30;
+              var xs=ccx+Math.cos(an2)*r2, ys=cy+Math.sin(an2)*r2*0.82;
+              if(tt===0) ctx.moveTo(xs,ys); else ctx.lineTo(xs,ys); }
+            ctx.stroke(); }
+        }
+        // exposed low-level swirl when sheared
+        if(s.calm<0.45 && O<0.6){
+          ctx.strokeStyle="rgba(0,191,255,0.7)"; ctx.lineWidth=1.6;
+          ctx.beginPath(); ctx.arc(cx-shrOff*0.5, cy, 12, 0.5, 5.6); ctx.stroke();
+          ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2;
+          ctx.beginPath(); ctx.moveTo(cx-W*0.3,H*0.16); ctx.lineTo(cx+W*0.3,H*0.16); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(cx+W*0.3,H*0.16); ctx.lineTo(cx+W*0.3-8,H*0.16-4); ctx.moveTo(cx+W*0.3,H*0.16); ctx.lineTo(cx+W*0.3-8,H*0.16+4); ctx.stroke();
+          ctx.fillStyle="rgba(255,106,69,0.8)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+          ctx.fillText("shear blowing the convection off the swirl", cx, H*0.16+6);
+        }
+      }
+      // ingredient bars
+      var keys=[["fuel","WATER"],["calm","CALM"],["moist","MOIST"],["spin","SPIN"]];
+      ctx.font="8px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+      for(var kI=0;kI<4;kI++){ var val=s[keys[kI][0]];
+        var bx=10, by=12+kI*15;
+        ctx.fillStyle="rgba(150,190,225,0.5)"; ctx.fillText(keys[kI][1], bx, by);
+        ctx.fillStyle="rgba(255,255,255,0.08)"; ctx.fillRect(bx+38,by-3,54,6);
+        ctx.fillStyle = val>0.6 ? "#39d98a" : val>0.3 ? "#ffb020" : "#ff6a45";
+        ctx.fillRect(bx+38,by-3,54*val,6);
+      }
+      // readouts
+      var pct=Math.round(O*90);
+      var odds = pct<15 ? "LOW ("+pct+"%)" : pct<50 ? "MEDIUM ("+pct+"%)" : "HIGH ("+pct+"%)";
+      document.getElementById("gn-odds").textContent=odds;
+      var lim="none \u2014 all systems go", worst=1, wk=null;
+      var names={fuel:"water too cool", calm:"shear tearing it apart", moist:"dry air choking it", spin:"no spin \u2014 too near the equator"};
+      for(var k2 in s){ if(s[k2]<worst){ worst=s[k2]; wk=k2; } }
+      if(worst<0.65) lim=names[wk];
+      document.getElementById("gn-limit").textContent=lim;
+      var v=document.getElementById("gn-verdict");
+      if(pct<15) v.innerHTML="<b>Not today</b>The cluster fires convection and watches it die. "+(lim.charAt(0).toUpperCase()+lim.slice(1))+" \u2014 and one missing ingredient is a veto, not a discount.";
+      else if(pct<50) v.innerHTML="<b>Worth watching</b>Some banding, a hint of a centre. This is invest territory \u2014 the outlook map would shade this yellow or orange and wait for the weak ingredient to improve.";
+      else v.innerHTML="<b>Genesis likely</b>Curved bands wrapping a persistent core over hot water in calm, moist air \u2014 expect advisories. Every dial you set is on the forecaster's morning checklist.";
+    }
+    var bound=false;
+    function bind(){
+      [["gn-sst","sst",function(v){return v.toFixed(1)+"\u00b0C";}],
+       ["gn-shr","shr",function(v){return v+" kt";}],
+       ["gn-rh","rh",function(v){return v+"% RH";}],
+       ["gn-lat","lat",function(v){return v+"\u00b0N";}]].forEach(function(cfg){
+        document.getElementById(cfg[0]).addEventListener("input", function(){
+          st[cfg[1]]=+this.value;
+          document.getElementById(cfg[0]+"-v").textContent=cfg[2](+this.value);
+          draw();
+        });
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     TROPICAL T3 -- THE INTENSITY KNIFE-FIGHT
+     ===================================================================== */
+  var Shr = (function(){
+    var cv = document.getElementById("cv-shr");
+    var st = {sst:29, shr:8};
+    function simulate(){
+      var PI=lerp(90,160,(st.sst-26)/5);
+      var V=35, tr=[V];
+      for(var h=1;h<=72;h++){
+        var dV=0.055*V*(1-V/PI) - 0.0016*V*Math.max(0,st.shr-6);
+        V=Math.max(15, V+dV); tr.push(V);
+      }
+      var best=0, bi=0;
+      for(var t=0;t+24<=72;t++){ var d=tr[t+24]-tr[t]; if(d>best){best=d; bi=t;} }
+      return {tr:tr, peak:Math.max.apply(null,tr), best:best, bi:bi, PI:PI};
+    }
+    function catName(V){
+      if(V<34) return "TD"; if(V<64) return "TS"; if(V<83) return "Cat 1"; if(V<96) return "Cat 2";
+      if(V<113) return "Cat 3"; if(V<137) return "Cat 4"; return "Cat 5";
+    }
+    function draw(){
+      var f=fit(cv,0.66), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var ml=38, mt=12, mb=26, pw=W*0.66, ph=H-mt-mb;
+      function X(h){ return ml+h/72*pw; }
+      function Y(v){ return mt+(1-(v-15)/(165-15))*ph; }
+      var r=simulate();
+      // category bands
+      var cats=[[34,"TS"],[64,"1"],[83,"2"],[96,"3"],[113,"4"],[137,"5"]];
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle";
+      for(var c=0;c<cats.length;c++){
+        ctx.strokeStyle="rgba(150,190,225,0.12)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(ml,Y(cats[c][0])); ctx.lineTo(ml+pw,Y(cats[c][0])); ctx.stroke();
+        ctx.fillStyle="rgba(150,190,225,0.45)"; ctx.textAlign="left";
+        ctx.fillText(cats[c][1], ml+pw+4, Y(cats[c][0]));
+      }
+      ctx.fillStyle="#00bfff"; ctx.textAlign="center";
+      for(var h2=0;h2<=72;h2+=24){ ctx.fillText(h2+"h", X(h2), mt+ph+12); }
+      ctx.textAlign="right";
+      for(var vv=40;vv<=160;vv+=40){ ctx.fillText(vv+"kt", ml-4, Y(vv)); }
+      // PI ceiling
+      ctx.strokeStyle="rgba(255,176,32,0.5)"; ctx.setLineDash([5,4]);
+      ctx.beginPath(); ctx.moveTo(ml,Y(r.PI)); ctx.lineTo(ml+pw,Y(r.PI)); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(255,176,32,0.7)"; ctx.textAlign="left"; ctx.fillText("PI ceiling", ml+3, Y(r.PI)-8);
+      // RI window highlight
+      if(r.best>=30){
+        ctx.fillStyle="rgba(255,106,69,0.12)";
+        ctx.fillRect(X(r.bi), mt, X(r.bi+24)-X(r.bi), ph);
+        ctx.fillStyle="#ff6a45"; ctx.font="700 10px ui-monospace, monospace"; ctx.textAlign="center";
+        ctx.fillText("RI", X(r.bi+12), mt+9);
+      }
+      // trace
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.4; ctx.beginPath();
+      for(var t=0;t<=72;t++){ var x=X(t), y=Y(r.tr[t]); if(t===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      /* vortex stack, right side */
+      var sx=W*0.84, sy=H*0.62;
+      var tilt=clamp((st.shr-4)/30,0,1)*34;
+      var lv=[["low",0],["mid",1],["high",2]];
+      for(var L=0;L<3;L++){
+        var yL=sy-L*34, xL=sx+tilt*L*0.5*(L>0?1:0)+tilt*L*0.5;
+        ctx.strokeStyle = L===0 ? "#00bfff" : "rgba(0,191,255,"+(0.75-L*0.22)+")";
+        ctx.lineWidth=2;
+        ctx.beginPath(); ctx.ellipse(xL, yL, 22, 9, 0, 0, Math.PI*2); ctx.stroke();
+      }
+      ctx.strokeStyle="rgba(150,190,225,0.4)"; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(sx+tilt*2, sy-68); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(150,190,225,0.6)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText(tilt<6 ? "stacked" : tilt<20 ? "tilting" : "torn apart", sx+tilt, sy+16);
+      // readouts
+      document.getElementById("sh-peak").textContent=Math.round(r.peak)+" kt \u00b7 "+catName(r.peak);
+      var riEl=document.getElementById("sh-ri");
+      riEl.textContent=(r.best>=0?"+":"")+Math.round(r.best)+" kt/24h"+(r.best>=30?" \u00b7 RI!":"");
+      riEl.style.color = r.best>=30 ? "#ff6a45" : "";
+      var v=document.getElementById("sh-verdict");
+      if(r.best>=30 && r.peak>=113) v.innerHTML="<b>Runaway engine</b>Hot water, no brakes: the feedback loop hits RI ("+Math.round(r.best)+" kt in a day) and the storm runs nearly to its thermodynamic ceiling. This is the forecast nightmare when it happens off a coastline.";
+      else if(r.best>=30) v.innerHTML="<b>Rapid intensification</b>The storm clears the RI bar (+30 kt/24h). Not a monster yet \u2014 but a day like this right before landfall is how a Cat 1 evacuation becomes a Cat 3 arrival.";
+      else if(r.peak<45) v.innerHTML="<b>Strangled in the crib</b>The shear tilts the stack apart faster than the ocean can rebuild it. The vortex opens up, dry air floods in, and 72 hours later there's nothing left to name.";
+      else v.innerHTML="<b>A grinding stalemate</b>Fuel and shear roughly balance: the storm survives but plateaus around "+Math.round(r.peak)+" kt, wobbling and reorganizing. Most storms live here \u2014 the drama is at the extremes.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sh-sst").addEventListener("input", function(){ st.sst=+this.value; document.getElementById("sh-sst-v").textContent=st.sst.toFixed(1)+"\u00b0C"; draw(); });
+      document.getElementById("sh-shr").addEventListener("input", function(){ st.shr=+this.value; document.getElementById("sh-shr-v").textContent=st.shr+" kt"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     TROPICAL T4 -- THE CONE BUILDER
+     ===================================================================== */
+  var ConeLab = (function(){
+    var cv = document.getElementById("cv-cone");
+    var st = {lead:72, members:false};
+    var RADII=[0,25,35,45,55,65,75,90,105,122,140];   // nmi at 0,12,...120h
+    var MEM=null, NM=15;
+    function seedMembers(){
+      MEM=[];
+      for(var i=0;i<NM;i++) MEM.push([Math.random()*2-1, Math.random()*2-1, Math.random()*2-1]);
+    }
+    function base(t,W,H,j){   // cubic bezier recurve; j = member jitter [a,b,c] or null
+      var p0=[0.12*W,0.86*H], c1=[0.50*W,0.76*H], c2=[0.56*W,0.30*H], p3=[0.88*W,0.10*H];
+      if(j){ c2[0]+=j[0]*0.13*W; c2[1]+=j[1]*0.10*H; p3[0]+=j[0]*0.16*W; p3[1]+=j[2]*0.12*H; }
+      var u=1-t;
+      return [u*u*u*p0[0]+3*u*u*t*c1[0]+3*u*t*t*c2[0]+t*t*t*p3[0],
+              u*u*u*p0[1]+3*u*u*t*c1[1]+3*u*t*t*c2[1]+t*t*t*p3[1]];
+    }
+    function draw(){
+      var f=fit(cv,0.72), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.4)"; ctx.fillRect(0,0,W,H);
+      // graticule
+      ctx.strokeStyle="rgba(150,190,225,0.07)"; ctx.lineWidth=1;
+      for(var gx=0;gx<W;gx+=W/8){ ctx.beginPath(); ctx.moveTo(gx,0); ctx.lineTo(gx,H); ctx.stroke(); }
+      for(var gy=0;gy<H;gy+=H/6){ ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke(); }
+      var scale=W*0.00115;                            // px per nmi
+      var steps=st.lead/12;
+      // ensemble members under everything
+      if(st.members){
+        ctx.lineWidth=1;
+        for(var m=0;m<NM;m++){
+          ctx.strokeStyle="rgba(0,191,255,0.30)"; ctx.beginPath();
+          for(var t2=0;t2<=st.lead/120;t2+=0.02){ var q=base(t2,W,H,MEM[m]);
+            if(t2===0) ctx.moveTo(q[0],q[1]); else ctx.lineTo(q[0],q[1]); }
+          ctx.stroke();
+        }
+      }
+      // cone: union of error circles as ONE path (uniform fill)
+      ctx.fillStyle="rgba(228,238,248,0.13)";
+      ctx.beginPath();
+      for(var s2=1;s2<=steps;s2++){ var p=base(s2*12/120,W,H,null);
+        ctx.moveTo(p[0]+RADII[s2]*scale, p[1]);
+        ctx.arc(p[0],p[1],RADII[s2]*scale,0,Math.PI*2); }
+      ctx.fill();
+      // faint construction circles
+      ctx.strokeStyle="rgba(228,238,248,0.18)"; ctx.lineWidth=1;
+      for(var s3=1;s3<=steps;s3++){ var p3b=base(s3*12/120,W,H,null);
+        ctx.beginPath(); ctx.arc(p3b[0],p3b[1],RADII[s3]*scale,0,Math.PI*2); ctx.stroke(); }
+      // official track + fix dots
+      ctx.strokeStyle="rgba(228,238,248,0.85)"; ctx.lineWidth=1.8; ctx.beginPath();
+      for(var t3=0;t3<=st.lead/120;t3+=0.01){ var q2=base(t3,W,H,null);
+        if(t3===0) ctx.moveTo(q2[0],q2[1]); else ctx.lineTo(q2[0],q2[1]); }
+      ctx.stroke();
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="bottom"; ctx.textAlign="center";
+      for(var s4=1;s4<=steps;s4++){ var p4=base(s4*12/120,W,H,null);
+        ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(p4[0],p4[1],2.4,0,Math.PI*2); ctx.fill();
+        if(s4%2===0){ ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.fillText(s4*12+"h", p4[0], p4[1]-6); } }
+      // current storm: symbol + true wind field circle for contrast
+      var p0=base(0,W,H,null);
+      ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2;
+      ctx.setLineDash([4,3]); ctx.beginPath(); ctx.arc(p0[0],p0[1],30,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(p0[0],p0[1],7,0,Math.PI*2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(p0[0],p0[1],7,-0.6,1.2); ctx.moveTo(p0[0]+10,p0[1]-8); ctx.arc(p0[0],p0[1],13,-1.2,-0.2); ctx.stroke();
+      ctx.fillStyle="rgba(255,106,69,0.85)"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillText("actual storm (winds)", p0[0]+34, p0[1]-4);
+      // readout
+      var rad=RADII[steps];
+      document.getElementById("cn-rad").textContent=rad+" nmi \u00b7 "+Math.round(rad*1.852)+" km";
+      var v=document.getElementById("cn-verdict");
+      if(st.lead<=24) v.innerHTML="<b>Short lead, tight cone</b>At "+st.lead+" h the historical error circle is only "+rad+" nmi \u2014 short-range track forecasts are genuinely excellent. This part you can lean on.";
+      else if(st.lead<72) v.innerHTML="<b>The circles inflate</b>Every 12 hours of lead time buys more historical error. The cone isn't drawn around the storm \u2014 it's drawn around the forecast's own track record.";
+      else v.innerHTML="<b>Day-"+Math.round(st.lead/24)+" honesty</b>"+rad+" nautical miles of historical error \u2014 wider than most states. Anyone talking about an exact landfall point at this range is reading the skinny line, not the science."+(st.members?" The members underneath show you why.":"");
+    }
+    var bound=false;
+    function bind(){
+      seedMembers();
+      document.getElementById("cn-lead").addEventListener("input", function(){ st.lead=+this.value; document.getElementById("cn-lead-v").textContent=st.lead+" h"; draw(); });
+      document.getElementById("cn-show").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.members = b.getAttribute("data-s")==="members";
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -3194,7 +3910,11 @@
     stability: function(){ Parcel(); CapeIntegral(); },
     clouds:    function(){ Ptype(); },
     fronts:    function(){ Front(); },
-    severe:    function(){ Mode(); Cyc(); Ensemble(); }
+    severe:    function(){ Mode(); Cyc(); Ensemble(); },
+    tengine:   function(){ Eng(); },
+    tgenesis:  function(){ Gen(); },
+    tshear:    function(){ Shr(); },
+    tcone:     function(){ ConeLab(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
