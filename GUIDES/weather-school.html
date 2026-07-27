@@ -456,7 +456,7 @@
     </div>
 
     <details class="mathbox" id="capecalc">
-      <summary><span class="tagopt">Optional math</span> Going deeper: the calculus of CAPE <span class="chev">&#9656;</span></summary>
+      <summary><span class="tagopt">Math track &#183; Part 4</span> Going deeper: the calculus of CAPE <span class="chev">&#9656;</span></summary>
       <div class="mathbox-body">
         <p>Here's a secret: you've been doing calculus this whole lesson without touching a single equation. Two ideas, and you already own both of them.</p>
         <p><b>A derivative is just a slope.</b> How fast the temperature line falls with height &#8212; how steeply it leans &#8212; is a derivative, written <span class="mono" style="color:var(--accent-2)">dT/dz</span>. You read one every time you eyeball a lapse rate. That's it. No limits, no rules to memorize.</p>
@@ -493,7 +493,7 @@
         </div>
 
         <p><b>That's the whole trick.</b> You never solved the equation &#8212; you read an area, and the machine added up the slivers. Drag the slice count down and the rectangles turn crude and wrong; drag it up and they melt into the exact curve. That idea &#8212; <b>infinitely many, infinitely thin slices</b> &#8212; is all an integral really is.</p>
-        <p class="mono" style="font-size:12px;color:var(--ink-faint);letter-spacing:0.02em">A taste of an optional <b style="color:var(--accent-2)">Math Behind the Weather</b> track &#8212; calculus and statistics taught as intuition, with any equation-solving shown on screen, never assigned.</p>
+        <p class="mono" style="font-size:12px;color:var(--ink-faint);letter-spacing:0.02em"><b style="color:var(--accent-2)">Math Behind the Weather</b> runs through the whole course &#8212; Part 1 (the derivative) in Module 01, Part 2 (the material derivative) in Module 02, Part 3 (the gradient) in Module 04, this integral here, and Part 5 (probability &amp; ensembles) in Module 09. Intuition first; any equation-solving is shown on screen, never assigned.</p>
       </div>
     </details>
 
@@ -824,6 +824,48 @@
       <p>The coldest moment of the day is almost always <b>just after sunrise</b>, not midnight. The ground radiates heat away all night long and keeps losing it until the sun finally clears the horizon and tips the balance back. That's why <b>frost forms at dawn</b> even when midnight felt milder.</p>
     </div>
 
+    <details class="mathbox" id="advcalc">
+      <summary><span class="tagopt">Math track &#183; Part 2</span> The material derivative: whose temperature is changing? <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p>Here's a puzzle hiding inside advection. Your thermometer says the temperature is rising &#8212; but is the air actually being <em>heated</em>, or is <b>warmer air simply drifting over your house</b>? Those are different physical events that look identical on one thermometer. Meteorology's fix is to keep two sets of books:</p>
+        <div class="eqn">change you see&nbsp; = &nbsp;&minus; wind &#215; upstream slope&nbsp; + &nbsp;real heating<span class="note">&part;T/&part;t = &minus;u &#183; &part;T/&part;x + Q &#8212; the "material derivative" idea: follow the parcel to find Q</span></div>
+        <p>The instrument below runs both books at once. A warm bubble drifts with the wind. The <b>station</b> (fixed, like your porch thermometer) watches warm air arrive and leave &#8212; its trace swings even though no parcel anywhere changed temperature. The <b>balloon</b> rides <em>with</em> the air, so its trace only moves when there's genuine heating. Flip the sun on and watch the difference.</p>
+
+        <div class="lab" style="margin:0">
+          <div class="lab-head">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="t">The Moving Thermometer</span>
+            <span class="s">Instrument 02&#183;C</span>
+          </div>
+          <div class="lab-body" style="grid-template-columns:1fr">
+            <div class="lab-canvas-wrap" style="border-right:0;border-bottom:1px solid var(--line)">
+              <canvas class="lab-canvas" id="cv-mvt" aria-label="A warm air bubble drifting past a fixed station while a balloon rides with the flow; strip charts compare the station's swinging temperature trace with the balloon's steady one."></canvas>
+            </div>
+            <div class="lab-side">
+              <div class="ctl">
+                <label>Wind speed <span class="v" id="mv-u-v">15 kt</span></label>
+                <input type="range" id="mv-u" min="0" max="40" step="1" value="15">
+              </div>
+              <div class="ctl">
+                <label>Genuine heating</label>
+                <div class="seg" id="mv-heat">
+                  <button data-h="off" aria-pressed="true">Sun off</button>
+                  <button data-h="on" aria-pressed="false">Sun on</button>
+                </div>
+              </div>
+              <div class="readouts">
+                <div class="ro"><span class="k">Station trend</span><span class="val" id="mv-st">&#8212;</span></div>
+                <div class="ro"><span class="k">Balloon trend</span><span class="val" id="mv-pc">&#8212;</span></div>
+              </div>
+              <div class="verdict" id="mv-verdict"><b>Two thermometers, one truth</b>With the sun off, only the station's trace moves &#8212; that's pure advection. Turn the sun on and both climb together.</div>
+            </div>
+          </div>
+        </div>
+
+        <p><b>Why this matters:</b> forecast models live and die on this split. A model must know whether tomorrow's warm-up is air <em>arriving</em> (advection &#8212; Module 05's winds do the work) or air <em>being heated</em> (this module's radiation budget). Every temperature chart in FrostByte is those two terms fighting it out, grid point by grid point.</p>
+      </div>
+    </details>
+
     <div class="tiein">
       <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
       <div class="tiein-grid">
@@ -892,6 +934,41 @@
     <div class="prose">
       <p>Notice how fast the pressure falls compared to the temperature's slow zig-zag. By <b>50 km</b> you're above 99.9% of the air &#8212; the stratosphere and everything above it is nearly empty space with interesting chemistry. Weather needs <em>mass</em> to work with, and the mass is all in the bottom rung. That's why every chart in FrostByte lives between the surface and about <code>100 hPa</code>.</p>
     </div>
+
+    <details class="mathbox" id="slopecalc">
+      <summary><span class="tagopt">Math track &#183; Part 1</span> The derivative: a slope you already read <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p>Every time you eyeballed that temperature profile, you were reading a <b>derivative</b>. A derivative is nothing but a <b>slope</b>: how fast one thing changes as another changes. How fast temperature changes as you climb is written <span class="mono" style="color:var(--accent-2)">dT/dz</span> &#8212; and meteorologists have been saying it out loud this whole lesson: it's the <b>lapse rate</b>.</p>
+        <div class="eqn">lapse rate &#915; = &minus; dT/dz<span class="note">"how many degrees do I lose per kilometre of climb" &#8212; the minus sign just makes cooling-with-height a positive number</span></div>
+        <p>Slide the probe below and watch the <b>tangent line</b> &#8212; the local slope &#8212; tilt as you climb. Where the line leans left, temperature falls with height. Where it flips and leans right, you've hit an <b>inversion</b>: warm over cold, the stable lid from this lesson. The layer boundaries you learned aren't drawn by committee &#8212; they're where <em>the derivative changes sign</em>.</p>
+
+        <div class="lab" style="margin:0">
+          <div class="lab-head">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="t">The Slope Machine</span>
+            <span class="s">Instrument 01&#183;B</span>
+          </div>
+          <div class="lab-body" style="grid-template-columns:1fr">
+            <div class="lab-canvas-wrap" style="border-right:0;border-bottom:1px solid var(--line)">
+              <canvas class="lab-canvas" id="cv-slope" aria-label="The standard-atmosphere temperature profile with a movable tangent line showing the local slope, d T d z."></canvas>
+            </div>
+            <div class="lab-side">
+              <div class="ctl">
+                <label>Probe altitude <span class="v" id="sl-z-v">5.0 km</span></label>
+                <input type="range" id="sl-z" min="0" max="50" step="0.25" value="5">
+              </div>
+              <div class="readouts">
+                <div class="ro"><span class="k">Slope &#183; dT/dz</span><span class="val" id="sl-dtdz">&#8212;</span></div>
+                <div class="ro"><span class="k">Lapse rate &#915;</span><span class="val" id="sl-lapse">&#8212;</span></div>
+              </div>
+              <div class="verdict" id="sl-verdict"><b>Read the tilt</b>Drag the probe up through the tropopause and watch the slope flip sign.</div>
+            </div>
+          </div>
+        </div>
+
+        <p><b>That's the entire idea.</b> No limits, no rules to memorize &#8212; a derivative is the tilt of a graph at a point, and you'll read hundreds of them in this course: lapse rates, pressure falls, moisture gradients. When Module 06 compares the parcel's slope against the environment's slope to decide if a storm fires, that's two derivatives having an argument.</p>
+      </div>
+    </details>
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
@@ -996,6 +1073,41 @@
         </div>
       </div>
     </div>
+
+    <details class="mathbox" id="gradcalc">
+      <summary><span class="tagopt">Math track &#183; Part 3</span> The gradient: a slope with a compass <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p>Part 1's derivative was a slope along <em>one</em> direction &#8212; up. But a pressure map is a landscape: at any point it slopes differently depending on which way you face. The <b>gradient</b> solves this with one elegant move: at every point, it's the arrow that points <b>straight uphill</b>, and its length is <b>how steep</b> the climb is. One arrow encodes every direction's slope at once.</p>
+        <div class="eqn">pressure force on the air&nbsp; &#8733; &nbsp;&minus; &nabla;p<span class="note">&nabla;p ("del p") = the uphill arrow; the minus sign flips it downhill &#8212; air gets pushed from high toward low</span></div>
+        <p>Probe the map below. The cyan arrow is <span class="mono" style="color:var(--accent-2)">&nabla;p</span> &#8212; always perpendicular to the isobars, always toward the high. The orange arrow is the <b>push the air actually feels</b>: same line, opposite direction, and longer wherever the isobars crowd. You already read this instrument in the lesson above &#8212; "packing means wind" <em>is</em> the gradient's length, drawn with lines instead of arrows.</p>
+
+        <div class="lab" style="margin:0">
+          <div class="lab-head">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="t">The Gradient Compass</span>
+            <span class="s">Instrument 04&#183;C</span>
+          </div>
+          <div class="lab-body" style="grid-template-columns:1fr">
+            <div class="lab-canvas-wrap" style="border-right:0;border-bottom:1px solid var(--line)">
+              <canvas class="lab-canvas" id="cv-grad" aria-label="An isobar map where the cursor reveals the local gradient arrow pointing toward high pressure and the opposite pressure-force arrow pushing air toward low pressure."></canvas>
+            </div>
+            <div class="lab-side">
+              <div class="readouts">
+                <div class="ro"><span class="k">Steepness &#183; |&nabla;p|</span><span class="val" id="gr-mag">&#8212;</span></div>
+                <div class="ro"><span class="k">Push on the air</span><span class="val" id="gr-desc" style="font-size:13px">&#8212;</span></div>
+              </div>
+              <div class="verdict" id="gr-verdict"><b>Sweep the map</b>Move the cursor between the low and the high &#8212; the arrows grow where the isobars pack, shrink where they relax, and always cross the isobars at right angles.</div>
+              <div class="legend">
+                <span><i style="background:var(--accent)"></i>&nabla;p &#183; uphill</span>
+                <span><i style="background:var(--warm)"></i>&minus;&nabla;p &#183; push on air</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p><b>The payoff comes one module from now:</b> that orange push is the pressure-gradient force, the first of the two forces in Module 05's tug-of-war. When you watch wind run parallel to isobars in the geostrophic lab, you'll know exactly which arrow the Coriolis effect is fighting.</p>
+      </div>
+    </details>
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
@@ -1250,6 +1362,45 @@
         </div>
       </div>
     </div>
+
+    <details class="mathbox" id="probcalc">
+      <summary><span class="tagopt">Math track &#183; Part 5</span> Probability: why forecasts come in percentages <span class="chev">&#9656;</span></summary>
+      <div class="mathbox-body">
+        <p>One forecast is a lie of confidence &#8212; the atmosphere is chaotic, and tiny errors in today's observations grow into big disagreements about next week. So forecasters stopped pretending. They run the <em>same</em> model 20&#8211;50 times with <b>tiny starting nudges</b>, each nudge no bigger than real observation error, and let chaos do its thing. That bundle of forecasts is an <b>ensemble</b>, and it turns uncertainty from a vibe into a number:</p>
+        <div class="eqn">chance of X&nbsp; = &nbsp;members predicting X&nbsp; &#247; &nbsp;all members<span class="note">a "40% chance" is literally a member count &#8212; 8 of 20 runs said yes</span></div>
+        <p>The machine below forecasts temperature out to ten days. Watch the members hug each other early, then fan out &#8212; the <b>spread is the honesty</b>. Set the day cursor and count who's below freezing: that fraction is your chance of ice. Now improve the starting observations and watch confidence stretch further into the week.</p>
+
+        <div class="lab" style="margin:0">
+          <div class="lab-head">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="t">The Ensemble Machine</span>
+            <span class="s">Instrument 09&#183;C</span>
+          </div>
+          <div class="lab-body" style="grid-template-columns:1fr">
+            <div class="lab-canvas-wrap" style="border-right:0;border-bottom:1px solid var(--line)">
+              <canvas class="lab-canvas" id="cv-ens" aria-label="Twenty ensemble forecast traces fanning out over ten days around a bold mean line, with a freezing threshold and a movable day cursor counting how many members fall below it."></canvas>
+            </div>
+            <div class="lab-side">
+              <div class="ctl">
+                <label>Starting uncertainty <span class="v" id="en-u0-v">&#177;1.0&#176;C</span></label>
+                <input type="range" id="en-u0" min="0.2" max="3" step="0.1" value="1">
+              </div>
+              <div class="ctl">
+                <label>Forecast day <span class="v" id="en-day-v">Day 5</span></label>
+                <input type="range" id="en-day" min="1" max="10" step="1" value="5">
+              </div>
+              <div class="readouts">
+                <div class="ro"><span class="k">Chance of freezing</span><span class="val" id="en-pop">&#8212;</span></div>
+                <div class="ro"><span class="k">Spread at that day</span><span class="val" id="en-spread">&#8212;</span></div>
+              </div>
+              <div class="verdict" id="en-verdict"><b>Count the members</b>The percentage isn't hedging &#8212; it's arithmetic on 20 parallel futures.</div>
+            </div>
+          </div>
+        </div>
+
+        <p><b>Now every probabilistic product decodes itself.</b> A GEFS plume chart is this instrument drawn with a real model. "POP 40%" is a member count. SPC's 2% tornado ring is the same arithmetic on rarer futures. And when the spread is huge, the honest forecast isn't a number &#8212; it's <em>"we don't know yet, ask again tomorrow."</em> That's not weakness; that's the math refusing to lie.</p>
+      </div>
+    </details>
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
@@ -2697,17 +2848,353 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
+  /* =====================================================================
+     MATH TRACK 1 -- THE SLOPE MACHINE (Module 01)
+     ===================================================================== */
+  var Slope = (function(){
+    var cv = document.getElementById("cv-slope");
+    var st = {z:5};
+    function stdT(z){
+      if(z<=11) return 15 - 6.5*z;
+      if(z<=20) return -56.5;
+      if(z<=32) return -56.5 + 1.0*(z-20);
+      if(z<=47) return -44.5 + 2.8*(z-32);
+      return -2.5;
+    }
+    function draw(){
+      var f=fit(cv,0.6), ctx=f.ctx, W=f.w, H=f.h;
+      var ml=44, mr=14, mt=14, mb=28, pw=W-ml-mr, ph=H-mt-mb;
+      var Tmin=-70, Tmax=25, ZT=50;
+      function X(t){ return ml+(t-Tmin)/(Tmax-Tmin)*pw; }
+      function Y(z){ return mt+(1-z/ZT)*ph; }
+      ctx.clearRect(0,0,W,H);
+      ctx.lineWidth=1; ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.fillStyle="#00bfff"; ctx.textAlign="center";
+      for(var t=-60;t<=20;t+=20){ ctx.beginPath(); ctx.moveTo(X(t),mt); ctx.lineTo(X(t),mt+ph); ctx.stroke(); ctx.fillText(t+"\u00b0", X(t), mt+ph+13); }
+      ctx.textAlign="right";
+      for(var z=0;z<=50;z+=10){ ctx.beginPath(); ctx.moveTo(ml,Y(z)); ctx.lineTo(ml+pw,Y(z)); ctx.stroke(); ctx.fillText(z+(z===0?" km":""), ml-6, Y(z)); }
+      // tropopause marker
+      ctx.setLineDash([4,4]); ctx.strokeStyle="rgba(228,238,248,0.25)";
+      ctx.beginPath(); ctx.moveTo(ml,Y(11)); ctx.lineTo(ml+pw,Y(11)); ctx.stroke(); ctx.setLineDash([]);
+      // profile
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.2; ctx.beginPath();
+      for(var z2=0; z2<=50; z2+=0.5){ var x=X(stdT(z2)), y=Y(z2); if(z2===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      // tangent at probe
+      var z0=st.z, T0=stdT(z0);
+      var m=(stdT(Math.min(z0+0.4,50))-stdT(Math.max(z0-0.4,0)))/(Math.min(z0+0.4,50)-Math.max(z0-0.4,0));
+      ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.beginPath();
+      var drew=false;
+      for(var dz=-7; dz<=7; dz+=0.5){ var zz=z0+dz; if(zz<0||zz>50) continue;
+        var x2=X(T0+m*dz), y2=Y(zz);
+        if(!drew){ ctx.moveTo(x2,y2); drew=true; } else ctx.lineTo(x2,y2); }
+      ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(X(T0),Y(z0),5,0,Math.PI*2); ctx.fill();
+      // readouts
+      document.getElementById("sl-dtdz").textContent=(m<0?"\u2212":"+")+Math.abs(m).toFixed(1)+"\u00b0C/km";
+      document.getElementById("sl-lapse").textContent=(m<=0?"+":"\u2212")+Math.abs(m).toFixed(1)+"\u00b0C/km";
+      var v=document.getElementById("sl-verdict"), msg;
+      if(m<-4) msg="Steep negative slope: temperature plunging with height. This is the troposphere doing what it does \u2014 the derivative that makes weather possible.";
+      else if(m<-0.2) msg="Gentle negative slope \u2014 still cooling with height, but lazily. Near the tropopause the atmosphere is running out of tilt.";
+      else if(m<=0.2) msg="Slope \u2248 zero: an isothermal layer. The graph goes vertical, dT/dz \u2248 0 \u2014 the flat shelf just above the tropopause.";
+      else msg="The slope has flipped POSITIVE: warmer with height. That's the ozone-heated stratosphere \u2014 an inversion the size of the sky, and the lid on every storm below.";
+      v.innerHTML="<b>dT/dz at "+z0.toFixed(1)+" km</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sl-z").addEventListener("input", function(){ st.z=+this.value; document.getElementById("sl-z-v").textContent=st.z.toFixed(1)+" km"; draw(); });
+      var det=document.getElementById("slopecalc");
+      det.addEventListener("toggle", function(){ if(det.open) draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} var det=document.getElementById("slopecalc"); if(det&&det.open) draw(); };
+  })();
+
+  /* =====================================================================
+     MATH TRACK 2 -- THE MOVING THERMOMETER (Module 02)
+     ===================================================================== */
+  var MovTherm = (function(){
+    var cv = document.getElementById("cv-mvt");
+    var st = {u:15, heat:false};
+    var sim = {t:0, xc:0.05, xb:0.3, hist:[]};   // bubble centre, balloon x (fractions)
+    var raf=0, running=false;
+    var XS=0.62;                                  // station x (fraction)
+    function baseT(){ return 15 + (st.heat? Math.min(8, sim.q) : 0); }
+    function fieldT(x){
+      var d=x-sim.xc; if(d>0.6) d-=1.2; if(d<-0.6) d+=1.2;   // wrap distance
+      return baseT() + 13*Math.exp(-(d*d)/0.008);
+    }
+    function parcelT(){ return baseT() + 13*Math.exp(-(function(){var d=sim.xb-sim.xc; if(d>0.6)d-=1.2; if(d<-0.6)d+=1.2; return d*d;})()/0.008); }
+    function step(){
+      var dx = st.u*0.00012;
+      sim.t++; sim.xc+=dx; sim.xb+=dx;            // pattern AND parcel ride the same wind
+      if(sim.xc>1.1){ sim.xc-=1.2; }
+      if(sim.xb>1.1){ sim.xb-=1.2; }
+      sim.q = (sim.q||0) + (st.heat? 0.008 : 0);
+      if(!st.heat) sim.q = Math.max(0,(sim.q||0)-0.02);
+      sim.hist.push([fieldT(XS), parcelT()]);
+      if(sim.hist.length>260) sim.hist.shift();
+    }
+    function draw(){
+      var f=fit(cv,0.74), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var topH=H*0.52, scT=topH+12, scH=H-scT-22;
+      var ml=14, pw=W-28;
+      function XX(x){ return ml+x*pw; }
+      var gy=topH-16;
+      // temperature strip (color by T)
+      for(var i=0;i<120;i++){ var x=i/120, T=fieldT(x);
+        var warm=clamp((T-14)/14,0,1);
+        ctx.fillStyle="rgba("+Math.round(60+195*warm)+","+Math.round(120+40*(1-warm))+","+Math.round(255-160*warm)+",0.30)";
+        ctx.fillRect(XX(x), 14, pw/120+1, gy-14);
+      }
+      // temperature curve
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2; ctx.beginPath();
+      for(var i2=0;i2<=120;i2++){ var x2=i2/120, T2=fieldT(x2);
+        var y2=gy-(T2-12)/18*(gy-20);
+        if(i2===0) ctx.moveTo(XX(x2),y2); else ctx.lineTo(XX(x2),y2); }
+      ctx.stroke();
+      // ground
+      ctx.fillStyle="rgba(20,38,58,0.9)"; ctx.fillRect(0,gy,W,topH-gy);
+      // station
+      var sx=XX(XS);
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(sx,gy); ctx.lineTo(sx,gy-12); ctx.stroke();
+      ctx.fillStyle="#ff6a45"; ctx.fillRect(sx-5,gy-20,10,8);
+      ctx.fillStyle="rgba(228,238,248,0.7)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText("STATION (fixed)", sx, gy+3);
+      // balloon riding the flow
+      var bx=XX(clamp(sim.xb,0,1));
+      ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(bx, 30, 7, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle="#00bfff"; ctx.beginPath(); ctx.moveTo(bx,37); ctx.lineTo(bx,46); ctx.stroke();
+      ctx.fillStyle="rgba(0,191,255,0.8)"; ctx.fillText("BALLOON (rides the wind)", bx, 50);
+      // wind arrow
+      ctx.strokeStyle="#39d98a"; ctx.lineWidth=2;
+      var wl=10+st.u*1.6;
+      ctx.beginPath(); ctx.moveTo(20,20); ctx.lineTo(20+wl,20); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(20+wl,20); ctx.lineTo(20+wl-5,16); ctx.moveTo(20+wl,20); ctx.lineTo(20+wl-5,24); ctx.stroke();
+      /* strip chart */
+      ctx.strokeStyle="rgba(150,190,225,0.15)"; ctx.lineWidth=1; ctx.strokeRect(ml, scT, pw, scH);
+      function TY(v){ return scT + (1-(v-12)/20)*scH; }
+      var n=sim.hist.length;
+      if(n>1){
+        ctx.strokeStyle="#ff6a45"; ctx.lineWidth=1.8; ctx.beginPath();
+        for(var k=0;k<n;k++){ var x3=ml+k/259*pw, y3=TY(sim.hist[k][0]); if(k===0) ctx.moveTo(x3,y3); else ctx.lineTo(x3,y3); }
+        ctx.stroke();
+        ctx.strokeStyle="#00bfff"; ctx.lineWidth=1.8; ctx.beginPath();
+        for(var k2=0;k2<n;k2++){ var x4=ml+k2/259*pw, y4=TY(sim.hist[k2][1]); if(k2===0) ctx.moveTo(x4,y4); else ctx.lineTo(x4,y4); }
+        ctx.stroke();
+      }
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle="#ff6a45"; ctx.fillText("STATION TRACE", ml+4, scT+4);
+      ctx.fillStyle="#00bfff"; ctx.fillText("BALLOON TRACE", ml+4, scT+14);
+      // trends over last 40 samples
+      function trend(idx){ if(n<42) return 0; return (sim.hist[n-1][idx]-sim.hist[n-41][idx])*1.5; }
+      var ts=trend(0), tp=trend(1);
+      function fmt(v){ return (Math.abs(v)<0.05?"steady":((v>0?"+":"\u2212")+Math.abs(v).toFixed(1)+"\u00b0/hr")); }
+      document.getElementById("mv-st").textContent=fmt(ts);
+      document.getElementById("mv-pc").textContent=fmt(tp);
+      var v=document.getElementById("mv-verdict");
+      if(st.heat) v.innerHTML="<b>Advection + heating</b>Both traces climb together now \u2014 the balloon's rise is the REAL heating (Q), and the station's extra swings on top of that are the drifting warm bubble.";
+      else if(Math.abs(ts)>0.05 && Math.abs(tp)<0.05) v.innerHTML="<b>Pure advection</b>The station swings while the balloon holds steady: nothing is being heated \u2014 warm air is just passing through. That's the two derivatives disagreeing.";
+      else v.innerHTML="<b>Two thermometers, one truth</b>With the sun off, only the station's trace moves \u2014 that's pure advection. Turn the sun on and both climb together.";
+    }
+    function loop(){
+      var det=document.getElementById("advcalc");
+      if(!document.getElementById("view-heat").classList.contains("active") || !det.open){ running=false; return; }
+      step(); draw();
+      raf=requestAnimationFrame(loop);
+    }
+    function start(){
+      if(REDUCED){ for(var i=0;i<160;i++) step(); draw(); return; }
+      if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop);
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("mv-u").addEventListener("input", function(){ st.u=+this.value; document.getElementById("mv-u-v").textContent=st.u+" kt"; if(REDUCED) draw(); });
+      document.getElementById("mv-heat").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.heat = b.getAttribute("data-h")==="on";
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        if(REDUCED) draw();
+      });
+      var det=document.getElementById("advcalc");
+      det.addEventListener("toggle", function(){ if(det.open) start(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} var det=document.getElementById("advcalc"); if(det&&det.open) start(); };
+  })();
+
+  /* =====================================================================
+     MATH TRACK 3 -- THE GRADIENT COMPASS (Module 04)
+     ===================================================================== */
+  var GradComp = (function(){
+    var cv = document.getElementById("cv-grad");
+    var st = {mx:null, my:null};
+    function P(u,v){
+      var dl=Math.pow((u-0.30)/0.20,2)+Math.pow((v-0.44)/0.26,2);
+      var dh=Math.pow((u-0.76)/0.26,2)+Math.pow((v-0.58)/0.30,2);
+      return 1013 + 3*(v-0.5) - 30*Math.exp(-dl) + 17*Math.exp(-dh);
+    }
+    function draw(){
+      var f=fit(cv,0.66), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var nx=88, ny=Math.max(36, Math.round(nx*H/W));
+      var g=new Float32Array((nx+1)*(ny+1));
+      for(var j=0;j<=ny;j++) for(var i=0;i<=nx;i++) g[j*(nx+1)+i]=P(i/nx, j/ny);
+      var cw=W/nx, ch=H/ny;
+      ctx.lineWidth=1.1; ctx.strokeStyle="rgba(228,238,248,0.35)";
+      for(var lev=976; lev<=1036; lev+=4){
+        ctx.beginPath();
+        for(var j2=0;j2<ny;j2++) for(var i2=0;i2<nx;i2++){
+          var a=g[j2*(nx+1)+i2], b=g[j2*(nx+1)+i2+1], c=g[(j2+1)*(nx+1)+i2+1], d=g[(j2+1)*(nx+1)+i2];
+          var idx=(a>lev?8:0)|(b>lev?4:0)|(c>lev?2:0)|(d>lev?1:0);
+          if(idx===0||idx===15) continue;
+          var x=i2*cw, y=j2*ch;
+          var top=[x+cw*((lev-a)/(b-a)), y], right=[x+cw, y+ch*((lev-b)/(c-b))],
+              bot=[x+cw*((lev-d)/(c-d)), y+ch], left=[x, y+ch*((lev-a)/(d-a))];
+          var segs;
+          switch(idx){
+            case 1: case 14: segs=[[left,bot]]; break;
+            case 2: case 13: segs=[[bot,right]]; break;
+            case 3: case 12: segs=[[left,right]]; break;
+            case 4: case 11: segs=[[top,right]]; break;
+            case 6: case 9:  segs=[[top,bot]]; break;
+            case 7: case 8:  segs=[[top,left]]; break;
+            case 5:  segs=[[top,right],[bot,left]]; break;
+            default: segs=[[top,left],[bot,right]];
+          }
+          for(var s=0;s<segs.length;s++){ ctx.moveTo(segs[s][0][0],segs[s][0][1]); ctx.lineTo(segs[s][1][0],segs[s][1][1]); }
+        }
+        ctx.stroke();
+      }
+      ctx.font="700 22px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillStyle="#ff6a45"; ctx.fillText("L", 0.30*W, 0.44*H);
+      ctx.fillStyle="#4a90ff"; ctx.fillText("H", 0.76*W, 0.58*H);
+      if(st.mx!==null){
+        var u=clamp(st.mx/W,0.02,0.98), v=clamp(st.my/H,0.02,0.98);
+        var e=0.012;
+        var gx=(P(u+e,v)-P(u-e,v))/(2*e), gy=(P(u,v+e)-P(u,v-e))/(2*e); // hPa per unit
+        var mag=Math.hypot(gx,gy);
+        var per100=mag/3000*100;                       // map ~3000 km wide
+        var L=clamp(10+per100*13, 12, 70);
+        var nxv=gx/(mag||1), nyv=gy/(mag||1);
+        function arrow(dx,dy,color){
+          ctx.strokeStyle=color; ctx.lineWidth=2.4;
+          ctx.beginPath(); ctx.moveTo(st.mx,st.my); ctx.lineTo(st.mx+dx,st.my+dy); ctx.stroke();
+          var an=Math.atan2(dy,dx);
+          ctx.beginPath(); ctx.moveTo(st.mx+dx,st.my+dy);
+          ctx.lineTo(st.mx+dx-8*Math.cos(an-0.45), st.my+dy-8*Math.sin(an-0.45));
+          ctx.moveTo(st.mx+dx,st.my+dy);
+          ctx.lineTo(st.mx+dx-8*Math.cos(an+0.45), st.my+dy-8*Math.sin(an+0.45));
+          ctx.stroke();
+        }
+        arrow(nxv*L, nyv*L, "#00bfff");        // uphill: grad p
+        arrow(-nxv*L, -nyv*L, "#ff6a45");      // push on air: -grad p
+        ctx.fillStyle="rgba(228,238,248,0.9)"; ctx.beginPath(); ctx.arc(st.mx,st.my,2.6,0,Math.PI*2); ctx.fill();
+        document.getElementById("gr-mag").textContent=per100.toFixed(1)+" hPa/100km";
+        var desc = per100<1 ? "barely a nudge" : per100<2 ? "a steady lean" : per100<4 ? "a firm shove" : "a full-body push";
+        document.getElementById("gr-desc").textContent="toward the low \u00b7 "+desc;
+      } else {
+        document.getElementById("gr-mag").textContent="\u2014";
+        document.getElementById("gr-desc").textContent="\u2014";
+      }
+    }
+    var bound=false;
+    function bind(){
+      cv.addEventListener("mousemove", function(e){ var r=cv.getBoundingClientRect(); st.mx=e.clientX-r.left; st.my=e.clientY-r.top; draw(); });
+      cv.addEventListener("mouseleave", function(){ st.mx=null; st.my=null; draw(); });
+      var det=document.getElementById("gradcalc");
+      det.addEventListener("toggle", function(){ if(det.open) draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} var det=document.getElementById("gradcalc"); if(det&&det.open) draw(); };
+  })();
+
+  /* =====================================================================
+     MATH TRACK 5 -- THE ENSEMBLE MACHINE (Module 09)
+     ===================================================================== */
+  var Ensemble = (function(){
+    var cv = document.getElementById("cv-ens");
+    var st = {u0:1, day:5};
+    var N=20, R=null;
+    function seed(){
+      R=[];
+      for(var i=0;i<N;i++) R.push([Math.random()*2-1, Math.random()*2-1, Math.random()]);
+    }
+    function member(i,t){
+      var base = 6 - 0.9*t + 1.6*Math.sin(t*0.85+1.2);
+      var grow = 0.5*Math.pow(t,1.25);
+      return base + R[i][0]*st.u0 + grow*(0.55*R[i][1] + 0.45*Math.sin(t*1.25 + R[i][2]*6.283));
+    }
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      var ml=40, mr=12, mt=14, mb=28, pw=W-ml-mr, ph=H-mt-mb;
+      var Tlo=-14, Thi=16;
+      function X(t){ return ml+t/10*pw; }
+      function Y(v){ return mt+(1-(v-Tlo)/(Thi-Tlo))*ph; }
+      ctx.clearRect(0,0,W,H);
+      ctx.lineWidth=1; ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.fillStyle="#00bfff"; ctx.textAlign="center";
+      for(var d=0;d<=10;d+=2){ ctx.beginPath(); ctx.moveTo(X(d),mt); ctx.lineTo(X(d),mt+ph); ctx.stroke(); ctx.fillText("D"+d, X(d), mt+ph+13); }
+      ctx.textAlign="right";
+      for(var v=-10;v<=15;v+=5){ ctx.beginPath(); ctx.moveTo(ml,Y(v)); ctx.lineTo(ml+pw,Y(v)); ctx.stroke(); ctx.fillText(v+"\u00b0", ml-5, Y(v)); }
+      // freezing line
+      ctx.strokeStyle="rgba(0,191,255,0.6)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.4;
+      ctx.beginPath(); ctx.moveTo(ml,Y(0)); ctx.lineTo(ml+pw,Y(0)); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(0,191,255,0.75)"; ctx.textAlign="left"; ctx.font="9px ui-monospace, monospace";
+      ctx.fillText("0\u00b0C \u2014 road ice", ml+4, Y(0)-8);
+      // members
+      ctx.lineWidth=1;
+      for(var i=0;i<N;i++){
+        ctx.strokeStyle="rgba(228,238,248,0.22)"; ctx.beginPath();
+        for(var t=0;t<=10;t+=0.25){ var x=X(t), y=Y(member(i,t)); if(t===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+        ctx.stroke();
+      }
+      // mean
+      ctx.strokeStyle="#00bfff"; ctx.lineWidth=2.6; ctx.beginPath();
+      for(var t2=0;t2<=10;t2+=0.25){ var s=0; for(var i2=0;i2<N;i2++) s+=member(i2,t2);
+        var x2=X(t2), y2=Y(s/N); if(t2===0) ctx.moveTo(x2,y2); else ctx.lineTo(x2,y2); }
+      ctx.stroke();
+      // day cursor + member dots
+      var D=st.day;
+      ctx.strokeStyle="rgba(255,106,69,0.8)"; ctx.lineWidth=1.6;
+      ctx.beginPath(); ctx.moveTo(X(D),mt); ctx.lineTo(X(D),mt+ph); ctx.stroke();
+      var below=0, vals=[];
+      for(var i3=0;i3<N;i3++){ var mv=member(i3,D); vals.push(mv);
+        var cold=mv<0; if(cold) below++;
+        ctx.fillStyle=cold ? "#9fd6ff" : "rgba(255,106,69,0.9)";
+        ctx.beginPath(); ctx.arc(X(D), Y(mv), 3, 0, Math.PI*2); ctx.fill(); }
+      var mean=vals.reduce(function(a,b){return a+b;},0)/N;
+      var sd=Math.sqrt(vals.reduce(function(a,b){return a+(b-mean)*(b-mean);},0)/N);
+      document.getElementById("en-pop").textContent=below+"/20 = "+Math.round(below/N*100)+"%";
+      document.getElementById("en-spread").textContent="\u00b1"+sd.toFixed(1)+"\u00b0C";
+      var v2=document.getElementById("en-verdict"), msg;
+      var pop=below/N;
+      if(sd<1.2) msg="Tight bundle: the members agree, so this part of the forecast is trustworthy \u2014 whatever it says, plan on it.";
+      else if(pop>0.15 && pop<0.85) msg="The members have split into camps \u2014 "+below+" say freezing, "+(N-below)+" say not. No single number is honest here; the percentage IS the forecast.";
+      else msg="Wide spread but a lopsided vote: low confidence in the details, decent confidence in the headline. Watch how the next run shifts the count.";
+      v2.innerHTML="<b>Day "+D+" \u00b7 "+below+" of 20 below freezing</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      seed();
+      document.getElementById("en-u0").addEventListener("input", function(){ st.u0=+this.value; document.getElementById("en-u0-v").textContent="\u00b1"+st.u0.toFixed(1)+"\u00b0C"; draw(); });
+      document.getElementById("en-day").addEventListener("input", function(){ st.day=+this.value; document.getElementById("en-day-v").textContent="Day "+st.day; draw(); });
+      var det=document.getElementById("probcalc");
+      det.addEventListener("toggle", function(){ if(det.open) draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} var det=document.getElementById("probcalc"); if(det&&det.open) draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
-    atmosphere: function(){ Atmos(); },
-    heat:      function(){ HeatModes(); HeatRad(); },
+    atmosphere: function(){ Atmos(); Slope(); },
+    heat:      function(){ HeatModes(); HeatRad(); MovTherm(); },
     moisture:  function(){ Moist(); },
-    pressure:  function(){ Iso(); Alti(); },
+    pressure:  function(){ Iso(); Alti(); GradComp(); },
     wind:      function(){ Cor(); Geo(); },
     stability: function(){ Parcel(); CapeIntegral(); },
     clouds:    function(){ Ptype(); },
     fronts:    function(){ Front(); },
-    severe:    function(){ Mode(); Cyc(); }
+    severe:    function(){ Mode(); Cyc(); Ensemble(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
