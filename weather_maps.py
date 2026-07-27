@@ -4297,17 +4297,41 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                          np.where(valid, z_disp, np.nan),
                                          bounds_error=False, fill_value=np.nan) \
             if not wraps else I_zs
-        I_edge = None
-        if not wraps:
-            # Earth-km distance to the nearest data/plane boundary (zero-pad
-            # so the outer rim counts as boundary) — the drawn-point margin
-            # trim below samples it.
-            from scipy.ndimage import distance_transform_edt
-            dist_cells = distance_transform_edt(
-                np.pad(valid, 1, constant_values=False))[1:-1, 1:-1]
-            I_edge = RegularGridInterpolator(
-                (ys, xs), dist_cells * dstep / np.maximum(m, 0.05),
-                bounds_error=False, fill_value=0.0)
+        # Earth-km distance to the nearest data/plane boundary (zero-pad
+        # so the outer rim counts as boundary) — the drawn-point margin
+        # trim below samples it. ALL domains: originally bounded-only, but
+        # on the polar discs the >2800 m plateau mask is a data boundary
+        # too, and with no margin the 700 rh chart drew a trough riding
+        # the mask edge from ~85S out to the 60E rim — half its flank
+        # evidence underground (Evan: "the heights don't match up... the
+        # whole point of discarding the data where it's blank"). The
+        # disc's outer rim gets the same 120-km haircut, which also
+        # shrinks edge-clipped rim stubs.
+        from scipy.ndimage import distance_transform_edt
+        dist_cells = distance_transform_edt(
+            np.pad(valid, 1, constant_values=False))[1:-1, 1:-1]
+        I_edge = RegularGridInterpolator(
+            (ys, xs), dist_cells * dstep / np.maximum(m, 0.05),
+            bounds_error=False, fill_value=0.0)
+        # Distance to INTERIOR data holes only (invalid regions that touch
+        # the plane border are the chart frame — a real wave clipped by the
+        # frame keeps its one-sided flank concession; an interior hole is a
+        # PHYSICAL mask, e.g. rh700's >2800 m plateau/terrain, and axes
+        # must keep a full flank-probe's clearance from it — the antarctic
+        # rh700 chart drew a 'trough' hugging the mask whose poleward
+        # flank was literally underground).
+        I_hole = None
+        inv_lbl, inv_n = ndi_label(~valid)
+        if inv_n:
+            border_ids = set(np.unique(np.concatenate([
+                inv_lbl[0, :], inv_lbl[-1, :],
+                inv_lbl[:, 0], inv_lbl[:, -1]]))) - {0}
+            interior = (~valid) & ~np.isin(inv_lbl, sorted(border_ids))
+            if interior.any():
+                dh = distance_transform_edt(~interior)
+                I_hole = RegularGridInterpolator(
+                    (ys, xs), dh * dstep / np.maximum(m, 0.05),
+                    bounds_error=False, fill_value=0.0)
         I_lat = RegularGridInterpolator((ys, xs),
                                         np.where(np.isfinite(plat), plat, 0.0),
                                         bounds_error=False, fill_value=0.0)
@@ -4338,9 +4362,10 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             I_sy = RegularGridInterpolator((ys, xs), e_y, **_rgi)
 
         def _snap_pt(x_, y_, sgn):
-            """Snap one point onto the nearest z_s extremum ALONG local east
-            — the crest/valley (geostrophic v = 0) locus a hand analyst
-            draws. sgn=+1 seeks valleys (troughs), −1 crests (ridges).
+            """Snap one point onto the nearest z_s extremum ALONG the flow
+            frame — the crest/valley (geostrophic v = 0) locus a hand
+            analyst draws. sgn=+1 seeks valleys (troughs), −1 crests
+            (ridges).
 
             Why: the κ-spine trace is exactly right for sharp waves, but a
             broad summer ridge is a flat-topped PLATEAU whose isoline
@@ -4351,31 +4376,66 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             (the crest the viewer's contours kink along) ran N–S near
             104W. The same chart's east-coast trough hooked west to
             Ontario poleward of Massachusetts on a secondary κ wiggle
-            while the height valley ran NNE through Maine. This snap is
-            the pre-polar (v1 degree-space) engine's virtue — the drawn
-            axis rode the crest/valley — grafted onto the v2 detection
-            that actually finds broad summer waves at all. The
-            wrapped/polar path is untouched.
+            while the height valley ran NNE through Maine. The same-day
+            Antarctic charts showed the polar version of the disease:
+            traces rode the eddy field's ANNULAR κ rings into 5000-km
+            rim-hugging zonal arcs, sprawling branched ridge zigzags and
+            even crossing trough axes. This snap is the pre-polar (v1
+            degree-space) engine's virtue — the drawn axis rides the
+            crest/valley — grafted onto the v2 detection.
 
-            Mechanics: sample z_s every 30 earth-km out to ±900 (dome
-            radius scale) along ±ê and take the NEAREST local extremum of
-            SIGNIFICANT prominence (≥ max(2 m, 0.05·cint)) — a global
-            argmax could hop to a stronger neighbouring wave, while a
-            plain walk-uphill-to-first-max stalls on metre-scale bumps
-            that survive even 250-km smoothing on a NAM-3km plateau (the
-            2026-07-27 11Z crest snapped 1-2° short of the true crest and
-            under-measured its depth 25 m vs 47 m). No significant peak
-            in the window: return None and the caller drops the point."""
+            Probe geometry per domain:
+            - BOUNDED: a straight line along local east (the row-mean
+              detrend's frame), every 30 earth-km to ±900.
+            - WRAPPED/POLAR: an ARC of the latitude circle — rotations
+              about the pole (the plane origin: wrapped planes are
+              pole-centred by construction). Waves on the vortex are
+              azimuthal wavenumber patterns, so the along-flow direction
+              IS the circle; a straight tangent probe at 80° would leave
+              the circle almost immediately (±900 km vs a ~1100-km circle
+              radius). The arc is capped at ±120° so a probe can never
+              wrap toward its own antipode, and points inside the ~250-km
+              polar core don't snap at all — the circle is smaller than
+              the probe resolution and wave phase is undefined there
+              (this also breaks chains AT the pole, so trough spokes
+              don't weld across the vortex centre into pole-crossing
+              megalines).
+
+            Peak choice: the NEAREST local extremum of SIGNIFICANT
+            prominence (≥ max(2 m, 0.05·cint)); within ±450 km the most
+            prominent wins — a global argmax could hop to a stronger
+            neighbouring wave, while a plain walk-uphill stalls on
+            metre-scale bumps that survive even 250-km smoothing (the 11Z
+            CONUS crest snapped 1-2° short and under-measured its depth
+            25 m vs 47 m). No significant peak: return None and the
+            caller drops the point."""
             from scipy.signal import find_peaks
-            sx_ = float(I_sx([[y_, x_]])[0])
-            sy_ = float(I_sy([[y_, x_]])[0])
-            nrm = np.hypot(sx_, sy_)
-            if not np.isfinite(nrm) or nrm < 1e-9:
-                return None
-            sx_, sy_ = sx_ / nrm, sy_ / nrm
-            ml = float(I_m([[y_, x_]])[0])
-            xo = x_ + _SNAP_OFFS * ml * sx_
-            yo = y_ + _SNAP_OFFS * ml * sy_
+            if wraps:
+                la_ = float(I_lat([[y_, x_]])[0])
+                # earth km per RADIAN of longitude at this latitude
+                r_circ = KM_PER_DEG * np.cos(np.radians(la_)) * 180.0 / np.pi
+                if not np.isfinite(r_circ) or r_circ < 250.0:
+                    return None                    # polar core: no phase
+                th = _SNAP_OFFS / r_circ
+                sel = np.abs(th) <= np.radians(120.0)
+                if sel.sum() < 5:
+                    return None
+                offs_eff = _SNAP_OFFS[sel]
+                th = th[sel]
+                ct, st = np.cos(th), np.sin(th)
+                xo = x_ * ct - y_ * st
+                yo = x_ * st + y_ * ct
+            else:
+                sx_ = float(I_sx([[y_, x_]])[0])
+                sy_ = float(I_sy([[y_, x_]])[0])
+                nrm = np.hypot(sx_, sy_)
+                if not np.isfinite(nrm) or nrm < 1e-9:
+                    return None
+                sx_, sy_ = sx_ / nrm, sy_ / nrm
+                ml = float(I_m([[y_, x_]])[0])
+                offs_eff = _SNAP_OFFS
+                xo = x_ + _SNAP_OFFS * ml * sx_
+                yo = y_ + _SNAP_OFFS * ml * sy_
             prof = -sgn * np.asarray(I_zs(np.column_stack([yo, xo])), float)
             fin = np.isfinite(prof)
             if fin.sum() < 5:
@@ -4388,16 +4448,8 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             if not len(peaks):
                 return None
             prom = props['prominences'][keep_f]
-            # Among peaks of the SAME wave (within ±450 km) take the most
-            # PROMINENT — a broad ridge often carries a shallow secondary
-            # crest a few hundred km off its main one, and nearest-wins
-            # chained the whole 11Z axis onto the 13-m secondary while the
-            # 40-m main crest went unvisited. Beyond 450 km fall back to
-            # the nearest significant peak: that far out, a stronger peak
-            # is usually the NEIGHBOURING wave, and hopping there is the
-            # exact failure nearest-wins exists to prevent.
-            cmid = len(prof) // 2
-            near = np.abs(_SNAP_OFFS[peaks]) <= 450.0
+            cmid = int(np.argmin(np.abs(offs_eff)))
+            near = np.abs(offs_eff[peaks]) <= 450.0
             if near.any():
                 cand = peaks[near]
                 i = int(cand[np.argmax(prom[near])])
@@ -4712,6 +4764,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             z_axis = I_zdep(p[:, ::-1])
             amp_pt = np.full(len(p), -np.inf)
             mean_pt = np.full(len(p), -np.inf)
+            both_pt = np.zeros(len(p), dtype=bool)
             # Bounded domains add an 800 km probe: a planetary-scale ridge
             # keeps its ±300/500 km flanks inside its own dome (the Rockies
             # ridge measured 9 m there) — the broadest waves only show their
@@ -4732,17 +4785,21 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     mn = np.where(np.isfinite(a1) & np.isfinite(a2),
                                   0.5 * (a1 + a2),
                                   np.where(np.isfinite(a1), a1, a2))
+                if off_km == 300.0:
+                    # both flanks OBSERVABLE at the innermost probe — the
+                    # verifiability mask for snapped axes (see call site)
+                    both_pt = np.isfinite(a1) & np.isfinite(a2)
                 amp_pt = np.maximum(amp_pt,
                                     np.where(np.isfinite(amp), amp, -np.inf))
                 mean_pt = np.maximum(mean_pt,
                                      np.where(np.isfinite(mn), mn, -np.inf))
             amp_pt = np.where(np.isfinite(amp_pt), amp_pt, 0.0)
             mean_pt = np.where(np.isfinite(mean_pt), mean_pt, 0.0)
-            return amp_pt, mean_pt, ok
+            return amp_pt, mean_pt, ok, both_pt
 
         def _flank_depth(pts, sgn):
             """The axis' single best cross-axis amplitude (gate scalar)."""
-            amp_pt, _mn, ok = _flank_profile(pts, sgn)
+            amp_pt, _mn, ok, _b = _flank_profile(pts, sgn)
             return float(np.nanmax(amp_pt[ok])) if ok.any() else 0.0
 
         def _closed_center_seeds(kind_want, sgn):
@@ -4836,21 +4893,24 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     kv0 = float(sgn * I_kap([[sy, sx]])[0])
                     print(f"    seed {kind} ({llx[1]:.1f}N,{llx[0]:.1f}E) "
                           f"edge={te} k/k0={kv0 / k0:.1f}")
-            if I_sx is not None:
-                # Bounded domains: trace every seed, snap each trace's
-                # points onto the along-flow crest/valley locus (_snap_pt),
-                # pool the snapped points of ALL traces, and gate ONE
-                # candidate per locus curve (_snap_axis_pool). Points that
-                # fail to snap are dropped — deliberately WITHOUT a raw-
-                # trace fallback: a trace that can't find the along-east
-                # extremum locus is flow-parallel, and on these charts
-                # that is the signature of the detrended eddy artifacts
-                # this snap exists to kill (the 2026-07-27 chart's
-                # Michigan→Massachusetts zonal 'trough' riding the eddy
-                # valley), not of a drawable axis. The cost is that a
-                # genuinely zonal blocked-regime axis goes undrawn on
-                # bounded domains — rare here, and the polar/wrapped
-                # charts where blocking lives are untouched.
+            if I_sx is not None or wraps:
+                # ALL domains: trace every seed, snap each trace's points
+                # onto the along-flow crest/valley locus (_snap_pt — a
+                # straight east line on bounded domains, a latitude-circle
+                # ARC on wrapped/polar ones), pool the snapped points of
+                # ALL traces, and gate ONE candidate per locus curve
+                # (_snap_axis_pool). Points that fail to snap are dropped
+                # — deliberately WITHOUT a raw-trace fallback: a trace
+                # that can't find the along-flow extremum locus is
+                # flow-parallel, and that is the signature of the
+                # detrended eddy artifacts this snap exists to kill (the
+                # 2026-07-27 CONUS chart's Michigan→Massachusetts zonal
+                # 'trough' riding the eddy valley; the same day's
+                # Antarctic charts' 5000-km rim-hugging zonal 'trough'
+                # arcs riding the annular κ rings), not of a drawable
+                # axis. The cost is that a genuinely zonal blocked-regime
+                # axis goes undrawn — the rarer, lesser evil on every
+                # domain we ship.
                 pool = []
                 for seed_x, seed_y, _te, _ar in seed_list:
                     tp = _tc_trim(_trace(seed_x, seed_y, sgn))
@@ -4915,8 +4975,16 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     # synthetic dome probe chained its east trough into the
                     # flat subtropical corner, and the length cap then
                     # amputated the real wave in the window fight.
-                    amp_pt, _mnp, okp = _flank_profile(pts, sgn)
+                    amp_pt, _mnp, okp, bothp = _flank_profile(pts, sgn)
                     keepm = okp & (amp_pt > 0.15 * cint)
+                    if I_hole is not None:
+                        # a snapped point must stand a full flank-probe
+                        # clear of any INTERIOR data hole — one-sided
+                        # flank evidence against an underground mask is no
+                        # evidence (see I_hole above; frame-clipped waves
+                        # keep the one-sided concession, which t3's rim
+                        # axes rely on)
+                        keepm &= np.asarray(I_hole(Pk), float) >= 300.0
                     if kind == 'RIDGE':
                         # Relative tail trim, ridges only: a crest locus
                         # fades gradually into the subtropical plateau, and
@@ -4971,15 +5039,17 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 if os.environ.get('FB_AXES_DEBUG'):
                     print(f"      keepm kappa-trim: {int(keepm.sum())}/"
                           f"{len(keepm)} thr_end/k0={thr_end / k0:.2f}")
-                if not wraps:
-                    # Boundary-margin trim on DRAWN POINTS: within ~120 earth-
-                    # km of the data edge an axis point's outboard flank is
-                    # invisible, so its existence can't be verified against
-                    # the contours — and edge-hugging stubs (the coastal
-                    # troughs' "vertical extensions" riding the west rim)
-                    # read as artifacts. Clipped real waves keep their
-                    # interior run; a stub living entirely in the margin
-                    # falls below min_len_km and dies.
+                if True:
+                    # Boundary-margin trim on DRAWN POINTS (all domains):
+                    # within ~120 earth-km of the data edge an axis point's
+                    # outboard flank is invisible, so its existence can't
+                    # be verified against the contours — and edge-hugging
+                    # stubs (the coastal troughs' "vertical extensions"
+                    # riding the CONUS west rim; the polar rh700 trough
+                    # riding the plateau-mask edge) read as artifacts.
+                    # Clipped real waves keep their interior run; a stub
+                    # living entirely in the margin falls below min_len_km
+                    # and dies.
                     dedge = np.asarray(I_edge(Pk), float)
                     keepm &= dedge >= 120.0
                     if os.environ.get('FB_AXES_DEBUG'):
@@ -5018,7 +5088,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     # shallow-but-real saddle and both halves died at
                     # min_len), while boundary tails and genuine crest
                     # loss still split.
-                    amp_b, _mb, ok_b = _flank_profile(pts, sgn)
+                    amp_b, _mb, ok_b, _bb = _flank_profile(pts, sgn)
                     idxk = np.where(keepm)[0]
                     for a_, b_ in zip(idxk[:-1], idxk[1:]):
                         gap_ = b_ - a_
@@ -5088,7 +5158,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                             # the window onto a shallow subtropical tail
                             # while the actual wave was cut off. The
                             # deepest 1400 km IS the wave.
-                            av, _mn3, _ok3 = _flank_profile(pts, sgn)
+                            av, _mn3, _ok3, _b3 = _flank_profile(pts, sgn)
                             kmid = 0.5 * (np.nan_to_num(av[1:])
                                           + np.nan_to_num(av[:-1]))
                         else:
@@ -5192,11 +5262,14 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 if snapped:
                     # Significance on the MEAN flank relief where the axis
                     # EXISTS (min-flank positive) — see _flank_profile.
-                    a_g, m_g, o_g = _flank_profile(pts, sgn)
+                    a_g, m_g, o_g, b_g = _flank_profile(pts, sgn)
                     vp_g = o_g & (a_g > 2.0)
+                    if I_hole is not None:
+                        vp_g &= np.asarray(
+                            I_hole(np.asarray(pts)[:, ::-1]), float) >= 300.0
                     depth = float(np.nanmax(m_g[vp_g])) if vp_g.any() else 0.0
                 if snapped and os.environ.get('FB_AXES_DEBUG'):
-                    _a4, _m4, _o4 = _flank_profile(pts, sgn)
+                    _a4, _m4, _o4, _b4 = _flank_profile(pts, sgn)
                     _pp = np.asarray(pts)
                     _bi4 = int(np.nanargmax(np.where(_o4, _a4, -np.inf)))
                     _ll4 = pc.transform_points(
