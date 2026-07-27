@@ -333,7 +333,7 @@
       </div>
       <div class="stat-strip">
         <span><b>09</b> MODULES</span>
-        <span><b>04</b> LESSONS READY</span>
+        <span><b>09</b> LESSONS READY</span>
         <span>BUILDING-BLOCK ORDER</span>
         <span>NO MATH PREREQ</span>
       </div>
@@ -356,7 +356,7 @@
   <footer>
     <div class="wrap">
       <p class="disc">Educational prototype for the FrostByte weather suite. Physics here is simplified for teaching &#8212; real forecasting uses the full soundings and models inside the app. Not for operational or flight-planning use.</p>
-      <p>FROSTBYTE &#183; WEATHER SCHOOL &#183; v0.1</p>
+      <p>FROSTBYTE &#183; WEATHER SCHOOL &#183; v0.2</p>
     </div>
   </footer>
 </div>
@@ -508,7 +508,7 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-goto="moisture">Next block: Moisture &amp; the Dew Point &#8594;</button></div>
+      <div class="seg"><button class="btn" data-goto="clouds">Next block: Clouds &amp; Precipitation &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -584,7 +584,7 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-goto="wind">Next block: Wind &amp; the Forces &#8594;</button></div>
+      <div class="seg"><button class="btn" data-goto="pressure">Next block: Atmospheric Pressure &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -698,7 +698,7 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Back to the course map</button></div>
+      <div class="seg"><button class="btn" data-goto="stability">Next block: Stability &amp; the Skew-T &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -839,6 +839,438 @@
   </div>
 </div>
 
+<!-- ============ LESSON: ATMOSPHERE ============ -->
+<div class="view" id="view-atmosphere">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 01</span><span class="eyebrow">Building block</span></div>
+      <h1>The Atmosphere</h1>
+      <p class="sub">Before you can forecast weather, you have to know where it lives. Air has weight, it thins out fast, and it stacks into layers &#8212; and nearly everything we call weather happens in the bottom one.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Air is a mix that barely changes anywhere on Earth: about <b>78% nitrogen</b>, <b>21% oxygen</b>, and 1% argon. The interesting players are the trace gases &#8212; above all <b>water vapor</b>, anywhere from nearly 0 to 4% of the air, and the fuel for every cloud you'll ever see. But the atmosphere's most important property isn't what it's made of. It's that <b>air has weight</b> &#8212; and it squashes under its own weight like a stack of pillows, so most of it huddles close to the ground.</p>
+
+      <div class="defn">
+        <span class="term">The pressure ladder</span>
+        <p>Half of the entire atmosphere sits below about <code>5.5 km</code>. Climb to airliner cruise height, around <code>11 km</code>, and roughly <b>three quarters</b> of the air is beneath you. That's why forecasters use pressure as their vertical ruler: <code>850</code>, <code>700</code>, <code>500</code>, <code>300 hPa</code> aren't mysterious codes &#8212; they're rungs on a ladder, each one a height where a fixed fraction of the atmosphere is below you.</p>
+      </div>
+
+      <p>Now stack it into <b>layers</b>. The rule that defines them is simple: does temperature <b>fall</b> or <b>rise</b> as you climb? In the <b>troposphere</b> it falls &#8212; warm ground below, cold air above, which lets air overturn and make weather. At the <b>tropopause</b> the trend flips: the <b>stratosphere</b> actually <em>warms</em> with height, because ozone up there absorbs the sun's UV. Warm air sitting on top of cold air is profoundly stable &#8212; nothing wants to rise through it. The tropopause is a <b>lid on the weather</b>.</p>
+    </div>
+
+    <!-- ATMOS LAB -->
+    <div class="lab" id="lab-atmos">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Column Probe</span>
+        <span class="s">Instrument 01&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-atmos" aria-label="A vertical slice of the atmosphere from the surface to 100 kilometres, showing the temperature profile through the layers, with a balloon probe you can move up and down."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Probe altitude <span class="v" id="at-z-v">0.0 km</span></label>
+            <input type="range" id="at-z" min="0" max="100" step="0.5" value="0">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Temperature</span><span class="val" id="at-t">&#8212;</span></div>
+            <div class="ro"><span class="k">Pressure</span><span class="val" id="at-p">&#8212;</span></div>
+            <div class="ro"><span class="k">Air below you</span><span class="val" id="at-below">&#8212;</span></div>
+            <div class="ro"><span class="k">Layer</span><span class="val" id="at-layer" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="at-verdict"><b>Ride the balloon</b>Drag the altitude slider and watch what the air does around you.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The layer boundaries are wherever the temperature trend flips. Find the kink at ~11 km &#8212; that's the tropopause, the lid every thunderstorm flattens against.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Notice how fast the pressure falls compared to the temperature's slow zig-zag. By <b>50 km</b> you're above 99.9% of the air &#8212; the stratosphere and everything above it is nearly empty space with interesting chemistry. Weather needs <em>mass</em> to work with, and the mass is all in the bottom rung. That's why every chart in FrostByte lives between the surface and about <code>100 hPa</code>.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>You can see the tropopause from your porch. A strong thunderstorm's top slams into that warm stable lid and <b>flattens sideways into an anvil</b> &#8212; the classic blacksmith shape. The anvil height <em>is</em> the tropopause height, drawn in ice for you, roughly 10&#8211;12 km up in summer.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Skew-T soundings</span><span class="pd">A real weather-balloon ride through the column &#8212; the measured version of the probe you just flew.</span></div>
+        <div class="prod"><span class="pn">Cross-sections</span><span class="pd">A vertical slice along any route, with the tropopause drawn where the lapse rate flips.</span></div>
+        <div class="prod"><span class="pn">Upper-air maps</span><span class="pd">The 300 / 500 / 700 / 850 hPa charts &#8212; each one a rung of the pressure ladder you just climbed.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="heat">Next block: Heat &amp; Temperature &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: PRESSURE ============ -->
+<div class="view" id="view-pressure">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 04</span><span class="eyebrow">Building block</span></div>
+      <h1>Atmospheric Pressure</h1>
+      <p class="sub">You can't see pressure or feel a few hectopascals &#8212; yet every weather map starts with it. Highs, lows, and the lines between them are the skeleton the whole forecast hangs on.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Pressure is just the <b>weight of all the air above you</b>. Average at sea level: about <code>1013 hPa</code>. If more air piles up over a spot, pressure there rises &#8212; a <b>high</b>. If air is removed faster than it's replaced, pressure falls &#8212; a <b>low</b>. Connect all the points with equal pressure and you get <b>isobars</b>, drawn every <code>4 hPa</code> on most surface maps. The map that results isn't decoration: where the isobars <b>pack together</b>, pressure is changing fast over a short distance, and that's exactly where the wind blows hardest.</p>
+
+      <div class="defn">
+        <span class="term">Isobar packing = wind</span>
+        <p>Think of pressure like terrain and isobars like contour lines on a hiking map. Tightly packed contours mean a steep slope. Tightly packed <em>isobars</em> mean a steep pressure slope &#8212; and air &#8220;rolls down&#8221; it hard. Loose, lazy isobars mean light wind. You can read wind off a pressure map before you ever look at a wind barb.</p>
+      </div>
+    </div>
+
+    <!-- ISOBAR LAB -->
+    <div class="lab" id="lab-iso">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Isobar Machine</span>
+        <span class="s">Instrument 04&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-iso" aria-label="A pressure map with one low and one high, isobars drawn every four hectopascals. Deepening the low packs the isobars tighter."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Low centre <span class="v" id="iso-low-v">984 hPa</span></label>
+            <input type="range" id="iso-low" min="952" max="1008" step="2" value="984">
+          </div>
+          <div class="ctl">
+            <label>High centre <span class="v" id="iso-high-v">1030 hPa</span></label>
+            <input type="range" id="iso-high" min="1016" max="1044" step="2" value="1030">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Under the cursor</span><span class="val" id="iso-probe">&#8212;</span></div>
+            <div class="ro"><span class="k">Tightest packing</span><span class="val" id="iso-grad" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="iso-verdict"><b>Deepen the low</b>Drag the low centre down and watch the isobars crowd together between the two centres. That crowded corridor is where the wind howls.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Move the mouse over the map to probe the pressure at any point &#8212; exactly what a station barometer reports.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The mountain problem</h2>
+      <p>There's a catch. A barometer in Denver always reads about <code>850 hPa</code> &#8212; not because a permanent storm sits over Colorado, but because Denver is <b>1.6 km up the pressure ladder</b> from Module 01. Raw <b>station pressure</b> mostly measures <em>elevation</em>, not weather. To make a map where highs and lows actually mean something, every station's reading is corrected to what it <em>would be</em> at sea level: <b>mean sea-level pressure</b> (MSLP).</p>
+    </div>
+
+    <!-- ALTIMETRY LAB -->
+    <div class="lab" id="lab-alti">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Altimeter Problem</span>
+        <span class="s">Instrument 04&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-alti" aria-label="A mountainside with a weather station whose elevation you control. Raising the station lowers its raw barometer reading even though the weather has not changed."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Station elevation <span class="v" id="al-elev-v">1500 m</span></label>
+            <input type="range" id="al-elev" min="0" max="3000" step="50" value="1500">
+          </div>
+          <div class="ctl">
+            <label>Actual sea-level pressure <span class="v" id="al-slp-v">1013 hPa</span></label>
+            <input type="range" id="al-slp" min="980" max="1040" step="1" value="1013">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Barometer reads</span><span class="val" id="al-stn">&#8212;</span></div>
+            <div class="ro"><span class="k">Reduced to sea level</span><span class="val" id="al-red">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="al-verdict"><b>Same weather, different reading</b>Slide the station up the mountain. The barometer plunges &#8212; but the <em>weather</em> hasn't changed at all. The map wants the sea-level number.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Pilots live by this correction &#8212; the <b>altimeter setting</b> is just sea-level pressure handed to the cockpit so the altimeter reads true. Fly from a high toward a low without updating it and your altimeter flatters you: <b>&#8220;high to low, look out below.&#8221;</b> And over the great ice domes of Antarctica and Greenland, the reduction gets so artificial that FrostByte simply masks MSLP out above 1500 m &#8212; an honest map beats a fictional number.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface MSLP analysis</span><span class="pd">The real isobar machine &#8212; sea-level pressure every 4 hPa with the highs and lows labelled.</span></div>
+        <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">A single station's pressure trace through time &#8212; watch it dive as a low approaches and snap back behind it.</span></div>
+        <div class="prod"><span class="pn">Polar pressure maps</span><span class="pd">MSLP at the ends of the Earth &#8212; with the high-terrain mask you now understand the reason for.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="wind">Next block: Wind &amp; the Forces &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: CLOUDS & PRECIP ============ -->
+<div class="view" id="view-clouds">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 07</span><span class="eyebrow">Building block</span></div>
+      <h1>Clouds &amp; Precipitation</h1>
+      <p class="sub">A cloud droplet is a millionth the size of a raindrop. How water grows big enough to fall &#8212; and what happens to it on the way down &#8212; decides whether you shovel it, drive on it, or just get wet.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">You already built the cloud: rising air cools to its dew point (Module 03) and vapor condenses onto tiny particles &#8212; dust, salt, smoke &#8212; called <b>condensation nuclei</b>. But that gives you droplets about <code>0.02 mm</code> across, so light they float. A raindrop is roughly <b>a million times</b> more massive. Condensation alone will never get you there &#8212; the droplet needs a growth trick.</p>
+
+      <div class="defn">
+        <span class="term">Two roads to a raindrop</span>
+        <p><b>Warm clouds:</b> bigger droplets fall faster, bump into smaller ones, and swallow them &#8212; <b>collision&#8211;coalescence</b>, the way a tropical shower works. <b>Cold clouds:</b> above the freezing level, ice crystals and supercooled droplets coexist &#8212; and ice wins. Vapor abandons the droplets and deposits onto the crystals, which fatten fast (the <b>Bergeron process</b>). Most rain outside the tropics starts life as <b>snow</b> and melts on the way down.</p>
+      </div>
+
+      <p>And that's the punchline of winter forecasting: since nearly everything starts frozen aloft, the <b>precipitation type at your doorstep is decided by the temperature profile it falls through</b>. One shallow warm layer &#8212; a <b>warm nose</b> &#8212; a few thousand feet up can turn a snowstorm into an ice storm.</p>
+    </div>
+
+    <!-- PTYPE LAB -->
+    <div class="lab" id="lab-ptype">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Precip Ladder</span>
+        <span class="s">Instrument 07&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-ptype" aria-label="A vertical temperature profile with a snowflake falling through it. Warm layers melt it and cold layers refreeze it, deciding whether snow, sleet, freezing rain, or rain reaches the ground."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Warm nose aloft <span class="v" id="pt-nose-v">+2&#176;C</span></label>
+            <input type="range" id="pt-nose" min="-8" max="8" step="0.5" value="2">
+          </div>
+          <div class="ctl">
+            <label>Surface layer <span class="v" id="pt-sfc-v">&#8722;2&#176;C</span></label>
+            <input type="range" id="pt-sfc" min="-10" max="10" step="0.5" value="-2">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Reaches the ground as</span><span class="val" id="pt-verdict-ro" style="font-size:14px">&#8212;</span></div>
+            <div class="ro"><span class="k">Warm layer max</span><span class="val" id="pt-max">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="pt-verdict"><b>Watch the flake fall</b>Everything starts as snow up top. Tune the profile and see what survives the trip.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Melts aloft + refreezes in a deep cold layer = sleet. Melts aloft + stays liquid into sub-freezing air at the surface = freezing rain, the ice-storm special.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Play the four classics: nose cold and surface cold &#8594; <b>snow</b>. Strong nose over a <em>deep</em> cold wedge &#8594; <b>sleet</b> rattling off the windows. Strong nose over a <em>shallow</em> sub-freezing skim at the ground &#8594; <b>freezing rain</b>, liquid that becomes glaze on contact. Everything warm &#8594; plain <b>rain</b>. Forecasters agonize over a degree or two in a layer a few hundred metres thick &#8212; now you know why.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p><b>Freezing rain is the most dangerous type on the menu.</b> It falls silently as ordinary rain, then freezes onto every road, wire, and branch it touches. A quarter inch of glaze adds hundreds of pounds to a power line span; half an inch snaps poles. If the ladder shows a warm nose over a cold surface, take the ice seriously.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">MRMS radar (winterized)</span><span class="pd">Radar with precip-type coloring &#8212; the rain/mix/snow lines you just learned to predict, drawn live.</span></div>
+        <div class="prod"><span class="pn">Precip-type forecasts</span><span class="pd">Model MSLP + precip charts show where each type sets up as systems arrive.</span></div>
+        <div class="prod"><span class="pn">Forecast soundings</span><span class="pd">Hunt the warm nose yourself in a forecast Skew-T &#8212; the real version of this instrument's profile.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="fronts">Next block: Air Masses &amp; Fronts &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: FRONTS ============ -->
+<div class="view" id="view-fronts">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 08</span><span class="eyebrow">Building block</span></div>
+      <h1>Air Masses &amp; Fronts</h1>
+      <p class="sub">Air sits over a region long enough and it takes on that region's personality &#8212; then it moves. Where two personalities collide, the atmosphere draws a line. Weather happens on the line.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Park air over the Canadian tundra for a week and it becomes cold and dry. Park it over the Gulf and it turns warm and soaked. These are <b>air masses</b>, and meteorologists name them with a two-letter code: moisture first (<b>c</b>ontinental dry / <b>m</b>aritime moist), then temperature (<b>P</b>olar cold / <b>T</b>ropical warm). Most of North America's drama is just <b>cP</b> air from Canada picking fights with <b>mT</b> air from the Gulf.</p>
+
+      <div class="defn">
+        <span class="term">Fronts &#8212; and why the cold one is violent</span>
+        <p>A <b>front</b> is the boundary where two air masses meet. Cold air is denser, so it always slides <em>under</em> warm air. A <b>cold front</b> advances like a steep bulldozer blade &#8212; it shovels warm air up violently in a narrow strip, so you get a sharp line of heavy showers and storms, then rapid clearing. A <b>warm front</b> is the opposite: warm air glides <em>up and over</em> a long shallow ramp of retreating cold air, so the clouds arrive in slow motion &#8212; wispy cirrus a day ahead, thickening and lowering for hours until steady rain sets in.</p>
+      </div>
+    </div>
+
+    <!-- FRONT LAB -->
+    <div class="lab" id="lab-front">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Frontal Slice</span>
+        <span class="s">Instrument 08&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-front" aria-label="A cross-section of a front passing over a fixed weather station, with a strip chart below showing the station's temperature and pressure through the passage."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Front type</label>
+            <div class="seg" id="fr-type">
+              <button data-t="cold" aria-pressed="true">Cold front</button>
+              <button data-t="warm" aria-pressed="false">Warm front</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Time at the station <span class="v" id="fr-t-v">&#8722;6 h</span></label>
+            <input type="range" id="fr-t" min="-18" max="12" step="0.5" value="-6">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Temperature</span><span class="val" id="fr-temp">&#8212;</span></div>
+            <div class="ro"><span class="k">Pressure</span><span class="val" id="fr-pres">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="fr-verdict"><b>Stand at the station</b>Scrub time back and forth and live through a frontal passage from your own front yard.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Watch the pressure trace: it falls as the front approaches and rises behind it. That V-shaped kink is how analysts find fronts on a bare pressure map.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Two more members of the family: when a faster cold front catches the warm front ahead of it, it lifts the whole warm sector off the ground &#8212; an <b>occluded front</b>, the purple one on the maps. And when neither air mass advances, the boundary just sits there as a <b>stationary front</b>, often becoming a rain-making machine as waves ripple along it. You'll meet both in the final module, because that catching-up process <em>is</em> the life story of a mid-latitude storm.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>No radar? Use the wind. In the Northern Hemisphere the wind <b>veers</b> (turns clockwise) as a front passes &#8212; typically SW ahead of a cold front snapping to NW behind it, with the temperature drop and pressure jump arriving in the same gust. Old-school observers logged a frontal passage with nothing but a thermometer, a barometer, and a flag.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface analysis maps</span><span class="pd">MSLP, obs, and the boundaries between air masses &#8212; the real version of the slice you just scrubbed through.</span></div>
+        <div class="prod"><span class="pn">850 hPa temps &amp; thickness</span><span class="pd">Air-mass boundaries stand out aloft as tight temperature gradients &#8212; find the front above the surface clutter.</span></div>
+        <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">A real station's strip chart. After this lesson you'll spot a frontal passage in the traces at a glance.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="severe">Next block: Severe Weather &amp; Storm Systems &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LESSON: SEVERE ============ -->
+<div class="view" id="view-severe">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MODULE 09</span><span class="eyebrow">Capstone</span></div>
+      <h1>Severe Weather &amp; Storm Systems</h1>
+      <p class="sub">Nothing new to learn here &#8212; that's the secret. Big weather is just the earlier blocks arriving at the same place at the same time. This module is where you assemble them.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Forecasters don't predict thunderstorms by pattern-matching pictures. They count <b>ingredients</b>: <b>moisture</b> (Module 03) to fuel the cloud, <b>instability</b> (Module 06 &#8212; CAPE) so a lifted parcel accelerates, <b>lift</b> (a front from Module 08, or terrain, or daytime heating) to shove parcels to their LFC, and <b>wind shear</b> (Module 05's wind, changing with height) to organize what grows. The first three make <em>a</em> storm. The fourth decides <em>what kind</em>.</p>
+
+      <div class="defn">
+        <span class="term">Why shear organizes storms</span>
+        <p>With no shear, a storm rains straight down into its own updraft and drowns it &#8212; a brief <b>pulse storm</b>. Add shear and the updraft <b>tilts</b>: rain falls downwind, away from the intake, so the storm can breathe and live for hours. Strong deep shear goes further &#8212; it makes the updraft <b>rotate</b>, and a storm with a rotating updraft is a <b>supercell</b>: the machine behind most large hail and strong tornadoes.</p>
+      </div>
+    </div>
+
+    <!-- STORM MODE LAB -->
+    <div class="lab" id="lab-mode">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Storm-Mode Mixer</span>
+        <span class="s">Instrument 09&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-mode" aria-label="A sketch of a thunderstorm whose structure changes as you adjust instability and wind shear, from a single pulse cell to a rotating supercell."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Fuel &#183; CAPE <span class="v" id="md-cape-v">2500 J/kg</span></label>
+            <input type="range" id="md-cape" min="0" max="4500" step="100" value="2500">
+          </div>
+          <div class="ctl">
+            <label>0&#8211;6 km shear <span class="v" id="md-shear-v">45 kt</span></label>
+            <input type="range" id="md-shear" min="0" max="70" step="1" value="45">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Storm mode</span><span class="val" id="md-mode" style="font-size:13px">&#8212;</span></div>
+            <div class="ro"><span class="k">Main hazards</span><span class="val" id="md-haz" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="md-verdict"><b>Mix the ingredients</b>Crank CAPE with no shear, then add shear a little at a time and watch the storm reorganize.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Rule of thumb: under ~20 kt of deep shear you get pulse storms; 20&#8211;35 kt organizes lines and clusters; 35+ kt with real CAPE is supercell country.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The other storm: the cyclone itself</h2>
+      <p>Zoom out. The low-pressure systems that sweep the mid-latitudes are storms too &#8212; a thousand kilometres wide, living for a week. And they have a life cycle you can now read fluently, because it's told entirely in fronts: a <b>wave</b> forms on a stationary boundary, the low deepens as warm air rises over the warm front and cold air digs in behind the cold front, and finally the cold front <b>catches</b> the warm front, occludes the system, and cuts the storm off from its warm fuel. Birth, deepening, occlusion, decay &#8212; the Norwegian cyclone model, and it's on every surface map you'll ever read.</p>
+    </div>
+
+    <!-- CYCLONE LAB -->
+    <div class="lab" id="lab-cyc">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Cyclone Wave</span>
+        <span class="s">Instrument 09&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-cyc" aria-label="A map view of a mid-latitude cyclone growing from a ripple on a stationary front to a deep occluded low, with cold, warm, and occluded fronts drawn in standard symbols."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Life cycle <span class="v" id="cy-s-v">Open wave</span></label>
+            <input type="range" id="cy-s" min="0" max="100" step="1" value="45">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Central pressure</span><span class="val" id="cy-p">&#8212;</span></div>
+            <div class="ro"><span class="k">Stage</span><span class="val" id="cy-stage" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="cy-verdict"><b>Grow a storm system</b>Drag the slider from birth to occlusion and watch the fronts wrap up around the deepening low.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Triangles = cold front. Half-circles = warm front. Both together (purple) = occluded. The symbols point the way the front is moving.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The Storm Prediction Center forecasts exactly the way this module does &#8212; ingredients, not certainty. A <b>2% tornado risk</b> on an SPC outlook sounds tiny, but it means a tornado within 25 miles of any point in the area &#8212; that's a big deal, and locals treat it like one. When you read an outlook, you're reading a professional's ingredient inventory.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">CAPE suite</span><span class="pd">SBCAPE, MLCAPE, MUCAPE and friends &#8212; the fuel gauge, mapped, with the CIN cap overlaid.</span></div>
+        <div class="prod"><span class="pn">Bulk shear &amp; composites</span><span class="pd">0&#8211;6 km shear plus SCP and SigTor &#8212; the organizer, and the indices that mix the ingredients for you.</span></div>
+        <div class="prod"><span class="pn">SPC outlooks &amp; severe 14-day</span><span class="pd">The professionals' ingredient calls, day 1 through 14 &#8212; now you can read them like an insider.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Course complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -846,15 +1278,15 @@
 
   /* ---------------- module data ---------------- */
   var MODULES = [
-    {n:"01", id:null, title:"The Atmosphere", obj:"What air is made of, and how it stacks into layers from the surface to space.", tags:["Layers","Troposphere","Standard atmosphere"], ready:false},
+    {n:"01", id:"atmosphere", title:"The Atmosphere", obj:"What air is made of, and how it stacks into layers from the surface to space.", tags:["Layers","Troposphere","Standard atmosphere"], ready:true},
     {n:"02", id:"heat", title:"Heat &amp; Temperature", obj:"The four ways the sun's energy moves through the air: radiation, conduction, convection, advection.", tags:["Radiation","Convection","Advection"], ready:true},
     {n:"03", id:"moisture", title:"Moisture &amp; the Dew Point", obj:"Humidity, dew point, saturation, and the latent heat that powers weather.", tags:["Dew point","Humidity","Latent heat"], ready:true},
-    {n:"04", id:null, title:"Atmospheric Pressure", obj:"Station pressure, altimetry, and the isobars that map the highs and lows.", tags:["Isobars","Altimetry"], ready:false},
+    {n:"04", id:"pressure", title:"Atmospheric Pressure", obj:"Station pressure, altimetry, and the isobars that map the highs and lows.", tags:["Isobars","Altimetry"], ready:true},
     {n:"05", id:"wind", title:"Wind &amp; the Forces", obj:"Pressure-gradient force, the Coriolis effect, and the geostrophic balance behind every map.", tags:["Coriolis","Geostrophic","PGF"], ready:true},
     {n:"06", id:"stability", title:"Stability &amp; the Skew-T", obj:"Parcel theory, lapse rates, CAPE &amp; CIN \u2014 and the forecaster's chart that ties them together.", tags:["CAPE","Lapse rate","Skew-T"], ready:true, flag:true},
-    {n:"07", id:null, title:"Clouds &amp; Precipitation", obj:"How cloud droplets grow, and the two paths water takes to reach the ground.", tags:["Cloud types","Precip"], ready:false},
-    {n:"08", id:null, title:"Air Masses &amp; Fronts", obj:"Source regions, cold and warm fronts, and how to draw a frontal analysis.", tags:["Fronts","Air masses"], ready:false},
-    {n:"09", id:null, title:"Severe Weather &amp; Storm Systems", obj:"Cyclones, thunderstorms, and how the earlier blocks combine into big weather.", tags:["Cyclones","Thunderstorms"], ready:false}
+    {n:"07", id:"clouds", title:"Clouds &amp; Precipitation", obj:"How cloud droplets grow, and the two paths water takes to reach the ground.", tags:["Cloud types","Precip type"], ready:true},
+    {n:"08", id:"fronts", title:"Air Masses &amp; Fronts", obj:"Source regions, cold and warm fronts, and how to read a frontal passage.", tags:["Fronts","Air masses"], ready:true},
+    {n:"09", id:"severe", title:"Severe Weather &amp; Storm Systems", obj:"Cyclones, thunderstorms, and how the earlier blocks combine into big weather.", tags:["Ingredients","Storm mode","Cyclones"], ready:true}
   ];
 
   var grid = document.getElementById("mapGrid");
@@ -876,7 +1308,7 @@
   });
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", heat:"MOD 02 \u00b7 HEAT", stability:"MOD 06 \u00b7 STABILITY", moisture:"MOD 03 \u00b7 MOISTURE", wind:"MOD 05 \u00b7 WIND"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -1548,12 +1980,734 @@
     return function(){ if(!bound){bind();bound=true;} var det=document.getElementById("capecalc"); if(det&&det.open){ D=fit(cv,0.6); sync(); draw(); } };
   })();
 
+  /* =====================================================================
+     LAB -- THE COLUMN PROBE (Module 01)
+     ===================================================================== */
+  var Atmos = (function(){
+    var cv = document.getElementById("cv-atmos");
+    var st = {z:0};
+    function stdT(z){
+      if(z<=11) return 15 - 6.5*z;
+      if(z<=20) return -56.5;
+      if(z<=32) return -56.5 + 1.0*(z-20);
+      if(z<=47) return -44.5 + 2.8*(z-32);
+      if(z<=51) return -2.5;
+      if(z<=71) return -2.5 - 2.8*(z-51);
+      if(z<=85) return -58.5 - 2.0*(z-71);
+      return -86.5 + 3.2*(z-85);
+    }
+    function pres(z){ return 1013.25*Math.exp(-z/7.4); }
+    var LAYERS = [
+      {name:"TROPOSPHERE", z0:0,  z1:11,  c:"rgba(0,191,255,0.10)"},
+      {name:"STRATOSPHERE",z0:11, z1:47,  c:"rgba(110,140,255,0.07)"},
+      {name:"MESOSPHERE",  z0:47, z1:85,  c:"rgba(160,120,255,0.055)"},
+      {name:"THERMOSPHERE",z0:85, z1:100, c:"rgba(255,120,180,0.05)"}
+    ];
+    function layerAt(z){ for(var i=0;i<LAYERS.length;i++){ if(z<=LAYERS[i].z1) return LAYERS[i].name; } return "THERMOSPHERE"; }
+    function draw(){
+      var f=fit(cv,0.92), ctx=f.ctx, W=f.w, H=f.h;
+      var ml=46, mr=12, mt=14, mb=30, pw=W-ml-mr, ph=H-mt-mb;
+      var Tmin=-100, Tmax=40, ZT=100;
+      function X(t){ return ml+(t-Tmin)/(Tmax-Tmin)*pw; }
+      function Y(z){ return mt+(1-z/ZT)*ph; }
+      ctx.clearRect(0,0,W,H);
+      // layer bands + names
+      for(var i=0;i<LAYERS.length;i++){ var L=LAYERS[i];
+        ctx.fillStyle=L.c; ctx.fillRect(ml, Y(L.z1), pw, Y(L.z0)-Y(L.z1));
+        ctx.fillStyle="rgba(150,190,225,0.5)"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+        ctx.fillText(L.name, ml+pw-8, (Y(L.z0)+Y(L.z1))/2);
+      }
+      // pauses
+      var PAUSES=[[11,"TROPOPAUSE"],[47,"STRATOPAUSE"],[85,"MESOPAUSE"]];
+      ctx.setLineDash([4,4]);
+      for(var p=0;p<PAUSES.length;p++){ var zz=PAUSES[p][0];
+        ctx.strokeStyle="rgba(228,238,248,0.28)"; ctx.beginPath(); ctx.moveTo(ml,Y(zz)); ctx.lineTo(ml+pw,Y(zz)); ctx.stroke();
+        ctx.fillStyle="rgba(228,238,248,0.45)"; ctx.textAlign="left"; ctx.font="9px ui-monospace, monospace";
+        ctx.fillText(PAUSES[p][1], ml+6, Y(zz)-6);
+      }
+      ctx.setLineDash([]);
+      // grid + axis labels
+      ctx.font="10px ui-monospace, monospace"; ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.lineWidth=1;
+      ctx.fillStyle="#00bfff"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      for(var t=-100;t<=40;t+=20){ ctx.beginPath(); ctx.moveTo(X(t),mt); ctx.lineTo(X(t),mt+ph); ctx.stroke(); ctx.fillText(t+"\u00b0", X(t), mt+ph+14); }
+      ctx.textAlign="right";
+      for(var z=0;z<=100;z+=20){ ctx.beginPath(); ctx.moveTo(ml,Y(z)); ctx.lineTo(ml+pw,Y(z)); ctx.stroke(); ctx.fillText(z+(z===0?" km":""), ml-6, Y(z)); }
+      // temperature profile
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.2; ctx.beginPath();
+      for(var z2=0; z2<=100; z2+=0.5){ var x=X(stdT(z2)), y=Y(z2); if(z2===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      // probe altitude line + balloon
+      var pz=st.z, px=X(stdT(pz)), py=Y(pz);
+      ctx.strokeStyle="rgba(0,191,255,0.35)"; ctx.lineWidth=1; ctx.setLineDash([3,4]);
+      ctx.beginPath(); ctx.moveTo(ml,py); ctx.lineTo(ml+pw,py); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(px,py-10,7,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle="#00bfff"; ctx.beginPath(); ctx.moveTo(px,py-3); ctx.lineTo(px,py+4); ctx.stroke();
+      ctx.fillStyle="#08131f"; ctx.beginPath(); ctx.arc(px,py+6,2.2,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle="rgba(0,191,255,0.8)"; ctx.beginPath(); ctx.arc(px,py+6,2.2,0,Math.PI*2); ctx.stroke();
+      // readouts
+      var T=stdT(pz), P=pres(pz), below=(1-P/1013.25)*100;
+      document.getElementById("at-t").textContent = (T<0?"\u2212":"")+Math.abs(T).toFixed(1)+"\u00b0C";
+      document.getElementById("at-p").textContent = P>=100 ? Math.round(P)+" hPa" : (P>=1? P.toFixed(1) : P.toFixed(2))+" hPa";
+      document.getElementById("at-below").textContent = below.toFixed(below>99?2:1)+"%";
+      document.getElementById("at-layer").textContent = layerAt(pz);
+      var v=document.getElementById("at-verdict"), msg;
+      if(pz<11) msg="You're in the weather. "+below.toFixed(0)+"% of the atmosphere is already below you \u2014 every cloud, front, and storm on Earth shares this layer with you.";
+      else if(pz<20) msg="Airliner country, just above the tropopause. Smooth, thin, about \u221256\u00b0C \u2014 and the weather is all beneath you now.";
+      else if(pz<47) msg="The ozone layer is quietly warming this air by soaking up UV. Warm-over-cold means stable \u2014 nothing convects up here.";
+      else if(pz<85) msg="The mesosphere \u2014 the coldest place attached to Earth. This is where meteors burn up, in air a hundred-thousandth as thick as the surface.";
+      else msg="The thermosphere: technically hot, practically empty. Aurora country. The 'edge of space' at 100 km is just above you.";
+      v.innerHTML="<b>At "+pz.toFixed(1)+" km</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("at-z").addEventListener("input", function(){ st.z=+this.value; document.getElementById("at-z-v").textContent=st.z.toFixed(1)+" km"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE ISOBAR MACHINE (Module 04)
+     ===================================================================== */
+  var Iso = (function(){
+    var cv = document.getElementById("cv-iso");
+    var st = {low:984, high:1030, mx:null, my:null};
+    var LC={u:0.33,v:0.40}, HC={u:0.76,v:0.62};
+    function P(u,v){
+      var dl=Math.pow((u-LC.u)/0.21,2)+Math.pow((v-LC.v)/0.27,2);
+      var dh=Math.pow((u-HC.u)/0.27,2)+Math.pow((v-HC.v)/0.31,2);
+      return 1013 + 3*(v-0.5) + (st.high-1013)*Math.exp(-dh) + (st.low-1013)*Math.exp(-dl);
+    }
+    function draw(){
+      var f=fit(cv,0.72), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var nx=96, ny=Math.max(40, Math.round(nx*H/W));
+      var g=new Float32Array((nx+1)*(ny+1));
+      for(var j=0;j<=ny;j++) for(var i=0;i<=nx;i++) g[j*(nx+1)+i]=P(i/nx, j/ny);
+      var cw=W/nx, ch=H/ny;
+      function march(level){
+        ctx.beginPath();
+        for(var j=0;j<ny;j++) for(var i=0;i<nx;i++){
+          var a=g[j*(nx+1)+i], b=g[j*(nx+1)+i+1], c=g[(j+1)*(nx+1)+i+1], d=g[(j+1)*(nx+1)+i];
+          var idx=(a>level?8:0)|(b>level?4:0)|(c>level?2:0)|(d>level?1:0);
+          if(idx===0||idx===15) continue;
+          var x=i*cw, y=j*ch;
+          var top=[x+cw*((level-a)/(b-a)), y], right=[x+cw, y+ch*((level-b)/(c-b))],
+              bot=[x+cw*((level-d)/(c-d)), y+ch], left=[x, y+ch*((level-a)/(d-a))];
+          var segs=null;
+          switch(idx){
+            case 1: case 14: segs=[[left,bot]]; break;
+            case 2: case 13: segs=[[bot,right]]; break;
+            case 3: case 12: segs=[[left,right]]; break;
+            case 4: case 11: segs=[[top,right]]; break;
+            case 6: case 9:  segs=[[top,bot]]; break;
+            case 7: case 8:  segs=[[top,left]]; break;
+            case 5:  segs=[[top,right],[bot,left]]; break;
+            case 10: segs=[[top,left],[bot,right]]; break;
+          }
+          for(var s=0;s<segs.length;s++){ ctx.moveTo(segs[s][0][0],segs[s][0][1]); ctx.lineTo(segs[s][1][0],segs[s][1][1]); }
+        }
+        ctx.stroke();
+      }
+      ctx.lineWidth=1.2;
+      for(var lev=944; lev<=1048; lev+=4){
+        ctx.strokeStyle = (lev%20===0) ? "rgba(228,238,248,0.6)" : "rgba(228,238,248,0.33)";
+        march(lev);
+      }
+      // centre markers
+      ctx.font="700 26px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillStyle="#ff6a45"; ctx.fillText("L", LC.u*W, LC.v*H);
+      ctx.fillStyle="#4a90ff"; ctx.fillText("H", HC.u*W, HC.v*H);
+      ctx.font="10px ui-monospace, monospace";
+      ctx.fillStyle="#ff6a45"; ctx.fillText(st.low+"", LC.u*W, LC.v*H+19);
+      ctx.fillStyle="#4a90ff"; ctx.fillText(st.high+"", HC.u*W, HC.v*H+19);
+      // strongest gradient (hPa per 100 km, map ~3000 km wide)
+      var maxd=0;
+      for(var j2=0;j2<=ny;j2++) for(var i2=0;i2<nx;i2++){ var dd=Math.abs(g[j2*(nx+1)+i2+1]-g[j2*(nx+1)+i2]); if(dd>maxd) maxd=dd; }
+      var per100 = maxd/(3000/nx)*100;
+      var desc = per100<1 ? "light airs" : per100<2 ? "breezy" : per100<4 ? "windy" : per100<7 ? "near gale" : "storm-force";
+      document.getElementById("iso-grad").textContent = per100.toFixed(1)+" hPa/100km \u00b7 "+desc;
+      // cursor probe
+      if(st.mx!==null){
+        var pu=clamp(st.mx/W,0,1), pv=clamp(st.my/H,0,1);
+        ctx.strokeStyle="rgba(0,191,255,0.5)"; ctx.lineWidth=1; ctx.setLineDash([3,3]);
+        ctx.beginPath(); ctx.moveTo(st.mx,0); ctx.lineTo(st.mx,H); ctx.moveTo(0,st.my); ctx.lineTo(W,st.my); ctx.stroke(); ctx.setLineDash([]);
+        document.getElementById("iso-probe").textContent = P(pu,pv).toFixed(1)+" hPa";
+      } else {
+        document.getElementById("iso-probe").textContent = "\u2014";
+      }
+      var v=document.getElementById("iso-verdict");
+      if(st.low<=960) v.innerHTML="<b>That's a monster</b>A "+st.low+" hPa low packs the isobars into a wall \u2014 "+desc+" between the centres. Real storms this deep make the news.";
+      else if(per100>=4) v.innerHTML="<b>Tight corridor</b>The squeeze between the low and the high is where the isobars crowd \u2014 and where the strongest wind lives.";
+      else v.innerHTML="<b>Deepen the low</b>Drag the low centre down and watch the isobars crowd together between the two centres. That crowded corridor is where the wind howls.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("iso-low").addEventListener("input", function(){ st.low=+this.value; document.getElementById("iso-low-v").textContent=st.low+" hPa"; draw(); });
+      document.getElementById("iso-high").addEventListener("input", function(){ st.high=+this.value; document.getElementById("iso-high-v").textContent=st.high+" hPa"; draw(); });
+      cv.addEventListener("mousemove", function(e){ var r=cv.getBoundingClientRect(); st.mx=e.clientX-r.left; st.my=e.clientY-r.top; draw(); });
+      cv.addEventListener("mouseleave", function(){ st.mx=null; st.my=null; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE ALTIMETER PROBLEM (Module 04)
+     ===================================================================== */
+  var Alti = (function(){
+    var cv = document.getElementById("cv-alti");
+    var st = {elev:1500, slp:1013};
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var gy=H-26;                       // sea level y
+      var topZ=3400;                     // m at top margin
+      function Y(m){ return gy-(m/topZ)*(gy-16); }
+      // thinning-air bands
+      for(var b=0;b<10;b++){ var z0=b*340, z1=z0+340;
+        ctx.fillStyle="rgba(0,191,255,"+(0.055*Math.exp(-z0/2600)).toFixed(4)+")";
+        ctx.fillRect(0,Y(z1),W,Y(z0)-Y(z1));
+      }
+      // sea
+      ctx.fillStyle="rgba(43,108,255,0.25)"; ctx.fillRect(0,gy,W*0.34,H-gy);
+      ctx.strokeStyle="rgba(228,238,248,0.4)"; ctx.setLineDash([5,4]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(228,238,248,0.55)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="bottom";
+      ctx.fillText("SEA LEVEL", 6, gy-3);
+      // mountain
+      var mx0=W*0.30, mpx=W*0.92, mpy=Y(3200);
+      ctx.fillStyle="rgba(20,38,58,0.9)";
+      ctx.beginPath(); ctx.moveTo(mx0,gy);
+      ctx.bezierCurveTo(W*0.55,gy-(gy-mpy)*0.25, W*0.72,gy-(gy-mpy)*0.8, mpx,mpy);
+      ctx.lineTo(W,gy); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle="rgba(150,190,225,0.25)"; ctx.stroke();
+      // station on the slope: solve x for elevation via sampling the ridge curve
+      var e=st.elev, sx=mx0, sy=gy;
+      for(var t=0;t<=1;t+=0.004){
+        var bx=Math.pow(1-t,3)*mx0+3*Math.pow(1-t,2)*t*(W*0.55)+3*(1-t)*t*t*(W*0.72)+Math.pow(t,3)*mpx;
+        var by=Math.pow(1-t,3)*gy+3*Math.pow(1-t,2)*t*(gy-(gy-mpy)*0.25)+3*(1-t)*t*t*(gy-(gy-mpy)*0.8)+Math.pow(t,3)*mpy;
+        if(by<=Y(e)){ sx=bx; sy=by; break; }
+      }
+      if(e<=0){ sx=W*0.32; sy=gy; }
+      // reduction line down to sea level
+      ctx.strokeStyle="rgba(255,106,69,0.65)"; ctx.setLineDash([4,4]);
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(sx,gy); ctx.stroke(); ctx.setLineDash([]);
+      // station
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(sx,sy-14); ctx.stroke();
+      ctx.fillStyle="#00bfff"; ctx.fillRect(sx-7,sy-24,14,10);
+      ctx.fillStyle="rgba(228,238,248,0.8)"; ctx.font="10px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+      var stn=st.slp*Math.exp(-e/8400);
+      ctx.fillText(Math.round(stn)+" hPa", sx+11, sy-19);
+      ctx.fillStyle="rgba(255,106,69,0.9)"; ctx.textBaseline="top";
+      if(e>150) ctx.fillText("reduce \u2192 "+st.slp+" hPa", sx+11, sy+(gy-sy)*0.5);
+      // air-above column
+      ctx.fillStyle="rgba(228,238,248,0.06)"; ctx.fillRect(sx-16,14,10,sy-14);
+      ctx.fillStyle="rgba(228,238,248,0.5)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+      ctx.fillText(Math.round(stn/st.slp*100)+"% of the air is above the station", sx-22, Math.max(22,sy-30));
+      // readouts
+      document.getElementById("al-stn").textContent = Math.round(stn)+" hPa";
+      document.getElementById("al-red").textContent = st.slp+" hPa";
+      var v=document.getElementById("al-verdict");
+      if(e>=2400) v.innerHTML="<b>Mostly mountain, barely weather</b>At "+e+" m the barometer reads "+Math.round(stn)+" hPa \u2014 a number dominated by elevation. Only the sea-level reduction makes it comparable to a coastal station.";
+      else if(e===0) v.innerHTML="<b>At the shore</b>At sea level the barometer and the map agree: "+st.slp+" hPa. No correction needed \u2014 this station reads the weather directly.";
+      else v.innerHTML="<b>Same weather, different reading</b>Slide the station up the mountain. The barometer plunges \u2014 but the <em>weather</em> hasn't changed at all. The map wants the sea-level number.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("al-elev").addEventListener("input", function(){ st.elev=+this.value; document.getElementById("al-elev-v").textContent=st.elev+" m"; draw(); });
+      document.getElementById("al-slp").addEventListener("input", function(){ st.slp=+this.value; document.getElementById("al-slp-v").textContent=st.slp+" hPa"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE PRECIP LADDER (Module 07)
+     ===================================================================== */
+  var Ptype = (function(){
+    var cv = document.getElementById("cv-ptype");
+    var st = {nose:2, sfc:-2};
+    var part = {z:3, phase:"snow", melt:0, frz:0, hold:0};
+    var raf=0, running=false;
+    var MELT_NEED=0.8, FRZ_NEED=0.5;
+    function T(z){
+      if(z>=1.2) return lerp(st.nose, -12, (z-1.2)/1.8);
+      return lerp(st.sfc, st.nose, z/1.2);
+    }
+    function classify(){
+      var phase="snow", melt=0, frz=0, dz=0.01;
+      for(var z=3; z>0; z-=dz){
+        var t=T(z);
+        if(phase==="snow" && t>0){ melt+=t*dz; if(melt>MELT_NEED) phase="rain"; }
+        else if(phase==="rain" && t<0){ frz+=(-t)*dz; if(frz>FRZ_NEED) phase="sleet"; }
+      }
+      if(phase==="snow") return {key:"snow", label:"SNOW", color:"#e4eef8"};
+      if(phase==="sleet") return {key:"sleet", label:"SLEET", color:"#9fd6ff"};
+      if(st.sfc<=0.5) return {key:"zr", label:"FREEZING RAIN", color:"#ff6a45"};
+      return {key:"rain", label:"RAIN", color:"#39d98a"};
+    }
+    function step(){
+      if(part.hold>0){ part.hold--; if(part.hold===0){ part.z=3; part.phase="snow"; part.melt=0; part.frz=0; } return; }
+      part.z-=0.012;
+      var t=T(Math.max(part.z,0));
+      if(part.phase==="snow" && t>0){ part.melt+=t*0.012; if(part.melt>MELT_NEED) part.phase="rain"; }
+      else if(part.phase==="rain" && t<0){ part.frz+=(-t)*0.012; if(part.frz>FRZ_NEED) part.phase="sleet"; }
+      if(part.z<=0){ part.z=0; part.hold=45; }
+    }
+    function glyph(ctx,x,y,phase){
+      if(phase==="snow"){
+        ctx.strokeStyle="#e4eef8"; ctx.lineWidth=1.4;
+        for(var a=0;a<6;a++){ var an=a*Math.PI/3; ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+Math.cos(an)*6.5,y+Math.sin(an)*6.5); ctx.stroke(); }
+      } else if(phase==="rain"){
+        ctx.fillStyle="#4a90ff"; ctx.beginPath(); ctx.arc(x,y,4.4,0,Math.PI*2); ctx.fill();
+      } else { // sleet pellet
+        ctx.fillStyle="rgba(159,214,255,0.35)"; ctx.strokeStyle="#9fd6ff"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.arc(x,y,4.4,0,Math.PI*2); ctx.fill(); ctx.stroke();
+      }
+    }
+    function draw(){
+      var f=fit(cv,0.8), ctx=f.ctx, W=f.w, H=f.h;
+      var ml=40, mt=14, mb=30, pw=W*0.60, ph=H-mt-mb;
+      var Tmin=-16, Tmax=16, ZT=3;
+      function X(t){ return ml+(t-Tmin)/(Tmax-Tmin)*pw; }
+      function Y(z){ return mt+(1-z/ZT)*ph; }
+      ctx.clearRect(0,0,W,H);
+      // grid
+      ctx.lineWidth=1; ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.fillStyle="#00bfff"; ctx.textAlign="center";
+      for(var t=-15;t<=15;t+=5){ ctx.beginPath(); ctx.moveTo(X(t),mt); ctx.lineTo(X(t),mt+ph); ctx.stroke(); ctx.fillText(t+"\u00b0", X(t), mt+ph+14); }
+      ctx.textAlign="right";
+      for(var z=0;z<=3;z+=1){ ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.beginPath(); ctx.moveTo(ml,Y(z)); ctx.lineTo(ml+pw,Y(z)); ctx.stroke(); ctx.fillStyle="#00bfff"; ctx.fillText(z+(z===0?" km":""), ml-6, Y(z)); }
+      // freezing line
+      ctx.strokeStyle="rgba(0,191,255,0.55)"; ctx.setLineDash([5,4]); ctx.beginPath(); ctx.moveTo(X(0),mt); ctx.lineTo(X(0),mt+ph); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(0,191,255,0.7)"; ctx.textAlign="left"; ctx.font="9px ui-monospace, monospace";
+      ctx.fillText("0\u00b0C", X(0)+4, mt+8);
+      // shade warm/cold relative to 0
+      for(var zz=0; zz<3; zz+=0.02){
+        var tt=T(zz), y1=Y(zz), y2=Y(zz+0.02);
+        if(Math.abs(tt)<0.05) continue;
+        ctx.fillStyle = tt>0 ? "rgba(255,106,69,0.18)" : "rgba(74,144,255,0.14)";
+        ctx.beginPath(); ctx.moveTo(X(0),y1); ctx.lineTo(X(tt),y1); ctx.lineTo(X(tt),y2); ctx.lineTo(X(0),y2); ctx.closePath(); ctx.fill();
+      }
+      // profile
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2.4; ctx.beginPath();
+      for(var z3=0; z3<=3; z3+=0.05){ var x=X(T(z3)), y=Y(z3); if(z3===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      // falling column
+      var colX=W*0.82;
+      ctx.strokeStyle="rgba(150,190,225,0.15)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(colX,mt); ctx.lineTo(colX,mt+ph); ctx.stroke();
+      var res=classify();
+      // ground bar
+      ctx.fillStyle=res.color; ctx.globalAlpha=0.85;
+      ctx.fillRect(colX-34, mt+ph+2, 68, 5); ctx.globalAlpha=1;
+      ctx.fillStyle=res.color; ctx.font="700 11px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText(res.label, colX, mt+ph+10);
+      var flash = part.hold>0 && (part.hold%10<5);
+      if(!flash) glyph(ctx, colX, Y(Math.max(part.z,0.04)), part.phase);
+      // readouts
+      var maxAloft=-99; for(var z4=0.3; z4<=3; z4+=0.05){ if(T(z4)>maxAloft) maxAloft=T(z4); }
+      document.getElementById("pt-max").textContent=(maxAloft<0?"\u2212":"+")+Math.abs(maxAloft).toFixed(1)+"\u00b0C";
+      document.getElementById("pt-verdict-ro").textContent=res.label;
+      document.getElementById("pt-verdict-ro").style.color=res.color;
+      var v=document.getElementById("pt-verdict");
+      if(res.key==="snow") v.innerHTML="<b>Snow</b>The flake never finds enough warm air to melt. Everything upstairs stays frozen, so what starts as snow lands as snow.";
+      else if(res.key==="sleet") v.innerHTML="<b>Sleet</b>The warm nose melts the flake, but the cold wedge below is deep enough to refreeze the drop into an ice pellet before it lands.";
+      else if(res.key==="zr") v.innerHTML="<b>Freezing rain \u26a0</b>Melted aloft, still liquid at the surface \u2014 but the ground layer is below freezing. Every drop becomes glaze on contact. This is the ice-storm profile.";
+      else v.innerHTML="<b>Rain</b>The flake melts on the way down and nothing refreezes it. Most rain outside the tropics lived its early life as snow \u2014 including this drop.";
+    }
+    function loop(){
+      if(!document.getElementById("view-clouds").classList.contains("active")){ running=false; return; }
+      step(); draw();
+      raf=requestAnimationFrame(loop);
+    }
+    function start(){ if(REDUCED){ part.z=1.5; draw(); return; } if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); }
+    var bound=false;
+    function bind(){
+      document.getElementById("pt-nose").addEventListener("input", function(){ st.nose=+this.value; document.getElementById("pt-nose-v").textContent=(st.nose<0?"\u2212":"+")+Math.abs(st.nose)+"\u00b0C"; if(REDUCED) draw(); });
+      document.getElementById("pt-sfc").addEventListener("input", function(){ st.sfc=+this.value; document.getElementById("pt-sfc-v").textContent=(st.sfc<0?"\u2212":"+")+Math.abs(st.sfc)+"\u00b0C"; if(REDUCED) draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); start(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE FRONTAL SLICE (Module 08)
+     ===================================================================== */
+  var Front = (function(){
+    var cv = document.getElementById("cv-front");
+    var st = {type:"cold", t:-6};
+    var SPEED = {cold:40, warm:25}; // km/h
+    function temps(type,t){
+      if(type==="cold"){ return t<0 ? 26 : 26-12*(1-Math.exp(-t/1.5)); }
+      return t<0 ? lerp(7,11,(t+18)/18) : (t<4 ? lerp(11,21,t/4) : 21);
+    }
+    function press(type,t){
+      if(type==="cold") return 1012-8*Math.exp(-Math.abs(t)/5);
+      return t<0 ? 1016-0.55*(t+18) : 1006+0.15*t;
+    }
+    function puff(ctx,x,y,r,alpha){
+      ctx.fillStyle="rgba(219,233,246,"+alpha+")";
+      ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+    }
+    function draw(){
+      var f=fit(cv,0.85), ctx=f.ctx, W=f.w, h=f.h;
+      ctx.clearRect(0,0,W,h);
+      var xsH=h*0.62, gap=14, scT=xsH+gap, scH=h-scT-24;
+      var XKM=700; // half-width of section, km
+      function X(km){ return W/2 + km/XKM*(W/2-8); }
+      var gy=xsH-16;
+      function Y(zkm){ return gy - zkm/12*(gy-10); }
+      var xf = st.t*SPEED[st.type];
+      // sky fill
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,xsH);
+      if(st.type==="cold"){
+        // cold air wedge behind (left of) front, steep slope back
+        ctx.fillStyle="rgba(74,144,255,0.16)";
+        ctx.beginPath(); ctx.moveTo(X(xf),gy);
+        for(var z=0;z<=12;z+=0.4){ ctx.lineTo(X(xf - z*45), Y(z)); }
+        ctx.lineTo(0,Y(12)); ctx.lineTo(0,gy); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle="rgba(74,144,255,0.7)"; ctx.lineWidth=2;
+        ctx.beginPath(); for(var z1=0;z1<=12;z1+=0.4){ var px=X(xf-z1*45), py=Y(z1); if(z1===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); } ctx.stroke();
+        // warm sector tint ahead
+        ctx.fillStyle="rgba(255,106,69,0.05)"; ctx.fillRect(X(xf),0,W-X(xf),gy);
+        // Cb at the nose
+        var bx=X(xf+25);
+        for(var k=0;k<7;k++){ puff(ctx,bx+(k%2?9:-9), Y(0.8+k*1.35), 16-k*0.8, 0.16); }
+        // anvil
+        ctx.fillStyle="rgba(219,233,246,0.14)";
+        ctx.beginPath(); ctx.ellipse(bx+34, Y(10.4), 62, 9, 0, 0, Math.PI*2); ctx.fill();
+        // rain shaft
+        ctx.strokeStyle="rgba(74,144,255,0.5)"; ctx.lineWidth=1;
+        for(var r=0;r<8;r++){ var rx=X(xf-15)+r*7; ctx.beginPath(); ctx.moveTo(rx+3,Y(0.9)); ctx.lineTo(rx,gy); ctx.stroke(); }
+      } else {
+        // retreating cold wedge ahead (right), shallow ramp up-right
+        ctx.fillStyle="rgba(74,144,255,0.13)";
+        ctx.beginPath(); ctx.moveTo(X(xf),gy);
+        for(var z2=0;z2<=6;z2+=0.3){ ctx.lineTo(X(xf + z2*110), Y(z2)); }
+        ctx.lineTo(W,Y(6)); ctx.lineTo(W,gy); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle="rgba(255,106,69,0.7)"; ctx.lineWidth=2;
+        ctx.beginPath(); for(var z3=0;z3<=6;z3+=0.3){ var qx=X(xf+z3*110), qy=Y(z3); if(z3===0) ctx.moveTo(qx,qy); else ctx.lineTo(qx,qy); } ctx.stroke();
+        ctx.fillStyle="rgba(255,106,69,0.05)"; ctx.fillRect(0,0,X(xf),gy);
+        // layered clouds along the ramp: Ns near, As mid, Ci far
+        for(var c=0;c<10;c++){ var km=xf+40+c*55, zc=clamp((km-xf)/110,0.4,6)+0.7;
+          if(km>XKM) break;
+          var rr = c<3 ? 15 : (c<6 ? 11 : 7), al = c<3 ? 0.2 : (c<6 ? 0.15 : 0.1);
+          puff(ctx, X(km), Y(zc+(c>=6?3.2:0)), rr, al);
+        }
+        // steady rain band ahead of surface front
+        ctx.strokeStyle="rgba(74,144,255,0.4)"; ctx.lineWidth=1;
+        for(var r2=0;r2<16;r2++){ var rx2=X(xf+15)+r2*9; if(rx2>X(xf+280)) break; ctx.beginPath(); ctx.moveTo(rx2+2,Y(1.2)); ctx.lineTo(rx2,gy); ctx.stroke(); }
+      }
+      // ground
+      ctx.fillStyle="rgba(20,38,58,0.9)"; ctx.fillRect(0,gy,W,xsH-gy);
+      // station mast
+      var sx=X(0);
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(sx,gy); ctx.lineTo(sx,gy-16); ctx.stroke();
+      ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(sx,gy-19,3.4,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="rgba(228,238,248,0.7)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText("YOUR STATION", sx, gy+4);
+      // wind arrow near station (from-direction)
+      var dir; // angle wind blows TOWARD, screen coords
+      if(st.type==="cold") dir = st.t<0 ? -Math.PI/4 : Math.PI/4;      // from SW -> NE ; from NW -> SE
+      else dir = st.t<0 ? -Math.PI*3/4 : -Math.PI/4;                    // from SE -> NW ; from SW -> NE
+      var ax=sx+ (st.type==="cold"?-46:46), ay=gy-34;
+      ctx.strokeStyle="#39d98a"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(ax-Math.cos(dir)*14, ay+Math.sin(dir)*14); ctx.lineTo(ax+Math.cos(dir)*14, ay-Math.sin(dir)*14); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(ax+Math.cos(dir)*14, ay-Math.sin(dir)*14);
+      ctx.lineTo(ax+Math.cos(dir+2.6)*7, ay-Math.sin(dir+2.6)*7+ (ay-Math.sin(dir)*14 - ay)*0 );
+      ctx.stroke();
+      ctx.fillStyle="#39d98a"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center";
+      var wlab = st.type==="cold" ? (st.t<0?"wind SW":"wind NW") : (st.t<0?"wind SE":"wind SW");
+      ctx.fillText(wlab, ax, ay+16);
+      /* ---- strip chart ---- */
+      ctx.strokeStyle="rgba(150,190,225,0.15)"; ctx.lineWidth=1;
+      ctx.strokeRect(40, scT, W-52, scH);
+      function TX(t){ return 40+(t+18)/30*(W-52); }
+      // temp + pressure traces
+      var Tlo=4, Thi=30, Plo=1000, Phi=1020;
+      function TY(v){ return scT+ (1-(v-Tlo)/(Thi-Tlo))*scH; }
+      function PY(v){ return scT+ (1-(v-Plo)/(Phi-Plo))*scH; }
+      ctx.strokeStyle="#ff6a45"; ctx.lineWidth=1.8; ctx.beginPath();
+      for(var tt=-18;tt<=12;tt+=0.25){ var x=TX(tt), y=TY(temps(st.type,tt)); if(tt===-18) ctx.moveTo(x,y); else ctx.lineTo(x,y); } ctx.stroke();
+      ctx.strokeStyle="rgba(228,238,248,0.8)"; ctx.lineWidth=1.4; ctx.beginPath();
+      for(var tp=-18;tp<=12;tp+=0.25){ var x2=TX(tp), y2=PY(press(st.type,tp)); if(tp===-18) ctx.moveTo(x2,y2); else ctx.lineTo(x2,y2); } ctx.stroke();
+      // frontal passage mark + time cursor
+      ctx.strokeStyle="rgba(150,190,225,0.25)"; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(TX(0),scT); ctx.lineTo(TX(0),scT+scH); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle="#00bfff"; ctx.lineWidth=1.6;
+      ctx.beginPath(); ctx.moveTo(TX(st.t),scT); ctx.lineTo(TX(st.t),scT+scH); ctx.stroke();
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="top";
+      ctx.fillStyle="#ff6a45"; ctx.textAlign="left"; ctx.fillText("TEMP", 44, scT+4);
+      ctx.fillStyle="rgba(228,238,248,0.8)"; ctx.fillText("PRESSURE", 44, scT+14);
+      ctx.fillStyle="#00bfff"; ctx.textAlign="center"; ctx.fillText("NOW", TX(st.t), scT+scH+4);
+      ctx.fillStyle="rgba(150,190,225,0.5)"; ctx.fillText("FRONT PASSES", TX(0), scT-11);
+      // readouts + verdict
+      var Tn=temps(st.type,st.t), Pn=press(st.type,st.t);
+      document.getElementById("fr-temp").textContent=Math.round(Tn)+"\u00b0C";
+      document.getElementById("fr-pres").textContent=Pn.toFixed(1)+" hPa";
+      var v=document.getElementById("fr-verdict"), m;
+      if(st.type==="cold"){
+        if(st.t<-8) m="Warm, humid, a fine afternoon \u2014 but the western horizon is stacking up and the pressure has started to slip.";
+        else if(st.t<-1) m="Towers building to the west, wind picking up out of the southwest, pressure falling fast. It's coming.";
+        else if(st.t<=1.5) m="Frontal passage: a sharp line of heavy showers, the wind veers SW\u2192NW in one gust, the temperature drops, and the pressure bottoms out.";
+        else m="Behind the front: cold, crystal-clear air, gusty northwest wind, pressure climbing. The whole event took an hour.";
+      } else {
+        if(st.t<-12) m="High wispy cirrus drifting in \u2014 the warm front's calling card, a full day ahead of the rain.";
+        else if(st.t<-5) m="The deck thickens and lowers: cirrostratus, then altostratus. Pressure falling steadily. Rain is hours away, and everyone can feel it.";
+        else if(st.t<0) m="Low nimbostratus and steady, soaking rain. No drama, just persistence \u2014 warm-front rain is a marathon, not a sprint.";
+        else m="The front has passed: rain tapers, the air turns mild and muggy, wind swings to the southwest. You're in the warm sector now \u2014 watch for the cold front next.";
+      }
+      v.innerHTML="<b>"+(st.t<0?"T minus "+Math.abs(st.t).toFixed(1)+" h":"T plus "+st.t.toFixed(1)+" h")+"</b>"+m;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("fr-type").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.type=b.getAttribute("data-t");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b ? "true":"false");
+        draw();
+      });
+      document.getElementById("fr-t").addEventListener("input", function(){
+        st.t=+this.value;
+        document.getElementById("fr-t-v").textContent=(st.t<0?"\u2212":"+")+Math.abs(st.t).toFixed(1)+" h";
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE STORM-MODE MIXER (Module 09)
+     ===================================================================== */
+  var Mode = (function(){
+    var cv = document.getElementById("cv-mode");
+    var st = {cape:2500, shear:45};
+    function classify(){
+      if(st.cape<300) return {key:"none", mode:"FAIR WEATHER", haz:"\u2014"};
+      if(st.shear<20) return {key:"pulse", mode:"PULSE STORM", haz:"brief downpour \u00b7 small hail"};
+      if(st.shear<35) return {key:"multi", mode:"MULTICELL LINE", haz:"damaging gusts \u00b7 hail"};
+      if(st.cape>=1000){
+        var sig = st.cape>=2500 && st.shear>=50;
+        return {key:"super", mode: sig?"SUPERCELL (significant)":"SUPERCELL", haz: sig?"giant hail \u00b7 strong tornadoes":"large hail \u00b7 tornado possible"};
+      }
+      return {key:"lowtop", mode:"LOW-TOPPED CELLS", haz:"gusty squalls \u00b7 graupel"};
+    }
+    function puff(ctx,x,y,r,alpha){ ctx.fillStyle="rgba(219,233,246,"+alpha+")"; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); }
+    function draw(){
+      var f=fit(cv,0.68), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var gy=H-26;
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,gy);
+      ctx.fillStyle="rgba(20,38,58,0.9)"; ctx.fillRect(0,gy,W,H-gy);
+      var res=classify();
+      var topY = lerp(gy-30, 22, clamp(st.cape/4500,0,1));     // taller with CAPE
+      var lean = clamp(st.shear/70,0,1)*0.5;                    // rightward lean with shear
+      function towerX(y){ return W*0.42 + (gy-y)*lean; }
+      // shear profile arrows, left edge
+      for(var s=0;s<4;s++){ var zy=gy-(s+1)*(gy-30)/4.6, ln=4+(st.shear/70)*30*(s+1)/4;
+        ctx.strokeStyle="rgba(0,191,255,0.55)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.moveTo(18,zy); ctx.lineTo(18+ln,zy); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(18+ln,zy); ctx.lineTo(18+ln-4,zy-3); ctx.moveTo(18+ln,zy); ctx.lineTo(18+ln-4,zy+3); ctx.stroke();
+      }
+      ctx.fillStyle="rgba(0,191,255,0.6)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillText("WINDS ALOFT", 14, 8);
+      if(res.key==="none"){
+        ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.arc(W*0.78, 46, 16, 0, Math.PI*2); ctx.stroke();
+        for(var r=0;r<8;r++){ var an=r*Math.PI/4; ctx.beginPath(); ctx.moveTo(W*0.78+Math.cos(an)*21,46+Math.sin(an)*21); ctx.lineTo(W*0.78+Math.cos(an)*26,46+Math.sin(an)*26); ctx.stroke(); }
+        puff(ctx, W*0.3, gy-26, 13, 0.18); puff(ctx, W*0.44, gy-30, 15, 0.16); puff(ctx, W*0.6, gy-24, 11, 0.15);
+      } else if(res.key==="pulse" || res.key==="lowtop"){
+        var n=Math.max(4, Math.round((gy-topY)/26));
+        for(var k=0;k<n;k++){ var y=gy-14-k*(gy-14-topY)/(n-1);
+          puff(ctx, towerX(y)+(k%2?8:-8), y, 17-k*0.6, 0.18); }
+        if(st.cape>800){ ctx.fillStyle="rgba(219,233,246,0.13)"; ctx.beginPath(); ctx.ellipse(towerX(topY)+10, topY, 46, 8, 0, 0, Math.PI*2); ctx.fill(); }
+        ctx.strokeStyle="rgba(74,144,255,0.5)"; ctx.lineWidth=1;
+        for(var rr=0;rr<7;rr++){ var rx=towerX(gy)-20+rr*6; ctx.beginPath(); ctx.moveTo(rx+2,gy-40); ctx.lineTo(rx,gy); ctx.stroke(); }
+      } else if(res.key==="multi"){
+        var xs=[W*0.3, W*0.46, W*0.62], hts=[0.55, 1.0, 0.75];
+        for(var c=0;c<3;c++){ var ct=lerp(gy-30, topY, hts[c]);
+          var n2=Math.max(3, Math.round((gy-ct)/26));
+          for(var k2=0;k2<n2;k2++){ var y2=gy-14-k2*(gy-14-ct)/(n2-1);
+            puff(ctx, xs[c]+(gy-y2)*lean+(k2%2?7:-7), y2, 15-k2*0.5, 0.17); }
+          if(c===1){ ctx.strokeStyle="rgba(74,144,255,0.5)"; ctx.lineWidth=1;
+            for(var r3=0;r3<6;r3++){ var rx3=xs[1]-14+r3*6; ctx.beginPath(); ctx.moveTo(rx3+2,gy-46); ctx.lineTo(rx3,gy); ctx.stroke(); } }
+        }
+        ctx.fillStyle="rgba(219,233,246,0.12)";
+        ctx.beginPath(); ctx.ellipse(W*0.52+(gy-topY)*lean*0.8, topY+6, W*0.2, 9, 0, 0, Math.PI*2); ctx.fill();
+        // gust front arc
+        ctx.strokeStyle="rgba(0,191,255,0.6)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.arc(W*0.46, gy+30, 54, Math.PI*1.15, Math.PI*1.85); ctx.stroke();
+        ctx.fillStyle="rgba(0,191,255,0.6)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center";
+        ctx.fillText("gust front spawns new cells", W*0.46, gy+8);
+      } else { // supercell
+        var n3=Math.max(6, Math.round((gy-topY)/24));
+        for(var k3=0;k3<n3;k3++){ var y3=gy-16-k3*(gy-16-topY)/(n3-1);
+          puff(ctx, towerX(y3)+(k3%2?8:-8), y3, 18-k3*0.5, 0.18); }
+        // anvil streaming downshear + overshooting top
+        ctx.fillStyle="rgba(219,233,246,0.16)";
+        ctx.beginPath(); ctx.ellipse(towerX(topY)+W*0.17, topY+4, W*0.24, 10, 0, 0, Math.PI*2); ctx.fill();
+        puff(ctx, towerX(topY), topY-10, 13, 0.22);
+        // displaced precip/hail core
+        ctx.strokeStyle="rgba(74,144,255,0.55)"; ctx.lineWidth=1;
+        var coreX=towerX(gy)+W*0.14;
+        for(var r4=0;r4<9;r4++){ var rx4=coreX-24+r4*6; ctx.beginPath(); ctx.moveTo(rx4+3,gy-70); ctx.lineTo(rx4,gy); ctx.stroke(); }
+        ctx.fillStyle="rgba(159,214,255,0.8)";
+        for(var hh=0;hh<5;hh++){ ctx.beginPath(); ctx.arc(coreX-18+hh*9, gy-8-(hh%2)*10, 2, 0, Math.PI*2); ctx.fill(); }
+        // rotating mesocyclone + wall cloud
+        var mx=towerX(gy-30);
+        ctx.strokeStyle="rgba(0,191,255,0.8)"; ctx.lineWidth=1.8;
+        ctx.beginPath(); ctx.arc(mx, gy-46, 17, 0.4, 2.4); ctx.stroke();
+        ctx.beginPath(); ctx.arc(mx, gy-46, 17, 3.5, 5.6); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(mx+Math.cos(2.4)*17, gy-46+Math.sin(2.4)*17); ctx.lineTo(mx+Math.cos(2.4)*17-5, gy-46+Math.sin(2.4)*17-2); ctx.stroke();
+        ctx.fillStyle="rgba(219,233,246,0.22)"; ctx.fillRect(mx-14, gy-26, 28, 12);
+        ctx.fillStyle="rgba(150,190,225,0.6)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+        ctx.fillText("rotating updraft", mx, gy-78);
+        // inflow arrow
+        ctx.strokeStyle="#39d98a"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.moveTo(W*0.88, gy-8); ctx.lineTo(mx+30, gy-12); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(mx+30,gy-12); ctx.lineTo(mx+38,gy-17); ctx.moveTo(mx+30,gy-12); ctx.lineTo(mx+39,gy-8); ctx.stroke();
+        ctx.fillStyle="#39d98a"; ctx.fillText("warm inflow", W*0.8, gy-28);
+      }
+      document.getElementById("md-mode").textContent=res.mode;
+      document.getElementById("md-haz").textContent=res.haz;
+      var v=document.getElementById("md-verdict"), m;
+      if(res.key==="none") m="Not enough fuel. Parcels that get lifted just sink back \u2014 fair-weather cumulus at best. No CAPE, no storm.";
+      else if(res.key==="pulse") m="Fuel but no organization: the storm rains into its own updraft and chokes in 30\u201345 minutes. Loud, wet, brief.";
+      else if(res.key==="multi") m="Shear tilts the storms so each cell's cold outflow triggers the next \u2014 an assembly line of cells marching as a cluster or squall line.";
+      else if(res.key==="lowtop") m="Plenty of organization but thin fuel \u2014 sheared little cells. Common in cool seasons; still watch the gusts.";
+      else m="Strong deep shear + real CAPE: the updraft tilts, breathes, and begins to rotate. One storm, one persistent rotating updraft \u2014 the supercell owns the sky for hours.";
+      v.innerHTML="<b>"+res.mode.charAt(0)+res.mode.slice(1).toLowerCase()+"</b>"+m;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("md-cape").addEventListener("input", function(){ st.cape=+this.value; document.getElementById("md-cape-v").textContent=st.cape+" J/kg"; draw(); });
+      document.getElementById("md-shear").addEventListener("input", function(){ st.shear=+this.value; document.getElementById("md-shear-v").textContent=st.shear+" kt"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB -- THE CYCLONE WAVE (Module 09)
+     ===================================================================== */
+  var Cyc = (function(){
+    var cv = document.getElementById("cv-cyc");
+    var st = {s:45};
+    function bez(p0,p1,p2,t){ var u=1-t; return [u*u*p0[0]+2*u*t*p1[0]+t*t*p2[0], u*u*p0[1]+2*u*t*p1[1]+t*t*p2[1]]; }
+    function bezT(p0,p1,p2,t){ var u=1-t; return [2*u*(p1[0]-p0[0])+2*t*(p2[0]-p1[0]), 2*u*(p1[1]-p0[1])+2*t*(p2[1]-p1[1])]; }
+    function symbols(ctx, p0,p1,p2, t0,t1, kind, color, side){
+      var n=Math.max(2, Math.round((t1-t0)*6));
+      for(var i=0;i<n;i++){
+        var t=t0+(t1-t0)*(i+0.5)/n;
+        var p=bez(p0,p1,p2,t), tg=bezT(p0,p1,p2,t);
+        var L=Math.hypot(tg[0],tg[1])||1; tg=[tg[0]/L, tg[1]/L];
+        var nm=[-tg[1]*side, tg[0]*side];
+        var k = kind==="alt" ? (i%2 ? "tri":"semi") : kind;
+        ctx.fillStyle=color;
+        if(k==="tri"){
+          ctx.beginPath();
+          ctx.moveTo(p[0]-tg[0]*5, p[1]-tg[1]*5);
+          ctx.lineTo(p[0]+tg[0]*5, p[1]+tg[1]*5);
+          ctx.lineTo(p[0]+nm[0]*9, p[1]+nm[1]*9);
+          ctx.closePath(); ctx.fill();
+        } else {
+          ctx.save(); ctx.translate(p[0],p[1]); ctx.rotate(Math.atan2(tg[1],tg[0])); ctx.scale(1, side);
+          ctx.beginPath(); ctx.arc(0,0,5.5,Math.PI,0,true); ctx.closePath(); ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+    function strokeBez(ctx,p0,p1,p2,t0,t1,color,width){
+      ctx.strokeStyle=color; ctx.lineWidth=width; ctx.beginPath();
+      var st0=bez(p0,p1,p2,t0); ctx.moveTo(st0[0],st0[1]);
+      for(var t=t0;t<=t1+0.001;t+=(t1-t0)/24){ var p=bez(p0,p1,p2,Math.min(t,t1)); ctx.lineTo(p[0],p[1]); }
+      ctx.stroke();
+    }
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var sc=st.s/100, cx=W*0.5, cy=H*0.42, R=Math.min(W,H)*0.3;
+      var w=clamp(sc/0.7,0,1);
+      var p=Math.round(1008-34*sc);
+      // isobars
+      if(sc>0.12){
+        var rings=1+Math.floor(sc*4);
+        ctx.strokeStyle="rgba(228,238,248,0.22)"; ctx.lineWidth=1;
+        for(var k=1;k<=rings;k++){
+          ctx.beginPath(); ctx.ellipse(cx, cy, R*0.34*k, R*0.28*k, -0.2, 0, Math.PI*2); ctx.stroke();
+        }
+      }
+      // front geometry (lerp straight -> full wave)
+      function LP(a,b){ return [lerp(a[0],b[0],w), lerp(a[1],b[1],w)]; }
+      var C=[cx,cy];
+      var coldEnd=LP([cx-R*1.45,cy],[cx-R*0.75,cy+R*1.25]);
+      var coldCtl=LP([cx-R*0.7,cy],[cx-R*0.7,cy+R*0.35]);
+      var warmEnd=LP([cx+R*1.45,cy],[cx+R*1.3,cy+R*0.6]);
+      var warmCtl=LP([cx+R*0.7,cy],[cx+R*0.62,cy+R*0.05]);
+      var occ=clamp((sc-0.65)/0.35,0,1);
+      var stage, vmsg;
+      if(sc<0.12){
+        // stationary front: alternating symbols opposite sides
+        strokeBez(ctx,C,coldCtl,coldEnd,0,1,"#4a90ff",2);
+        strokeBez(ctx,C,warmCtl,warmEnd,0,1,"#ff6a45",2);
+        symbols(ctx,C,coldCtl,coldEnd,0.05,1,"tri","#4a90ff",-1);
+        symbols(ctx,C,warmCtl,warmEnd,0.05,1,"semi","#ff6a45",-1);
+        stage="Stationary front"; vmsg="Two air masses lean on each other and neither budges. The boundary just sits \u2014 until a ripple of low pressure starts running along it.";
+      } else if(occ<=0){
+        strokeBez(ctx,C,coldCtl,coldEnd,0,1,"#4a90ff",2.4);
+        strokeBez(ctx,C,warmCtl,warmEnd,0,1,"#ff6a45",2.4);
+        symbols(ctx,C,coldCtl,coldEnd,0.08,1,"tri","#4a90ff",-1);
+        symbols(ctx,C,warmCtl,warmEnd,0.08,1,"semi","#ff6a45",1);
+        stage = sc<0.4 ? "Wave forms \u2014 birth" : "Open wave \u2014 deepening";
+        vmsg = sc<0.4
+          ? "A kink appears on the boundary: warm air noses poleward, cold air digs in behind. A low is born at the crest of the wave."
+          : "The classic comma: warm front out ahead, cold front swinging in behind, and the warm sector between them. The low deepens fast at this stage.";
+      } else {
+        // occluded: cold front has caught the warm front
+        var tp=occ*0.5;
+        strokeBez(ctx,C,warmCtl,warmEnd,0,tp,"#b46bff",2.6);
+        symbols(ctx,C,warmCtl,warmEnd,0.04,tp,"alt","#b46bff",1);
+        strokeBez(ctx,C,warmCtl,warmEnd,tp,1,"#ff6a45",2.4);
+        symbols(ctx,C,warmCtl,warmEnd,Math.max(tp,0.08),1,"semi","#ff6a45",1);
+        var T=bez(C,warmCtl,warmEnd,tp);
+        var cCtl=[lerp(coldCtl[0],T[0],0.35), lerp(coldCtl[1],T[1],0.35)];
+        strokeBez(ctx,T,cCtl,coldEnd,0,1,"#4a90ff",2.4);
+        symbols(ctx,T,cCtl,coldEnd,0.08,1,"tri","#4a90ff",-1);
+        stage="Occluded \u2014 mature";
+        vmsg="The faster cold front has caught the warm front and lifted the warm sector off the ground \u2014 the purple occlusion. Cut off from its fuel, the low fills and winds down over the next couple of days.";
+      }
+      // low centre
+      ctx.fillStyle="#ff6a45"; ctx.font="700 24px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillText("L", cx, cy-2);
+      ctx.font="10px ui-monospace, monospace"; ctx.fillText(p+"", cx, cy+16);
+      if(sc>=0.25 && occ<0.5){
+        ctx.fillStyle="rgba(255,106,69,0.5)"; ctx.font="10px ui-monospace, monospace";
+        ctx.fillText("WARM SECTOR", cx+R*0.35, cy+R*0.55);
+      }
+      document.getElementById("cy-p").textContent=p+" hPa";
+      document.getElementById("cy-stage").textContent=stage;
+      document.getElementById("cy-s-v").textContent=stage;
+      document.getElementById("cy-verdict").innerHTML="<b>"+stage+"</b>"+vmsg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("cy-s").addEventListener("input", function(){ st.s=+this.value; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
+    atmosphere: function(){ Atmos(); },
     heat:      function(){ HeatModes(); HeatRad(); },
-    stability: function(){ Parcel(); CapeIntegral(); },
     moisture:  function(){ Moist(); },
-    wind:      function(){ Cor(); Geo(); }
+    pressure:  function(){ Iso(); Alti(); },
+    wind:      function(){ Cor(); Geo(); },
+    stability: function(){ Parcel(); CapeIntegral(); },
+    clouds:    function(){ Ptype(); },
+    fronts:    function(){ Front(); },
+    severe:    function(){ Mode(); Cyc(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
