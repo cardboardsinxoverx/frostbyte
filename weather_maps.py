@@ -3962,6 +3962,38 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                       f"gate OFF (axes may cross tropical cyclones).")
                 vort_src = None
 
+        # --- Westerlies reference profile (bounded domains): the drawn
+        # axes are WAVES IN THE WESTERLIES, and the products' junk class
+        # (subtropical highs, TUTT blobs, monsoon structure) lives where
+        # the background zonal flow dies. Row-mean u by TRUE latitude row
+        # (like the z detrend), lightly smoothed; the gate below compares
+        # an axis' best row against the domain's westerly maximum, so the
+        # criterion is unit-free and hemisphere-symmetric. NB a WARM-CORE
+        # temperature test was tried for this first and measured USELESS
+        # at-level: the 700 Gulf high is 0.75 K COLD-core against its
+        # annulus (maritime air beside the baking TX plateau) while the
+        # legitimate 500 CO dome is +1.3 K WARM-core — same-level dT
+        # separates the wrong way around.
+        u_row_lat = u_row_prof = None
+        u_ref = 0.0
+        if not wraps:
+            try:
+                us_ = _prep(np.asarray(u, float))
+                ufin_ = np.isfinite(us_)
+                ucnt_ = ufin_.sum(axis=1)
+                usum_ = np.where(ufin_, us_, 0.0).sum(axis=1)
+                pu_ = np.where(ucnt_ > 0, usum_ / np.maximum(ucnt_, 1),
+                               np.nan)
+                oku_ = np.isfinite(pu_)
+                if oku_.sum() >= 8:
+                    pu_[oku_] = gaussian_filter(pu_[oku_], sigma=3.0,
+                                                mode='nearest')
+                    u_row_lat, u_row_prof = lat_src[oku_], pu_[oku_]
+                    u_ref = float(np.nanmax(u_row_prof))
+            except Exception:
+                u_row_lat = u_row_prof = None
+                u_ref = 0.0
+
         # === 1. Conformal working plane ===
         lat_c = 0.5 * (lat_src[0] + lat_src[-1])
         lon_c = 0.5 * (lon_src[0] + lon_src[-1])
@@ -4165,6 +4197,29 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     continue                  # open wave / runs into missing data
                 clat_c = float(plat[j, i])
                 clon_c = float(plon[j, i])
+                if kind == 'high' and u_row_prof is not None \
+                        and u_ref > 0.0 and float(np.interp(
+                            clat_c, u_row_lat, u_row_prof)) < 0.25 * u_ref:
+                    # Barotropic (subtropical-belt) closed high: closed
+                    # 3200/5880-class highs whose centre row carries <25%
+                    # of the domain's westerly maximum ARE the subtropical
+                    # high, not a wave crest — no axes through them (Evan:
+                    # nothing barotropic; the 700 NW-Gulf 3200 high kept
+                    # sprouting a ridge stub). Same suppression machinery
+                    # as a TC: no anchor, no seeds, κ zeroed and axes
+                    # trimmed within the disc. A warm-core temperature
+                    # test was measured and rejected (see the westerlies-
+                    # profile comment); midlat blocking highs keep their
+                    # anchors — their latitude rows stay westerly.
+                    m_c = float(m[j, i])
+                    tc_centers.append((float(GX[j, i]), float(GY[j, i]),
+                                       700.0 * m_c))
+                    closed_mask_any |= reg
+                    print(f"  🏝️ barotropic high @ ({clat_c:.1f}N, "
+                          f"{abs(clon_c):.1f}"
+                          f"{'E' if clon_c >= 0 else 'W'}) — suppressing "
+                          f"axes within 700 km")
+                    continue
                 if vort_p is not None and kind == 'low' \
                         and float(np.nanmax(vort_p[reg])) >= tc_vort_thresh:
                     # tropical cyclone: no anchor, no seeds, κ veto zone
@@ -4418,12 +4473,25 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             # on min_len while the long southern piece died on depth —
             # together they were one 47N–31N axis that passes everything).
             # Merge chains whose closest ENDPOINTS sit within 400 earth-km
-            # when the joining segment continues both chains' end
-            # directions (within 60°) — direction-gating keeps parallel
-            # neighbouring loci separate where a bigger NN gap limit
-            # would zigzag between them.
+            # when the joining segment roughly continues both chains' end
+            # directions (within ~75°) — direction-gating keeps parallel
+            # neighbouring loci separate where a bigger NN gap limit would
+            # zigzag between them (side-by-side chains join ⊥ to their
+            # tangents, dot ≈ 0, blocked at any sane angle). 75° not 60°:
+            # same-crest fragments on a TILTED crest meet end-to-end with
+            # a sideways JOG (the 13Z 700 MT ridge split 387+177 km at a
+            # kink and both halves died at min_len while the analyst —
+            # and Evan — clearly draws one ridge there).
             def _end_tan(L, at_end):
-                Q = np.asarray(L[-3:] if at_end else L[:3][::-1], float)
+                """Unit direction of travel THROUGH the given end: at the
+                tail (at_end) the outgoing direction, at the head the
+                continuation direction away from the head. NB the head
+                branch originally reversed the slice, which NEGATED the
+                tangent — a perfect end-to-end continuation then scored
+                join·tb = −1 and was rejected while a U-turn scored +1,
+                so same-crest fragments (the 13Z 700 MT ridge, dots
+                0.98/−0.96) could never merge."""
+                Q = np.asarray(L[-3:] if at_end else L[:3], float)
                 v_ = Q[-1] - Q[0]
                 n_ = np.hypot(*v_)
                 return v_ / n_ if n_ > 1e-9 else np.zeros(2)
@@ -4443,6 +4511,10 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                 if best is None or d_ < best[0]:
                                     best = (d_, ea, eb)
                         d_, ea, eb = best
+                        if os.environ.get('FB_AXES_DEBUG') and \
+                                d_ < 900.0 * mmed:
+                            print(f"      merge? d {d_ / mmed:.0f} km "
+                                  f"nA {len(La)} nB {len(Lb)}")
                         if d_ > 400.0 * mmed or d_ < 1e-6:
                             continue
                         Aor = La if ea == -1 else La[::-1]   # ends at join
@@ -4451,7 +4523,10 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         join = join / max(np.hypot(*join), 1e-9)
                         ta = _end_tan(Aor, True)
                         tb = _end_tan(Bor, False)
-                        if float(ta @ join) < 0.5 or float(join @ tb) < 0.5:
+                        if os.environ.get('FB_AXES_DEBUG'):
+                            print(f"      merge dots {float(ta @ join):.2f} "
+                                  f"{float(join @ tb):.2f}")
+                        if float(ta @ join) < 0.25 or float(join @ tb) < 0.25:
                             continue
                         lines[a_i] = Aor + Bor
                         del lines[b_i]
@@ -4481,8 +4556,12 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     added, why_e = 0, 'leash'
                     for _ in range(60):
                         tail = np.asarray(L[-1], float)
-                        prev = np.asarray(L[-2], float)
-                        d_ = tail - prev
+                        # End direction from a ~5-point baseline: a raw NN
+                        # chain's final segment can zigzag, and a 2-point
+                        # tangent then aims the walk back over the chain
+                        # (every extension died 'curl' on step one).
+                        back = np.asarray(L[max(0, len(L) - 5):-1], float)
+                        d_ = tail - back.mean(axis=0)
                         n_ = np.hypot(*d_)
                         if n_ < 1e-9:
                             why_e = 'degenerate'
@@ -4497,11 +4576,24 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         if np.hypot(*(s_ - tail)) > 2.5 * stp:
                             why_e = 'jump'
                             break             # locus jumped: different wave
-                        if len(L) > 4:
-                            DD = np.hypot(
-                                np.asarray(L[:-2], float)[:, 0] - s_[0],
-                                np.asarray(L[:-2], float)[:, 1] - s_[1])
-                            if float(DD.min()) < 0.9 * stp:
+                        if min_seed_lat is not None and \
+                                abs(float(I_lat([[s_[1], s_[0]]])[0])) \
+                                < float(min_seed_lat):
+                            # The extension NEVER enters the tropical belt,
+                            # seed_lat_only or not: a southward dig earns
+                            # its belt points from a TRACE (wave evidence);
+                            # an extension is the engine following a locus,
+                            # and equatorward that locus is the subtropical
+                            # ridge/TUTT belt itself.
+                            why_e = 'belt'
+                            break
+                        if len(L) > 8:
+                            # curl guard vs the chain BODY (the ~6 points
+                            # nearest the tail are legitimately close)
+                            body = np.asarray(L[:-6], float)
+                            DD = np.hypot(body[:, 0] - s_[0],
+                                          body[:, 1] - s_[1])
+                            if float(DD.min()) < 0.6 * stp:
                                 why_e = 'curl'
                                 break         # curled back onto itself
                         L.append((float(s_[0]), float(s_[1])))
@@ -4619,6 +4711,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             ml = np.asarray(I_m(p[:, ::-1]), float)
             z_axis = I_zdep(p[:, ::-1])
             amp_pt = np.full(len(p), -np.inf)
+            mean_pt = np.full(len(p), -np.inf)
             # Bounded domains add an 800 km probe: a planetary-scale ridge
             # keeps its ±300/500 km flanks inside its own dome (the Rockies
             # ridge measured 9 m there) — the broadest waves only show their
@@ -4633,15 +4726,23 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 # fmin is the pairwise nanmin: NaN only when BOTH flanks are
                 # off the data (no all-NaN-slice warnings)
                 with np.errstate(invalid='ignore'):
-                    amp = np.fmin(sgn * (zp - z_axis), sgn * (zm - z_axis))
+                    a1 = sgn * (zp - z_axis)
+                    a2 = sgn * (zm - z_axis)
+                    amp = np.fmin(a1, a2)
+                    mn = np.where(np.isfinite(a1) & np.isfinite(a2),
+                                  0.5 * (a1 + a2),
+                                  np.where(np.isfinite(a1), a1, a2))
                 amp_pt = np.maximum(amp_pt,
                                     np.where(np.isfinite(amp), amp, -np.inf))
+                mean_pt = np.maximum(mean_pt,
+                                     np.where(np.isfinite(mn), mn, -np.inf))
             amp_pt = np.where(np.isfinite(amp_pt), amp_pt, 0.0)
-            return amp_pt, ok
+            mean_pt = np.where(np.isfinite(mean_pt), mean_pt, 0.0)
+            return amp_pt, mean_pt, ok
 
         def _flank_depth(pts, sgn):
             """The axis' single best cross-axis amplitude (gate scalar)."""
-            amp_pt, ok = _flank_profile(pts, sgn)
+            amp_pt, _mn, ok = _flank_profile(pts, sgn)
             return float(np.nanmax(amp_pt[ok])) if ok.any() else 0.0
 
         def _closed_center_seeds(kind_want, sgn):
@@ -4760,6 +4861,15 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                 if p_ is not None)
                 cand_list = [(line, False, np.inf, True)
                              for line in _snap_axis_pool(pool, sgn)]
+                if os.environ.get('FB_AXES_DEBUG'):
+                    for _li, (_l, _t, _a, _s) in enumerate(cand_list):
+                        _e = pc.transform_points(
+                            work,
+                            np.array([_l[0][0], _l[-1][0]]) * 1000.0,
+                            np.array([_l[0][1], _l[-1][1]]) * 1000.0)
+                        print(f"      chain {kind}#{_li} n={len(_l)} "
+                              f"({_e[0][1]:.1f}N,{_e[0][0]:.1f}) -> "
+                              f"({_e[1][1]:.1f}N,{_e[1][0]:.1f})")
             else:
                 cand_list = [(None, te, ar, False)
                              for (_sx, _sy, te, ar) in seed_list]
@@ -4805,8 +4915,37 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     # synthetic dome probe chained its east trough into the
                     # flat subtropical corner, and the length cap then
                     # amputated the real wave in the window fight.
-                    amp_pt, okp = _flank_profile(pts, sgn)
+                    amp_pt, _mnp, okp = _flank_profile(pts, sgn)
                     keepm = okp & (amp_pt > 0.15 * cint)
+                    if kind == 'RIDGE':
+                        # Relative tail trim, ridges only: a crest locus
+                        # fades gradually into the subtropical plateau, and
+                        # the absolute floor alone let the 500 axis trail
+                        # to 34N through 10-16 m mush (Evan flagged the
+                        # tail twice). The axis ends where its depth falls
+                        # under 30% of ITS OWN peak — the same self-scaling
+                        # idea as the κ end-trim. Troughs keep their
+                        # approved extents (their valleys end sharply; the
+                        # absolute floor suffices).
+                        pk_a = float(np.nanmax(np.where(okp, amp_pt,
+                                                        -np.inf)))
+                        if np.isfinite(pk_a) and pk_a > 0.0:
+                            # ENDS only — a per-point relative floor split
+                            # the axis at interior wiggles (the tangent
+                            # jitter around a closed-contour ring) and
+                            # shredded both the 500 crest and the 700
+                            # plains ridge into sub-min_len fragments.
+                            rel_ok = np.where(okp, amp_pt, -np.inf) \
+                                >= 0.30 * pk_a
+                            if rel_ok.any():
+                                f_ = int(np.argmax(rel_ok))
+                                l_ = int(len(rel_ok) - 1
+                                         - np.argmax(rel_ok[::-1]))
+                                emask = np.zeros(len(rel_ok), dtype=bool)
+                                emask[f_:l_ + 1] = True
+                                keepm &= emask
+                            else:
+                                keepm &= False
                 elif detrended:
                     # Perturbation-amplitude end-trim: κ alone is BLIND to
                     # amplitude (near-flat contours wiggle tightly, so weak-
@@ -4844,8 +4983,17 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     dedge = np.asarray(I_edge(Pk), float)
                     keepm &= dedge >= 120.0
                     if os.environ.get('FB_AXES_DEBUG'):
+                        _e0 = pc.transform_points(
+                            work, np.array([pts[0][0] * 1000.0]),
+                            np.array([pts[0][1] * 1000.0]))[0]
+                        _e1 = pc.transform_points(
+                            work, np.array([pts[-1][0] * 1000.0]),
+                            np.array([pts[-1][1] * 1000.0]))[0]
                         print(f"      keepm edge-margin: {int(keepm.sum())}"
-                              f"/{len(keepm)}")
+                              f"/{len(keepm)} dedge med "
+                              f"{float(np.nanmedian(dedge)):.0f} km  ends "
+                              f"({_e1[1]:.1f}N,{_e1[0]:.1f}E)<-"
+                              f"({_e0[1]:.1f}N,{_e0[0]:.1f}E)")
                 if min_seed_lat is not None and not seed_lat_only:
                     # The belt floor is a contract on DRAWN PIXELS, not just
                     # seeds — the v=0 forks hard-clipped every axis point
@@ -4856,32 +5004,83 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     # deep subtropics, real digs may still reach south.
                     lat_pts = np.abs(np.asarray(I_lat(Pk), float))
                     keepm &= lat_pts >= float(min_seed_lat)
+                if snapped:
+                    # Bridge invalid dips before picking the run: hard
+                    # per-point floors turned ONE shallow sample into an
+                    # axis-splitting cut (at 700 the plains ridge lost the
+                    # run fight to the Gulf tail; at 500 the crest shrank
+                    # to its 38-43N core). Short gaps (≤5 pts ≈ 110 km)
+                    # bridge unconditionally; wider ones (≤12 pts ≈ 270 km)
+                    # bridge only while the crest still EXISTS through the
+                    # dip (min-flank stays positive) — a significance sag
+                    # must not split an axis whose crest never vanishes
+                    # (the 13Z 700 MT ridge split 467+177 km across one
+                    # shallow-but-real saddle and both halves died at
+                    # min_len), while boundary tails and genuine crest
+                    # loss still split.
+                    amp_b, _mb, ok_b = _flank_profile(pts, sgn)
+                    idxk = np.where(keepm)[0]
+                    for a_, b_ in zip(idxk[:-1], idxk[1:]):
+                        gap_ = b_ - a_
+                        if 1 < gap_ <= 5:
+                            keepm[a_:b_] = True
+                        elif 5 < gap_ <= 12 and bool(
+                                np.all(ok_b[a_:b_] & (amp_b[a_:b_] > 2.0))):
+                            keepm[a_:b_] = True
                 strong = np.where(keepm)[0]
                 if len(strong) < 3:
                     continue
+                if snapped:
+                    # contiguous VALID runs — the first..last span would
+                    # silently bridge every gap regardless of size. Gate
+                    # the LONGEST run now; every other run ≥3 pts re-enters
+                    # the candidate queue as its own axis: one chain can
+                    # carry two real waves separated by a flat stretch (at
+                    # 700 the plains ridge, valid 42-49N, lost the run
+                    # fight to the Gulf ridge, valid 24-33N, and vanished —
+                    # an analyst draws both), and dedup already owns any
+                    # overlap.
+                    grp = [g for g in np.split(
+                        strong, np.where(np.diff(strong) > 1)[0] + 1)
+                        if len(g) >= 3]
+                    if not grp:
+                        continue
+                    grp.sort(key=len, reverse=True)
+                    strong = grp[0]
+                    for g_ in grp[1:]:
+                        cand_list.append(
+                            (pts[int(g_[0]):int(g_[-1]) + 1],
+                             touches_edge, area, True))
                 pts = pts[int(strong[0]):int(strong[-1]) + 1]
                 kv = kv[int(strong[0]):int(strong[-1]) + 1]
-                if kind == 'TROUGH' and detrended and not wraps \
-                        and len(pts) > 3:   # raw mode (longwave_km=None) uncapped
+                if detrended and not wraps and len(pts) > 3 \
+                        and (kind == 'TROUGH' or snapped):
+                    # raw mode (longwave_km=None) uncapped
                     # SHORTWAVE length focus (troughs, bounded domains): the
                     # eddy valley of a continental trough is uniformly deep
                     # and uniformly curved, so neither the amplitude nor the
                     # κ end-trim can shorten an axis riding it end to end
                     # (the east-coast axis drew Quebec→27N as one ~2200 km
                     # line). A shortwave IS a bounded-scale kink: when the
-                    # trace runs past ~1550 km, keep the contiguous ~1400 km
-                    # window with the greatest ∫κ ds — the axis collapses
-                    # onto the wave the vorticity lobes mark. Ridges are
-                    # exempt on purpose: the drawn ridge follows the full
-                    # crest of a broad dome (Evan: "ridge looks fine" at
-                    # 2800 km) and a cap would amputate it.
+                    # trace runs past the trigger, keep the contiguous
+                    # window with the greatest score — the axis collapses
+                    # onto the wave the vorticity lobes mark. Troughs cap
+                    # at ~1400 km; SNAPPED ridges at ~2800 km (Evan
+                    # approved a 2800 km crest, so the cap only stops the
+                    # locus extension's runaway cases — at 700 the plains
+                    # crest chained onto the subtropical Gulf ridge's weak
+                    # continuous tail, 3600 km to the Yucatán; there is NO
+                    # eddy-amplitude col between them to split at, the
+                    # tail just fades, so a length cap keeping the deepest
+                    # window is the analyst-faithful limiter).
                     Pw = np.asarray(pts)
                     seg = np.hypot(np.diff(Pw[:, 0]), np.diff(Pw[:, 1]))
                     midw = 0.5 * (Pw[1:] + Pw[:-1])
                     seg_e = seg / np.maximum(
                         np.asarray(I_m(midw[:, ::-1]), float), 0.05)
+                    cap_km = 1400.0 if kind == 'TROUGH' else 2800.0
                     cum = np.concatenate([[0.0], np.cumsum(seg_e)])
-                    if cum[-1] > 1550.0:
+                    if cum[-1] > cap_km + 150.0:
                         if snapped:
                             # Depth-weighted window: κ is the wrong ruler on
                             # a snapped valley locus (flat noise wiggles can
@@ -4889,7 +5088,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                             # the window onto a shallow subtropical tail
                             # while the actual wave was cut off. The
                             # deepest 1400 km IS the wave.
-                            av, _ok3 = _flank_profile(pts, sgn)
+                            av, _mn3, _ok3 = _flank_profile(pts, sgn)
                             kmid = 0.5 * (np.nan_to_num(av[1:])
                                           + np.nan_to_num(av[:-1]))
                         else:
@@ -4898,15 +5097,72 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         score = kmid * seg_e
                         best_i, best_s = 0, -np.inf
                         for i0 in range(len(cum) - 1):
-                            j0 = int(np.searchsorted(cum, cum[i0] + 1400.0))
+                            j0 = int(np.searchsorted(cum, cum[i0] + cap_km))
                             s = float(np.sum(score[i0:j0]))
                             if s > best_s:
                                 best_i, best_s = i0, s
-                        j1 = int(np.searchsorted(cum, cum[best_i] + 1400.0))
+                        j1 = int(np.searchsorted(cum, cum[best_i] + cap_km))
                         pts = pts[best_i:j1 + 1]
                         kv = kv[best_i:j1 + 1]
                         if len(pts) < 3:
                             continue
+                # --- Identity gates on the FINAL trimmed geometry (they
+                #     first ran pre-trim, where a 27-43N chain passed on
+                #     its poleward bulk and THEN got trimmed down to its
+                #     27-33N Gulf segment — the gates must judge what will
+                #     actually be drawn). ---
+                if snapped and min_seed_lat is not None and seed_lat_only:
+                    # Belt-identity gate: seed_lat_only keeps the hard
+                    # drawn-pixel clip OFF so a real winter dig (traced
+                    # from a midlatitude seed) may still reach south of
+                    # the floor — but a snapped chain living MOSTLY in the
+                    # belt is not a dig, it IS the subtropical/barotropic
+                    # structure (the 700 Gulf high wore a 24-33N ridge
+                    # costume; Evan: no axes on tropics/TC/barotropic
+                    # features). Majority poleward -> kept whole, no clip.
+                    _blat = np.abs(np.asarray(I_lat(np.asarray(pts)[:, ::-1]), float))
+                    if float((_blat < float(min_seed_lat)).mean()) > 0.5:
+                        if os.environ.get('FB_AXES_DEBUG'):
+                            print(f"      belt-identity drop {kind} "
+                                  f"({float((_blat < min_seed_lat).mean()):.0%}"
+                                  f" of points equatorward of "
+                                  f"{min_seed_lat:.0f})")
+                        continue
+                if snapped and u_row_prof is not None and u_ref > 0.0:
+                    # Westerlies gate: an axis' BULK (80th-percentile
+                    # row-u along its points) must carry a fraction of the
+                    # domain's westerly maximum. P80, not max: the NW-Gulf
+                    # ridge stub's poleward TIP crept into marginal
+                    # westerlies on successive runs (22->29->36% of max)
+                    # and beat a max-based gate every time, while its bulk
+                    # never left the belt (~26%); a winter dig is the
+                    # mirror case and stays safe — its bulk hangs poleward
+                    # in strong flow. RIDGES face a stiffer 35% (troughs
+                    # 20%): the belt-margin junk class is the subtropical
+                    # HIGH side, and the stub shares latitudes with the
+                    # legitimate SE offshore trough — flow alone cannot
+                    # split them, kind can. (The 3200 Gulf high never
+                    # closes on the eddy field, so a closed-centre rule
+                    # can't catch it — tried; a warm-core temperature test
+                    # measured backwards — see the westerlies-profile
+                    # comment.) Real ridges measured ≥55% at P80; winter
+                    # westerlies reach the Gulf coast, so cold-season
+                    # coastal ridges clear 35% comfortably.
+                    _ula = np.asarray(I_lat(np.asarray(pts)[:, ::-1]), float)
+                    _uax = np.interp(_ula, u_row_lat, u_row_prof)
+                    _ufrac = 0.35 if kind == 'RIDGE' else 0.20
+                    _ubulk = float(np.nanpercentile(_uax, 80.0))
+                    if os.environ.get('FB_AXES_DEBUG'):
+                        print(f"      westerlies chk {kind} p80 {_ubulk:.1f}"
+                              f"/{u_ref:.1f} ({_ubulk / u_ref:.0%}) "
+                              f"lat {float(np.nanmin(_ula)):.1f}.."
+                              f"{float(np.nanmax(_ula)):.1f}")
+                    if _ubulk < _ufrac * u_ref:
+                        if os.environ.get('FB_AXES_DEBUG'):
+                            print(f"      westerlies drop {kind} (p80 row-u "
+                                  f"{_ubulk:.1f} < {_ufrac:.0%} of "
+                                  f"{u_ref:.1f})")
+                        continue
                 # mean spine strength — the dedup tie-breaker: the true axis
                 # rides the κ ridge crest, a parallel fan leg runs on lower κ
                 kbar = float(np.nanmean(kv))   # kv already end-trimmed/capped
@@ -4933,8 +5189,14 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                             break
                 length = _arc_km(pts)
                 depth = _flank_depth(pts, sgn)
+                if snapped:
+                    # Significance on the MEAN flank relief where the axis
+                    # EXISTS (min-flank positive) — see _flank_profile.
+                    a_g, m_g, o_g = _flank_profile(pts, sgn)
+                    vp_g = o_g & (a_g > 2.0)
+                    depth = float(np.nanmax(m_g[vp_g])) if vp_g.any() else 0.0
                 if snapped and os.environ.get('FB_AXES_DEBUG'):
-                    _a4, _o4 = _flank_profile(pts, sgn)
+                    _a4, _m4, _o4 = _flank_profile(pts, sgn)
                     _pp = np.asarray(pts)
                     _bi4 = int(np.nanargmax(np.where(_o4, _a4, -np.inf)))
                     _ll4 = pc.transform_points(
@@ -11770,7 +12032,11 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # dig south of the floor. Skipped for SPC sub-sectors (a
                 # Florida sector legitimately seeds below 28N) and for any
                 # adapter-patched engine (they bind their own belt floors).
-                _axes_kw = dict(min_seed_lat=28.0, seed_lat_only=True)
+                # tc_suppress ON here too (was tropical-adapters-only):
+                # a Gulf/Atlantic hurricane inside the CONUS frame must
+                # not grow trough axes (Evan: nothing barotropic).
+                _axes_kw = dict(min_seed_lat=28.0, seed_lat_only=True,
+                                tc_suppress=True)
             draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                 **_axes_kw)
 
@@ -12386,14 +12652,20 @@ def run_sbshear():
     generate_cape_shear_map('sbshear', title='RAP Analysis: SBCAPE & Sfc-6 km Bulk Shear',
                             file_tag='sbshear')
 
-def generate_wwa_map(radar=False):
-    """Render the CONUS (or --sector) Watches / Warnings / Advisories chart on
-    the FrostByte base map: live NWS WWA polygons (storm-based + winter zones)
-    + SPC watches, drawn by the shared wwa_overlay module. Mesoscale discussions
-    (SPC MCDs / WPC MPDs) live on the dedicated Mesoscale Discussions chart
-    (`md`) instead, so this hazard map stays uncluttered. Current-issuance only.
-    `radar=True` underlays live MRMS base reflectivity beneath the hazards.
-    Honors --sector via the module EXTENT and saves through save_map_buf
+def generate_wwa_map(radar=False, tier='warn'):
+    """Render the CONUS (or --sector) hazard chart on the FrostByte base map:
+    live NWS WWA polygons (storm-based + zone-resolved), drawn by the shared
+    wwa_overlay module. Current-issuance only.
+
+    The triad rides TWO charts, because a combined one is unreadable -- a
+    typical afternoon posts ~150 advisories against ~70 watches/warnings and the
+    broad advisory areas bury the storm boxes:
+      tier='warn' (`wwa`)     -> Watches + Warnings, plus the SPC watch boxes.
+      tier='advisory' (`wwaadv`) -> Advisories + the Special/Marine Weather
+                                 Statements (the sub-severe tier).
+    Mesoscale discussions (SPC MCDs / WPC MPDs) live on the dedicated `md`
+    chart. `radar=True` underlays live MRMS base reflectivity beneath the
+    hazards. Honors --sector via the module EXTENT and saves through save_map_buf
     (side/row crop + the GUI '✅ Saved:' line)."""
     import matplotlib.patches as mpatches
     try:
@@ -12438,8 +12710,10 @@ def generate_wwa_map(radar=False):
     # --- NWS Watches / Warnings / Advisories (storm-based polygons + winter
     #     zone-based areas), drawn WITHOUT their own legend so it can be merged
     #     with the SPC entries into one combined legend below. ---
+    advisory = (tier == 'advisory')
+    tiers = _wwa.ADVISORY_TIERS if advisory else _wwa.WATCH_WARN_TIERS
     try:
-        alerts, valid = _wwa.fetch_alerts(extent, winter=True)
+        alerts, valid = _wwa.fetch_alerts(extent, winter=True, tiers=tiers)
     except Exception as e:
         logging.warning(f"WWA alert fetch failed: {e}")
         alerts, valid = [], None
@@ -12447,15 +12721,19 @@ def generate_wwa_map(radar=False):
         _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
     except Exception as e:
         logging.warning(f"WWA alert draw failed: {e}")
-    a_handles, a_extra = _wwa.alert_legend_handles(alerts)
+    # The advisory tier is the long tail (fog + heat + wind + air quality + the
+    # statements), so give its legend more room than the warn chart needs.
+    a_handles, a_extra = _wwa.alert_legend_handles(alerts, limit=14 if advisory else 8)
 
     # --- SPC watches (the mesoscale discussions live on the dedicated `md`
-    #     chart, not here, so this hazard map stays uncluttered) ---
-    try:
-        spc = _wwa.draw_spc_watches(ax, extent)
-    except Exception as e:
-        logging.warning(f"SPC watch overlay skipped: {e}")
-        spc = {'watches': 0, 'handles': []}
+    #     chart, not here, so this hazard map stays uncluttered). They're
+    #     watches -- they belong on the watch/warning chart only. ---
+    spc = {'watches': 0, 'handles': []}
+    if not advisory:
+        try:
+            spc = _wwa.draw_spc_watches(ax, extent)
+        except Exception as e:
+            logging.warning(f"SPC watch overlay skipped: {e}")
 
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
@@ -12466,9 +12744,10 @@ def generate_wwa_map(radar=False):
     if handles:
         title = "Active Hazards" + (f"  (+{a_extra} more)" if a_extra else "")
     else:
-        handles = [mpatches.Patch(facecolor=mcolors.to_rgba('#006400', 0.4),
-                                  edgecolor='#00B000', linewidth=1.6,
-                                  label='No active WWA / watches')]
+        handles = [mpatches.Patch(
+            facecolor=mcolors.to_rgba('#006400', 0.4), edgecolor='#00B000',
+            linewidth=1.6, label='No active advisories / statements' if advisory
+            else 'No active warnings / watches')]
         title = "Active Hazards"
     leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
                     edgecolor='black', labelcolor='white', fontsize=9,
@@ -12486,7 +12765,8 @@ def generate_wwa_map(radar=False):
     if valid: stamps.append(f"NWS alerts {valid}")
     if radar_valid is not None:
         stamps.append(f"MRMS {radar_valid:%H:%MZ}")
-    stamps.append("SPC watches via IEM")
+    if not advisory:
+        stamps.append("SPC watches via IEM")
     ax.text(0.008, 0.012, "   ·   ".join(stamps), transform=ax.transAxes,
             fontsize=8.5, color='white', fontweight='bold', va='bottom', ha='left',
             zorder=10, path_effects=[pe.Stroke(linewidth=2.4, foreground='black'),
@@ -12496,7 +12776,8 @@ def generate_wwa_map(radar=False):
 
     # NOTE: draw_glass_map_header applies sector_title() itself -- pass raw
     # ('CONUS' -> the sector label on a --sector render).
-    draw_glass_map_header(fig, "CONUS Watches, Warnings & Advisories",
+    draw_glass_map_header(fig, "CONUS Advisories & Special Weather Statements"
+                          if advisory else "CONUS Watches & Warnings",
                           run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -12505,7 +12786,7 @@ def generate_wwa_map(radar=False):
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
-        f"wwa_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+        f"{'wwaadv' if advisory else 'wwa'}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
     # Collapse the vertical dead bands the shared 18x11 figure leaves around the
     # wide CONUS box (no colorbar on this product), same as the outlook charts.
     global POST_SAVE_HOOK
@@ -12515,12 +12796,15 @@ def generate_wwa_map(radar=False):
         save_map_buf(buf, out_path)
     finally:
         POST_SAVE_HOOK = _prev_hook
-    logging.info(f"WWA chart: {len(alerts)} NWS alert(s), {spc['watches']} SPC "
-                 f"watch(es).")
+    logging.info(f"{'Advisory' if advisory else 'Watch/Warning'} chart: "
+                 f"{len(alerts)} NWS alert(s), {spc['watches']} SPC watch(es).")
     return out_path
 
 
-def run_wwa(): generate_wwa_map(radar=_HAZARD_RADAR)
+def run_wwa(): generate_wwa_map(radar=_HAZARD_RADAR, tier='warn')
+
+
+def run_wwaadv(): generate_wwa_map(radar=_HAZARD_RADAR, tier='advisory')
 
 
 def _draw_md_list_panel(ax, items, *, limit=8):
@@ -12786,7 +13070,8 @@ def _finish_animation(frames_dir, frames, fps):
 # same current chart under misleading past-hour labels.
 _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
-                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa', 'md'}
+                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa', 'wwaadv',
+                 'md'}
 
 
 def main():
@@ -12905,9 +13190,13 @@ def main():
     subparsers.add_parser('cpc814t', parents=[outlook_parent], help='CPC 8-14 Day Temperature Outlook')
     subparsers.add_parser('cpc814p', parents=[outlook_parent], help='CPC 8-14 Day Precipitation Outlook')
     _wwa_p = subparsers.add_parser('wwa', parents=[sector_parent],
-                                   help='Watches/Warnings/Advisories + SPC watches (CONUS + --sector)')
+                                   help='Watches + Warnings + SPC watches (CONUS + --sector)')
     _wwa_p.add_argument('--radar', action='store_true',
                         help='underlay live MRMS base reflectivity beneath the hazards')
+    _wwaadv_p = subparsers.add_parser('wwaadv', parents=[sector_parent],
+                                      help='Advisories + Special/Marine Weather Statements (CONUS + --sector)')
+    _wwaadv_p.add_argument('--radar', action='store_true',
+                           help='underlay live MRMS base reflectivity beneath the advisories')
     _md_p = subparsers.add_parser('md', parents=[sector_parent],
                                   help='Mesoscale Discussions: SPC MCDs + WPC MPDs, with terminal summary (CONUS + --sector)')
     _md_p.add_argument('--radar', action='store_true',
@@ -13030,7 +13319,7 @@ def main():
         'prob3': run_prob3,
         'cpc610t': run_cpc610t, 'cpc610p': run_cpc610p,
         'cpc814t': run_cpc814t, 'cpc814p': run_cpc814p,
-        'wwa': run_wwa,
+        'wwa': run_wwa, 'wwaadv': run_wwaadv,
         'md': run_md,
     }
 
