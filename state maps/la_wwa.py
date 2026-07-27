@@ -208,7 +208,11 @@ def generate_la_wwa_map():
     print("• Building FrostByte LA base map...", flush=True)
     fig, ax, clip_patch = build_la_base_map(
         head_title, f"NWS Active Alerts · Generated: {now}",
-        header_bg=head_bg, header_text=head_text, right_badge="WWA")
+        header_bg=head_bg, header_text=head_text, right_badge="WWA",
+        # Interstate shields ride at 5.5 -- ABOVE the alert fills/hatches (5.0-5.25)
+        # so the highway reference reads through a hazard, but still UNDER the
+        # non-state gray veil (6.5) so out-of-state shields stay dimmed.
+        shield_zorder=5.5)
 
     # --- Live radar + left-margin reflectivity colorbars (the same winterized
     #     MRMS stack the main LA surface map carries). Radar paints at zorder 3.5:
