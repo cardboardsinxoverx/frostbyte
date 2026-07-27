@@ -8,7 +8,8 @@ the active NWS alert polygons on top. Keeps the reactive header banner (flips to
 "TORNADO WARNING" red mode, etc.) that used to live on the main map.
 
 Run:
-    .venv-1/bin/python pa_wwa.py
+    .venv-1/bin/python pa_wwa.py                # watches + warnings
+    .venv-1/bin/python pa_wwa.py --advisories   # advisories + statements
 """
 import os
 import sys
@@ -115,6 +116,48 @@ def _flood_style(event):
 # reads as a thunderstorm.
 TROPICAL_COLOR = "#FF00FF"
 
+# --- Statement products (SPS / MWS) --------------------------------------------
+# The Special Weather Statement is the sub-severe heads-up -- "a strong
+# thunderstorm will impact ...", 40-50 mph gusts and pea hail, plus snow squalls,
+# dense fog and gusty winds. It isn't part of the Warning/Watch/Advisory triad,
+# but it ships the same storm-based polygon a warning does, so it belongs on this
+# map. The Marine Weather Statement is its over-water counterpart. Both get their
+# own CHARTREUSE band -- nowhere near the severe-thunderstorm dark red (#A50000),
+# the tornado red or the SPC watch orange -- and draw DASHED (see the plot loop),
+# so a statement can never be read as a severe warning at a glance. Matches the
+# shared wwa_overlay.STATEMENT_COLORS the radar/CONUS charts use.
+STATEMENT_COLORS = {
+    "Special Weather Statement": "#7FFF00",   # chartreuse
+    "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
+}
+STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+
+
+def _is_statement(event):
+    """True for the statement products this map styles (SPS / MWS)."""
+    return (event or "") in STATEMENT_COLORS
+
+
+# --- Product TIERS -------------------------------------------------------------
+# Watches + warnings are the actionable hazards; advisories -- plus the SPS/MWS
+# statements and the non-triad alerts (Air Quality) -- are the broad, low-urgency
+# tier. The two ride SEPARATE maps (bare run vs. --advisories), because together
+# the sprawling advisory areas bury the tight storm boxes. Mirrors
+# wwa_overlay.alert_tier, the shared source of truth the CONUS/radar charts use.
+TIER_WARNING, TIER_WATCH, TIER_ADVISORY = "warning", "watch", "advisory"
+WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH)
+ADVISORY_TIERS = (TIER_ADVISORY,)
+
+
+def _alert_tier(event):
+    """'warning' | 'watch' | 'advisory' for an NWS event name."""
+    e = event or ""
+    if e.endswith("Warning"):
+        return TIER_WARNING
+    if e.endswith("Watch"):
+        return TIER_WATCH
+    return TIER_ADVISORY
+
 
 def _tier_hatch(event):
     """Product-tier hatch shared by every non-flood event so the tier reads at a
@@ -141,6 +184,8 @@ def _wwa_style(event, base_color):
     fstyle = _flood_style(event)
     if fstyle:
         return fstyle
+    if _is_statement(event):
+        return STATEMENT_COLORS[event], STATEMENT_HATCH
     hatch = _tier_hatch(event)
     if event == "Tornado Warning":
         return "#FF0000", hatch
@@ -177,9 +222,15 @@ def _clip_polygon_to_pa(poly_coords, al_poly):
         return [poly_coords]
 
 
-def generate_pa_wwa_map():
+def generate_pa_wwa_map(tier='warn'):
+    """Render the Pennsylvania hazard map for ONE tier:
+        tier='warn'     -> Watches + Warnings, plus the SPC watch boxes.
+        tier='advisory' -> Advisories + the Special/Marine Weather Statements.
+    Same base map, radar stack and clipping either way -- only the alert set,
+    the banner/badge and the output name change."""
+    advisory = (tier == 'advisory')
     print("\n" + "=" * 40)
-    print(" ⚠  PENNSYLVANIA WATCHES / WARNINGS / ADVISORIES MAP ")
+    print(f" ⚠  PENNSYLVANIA {'ADVISORIES / STATEMENTS' if advisory else 'WATCHES / WARNINGS'} MAP ")
     print("=" * 40)
 
     now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
@@ -198,17 +249,24 @@ def generate_pa_wwa_map():
     for a in alerts:
         a['color'] = decide_alert_color(a.get('event', ''), a.get('severity', ''),
                                         a.get('headline', ''))
-    print(f"  {len(alerts)} active alert polygons.")
+    # Split the tiers: this map carries ONE of them (the shared 2-min alert
+    # cache above holds every active alert, so both maps ride the same fetch).
+    tiers = ADVISORY_TIERS if advisory else WATCH_WARN_TIERS
+    alerts = [a for a in alerts if _alert_tier(a.get('event', '')) in tiers]
+    print(f"  {len(alerts)} active "
+          f"{'advisory/statement' if advisory else 'watch/warning'} polygon(s).")
 
     # --- Reactive banner (same logic the main map used to carry) ---
     head_title, head_bg, head_text = determine_headline(alerts, None)
-    if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> WWA title
-        head_title = "Pennsylvania · Watches · Warnings · Advisories"
+    if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> tier title
+        head_title = ("Pennsylvania · Advisories & Statements" if advisory
+                      else "Pennsylvania · Watches & Warnings")
 
     print("• Building FrostByte PA base map...", flush=True)
     fig, ax, clip_patch = build_pa_base_map(
         head_title, f"NWS Active Alerts · Generated: {now}",
-        header_bg=head_bg, header_text=head_text, right_badge="WWA",
+        header_bg=head_bg, header_text=head_text,
+        right_badge=("ADV" if advisory else "WWA"),
         # Interstate shields ride at 5.5 -- ABOVE the alert fills/hatches (5.0-5.25)
         # so the highway reference reads through a hazard, but still UNDER the
         # non-state gray veil (6.5) so out-of-state shields stay dimmed.
@@ -240,18 +298,23 @@ def generate_pa_wwa_map():
             # Per-product WWA styling (see _wwa_style): flood greens, tornado/tropical
             # color splits, and a Warning/Watch/Advisory tier hatch for everything else.
             base_color, hatch = _wwa_style(event_name, base_color)
+            # Statements draw dashed at a lighter fill -- informational, a notch
+            # below the solid watch/warning boxes.
+            is_stmt = _is_statement(event_name)
+            fill_a = 0.15 if is_stmt else 0.22
+            ls = (0, (6, 3)) if is_stmt else '-'
             drew_any = False
             for poly_coords in alert.get('polygons', []):
                 for fl_ring in _clip_polygon_to_pa(poly_coords, al_poly):
                     if len(fl_ring) < 3:
                         continue
                     p_fill = mpatches.Polygon(fl_ring, closed=True, facecolor=base_color,
-                                              edgecolor='none', alpha=0.22, zorder=5,
+                                              edgecolor='none', alpha=fill_a, zorder=5,
                                               transform=ccrs.PlateCarree())
                     ax.add_patch(p_fill)
                     p_hatch = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
                                                edgecolor=base_color, linewidth=2.5, alpha=0.85,
-                                               hatch=hatch, zorder=5.01,
+                                               hatch=hatch, zorder=5.01, linestyle=ls,
                                                transform=ccrs.PlateCarree())
                     ax.add_patch(p_hatch)
                     if clip_patch:
@@ -263,7 +326,8 @@ def generate_pa_wwa_map():
                 if event_name not in alert_handles:
                     alert_handles[event_name] = mpatches.Patch(
                         facecolor=mcolors.to_rgba(base_color, 0.3), edgecolor=base_color,
-                        linewidth=2, hatch=hatch, label=event_name)
+                        linewidth=2, hatch=hatch, label=event_name,
+                        linestyle='--' if is_stmt else '-')
         except Exception as e:
             logging.warning(f"Failed to plot alert polygon: {e}")
     print(f"  {fl_alert_count} alert(s) with Pennsylvania coverage.")
@@ -272,8 +336,11 @@ def generate_pa_wwa_map():
     #     already arrive via the NWS alerts feed above; this adds the
     #     SPC-issued watch OUTLINE, PA-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
-    print("• Fetching SPC watches...", flush=True)
-    spc_watches = fetch_spc_watches()
+    # SPC watches ARE watches -- they ride the watch/warning map only.
+    spc_watches = []
+    if not advisory:
+        print("• Fetching SPC watches...", flush=True)
+        spc_watches = fetch_spc_watches()
 
     n_watch = 0
     for feat in spc_watches:
@@ -302,7 +369,8 @@ def generate_pa_wwa_map():
                 alert_handles[label] = mpatches.Patch(
                     facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
                     linewidth=2.2, label=label)
-    print(f"  {n_watch} SPC watch(es) over PA.")
+    if not advisory:
+        print(f"  {n_watch} SPC watch(es) over PA.")
 
     # --- Legend (or an "all clear" banner if nothing is active) ---
     if alert_handles:
@@ -322,7 +390,8 @@ def generate_pa_wwa_map():
         outline_legend(leg, accent='red')
         ax.add_artist(leg)
     else:
-        ax.text(0.5, 0.5, "No Active Watches,\nWarnings, or Advisories",
+        ax.text(0.5, 0.5, ("No Active Advisories\nor Statements" if advisory
+                           else "No Active Watches\nor Warnings"),
                 transform=ax.transAxes, ha='center', va='center', fontsize=20,
                 fontweight='bold', color='white', zorder=100,
                 bbox=dict(boxstyle="round,pad=0.6", facecolor='#006400',
@@ -330,13 +399,17 @@ def generate_pa_wwa_map():
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
     print("• Saving...", flush=True)
-    save_frostbyte_figure(fig, "pa_wwa_alerts")
-    print("✅ WWA map complete.\n")
+    save_frostbyte_figure(fig, "pa_wwaadv_alerts" if advisory
+                          else "pa_wwa_alerts")
+    print(f"✅ {'Advisory' if advisory else 'Watch/Warning'} map complete.\n")
 
 
 if __name__ == "__main__":
+    # Bare run = watches + warnings; --advisories renders the separate
+    # advisory/statement map (see generate_pa_wwa_map).
+    _tier = 'advisory' if '--advisories' in sys.argv[1:] else 'warn'
     try:
-        generate_pa_wwa_map()
+        generate_pa_wwa_map(_tier)
     except KeyboardInterrupt:
         logging.info("WWA map cancelled by user.")
     except Exception as e:

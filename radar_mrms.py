@@ -96,6 +96,13 @@ except Exception as _we:                                   # pragma: no cover
     log.warning("WWA overlay unavailable (%s); radar renders without warnings.", _we)
     _HAVE_WWA = False
 
+# Which hazard tiers the radar overlay carries. Radar is a nowcast view, so it
+# ships the actionable WATCH/WARNING tier only: the advisory tier (heat, fog,
+# wind, air quality + the Special/Marine Weather Statements) is broad and
+# numerous enough to bury the storm boxes, and has its own chart
+# (weather_maps.py wwaadv). --wwa-advisories adds it back here. None = all tiers.
+WWA_TIERS = wwa_overlay.WATCH_WARN_TIERS if _HAVE_WWA else None
+
 # Dark map bed the radar echoes glow over (masked cells show this, not white).
 MAP_BG = '#0b1016'
 
@@ -842,7 +849,8 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         alerts = wwa_alerts
         if alerts is None:
             try:
-                alerts, _ = wwa_overlay.fetch_alerts(extent, winter=True)
+                alerts, _ = wwa_overlay.fetch_alerts(extent, winter=True,
+                                                     tiers=WWA_TIERS)
             except Exception as e:
                 log.warning("WWA fetch failed (%s); rendering without warnings.", e)
                 alerts = []
@@ -1058,7 +1066,8 @@ def animate(region, out_dir, n_frames=12, fps=10, make_mp4=True, product=DEFAULT
     wwa_alerts = None
     if wwa and _HAVE_WWA:
         try:
-            wwa_alerts, _ = wwa_overlay.fetch_alerts(_extent, winter=True)
+            wwa_alerts, _ = wwa_overlay.fetch_alerts(_extent, winter=True,
+                                                     tiers=WWA_TIERS)
             log.info("WWA: %d active hazard polygon(s) for the loop.", len(wwa_alerts))
         except Exception as e:
             log.warning("WWA fetch failed (%s); loop renders without warnings.", e)
@@ -1234,6 +1243,11 @@ def main(argv=None):
                               "(default: on)")
     wwa_grp.add_argument('--no-wwa', dest='wwa', action='store_false',
                          help="Disable the NWS warning overlay")
+    p.add_argument('--wwa-advisories', action='store_true',
+                   help="Also overlay the ADVISORY tier (heat/fog/wind/air "
+                        "quality + Special Weather Statements). Off by default: "
+                        "the overlay carries watches + warnings only so the "
+                        "broad advisory areas can't bury the storm boxes.")
     win_grp = p.add_mutually_exclusive_group()
     win_grp.add_argument('--winterize', dest='winterize', action='store_const',
                          const='on', default='auto',
@@ -1259,6 +1273,10 @@ def main(argv=None):
         # Env, not a module flag: spawn-pool workers re-import this module and
         # inherit the environment, so the gate reaches every frame.
         os.environ['FB_NO_TOPO'] = '1'
+
+    if args.wwa_advisories and _HAVE_WWA:
+        global WWA_TIERS
+        WWA_TIERS = None                       # every tier, advisories included
 
     if args.extent is not None:
         # Register the box as a runtime region: everything downstream
