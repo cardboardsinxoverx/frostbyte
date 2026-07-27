@@ -559,9 +559,10 @@ def draw_arctic_stations(ax):
                 ARC_EXTENT[2] <= lat <= ARC_EXTENT[3]):
             continue
         ax.plot(lon, lat, marker='o', color='white', markeredgecolor='black',
-                markersize=5, transform=ccrs.PlateCarree(), zorder=5)
+                markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
         wm.place_map_label(ax, lon, lat, c['name'], color='white',
-                           extent=ARC_EXTENT, fontsize=10)
+                           extent=ARC_EXTENT, fontsize=10,
+                           zorder=wm.Z_CITY_LABEL)
 
 
 def _no_op(*args, **kwargs):
@@ -1128,7 +1129,7 @@ def _run_cape(kind, prod_title):
 def run_sbcape(): _run_cape('sbcape', 'SB CAPE & CIN')
 def run_mlcape(): _run_cape('mlcape', 'ML CAPE & CIN')
 def run_mucape(): _run_cape('mucape', 'MU CAPE & CIN')
-def run_ncape(): _run_cape('ncape', 'Normalized CAPE')
+def run_ncape(): _run_cape('ncape', 'Normalized CAPE & MUCIN')
 def run_dcape(): _run_cape('dcape', 'Downdraft CAPE')
 
 

@@ -4832,6 +4832,7 @@ class WeatherLauncherApp(QMainWindow):
                     "Southern Hemisphere": "southern_hemisphere",
                     "Northeast US": "northeast", "Southeast US": "southeast",
                     "Gulf Coast": "gulfcoast", "Florida": "florida", "Texas": "texas",
+                    "North GA + North AL": "north_ga_al",
                     "Midwest": "midwest", "Great Lakes": "great_lakes",
                     "Rocky Mountains": "rocky_mountains", "Southwest US": "southwest",
                     "Northwest US": "northwest", "Caribbean": "caribbean",
@@ -5267,7 +5268,8 @@ class WeatherLauncherApp(QMainWindow):
             ("gl",      "Great Lakes"),
             ("ne",      "Northeast"),
             ("ec",      "East Coast"),
-            ("se",      "Southeast"))),
+            ("se",      "Southeast"),
+            ("north_ga_al", "North GA + North AL"))),
         ("N. America", (
             ("alaska",  "Alaska"),
             ("hawaii",  "Hawaii"),
@@ -6548,10 +6550,19 @@ class WeatherLauncherApp(QMainWindow):
             self._spawn_job(cmd, want_anim=True)
             return
 
-        output_file = os.path.join(fb_paths.CACHE_DIR, "sat_preview.jpg")
+        # Stills land in the SAME dated folder the animation run-folders go to
+        # (<OUTPUT>/sat/<YYYYMMDD>/), stamped so nothing overwrites -- so the
+        # preview's "Folder" button opens the output tree, not the cache. sat.py
+        # would otherwise drop its own stamped archive copy there too, hence
+        # --no-archive: this IS the archive.
+        safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_file = os.path.join(fb_paths.output_dir("sat"),
+                                   f"sat_{region}_{safe_prod}_{stamp}.jpg")
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
-            cmd.append("true")
+            cmd.append("true")      # positional 'glm' -- keep before any flags
+        cmd.append("--no-archive")
         cmd += slider_args + mw_args
         if self.radar_switch.isChecked():
             cmd.append("--radar")

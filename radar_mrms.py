@@ -80,6 +80,14 @@ except Exception as _e:                                    # pragma: no cover
     def draw_us_overlays(*_a, **_k):   # no sat.py -> no cities/roads overlay
         pass
 
+# How far the shared point-reference layer (sat.draw_us_overlays' city dots,
+# Interstate shields and city names, natively 10 / 11.5 / 12) is lifted on a
+# radar frame. The WWA polygons paint at 12.0 with their hatch at 12.02, so
+# without a lift the names tie the hazard fill and lose it on insertion order --
+# a warning box would swallow "Birmingham". +3 puts them at 13 / 14.5 / 15,
+# clear of the whole hazard band and still far below the legends (50).
+_REF_Z_LIFT = 3.0
+
 # NWS Watch/Warning/Advisory polygon overlay (shared module; keyless NWS API).
 try:
     import wwa_overlay
@@ -171,11 +179,21 @@ REGIONS = {
     "ne":      ( -89.75,  -64.00, 36.50, 51.75, ""),
     "ec":      ( -92.75,  -71.00, 30.00, 44.00, ""),
     "se":      ( -97.25,  -76.50, 24.25, 38.50, ""),
+    # Northern half of Georgia + northern half of Alabama (I-20 north to the TN
+    # border); same box as sat.py's 'north_ga_al' crop so the two line up.
+    "north_ga_al": (-89.00, -81.50, 32.20, 35.60, ""),
     # OCONUS mosaics (separate MRMS domains, still no API key)
     "alaska": (-172.0, -129.0, 51.0, 72.0, "ALASKA"),
     "hawaii": (-161.0, -154.0, 18.4, 22.6, "HAWAII"),
     "pr":     (-68.0, -64.5, 17.3, 19.0, "CARIB"),    # Puerto Rico + USVI
     "guam":   (144.0, 146.4, 12.8, 15.6, "GUAM"),     # Guam + Marianas
+}
+
+
+# Header names for regions whose key doesn't read well upper-cased. Anything
+# missing falls back to region.upper() (CONUS, SE, GL... already read fine).
+REGION_TITLES = {
+    "north_ga_al": "North Georgia & North Alabama",
 }
 
 
@@ -798,7 +816,12 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         # Primary roads + population-decluttered city dots/labels + Interstate
         # shields -- the identical reference overlay the satellite frames carry, so
         # a radar frame reads like a sat frame. Cities thin themselves by zoom.
-        draw_us_overlays(ax, extent)
+        # z_lift raises the POINT reference (dots 13 / shields 14.5 / names 15)
+        # clear of the WWA band below, so a warning's hatch can never bury the
+        # place name that tells you where it is. Applied unconditionally so a
+        # frame looks identical with and without --wwa; the roads stay at 10/11,
+        # under the hazard fills, where they still read through.
+        draw_us_overlays(ax, extent, z_lift=_REF_Z_LIFT)
     else:                                                  # pragma: no cover
         import cartopy.feature as cfeature
         ax.add_feature(cfeature.COASTLINE.with_scale('50m'), edgecolor=GLASS_ACCENT, lw=1.0)
@@ -808,10 +831,12 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
         ax.add_feature(cfeature.STATES.with_scale('10m'), edgecolor=GLASS_ACCENT,
                        linestyle=':', lw=0.5, alpha=0.5)
 
-    # --- Active NWS Watch/Warning/Advisory polygons (zorder 12: above the radar
-    #     + reference overlay so the warning boxes stay prominent; fills stay
-    #     translucent so echoes and city labels read through). Single frames
-    #     fetch here; animations pass a pre-fetched list so the API is hit once. ---
+    # --- Active NWS Watch/Warning/Advisory polygons (zorder 12/12.02: above the
+    #     radar + the roads so the warning boxes stay prominent; fills stay
+    #     translucent so echoes read through. City dots/shields/names ride ABOVE
+    #     at 13/14.5/15 via _REF_Z_LIFT -- geography you navigate by outranks the
+    #     hazard hatch). Single frames fetch here; animations pass a pre-fetched
+    #     list so the API is hit once. ---
     n_wwa = 0
     if wwa and _HAVE_WWA:
         alerts = wwa_alerts
@@ -863,7 +888,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     # Header.
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
     label = PRODUCT_TITLE.get(product, "Base Reflectivity")
-    title_top = f"MRMS {label} — {region.upper()}"
+    title_top = f"MRMS {label} — {REGION_TITLES.get(region, region.upper())}"
     title_bot = f"{vstr}  ·  {product}  ·  NOAA/MRMS"
     if winter_types:
         title_bot += "  ·  winterized (HRRR p-type)"

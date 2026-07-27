@@ -402,6 +402,19 @@ GEO_HALO     = None
 #                    and leave this flag OFF, so there is never a double-draw.
 DRAW_INTL_ROADS = False
 DRAW_US_ROADS   = False
+# --- Shared reference-layer z band -------------------------------------------
+# Bottom-to-top stacking of the reference stack every product shares:
+#   roads 9.5-11  ->  city dots  ->  Interstate shields 11.5/11.6  ->  STATION
+#   PLOTS  ->  city names  ->  (fronts 15, pressure centers 16, on top of it all).
+# The station models are DATA, so they ride ABOVE the road net that used to bury
+# them, but stay UNDER the place names that say WHERE the data is; the dot a name
+# belongs to clears the roads with it, so the pair never gets split by a highway.
+# The regional adapters' draw_*_cities helpers pass these; the CONUS overlay
+# hardcodes the same numbers in sat.draw_us_overlays / sat.draw_city_labels
+# (sat.py can't import this module -- the dependency runs the other way).
+Z_CITY_DOT      = 11.2
+Z_STATION_PLOTS = 11.7
+Z_CITY_LABEL    = 12.0
 # Faint county reference layer, drawn through _draw_geo_features on every
 # product whose view is a US one (see _draw_us_counties for the gate). ON by
 # default -- a US chart without counties reads as a floating blob; an adapter
@@ -3021,12 +3034,14 @@ def draw_buoy_obs(ax, extent, obs=None):
         lon, lat = o['lon'], o['lat']
         ax.plot(lon, lat, marker='o', markersize=4.5,
                 markerfacecolor='#101820', markeredgecolor='white',
-                markeredgewidth=1.2, transform=ccrs.PlateCarree(), zorder=6.5)
+                markeredgewidth=1.2, transform=ccrs.PlateCarree(),
+                zorder=Z_STATION_PLOTS)
         if o['wspd_kt'] is not None and o['wspd_kt'] >= 0.5:
             rad = np.deg2rad(o['wdir'])
             u, v = -o['wspd_kt'] * np.sin(rad), -o['wspd_kt'] * np.cos(rad)
             b = ax.barbs([lon], [lat], [u], [v], transform=ccrs.PlateCarree(),
-                         length=6, color='white', linewidth=1.1, zorder=6.4)
+                         length=6, color='white', linewidth=1.1,
+                         zorder=Z_STATION_PLOTS - 0.1)
             b.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'),
                                 pe.Normal()])
         for val, (dx, dy), ha, color in (
@@ -3040,8 +3055,8 @@ def draw_buoy_obs(ax, extent, obs=None):
             ax.annotate(f"{val:.0f}", xy=(lon, lat), xytext=(dx, dy),
                         textcoords='offset points', ha=ha, va='center',
                         color=color, fontsize=8, fontweight='bold',
-                        path_effects=TEXT_OUTLINE, zorder=6.6,
-                        annotation_clip=True)
+                        path_effects=TEXT_OUTLINE,
+                        zorder=Z_STATION_PLOTS + 0.1, annotation_clip=True)
     logging.info(f"Plotted {len(kept)} buoy/C-MAN station plots "
                  f"({len(obs) - len(kept)} thinned for overlap).")
     return len(kept)
@@ -3075,7 +3090,8 @@ _FLTCAT_COLORS = {'VFR': '#00D26A', 'MVFR': '#35A7FF',
                   'IFR': '#FF4D4D', 'LIFR': '#D65CFF'}
 
 
-def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5, zorder=6.5):
+def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
+                   zorder=Z_STATION_PLOTS):
     """OPT-IN (--metar-plots) AWC-style METAR station plots.
 
     Mirrors aviationweather.gov's METAR display rather than the classic WMO
@@ -3740,6 +3756,10 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
 # — placement is assertable, which the (trough_count, ridge_count) return isn't.
 _AXES_DEBUG_SINK = None
 
+# Along-flow probe offsets (EARTH km) for the bounded-domain crest/valley
+# snap (_snap_pt): every 30 km out to +-900, the scale of a broad ridge dome.
+_SNAP_OFFS = np.arange(-900.0, 900.0 + 30.0, 30.0)
+
 
 def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         # --- Physical scales (km / m / m^-1 — no cell units) ---
@@ -4237,6 +4257,271 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                         np.where(np.isfinite(plat), plat, 0.0),
                                         bounds_error=False, fill_value=0.0)
 
+        # --- Local EAST direction field (bounded domains) for the RIDGE
+        #     crest-snap below. The snap frame is ZONAL by construction: the
+        #     bounded-domain detection field is the zonal-mean eddy
+        #     z' = z − rowmean_lat(z), so "the crest" means the z' maximum
+        #     along its latitude row — which is also the geostrophic v = 0
+        #     locus (v ∝ ∂z/∂x), the line a hand analyst marks. A wind-based
+        #     steering frame was tried first and rejected: at any smoothing
+        #     that leaves synoptic structure, the broad ridge's OWN rotation
+        #     dominates ŝ on its flanks (southerlies up the west shoulder),
+        #     so flank points walked ALONG the crest instead of across it
+        #     and the snapped axis shattered into sub-min_len fragments. ---
+        I_sx = I_sy = None
+        if not wraps:
+            e_x = np.full(GX.shape, 1.0)
+            e_y = np.zeros(GX.shape)
+            Pe = work.transform_points(pc, plon[pok] + eps, plat[pok])
+            ex_v = Pe[:, 0] / 1000.0 - GX[pok]
+            ey_v = Pe[:, 1] / 1000.0 - GY[pok]
+            en_v = np.hypot(ex_v, ey_v)
+            ok_e = np.isfinite(en_v) & (en_v > 1e-12)
+            e_x[pok] = np.where(ok_e, ex_v / np.where(ok_e, en_v, 1.0), 1.0)
+            e_y[pok] = np.where(ok_e, ey_v / np.where(ok_e, en_v, 1.0), 0.0)
+            I_sx = RegularGridInterpolator((ys, xs), e_x, **_rgi)
+            I_sy = RegularGridInterpolator((ys, xs), e_y, **_rgi)
+
+        def _snap_pt(x_, y_, sgn):
+            """Snap one point onto the nearest z_s extremum ALONG local east
+            — the crest/valley (geostrophic v = 0) locus a hand analyst
+            draws. sgn=+1 seeks valleys (troughs), −1 crests (ridges).
+
+            Why: the κ-spine trace is exactly right for sharp waves, but a
+            broad summer ridge is a flat-topped PLATEAU whose isoline
+            curvature peaks on its SHOULDERS, not on its gentle crest. On
+            the 2026-07-27 CONUS chart the traces rode that shoulder ring
+            clean around the closed high — Nevada→Idaho→Nebraska→Texas —
+            an arch a hand analyst would never draw, while the true axis
+            (the crest the viewer's contours kink along) ran N–S near
+            104W. The same chart's east-coast trough hooked west to
+            Ontario poleward of Massachusetts on a secondary κ wiggle
+            while the height valley ran NNE through Maine. This snap is
+            the pre-polar (v1 degree-space) engine's virtue — the drawn
+            axis rode the crest/valley — grafted onto the v2 detection
+            that actually finds broad summer waves at all. The
+            wrapped/polar path is untouched.
+
+            Mechanics: sample z_s every 30 earth-km out to ±900 (dome
+            radius scale) along ±ê and take the NEAREST local extremum of
+            SIGNIFICANT prominence (≥ max(2 m, 0.05·cint)) — a global
+            argmax could hop to a stronger neighbouring wave, while a
+            plain walk-uphill-to-first-max stalls on metre-scale bumps
+            that survive even 250-km smoothing on a NAM-3km plateau (the
+            2026-07-27 11Z crest snapped 1-2° short of the true crest and
+            under-measured its depth 25 m vs 47 m). No significant peak
+            in the window: return None and the caller drops the point."""
+            from scipy.signal import find_peaks
+            sx_ = float(I_sx([[y_, x_]])[0])
+            sy_ = float(I_sy([[y_, x_]])[0])
+            nrm = np.hypot(sx_, sy_)
+            if not np.isfinite(nrm) or nrm < 1e-9:
+                return None
+            sx_, sy_ = sx_ / nrm, sy_ / nrm
+            ml = float(I_m([[y_, x_]])[0])
+            xo = x_ + _SNAP_OFFS * ml * sx_
+            yo = y_ + _SNAP_OFFS * ml * sy_
+            prof = -sgn * np.asarray(I_zs(np.column_stack([yo, xo])), float)
+            fin = np.isfinite(prof)
+            if fin.sum() < 5:
+                return None
+            base = float(np.nanmin(prof[fin]))
+            prof = np.where(fin, prof, base - 1000.0)
+            peaks, props = find_peaks(prof, prominence=max(2.0, 0.05 * cint))
+            keep_f = fin[peaks]
+            peaks = peaks[keep_f]
+            if not len(peaks):
+                return None
+            prom = props['prominences'][keep_f]
+            # Among peaks of the SAME wave (within ±450 km) take the most
+            # PROMINENT — a broad ridge often carries a shallow secondary
+            # crest a few hundred km off its main one, and nearest-wins
+            # chained the whole 11Z axis onto the 13-m secondary while the
+            # 40-m main crest went unvisited. Beyond 450 km fall back to
+            # the nearest significant peak: that far out, a stronger peak
+            # is usually the NEIGHBOURING wave, and hopping there is the
+            # exact failure nearest-wins exists to prevent.
+            cmid = len(prof) // 2
+            near = np.abs(_SNAP_OFFS[peaks]) <= 450.0
+            if near.any():
+                cand = peaks[near]
+                i = int(cand[np.argmax(prom[near])])
+            else:
+                i = int(peaks[np.argmin(np.abs(peaks - cmid))])
+            return (float(xo[i]), float(yo[i]))
+
+        def _snap_axis_pool(snapped_pts, sgn):
+            """Rebuild clean axis polylines from the pooled snapped points
+            of every same-kind trace. Pooling is what yields ONE axis per
+            crest/valley curve: the arch's shoulders, a Montana stub and
+            the dome core (or six trough traces down one valley) are
+            separate traces that all land on the same locus — snapped
+            separately they gate/dedup into disjoint sub-min_len segments
+            with analyst-gap breaks mid-curve.
+
+            Steps: collapse to a ~0.9-step spacing (nearest-kept greedy —
+            a shoulder retrace piles onto crest points already kept), then
+            nearest-neighbour CHAIN with a 5-step gap limit: chaining
+            (unlike a PCA-projection sort) follows curved loci and walks a
+            V — two arms meeting at a parent low — through its apex, the
+            same through-axis the closed-centre splice draws; separate
+            waves a wavelength apart exceed the gap limit and become
+            separate chains. Each chain is double-swept (arbitrary start →
+            sweep finds a true endpoint → resweep from there), relaxed
+            with a light 1-2-1 smooth so the drawn axis stays calm."""
+            if len(snapped_pts) < 3:
+                return []
+            kept = [snapped_pts[0]]
+            sp_min = 0.9 * trace_step_km * mmed
+            for p_ in snapped_pts[1:]:
+                if min(np.hypot(p_[0] - q[0], p_[1] - q[1])
+                       for q in kept) >= sp_min:
+                    kept.append(p_)
+            if len(kept) < 3:
+                return []
+            A = np.asarray(kept, float)
+            thr = 5.0 * trace_step_km * mmed
+            unused = set(range(len(A)))
+
+            def _sweep(start, pool_idx):
+                run = [start]
+                used = {start}
+                cur = start
+                while True:
+                    rest = [j for j in pool_idx if j not in used]
+                    if not rest:
+                        break
+                    dd = np.hypot(A[rest, 0] - A[cur, 0],
+                                  A[rest, 1] - A[cur, 1])
+                    k_ = int(np.argmin(dd))
+                    if dd[k_] > thr:
+                        break
+                    cur = rest[k_]
+                    run.append(cur)
+                    used.add(cur)
+                return run
+
+            lines = []
+            while unused:
+                s0 = next(iter(unused))
+                r1 = _sweep(s0, unused)
+                r2 = _sweep(r1[-1], unused)
+                unused -= set(r2)
+                if len(r2) < 2:
+                    continue
+                lines.append([tuple(p) for p in A[r2]])
+
+            # Endpoint merge: the trace pool samples the locus only where
+            # traces ran, so one crest can arrive as two chains separated
+            # by a coverage HOLE bigger than the NN gap limit (the 11Z
+            # CONUS crest split at 43N: the deep Montana segment then died
+            # on min_len while the long southern piece died on depth —
+            # together they were one 47N–31N axis that passes everything).
+            # Merge chains whose closest ENDPOINTS sit within 400 earth-km
+            # when the joining segment continues both chains' end
+            # directions (within 60°) — direction-gating keeps parallel
+            # neighbouring loci separate where a bigger NN gap limit
+            # would zigzag between them.
+            def _end_tan(L, at_end):
+                Q = np.asarray(L[-3:] if at_end else L[:3][::-1], float)
+                v_ = Q[-1] - Q[0]
+                n_ = np.hypot(*v_)
+                return v_ / n_ if n_ > 1e-9 else np.zeros(2)
+
+            merged = True
+            while merged and len(lines) > 1:
+                merged = False
+                for a_i in range(len(lines)):
+                    for b_i in range(a_i + 1, len(lines)):
+                        La, Lb = lines[a_i], lines[b_i]
+                        best = None
+                        for ea in (0, -1):
+                            for eb in (0, -1):
+                                pa = np.asarray(La[ea])
+                                pb = np.asarray(Lb[eb])
+                                d_ = float(np.hypot(*(pa - pb)))
+                                if best is None or d_ < best[0]:
+                                    best = (d_, ea, eb)
+                        d_, ea, eb = best
+                        if d_ > 400.0 * mmed or d_ < 1e-6:
+                            continue
+                        Aor = La if ea == -1 else La[::-1]   # ends at join
+                        Bor = Lb if eb == 0 else Lb[::-1]    # starts at join
+                        join = np.asarray(Bor[0]) - np.asarray(Aor[-1])
+                        join = join / max(np.hypot(*join), 1e-9)
+                        ta = _end_tan(Aor, True)
+                        tb = _end_tan(Bor, False)
+                        if float(ta @ join) < 0.5 or float(join @ tb) < 0.5:
+                            continue
+                        lines[a_i] = Aor + Bor
+                        del lines[b_i]
+                        merged = True
+                        break
+                    if merged:
+                        break
+
+            # Locus extension: snapped points exist only where TRACES ran,
+            # and κ traces hug the high-curvature parts of a wave — at 11Z
+            # 2026-07-27 no trace visited the crest north of 46.6N, so the
+            # chain missed the very stretch (47-48N, 47 m flanks) that
+            # carried the axis' depth, and the whole ridge died at the
+            # gate. Walk out from each chain end along its own direction,
+            # snapping every step, until the locus ends (snap fails), it
+            # jumps sideways (> 2.5 steps — a different wave), it curls
+            # back onto the chain, or a 750-km leash runs out. The
+            # crest-validity trim downstream still cuts wherever the
+            # extended crest is too shallow to draw.
+            def _extend(L):
+                L = list(L)
+                stp = trace_step_km * mmed
+                _dbge = os.environ.get('FB_AXES_DEBUG')
+                for _end in (0, 1):
+                    if _end:
+                        L = L[::-1]
+                    added, why_e = 0, 'leash'
+                    for _ in range(60):
+                        tail = np.asarray(L[-1], float)
+                        prev = np.asarray(L[-2], float)
+                        d_ = tail - prev
+                        n_ = np.hypot(*d_)
+                        if n_ < 1e-9:
+                            why_e = 'degenerate'
+                            break
+                        d_ = d_ / n_
+                        cand = tail + stp * d_
+                        s_ = _snap_pt(float(cand[0]), float(cand[1]), sgn)
+                        if s_ is None:
+                            why_e = 'snapfail'
+                            break
+                        s_ = np.asarray(s_, float)
+                        if np.hypot(*(s_ - tail)) > 2.5 * stp:
+                            why_e = 'jump'
+                            break             # locus jumped: different wave
+                        if len(L) > 4:
+                            DD = np.hypot(
+                                np.asarray(L[:-2], float)[:, 0] - s_[0],
+                                np.asarray(L[:-2], float)[:, 1] - s_[1])
+                            if float(DD.min()) < 0.9 * stp:
+                                why_e = 'curl'
+                                break         # curled back onto itself
+                        L.append((float(s_[0]), float(s_[1])))
+                        added += 1
+                    if _dbge:
+                        print(f"      extend end{_end}: +{added} ({why_e})")
+                    if _end:
+                        L = L[::-1]
+                return L
+
+            out_lines = []
+            for L in lines:
+                if len(L) < 3:
+                    continue
+                C = np.asarray(_extend(L), float)
+                for _ in range(2):
+                    C[1:-1] = 0.25 * C[:-2] + 0.5 * C[1:-1] + 0.25 * C[2:]
+                out_lines.append([tuple(p) for p in C])
+            return out_lines
+
         def _trace(seed_x, seed_y, sgn):
             """March ±∇z from the seed in plane km, re-centring on the κ spine
             each step. sgn=+1 traces troughs (κ>0), −1 ridges. Steps are
@@ -4313,15 +4598,17 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             mm = I_m(mid[:, ::-1])
             return float(np.sum(seg / np.maximum(mm, 0.05)))
 
-        def _flank_depth(pts, sgn):
-            """Cross-axis amplitude: how far the height flanks sit above
-            (trough) or below (ridge) the axis, sampled ±300/±500 EARTH km
-            perpendicular to the local tangent. The WEAKER flank governs: a
-            real trough (ridge) needs BOTH sides higher (lower); a flank off
-            the data is NaN → nanmin uses the valid side alone."""
+        def _flank_profile(pts, sgn):
+            """Per-point cross-axis amplitude: how far the height flanks sit
+            above (trough) or below (ridge) the axis at each point, sampled
+            ±300/±500 EARTH km perpendicular to the local tangent. The WEAKER
+            flank governs at each offset (a real trough/ridge needs BOTH
+            sides higher/lower; a flank off the data is NaN → the valid side
+            alone) and the BEST offset governs at each point. Returns
+            (amp_pt, ok): metres per point, ok False on degenerate tangents."""
             p = np.asarray(pts, float)
             if len(p) < 3:
-                return 0.0
+                return np.zeros(len(p)), np.zeros(len(p), dtype=bool)
             t = np.gradient(p, axis=0)
             nrm = np.hypot(t[:, 0], t[:, 1])
             ok = nrm > 1e-9
@@ -4331,7 +4618,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
             ny_[ok] = t[ok, 0] / nrm[ok]
             ml = np.asarray(I_m(p[:, ::-1]), float)
             z_axis = I_zdep(p[:, ::-1])
-            best = 0.0
+            amp_pt = np.full(len(p), -np.inf)
             # Bounded domains add an 800 km probe: a planetary-scale ridge
             # keeps its ±300/500 km flanks inside its own dome (the Rockies
             # ridge measured 9 m there) — the broadest waves only show their
@@ -4347,10 +4634,15 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 # off the data (no all-NaN-slice warnings)
                 with np.errstate(invalid='ignore'):
                     amp = np.fmin(sgn * (zp - z_axis), sgn * (zm - z_axis))
-                amp = np.where(np.isfinite(amp), amp, 0.0)
-                if ok.any() and np.nanmax(amp[ok]) > best:
-                    best = float(np.nanmax(amp[ok]))
-            return best
+                amp_pt = np.maximum(amp_pt,
+                                    np.where(np.isfinite(amp), amp, -np.inf))
+            amp_pt = np.where(np.isfinite(amp_pt), amp_pt, 0.0)
+            return amp_pt, ok
+
+        def _flank_depth(pts, sgn):
+            """The axis' single best cross-axis amplitude (gate scalar)."""
+            amp_pt, ok = _flank_profile(pts, sgn)
+            return float(np.nanmax(amp_pt[ok])) if ok.any() else 0.0
 
         def _closed_center_seeds(kind_want, sgn):
             """Seed pairs just outside each matching closed centre, offset
@@ -4443,8 +4735,45 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                     kv0 = float(sgn * I_kap([[sy, sx]])[0])
                     print(f"    seed {kind} ({llx[1]:.1f}N,{llx[0]:.1f}E) "
                           f"edge={te} k/k0={kv0 / k0:.1f}")
-            for seed_x, seed_y, touches_edge, area in seed_list:
-                pts = _tc_trim(_trace(seed_x, seed_y, sgn))
+            if I_sx is not None:
+                # Bounded domains: trace every seed, snap each trace's
+                # points onto the along-flow crest/valley locus (_snap_pt),
+                # pool the snapped points of ALL traces, and gate ONE
+                # candidate per locus curve (_snap_axis_pool). Points that
+                # fail to snap are dropped — deliberately WITHOUT a raw-
+                # trace fallback: a trace that can't find the along-east
+                # extremum locus is flow-parallel, and on these charts
+                # that is the signature of the detrended eddy artifacts
+                # this snap exists to kill (the 2026-07-27 chart's
+                # Michigan→Massachusetts zonal 'trough' riding the eddy
+                # valley), not of a drawable axis. The cost is that a
+                # genuinely zonal blocked-regime axis goes undrawn on
+                # bounded domains — rare here, and the polar/wrapped
+                # charts where blocking lives are untouched.
+                pool = []
+                for seed_x, seed_y, _te, _ar in seed_list:
+                    tp = _tc_trim(_trace(seed_x, seed_y, sgn))
+                    if len(tp) < 3:
+                        continue
+                    pool.extend(p_ for p_ in (_snap_pt(x_, y_, sgn)
+                                              for (x_, y_) in tp)
+                                if p_ is not None)
+                cand_list = [(line, False, np.inf, True)
+                             for line in _snap_axis_pool(pool, sgn)]
+            else:
+                cand_list = [(None, te, ar, False)
+                             for (_sx, _sy, te, ar) in seed_list]
+                seed_xy = [(sx_, sy_) for (sx_, sy_, _t, _a) in seed_list]
+            for ci_, (pre_pts, touches_edge, area, snapped) \
+                    in enumerate(cand_list):
+                if pre_pts is not None:
+                    # a snap can land points back inside a TC exclusion
+                    # disc (the row extremum through a TC IS the TC): trim.
+                    # Fallback (raw-trace) candidates arrive already trimmed.
+                    pts = _tc_trim(pre_pts) if snapped else pre_pts
+                else:
+                    sx_, sy_ = seed_xy[ci_]
+                    pts = _tc_trim(_trace(sx_, sy_, sgn))
                 if len(pts) < 3:
                     continue
                 Pk = np.asarray(pts)[:, ::-1]
@@ -4459,7 +4788,26 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 # entire synoptic arm attached to an intense little core.
                 thr_end = max(k0, 0.25 * float(np.nanpercentile(kv, 80.0)))
                 keepm = kv >= thr_end
-                if detrended:
+                if snapped:
+                    # Crest-validity end-trim INSTEAD of the κ/amplitude
+                    # trims: a snapped axis rides the crest of a broad dome,
+                    # where κ is at its WEAKEST (it peaks on the shoulders),
+                    # so the κ trim shredded the snapped line into sub-
+                    # min_len fragments. The right ruler on a crest is
+                    # whether the crest EXISTS there: both perpendicular
+                    # flanks meaningfully lower. Ends where the dome flattens
+                    # into the subtropical belt (or the next wave) fail this
+                    # and fall away, which is also where a hand analyst
+                    # lifts the pen. The floor is a sliver of the plotted
+                    # contour interval: the snap locus EXISTS in every row
+                    # (each row has a z' extremum somewhere), so a token
+                    # floor let the chain run down artifact valleys — the
+                    # synthetic dome probe chained its east trough into the
+                    # flat subtropical corner, and the length cap then
+                    # amputated the real wave in the window fight.
+                    amp_pt, okp = _flank_profile(pts, sgn)
+                    keepm = okp & (amp_pt > 0.15 * cint)
+                elif detrended:
                     # Perturbation-amplitude end-trim: κ alone is BLIND to
                     # amplitude (near-flat contours wiggle tightly, so weak-
                     # gradient noise κ matches true-spine κ) and a tail can
@@ -4534,8 +4882,19 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         np.asarray(I_m(midw[:, ::-1]), float), 0.05)
                     cum = np.concatenate([[0.0], np.cumsum(seg_e)])
                     if cum[-1] > 1550.0:
-                        kmid = 0.5 * (np.nan_to_num(kv[1:])
-                                      + np.nan_to_num(kv[:-1]))
+                        if snapped:
+                            # Depth-weighted window: κ is the wrong ruler on
+                            # a snapped valley locus (flat noise wiggles can
+                            # out-curve the real dig), and it once steered
+                            # the window onto a shallow subtropical tail
+                            # while the actual wave was cut off. The
+                            # deepest 1400 km IS the wave.
+                            av, _ok3 = _flank_profile(pts, sgn)
+                            kmid = 0.5 * (np.nan_to_num(av[1:])
+                                          + np.nan_to_num(av[:-1]))
+                        else:
+                            kmid = 0.5 * (np.nan_to_num(kv[1:])
+                                          + np.nan_to_num(kv[:-1]))
                         score = kmid * seg_e
                         best_i, best_s = 0, -np.inf
                         for i0 in range(len(cum) - 1):
@@ -4574,6 +4933,22 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                             break
                 length = _arc_km(pts)
                 depth = _flank_depth(pts, sgn)
+                if snapped and os.environ.get('FB_AXES_DEBUG'):
+                    _a4, _o4 = _flank_profile(pts, sgn)
+                    _pp = np.asarray(pts)
+                    _bi4 = int(np.nanargmax(np.where(_o4, _a4, -np.inf)))
+                    _ll4 = pc.transform_points(
+                        work, np.array([_pp[_bi4, 0] * 1000.0]),
+                        np.array([_pp[_bi4, 1] * 1000.0]))[0]
+                    print(f"      depth-dbg {kind}: n={len(_pp)} "
+                          f"amp p25/50/75/max "
+                          f"{np.nanpercentile(_a4[_o4], 25):.0f}/"
+                          f"{np.nanpercentile(_a4[_o4], 50):.0f}/"
+                          f"{np.nanpercentile(_a4[_o4], 75):.0f}/"
+                          f"{np.nanmax(_a4[_o4]):.0f} "
+                          f"argmax ({_ll4[1]:.1f}N,{_ll4[0]:.1f}E) "
+                          f"latspan {np.min(_pp[:, 1]):.0f}.."
+                          f"{np.max(_pp[:, 1]):.0f}km-plane")
                 if wraps:
                     # Broad-wave credit: a ±500 km flank probe under-measures
                     # a planetary-scale wave (the kink 500 km off a 120°-
@@ -8434,6 +8809,8 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
                        area truncated at 3 km above ground (low-level buoyancy)
       mucape_calc    : most-unstable parcel (max theta-e, lowest 300 hPa)
                        -- used for validation; charts use the model's field
+      mucin          : CIN of that same MU parcel -- pairs with ncape, which
+                       is normalized off this parcel's own LFC->EL depth
       ncape          : MU CAPE normalized by the LFC->EL depth (J/kg/m)
       dcape          : downdraft CAPE, min-theta-e source in the 700-500
                        hPa layer brought down pseudo-moist-adiabatically
@@ -8486,9 +8863,10 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
     in_mu = above & (P >= ps[None, :] - 30000.0)
     k_mu = np.argmax(np.where(in_mu, th_e, -np.inf), axis=0)
     z0 = np.where(np.isfinite(Zm[k_mu, cols]), Zm[k_mu, cols], 0.0)
-    mucape, _c, ncape, _l, _e2 = _ascent(T[k_mu, cols], r[k_mu, cols],
-                                         P[k_mu, cols], z0)
+    mucape, mucin, ncape, _l, _e2 = _ascent(T[k_mu, cols], r[k_mu, cols],
+                                            P[k_mu, cols], z0)
     out['mucape_calc'] = mucape.reshape(ny, nx)
+    out['mucin'] = mucin.reshape(ny, nx)
     out['ncape'] = ncape.reshape(ny, nx)
 
     # --- DCAPE: min theta-e source in the 700-500 hPa layer --------------
@@ -9187,7 +9565,13 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
     optional CIN overlay (dashed blue -25 / hatched <= -100 J/kg), optional
     wind/shear barb overlay (barbs=(u_kt, v_kt), grid-aware thinning, with
     a barb_note legend chip), max-value stamp, glass header + colorbar.
-    Frames to the module EXTENT (sectors and adapters come free)."""
+    Frames to the module EXTENT (sectors and adapters come free).
+
+    The CIN overlay is CLIPPED to the CAPE fill footprint: inhibition over
+    ground with no buoyancy has nothing to inhibit, and drawing it there
+    buries the terrain/roads under hatching across half the map (worst on
+    the small-magnitude fills — 3CAPE's 25 J/kg mask leaves a sparse fill
+    while MLCIN blankets the whole capped West)."""
     if field is None:
         logging.error(f"{kind} chart aborted: no field.")
         return None
@@ -9214,9 +9598,14 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
                     colors='black', linewidths=0.6, alpha=0.5,
                     transform=ccrs.PlateCarree(), zorder=2.0)
 
+    cin_drawn = False
     if cin is not None:
         cin_f = _nan_gaussian(np.ma.filled(np.asarray(cin, dtype='float64'),
                                            np.nan), smooth_sigma)
+        # Clip to the fill footprint -- see the docstring. `show` is already
+        # NaN wherever CAPE fell under spec['mask'], so it IS the footprint.
+        cin_f = np.where(np.isfinite(show), cin_f, np.nan)
+        cin_drawn = bool(np.isfinite(cin_f).any() and (cin_f <= -25.0).any())
         # hatch strong inhibition, dash the -25 rim
         hf = ax.contourf(grid_x, grid_y, cin_f, levels=[-9999, -100, -25],
                          colors='none', hatches=['xxx', '..'],
@@ -9256,6 +9645,37 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
 
     reset_label_anchors()
     draw_major_cities(ax)
+
+    # CIN key -- the dash/hatch conventions mean nothing unspoken. Only drawn
+    # when inhibition actually survived the fill-footprint clip, so charts
+    # with an uncapped warm sector don't carry a legend for absent contours.
+    if cin_drawn:
+        import matplotlib.lines as mlines
+        import matplotlib.patches as mpatches
+        cin_handles = [
+            mlines.Line2D([], [], color='#1E90FF', lw=1.4, linestyle='--',
+                          path_effects=[pe.Stroke(linewidth=2.6, foreground='black'),
+                                        pe.Normal()],
+                          label='CIN −25 / −100 J/kg'),
+            mpatches.Patch(facecolor='none', edgecolor='#1E90FF', hatch='..',
+                           linewidth=0.0, label='−25 to −100 J/kg (capped)'),
+            mpatches.Patch(facecolor='none', edgecolor='#1E90FF', hatch='xxx',
+                           linewidth=0.0, label='≤ −100 J/kg (strong cap)'),
+        ]
+        # clears the barb chip in the same corner when a combo chart has both
+        anchor = (1.0, 0.055) if barb_note else (1.0, 0.0)
+        cleg = ax.legend(handles=cin_handles, loc='lower right',
+                         bbox_to_anchor=anchor, facecolor=LAND_COLOR,
+                         edgecolor='black', labelcolor='white', fontsize=8,
+                         framealpha=0.9, borderpad=0.5, labelspacing=0.4,
+                         handlelength=2.0, handleheight=1.2, handletextpad=0.5,
+                         fancybox=True, title='Convective Inhibition')
+        cleg.get_title().set_color('white')
+        cleg.get_title().set_fontweight('bold')
+        cleg.get_frame().set_linewidth(1.5)
+        cleg.set_zorder(10)
+        outline_legend(cleg)
+        ax.add_artist(cleg)
 
     # max-value stamp (inside the frame)
     inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
@@ -9340,7 +9760,13 @@ def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
            'ncape': 'Computed: MU CAPE / (EL−LFC depth)',
            'dcape': 'Computed: min θe 700-500 hPa · pseudoadiabatic descent',
            'cape3': 'Computed: 100-hPa ML parcel · positive area 0-3 km AGL'}[kind]
-    cin = out['mlcin'] if kind == 'mlcape' else None
+    # CIN overlay pairs with the parcel the fill was lifted from: the ML
+    # parcel for mlcape/cape3 (cape3 IS that parcel, just truncated at 3 km),
+    # the MU parcel for ncape (which is normalized off its own LFC→EL depth).
+    # dcape is deliberately absent — a descending parcel has no ascent to
+    # inhibit, so CIN carries no meaning there.
+    cin = out.get({'mlcape': 'mlcin', 'cape3': 'mlcin',
+                   'ncape': 'mucin'}.get(kind))
     return render_cape_chart(prof['lon'], prof['lat'], out[kind], kind, valid,
                              title, file_tag, cin=cin, src_line=src)
 
@@ -11889,7 +12315,7 @@ def run_mucape():
                       file_tag='mucape')
 
 def run_ncape():
-    generate_cape_map('ncape', title='RAP Analysis: Normalized CAPE (MU)',
+    generate_cape_map('ncape', title='RAP Analysis: Normalized CAPE (MU) & MUCIN',
                       file_tag='ncape')
 
 def run_dcape():
@@ -11897,7 +12323,7 @@ def run_dcape():
                       file_tag='dcape')
 
 def run_cape3():
-    generate_cape_map('cape3', title='RAP Analysis: 0-3 km Mixed-Layer CAPE',
+    generate_cape_map('cape3', title='RAP Analysis: 0-3 km Mixed-Layer CAPE & CIN',
                       file_tag='cape3')
 
 # --- Radio propagation (CONUS RAP analysis + --sector) ---------------

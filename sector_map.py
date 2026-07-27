@@ -1119,6 +1119,7 @@ _RADAR_LABELS = {
     "nplains": "Northern Plains", "cplains": "Central Plains",
     "splains": "Southern Plains", "mw": "Midwest", "gl": "Great Lakes",
     "ne": "Northeast", "ec": "East Central", "se": "Southeast",
+    "north_ga_al": "North GA + North AL",
     "alaska": "Alaska", "hawaii": "Hawaii", "pr": "Puerto Rico / USVI",
     "guam": "Guam / Marianas",
 }

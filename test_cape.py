@@ -99,12 +99,20 @@ for j, (nm, *_x) in enumerate(profiles):
               f"got {got_cin:7.0f}  metpy {ref_cin:7.0f}")
 
     # MU CAPE (validation of the ascent used for NCAPE)
-    mu_cape, _ = mpcalc.most_unstable_cape_cin(p_q, T_q, Td_q,
-                                               depth=300 * units.hPa)
+    mu_cape, mu_cin = mpcalc.most_unstable_cape_cin(p_q, T_q, Td_q,
+                                                    depth=300 * units.hPa)
     got_mu = float(out['mucape_calc'][0, j]); ref_mu = float(mu_cape.m)
     tol = max(0.18 * max(ref_mu, 1.0), 120.0)
     check(f"MUCAPE  {nm}", abs(got_mu - ref_mu) <= tol,
           f"got {got_mu:7.0f}  metpy {ref_mu:7.0f}")
+
+    # MUCIN — same ascent, now surfaced for the NCAPE chart's CIN overlay.
+    # Same virtual-T tolerance rationale as MLCIN above.
+    if ref_mu > 100:
+        got_mucin = float(out['mucin'][0, j]); ref_mucin = float(mu_cin.m)
+        tolc = max(0.25 * abs(ref_mucin), 40.0)
+        check(f"MUCIN   {nm}", abs(got_mucin - ref_mucin) <= tolc,
+              f"got {got_mucin:7.0f}  metpy {ref_mucin:7.0f}")
 
     # NCAPE: CAPE / (EL - LFC) using MetPy's own pieces
     if ref_mu > 100:

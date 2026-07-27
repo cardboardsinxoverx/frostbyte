@@ -3484,9 +3484,9 @@ def _fcst_cape(kind, prod_title):
 def run_sbcape(): _fcst_cape('sbcape', 'Surface-Based CAPE & CIN')
 def run_mlcape(): _fcst_cape('mlcape', 'Mixed-Layer CAPE & CIN')
 def run_mucape(): _fcst_cape('mucape', 'Most-Unstable CAPE & CIN')
-def run_ncape(): _fcst_cape('ncape', 'Normalized CAPE')
+def run_ncape(): _fcst_cape('ncape', 'Normalized CAPE & MUCIN')
 def run_dcape(): _fcst_cape('dcape', 'Downdraft CAPE')
-def run_cape3(): _fcst_cape('cape3', '0-3 km Mixed-Layer CAPE')
+def run_cape3(): _fcst_cape('cape3', '0-3 km Mixed-Layer CAPE & CIN')
 
 
 def run_tropo():
