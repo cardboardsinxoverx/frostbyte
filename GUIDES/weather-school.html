@@ -1730,7 +1730,185 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+      <div class="seg"><button class="btn" data-goto="twater">Next: Water Is the Killer &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TROPICAL T5: WATER ============ -->
+<div class="view" id="view-twater">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T5</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Water Is the Killer</h1>
+      <p class="sub">The category number measures wind. But in a landfalling hurricane, roughly nine out of ten deaths are from <em>water</em> &#8212; the ocean shoved ashore, and the rain that won't stop.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead"><b>Storm surge</b> is not a wave &#8212; it's the sea itself, piled up by hours of wind stress and shoved onto the land as a moving dome of ocean. Its height depends on more than wind speed: a <b>bigger wind field</b> pushes more total water, and a <b>shallow coastal shelf</b> gives that water nowhere to escape downward, so it climbs. That's why a sprawling Category 2 over a shallow shelf can drown a coastline worse than a compact Category 4 over deep water &#8212; and why &#8220;it's only a Cat 2&#8221; is the sentence that gets people killed.</p>
+
+      <div class="defn">
+        <span class="term">Size beats headline category</span>
+        <p><b>Katrina</b> came ashore as a Category 3 &#8212; with a Category 5's surge (about 28 ft), because it was enormous and the Mississippi shelf is shallow. <b>Ike</b> was &#8220;only&#8221; a Cat 2 &#8212; 20 ft of surge for the same reasons. The wind category tells you about your roof. The surge forecast tells you whether your street becomes seafloor.</p>
+      </div>
+    </div>
+
+    <!-- SURGE LAB -->
+    <div class="lab" id="lab-srg">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Surge Machine</span>
+        <span class="s">Instrument T5&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-srg" aria-label="A coastal cross-section where wind speed, storm size, and shelf depth pile a dome of ocean onto the land, flooding houses along the shore."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Peak wind <span class="v" id="sg-v-v">105 kt</span></label>
+            <input type="range" id="sg-v" min="65" max="145" step="5" value="105">
+          </div>
+          <div class="ctl">
+            <label>Wind-field size <span class="v" id="sg-size-v">average</span></label>
+            <input type="range" id="sg-size" min="0.4" max="1.6" step="0.1" value="1">
+          </div>
+          <div class="ctl">
+            <label>Coastal shelf</label>
+            <div class="seg" id="sg-shelf">
+              <button data-s="steep" aria-pressed="false">Steep drop</button>
+              <button data-s="avg" aria-pressed="true">Average</button>
+              <button data-s="shallow" aria-pressed="false">Shallow</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Surge height</span><span class="val" id="sg-h">&#8212;</span></div>
+            <div class="ro"><span class="k">Water reaches</span><span class="val" id="sg-inland" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="sg-verdict"><b>Pile up the ocean</b>Try a compact Cat 4 over a steep shelf, then a sprawling Cat 2 over a shallow one &#8212; and watch which drowns the town.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The other water: rain that won't leave</h2>
+      <p>Surge is over in hours. Rain flooding can be worse &#8212; and it doesn't care about category at all. It cares about <b>speed</b>. A hurricane's rain field is a machine producing an inch or two per hour; the storm total at your house is that rate times <b>how long the machine sits on you</b>. A storm racing through at 20 mph leaves an inconvenience. The same storm crawling at 3 mph &#8212; like <b>Harvey</b> over Houston &#8212; leaves five feet of rain.</p>
+    </div>
+
+    <!-- RAIN LAB -->
+    <div class="lab" id="lab-rain">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Rain-Flood Clock</span>
+        <span class="s">Instrument T5&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rain" aria-label="A rain gauge and a house that flood higher as the storm's forward speed slows, with the Harvey record and a typical tropical storm marked for comparison."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Forward speed <span class="v" id="rn-spd-v">12 mph</span></label>
+            <input type="range" id="rn-spd" min="3" max="25" step="1" value="12">
+          </div>
+          <div class="ctl">
+            <label>Rain rate <span class="v" id="rn-rate-v">1.5 in/hr</span></label>
+            <input type="range" id="rn-rate" min="0.5" max="2.5" step="0.1" value="1.5">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Hours over your town</span><span class="val" id="rn-dur">&#8212;</span></div>
+            <div class="ro"><span class="k">Storm-total rain</span><span class="val" id="rn-tot">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rn-verdict"><b>Slow it down</b>Speed is the dial that matters &#8212; halve the forward speed and you double the flood.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The rain field is held at 90 miles across. Duration = width &#247; speed; total = duration &#215; rate. Harvey's record was 60.58&quot; near Nederland, Texas.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The NHC now issues surge warnings <b>separately from wind warnings</b>, in feet above ground, precisely because of the &#8220;only a Cat 2&#8221; problem. If you remember one sentence from this track: <b>run from the water, hide from the wind.</b> Evacuate for surge and flooding; shelter in place for wind.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Storm-surge overlay</span><span class="pd">NHC's peak-surge raster on the coastal map &#8212; this instrument's answer, drawn for a real storm.</span></div>
+        <div class="prod"><span class="pn">Marine Key Messages</span><span class="pd">The hazard-first summary: surge, rain, and wind ranked the way they actually kill.</span></div>
+        <div class="prod"><span class="pn">Rainfall &amp; hydro maps</span><span class="pd">QPF totals and river gauges &#8212; watch a slow mover turn a basin into a flood problem days ahead.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="trecon">Next: Recon &#8212; Inside the Storm &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TROPICAL T6: RECON ============ -->
+<div class="view" id="view-trecon">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">TROPICAL T6</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Recon: Inside the Storm</h1>
+      <p class="sub">Satellites estimate. Aircraft <em>measure</em>. When a hurricane threatens land, crews fly a 130,000-pound instrument straight through the eyewall &#8212; on purpose, several times a night.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">From orbit, a hurricane's intensity is an educated guess &#8212; pattern-matching cloud shapes (the Dvorak technique) that can miss by a whole category. So the <b>Hurricane Hunters</b> &#8212; Air Force C-130s and NOAA's P-3s &#8212; fly an <b>alpha pattern</b>: straight cuts through the centre from opposite quadrants, again and again. Every pass measures flight-level wind, <b>SFMR</b> surface wind (a radiometer reading the foam on the sea), and extrapolated central pressure, radioed out in <b>HDOB</b> messages every 30 seconds. A <b>dropsonde</b> punched out over the centre falls on a parachute, sampling all the way to the sea &#8212; a Skew-T from inside the eye.</p>
+
+      <div class="defn">
+        <span class="term">What a centre pass looks like on the gauges</span>
+        <p>Inbound, the wind climbs to a violent maximum in the <b>eyewall</b> &#8212; then collapses to near calm in seconds as the plane breaks into the <b>eye</b>, while the pressure trace bottoms out in a V. The other eyewall arrives just as suddenly on the way out. That double spike around a calm, low-pressure core is the fingerprint you'll see in the instrument below &#8212; and in real HDOB series.</p>
+      </div>
+    </div>
+
+    <!-- RECON LAB -->
+    <div class="lab" id="lab-rec">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Fly the Pattern</span>
+        <span class="s">Instrument T6&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rec" aria-label="A reconnaissance aircraft flying an alpha pattern through a hurricane in plan view, while strip charts record the wind double-spike and pressure V of each eye crossing, dropping sondes at the centre."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Storm intensity <span class="v" id="rc-v-v">110 kt</span></label>
+            <input type="range" id="rc-v" min="50" max="150" step="5" value="110">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Peak wind this flight</span><span class="val" id="rc-max">&#8212;</span></div>
+            <div class="ro"><span class="k">Min pressure (extrap)</span><span class="val" id="rc-min">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rc-verdict"><b>On station</b>Watch the traces: wind spikes in each eyewall, dies in the eye, and the pressure V marks the centre fix. Sondes drop at every centre crossing.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Crank the intensity: the eyewall spikes sharpen, the pressure V deepens, and the eye tightens &#8212; exactly how a strengthening storm reads from the flight deck.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Recon data routinely moves the official intensity <b>10&#8211;20 kt</b> away from the satellite estimate &#8212; in either direction &#8212; and a single centre fix can shift the whole forecast track. When you see &#8220;based on aircraft data&#8221; in an NHC discussion, the cone you're reading was just corrected by people bouncing through the eyewall at 10,000 feet.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Aircraft recon suite</span><span class="pd">Real HDOB maps and time-series &#8212; the actual double-spike and pressure V from today's missions.</span></div>
+        <div class="prod"><span class="pn">Dropsonde Skew-Ts</span><span class="pd">TEMP DROP soundings decoded and plotted &#8212; the balloon ride down through the eye.</span></div>
+        <div class="prod"><span class="pn">TC diagnostics</span><span class="pd">Watch the intensity consensus snap toward recon truth after each mission.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Tropical track complete &#8212; back to the map</button></div>
     </div>
   </div>
 </div>
@@ -1758,8 +1936,8 @@
     {n:"T2", id:"tgenesis", title:"Genesis: Born of Ingredients", obj:"Why most tropical waves die and a few become hurricanes \u2014 the five-ingredient recipe forecasters check every morning.", tags:["SST","Shear","Coriolis"], ready:true},
     {n:"T3", id:"tshear", title:"Shear, Intensity & RI", obj:"The tug-of-war between fuel and wind shear that decides whether a storm crawls or explodes.", tags:["Rapid intensification","Vortex tilt"], ready:true},
     {n:"T4", id:"tcone", title:"Reading the Cone", obj:"What the forecast cone really is, what it is not, and the mistakes that get people hurt.", tags:["Track error","Ensembles"], ready:true},
-    {n:"T5", id:null, title:"Water Is the Killer", obj:"Storm surge, rainfall flooding, and why the category number undersells the danger.", tags:["Surge","Inland flooding"], ready:false},
-    {n:"T6", id:null, title:"Recon: Inside the Storm", obj:"Hurricane Hunters, dropsondes, and how to read the data they bring back.", tags:["HDOB","Dropsondes"], ready:false}
+    {n:"T5", id:"twater", title:"Water Is the Killer", obj:"Storm surge, rainfall flooding, and why the category number undersells the danger.", tags:["Surge","Inland flooding"], ready:true},
+    {n:"T6", id:"trecon", title:"Recon: Inside the Storm", obj:"Hurricane Hunters, dropsondes, and how to read the data they bring back.", tags:["HDOB","SFMR","Dropsondes"], ready:true}
   ];
 
   function renderCards(list, gridEl, kindLabel){
@@ -1784,7 +1962,7 @@
   renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -3900,6 +4078,281 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
+  /* =====================================================================
+     TROPICAL T5 -- THE SURGE MACHINE
+     ===================================================================== */
+  var Srg = (function(){
+    var cv = document.getElementById("cv-srg");
+    var st = {v:105, size:1, shelf:"avg"};
+    var SHELF = {steep:0.5, avg:1.0, shallow:1.8};
+    function draw(){
+      var f=fit(cv,0.66), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var y0=H*0.52, coast=W*0.42, m2px=H*0.042;
+      var h = 3.0*Math.pow(st.v/100,2)*(0.6+0.4*st.size)*SHELF[st.shelf];   // metres
+      function landE(x){ return Math.pow(Math.max(0,(x-coast)/(W-coast)),1.15)*10; } // m
+      function landY(x){ return y0-landE(x)*m2px; }
+      // sea bottom (shelf profile)
+      var drop = st.shelf==="steep" ? 0.9 : st.shelf==="avg" ? 0.35 : 0.12;  // m per px
+      ctx.fillStyle="rgba(10,22,36,0.9)";
+      ctx.beginPath(); ctx.moveTo(0,H); ctx.lineTo(0, Math.min(H, y0+Math.min(70,(coast-0)*drop)*1));
+      for(var x=0;x<=coast;x+=8){ ctx.lineTo(x, y0+Math.min(70,(coast-x)*drop)); }
+      ctx.lineTo(coast,y0); ctx.lineTo(coast,H); ctx.closePath(); ctx.fill();
+      // base sea
+      ctx.fillStyle="rgba(43,108,255,0.30)";
+      ctx.beginPath(); ctx.moveTo(0,y0);
+      for(var x2=0;x2<=coast;x2+=8){ ctx.lineTo(x2, y0+Math.min(70,(coast-x2)*drop)); }
+      ctx.lineTo(0, y0+Math.min(70,coast*drop)); ctx.closePath(); ctx.fill();
+      ctx.fillStyle="rgba(43,108,255,0.30)"; ctx.fillRect(0,y0- 0.5,coast,1);
+      // land
+      ctx.fillStyle="rgba(20,38,58,0.95)";
+      ctx.beginPath(); ctx.moveTo(coast,y0);
+      for(var x3=coast;x3<=W;x3+=6){ ctx.lineTo(x3, landY(x3)); }
+      ctx.lineTo(W,H); ctx.lineTo(coast,H); ctx.closePath(); ctx.fill();
+      // surge water: from left edge up onto land until terrain exceeds h
+      var ys=y0-h*m2px, xr=coast;
+      while(xr<W && landE(xr)<h) xr+=2;
+      ctx.fillStyle="rgba(0,170,255,0.34)";
+      ctx.beginPath(); ctx.moveTo(0,ys); ctx.lineTo(xr,ys);
+      for(var x4=xr;x4>=coast;x4-=6){ ctx.lineTo(x4, landY(x4)); }
+      ctx.lineTo(coast,y0); ctx.lineTo(0,y0); ctx.closePath(); ctx.fill();
+      // wave scallops on the surge surface
+      ctx.strokeStyle="rgba(228,238,248,0.5)"; ctx.lineWidth=1.4;
+      for(var wv=8; wv<xr-10; wv+=26){ ctx.beginPath(); ctx.arc(wv+8, ys, 7, Math.PI, 0); ctx.stroke(); }
+      // normal sea level marker
+      ctx.strokeStyle="rgba(228,238,248,0.45)"; ctx.setLineDash([4,4]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(0,y0); ctx.lineTo(W*0.98,y0); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="bottom"; ctx.textAlign="right";
+      ctx.fillStyle="rgba(228,238,248,0.6)"; ctx.fillText("normal sea level", W*0.98, y0-2);
+      // wind arrows (onshore)
+      ctx.strokeStyle="#39d98a"; ctx.lineWidth=2;
+      var na=2+Math.round((st.v-65)/25), wl=18+st.v*0.3;
+      for(var a=0;a<na;a++){ var ya=H*0.12+a*16, x0=W*0.04;
+        ctx.beginPath(); ctx.moveTo(x0,ya); ctx.lineTo(x0+wl,ya); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x0+wl,ya); ctx.lineTo(x0+wl-6,ya-4); ctx.moveTo(x0+wl,ya); ctx.lineTo(x0+wl-6,ya+4); ctx.stroke(); }
+      // houses at set elevations
+      [1.5,3,5,7.5].forEach(function(elev){
+        var hx=coast; while(hx<W && landE(hx)<elev) hx+=2;
+        var hy=landY(hx), flooded=h>elev;
+        ctx.fillStyle = flooded ? "rgba(255,106,69,0.9)" : "rgba(228,238,248,0.85)";
+        ctx.fillRect(hx-6,hy-9,12,9);
+        ctx.beginPath(); ctx.moveTo(hx-8,hy-9); ctx.lineTo(hx,hy-16); ctx.lineTo(hx+8,hy-9); ctx.closePath(); ctx.fill();
+      });
+      // readouts
+      var ft=h*3.281;
+      document.getElementById("sg-h").textContent=ft.toFixed(0)+" ft ("+h.toFixed(1)+" m)";
+      document.getElementById("sg-inland").textContent="ground below "+ft.toFixed(0)+" ft";
+      var v=document.getElementById("sg-verdict"), msg;
+      if(h>=7.5) msg="Catastrophic inundation \u2014 the sea claims everything on this shelf. This is Katrina/Ike territory, and no wind rating warns you about it.";
+      else if(h>=4.5) msg="Major surge: first-floor-deep water well inland. Note what got you here \u2014 it's rarely the wind number alone.";
+      else if(st.size>=1.3 && st.v<=100 && h>=3) msg="The sprawling-Cat-2 problem: modest winds, huge fetch, and the shelf does the rest. The headline category is lying to the coast.";
+      else if(h<2) msg="A survivable surge \u2014 deep water offshore lets the ocean escape downward instead of climbing your street.";
+      else msg="A serious but localized surge. Now grow the wind field or shoal the shelf and watch the same winds turn deadly.";
+      v.innerHTML="<b>"+ft.toFixed(0)+" ft of ocean, ashore</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sg-v").addEventListener("input", function(){ st.v=+this.value; document.getElementById("sg-v-v").textContent=st.v+" kt"; draw(); });
+      document.getElementById("sg-size").addEventListener("input", function(){ st.size=+this.value;
+        var lbl = st.size<0.7 ? "compact" : st.size<1.25 ? "average" : "sprawling";
+        document.getElementById("sg-size-v").textContent=lbl; draw(); });
+      document.getElementById("sg-shelf").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.shelf=b.getAttribute("data-s");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     TROPICAL T5 -- THE RAIN-FLOOD CLOCK
+     ===================================================================== */
+  var Rain = (function(){
+    var cv = document.getElementById("cv-rain");
+    var st = {spd:12, rate:1.5};
+    var WIDTH=90; // rain-field width, miles
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var dur=WIDTH/st.spd, tot=dur*st.rate;              // hours, inches
+      var gy=H-26;
+      /* left: the town */
+      var sceneW=W*0.55;
+      ctx.fillStyle="rgba(20,38,58,0.95)"; ctx.fillRect(0,gy,sceneW,H-gy);
+      // house
+      var hx=sceneW*0.45, hw=54, hh=46, hy=gy-hh;
+      ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.fillRect(hx-hw/2,hy,hw,hh);
+      ctx.beginPath(); ctx.moveTo(hx-hw/2-8,hy); ctx.lineTo(hx,hy-26); ctx.lineTo(hx+hw/2+8,hy); ctx.closePath(); ctx.fill();
+      ctx.fillStyle="#0b1a2a"; ctx.fillRect(hx-9,gy-22,18,22);
+      // rain streaks
+      ctx.strokeStyle="rgba(74,144,255,0.45)"; ctx.lineWidth=1;
+      var nr=Math.round(st.rate*22);
+      for(var r=0;r<nr;r++){ var rx=(r*37)%Math.round(sceneW-10)+5, ry=(r*61)%Math.round(gy-40)+10;
+        ctx.beginPath(); ctx.moveTo(rx+2,ry); ctx.lineTo(rx,ry+11); ctx.stroke(); }
+      // flood water: 60in ~= house roofline-ish scale (1 in = 1.1 px)
+      var wpx=Math.min(tot*1.1, gy-30);
+      ctx.fillStyle="rgba(0,170,255,0.35)"; ctx.fillRect(0, gy-wpx, sceneW, wpx);
+      ctx.strokeStyle="rgba(228,238,248,0.5)"; ctx.lineWidth=1.2;
+      for(var wv2=6; wv2<sceneW-12; wv2+=30){ ctx.beginPath(); ctx.arc(wv2+8, gy-wpx, 6, Math.PI, 0); ctx.stroke(); }
+      /* right: the gauge */
+      var gx=W*0.78, gw=44, gtop=14, gbot=gy;
+      var maxIn=70;
+      function GY(inches){ return gbot-(inches/maxIn)*(gbot-gtop); }
+      ctx.strokeStyle="rgba(228,238,248,0.5)"; ctx.lineWidth=1.6;
+      ctx.strokeRect(gx-gw/2, gtop, gw, gbot-gtop);
+      ctx.fillStyle="rgba(0,170,255,0.5)";
+      ctx.fillRect(gx-gw/2+2, GY(Math.min(tot,maxIn)), gw-4, gbot-GY(Math.min(tot,maxIn))-1);
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle";
+      [[6,"typical TS"],[20,"major flood"],[60.58,"HARVEY 60.58\""]].forEach(function(ref){
+        ctx.strokeStyle = ref[0]>59 ? "rgba(255,106,69,0.8)" : "rgba(150,190,225,0.5)";
+        ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(gx-gw/2-6,GY(ref[0])); ctx.lineTo(gx+gw/2+2,GY(ref[0])); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = ref[0]>59 ? "rgba(255,106,69,0.9)" : "rgba(150,190,225,0.7)";
+        ctx.textAlign="right"; ctx.fillText(ref[1], gx-gw/2-9, GY(ref[0]));
+      });
+      ctx.fillStyle="#e4eef8"; ctx.textAlign="center"; ctx.font="700 12px ui-monospace, monospace";
+      ctx.fillText(tot.toFixed(1)+"\"", gx, GY(Math.min(tot,maxIn))-10);
+      // readouts
+      document.getElementById("rn-dur").textContent=dur.toFixed(0)+" h";
+      document.getElementById("rn-tot").textContent=tot.toFixed(1)+" in";
+      var v=document.getElementById("rn-verdict"), msg;
+      if(tot>=45) msg="Harvey country. At "+st.spd+" mph the rain machine parks for "+dur.toFixed(0)+" hours \u2014 measured in feet, not inches. Category is irrelevant; the clock is everything.";
+      else if(tot>=20) msg="A major freshwater flood \u2014 rivers out of banks, water rescues, days of cresting downstream. All from forward speed, not wind.";
+      else if(tot>=8) msg="A serious soaking with flash flooding in the usual spots. Speed it up or slow it down and watch the total swing wildly.";
+      else msg="A fast mover: heavy rain, quickly gone. The same storm at 5 mph would be a disaster \u2014 check it.";
+      v.innerHTML="<b>"+tot.toFixed(0)+"\" over "+dur.toFixed(0)+" hours</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("rn-spd").addEventListener("input", function(){ st.spd=+this.value; document.getElementById("rn-spd-v").textContent=st.spd+" mph"; draw(); });
+      document.getElementById("rn-rate").addEventListener("input", function(){ st.rate=+this.value; document.getElementById("rn-rate-v").textContent=st.rate.toFixed(1)+" in/hr"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     TROPICAL T6 -- FLY THE PATTERN
+     ===================================================================== */
+  var Rec = (function(){
+    var cv = document.getElementById("cv-rec");
+    var st = {vmax:110};
+    var sim = {s:0, wind:[], pres:[], sondes:[], maxW:0, minP:9999, lastDrop:-999};
+    var raf=0, running=false;
+    var PTS=[[0,-1],[0,1],[0.75,0.75],[1,0],[-1,0],[-0.75,-0.75],[0,-1]];
+    function geom(W,Hm){ // map geometry (top portion of canvas)
+      var cx=W*0.5, cy=Hm*0.5+8, R=Math.min(W,Hm)*0.40;
+      var pts=PTS.map(function(p){ return [cx+p[0]*R, cy+p[1]*R]; });
+      var lens=[0]; for(var i=1;i<pts.length;i++) lens.push(lens[i-1]+Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]));
+      return {cx:cx, cy:cy, R:R, pts:pts, lens:lens, total:lens[lens.length-1]};
+    }
+    function pos(g,s){
+      s=s%g.total;
+      for(var i=1;i<g.pts.length;i++){
+        if(s<=g.lens[i]){ var t=(s-g.lens[i-1])/(g.lens[i]-g.lens[i-1]);
+          return {x:lerp(g.pts[i-1][0],g.pts[i][0],t), y:lerp(g.pts[i-1][1],g.pts[i][1],t),
+                  hd:Math.atan2(g.pts[i][1]-g.pts[i-1][1], g.pts[i][0]-g.pts[i-1][0])}; }
+      }
+      return {x:g.pts[0][0], y:g.pts[0][1], hd:0};
+    }
+    function rmw(){ return clamp(0.30-st.vmax*0.0012, 0.10, 0.26); }
+    function windAt(rn){ var m=rmw(); if(rn<0.004) return 5; return Math.min(st.vmax*1.12, st.vmax*1.12*(rn/m)*Math.exp(1-rn/m)); }
+    function presAt(rn){ var Pc=1010-Math.pow(st.vmax*0.5144/6.3,2); return Pc+(1013-Pc)*Math.exp(-rmw()/Math.max(rn,0.02)); }
+    function step(g){
+      sim.s+=g.total/900;                       // ~15s per lap at 60fps
+      var p=pos(g,sim.s);
+      var rn=Math.hypot(p.x-g.cx,p.y-g.cy)/g.R;
+      var wv=windAt(rn), pv=presAt(rn);
+      sim.wind.push(wv); sim.pres.push(pv);
+      if(sim.wind.length>300){ sim.wind.shift(); sim.pres.shift(); }
+      if(wv>sim.maxW) sim.maxW=wv;
+      if(pv<sim.minP) sim.minP=pv;
+      if(rn<0.05 && sim.s-sim.lastDrop>g.total*0.2){ sim.lastDrop=sim.s; sim.sondes.push({x:p.x,y:p.y,age:0}); }
+      sim.sondes.forEach(function(sd){ sd.age++; sd.y+=0.18; });
+      sim.sondes=sim.sondes.filter(function(sd){ return sd.age<220; });
+    }
+    function draw(){
+      var f=fit(cv,0.86), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var mapH=H*0.60, g=geom(W,mapH);
+      ctx.fillStyle="rgba(6,14,24,0.75)"; ctx.fillRect(0,0,W,mapH);
+      // storm: wind-shaded rings
+      for(var rr=1.05; rr>0.01; rr-=0.035){
+        var wv=windAt(rr)/ (st.vmax*1.12);
+        ctx.fillStyle="rgba(219,233,246,"+(wv*0.28).toFixed(3)+")";
+        ctx.beginPath(); ctx.arc(g.cx,g.cy,rr*g.R,0,Math.PI*2); ctx.fill();
+      }
+      // eye
+      ctx.fillStyle="rgba(255,106,69,0.10)";
+      ctx.beginPath(); ctx.arc(g.cx,g.cy,rmw()*g.R*0.55,0,Math.PI*2); ctx.fill();
+      // pattern
+      ctx.strokeStyle="rgba(0,191,255,0.35)"; ctx.lineWidth=1.2; ctx.setLineDash([4,4]);
+      ctx.beginPath(); ctx.moveTo(g.pts[0][0],g.pts[0][1]);
+      for(var i=1;i<g.pts.length;i++) ctx.lineTo(g.pts[i][0],g.pts[i][1]);
+      ctx.stroke(); ctx.setLineDash([]);
+      // sondes
+      sim.sondes.forEach(function(sd){
+        var al=Math.max(0,1-sd.age/220);
+        ctx.strokeStyle="rgba(255,176,32,"+al+")"; ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.arc(sd.x,sd.y-6,5,Math.PI,0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(sd.x-5,sd.y-6); ctx.lineTo(sd.x,sd.y); ctx.lineTo(sd.x+5,sd.y-6); ctx.stroke();
+        ctx.fillStyle="rgba(255,176,32,"+al+")"; ctx.beginPath(); ctx.arc(sd.x,sd.y+1,1.6,0,Math.PI*2); ctx.fill();
+      });
+      // plane
+      var p=pos(g,sim.s);
+      ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.hd);
+      ctx.fillStyle="#e4eef8";
+      ctx.beginPath(); ctx.moveTo(9,0); ctx.lineTo(-6,-5); ctx.lineTo(-3,0); ctx.lineTo(-6,5); ctx.closePath(); ctx.fill();
+      ctx.restore();
+      /* strip charts */
+      var scT=mapH+10, scH=H-scT-20, ml=40, pw=W-ml-12;
+      ctx.strokeStyle="rgba(150,190,225,0.15)"; ctx.lineWidth=1; ctx.strokeRect(ml,scT,pw,scH);
+      var n=sim.wind.length;
+      if(n>1){
+        var wTop=st.vmax*1.2;
+        ctx.strokeStyle="#00bfff"; ctx.lineWidth=1.7; ctx.beginPath();
+        for(var k=0;k<n;k++){ var x=ml+k/299*pw, y=scT+(1-sim.wind[k]/wTop)*scH; if(k===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+        ctx.stroke();
+        var Pc=1010-Math.pow(st.vmax*0.5144/6.3,2), span=Math.max(20,1015-Pc);
+        ctx.strokeStyle="rgba(228,238,248,0.85)"; ctx.lineWidth=1.4; ctx.beginPath();
+        for(var k2=0;k2<n;k2++){ var x2=ml+k2/299*pw, y2=scT+((sim.pres[k2]-Pc)/span)*scH*0.92+4; if(k2===0) ctx.moveTo(x2,y2); else ctx.lineTo(x2,y2); }
+        ctx.stroke();
+      }
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="top"; ctx.textAlign="left";
+      ctx.fillStyle="#00bfff"; ctx.fillText("FLIGHT-LEVEL WIND", ml+4, scT+4);
+      ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.fillText("PRESSURE (V = centre fix)", ml+4, scT+14);
+      // readouts
+      if(sim.maxW>0){
+        document.getElementById("rc-max").textContent=Math.round(sim.maxW)+" kt";
+        document.getElementById("rc-min").textContent=Math.round(sim.minP)+" hPa";
+      }
+      var v=document.getElementById("rc-verdict");
+      var sfmr=Math.round(sim.maxW*0.82);
+      if(sim.maxW>0) v.innerHTML="<b>Vortex message</b>Peak flight-level wind "+Math.round(sim.maxW)+" kt \u2192 SFMR surface estimate \u2248 "+sfmr+" kt \u00b7 min pressure "+Math.round(sim.minP)+" hPa. That's the fix the NHC will anchor the next advisory on.";
+    }
+    function loop(){
+      if(!document.getElementById("view-trecon").classList.contains("active")){ running=false; return; }
+      var f={w:cv.clientWidth||520}; var g=geom(f.w,(cv.clientHeight||f.w*0.86)*0.60);
+      step(g); draw();
+      raf=requestAnimationFrame(loop);
+    }
+    function reset(){ sim.wind=[]; sim.pres=[]; sim.maxW=0; sim.minP=9999; sim.sondes=[]; sim.lastDrop=-999; }
+    function start(){
+      if(REDUCED){ var g=geom(cv.clientWidth||520, ((cv.clientHeight||440))*0.60);
+        for(var i=0;i<900;i++) step(g); draw(); return; }
+      if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop);
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("rc-v").addEventListener("input", function(){
+        st.vmax=+this.value; document.getElementById("rc-v-v").textContent=st.vmax+" kt"; reset(); if(REDUCED) start();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); start(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -3914,7 +4367,9 @@
     tengine:   function(){ Eng(); },
     tgenesis:  function(){ Gen(); },
     tshear:    function(){ Shr(); },
-    tcone:     function(){ ConeLab(); }
+    tcone:     function(){ ConeLab(); },
+    twater:    function(){ Srg(); Rain(); },
+    trecon:    function(){ Rec(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
