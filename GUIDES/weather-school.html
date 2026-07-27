@@ -363,6 +363,15 @@
         </div>
       </div>
       <div class="map-grid" id="trackGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Synoptic Dynamics Track</h2>
+          <p>How the big mid-latitude machine really works: where storms get their energy, why the jet stream exists, and the top-down method forecasters use to read the whole atmosphere in one pass.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="synGrid"></div>
     </div>
   </section>
 
@@ -1913,6 +1922,276 @@
   </div>
 </div>
 
+<!-- ============ SYNOPTIC S1: BAROCLINIC ============ -->
+<div class="view" id="view-sbaro">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S1</span><span class="eyebrow">Specialty track</span></div>
+      <h1>The Baroclinic Battery</h1>
+      <p class="sub">A hurricane runs on warm water. A nor'easter runs on something colder and stranger: the sheer temperature <em>contrast</em> between polar air and tropical air, stored like charge in a battery.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Put cold, dense air next to warm, light air and you've built a system with <b>stored energy</b>. Left alone, the atmosphere wants the heavy air on the bottom and the light air on top &#8212; but rotation and geography keep them side by side, leaning against each other along the <b>baroclinic zone</b> (the strong gradient you saw in Module 08's fronts). When a disturbance finally lets them slide &#8212; cold air diving under, warm air riding up and over &#8212; that stored <b>potential energy converts to wind</b>. That conversion <em>is</em> the mid-latitude storm.</p>
+
+      <div class="defn">
+        <span class="term">Baroclinic vs. barotropic</span>
+        <p>A <b>baroclinic</b> atmosphere has temperature gradients on pressure surfaces &#8212; contrast, therefore stored energy, therefore storms that grow from it. A <b>barotropic</b> atmosphere (the deep tropics) is nearly uniform &#8212; no contrast to cash in, which is why tropical storms must run on latent heat instead (Tropical T1). Two completely different power plants, one sky.</p>
+      </div>
+    </div>
+
+    <!-- BAROCLINIC LAB -->
+    <div class="lab" id="lab-baro">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Baroclinic Battery</span>
+        <span class="s">Instrument S1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-baro" aria-label="A tank of cold dense air beside warm light air. Releasing the divider lets the cold air slide under the warm, converting potential energy to kinetic energy on animated gauges."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Temperature contrast <span class="v" id="ba-dt-v">25&#176;C</span></label>
+            <input type="range" id="ba-dt" min="5" max="40" step="1" value="25">
+          </div>
+          <div class="seg"><button id="ba-go" style="width:100%;justify-content:center;padding:10px">&#9654; Release the divider</button></div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Energy released</span><span class="val" id="ba-ke">&#8212;</span></div>
+            <div class="ro"><span class="k">Storm potential</span><span class="val" id="ba-cls" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="ba-verdict"><b>Charge the battery</b>Set the contrast, release, and watch potential energy drain into wind as the cold air slumps under the warm.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">This is why big storms love winter: the pole&#8211;tropics contrast peaks in the cold season, and the battery is never more charged.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>When the conversion runs hard enough that a low deepens <b>24 hPa in 24 hours</b>, forecasters call it a <b>bomb</b> (&#8220;bombogenesis&#8221;). The recipe is always the same: a ferocious baroclinic zone &#8212; often the warm Gulf Stream edge against Arctic air &#8212; plus an upper-level trigger. That's the nor'easter assembly line, and it only runs in the cold season.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">850 hPa temps &amp; thickness</span><span class="pd">Find the baroclinic zone: where the colors pack, the battery is charged.</span></div>
+        <div class="prod"><span class="pn">Surface MSLP analysis</span><span class="pd">Watch lows spin up along the strongest gradient &#8212; never in the middle of an air mass.</span></div>
+        <div class="prod"><span class="pn">Cross-sections</span><span class="pd">The sloping cold dome in a vertical slice &#8212; the battery's plates, mid-discharge.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="sthick">Next: Thickness &amp; the Thermal Wind &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SYNOPTIC S2: THICKNESS ============ -->
+<div class="view" id="view-sthick">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S2</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Thickness &amp; the Thermal Wind</h1>
+      <p class="sub">One idea explains the 540 snow line, why winds strengthen with height, and why the jet stream exists at all: warm air columns are tall, cold air columns are short.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Module 01 taught you that pressure is the weight of air above. Now stack two pressure surfaces: 1000 hPa near the ground and 500 hPa halfway up the atmosphere. The depth between them &#8212; the <b>thickness</b> &#8212; depends only on the layer's average temperature: <b>warm air expands the column, cold air shrinks it</b>. Thickness is a thermometer you read off a pressure chart.</p>
+
+      <div class="defn">
+        <span class="term">The thermal wind &#8212; shear from contrast</span>
+        <p>Now put cold columns north and warm columns south. The 500 hPa surface sits <em>low</em> over the cold side and <em>high</em> over the warm side &#8212; it <b>tilts</b>, more and more with height. And Module 05 told you what a tilted pressure surface means: geostrophic wind. The steeper tilt aloft means <b>stronger wind aloft</b>, blowing with cold air on its left (NH). That relationship &#8212; wind shear locked to temperature gradient &#8212; is the <b>thermal wind</b>, and it's why the planet's fiercest gradient (the polar front) wears a river of 150-kt wind on top: the <b>jet stream</b>.</p>
+      </div>
+    </div>
+
+    <!-- THICKNESS LAB -->
+    <div class="lab" id="lab-thk">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Thickness Machine</span>
+        <span class="s">Instrument S2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-thk" aria-label="A north-to-south cross-section where cold columns shrink and warm columns stretch, tilting the upper pressure surfaces and spinning up a jet-stream core above the strongest gradient."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>North&#8211;south contrast <span class="v" id="tk-dt-v">20&#176;C</span></label>
+            <input type="range" id="tk-dt" min="0" max="40" step="1" value="20">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Thickness &#183; cold side</span><span class="val" id="tk-cold">&#8212;</span></div>
+            <div class="ro"><span class="k">Thickness &#183; warm side</span><span class="val" id="tk-warm">&#8212;</span></div>
+            <div class="ro"><span class="k">Jet core aloft</span><span class="val" id="tk-jet">&#8212;</span></div>
+            <div class="ro"><span class="k">Surface wind</span><span class="val" id="tk-sfc">&#8776; calm</span></div>
+          </div>
+          <div class="verdict" id="tk-verdict"><b>Stretch the columns</b>Turn up the contrast and watch the 500 hPa surface tilt &#8212; and the jet symbol above the gradient spin up from nothing.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">&#8857; = wind toward you (west wind, out of the page). The stack of growing circles IS the thermal wind: shear stacked on shear, jet on top.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The famous <b>540 line</b>: where the 1000&#8211;500 hPa thickness equals 540 decametres, the layer averages near freezing &#8212; the classic first guess at the <b>rain/snow line</b>. It's crude (Module 07's warm nose can override it), but when a forecaster glances at a thickness chart and mutters &#8220;north of 540,&#8221; they're reading column height as temperature, exactly like this instrument.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Thickness charts</span><span class="pd">MSLP with 1000&#8211;500 thickness contours &#8212; hunt the 540 line ahead of winter storms.</span></div>
+        <div class="prod"><span class="pn">Upper-air suite</span><span class="pd">850 &#8594; 300 hPa: watch the wind grow with height over every strong gradient.</span></div>
+        <div class="prod"><span class="pn">Precip-type forecasts</span><span class="pd">The thickness rule meeting Module 07's warm-nose reality, storm by storm.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="sjet">Next: Jet Streaks &amp; Their Quadrants &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SYNOPTIC S3: JET STREAKS ============ -->
+<div class="view" id="view-sjet">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Jet Streaks &amp; Their Quadrants</h1>
+      <p class="sub">The jet stream isn't uniform &#8212; it carries fast cores called <em>streaks</em>. Air entering and leaving a streak gets thrown off balance, and the imbalance reaches all the way down to make weather.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Air flowing along the jet must <b>accelerate</b> into a streak's entrance and <b>decelerate</b> out its exit &#8212; and while it's changing speed, the neat geostrophic balance of Module 05 breaks. The unbalanced flow drifts across the jet axis, and that drift piles air up in two quadrants (<b>convergence</b>) and evacuates it from the other two (<b>divergence</b>). Divergence <em>aloft</em> is a vacuum cleaner: air must rise from below to replace it, surface pressure falls, and a low begins to spin. The classic pattern: <b>right entrance</b> and <b>left exit</b> are the storm-maker quadrants.</p>
+
+      <div class="defn">
+        <span class="term">Why forecasters stare at 300 hPa first</span>
+        <p>Surface lows rarely appear from nowhere &#8212; they bloom where an upper-level feature <em>makes room</em> for rising air. A jet streak's divergent quadrant swinging over a charged baroclinic zone (S1) is the ignition system: the upper level removes air, the surface responds, and the battery starts to discharge. Find the streak, and you've found tomorrow's low a day early.</p>
+      </div>
+    </div>
+
+    <!-- JET STREAK LAB -->
+    <div class="lab" id="lab-jet">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Four Quadrants</span>
+        <span class="s">Instrument S3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-jet" aria-label="A jet streak in plan view with its four quadrants; the right-entrance and left-exit quadrants glow with divergence and mark where surface lows develop. Move the cursor to interrogate each quadrant."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Streak strength <span class="v" id="jt-v-v">130 kt</span></label>
+            <input type="range" id="jt-v" min="80" max="180" step="5" value="130">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Under the cursor</span><span class="val" id="jt-quad" style="font-size:12.5px">&#8212;</span></div>
+            <div class="ro"><span class="k">Vertical motion</span><span class="val" id="jt-vv" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="jt-verdict"><b>Interrogate the streak</b>Sweep the cursor through all four quadrants. Two of them are trying to build a storm underneath you.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Stronger streak = harder acceleration = stronger quadrant circulations. A 180-kt streak's left exit can deepen a surface low all by itself.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Pilots know jet streaks by another name: <b>clear-air turbulence</b>. The same unbalanced entrance/exit flow that builds storms below shakes airliners at cruise &#8212; no cloud, no warning, just the jet rearranging itself. FrostByte's cross-section CAT shading (Ellrod index) is this lesson drawn for dispatchers.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">300 hPa jet analysis</span><span class="pd">Isotachs with jet-core classification (STJ/PFJ) &#8212; find the streaks and mark their quadrants.</span></div>
+        <div class="prod"><span class="pn">Surface MSLP analysis</span><span class="pd">Line up yesterday's left exit with today's new low. It works unreasonably often.</span></div>
+        <div class="prod"><span class="pn">Cross-section CAT</span><span class="pd">The Ellrod turbulence shading &#8212; jet-streak imbalance, priced for aviation.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="stopdown">Next: The Top-Down Method &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SYNOPTIC S4: TOP-DOWN ============ -->
+<div class="view" id="view-stopdown">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S4</span><span class="eyebrow">Track flagship</span></div>
+      <h1>The Top-Down Method</h1>
+      <p class="sub">Everything in this track becomes one workflow: start at the jet and interrogate each level on the way down. If every rung tells the same story, you have a forecast. If one disagrees, you have a problem worth finding.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">This is how it's taught at Keesler and practiced on every forecast desk: <b>read the atmosphere from the top down</b>. At <b>300 hPa</b>, find the jet streaks and their divergent quadrants (S3) &#8212; the ignition. At <b>500 hPa</b>, find the troughs and vorticity &#8212; the steering and the lift. At <b>700 hPa</b>, check moisture and vertical motion &#8212; will the lift make clouds that matter? At <b>850 hPa</b>, find the thermal gradient and the warm advection &#8212; the battery (S1) and the discharge current. Only <em>then</em> look at the <b>surface</b>, where the low you've been predicting from above is already taking shape.</p>
+
+      <div class="defn">
+        <span class="term">The tilt test</span>
+        <p>One structural check ties it together: a <b>developing</b> storm tilts <b>westward with height</b> &#8212; surface low easternmost, 850 low behind it, 500 trough behind that, jet support behind that. That stagger lets the upper divergence work ahead of the surface low and deepen it. When the stack goes <b>vertical</b>, the machine is finished: the storm is occluding (Module 09's life cycle, seen from above).</p>
+      </div>
+    </div>
+
+    <!-- TOP-DOWN LAB -->
+    <div class="lab" id="lab-stk">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Analyst's Stack</span>
+        <span class="s">Instrument S4&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-stk" aria-label="One developing storm viewed level by level: the 300 hPa jet streak, the 500 hPa trough, 700 hPa moisture, the 850 hPa warm tongue, and the surface low with fronts, plus a stack view showing the westward tilt with height."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Analysis level</label>
+            <div class="seg" id="sk-lvl">
+              <button data-l="300" aria-pressed="true">300</button>
+              <button data-l="500" aria-pressed="false">500</button>
+              <button data-l="700" aria-pressed="false">700</button>
+              <button data-l="850" aria-pressed="false">850</button>
+              <button data-l="sfc" aria-pressed="false">SFC</button>
+              <button data-l="stack" aria-pressed="false">STACK</button>
+            </div>
+          </div>
+          <div class="verdict" id="sk-verdict"><b>Start at the top</b>Work the buttons left to right &#8212; the same system, one rung at a time. Finish with STACK to run the tilt test.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Same map frame at every level. The dashed marker is the SURFACE low's position, so you can see each level's feature sitting west of it.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The discipline matters more than any single chart: <b>every level must tell the same story</b>. A screaming jet streak over a bone-dry 700 hPa is a windstorm, not a snowstorm. A gorgeous 850 warm tongue with no upper support is a cloud deck, not a cyclone. When the levels disagree, the atmosphere is telling you where your forecast will fail &#8212; listen.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Upper-air suite, 300&#8594;850</span><span class="pd">The full ladder &#8212; jet, heights and vorticity, RH, temps &#8212; ready to run this exact method.</span></div>
+        <div class="prod"><span class="pn">Shortwave axes overlay</span><span class="pd">FrostByte's trough/ridge detector marks the 500 hPa rung for you.</span></div>
+        <div class="prod"><span class="pn">Forecast model suite</span><span class="pd">Run the top-down method on tomorrow: same levels, model data, same discipline.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -1958,11 +2237,19 @@
       gridEl.appendChild(el);
     });
   }
+  var SYNOPTIC = [
+    {n:"S1", id:"sbaro", title:"The Baroclinic Battery", obj:"Mid-latitude storms run on temperature contrast. Watch potential energy become wind.", tags:["Baroclinic","APE","Winter storms"], ready:true},
+    {n:"S2", id:"sthick", title:"Thickness & the Thermal Wind", obj:"Why cold columns are short, warm columns are tall, and the jet stream has no choice but to exist.", tags:["Thickness","540 line","Shear"], ready:true},
+    {n:"S3", id:"sjet", title:"Jet Streaks & Their Quadrants", obj:"The fast cores inside the jet, and the four quadrants that decide where surface lows are born.", tags:["Jet streak","Divergence"], ready:true},
+    {n:"S4", id:"stopdown", title:"The Top-Down Method", obj:"The forecaster's workflow: start at 300 hPa and interrogate every level down to the surface.", tags:["300\u2192sfc","Workflow"], ready:true, flag:true},
+    {n:"S5", id:null, title:"Vorticity & Shortwaves", obj:"Spin in the flow, the waves that carry it, and why 'vort max' is forecaster shorthand for trouble.", tags:["Vorticity","Shortwaves"], ready:false}
+  ];
   renderCards(MODULES, document.getElementById("mapGrid"), "MODULE");
   renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
+  renderCards(SYNOPTIC, document.getElementById("synGrid"), "SYNOPTIC");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -4353,6 +4640,367 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); start(); };
   })();
 
+  /* =====================================================================
+     SYNOPTIC S1 -- THE BAROCLINIC BATTERY
+     ===================================================================== */
+  var Baro = (function(){
+    var cv = document.getElementById("cv-baro");
+    var st = {dt:25};
+    var p=0, raf=0, running=false;
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var mt=14, gy=H-40, ml=14, mr=W-14, cx=W*0.5;
+      // tank
+      ctx.strokeStyle="rgba(150,190,225,0.35)"; ctx.lineWidth=1.5;
+      ctx.strokeRect(ml,mt,mr-ml,gy-mt);
+      // interface endpoints rotate with p
+      var reach=(mr-ml)*0.44*p;
+      var Tx=cx-reach, Bx=cx+reach;
+      // cold wedge (left of interface line T->B)
+      ctx.fillStyle="rgba(74,144,255,"+(0.22+0.010*st.dt)+")";
+      ctx.beginPath(); ctx.moveTo(ml,mt); ctx.lineTo(Tx,mt); ctx.lineTo(Bx,gy); ctx.lineTo(ml,gy); ctx.closePath(); ctx.fill();
+      // warm side
+      ctx.fillStyle="rgba(255,106,69,"+(0.10+0.006*st.dt)+")";
+      ctx.beginPath(); ctx.moveTo(Tx,mt); ctx.lineTo(mr,mt); ctx.lineTo(mr,gy); ctx.lineTo(Bx,gy); ctx.closePath(); ctx.fill();
+      // interface
+      ctx.strokeStyle="rgba(228,238,248,0.8)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(Tx,mt); ctx.lineTo(Bx,gy); ctx.stroke();
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.fillStyle="#4a90ff"; ctx.textAlign="left"; ctx.fillText("COLD \u2212"+Math.round(st.dt/2)+"\u00b0", ml+8, mt+14);
+      ctx.fillStyle="#ff6a45"; ctx.textAlign="right"; ctx.fillText("WARM +"+Math.round(st.dt/2)+"\u00b0", mr-8, mt+14);
+      // circulation arrows once moving
+      if(p>0.25){
+        ctx.strokeStyle="rgba(0,191,255,0.85)"; ctx.lineWidth=2;
+        var mxp=(Tx+Bx)/2, myp=(mt+gy)/2;
+        ctx.beginPath(); ctx.moveTo(mxp+30,myp+34); ctx.lineTo(mxp+62,myp+46); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(mxp+62,myp+46); ctx.lineTo(mxp+53,myp+46); ctx.moveTo(mxp+62,myp+46); ctx.lineTo(mxp+57,myp+38); ctx.stroke();
+        ctx.strokeStyle="rgba(255,106,69,0.9)";
+        ctx.beginPath(); ctx.moveTo(mxp-30,myp-34); ctx.lineTo(mxp-62,myp-46); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(mxp-62,myp-46); ctx.lineTo(mxp-53,myp-46); ctx.moveTo(mxp-62,myp-46); ctx.lineTo(mxp-57,myp-38); ctx.stroke();
+        ctx.fillStyle="rgba(150,190,225,0.65)"; ctx.textAlign="center"; ctx.font="9px ui-monospace, monospace";
+        ctx.fillText("cold slides under", mxp+46, myp+60);
+        ctx.fillText("warm rides over", mxp-46, myp-58);
+      }
+      // energy bars
+      var maxE=Math.pow(st.dt/40,2), ke=p*maxE, pe=maxE-ke;
+      function bar(x,val,color,label){
+        var bh=(gy-mt-30)*0.5;
+        ctx.fillStyle="rgba(255,255,255,0.06)"; ctx.fillRect(x, gy+8, 90, 10);
+        ctx.fillStyle=color; ctx.fillRect(x, gy+8, 90*val/Math.max(maxE,0.001)* (maxE), 10);
+        ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.textAlign="left"; ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle";
+        ctx.fillText(label, x+96, gy+13);
+      }
+      bar(ml+6, pe, "rgba(74,144,255,0.8)", "STORED (potential)");
+      bar(W*0.55, ke, "rgba(52,211,153,0.85)", "RELEASED (wind)");
+      // readouts
+      document.getElementById("ba-ke").textContent=Math.round(ke*100)+" units";
+      var cls = st.dt<12 ? "weak wave" : st.dt<22 ? "garden-variety low" : st.dt<32 ? "major winter storm" : "bomb material";
+      document.getElementById("ba-cls").textContent=cls;
+      var v=document.getElementById("ba-verdict");
+      if(p<=0.01) v.innerHTML="<b>Battery charged</b>"+st.dt+"\u00b0 of contrast is leaning against the divider. Available energy grows with the SQUARE of the contrast \u2014 double the \u0394T, quadruple the storm.";
+      else if(p<0.95) v.innerHTML="<b>Discharging\u2026</b>The heavy cold air slumps under, the warm air rides up over \u2014 the centre of mass drops, and every metre it drops becomes wind.";
+      else v.innerHTML="<b>Discharged: "+cls+"</b>The layers have re-stacked (cold under warm) and "+Math.round(ke*100)+" units of stored energy went into the winds of one mid-latitude storm. Recharge: turn up the contrast.";
+    }
+    function loop(){
+      if(!document.getElementById("view-sbaro").classList.contains("active")){ running=false; return; }
+      p=Math.min(1, p+0.008+0.004*Math.sin(p*Math.PI));
+      draw();
+      if(p>=1){ running=false; return; }
+      raf=requestAnimationFrame(loop);
+    }
+    function release(){ p=0; if(REDUCED){ p=1; draw(); return; } if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); }
+    var bound=false;
+    function bind(){
+      document.getElementById("ba-dt").addEventListener("input", function(){ st.dt=+this.value; document.getElementById("ba-dt-v").textContent=st.dt+"\u00b0C"; draw(); });
+      document.getElementById("ba-go").addEventListener("click", release);
+    }
+    return function(){ if(!bound){bind(); bound=true;} p=0; draw(); };
+  })();
+
+  /* =====================================================================
+     SYNOPTIC S2 -- THE THICKNESS MACHINE
+     ===================================================================== */
+  var Thk = (function(){
+    var cv = document.getElementById("cv-thk");
+    var st = {dt:20};
+    function thickDam(Tm){ return (287*(Tm+273.15)*Math.LN2/9.81)/10; }  // 1000-500 thickness, dam
+    function draw(){
+      var f=fit(cv,0.66), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var ml=16, mr=W-16, gy=H-34, scale=(H*0.60)/580;   // px per dam
+      function Tm(x){ return -st.dt/2 + (x-ml)/(mr-ml)*st.dt; }
+      function y500(x){ return gy - thickDam(Tm(x))*scale; }
+      // ground + 1000 hPa
+      ctx.strokeStyle="rgba(228,238,248,0.7)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(ml,gy); ctx.lineTo(mr,gy); ctx.stroke();
+      // intermediate surfaces (quarter, half, three-quarter thickness) + 500
+      for(var fr=0.25; fr<=1.001; fr+=0.25){
+        ctx.strokeStyle = fr>0.99 ? "#00bfff" : "rgba(150,190,225,0.35)";
+        ctx.lineWidth = fr>0.99 ? 2.2 : 1.2;
+        ctx.beginPath();
+        for(var x=ml;x<=mr;x+=6){ var y=gy-(gy-y500(x))*fr; if(x===ml) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+        ctx.stroke();
+      }
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.fillStyle="#00bfff"; ctx.textAlign="left"; ctx.fillText("500 hPa", ml+4, y500(ml)-10);
+      ctx.fillStyle="rgba(228,238,248,0.7)"; ctx.fillText("1000 hPa", ml+4, gy+12);
+      ctx.fillStyle="#4a90ff"; ctx.textAlign="left"; ctx.fillText("NORTH \u00b7 COLD", ml+4, H*0.10);
+      ctx.fillStyle="#ff6a45"; ctx.textAlign="right"; ctx.fillText("SOUTH \u00b7 WARM", mr-4, H*0.10);
+      // 540 line
+      var damL=thickDam(Tm(ml)), damR=thickDam(Tm(mr));
+      if((damL-540)*(damR-540)<0){
+        var x540=ml+(540-damL)/(damR-damL)*(mr-ml);
+        ctx.strokeStyle="rgba(0,191,255,0.6)"; ctx.setLineDash([5,4]); ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.moveTo(x540,gy); ctx.lineTo(x540,y500(x540)); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(0,191,255,0.85)"; ctx.textAlign="center"; ctx.font="700 10px ui-monospace, monospace";
+        ctx.fillText("540", x540, y500(x540)-10);
+        ctx.font="8px ui-monospace, monospace"; ctx.fillStyle="rgba(0,191,255,0.6)";
+        ctx.fillText("snow \u2190 \u2192 rain", x540, gy+12);
+      }
+      // thermal-wind circles at mid-domain: west wind out of the page, growing with height
+      var cx=(ml+mr)/2;
+      for(var lv=1; lv<=4; lv++){
+        var yv=gy-(gy-y500(cx))*lv/4-2;
+        var spd=st.dt*3.5*lv/4;
+        var r=2+spd*0.075;
+        ctx.strokeStyle="rgba(52,211,153,0.9)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.arc(cx,yv,r,0,Math.PI*2); ctx.stroke();
+        ctx.fillStyle="rgba(52,211,153,0.9)"; ctx.beginPath(); ctx.arc(cx,yv,1.6,0,Math.PI*2); ctx.fill();
+        if(lv===4 && spd>60){
+          ctx.strokeStyle="rgba(52,211,153,0.35)";
+          ctx.beginPath(); ctx.arc(cx,yv,r+4,0,Math.PI*2); ctx.stroke();
+          ctx.fillStyle="rgba(52,211,153,0.9)"; ctx.textAlign="left"; ctx.font="9px ui-monospace, monospace";
+          ctx.fillText("JET "+Math.round(spd)+" kt", cx+r+9, yv);
+        }
+      }
+      // readouts
+      document.getElementById("tk-cold").textContent=Math.round(damL)+" dam";
+      document.getElementById("tk-warm").textContent=Math.round(damR)+" dam";
+      document.getElementById("tk-jet").textContent=Math.round(st.dt*3.5)+" kt";
+      var v=document.getElementById("tk-verdict");
+      if(st.dt===0) v.innerHTML="<b>Barotropic</b>No contrast: every surface lies flat, wind is the same at every height, and no jet exists. This is the deep tropics \u2014 flat, calm aloft, and running on a different engine entirely.";
+      else if(st.dt<15) v.innerHTML="<b>Gentle gradient</b>The 500 surface tilts a little, so the wind grows a little with height. Summer mid-latitudes: a lazy "+Math.round(st.dt*3.5)+"-kt ribbon aloft.";
+      else if(st.dt<30) v.innerHTML="<b>A proper polar front</b>Cold columns crouch, warm columns stretch, the 500 surface dives "+Math.round(damR-damL)+" dam across the map \u2014 and a "+Math.round(st.dt*3.5)+"-kt jet has no choice but to blow along it.";
+      else v.innerHTML="<b>Winter's full rage</b>This much contrast tilts the upper surfaces into a cliff. The "+Math.round(st.dt*3.5)+"-kt jet above it is the thermal wind made visible \u2014 and S3 will show you what its streaks do to the surface.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("tk-dt").addEventListener("input", function(){ st.dt=+this.value; document.getElementById("tk-dt-v").textContent=st.dt+"\u00b0C"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     SYNOPTIC S3 -- THE FOUR QUADRANTS
+     ===================================================================== */
+  var JetQ = (function(){
+    var cv = document.getElementById("cv-jet");
+    var st = {v:130, mx:null, my:null};
+    function draw(){
+      var f=fit(cv,0.64), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var cx=W*0.5, cy=H*0.48, k=(st.v-80)/100;
+      // quadrant tints: right entrance (x<cx, y>cy) & left exit (x>cx, y<cy) rise
+      ctx.fillStyle="rgba(52,211,153,"+(0.05+0.09*k)+")";
+      ctx.fillRect(0,cy,cx,H-cy); ctx.fillRect(cx,0,W-cx,cy);
+      ctx.fillStyle="rgba(74,144,255,"+(0.03+0.05*k)+")";
+      ctx.fillRect(0,0,cx,cy); ctx.fillRect(cx,cy,W-cx,H-cy);
+      // quadrant divider + axis
+      ctx.strokeStyle="rgba(150,190,225,0.2)"; ctx.lineWidth=1; ctx.setLineDash([4,4]);
+      ctx.beginPath(); ctx.moveTo(cx,0); ctx.lineTo(cx,H); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle="rgba(228,238,248,0.5)"; ctx.lineWidth=1.6;
+      ctx.beginPath(); ctx.moveTo(0,cy); ctx.lineTo(W,cy); ctx.stroke();
+      // flow arrows on axis
+      ctx.strokeStyle="rgba(228,238,248,0.8)"; ctx.lineWidth=2;
+      [[W*0.06],[W*0.86]].forEach(function(a){
+        ctx.beginPath(); ctx.moveTo(a[0],cy); ctx.lineTo(a[0]+W*0.07,cy); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(a[0]+W*0.07,cy); ctx.lineTo(a[0]+W*0.07-7,cy-4); ctx.moveTo(a[0]+W*0.07,cy); ctx.lineTo(a[0]+W*0.07-7,cy+4); ctx.stroke();
+      });
+      // isotach streak (nested ellipses)
+      for(var i=3;i>=1;i--){
+        ctx.strokeStyle="rgba(0,191,255,"+(0.25+0.18*(3-i))+")"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.ellipse(cx,cy,W*0.10*i,H*0.055*i,0,0,Math.PI*2); ctx.stroke();
+      }
+      ctx.fillStyle="#00bfff"; ctx.font="700 13px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillText(st.v+" kt", cx, cy-H*0.005);
+      // ageostrophic cross-jet arrows: entrance south->north, exit north->south
+      ctx.strokeStyle="rgba(255,176,32,0.85)"; ctx.lineWidth=2;
+      function cross(x, fromY, toY){
+        ctx.beginPath(); ctx.moveTo(x,fromY); ctx.lineTo(x,toY); ctx.stroke();
+        var s=toY>fromY?1:-1;
+        ctx.beginPath(); ctx.moveTo(x,toY); ctx.lineTo(x-4,toY-7*s); ctx.moveTo(x,toY); ctx.lineTo(x+4,toY-7*s); ctx.stroke();
+      }
+      cross(cx-W*0.30, cy+H*0.16, cy-H*0.16);
+      cross(cx+W*0.30, cy-H*0.16, cy+H*0.16);
+      // labels
+      ctx.font="10px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.textBaseline="top";
+      ctx.textAlign="left"; ctx.fillText("ENTRANCE", 8, 8);
+      ctx.textAlign="right"; ctx.fillText("EXIT", W-8, 8);
+      // storm-maker markers
+      ctx.font="700 15px 'Segoe UI', system-ui, sans-serif"; ctx.fillStyle="#ff6a45"; ctx.textAlign="center";
+      ctx.fillText("L", cx-W*0.30, cy+H*0.30);
+      ctx.fillText("L", cx+W*0.30, cy-H*0.30);
+      ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,106,69,0.8)";
+      ctx.fillText("surface low spins up", cx-W*0.30, cy+H*0.30+12);
+      ctx.fillText("surface low spins up", cx+W*0.30, cy-H*0.30+12);
+      // cursor probe
+      var quad="\u2014", vv="\u2014";
+      if(st.mx!==null){
+        var right=st.mx>cx, below=st.my>cy;
+        var wcm=(2+(st.v-80)*0.06).toFixed(1);
+        if(!right && below){ quad="RIGHT ENTRANCE \u2014 divergence aloft"; vv="rising \u2248 "+wcm+" cm/s"; }
+        else if(right && !below){ quad="LEFT EXIT \u2014 divergence aloft"; vv="rising \u2248 "+wcm+" cm/s"; }
+        else if(!right && !below){ quad="LEFT ENTRANCE \u2014 convergence"; vv="sinking \u00b7 clearing"; }
+        else { quad="RIGHT EXIT \u2014 convergence"; vv="sinking \u00b7 clearing"; }
+        ctx.strokeStyle="rgba(228,238,248,0.6)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.arc(st.mx,st.my,6,0,Math.PI*2); ctx.stroke();
+      }
+      document.getElementById("jt-quad").textContent=quad;
+      document.getElementById("jt-vv").textContent=vv;
+      var v=document.getElementById("jt-verdict");
+      if(st.v>=160) v.innerHTML="<b>A monster streak</b>At "+st.v+" kt the entrance/exit circulations are violent \u2014 the divergent quadrants can bomb out a surface low in a day, and the whole storm track reorganizes around this one feature.";
+      else if(st.mx!==null && (quad.indexOf("divergence")>=0)) v.innerHTML="<b>"+quad.split(" \u2014 ")[0]+"</b>Air is being evacuated aloft here. The column below must rise to replace it \u2014 pressure falls at the surface, and if S1's battery is charged underneath, a storm is being born under your cursor.";
+      else if(st.mx!==null) v.innerHTML="<b>"+quad.split(" \u2014 ")[0]+"</b>Air piles up aloft and presses down \u2014 sinking, drying, clearing skies. Half of every jet streak is quietly killing weather while the other half makes it.";
+      else v.innerHTML="<b>Interrogate the streak</b>Sweep the cursor through all four quadrants. Two of them are trying to build a storm underneath you.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("jt-v").addEventListener("input", function(){ st.v=+this.value; document.getElementById("jt-v-v").textContent=st.v+" kt"; draw(); });
+      cv.addEventListener("mousemove", function(e){ var r=cv.getBoundingClientRect(); st.mx=e.clientX-r.left; st.my=e.clientY-r.top; draw(); });
+      cv.addEventListener("mouseleave", function(){ st.mx=null; st.my=null; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     SYNOPTIC S4 -- THE ANALYST'S STACK
+     ===================================================================== */
+  var Stk = (function(){
+    var cv = document.getElementById("cv-stk");
+    var st = {lvl:"300"};
+    var SHIFT={sfc:0, "850":-0.07, "700":-0.12, "500":-0.17, "300":-0.24};
+    function frame(ctx,W,H){
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      ctx.strokeStyle="rgba(150,190,225,0.07)"; ctx.lineWidth=1;
+      for(var gx=0;gx<W;gx+=W/8){ ctx.beginPath(); ctx.moveTo(gx,0); ctx.lineTo(gx,H); ctx.stroke(); }
+      for(var gy=0;gy<H;gy+=H/6){ ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke(); }
+    }
+    function sfcMark(ctx,sx,sy){
+      ctx.strokeStyle="rgba(228,238,248,0.45)"; ctx.setLineDash([3,3]); ctx.lineWidth=1.2;
+      ctx.beginPath(); ctx.arc(sx,sy,10,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="8px ui-monospace, monospace"; ctx.fillStyle="rgba(228,238,248,0.55)"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText("sfc low", sx, sy+13);
+    }
+    function draw(){
+      var f=fit(cv,0.72), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      frame(ctx,W,H);
+      var sx=W*0.60, sy=H*0.52;
+      var lvl=st.lvl, msg="", head="";
+      ctx.font="700 11px ui-monospace, monospace"; ctx.fillStyle="rgba(0,191,255,0.8)"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillText(lvl==="stack" ? "THE TILT TEST" : (lvl==="sfc" ? "SURFACE" : lvl+" hPa"), 10, 8);
+      if(lvl==="300"){
+        var jx=sx+SHIFT["300"]*W, jy=sy-H*0.06;
+        for(var i=3;i>=1;i--){ ctx.strokeStyle="rgba(0,191,255,"+(0.25+0.16*(3-i))+")"; ctx.lineWidth=1.6;
+          ctx.beginPath(); ctx.ellipse(jx,jy,W*0.09*i,H*0.045*i,-0.15,0,Math.PI*2); ctx.stroke(); }
+        ctx.strokeStyle="rgba(228,238,248,0.75)"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.moveTo(jx-W*0.34,jy+H*0.05); ctx.quadraticCurveTo(jx,jy-H*0.03,jx+W*0.32,jy-H*0.02); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(jx+W*0.32,jy-H*0.02); ctx.lineTo(jx+W*0.32-8,jy-H*0.02-4); ctx.moveTo(jx+W*0.32,jy-H*0.02); ctx.lineTo(jx+W*0.32-8,jy-H*0.02+3); ctx.stroke();
+        ctx.strokeStyle="rgba(52,211,153,0.8)"; ctx.setLineDash([4,3]);
+        ctx.beginPath(); ctx.ellipse(sx,sy,W*0.075,H*0.055,0,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(52,211,153,0.9)"; ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="center";
+        ctx.fillText("LEFT EXIT \u2014 divergence", sx, sy-H*0.055-12);
+        head="300 hPa \u2014 the ignition"; msg="Find the jet streak. Its left-exit region (dashed) sits right over where our surface low will be \u2014 the upper atmosphere is evacuating air from that column. Rung one says: development.";
+      } else if(lvl==="500"){
+        var tx=sx+SHIFT["500"]*W;
+        for(var c=0;c<4;c++){ ctx.strokeStyle="rgba(228,238,248,"+(0.55-c*0.1)+")"; ctx.lineWidth=1.5;
+          ctx.beginPath();
+          for(var x=0;x<=W;x+=6){ var y=H*(0.16+c*0.11)+H*0.20*Math.exp(-Math.pow((x-tx)/(W*0.13),2));
+            if(x===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+          ctx.stroke(); }
+        ctx.strokeStyle="rgba(255,106,69,0.6)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.moveTo(tx,H*0.14); ctx.lineTo(tx,H*0.78); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="#ff6a45"; ctx.font="700 13px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+        ctx.fillText("\u2715", tx, H*0.52);
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,106,69,0.85)";
+        ctx.fillText("vort max", tx, H*0.52+13);
+        head="500 hPa \u2014 the wave"; msg="A sharp trough (axis dashed) west of the surface position, with a vorticity maximum rounding its base. Downstream of a vort max the air rises \u2014 and downstream is exactly where our low sits. Rung two agrees.";
+      } else if(lvl==="700"){
+        var mx7=sx+SHIFT["700"]*W+W*0.06;
+        var g7=ctx.createRadialGradient(mx7,sy-H*0.02,4,mx7,sy-H*0.02,W*0.16);
+        g7.addColorStop(0,"rgba(52,211,153,0.4)"); g7.addColorStop(1,"rgba(52,211,153,0)");
+        ctx.fillStyle=g7; ctx.beginPath(); ctx.ellipse(mx7,sy-H*0.02,W*0.16,H*0.14,0.2,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle="rgba(52,211,153,0.9)"; ctx.lineWidth=2;
+        for(var a7=0;a7<3;a7++){ var ax=mx7-W*0.05+a7*W*0.05, ay=sy+H*0.10;
+          ctx.beginPath(); ctx.moveTo(ax,ay); ctx.lineTo(ax,ay-H*0.07); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(ax,ay-H*0.07); ctx.lineTo(ax-4,ay-H*0.07+7); ctx.moveTo(ax,ay-H*0.07); ctx.lineTo(ax+4,ay-H*0.07+7); ctx.stroke(); }
+        head="700 hPa \u2014 the moisture check"; msg="The lift from above only matters if there's something to lift. A saturated shield (green) sits over the low with upward motion through it \u2014 this storm will make real precipitation, not just wind. Rung three agrees.";
+      } else if(lvl==="850"){
+        var lx=sx+SHIFT["850"]*W;
+        for(var b8=0;b8<5;b8++){ ctx.strokeStyle=b8<2?"rgba(74,144,255,0.5)":"rgba(255,106,69,"+(0.25+b8*0.08)+")"; ctx.lineWidth=1.4;
+          ctx.beginPath();
+          for(var x8=0;x8<=W;x8+=8){ var y8=H*(0.20+b8*0.13)-H*0.06*Math.sin((x8-lx)/W*3.5+1.2);
+            if(x8===0) ctx.moveTo(x8,y8); else ctx.lineTo(x8,y8); }
+          ctx.stroke(); }
+        ctx.strokeStyle="#ff6a45"; ctx.lineWidth=2.2;
+        ctx.beginPath(); ctx.moveTo(sx+W*0.10,H*0.80); ctx.quadraticCurveTo(sx+W*0.13,sy+H*0.05,sx+W*0.02,sy-H*0.04); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(sx+W*0.02,sy-H*0.04); ctx.lineTo(sx+W*0.02+8,sy-H*0.04+3); ctx.moveTo(sx+W*0.02,sy-H*0.04); ctx.lineTo(sx+W*0.02+3,sy-H*0.04+9); ctx.stroke();
+        ctx.fillStyle="rgba(255,106,69,0.9)"; ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+        ctx.fillText("warm advection", sx+W*0.12, sy+H*0.02);
+        ctx.fillStyle="#ff6a45"; ctx.font="700 14px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center";
+        ctx.fillText("L", lx, sy);
+        head="850 hPa \u2014 the battery discharging"; msg="Packed isotherms (S1's charged battery) and a tongue of warm air surging poleward ahead of the low \u2014 warm advection, the discharge current itself. It feeds rising motion and drags the thickness pattern (S2) with it. Rung four agrees.";
+      } else if(lvl==="sfc"){
+        for(var r9=1;r9<=3;r9++){ ctx.strokeStyle="rgba(228,238,248,"+(0.5-r9*0.11)+")"; ctx.lineWidth=1.4;
+          ctx.beginPath(); ctx.ellipse(sx,sy,W*0.055*r9,H*0.05*r9,-0.2,0,Math.PI*2); ctx.stroke(); }
+        ctx.fillStyle="#ff6a45"; ctx.font="700 16px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
+        ctx.fillText("L", sx, sy);
+        ctx.font="9px ui-monospace, monospace"; ctx.fillText("1002 \u2193", sx, sy+H*0.16);
+        ctx.strokeStyle="#4a90ff"; ctx.lineWidth=2.2;
+        ctx.beginPath(); ctx.moveTo(sx,sy+H*0.02); ctx.quadraticCurveTo(sx-W*0.07,sy+H*0.14,sx-W*0.05,sy+H*0.26); ctx.stroke();
+        ctx.strokeStyle="#ff6a45";
+        ctx.beginPath(); ctx.moveTo(sx,sy+H*0.02); ctx.quadraticCurveTo(sx+W*0.10,sy+H*0.06,sx+W*0.17,sy+H*0.13); ctx.stroke();
+        head="Surface \u2014 the confirmation"; msg="And there it is: a 1002 hPa low, deepening, fronts already drawn \u2014 exactly where four rungs of upper-air evidence said it must be. The surface map is the LAST thing the analyst reads, because by now it holds no surprises.";
+      } else { // stack
+        var order=["sfc","850","700","500","300"];
+        var pts9=[];
+        for(var o=0;o<order.length;o++){
+          var lx9=sx+(SHIFT[order[o]]||0)*W, ly9=H*0.78-o*H*0.145;
+          pts9.push([lx9,ly9,order[o]]);
+        }
+        ctx.strokeStyle="rgba(0,191,255,0.7)"; ctx.lineWidth=2; ctx.beginPath();
+        pts9.forEach(function(p9,i9){ if(i9===0) ctx.moveTo(p9[0],p9[1]); else ctx.lineTo(p9[0],p9[1]); });
+        ctx.stroke();
+        pts9.forEach(function(p9){
+          ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(p9[0],p9[1],4.5,0,Math.PI*2); ctx.fill();
+          ctx.fillStyle="rgba(150,190,225,0.75)"; ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+          ctx.fillText(p9[2]==="sfc"?"SFC low":p9[2]+" feature", p9[0]+10, p9[1]);
+        });
+        ctx.strokeStyle="rgba(228,238,248,0.3)"; ctx.setLineDash([3,4]);
+        ctx.beginPath(); ctx.moveTo(sx,H*0.80); ctx.lineTo(sx,H*0.12); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(228,238,248,0.5)"; ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+        ctx.fillText("vertical = occluding", sx, H*0.06);
+        ctx.fillStyle="rgba(0,191,255,0.8)";
+        ctx.fillText("\u2190 tilts WEST with height = still deepening", sx-W*0.14, H*0.86);
+        head="The tilt test \u2014 passed"; msg="Every level's feature sits a step further west with height. That stagger keeps the upper divergence working ahead of the surface low, so it keeps deepening. When this line goes vertical, the storm has peaked \u2014 Module 09's occlusion, diagnosed from above.";
+      }
+      if(lvl!=="stack") sfcMark(ctx,sx,sy);
+      document.getElementById("sk-verdict").innerHTML="<b>"+head+"</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sk-lvl").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.lvl=b.getAttribute("data-l");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -4369,7 +5017,11 @@
     tshear:    function(){ Shr(); },
     tcone:     function(){ ConeLab(); },
     twater:    function(){ Srg(); Rain(); },
-    trecon:    function(){ Rec(); }
+    trecon:    function(){ Rec(); },
+    sbaro:     function(){ Baro(); },
+    sthick:    function(){ Thk(); },
+    sjet:      function(){ JetQ(); },
+    stopdown:  function(){ Stk(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
