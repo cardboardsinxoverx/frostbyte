@@ -1484,6 +1484,14 @@ def main():
             wm.OUTPUT_DIR, f"anim_cpac_{args.command}_"
             f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
         os.makedirs(frames_dir, exist_ok=True)
+        # Concurrent-loop guard: render every frame into a PRIVATE staging
+        # dir. The old scheme diffed the SHARED output dir by name+mtime, so
+        # two animations running at once stole each other's freshly written
+        # PNGs -- whichever loop collected first swallowed the other's frame.
+        real_out = wm.OUTPUT_DIR
+        stage_dir = os.path.join(frames_dir, ".stage")
+        os.makedirs(stage_dir, exist_ok=True)
+        wm.OUTPUT_DIR = stage_dir
 
     for i, h in enumerate(hours):
         FHR = h
@@ -1496,36 +1504,35 @@ def main():
                   + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
                   + " =====", flush=True)
         os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        # Snapshot NAME + MTIME: product filenames are valid-time stamped and
-        # deterministic per cycle, so re-running the same cycle OVERWRITES
-        # them. A pure name-diff then sees "nothing new" and collects zero
-        # frames; the mtime comparison catches overwrites too.
-        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                   for fn in os.listdir(wm.OUTPUT_DIR)}
-                  if animate else None)
         try:
             _dispatch()
         except Exception as e:
             logging.error(f"F{h:03d} failed: {e}")
             continue
         if animate:
-            # Everything the product wrote this hour becomes the next frame(s):
-            # new names OR refreshed mtimes (overwritten repeats of a cycle).
-            def _is_new(fn):
-                if not fn.lower().endswith('.png'):
-                    return False
-                try:
-                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                except OSError:
-                    return False
-                return fn not in before or m > before[fn] + 0.5
-            new = sorted(fn for fn in os.listdir(wm.OUTPUT_DIR) if _is_new(fn))
-            for fn in new:
+            # Everything in staging is OURS -- no shared-dir diff needed.
+            # Frame it, then park the still in the real output dir (same
+            # keep-the-stills behavior as before the staging guard).
+            for fn in sorted(fn for fn in os.listdir(stage_dir)
+                             if fn.lower().endswith('.png')):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                shutil.copy2(os.path.join(stage_dir, fn), dst)
+                os.replace(os.path.join(stage_dir, fn),
+                           os.path.join(real_out, fn))
                 frames.append(dst)
+            # Sidecars (e.g. .geo.json click-inspect georefs) follow their
+            # parked stills into the real output dir.
+            for fn in os.listdir(stage_dir):
+                src = os.path.join(stage_dir, fn)
+                if os.path.isfile(src):
+                    os.replace(src, os.path.join(real_out, fn))
 
     if animate:
+        wm.OUTPUT_DIR = real_out
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
             _finish_animation(frames_dir, frames, fps)

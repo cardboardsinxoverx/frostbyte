@@ -13460,7 +13460,7 @@ def main():
         logging.error(str(e))
         sys.exit(2)
 
-    global ANALYSIS_DT
+    global ANALYSIS_DT, OUTPUT_DIR
     top_now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     animate = bool(getattr(args, 'animate', False))
     try:
@@ -13487,6 +13487,14 @@ def main():
         f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
     os.makedirs(frames_dir, exist_ok=True)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    # Concurrent-loop guard: render every frame into a PRIVATE staging dir.
+    # The old scheme diffed the SHARED output dir by name+mtime, so two
+    # animations running at once stole each other's freshly written PNGs --
+    # whichever loop collected first swallowed the other's frame.
+    real_out = OUTPUT_DIR
+    stage_dir = os.path.join(frames_dir, ".stage")
+    os.makedirs(stage_dir, exist_ok=True)
+    OUTPUT_DIR = stage_dir
     frames = []
     for i, h in enumerate(hours_ago):
         ANALYSIS_DT = top_now - timedelta(hours=h)
@@ -13494,31 +13502,32 @@ def main():
               f"Rendering {ANALYSIS_DT:%d %b %HZ} ({h} h ago)...", flush=True)
         print(f"\n===== archive {ANALYSIS_DT:%Y-%m-%d %HZ}  ({h} h ago) =====",
               flush=True)
-        # NAME + MTIME snapshot (same trick as forecast_maps.py): archive
-        # filenames are hour-stamped and deterministic, so re-runs OVERWRITE;
-        # the mtime comparison catches those as new frames too.
-        before = {fn: os.path.getmtime(os.path.join(OUTPUT_DIR, fn))
-                  for fn in os.listdir(OUTPUT_DIR)}
         try:
             task()
         except Exception as e:
             logging.error(f"{h} h-ago frame failed: {e}")
             continue
 
-        def _is_new(fn):
-            if not fn.lower().endswith('.png'):
-                return False
-            try:
-                m = os.path.getmtime(os.path.join(OUTPUT_DIR, fn))
-            except OSError:
-                return False
-            return fn not in before or m > before[fn] + 0.5
-        for fn in sorted(fn for fn in os.listdir(OUTPUT_DIR) if _is_new(fn)):
+        # Everything in staging is OURS -- no shared-dir diff needed. MOVE,
+        # not copy: past-hour frames live only in the anim folder, not
+        # duplicated as stills across output/.
+        for fn in sorted(fn for fn in os.listdir(stage_dir)
+                         if fn.lower().endswith('.png')):
             dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-            # MOVE, not copy: past-hour frames live only in the anim folder,
-            # not duplicated as stills across output/.
-            shutil.move(os.path.join(OUTPUT_DIR, fn), dst)
+            shutil.move(os.path.join(stage_dir, fn), dst)
             frames.append(dst)
+        # Sidecars (e.g. .geo.json click-inspect georefs) go where they
+        # always landed: the real output dir.
+        for fn in os.listdir(stage_dir):
+            src = os.path.join(stage_dir, fn)
+            if os.path.isfile(src):
+                os.replace(src, os.path.join(real_out, fn))
+
+    OUTPUT_DIR = real_out
+    try:
+        os.rmdir(stage_dir)
+    except OSError:
+        pass
 
     if len(frames) >= 2:
         print("PROGRESS 0.95 Encoding animation...", flush=True)
