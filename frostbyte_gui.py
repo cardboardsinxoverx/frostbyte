@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          pyqtSignal, QUrl)
+                          pyqtSignal, pyqtSlot, QUrl)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -103,6 +103,12 @@ try:
 except Exception:
     QWebEngineView = None
     HAVE_WEBENGINE = False
+# JS->Python bridge for embedded control panels (region picker). Ships in the
+# base PyQt6 package, but guard anyway so a stripped env degrades cleanly.
+try:
+    from PyQt6.QtWebChannel import QWebChannel
+except Exception:
+    QWebChannel = None
 
 # Fuzzy scoring for the Ctrl+K product search — stdlib only (no new deps).
 import difflib
@@ -1484,6 +1490,11 @@ class PreviewLabel(QLabel):
 # ============================================================================
 GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
 
+# Embedded web control panels (QWebEngineView-hosted HTML/JS UI, e.g. the
+# Regional Maps clickable region picker). Separate from GUIDES: these are GUI
+# chrome, not reference documents.
+GUI_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_web")
+
 # Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
 # _open_theory). Built with Tectonic from docs/userguide and docs/theory.
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
@@ -1620,6 +1631,18 @@ class HtmlWindow(QDialog):
             return
         self._mtime = mtime
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
+
+
+class RegionPickerBridge(QObject):
+    """QWebChannel endpoint the embedded region-picker page calls into.
+    Registered as `frostbyte` on the page's channel; the page invokes
+    regionPicked(key) on click and we re-emit it as a Qt signal so the
+    main window can connect without the page holding a window reference."""
+    picked = pyqtSignal(str)
+
+    @pyqtSlot(str)
+    def regionPicked(self, key):
+        self.picked.emit(key)
 
 
 # small helpers to keep the tab builders readable ----------------------------
@@ -4229,9 +4252,82 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     # Regional Maps tab (analysis/forecast cards + satellite catalog)
     # ----------------------------------------------------------------------
+    def _build_region_picker_panel(self, lay):
+        """Clickable world-map region picker (gui_web/region_picker.html) in an
+        embedded QWebEngineView at the top of the Regional Maps tab. Hover a
+        region box for a one-line readout of what it carries; click to scroll
+        its product row into view, flash it, and focus its picker. Pure
+        navigation aid — launch state still lives in the Qt rows, so when
+        WebEngine (or the page) is missing we simply skip the panel."""
+        path = os.path.join(GUI_WEB_DIR, "region_picker.html")
+        if not (HAVE_WEBENGINE and QWebChannel is not None
+                and os.path.exists(path)):
+            return
+        card = QFrame(); card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(10, 8, 10, 8)
+        head = QHBoxLayout()
+        head.addWidget(_section_header(
+            "World Region Picker",
+            "Hover a box to see what that region carries — click it to jump "
+            "to the matching product row below."), 1)
+        # _toggle is defined below the view; the lambda late-binds it.
+        tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
+                   kind="outline")
+        head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(head)
+
+        view = QWebEngineView()
+        view.setFixedHeight(330)
+        view.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        # Bridge + channel BEFORE the page loads, so the page's QWebChannel
+        # handshake finds the `frostbyte` object on first paint. Keep refs on
+        # self — the channel dies (and clicks go nowhere) if it's collected.
+        self._region_bridge = RegionPickerBridge(self)
+        self._region_bridge.picked.connect(self._on_region_picked)
+        self._region_channel = QWebChannel(view.page())
+        self._region_channel.registerObject("frostbyte", self._region_bridge)
+        view.page().setWebChannel(self._region_channel)
+        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        v.addWidget(view)
+
+        def _toggle():
+            show = not view.isVisible()
+            view.setVisible(show)
+            tog.setText("Hide map" if show else "Show map")
+
+        lay.addWidget(card)
+
+    def _on_region_picked(self, key):
+        """Region-picker click: scroll the row into view, flash it, focus its
+        first picker so the keyboard lands where the mouse pointed."""
+        w, focus = getattr(self, "_region_rows", {}).get(key, (None, None))
+        if w is None:
+            return
+        sc = w.parentWidget()
+        while sc is not None and not isinstance(sc, QScrollArea):
+            sc = sc.parentWidget()
+        if sc is not None:
+            sc.ensureWidgetVisible(w, 50, 60)
+        if focus is not None:
+            focus.setFocus(Qt.FocusReason.OtherFocusReason)
+        # Brief cyan flash so the eye lands on the right row. Plain QWidget
+        # containers ignore background styles unless WA_StyledBackground.
+        w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        w.setStyleSheet("background:rgba(0,191,255,50); "
+                        "border:1px solid #00BFFF; border-radius:6px;")
+        QTimer.singleShot(900, lambda: w.setStyleSheet(""))
+
     def setup_regional_maps_tab(self):
         page = self._tab_pages["Regional Maps"]
         lay = page.layout()
+
+        # Row registry the world-map picker jumps into: key -> (row container
+        # widget to flash/scroll, first picker widget to focus). Populated as
+        # the rows are built below.
+        self._region_rows = {}
+        self._build_region_picker_panel(lay)
 
         # --- Grouped product catalogs (drive the two-stage pickers) -------
         # Labels are exactly the strings _ANALYSIS_CMD / the forecast
@@ -4452,6 +4548,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_atl, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 1)
+        self._region_rows["atl"] = (cw, self.atl_map_group)
         # EPAC + CPAC — Americas / Atlantic section, RIGHT column (row 2),
         # two thin stacked rows opposite the CONUS Archive strip that fills the
         # left column of this row. NHC East Pacific (140W-75W) and CPHC Central
@@ -4475,6 +4572,10 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(_btn("Generate", self.on_run_cpac, width=90))
         epcp_col.addLayout(cell)
         epcp_w = QWidget(); epcp_w.setLayout(epcp_col); grid.addWidget(epcp_w, 2, 1)
+        # EPAC + CPAC share the stacked cell; the flash covers both rows and
+        # only the focused picker differs.
+        self._region_rows["epac"] = (epcp_w, self.epac_map_group)
+        self._region_rows["cpac"] = (epcp_w, self.cpac_map_group)
         # CONUS — Americas / Atlantic section, left column. Sector combo (SPC
         # mesoanalysis zooms); carries the CONUS-engine-only products (925 mb,
         # shear, outlooks).
@@ -4490,6 +4591,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
+        self._region_rows["conus"] = (cw, self.conus_sector)
         # Capture the style-default cell margins AND inter-widget spacing so
         # the Archive row below can match them horizontally (its cell zeroes
         # margins to stay vertically tight, which otherwise shifts "Archive"
@@ -4513,6 +4615,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_au, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 1)
+        self._region_rows["au"] = (cw, self.au_domain)
         # WPAC — Asia-Pacific section, left column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "WPAC")
@@ -4522,6 +4625,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_wpac, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 6, 0)
+        self._region_rows["wpac"] = (cw, self.wpac_map_group)
         # EU — Europe·Africa·Mideast section, left column. Analysis only (0-hr
         # latest run); forecasts live in the Forecast card.
         cell = QHBoxLayout(); _rtag(cell, "EU")
@@ -4531,6 +4635,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_eu, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 0)
+        self._region_rows["eu"] = (cw, self.eu_map_group)
         # MIDEAST — Europe·Africa·Mideast section, right column. Analysis only;
         # forecasts live in the Forecast card. Carries two region-only products
         # (200 mb STJ jet, dust/shamal).
@@ -4541,6 +4646,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_mideast, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 4, 1)
+        self._region_rows["mideast"] = (cw, self.mideast_map_group)
         # ANTARCTICA — Polar section, right column. Analysis only (0-hr latest
         # run); forecasts live in the Forecast card. 🗺 opens the clickable
         # domain map, which also carries the POLAR whole-continent pseudo-box
@@ -4561,6 +4667,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 1)
+        self._region_rows["antarctica"] = (cw, self.ant_domain)
         # ARCTIC — Polar section, left column. Analysis only (0-hr latest run);
         # forecasts live in the Forecast card. 🗺 opens the clickable domain
         # map, which also carries the POLAR whole-Arctic pseudo-box (jumps to
@@ -4581,6 +4688,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 8, 0)
+        self._region_rows["arctic"] = (cw, self.arc_domain)
         # ARCTIC circumpolar — round North-Polar whole-Arctic overview
         # (arctic_polar.py). Sits directly beneath the ARCTIC sector row (row 9,
         # left column) as its whole-hemisphere counterpart; these were formerly
@@ -4608,6 +4716,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_arctic_polar, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 0)
+        self._region_rows["npolar"] = (cw, self.arc_polar_product)
         # ANTARCTICA circumpolar — round South-Polar whole-continent overview
         # (antarctica_polar.py). Row 9, right column, beneath the ANTARCTICA
         # sector row as its whole-continent counterpart.
@@ -4633,6 +4742,7 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_antarctica_polar, width=90))
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 9, 1)
+        self._region_rows["spolar"] = (cw, self.polar_product)
         # Category dividers (each spans both columns) — the two regions on the
         # row directly beneath each header belong to that section.
         _section(0, "AMERICAS · ATLANTIC")
