@@ -54,6 +54,11 @@ Write-Host "[*] Inno Setup: $Iscc"
 
 function Invoke-InEnv { & $Conda run -n $EnvName @args; if ($LASTEXITCODE) { throw "command failed in env: $args" } }
 
+# CRITICAL: keep the user's per-user site-packages out of every python/pip
+# below -- with user site visible, pip reports env-missing packages as
+# "already satisfied" and silently skips installing them INTO the env.
+$env:PYTHONNOUSERSITE = "1"
+
 # --- 1. env from environment.yml --------------------------------------------
 $envList = (& $Conda env list) -join "`n"
 $have = $envList -match "(?m)[\\/ ]$EnvName(\s|$|[\\/])"
@@ -70,7 +75,7 @@ if ($have) {
     if ($LASTEXITCODE) { throw "env sync failed" }
     # The conda front-ends can skip the yml's pip: section on an existing env.
     $pipReqs = Invoke-InEnv python packaging/env_pip_list.py
-    if ($pipReqs) { Invoke-InEnv python -m pip install -q @($pipReqs) }
+    if ($pipReqs) { Invoke-InEnv python -s -m pip install -q @($pipReqs) }
 } else {
     Write-Host "[1/5] creating '$EnvName' env from environment.yml (one-time, a few GB)..."
     if ($Conda -eq "conda") { & conda env create -n $EnvName -f environment.yml }
@@ -82,7 +87,7 @@ if ($have) {
 Write-Host "[2/5] adding conda-pack + vendored wheels..."
 & $Conda install -n $EnvName -y conda-pack; if ($LASTEXITCODE) { throw "conda-pack install failed" }
 $wheels = Get-ChildItem "packaging\wheels\*.whl" -ErrorAction SilentlyContinue
-if ($wheels) { Invoke-InEnv python -m pip install --no-deps @($wheels.FullName) }
+if ($wheels) { Invoke-InEnv python -s -m pip install --no-deps @($wheels.FullName) }
 # Fail fast if any product script imports something this env doesn't have.
 Invoke-InEnv python -s packaging/check_env_imports.py
 

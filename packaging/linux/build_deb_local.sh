@@ -18,6 +18,12 @@
 # ============================================================================
 set -euo pipefail
 
+# CRITICAL: keep ~/.local out of every python/pip below. With user site
+# visible, pip reports env-missing packages as "already satisfied" (it can see
+# the dev box's ~/.local copy) and silently skips installing them INTO the env
+# -- the exact airportsdata gap that shipped in the 0.2.9 .deb.
+export PYTHONNOUSERSITE=1
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"      # packaging/linux
 REPO="$(cd "$HERE/../.." && pwd)"
 cd "$REPO"
@@ -73,7 +79,9 @@ if env_exists; then
     fi
     # The conda front-ends can skip the yml's pip: section on an existing env.
     PIP_REQS="$(run python packaging/env_pip_list.py)"
-    [ -n "$PIP_REQS" ] && run python -m pip install -q $PIP_REQS
+    if [ -n "$PIP_REQS" ]; then
+        run python -s -m pip install -q $PIP_REQS
+    fi
 else
     echo "[1/5] creating '$ENV_NAME' env from environment.yml (one-time, a few GB)..."
     if [ "$CONDA" = conda ]; then
@@ -88,7 +96,7 @@ echo "[2/5] adding conda-pack + vendored wheels..."
 if [ "$CONDA" = conda ]; then conda install -n "$ENV_NAME" -y conda-pack
 else "$CONDA" install -n "$ENV_NAME" -y conda-pack; fi
 if compgen -G "packaging/wheels/*.whl" >/dev/null; then
-    run python -m pip install --no-deps packaging/wheels/*.whl
+    run python -s -m pip install --no-deps packaging/wheels/*.whl
 fi
 # Fail fast if any product script imports something this env doesn't have --
 # far better than shipping a "package missing from the environment" dialog.
