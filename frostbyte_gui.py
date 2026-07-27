@@ -7612,6 +7612,13 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_channel.registerObject("frostbyte",
                                                self._specialty_bridge)
         view.page().setWebChannel(self._specialty_channel)
+        # The hub follows the active sub-tab (mode-aware map): push the tab
+        # name into the page on load and on every sub-tab change (the
+        # currentChanged hookup lives in setup_specialty_plots_tab, right
+        # after the sub-tab widget is created).
+        self._specialty_view = view
+        view.loadFinished.connect(
+            lambda ok: ok and self._push_specialty_mode())
         view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         v.addWidget(view)
 
@@ -7641,8 +7648,28 @@ class WeatherLauncherApp(QMainWindow):
                 sub.setCurrentIndex(i)
                 return
 
+    def _push_specialty_mode(self, _index=None):
+        """Tell the hub page which sub-tab is active so the map swaps its
+        click targets (basins for Tropical, AIR/SIGMET regions for Aviation,
+        snow regions for Snow, ...). Safe no-op before the panel exists."""
+        view = getattr(self, "_specialty_view", None)
+        sub = getattr(self, "specialty_subtabs", None)
+        if view is None or sub is None:
+            return
+        name = sub.tabText(sub.currentIndex())
+        view.page().runJavaScript(f"setMode({json.dumps(name)})")
+
+    # Combos the hub's "set" payloads may aim, and line-edits its "point"
+    # payloads may fill — explicit whitelists, never a raw getattr on
+    # page-supplied names.
+    _SPECIALTY_SET_COMBOS = ("airsig_region", "anomaly_region",
+                             "hydro_region", "snow_region")
+    _SPECIALTY_POINT_TARGETS = ("fcst_meteo_loc", "gefs_plume_loc",
+                                "astro_loc", "hydro_gauge_loc")
+
     def _on_specialty_action(self, payload):
-        """Specialty-hub click: {"kind":"tab"|"basin"|"aurora", ...}."""
+        """Specialty-hub click:
+        {"kind":"tab"|"basin"|"aurora"|"set"|"point", ...}."""
         try:
             d = json.loads(payload)
         except Exception:
@@ -7650,6 +7677,35 @@ class WeatherLauncherApp(QMainWindow):
         kind = d.get("kind")
         if kind == "tab":
             self._specialty_goto(d.get("tab", ""))
+        elif kind == "set":
+            name = d.get("combo", "")
+            if name not in self._SPECIALTY_SET_COMBOS:
+                return
+            combo = getattr(self, name, None)
+            value = d.get("value", "")
+            if combo is not None and combo.findText(value) >= 0:
+                combo.setCurrentText(value)
+                combo.setFocus(Qt.FocusReason.OtherFocusReason)
+            for row in d.get("rows", []):
+                w = getattr(self, "_specialty_named_rows", {}).get(row)
+                if w is not None:
+                    self._flash_row(w)
+        elif kind == "point":
+            try:
+                lat, lon = float(d.get("lat")), float(d.get("lon"))
+            except (TypeError, ValueError):
+                return
+            text = f"{lat:g}/{lon:g}"
+            for name in d.get("targets", []):
+                if name not in self._SPECIALTY_POINT_TARGETS:
+                    continue
+                entry = getattr(self, name, None)
+                if entry is not None:
+                    entry.setText(text)
+            for row in d.get("rows", []):
+                w = getattr(self, "_specialty_named_rows", {}).get(row)
+                if w is not None:
+                    self._flash_row(w)
         elif kind == "basin":
             basin = d.get("basin", "")
             self._specialty_goto("Tropical")
@@ -7687,6 +7743,10 @@ class WeatherLauncherApp(QMainWindow):
         sub = QTabWidget()
         lay.addWidget(sub)
         self.specialty_subtabs = sub
+        # Rows the hub's "set"/"point" payloads flash, by name (filled in as
+        # the rows are built below); keep the hub map in step with the tabs.
+        self._specialty_named_rows = {}
+        sub.currentChanged.connect(self._push_specialty_mode)
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
@@ -7783,6 +7843,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.airsig_hazard)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_airsigmet, width=60))
+        self._specialty_named_rows["airsig"] = r.parentWidget()
 
         # --- Tropical: Storm Tracker / Trop Outlook / Meso Model ---
         trop = sub_pages["Tropical"]
@@ -7985,6 +8046,7 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_fcst_meteogram, width=60))
+        self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
 
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
@@ -7998,6 +8060,7 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_gefs_plume, width=60))
+        self._specialty_named_rows["gefs_plume"] = r.parentWidget()
 
         # --- Windrose ---
         wind = sub_pages["Windrose"]
@@ -8041,6 +8104,7 @@ class WeatherLauncherApp(QMainWindow):
         # Date/Time boxes above are reused as UTC when set.
         r.addWidget(_btn("🌍 Sun Map", self.on_run_sun_map, width=96,
                          kind="outline"))
+        self._specialty_named_rows["astro"] = r.parentWidget()
 
         # Row 1 — OVATION polar aurora disc (space_wx.py aurora).
         r = _hrow(spacewx)
@@ -8097,6 +8161,7 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_anomaly, width=60))
+        self._specialty_named_rows["anomaly"] = r.parentWidget()
 
         # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
         hyd = sub_pages["Hydrology"]
@@ -8114,6 +8179,7 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
+        self._specialty_named_rows["hydro"] = r.parentWidget()
 
         # Single-station hydrograph: type a UGC / gauge id / ICAO / lat-lon (or
         # click 🗺 to pick a gauge on a map) and get its stage trace +
@@ -8128,6 +8194,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
         r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
+        self._specialty_named_rows["hydro_gauge"] = r.parentWidget()
 
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
         snow = sub_pages["Snow"]
@@ -8154,6 +8221,7 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_snow, width=60))
+        self._specialty_named_rows["snow"] = r.parentWidget()
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx)
