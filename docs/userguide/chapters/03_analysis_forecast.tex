@@ -17,7 +17,14 @@ The analysis card has one row per region: \menu{ATL}, \menu{CONUS}, \menu{AU},
 \menu{WPAC}, \menu{EPAC}, \menu{CPAC}, \menu{EU}, \menu{MIDEAST}, \menu{ANTARCTICA},
 and \menu{ARCTIC}. Pick a category and product on the row for the region you want, then
 \uikey{Generate}. CONUS and the polar/AU rows also carry a map-picker button that opens a
-clickable picker map.
+clickable picker map. Every map draws over a subtle terrain hillshade, so the geography
+reads at a glance.
+
+Below the regional rows, a \menu{POLAR} section holds the \emph{round} circumpolar
+charts: an \menu{N-POLAR} row for the whole Arctic and an \menu{S-POLAR} row for the
+whole Antarctic, each on a pole-centred stereographic disc with analysis products and
+forecast hours. (The \menu{ANTARCTICA} and \menu{ARCTIC} rows above them draw the
+rectangular \emph{sector} maps---Greenland, the Ross Sea, and so on.)
 
 \begin{tipbox}
 \textbf{Eastern-Pacific basins.} \menu{EPAC} (the East Pacific out to $140\degree$W) and
@@ -34,7 +41,17 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
 \menu{Outlooks}    & (CONUS) SPC convective/tornado/hail/wind and fire outlooks, WPC excessive-rain, and CPC 6--10 / 8--14 day temperature and precipitation.\\
+\menu{Hazards (WWA)} & (CONUS) Live NWS hazard maps, split by kind: \emph{Convective Hazards} (tornado / severe watches and warnings, flash flood, Special Weather Statements, SPC watch boxes), \emph{Non-Convective W/W} (winter, flood, marine, and other watches/warnings), \emph{Advisories} (heat, fog, wind, air quality) on their own map, and the \emph{Mesoscale Discussions} chart (SPC MCDs + WPC MPDs).\\
 \menu{Severe 14-Day} & (CONUS) GEFS-ensemble probabilities of any severe, thunderstorms, tornado, hail, and damaging wind out to two weeks.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Overlay switches (analysis card)]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\emph{Station models} & Full AWC-style METAR station plots on any region's surface analysis---sky cover coloured by flight category, temperature/dewpoint, present weather, and wind barb per station, thinned automatically to match the zoom.\\
+\emph{Radar (WWA/MD)} & Underlay live MRMS reflectivity beneath the hazard and mesoscale-discussion polygons.\\
+\emph{ITCZ / monsoon trough} & Draw the objective monsoonal-trough / ITCZ axis on the tropical basins' surface analysis, in the WMO double-dash symbol.\\
+\emph{Hatching} & Significant-severe and conditional-intensity hatched overlays on the SPC outlook products.\\
 \end{tabularx}
 \end{optbox}
 

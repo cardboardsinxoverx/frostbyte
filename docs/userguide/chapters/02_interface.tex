@@ -14,14 +14,21 @@ and the \menu{Preview} tab shows \emph{what came out}.
 \centering
 \resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[font=\sffamily\footnotesize]
+  % --- search bar ---
+  \node[draw=frostrule, fill=white, rounded corners=2pt,
+        minimum height=5.5mm, minimum width=15.4cm, anchor=west] at (0,7.35) {};
+  \node[anchor=west, text=frostslate, font=\sffamily\scriptsize\itshape] at (0.15,7.35)
+        {Search maps, storms, radar\dots};
+  \node[anchor=east, text=frostslate, font=\sffamily\scriptsize] at (15.25,7.35)
+        {Ctrl+K};
   % --- tab bar ---
-  \foreach \i/\t in {0/State Maps,1/Regional Maps,2/Specialty Plots,3/Preview,4/Utilities,5/Settings}{
+  \foreach \i/\t in {0/State Maps,1/Regional Maps,2/Specialty Plots,3/Preview,4/Utilities,5/Guides,6/Settings}{
     \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt,
           minimum height=6mm, inner sep=3pt, anchor=west] at (\i*2.25,6.3) {\t};}
   \node[draw=frostrule, fill=frostblue, text=white, rounded corners=2pt,
         minimum height=6mm, inner sep=3pt, anchor=west] at (2.25,6.3) {Regional Maps};
   % --- product card ---
-  \node[draw=frostblue, fill=frostmist!55, rounded corners=3pt, minimum width=13.6cm,
+  \node[draw=frostblue, fill=frostmist!55, rounded corners=3pt, minimum width=15.4cm,
         minimum height=2.5cm, anchor=north west] at (0,5.75) {};
   \node[anchor=north west, text=frostdeep, font=\sffamily\bfseries] at (0.2,5.6)
         {Analysis \& Regional Maps card};
@@ -29,9 +36,9 @@ and the \menu{Preview} tab shows \emph{what came out}.
     \node[draw=frostrule, fill=white, text=frostslate, rounded corners=2pt, inner sep=3pt,
           minimum height=6mm, minimum width=\w cm, anchor=north west] at (\x,4.75) {\lab};}
   \node[draw=frostblue, fill=frostblue, text=white, rounded corners=2pt, inner sep=3pt,
-        minimum height=6mm, minimum width=2cm, anchor=north west] at (11.2,4.75) {Generate};
+        minimum height=6mm, minimum width=2cm, anchor=north west] at (13.0,4.75) {Generate};
   % --- jobs bar ---
-  \node[draw=frostslate, fill=frostnavy, rounded corners=3pt, minimum width=13.6cm,
+  \node[draw=frostslate, fill=frostnavy, rounded corners=3pt, minimum width=15.4cm,
         minimum height=1.0cm, anchor=north west] at (0,2.7) {};
   \node[anchor=west, text=frostice, font=\sffamily\bfseries] at (0.25,2.2) {Jobs};
   \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt, inner sep=3pt,
@@ -43,10 +50,26 @@ and the \menu{Preview} tab shows \emph{what came out}.
   \node[anchor=north west, text=frostslate, font=\itshape\scriptsize] at (0,1.45)
         {The Jobs bar (and the two doc buttons) stay visible on every tab.};
 \end{tikzpicture}}
-\caption{The anatomy of the window: tab bar (top), the active product card, and the
-always-visible \menu{Jobs} bar with the two documentation buttons.}
+\caption{The anatomy of the window: the global search bar, the tab bar, the active
+product card, and the always-visible \menu{Jobs} bar with the two documentation
+buttons.}
 \label{fig:window}
 \end{figure}
+
+\section{Search first: Ctrl+K and the launch chips}
+
+The fastest route to any product is the \textbf{search bar} across the top of the
+window. Click it---or press \uikey{Ctrl+K} from anywhere---and a search palette opens
+over the whole catalogue: every map, chart, satellite product, and state tool in the
+app. Type a few letters (\emph{``torn''}, \emph{``500''}, \emph{``radar
+europe''}\dots); the match list updates as you type, and picking a result jumps to the
+right tab and card with the product already selected, ready to \uikey{Generate}. The
+search understands synonyms, so \emph{``alerts''} finds the hazards maps and
+\emph{``mcd''} finds the mesoscale discussions.
+
+Beneath the search bar sits a row of \textbf{launch chips}---one-click shortcuts that
+re-run your most recent products (padded with a few curated starters until you have a
+history). A chip takes you straight to its product with everything pre-selected.
 
 \section{Picking a product}
 
@@ -74,8 +97,11 @@ row: a category drop-down, a product drop-down, the model/sector controls, and a
 
 Every \uikey{Generate} launches a \textbf{job}---a small card in the \menu{Jobs} bar that
 shows progress and lets you cancel it with \uikey{$\times$}. Jobs run independently, so you can
-queue several at once; up to a dozen are kept before the oldest are pruned. The bar's
-buttons are:
+queue several at once; up to a dozen are kept before the oldest are pruned. Each card
+also carries a \emph{``usually $\sim$2 min''} estimate, learned from your own machine's
+history with that product, so you know whether to wait or go get coffee. If a job fails,
+the error dialog explains what went wrong in plain language---usually a data source that
+has not published yet---rather than a stack trace. The bar's buttons are:
 
 \begin{optbox}[Jobs-bar controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -104,6 +130,16 @@ If a product is an \textbf{animation}, the Preview grows a playback bar---%
 the saved movie in your system player. Animations are produced by ticking the
 \emph{Animate} option on a card and setting a frame count or an hour range before you
 press \uikey{Generate}.
+
+\subsection{Pop-out product windows}
+
+When one run produces \emph{several} images---a storm tracker that draws the cone, the
+spaghetti, and the shear close-up, say---the whole batch opens in its own
+\textbf{pop-out window} instead of crowding the deck. Page through the run's products
+there with the same \uikey{‹}\,/\,\uikey{›} arrows, export with \uikey{GIS}, or jump to
+the files with \uikey{Folder}. Pop-outs are independent windows, so you can keep two
+runs side by side to compare. Closed one too soon? The \uikey{Products} button on the
+Preview bar reopens the most recent batch.
 
 \begin{tipbox}
 \textbf{Click the map.} In the \menu{Preview}, georeferenced maps are live: a click reads

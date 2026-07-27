@@ -1,8 +1,8 @@
-\chapter{Utilities, Settings, and Help}
+\chapter{Utilities, Guides, Settings, and Help}
 \label{ch:settings}
 
-The last two tabs are the app's odds and ends: quick text lookups, credentials, and the
-built-in documentation.
+The last three tabs are the app's odds and ends: quick text lookups, the illustrated
+reading guides, credentials, and the built-in documentation.
 
 \section{Quick lookups: the Utilities tab}
 
@@ -20,6 +20,25 @@ answer. Type an identifier and press \uikey{Run} or \uikey{Show}:
 \menu{NWS Alerts} / \menu{NWS Forecast} & Watches, warnings, and the point forecast for a location.\\
 \menu{World Times}        & Current time across time zones.\\
 \menu{Convert}            & Meteorological unit conversions.\\
+\end{tabularx}
+\end{optbox}
+
+\section{Reading guides: the Guides tab}
+
+\begin{findbox}
+\textbf{Find it:} \menu{Guides} tab.
+\end{findbox}
+
+Some products reward a little instruction---a multispectral RGB is powerful precisely
+because its colours encode physics, and the radio-weather charts have their own reading
+rules. The \menu{Guides} tab collects FrostByte's illustrated ``how do I read this?''
+references. Each button opens a four-page guide in a scrollable in-app view, with an
+\uikey{Open PDF} button for a print/share copy:
+
+\begin{optbox}[Available guides]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Satellite RGBs} & One guide per recipe---Day Cloud Phase, Nighttime Microphysics, Fire, Sandwich, Airmass, Dust (SAL), and Day Convection: the recipe, what every colour means, and the common gotchas.\\
+\textbf{Radio Wx charts} & How to read and apply the radio-weather products---MUF/foF2 ceilings, D-RAP blackouts, greyline, the space-weather dashboard and band conditions, the aurora disc, and VHF/UHF tropo ducting.\\
 \end{tabularx}
 \end{optbox}
 
@@ -44,8 +63,10 @@ config and never leave your machine except to their own service.}{fig:settings}
 
 \noindent
 Settings are saved to a small \texttt{settings.json} in your user config directory
-(\texttt{\textasciitilde/.config/frostbyte/} on Linux) and are loaded automatically each time
-you start the app.
+(on Linux, \texttt{\textasciitilde/.config/frostbyte/}) and are loaded automatically
+each time you start the app. The app also remembers its own state between
+launches---your picker selections, overlay switches, and the Storm Tracker's
+\emph{interactive mode} toggle---so it reopens the way you left it.
 
 \section{Help and documents}
 
