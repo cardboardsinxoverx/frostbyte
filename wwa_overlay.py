@@ -24,7 +24,9 @@ STATEMENT_COLORS): they're not Watches/Warnings/Advisories, but the SPS carries
 the same storm-based polygon a warning does and is how a sub-severe "strong
 thunderstorm, 40 mph gusts" gets on the map. They're drawn in their own
 chartreuse band with a dashed outline so they can never be read as a severe
-thunderstorm warning. Toggle with statements=False.
+thunderstorm warning, and they group with the WATCH/WARNING tier (a strong-storm
+SPS is the rung right below a Severe Thunderstorm Warning). Toggle with
+statements=False.
 
 Entry points:
     alerts, valid = fetch_active_alerts(extent)      # network
@@ -112,21 +114,32 @@ def _is_zone_wwa(event):
 
 # ---------------------------------------------------------------------------
 # Product TIERS. Watches + warnings are the actionable hazards; the advisory
-# tier (advisories, the SPS/MWS statements, and the non-triad alerts) is broad,
-# low-urgency and numerous -- ~150 advisories against ~70 watches/warnings on a
-# typical CONUS afternoon -- so the two ride separate charts instead of burying
-# each other. Filters accept a tier tuple; None means "every tier".
+# tier (advisories + the non-triad alerts like Air Quality) is broad, low-urgency
+# and numerous -- ~165 advisories against ~71 watches/warnings on a typical
+# CONUS afternoon -- so the two ride separate charts instead of burying each
+# other. Filters accept a tier tuple; None means "every tier".
+#
+# The STATEMENTS (SPS / MWS) group with the watches and warnings: a strong-storm
+# SPS is a live, short-fused, storm-based product -- the sub-severe rung right
+# below a Severe Thunderstorm Warning -- so it belongs beside the warning boxes,
+# not buried in the advisory pile. (The same event name also covers the
+# zone-issued non-convective SPS -- dense fog, gusty winds -- which rides along;
+# NWS ships both under one product name.)
 # ---------------------------------------------------------------------------
-TIER_WARNING, TIER_WATCH, TIER_ADVISORY = "warning", "watch", "advisory"
-WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH)
+TIER_WARNING, TIER_WATCH, TIER_ADVISORY, TIER_STATEMENT = (
+    "warning", "watch", "advisory", "statement")
+WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH, TIER_STATEMENT)
 ADVISORY_TIERS = (TIER_ADVISORY,)
 
 
 def alert_tier(event):
-    """Which tier an event belongs to: 'warning', 'watch' or 'advisory'.
-    Advisories, the statements (SPS / MWS) and the non-triad products (Air
-    Quality Alert) all share the advisory tier."""
+    """Which tier an event belongs to: 'warning', 'watch', 'statement' or
+    'advisory'. Statements (SPS / MWS) are their own tier but ship with the
+    watch/warning chart (WATCH_WARN_TIERS); advisories and the non-triad
+    products (Air Quality Alert) are the advisory tier."""
     e = event or ""
+    if _is_statement(e):
+        return TIER_STATEMENT
     if e.endswith("Warning"):
         return TIER_WARNING
     if e.endswith("Watch"):
@@ -137,6 +150,53 @@ def alert_tier(event):
 def _tier_ok(event, tiers):
     """True if `event` passes the tier filter (`tiers=None` -> everything)."""
     return not tiers or alert_tier(event) in tiers
+
+
+# ---------------------------------------------------------------------------
+# CONVECTIVE vs NON-CONVECTIVE. The second axis the hazard charts split on:
+# thunderstorm-driven, short-fused, storm-based products (what you watch radar
+# for) vs. the broad synoptic hazards (winter, heat/cold, wind, fog, fire,
+# marine, tropical, coastal). Flash flooding rides with convection -- it's the
+# same storm, on the same timescale -- while areal/river/coastal flooding is
+# hydrology and stays non-convective.
+#
+# There is no meaningful CONVECTIVE ADVISORY: NWS has no "Severe Thunderstorm
+# Advisory". The sub-severe convective rung is the SPS ("...a strong
+# thunderstorm will impact...", which some offices title "Significant Weather
+# Advisory" in the text), and that's a Statement, not an Advisory. So the
+# advisory tier is non-convective by construction and needs no convective half.
+# ---------------------------------------------------------------------------
+CONVECTIVE_EVENTS = {
+    "Tornado Warning", "Tornado Watch",
+    "Severe Thunderstorm Warning", "Severe Thunderstorm Watch",
+    "Special Marine Warning",          # thunderstorm over water
+    "Snow Squall Warning",             # convective snow band, short-fused polygon
+    "Flash Flood Warning", "Flash Flood Watch",
+    "Dust Storm Warning",              # haboob = convective outflow
+}
+
+
+def is_convective(event, zone=False):
+    """True if `event` is a thunderstorm-driven hazard.
+
+    The statements need the `zone` flag, not just the name: NWS files BOTH the
+    strong-thunderstorm SPS and the non-convective one (dense fog, gusty winds)
+    under the same "Special Weather Statement" event. The convective one is
+    issued as its own storm-based POLYGON; the non-convective one is issued by
+    UGC zone. So a statement counts as convective exactly when it carries its
+    own polygon (zone=False)."""
+    e = event or ""
+    if _is_statement(e):
+        return not zone
+    return e in CONVECTIVE_EVENTS
+
+
+def _convective_ok(event, convective, zone=False):
+    """True if `event` passes the convective filter (None -> everything,
+    True -> convective only, False -> non-convective only)."""
+    if convective is None:
+        return True
+    return is_convective(event, zone) is bool(convective)
 
 
 def _zone_keep(statements=True):
@@ -512,15 +572,17 @@ def _keep_statement(event, statements):
     return statements == "all"
 
 
-def _build_polygon_alerts(feats, extent, statements=True, tiers=None):
+def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
+                          convective=None):
     """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
     {event, severity, headline, color, rank, tag, rings:[[(lon,lat),...]]},
     sorted so severe paints last. `statements` picks which informational
     "... Statement" products ride along: True (default) keeps the Special /
     Marine Weather Statement, 'all' keeps every Statement product (including the
     Severe Weather Statement, which just restates a warning already drawn), False
-    keeps none. `tiers` restricts to a tier tuple (see alert_tier); None keeps
-    every tier. Pure -- no network."""
+    keeps none. `tiers` restricts to a tier tuple (see alert_tier) and
+    `convective` to the thunderstorm-driven half (True) or the synoptic half
+    (False); None keeps everything on either axis. Pure -- no network."""
     alerts = []
     for f in feats:
         p = f.get("properties", {}) or {}
@@ -528,6 +590,10 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None):
         if event.endswith("Statement") and not _keep_statement(event, statements):
             continue
         if not _tier_ok(event, tiers):
+            continue
+        # Polygon pass -> zone=False, so a statement here is the storm-based
+        # (convective) kind by construction.
+        if not _convective_ok(event, convective, zone=False):
             continue
         rings = _geojson_rings(f.get("geometry"))
         rings = [ring for ring in rings if _ring_hits_extent(ring, extent)]
@@ -548,7 +614,7 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None):
 
 
 def fetch_active_alerts(extent, timeout=15, events=None, statements=True,
-                        tiers=None):
+                        tiers=None, convective=None):
     """Return (alerts, valid_str) for active NWS alerts with polygon geometry
     intersecting `extent` (lon_min, lon_max, lat_min, lat_max). `events`
     optionally restricts to a comma-joined NWS event list (lighter payload);
@@ -556,7 +622,7 @@ def fetch_active_alerts(extent, timeout=15, events=None, statements=True,
     split (see _build_polygon_alerts). Raises on network error -- callers wrap
     this."""
     feats = _fetch_active_features(events, timeout)
-    alerts = _build_polygon_alerts(feats, extent, statements, tiers)
+    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     return alerts, valid
 
@@ -646,7 +712,7 @@ def _shape_rings(geom):
 
 
 def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
-                       tiers=None):
+                       tiers=None, convective=None):
     """Zone-based (non-polygon) alerts from raw `feats` intersecting `extent`.
     Each alert's affected forecast/county zones are resolved to geometry and
     UNIONED (so the area shows as one clean boundary, not a mesh of county lines).
@@ -665,6 +731,10 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
         # Tier-filter BEFORE the zone-geometry resolve so a warnings-only chart
         # never pays for the advisories' zone fetches.
         if not keep(event) or not _tier_ok(event, tiers):
+            continue
+        # Zone pass -> zone=True: a zone-issued statement (fog, gusty wind) is
+        # NOT convective, unlike its storm-based namesake.
+        if not _convective_ok(event, convective, zone=True):
             continue
         zids = [u.rstrip("/").split("/")[-1] for u in (p.get("affectedZones") or [])]
         zids = [z for z in zids if z]
@@ -707,7 +777,7 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
 
 
 def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
-                      tiers=None):
+                      tiers=None, convective=None):
     """Return the zone-based alerts intersecting `extent`. With no `events` the
     whole active feed is pulled and every zone WWA kept (see _zone_keep); pass
     `events` to restrict to a specific comma-joined NWS event list. Raises on the
@@ -715,10 +785,12 @@ def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
     feats = _fetch_active_features(events, timeout)
     keep = None if not events else (lambda e: True)   # explicit list -> keep all
     return _build_zone_alerts(feats, extent, timeout=min(timeout, 15), keep=keep,
-                              statements=statements, tiers=tiers)
+                              statements=statements, tiers=tiers,
+                              convective=convective)
 
 
-def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None):
+def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
+                 convective=None):
     """Merged (storm-based polygon + optional zone-based) alerts for `extent`,
     sorted so severe paints last. Returns (alerts, valid_str). When `winter` is
     set, the zone-resolved pass adds EVERY zone-based W/W/A that carries no
@@ -736,17 +808,21 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None):
     fog/wind SPS via the zone pass); pass False for a triad-only chart.
 
     `tiers` splits the product: WATCH_WARN_TIERS for the actionable
-    watch/warning chart, ADVISORY_TIERS for the advisories + statements chart,
-    None (default) for one combined map."""
+    watch/warning/statement chart, ADVISORY_TIERS for the advisory chart,
+    None (default) for one combined map. `convective` splits the other way --
+    True for the thunderstorm hazards, False for the synoptic ones (see
+    is_convective) -- so the three charts are convective / non-convective
+    watch-warn / advisory."""
     feats = _fetch_active_features(timeout=timeout)
-    alerts = _build_polygon_alerts(feats, extent, statements, tiers)
+    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if winter:
         try:
             alerts = alerts + _build_zone_alerts(feats, extent,
                                                  timeout=max(timeout, 20),
                                                  statements=statements,
-                                                 tiers=tiers)
+                                                 tiers=tiers,
+                                                 convective=convective)
         except Exception as e:
             log.warning("Zone-based alerts skipped (%s)", e)
     alerts.sort(key=lambda a: a["rank"])
@@ -845,15 +921,18 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
 
 
 def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
-                     accent="#00BFFF", statements=True, tiers=None):
+                     accent="#00BFFF", statements=True, tiers=None,
+                     convective=None):
     """Fetch + draw in one call (storm-based + optional winter/cold zone-based,
     plus the SPS/MWS statements unless statements=False). `tiers` restricts to
-    the watch/warning or advisory tier (see alert_tier).
+    the watch/warning or advisory tier (see alert_tier) and `convective` to the
+    thunderstorm or synoptic half (see is_convective).
     Returns (n_drawn, valid_str). Never raises: on any failure it logs and
     returns (0, None) so the host map still renders."""
     try:
         alerts, valid = fetch_alerts(extent, timeout=timeout, winter=winter,
-                                     statements=statements, tiers=tiers)
+                                     statements=statements, tiers=tiers,
+                                     convective=convective)
     except Exception as e:
         log.warning("WWA overlay skipped (fetch failed: %s)", e)
         return 0, None

@@ -446,8 +446,9 @@ PLAIN_ENGLISH = {
     "CPC 6-10 Day Precip Outlook": "Will days 6-10 lean wetter or drier than normal?",
     "CPC 8-14 Day Temp Outlook": "Will days 8-14 lean warmer or colder than normal?",
     "CPC 8-14 Day Precip Outlook": "Will days 8-14 lean wetter or drier than normal?",
-    "Watches & Warnings": "Live map of active National Weather Service warnings and watches + SPC watch outlines.",
-    "Advisories & Statements": "Live map of active NWS advisories plus the Special / Marine Weather Statements (the sub-severe tier), split off the watch/warning chart so neither buries the other.",
+    "Convective Hazards": "Live map of the thunderstorm hazards — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch outlines.",
+    "Non-Convective W/W": "Live map of the synoptic watches and warnings — winter, heat and cold, wind, fire, marine, tropical, coastal.",
+    "Advisories": "Live map of active NWS advisories — heat, fog, wind, air quality — split off the watch/warning chart so the broad areas don't bury the storm boxes.",
     "Mesoscale Discussions (SPC + WPC)": "SPC Mesoscale Discussions and WPC Mesoscale Precipitation Discussions, with a terminal summary.",
     # ---- 14-day GEFS severe ----
     "14-Day Severe: Any Severe": "Ensemble chance of any severe weather each day out to 14 days.",
@@ -502,8 +503,9 @@ PLAIN_ENGLISH = {
     "State Weather Map": "A detailed current-conditions weather map for your state.",
     "State NDFD Forecast": "The official National Weather Service forecast (highs, lows, rain chances) for your state.",
     "State Severe Outlook (SPC)": "The Day-1 severe-storm / fire-weather risk for your state.",
-    "State Warnings & Alerts (WWA)": "Active watches and warnings for your state, plus the SPC watch boxes.",
-    "State Advisories & Statements": "Active advisories plus Special / Marine Weather Statements for your state — the sub-severe tier, on its own map.",
+    "State Warnings & Alerts (WWA)": "Active convective hazards for your state — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch boxes.",
+    "State Non-Convective W/W": "Active synoptic watches and warnings for your state — winter, heat and cold, wind, fire, marine, tropical.",
+    "State Advisories": "Active advisories for your state — heat, fog, wind, air quality — on their own map.",
     # ---- Utilities ----
     "Airport Weather (METAR)": "Current airport weather observation in aviation (METAR) format.",
     "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
@@ -532,8 +534,9 @@ PRODUCT_SYNONYMS = {
     "SPC Convective Outlook (Day 1)": ["severe", "tornado", "thunderstorm", "risk", "storm chance"],
     "WPC Excessive Rain (Day 1)": ["flash flood", "flooding", "heavy rain"],
     "SPC Fire Wx Outlook (Day 1)": ["fire danger", "wildfire", "red flag"],
-    "Watches & Warnings": ["warnings", "alerts", "watch", "tornado warning", "flood warning", "wwa"],
-    "Advisories & Statements": ["advisory", "advisories", "special weather statement", "sps", "marine weather statement", "heat advisory", "dense fog", "wind advisory"],
+    "Convective Hazards": ["warnings", "alerts", "watch", "tornado warning", "severe thunderstorm", "flash flood", "wwa", "special weather statement", "sps", "strong thunderstorm", "convective"],
+    "Non-Convective W/W": ["winter storm warning", "heat warning", "freeze", "wind warning", "red flag", "gale", "hurricane warning", "non-convective", "synoptic"],
+    "Advisories": ["advisory", "advisories", "heat advisory", "dense fog", "wind advisory", "air quality"],
     "Mesoscale Discussions (SPC + WPC)": ["mesoscale discussion", "mcd", "mpd", "md", "spc discussion", "wpc discussion", "flash flood"],
     "Radar (Rain & Storms)": ["radar", "rain", "storms", "reflectivity", "precip", "nexrad",
                               "world", "global", "international", "europe", "japan"],
@@ -557,15 +560,18 @@ PRODUCT_SYNONYMS = {
     "State NDFD Forecast": ["forecast", "highs", "lows", "temperature", "rain chance", "tomorrow"],
     "State Weather Map": ["state", "local", "radar", "current conditions"],
     "State Severe Outlook (SPC)": ["severe", "tornado", "thunderstorm", "storm risk"],
-    "State Warnings & Alerts (WWA)": ["warnings", "alerts", "watch", "tornado warning"],
-    "State Advisories & Statements": ["advisory", "advisories", "special weather statement",
-                                      "sps", "heat advisory", "dense fog", "state"],
+    "State Warnings & Alerts (WWA)": ["warnings", "alerts", "watch", "tornado warning",
+                                      "special weather statement", "sps", "convective"],
+    "State Non-Convective W/W": ["winter storm warning", "heat warning", "freeze",
+                                 "wind warning", "red flag", "non-convective", "state"],
+    "State Advisories": ["advisory", "advisories", "heat advisory", "dense fog",
+                         "air quality", "state"],
 }
 
 # Curated starter set shown in the empty command palette (before typing).
 COMMON_PRODUCTS = [
     "Radar (Rain & Storms)",
-    "Watches & Warnings",
+    "Convective Hazards",
     "State Weather Map",
     "SPC Convective Outlook (Day 1)",
     "24-h Precip Accumulation",
@@ -3193,6 +3199,10 @@ class WeatherLauncherApp(QMainWindow):
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
             self.on_generate_state_spc(code)
 
+        def _run_state_wwanc():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_wwanc(code)
+
         def _run_state_wwaadv():
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
             self.on_generate_state_wwaadv(code)
@@ -3209,7 +3219,8 @@ class WeatherLauncherApp(QMainWindow):
             ("Daily Climate Report (Gauges)", "State Maps", "combo_climrep_state", "on_generate_climate_report"),
             ("State Severe Outlook (SPC)", "State Maps", "combo_states", _run_state_spc),
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
-            ("State Advisories & Statements", "State Maps", "combo_states", _run_state_wwaadv),
+            ("State Non-Convective W/W", "State Maps", "combo_states", _run_state_wwanc),
+            ("State Advisories", "State Maps", "combo_states", _run_state_wwaadv),
             # Regional Maps — satellite / radar / lightning
             ("Radar (Rain & Storms)", "Regional Maps", "radar_product", "on_run_radar"),
             ("Satellite Imagery", "Regional Maps", "sat_product", "on_run_sat"),
@@ -3925,22 +3936,28 @@ class WeatherLauncherApp(QMainWindow):
         spc_b = _menu_btn("SPC Outlook  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_spc)
         spc_b.setToolTip("Day-1 SPC convective/fire outlook — pick a state (GA, FL, AL, MS, LA)")
-        wwa_b = _menu_btn("WWA Alerts  ▾", self._SPECIALTY_STATE_ITEMS,
+        wwa_b = _menu_btn("Convective  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_wwa)
-        wwa_b.setToolTip("NWS Watches + Warnings (+ SPC watch boxes) — pick a state "
-                         "(GA, FL, AL, MS, LA, PA). Advisories live on the "
-                         "Advisories button next to it.")
+        wwa_b.setToolTip("Thunderstorm hazards — tornado / severe watches and "
+                         "warnings, flash flood, Special / Marine Weather "
+                         "Statements (+ SPC watch boxes). Pick a state "
+                         "(GA, FL, AL, MS, LA, PA).")
+        ncv_b = _menu_btn("Non-Convective  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_wwanc)
+        ncv_b.setToolTip("Synoptic watches + warnings — winter, heat and cold, "
+                         "wind, fire, marine, tropical, coastal. Pick a state.")
         adv_b = _menu_btn("Advisories  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_wwaadv)
-        adv_b.setToolTip("NWS advisories + Special / Marine Weather Statements — "
-                         "the sub-severe tier, split off the watch/warning map so "
-                         "neither buries the other. Pick a state.")
+        adv_b.setToolTip("NWS advisories — heat, fog, wind, air quality — split "
+                         "off the watch/warning map so the broad areas don't bury "
+                         "the storm boxes. Pick a state.")
         md_b = _menu_btn("Mesoscale Disc  ▾", self._SPECIALTY_STATE_ITEMS,
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
                         "pick a state (GA, FL, AL, MS, LA, PA)")
         c2.addWidget(spc_b)
         c2.addWidget(wwa_b)
+        c2.addWidget(ncv_b)
         c2.addWidget(adv_b)
         c2.addWidget(md_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
@@ -4027,9 +4044,20 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._error(f"No WWA map is configured for {code.upper()} yet.")
 
+    def on_generate_state_wwanc(self, code):
+        """The synoptic half of the state hazard split: winter, heat and cold,
+        wind, fire, marine, tropical watches + warnings. Same script,
+        --non-convective."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_wwa", "DYNAMIC_CONUS",
+                                   extra_args=["--non-convective"])
+        else:
+            self._error(f"No non-convective map is configured for {code.upper()} yet.")
+
     def on_generate_state_wwaadv(self, code):
-        """The advisory half of the state WWA split: advisories + the Special /
-        Marine Weather Statements. Same script, --advisories tier."""
+        """The advisory half of the state WWA split: advisories only (heat, fog,
+        wind, air quality). Same script, --advisories tier."""
         code = code.lower()
         if code in self._SPECIALTY_STATES:
             self.run_simple_script(f"{code}_wwa", "DYNAMIC_CONUS",
@@ -4217,8 +4245,9 @@ class WeatherLauncherApp(QMainWindow):
                 # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
                 # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
                 # WPC MPDs (weather_maps.py md). Both CONUS + --sector zooms.
-                groups["Hazards (WWA)"] = ["Watches & Warnings",
-                                           "Advisories & Statements",
+                groups["Hazards (WWA)"] = ["Convective Hazards",
+                                           "Non-Convective W/W",
+                                           "Advisories",
                                            "Mesoscale Discussions (SPC + WPC)"]
                 groups["Severe 14-Day"] = list(SEV14_ITEMS)
             if region == "MIDEAST":   # region-only products
@@ -5960,8 +5989,9 @@ class WeatherLauncherApp(QMainWindow):
         "CPC 6-10 Day Precip Outlook": "cpc610p",
         "CPC 8-14 Day Temp Outlook": "cpc814t",
         "CPC 8-14 Day Precip Outlook": "cpc814p",
-        "Watches & Warnings": "wwa",
-        "Advisories & Statements": "wwaadv",
+        "Convective Hazards": "wwa",
+        "Non-Convective W/W": "wwanc",
+        "Advisories": "wwaadv",
         "Mesoscale Discussions (SPC + WPC)": "md",
     }
 
@@ -6062,7 +6092,7 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(self, "conus_hatch", None) is not None
                 and not self.conus_hatch.isChecked()):
             cmd += ["--no-hatch"]
-        if (subcommand in ("wwa", "wwaadv", "md")
+        if (subcommand in ("wwa", "wwanc", "wwaadv", "md")
                 and getattr(self, "conus_wwa_radar", None) is not None
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
@@ -7980,14 +8010,17 @@ class WeatherLauncherApp(QMainWindow):
         code = dlg.picked_key.split()[-1].strip("()").lower()
         menu = QMenu(self)
         a_spc = menu.addAction(f"SPC Outlook — {code.upper()}")
-        a_wwa = menu.addAction(f"Watches & Warnings — {code.upper()}")
-        a_adv = menu.addAction(f"Advisories & Statements — {code.upper()}")
+        a_wwa = menu.addAction(f"Convective — {code.upper()}")
+        a_ncv = menu.addAction(f"Non-Convective — {code.upper()}")
+        a_adv = menu.addAction(f"Advisories — {code.upper()}")
         a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
         chosen = menu.exec(QCursor.pos())
         if chosen is a_spc:
             self.on_generate_state_spc(code)
         elif chosen is a_wwa:
             self.on_generate_state_wwa(code)
+        elif chosen is a_ncv:
+            self.on_generate_state_wwanc(code)
         elif chosen is a_adv:
             self.on_generate_state_wwaadv(code)
         elif chosen is a_md:

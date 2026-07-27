@@ -97,10 +97,11 @@ except Exception as _we:                                   # pragma: no cover
     _HAVE_WWA = False
 
 # Which hazard tiers the radar overlay carries. Radar is a nowcast view, so it
-# ships the actionable WATCH/WARNING tier only: the advisory tier (heat, fog,
-# wind, air quality + the Special/Marine Weather Statements) is broad and
-# numerous enough to bury the storm boxes, and has its own chart
-# (weather_maps.py wwaadv). --wwa-advisories adds it back here. None = all tiers.
+# ships the actionable WATCH/WARNING tier -- which includes the Special/Marine
+# Weather Statements, the sub-severe rung below a Severe Tstorm Warning. The
+# ADVISORY tier (heat, fog, wind, air quality) is broad and numerous enough to
+# bury the storm boxes and has its own chart (weather_maps.py wwaadv);
+# --wwa-advisories adds it back here. None = all tiers.
 WWA_TIERS = wwa_overlay.WATCH_WARN_TIERS if _HAVE_WWA else None
 
 # Dark map bed the radar echoes glow over (masked cells show this, not white).
@@ -1245,8 +1246,8 @@ def main(argv=None):
                          help="Disable the NWS warning overlay")
     p.add_argument('--wwa-advisories', action='store_true',
                    help="Also overlay the ADVISORY tier (heat/fog/wind/air "
-                        "quality + Special Weather Statements). Off by default: "
-                        "the overlay carries watches + warnings only so the "
+                        "quality). Off by default: the overlay carries watches, "
+                        "warnings and Special Weather Statements only, so the "
                         "broad advisory areas can't bury the storm boxes.")
     win_grp = p.add_mutually_exclusive_group()
     win_grp.add_argument('--winterize', dest='winterize', action='store_const',

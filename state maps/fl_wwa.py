@@ -8,8 +8,9 @@ the active NWS alert polygons on top. Keeps the reactive header banner (flips to
 "TORNADO WARNING" red mode, etc.) that used to live on the main map.
 
 Run:
-    .venv-1/bin/python fl_wwa.py                # watches + warnings
-    .venv-1/bin/python fl_wwa.py --advisories   # advisories + statements
+    .venv-1/bin/python fl_wwa.py                    # convective hazards
+    .venv-1/bin/python fl_wwa.py --non-convective   # synoptic watches + warnings
+    .venv-1/bin/python fl_wwa.py --advisories       # advisories only
 """
 import os
 import sys
@@ -139,24 +140,62 @@ def _is_statement(event):
 
 
 # --- Product TIERS -------------------------------------------------------------
-# Watches + warnings are the actionable hazards; advisories -- plus the SPS/MWS
-# statements and the non-triad alerts (Air Quality) -- are the broad, low-urgency
-# tier. The two ride SEPARATE maps (bare run vs. --advisories), because together
-# the sprawling advisory areas bury the tight storm boxes. Mirrors
+# Watches + warnings are the actionable hazards; advisories (plus the non-triad
+# alerts like Air Quality) are the broad, low-urgency tier. The two ride SEPARATE
+# maps (bare run vs. --advisories), because together the sprawling advisory areas
+# bury the tight storm boxes. The SPS/MWS statements group with the WATCHES AND
+# WARNINGS: a strong-storm SPS is the sub-severe rung right below a Severe
+# Thunderstorm Warning, so it belongs beside the warning boxes. Mirrors
 # wwa_overlay.alert_tier, the shared source of truth the CONUS/radar charts use.
-TIER_WARNING, TIER_WATCH, TIER_ADVISORY = "warning", "watch", "advisory"
-WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH)
+TIER_WARNING, TIER_WATCH, TIER_ADVISORY, TIER_STATEMENT = (
+    "warning", "watch", "advisory", "statement")
+WATCH_WARN_TIERS = (TIER_WARNING, TIER_WATCH, TIER_STATEMENT)
 ADVISORY_TIERS = (TIER_ADVISORY,)
 
 
 def _alert_tier(event):
-    """'warning' | 'watch' | 'advisory' for an NWS event name."""
+    """'warning' | 'watch' | 'statement' | 'advisory' for an NWS event name."""
     e = event or ""
+    if _is_statement(e):
+        return TIER_STATEMENT
     if e.endswith("Warning"):
         return TIER_WARNING
     if e.endswith("Watch"):
         return TIER_WATCH
     return TIER_ADVISORY
+
+
+# --- CONVECTIVE vs NON-CONVECTIVE ----------------------------------------------
+# The second split axis: thunderstorm-driven, short-fused, storm-based products
+# (what you watch radar for) vs. the broad synoptic hazards (winter, heat/cold,
+# wind, fog, fire, marine, tropical, coastal). Flash flooding rides with
+# convection -- same storm, same timescale; areal/river/coastal flooding is
+# hydrology and stays non-convective. There is no convective ADVISORY: NWS has
+# no "Severe Thunderstorm Advisory" -- the sub-severe convective rung is the SPS
+# (a Statement), so the advisory tier is non-convective by construction.
+# Mirrors wwa_overlay.is_convective.
+CONVECTIVE_EVENTS = {
+    "Tornado Warning", "Tornado Watch",
+    "Severe Thunderstorm Warning", "Severe Thunderstorm Watch",
+    "Special Marine Warning",          # thunderstorm over water
+    "Snow Squall Warning",             # convective snow band, short-fused polygon
+    "Flash Flood Warning", "Flash Flood Watch",
+    "Dust Storm Warning",              # haboob = convective outflow
+}
+
+
+def _is_convective(alert):
+    """True if this alert is a thunderstorm-driven hazard.
+
+    Statements need more than the name: NWS files BOTH the strong-thunderstorm
+    SPS and the non-convective one (dense fog, gusty winds) under the same
+    "Special Weather Statement" event. The convective one is issued as its own
+    storm-based POLYGON, the other by UGC zone -- and get_nws_alerts resolves
+    zone products through the UGC lookup, flagging them 'zone'."""
+    event = alert.get("event", "") or ""
+    if _is_statement(event):
+        return not alert.get("zone")
+    return event in CONVECTIVE_EVENTS
 
 
 def _tier_hatch(event):
@@ -222,15 +261,25 @@ def _clip_polygon_to_fl(poly_coords, fl_poly):
         return [poly_coords]
 
 
-def generate_fl_wwa_map(tier='warn'):
-    """Render the Florida hazard map for ONE tier:
-        tier='warn'     -> Watches + Warnings, plus the SPC watch boxes.
-        tier='advisory' -> Advisories + the Special/Marine Weather Statements.
-    Same base map, radar stack and clipping either way -- only the alert set,
+def generate_fl_wwa_map(kind='conv'):
+    """Render ONE slice of the Florida hazard picture:
+        kind='conv'     -> the thunderstorm hazards: tornado / severe tstorm
+                           watches + warnings, flash flood, snow squall, special
+                           marine, dust storm, and the storm-based Special /
+                           Marine Weather Statements, plus the SPC watch boxes.
+                           Every tier -- no convective ADVISORY product exists.
+        kind='nonconv'  -> synoptic watches + warnings: winter, heat and cold,
+                           wind, fire, marine, tropical, coastal.
+        kind='advisory' -> the advisory tier (all non-convective).
+    Same base map, radar stack and clipping in every case -- only the alert set,
     the banner/badge and the output name change."""
-    advisory = (tier == 'advisory')
+    advisory = (kind == 'advisory')
+    conv = (kind == 'conv')
     print("\n" + "=" * 40)
-    print(f" ⚠  FLORIDA {'ADVISORIES / STATEMENTS' if advisory else 'WATCHES / WARNINGS'} MAP ")
+    kind_label = {'conv': 'CONVECTIVE HAZARDS',
+                  'nonconv': 'NON-CONVECTIVE WATCHES / WARNINGS',
+                  'advisory': 'ADVISORIES'}[kind]
+    print(f" ⚠  FLORIDA {kind_label} MAP ")
     print("=" * 40)
 
     now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
@@ -251,22 +300,27 @@ def generate_fl_wwa_map(tier='warn'):
                                         a.get('headline', ''))
     # Split the tiers: this map carries ONE of them (the shared 2-min alert
     # cache above holds every active alert, so both maps ride the same fetch).
-    tiers = ADVISORY_TIERS if advisory else WATCH_WARN_TIERS
-    alerts = [a for a in alerts if _alert_tier(a.get('event', '')) in tiers]
-    print(f"  {len(alerts)} active "
-          f"{'advisory/statement' if advisory else 'watch/warning'} polygon(s).")
+    # Convective chart takes every tier (no convective advisory exists); the
+    # other two are the non-convective half, split warn/watch vs. advisory.
+    tiers = None if conv else (ADVISORY_TIERS if advisory else WATCH_WARN_TIERS)
+    alerts = [a for a in alerts
+              if (tiers is None or _alert_tier(a.get('event', '')) in tiers)
+              and _is_convective(a) is conv]
+    print(f"  {len(alerts)} active {kind_label.lower()} polygon(s).")
 
     # --- Reactive banner (same logic the main map used to carry) ---
     head_title, head_bg, head_text = determine_headline(alerts, None)
     if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> tier title
-        head_title = ("Florida · Advisories & Statements" if advisory
-                      else "Florida · Watches & Warnings")
+        head_title = {
+            'conv': "Florida · Convective Watches, Warnings & Statements",
+            'nonconv': "Florida · Non-Convective Watches & Warnings",
+            'advisory': "Florida · Advisories"}[kind]
 
     print("• Building FrostByte FL base map...", flush=True)
     fig, ax, clip_patch = build_fl_base_map(
         head_title, f"NWS Active Alerts · Generated: {now}",
         header_bg=head_bg, header_text=head_text,
-        right_badge=("ADV" if advisory else "WWA"),
+        right_badge={'conv': "WWA", 'nonconv': "SYN", 'advisory': "ADV"}[kind],
         # Interstate shields ride at 5.5 -- ABOVE the alert fills/hatches (5.0-5.25)
         # so the highway reference reads through a hazard, but still UNDER the
         # non-state gray veil (6.5) so out-of-state shields stay dimmed.
@@ -336,9 +390,9 @@ def generate_fl_wwa_map(tier='warn'):
     #     already arrive via the NWS alerts feed above; this adds the
     #     SPC-issued watch OUTLINE, FL-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
-    # SPC watches ARE watches -- they ride the watch/warning map only.
+    # SPC watches are convective by definition -- convective map only.
     spc_watches = []
-    if not advisory:
+    if conv:
         print("• Fetching SPC watches...", flush=True)
         spc_watches = fetch_spc_watches()
 
@@ -390,8 +444,9 @@ def generate_fl_wwa_map(tier='warn'):
         outline_legend(leg, accent='red')
         ax.add_artist(leg)
     else:
-        ax.text(0.5, 0.5, ("No Active Advisories\nor Statements" if advisory
-                           else "No Active Watches\nor Warnings"),
+        ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
+                           'nonconv': "No Active Non-Convective\nWatches or Warnings",
+                           'advisory': "No Active\nAdvisories"}[kind],
                 transform=ax.transAxes, ha='center', va='center', fontsize=20,
                 fontweight='bold', color='white', zorder=100,
                 bbox=dict(boxstyle="round,pad=0.6", facecolor='#006400',
@@ -399,17 +454,22 @@ def generate_fl_wwa_map(tier='warn'):
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
     print("• Saving...", flush=True)
-    save_frostbyte_figure(fig, "fl_wwaadv_alerts" if advisory
-                          else "fl_wwa_alerts")
-    print(f"✅ {'Advisory' if advisory else 'Watch/Warning'} map complete.\n")
+    save_frostbyte_figure(fig, {'conv': "fl_wwa_alerts",
+                                'nonconv': "fl_wwanc_alerts",
+                                'advisory': "fl_wwaadv_alerts"}[kind])
+    print(f"✅ {kind_label.title()} map complete.\n")
 
 
 if __name__ == "__main__":
-    # Bare run = watches + warnings; --advisories renders the separate
-    # advisory/statement map (see generate_fl_wwa_map).
-    _tier = 'advisory' if '--advisories' in sys.argv[1:] else 'warn'
+    # Bare run = the convective map; --non-convective and --advisories render
+    # the other two slices (see generate_fl_wwa_map).
+    _args = sys.argv[1:]
+    _kind = ('advisory' if '--advisories' in _args
+             else 'nonconv' if ('--non-convective' in _args
+                                or '--nonconvective' in _args)
+             else 'conv')
     try:
-        generate_fl_wwa_map(_tier)
+        generate_fl_wwa_map(_kind)
     except KeyboardInterrupt:
         logging.info("WWA map cancelled by user.")
     except Exception as e:

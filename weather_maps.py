@@ -12652,17 +12652,26 @@ def run_sbshear():
     generate_cape_shear_map('sbshear', title='RAP Analysis: SBCAPE & Sfc-6 km Bulk Shear',
                             file_tag='sbshear')
 
-def generate_wwa_map(radar=False, tier='warn'):
+def generate_wwa_map(radar=False, kind='conv'):
     """Render the CONUS (or --sector) hazard chart on the FrostByte base map:
     live NWS WWA polygons (storm-based + zone-resolved), drawn by the shared
     wwa_overlay module. Current-issuance only.
 
-    The triad rides TWO charts, because a combined one is unreadable -- a
-    typical afternoon posts ~150 advisories against ~70 watches/warnings and the
-    broad advisory areas bury the storm boxes:
-      tier='warn' (`wwa`)     -> Watches + Warnings, plus the SPC watch boxes.
-      tier='advisory' (`wwaadv`) -> Advisories + the Special/Marine Weather
-                                 Statements (the sub-severe tier).
+    The hazards ride THREE charts, because one combined map is unreadable (a
+    typical afternoon posts ~180 non-convective hazards against ~35 convective
+    ones, and the broad synoptic areas bury the storm boxes). Split first on
+    CONVECTIVE vs not, then -- on the non-convective side only -- on tier:
+      kind='conv' (`wwa`)      -> the thunderstorm hazards: tornado / severe
+                                  tstorm warnings + watches, flash flood, snow
+                                  squall, special marine, dust storm, and the
+                                  storm-based Special/Marine Weather Statements
+                                  (the sub-severe rung below a Severe Tstorm
+                                  Warning), plus the SPC watch boxes. All tiers
+                                  -- there is no convective ADVISORY product.
+      kind='nonconv' (`wwanc`) -> synoptic watches + warnings: winter, heat and
+                                  cold, wind, fire, marine, tropical, coastal.
+      kind='advisory' (`wwaadv`) -> the advisory tier (all non-convective:
+                                  heat, fog, wind, air quality, areal flood).
     Mesoscale discussions (SPC MCDs / WPC MPDs) live on the dedicated `md`
     chart. `radar=True` underlays live MRMS base reflectivity beneath the
     hazards. Honors --sector via the module EXTENT and saves through save_map_buf
@@ -12710,10 +12719,15 @@ def generate_wwa_map(radar=False, tier='warn'):
     # --- NWS Watches / Warnings / Advisories (storm-based polygons + winter
     #     zone-based areas), drawn WITHOUT their own legend so it can be merged
     #     with the SPC entries into one combined legend below. ---
-    advisory = (tier == 'advisory')
-    tiers = _wwa.ADVISORY_TIERS if advisory else _wwa.WATCH_WARN_TIERS
+    advisory = (kind == 'advisory')
+    conv = (kind == 'conv')
+    # Convective chart takes every tier (no convective advisory exists); the
+    # other two are the non-convective half, split warn/watch vs. advisory.
+    tiers = None if conv else (_wwa.ADVISORY_TIERS if advisory
+                               else _wwa.WATCH_WARN_TIERS)
     try:
-        alerts, valid = _wwa.fetch_alerts(extent, winter=True, tiers=tiers)
+        alerts, valid = _wwa.fetch_alerts(extent, winter=True, tiers=tiers,
+                                          convective=conv)
     except Exception as e:
         logging.warning(f"WWA alert fetch failed: {e}")
         alerts, valid = [], None
@@ -12721,15 +12735,16 @@ def generate_wwa_map(radar=False, tier='warn'):
         _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
     except Exception as e:
         logging.warning(f"WWA alert draw failed: {e}")
-    # The advisory tier is the long tail (fog + heat + wind + air quality + the
-    # statements), so give its legend more room than the warn chart needs.
-    a_handles, a_extra = _wwa.alert_legend_handles(alerts, limit=14 if advisory else 8)
+    # The non-convective charts are the long tail (fog + heat + wind + air
+    # quality + the winter suite), so give them more legend room than the
+    # convective chart needs.
+    a_handles, a_extra = _wwa.alert_legend_handles(alerts, limit=8 if conv else 14)
 
     # --- SPC watches (the mesoscale discussions live on the dedicated `md`
     #     chart, not here, so this hazard map stays uncluttered). They're
-    #     watches -- they belong on the watch/warning chart only. ---
+    #     watches -- they belong on the convective chart only. ---
     spc = {'watches': 0, 'handles': []}
-    if not advisory:
+    if conv:
         try:
             spc = _wwa.draw_spc_watches(ax, extent)
         except Exception as e:
@@ -12746,8 +12761,9 @@ def generate_wwa_map(radar=False, tier='warn'):
     else:
         handles = [mpatches.Patch(
             facecolor=mcolors.to_rgba('#006400', 0.4), edgecolor='#00B000',
-            linewidth=1.6, label='No active advisories / statements' if advisory
-            else 'No active warnings / watches')]
+            linewidth=1.6, label={'conv': 'No active convective hazards',
+                                  'nonconv': 'No active non-convective warnings / watches',
+                                  'advisory': 'No active advisories'}[kind])]
         title = "Active Hazards"
     leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
                     edgecolor='black', labelcolor='white', fontsize=9,
@@ -12765,7 +12781,7 @@ def generate_wwa_map(radar=False, tier='warn'):
     if valid: stamps.append(f"NWS alerts {valid}")
     if radar_valid is not None:
         stamps.append(f"MRMS {radar_valid:%H:%MZ}")
-    if not advisory:
+    if conv:
         stamps.append("SPC watches via IEM")
     ax.text(0.008, 0.012, "   ·   ".join(stamps), transform=ax.transAxes,
             fontsize=8.5, color='white', fontweight='bold', va='bottom', ha='left',
@@ -12776,8 +12792,10 @@ def generate_wwa_map(radar=False, tier='warn'):
 
     # NOTE: draw_glass_map_header applies sector_title() itself -- pass raw
     # ('CONUS' -> the sector label on a --sector render).
-    draw_glass_map_header(fig, "CONUS Advisories & Special Weather Statements"
-                          if advisory else "CONUS Watches & Warnings",
+    draw_glass_map_header(fig, {
+                              'conv': "CONUS Convective Watches, Warnings & Statements",
+                              'nonconv': "CONUS Non-Convective Watches & Warnings",
+                              'advisory': "CONUS Advisories"}[kind],
                           run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
@@ -12785,8 +12803,9 @@ def generate_wwa_map(radar=False, tier='warn'):
     plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
+    tag = {'conv': 'wwa', 'nonconv': 'wwanc', 'advisory': 'wwaadv'}[kind]
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
-        f"{'wwaadv' if advisory else 'wwa'}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+        f"{tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
     # Collapse the vertical dead bands the shared 18x11 figure leaves around the
     # wide CONUS box (no colorbar on this product), same as the outlook charts.
     global POST_SAVE_HOOK
@@ -12796,15 +12815,20 @@ def generate_wwa_map(radar=False, tier='warn'):
         save_map_buf(buf, out_path)
     finally:
         POST_SAVE_HOOK = _prev_hook
-    logging.info(f"{'Advisory' if advisory else 'Watch/Warning'} chart: "
-                 f"{len(alerts)} NWS alert(s), {spc['watches']} SPC watch(es).")
+    label = {'conv': 'Convective', 'nonconv': 'Non-convective',
+             'advisory': 'Advisory'}[kind]
+    logging.info(f"{label} chart: {len(alerts)} NWS alert(s), "
+                 f"{spc['watches']} SPC watch(es).")
     return out_path
 
 
-def run_wwa(): generate_wwa_map(radar=_HAZARD_RADAR, tier='warn')
+def run_wwa(): generate_wwa_map(radar=_HAZARD_RADAR, kind='conv')
 
 
-def run_wwaadv(): generate_wwa_map(radar=_HAZARD_RADAR, tier='advisory')
+def run_wwanc(): generate_wwa_map(radar=_HAZARD_RADAR, kind='nonconv')
+
+
+def run_wwaadv(): generate_wwa_map(radar=_HAZARD_RADAR, kind='advisory')
 
 
 def _draw_md_list_panel(ax, items, *, limit=8):
@@ -13070,8 +13094,8 @@ def _finish_animation(frames_dir, frames, fps):
 # same current chart under misleading past-hour labels.
 _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'torn1', 'torn2', 'hail1', 'hail2', 'wind1', 'wind2',
-                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa', 'wwaadv',
-                 'md'}
+                 'prob3', 'cpc610t', 'cpc610p', 'cpc814t', 'cpc814p', 'wwa',
+                 'wwanc', 'wwaadv', 'md'}
 
 
 def main():
@@ -13190,11 +13214,15 @@ def main():
     subparsers.add_parser('cpc814t', parents=[outlook_parent], help='CPC 8-14 Day Temperature Outlook')
     subparsers.add_parser('cpc814p', parents=[outlook_parent], help='CPC 8-14 Day Precipitation Outlook')
     _wwa_p = subparsers.add_parser('wwa', parents=[sector_parent],
-                                   help='Watches + Warnings + SPC watches (CONUS + --sector)')
+                                   help='CONVECTIVE hazards: tornado/severe watches + warnings, flash flood, Special Wx Statements, SPC watches (CONUS + --sector)')
     _wwa_p.add_argument('--radar', action='store_true',
                         help='underlay live MRMS base reflectivity beneath the hazards')
+    _wwanc_p = subparsers.add_parser('wwanc', parents=[sector_parent],
+                                     help='NON-CONVECTIVE watches + warnings: winter, heat/cold, wind, fire, marine, tropical (CONUS + --sector)')
+    _wwanc_p.add_argument('--radar', action='store_true',
+                          help='underlay live MRMS base reflectivity beneath the hazards')
     _wwaadv_p = subparsers.add_parser('wwaadv', parents=[sector_parent],
-                                      help='Advisories + Special/Marine Weather Statements (CONUS + --sector)')
+                                      help='Advisories only -- heat/fog/wind/air quality (all non-convective) (CONUS + --sector)')
     _wwaadv_p.add_argument('--radar', action='store_true',
                            help='underlay live MRMS base reflectivity beneath the advisories')
     _md_p = subparsers.add_parser('md', parents=[sector_parent],
@@ -13319,7 +13347,7 @@ def main():
         'prob3': run_prob3,
         'cpc610t': run_cpc610t, 'cpc610p': run_cpc610p,
         'cpc814t': run_cpc814t, 'cpc814p': run_cpc814p,
-        'wwa': run_wwa, 'wwaadv': run_wwaadv,
+        'wwa': run_wwa, 'wwanc': run_wwanc, 'wwaadv': run_wwaadv,
         'md': run_md,
     }
 

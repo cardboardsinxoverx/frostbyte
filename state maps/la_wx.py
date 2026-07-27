@@ -1922,6 +1922,12 @@ def get_nws_alerts(state, nws_zone_lookup):
                     "headline": headline, "event": event, "severity": severity,
                     "polygons": polygons, "color": color,
                     "affected_areas": props.get("areaDesc", "Unknown Area").replace(';', ','),
+                    # True when the product shipped NO polygon and was resolved
+                    # through the UGC zone lookup above. The WWA maps need this
+                    # to tell a storm-based (convective) Special Weather
+                    # Statement from the zone-issued fog/wind kind -- NWS files
+                    # both under the same event name.
+                    "zone": api_geometry is None,
                     "storm_track": storm_track 
                 })
             
