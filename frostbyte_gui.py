@@ -4021,9 +4021,97 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     # State Maps tab
     # ----------------------------------------------------------------------
+    def _build_state_picker_panel(self, lay):
+        """Clickable state map (gui_web/state_picker.html) atop the State Maps
+        tab. Bright states are the ported full-suite six; clicking one aims
+        the States + NDFD combos (and the nationwide climate-report state).
+        Any other state is dimmed but still clickable — it aims only the
+        Daily Climate Report card. Amber dots are the City 7-Day poster
+        sites. Skipped cleanly when WebEngine is missing."""
+        path = os.path.join(GUI_WEB_DIR, "state_picker.html")
+        if not (HAVE_WEBENGINE and QWebChannel is not None
+                and os.path.exists(path)):
+            return
+        card = QFrame(); card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(10, 8, 10, 8)
+        head = QHBoxLayout()
+        head.addWidget(_section_header(
+            "State Picker",
+            "Click a bright state to aim the map cards at it, a dim one for "
+            "its climate report, or an amber dot for a city 7-day poster."), 1)
+        tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
+                   kind="outline")
+        head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(head)
+
+        view = QWebEngineView()
+        view.setFixedHeight(330)
+        view.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        self._state_bridge = RegionPickerBridge(self)
+        self._state_bridge.acted.connect(self._on_state_action)
+        self._state_channel = QWebChannel(view.page())
+        self._state_channel.registerObject("frostbyte", self._state_bridge)
+        view.page().setWebChannel(self._state_channel)
+        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        v.addWidget(view)
+
+        def _toggle():
+            show = not view.isVisible()
+            view.setVisible(show)
+            tog.setText("Hide map" if show else "Show map")
+
+        lay.addWidget(card)
+
+    def _on_state_action(self, payload):
+        """State-picker click: {"kind":"state","code":..} | {"kind":"city",..}.
+        Which cards a state aims is decided HERE from _SPECIALTY_STATES, not
+        from the page's active flag."""
+        try:
+            d = json.loads(payload)
+        except Exception:
+            return
+        cards = getattr(self, "_state_cards", {})
+        kind = d.get("kind")
+        if kind == "state":
+            code = str(d.get("code", ""))[:2].upper()
+            if not code.isalpha():
+                return
+            ends = Qt.MatchFlag.MatchEndsWith
+            # Climate report is nationwide — aim it for every state.
+            i = self.combo_climrep_state.findText(f"({code})", ends)
+            if i >= 0:
+                self.combo_climrep_state.setCurrentIndex(i)
+            if code.lower() in self._SPECIALTY_STATES:
+                for combo in (self.combo_states, self.combo_ndfd):
+                    j = combo.findText(f"({code})", ends)
+                    if j >= 0:
+                        combo.setCurrentIndex(j)
+                for name in ("states", "ndfd", "specialty", "climrep"):
+                    if name in cards:
+                        self._flash_row(cards[name])
+                self.combo_states.setFocus(Qt.FocusReason.OtherFocusReason)
+            elif i >= 0:
+                if "climrep" in cards:
+                    self._flash_row(cards["climrep"])
+                self.combo_climrep_state.setFocus(
+                    Qt.FocusReason.OtherFocusReason)
+        elif kind == "city":
+            city = d.get("city", "")
+            j = self.combo_city7day.findText(city)
+            if j >= 0:
+                self.combo_city7day.setCurrentIndex(j)
+                if "city7" in cards:
+                    self._flash_row(cards["city7"])
+                self.combo_city7day.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def setup_state_maps_tab(self):
         page = self._tab_pages["State Maps"]
         lay = page.layout()
+        self._build_state_picker_panel(lay)
+        # Cards the state picker aims/flashes, by name (filled below).
+        self._state_cards = {}
         grid_w = QWidget()
         g = QGridLayout(grid_w)
         lay.addWidget(grid_w)
@@ -4049,6 +4137,7 @@ class WeatherLauncherApp(QMainWindow):
         st_row.addWidget(_btn("Generate Map", self.on_generate_state_map))
         c0.addLayout(st_row)
         g.addWidget(col0, 0, 0)
+        self._state_cards["states"] = col0
 
         col1 = QFrame(); col1.setObjectName("Card")
         c1 = QVBoxLayout(col1)
@@ -4065,6 +4154,7 @@ class WeatherLauncherApp(QMainWindow):
         nd_row.addWidget(_btn("Generate NDFD Map", self.on_generate_ndfd_map))
         c1.addLayout(nd_row)
         g.addWidget(col1, 0, 1)
+        self._state_cards["ndfd"] = col1
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
         # WWAs). Each is a drop-down menu-button: pick one of the split-suite
@@ -4106,6 +4196,7 @@ class WeatherLauncherApp(QMainWindow):
         sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
         c2.addWidget(sp_map_b)
         g.addWidget(col2, 0, 2)
+        self._state_cards["specialty"] = col2
 
         # City 7-day broadcast posters (NWS point forecast + hourly charts).
         col3 = QFrame(); col3.setObjectName("Card")
@@ -4120,6 +4211,7 @@ class WeatherLauncherApp(QMainWindow):
         c3.addWidget(self.combo_city7day)
         c3.addWidget(_btn("Generate Poster", self.on_generate_city7day))
         g.addWidget(col3, 0, 3)
+        self._state_cards["city7"] = col3
 
         # Daily climate report (gauge-style NWS CLI posters) — every state has
         # CLI sites, so this card is nationwide: pick a state, then either the
@@ -4146,6 +4238,7 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_climrep_stations()
         c4.addWidget(_btn("Generate Report", self.on_generate_climate_report))
         g.addWidget(col4, 0, 4)
+        self._state_cards["climrep"] = col4
 
         g.setColumnStretch(5, 1)
 
