@@ -341,21 +341,29 @@ def get_taf(icao):
     except (KeyError, IndexError, ValueError) as e:
         raise Exception(f"Error parsing TAF data for {icao} from AWC: {e}")
 
+# Change groups that begin a new block: FM<DDHHMM>, BECMG, TEMPO, and
+# PROB30/PROB40 -- the last of which can itself head a "PROB30 TEMPO" group.
+_TAF_GROUP = r'PROB\d\d(?:\s+TEMPO)?|TEMPO|BECMG|FM\d{6}'
+# The lookbehind sits ahead of the space so "PROB30 TEMPO" stays one group, and
+# splitting on a space keeps station ids that merely contain "FM" (KFMY, KFMH)
+# from being torn in half.
+_TAF_SPLIT = re.compile(r'(?<!PROB\d\d) (?=' + _TAF_GROUP + r')')
+_TAF_HEAD = re.compile(_TAF_GROUP)
+
 def run_taf(args):
     airport_code = args.airport_code.upper()
     try:
-        raw_taf = get_taf(airport_code)
-        taf_sections = re.split(r'(BECMG|FM)', raw_taf)
-        
+        raw_taf = " ".join(get_taf(airport_code).split())
+
         print(f"--- TAF for {airport_code} ---")
-        current_section_name = "Initial"
-        for i, section in enumerate(taf_sections):
-            if section.strip():
-                if section.startswith(('BECMG', 'FM')):
-                    current_section_name = section.strip()
-                else:
-                    print(f"\n--- {current_section_name} ---")
-                    print(f"{section.strip()}")
+        for group in _TAF_SPLIT.split(raw_taf):
+            if not group.strip():
+                continue
+            head = _TAF_HEAD.match(group)
+            print(f"\n--- {head.group(0) if head else 'Initial'} ---")
+            body = group[head.end():].strip() if head else group.strip()
+            if body:
+                print(body)
     except Exception as e:
         print(f"Sorry, there was an error fetching the TAF for {airport_code}: {e}")
 
