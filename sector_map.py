@@ -897,6 +897,8 @@ class _BaseMapDialog(QDialog):
         bottom = QHBoxLayout()
         self.generate_chk = QCheckBox("Generate immediately on pick")
         self._preview_installed = False
+        # Background workers poll this so they stop once the dialog is gone.
+        self._alive = True
         self.generate_chk.setChecked(True)
         bottom.addWidget(self.generate_chk)
         bottom.addStretch(1)
@@ -1044,8 +1046,9 @@ class _BaseMapDialog(QDialog):
 
     def closeEvent(self, ev):
         # Invalidate any in-flight fetch: a result landing after this is for a
-        # dialog the user has already dismissed.
+        # dialog the user has already dismissed, and stop the pre-warm walk.
         self._preview_token = getattr(self, "_preview_token", 0) + 1
+        self._alive = False
         super().closeEvent(ev)
 
     def _on_preview_ready(self, img, caption, token):
@@ -1471,6 +1474,36 @@ class RadarMapDialog(_BaseMapDialog):
 
         self._install_preview("CURRENT ECHOES")
         self._start_radar_preview()
+        self._prewarm_oconus_grids(parents)
+
+    def _prewarm_oconus_grids(self, parents):
+        """Fetch the OCONUS mosaics in the background at dialog open.
+
+        Without this the FIRST hover on an Alaska/Hawaii/PR/Guam box costs ~7 s
+        (a RainViewer fetch plus a cold cartopy basemap) before anything shows.
+        They're only a handful of tiles each, they're bounded by the same
+        _MAX_EXTRA_GRIDS cap, and _grid_for dedupes -- so by the time the cursor
+        reaches one it's usually already cached. Serial on one daemon thread so
+        it never competes with the CONUS preview the user is waiting on.
+
+        PARENT extents only. The ak_* sub-sectors all sit inside the alaska
+        mosaic, so warming that one covers every one of them -- feeding the full
+        inset list here instead burns the cap on Alaska's children and leaves
+        Hawaii, PR and Guam cold."""
+        boxes = [list(b) for _k, _l, b in parents]
+        if not boxes:
+            return
+
+        def _work():
+            for box in boxes[:self._MAX_EXTRA_GRIDS]:
+                if not self._alive:
+                    return
+                try:
+                    self._grid_for(box)
+                except Exception:
+                    pass                # best-effort warmth, never fatal
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _start_radar_preview(self):
         """One low-zoom RainViewer mosaic over CONUS, so the region is picked
@@ -1485,6 +1518,7 @@ class RadarMapDialog(_BaseMapDialog):
         extent = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
         self._rv_cache = None
         self._rv_extra = []
+        self._rv_lock = threading.Lock()
 
         def ts_of(frame):
             import datetime as _dt
@@ -1591,13 +1625,31 @@ class RadarMapDialog(_BaseMapDialog):
         import numpy as _np
         pad = 0.5
         W, E, S, N = extent
-        for (lo, la, rgba, ts) in getattr(self, "_rv_extra", []):
-            if (lo.min() <= W + pad and lo.max() >= E - pad
-                    and la.min() <= S + pad and la.max() >= N - pad):
-                return (lo, la, rgba, ts)
-        extra = getattr(self, "_rv_extra", [])
-        if len(extra) >= self._MAX_EXTRA_GRIDS:
+        lock = getattr(self, "_rv_lock", None)
+
+        def _hit():
+            for (lo, la, rgba, ts) in list(getattr(self, "_rv_extra", [])):
+                if (lo.min() <= W + pad and lo.max() >= E - pad
+                        and la.min() <= S + pad and la.max() >= N - pad):
+                    return (lo, la, rgba, ts)
             return None
+
+        # The pre-warm thread and a hover worker can both land here, so the
+        # check-then-append is guarded: without it two threads racing on the
+        # same domain both fetch, and the cap is enforced against a stale count.
+        if lock is not None:
+            with lock:
+                got = _hit()
+                if got is not None:
+                    return got
+                if len(getattr(self, "_rv_extra", [])) >= self._MAX_EXTRA_GRIDS:
+                    return None
+        else:
+            got = _hit()
+            if got is not None:
+                return got
+            if len(getattr(self, "_rv_extra", [])) >= self._MAX_EXTRA_GRIDS:
+                return None
         try:
             import radar_world as _rw
             man = _rw.fetch_manifest()
@@ -1612,8 +1664,12 @@ class RadarMapDialog(_BaseMapDialog):
             ts = _dt.datetime.fromtimestamp(
                 last.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             got = (_np.asarray(lo, dtype=float), _np.asarray(la, dtype=float), rgba, ts)
-            extra.append(got)
-            self._rv_extra = extra
+            if lock is not None:
+                with lock:
+                    if _hit() is None:
+                        self._rv_extra.append(got)
+            else:
+                self._rv_extra.append(got)
             return got
         except Exception:
             return None
