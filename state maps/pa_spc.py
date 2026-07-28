@@ -98,8 +98,11 @@ def generate_pa_spc_map(day=1):
     outline_legend(leg)
     attach_legend(ax, leg)
 
-    # Base-layer key on its own plate (see add_urban_area_legend).
-    base.add_urban_area_legend(ax)
+    # Base-layer key on its own plate (see add_urban_area_legend). Anchored
+    # upper-LEFT, not the helper's lower-right default: this map's risk legend
+    # already owns the lower-right corner, and upper-left is the open
+    # Lake Erie / Ontario corner on this frame.
+    base.add_urban_area_legend(ax, loc='upper left', bbox_to_anchor=(0.02, 0.98))
 
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, f"pa_spc_outlook_day{day}")

@@ -96,8 +96,12 @@ def generate_al_spc_map(day=1):
     outline_legend(leg)
     attach_legend(ax, leg)
 
-    # Base-layer key on its own plate (see add_urban_area_legend).
-    base.add_urban_area_legend(ax)
+    # Base-layer key on its own plate (see add_urban_area_legend). Anchored
+    # upper-LEFT, not the helper's lower-right default: this map's risk legend
+    # already owns the lower-right corner, and upper-right holds the US-41/I-75
+    # shields. Upper-left is veiled Mississippi; the anchor sits at 0.992 rather
+    # than 0.98 so the plate clears the US-72 shield just below it.
+    base.add_urban_area_legend(ax, loc='upper left', bbox_to_anchor=(0.02, 0.992))
 
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, f"al_spc_outlook_day{day}")

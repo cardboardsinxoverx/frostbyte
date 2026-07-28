@@ -455,8 +455,10 @@ def generate_pa_wwa_map(kind='conv'):
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
     # Base-layer key on its own plate -- drawn in BOTH branches above
-    # (the all-clear banner path has no legend of its own).
-    base.add_urban_area_legend(ax)
+    # (the all-clear banner path has no legend of its own). Anchored upper-LEFT
+    # for the same reason as the SPC map: the hazard legend owns the lower-right
+    # corner and the watermark owns the lower-left.
+    base.add_urban_area_legend(ax, loc='upper left', bbox_to_anchor=(0.02, 0.98))
 
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, {'conv': "pa_wwa_alerts",
