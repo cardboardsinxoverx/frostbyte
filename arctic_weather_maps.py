@@ -1312,6 +1312,8 @@ def main():
     #   antarctica_weather_maps.py <subcommand> --domain <code>
     # (flag after the subcommand), which a main-parser argument can't see.
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--no-roads', action='store_true',
+                       help='skip the major-highway overlay')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1386,6 +1388,9 @@ def main():
 
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
+
+    if getattr(args, 'no_roads', False):
+        wm.SHOW_ROADS = False
 
     code = str(getattr(args, "domain", "GR")).upper()
     if code not in DOMAINS:

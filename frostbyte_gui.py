@@ -5135,6 +5135,22 @@ class WeatherLauncherApp(QMainWindow):
                                      "assimilated into the contours either "
                                      "way; this only draws them.")
         overlayrow.addWidget(self.metar_models)
+        # Road overlay on every regional chart (CONUS, the SPC sub-sectors and
+        # all 9 OCONUS adapters). ON by default -- that is the historical
+        # behaviour, so an unchanged setting renders exactly what it used to.
+        # Off appends --no-roads. State maps carry their own roads and are
+        # deliberately NOT governed by this.
+        self.regional_roads = _switch("Roads")
+        self.regional_roads.setChecked(True)
+        self.regional_roads.setToolTip("Draw the road overlay on regional "
+                                       "charts: US Interstates on CONUS and "
+                                       "the SPC sub-sectors, the Natural Earth "
+                                       "major-highway net overseas. Turn it "
+                                       "off for a clean map when the roads "
+                                       "clutter a tight sector or a busy fill. "
+                                       "State maps always draw their own roads "
+                                       "and ignore this.")
+        overlayrow.addWidget(self.regional_roads)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
         # until one is the current CONUS selection. The group combo repopulates
@@ -6474,6 +6490,18 @@ class WeatherLauncherApp(QMainWindow):
                 and self.regional_itcz.isChecked()):
             cmd.append("--itcz")
 
+    def _maybe_roads(self, cmd):
+        """Append --no-roads when the Regional Maps road toggle is OFF.
+
+        Unlike the other overlay switches this one is ON by default and appends
+        on the NEGATIVE, so an untouched install renders exactly what it always
+        did. Applies to every regional chart command -- CONUS, the SPC
+        sub-sectors, the 9 OCONUS adapters and the CONUS forecast suite. The
+        state maps draw their own roads and never see this flag."""
+        if getattr(self, "regional_roads", None) is not None \
+                and not self.regional_roads.isChecked():
+            cmd.append("--no-roads")
+
     def _maybe_metar_plots(self, cmd, subcommand):
         """Append --metar-plots to a surface-analysis command (CONUS or any
         regional adapter) when the shared station-models toggle is on. No-op
@@ -6504,6 +6532,7 @@ class WeatherLauncherApp(QMainWindow):
         if script_name and os.path.exists(script_name):
             cmd = [sys.executable, script_name, subcommand]
             self._maybe_itcz(cmd, subcommand)
+            self._maybe_roads(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
         else:
             self._error(f"Script not found: {script_name}")
@@ -6553,6 +6582,7 @@ class WeatherLauncherApp(QMainWindow):
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_conus_past(self):
@@ -6595,6 +6625,7 @@ class WeatherLauncherApp(QMainWindow):
         step = self.conus_step.currentText() or "1"
         fps = self._read_fps(self.conus_fps, 8)
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+        self._maybe_roads(cmd)
         self._anim_reset()
         self._spawn_job(cmd, want_anim=True)
 
@@ -6610,6 +6641,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_antarctica(self):
@@ -6625,6 +6657,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_arctic(self):
@@ -6640,6 +6673,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_wpac(self):
@@ -6653,6 +6687,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_epac(self):
@@ -6666,6 +6701,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_cpac(self):
@@ -6679,6 +6715,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_eu(self):
@@ -6691,6 +6728,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def on_run_mideast(self):
@@ -6704,6 +6742,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def _read_fhr(self, entry):
@@ -7005,6 +7044,7 @@ class WeatherLauncherApp(QMainWindow):
                 "--fhr", f"{a}-{b}/{step}", "--animate", "--fps", fps]
             if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
                 command.append("--fronts")
+            self._maybe_roads(command)
             self._spawn_job(command, want_anim=True)
             return
         fhr = self._read_fhr(self.fcst_fhr)
@@ -7014,6 +7054,7 @@ class WeatherLauncherApp(QMainWindow):
         command = [sys.executable, script_name, subcommand] + _region_args() + ["--fhr", fhr]
         if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
             command.append("--fronts")
+        self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
     # Horizon reminders shown next to the Output row (HRRR's is built

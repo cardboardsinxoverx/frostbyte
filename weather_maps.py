@@ -407,6 +407,13 @@ DRAW_US_ROADS   = False
 # whole net, on CONUS and overseas alike. None = the suite default white casing
 # with a thin black core. run_upper_air_pipeline sets/restores it per product.
 ROAD_STYLE = None   # {'casing_color','casing_lw','core_color','core_lw'} or None
+# Master on/off for the road overlay, honoured by BOTH road drawers so one
+# switch covers the US Interstates and the international net together. On by
+# default (the historical behaviour); --no-roads / the GUI's Roads checkbox
+# clears it. Gated inside the drawers rather than at the ~10 call sites so a
+# new chart cannot forget to respect it. NOTE this is the regional/CONUS engine
+# only -- the state maps draw their own roads and are deliberately unaffected.
+SHOW_ROADS = True
 # Default road core. Chartreuse measures as the ONLY hue that never sinks into
 # any fill this suite uses: 5th-pct dE76 against the worst ramp is 65 (mean 85),
 # where the old WHITE core scored 4 (mean 15) -- white was invisible somewhere on
@@ -7459,6 +7466,8 @@ def draw_major_roads(ax, extent=None, casing_lw=2.18, core_lw=1.09,
     max_span  skip if the view is wider/taller than this (deg): on hemispheric
               domains the roads collapse into unreadable clutter, so we bail
               and the call is a cheap no-op."""
+    if not SHOW_ROADS:
+        return
     if extent is None:
         try:
             x0, x1, y0, y1 = ax.get_extent(ccrs.PlateCarree())
@@ -7508,6 +7517,8 @@ def draw_interstates_from_shapefile(ax, shapefile=INTERSTATES_SHP,
 
     Per-chart overridable, both by argument and by the ROAD_STYLE global (which
     also reaches the international net -- see run_upper_air_pipeline)."""
+    if not SHOW_ROADS:
+        return
     st = ROAD_STYLE or {}
     casing_color = st.get('casing_color', casing_color)
     casing_lw = st.get('casing_lw', casing_lw)
@@ -7641,7 +7652,9 @@ def draw_major_cities(ax):
     except Exception as e:
         logging.debug(f"City anchor registration skipped ({e})")
     try:
-        sat.draw_us_overlays(ax, bounds, roads=True)
+        # SHOW_ROADS clears the road LINES and the Interstate shields together;
+        # city dots/labels are reference geography, not roads, so they stay.
+        sat.draw_us_overlays(ax, bounds, roads=SHOW_ROADS, shields=SHOW_ROADS)
     except Exception as e:
         logging.warning(f"Reference overlay draw failed ({e})")
 
@@ -13413,6 +13426,11 @@ def main():
     sector_parent.add_argument('--no-topo', action='store_true',
                                help='skip the ETOPO terrain hillshading '
                                     'drawn under every map fill')
+    sector_parent.add_argument('--no-roads', action='store_true',
+                               help='skip the road overlay (US Interstates and '
+                                    'the international major-highway net). '
+                                    'State maps are unaffected -- they carry '
+                                    'their own roads.')
 
     # Surface analysis: NDBC buoy (water) and METAR (land) obs are both
     # assimilated into the grids by default (live-obs only, so --past skips
@@ -13560,6 +13578,10 @@ def main():
     if getattr(args, 'no_topo', False):
         global DRAW_TERRAIN
         DRAW_TERRAIN = False
+
+    if getattr(args, 'no_roads', False):
+        global SHOW_ROADS
+        SHOW_ROADS = False
 
     if getattr(args, 'no_buoys', False):
         global _BUOY_OBS

@@ -3771,6 +3771,9 @@ def main():
                              "monsoon edge) can read as fronts in theta-e.")
     common.add_argument('--no-fronts', action='store_true',
                         help=argparse.SUPPRESS)   # legacy no-op (off is default)
+    common.add_argument('--no-roads', action='store_true',
+                        help='skip the road overlay (US Interstates and the '
+                             'international major-highway net)')
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
@@ -3847,6 +3850,9 @@ def main():
     global DRAW_FRONTS
     DRAW_FRONTS = (bool(getattr(args, 'fronts', False))
                    and not getattr(args, 'no_fronts', False))
+
+    if getattr(args, 'no_roads', False):
+        wm.SHOW_ROADS = False
 
     MODEL = str(args.model).lower().strip()
     if MODEL not in MODELS:

@@ -1388,6 +1388,8 @@ def main():
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--no-roads', action='store_true',
+                       help='skip the major-highway overlay')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1458,6 +1460,9 @@ def main():
 
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
+
+    if getattr(args, 'no_roads', False):
+        wm.SHOW_ROADS = False
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the East Pacific before any pipeline runs.

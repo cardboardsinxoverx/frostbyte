@@ -1307,13 +1307,16 @@ def draw_interstate_shields(ax, extent, avoid_boxes=None, z_lift=0.0):
                                             foreground=meta['num_outline'])])
 
 
-def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0):
+def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0,
+                     shields=True):
     """Draw the shared US reference layer -- primary roads, population-decluttered
     city dots+labels, and Interstate shields -- onto `ax`, all self-filtered to
     `bounds` (lon_min, lon_max, lat_min, lat_max). This is the one place the
     satellite maps and radar_mrms both call so the two carry an IDENTICAL overlay.
-    `roads` gates the (heavy) TIGER primary-roads lines; cities and shields already
-    thin themselves by zoom. No-ops cleanly wherever the geometries are missing.
+    `roads` gates the (heavy) TIGER primary-roads lines and `shields` the
+    Interstate markers; cities always draw, and both already thin themselves by
+    zoom. Callers turning the road overlay off want BOTH cleared -- a shield
+    floating with no road under it reads as a bug. No-ops cleanly wherever the geometries are missing.
 
     `z_lift` raises the POINT reference (city dots -> shields -> names, normally
     the 11.2/11.5/12 band) by a constant, for callers that paint hazard polygons
@@ -1366,7 +1369,7 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0):
         for c in vis:
             w = _city_label_width(c['name'], span_x)
             avoid_boxes.append((c['lon'] + 0.45 * w, c['lat'], 0.65 * w + m_x, half_h))
-    if GLOBAL_ROAD_GEOMS:
+    if shields and GLOBAL_ROAD_GEOMS:
         try:
             draw_interstate_shields(ax, bounds, avoid_boxes=avoid_boxes, z_lift=z_lift)
         except Exception as _se:
