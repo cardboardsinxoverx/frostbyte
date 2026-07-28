@@ -76,12 +76,17 @@ def _clip_to_state(poly_coords, state_poly):
 # The state base maps dim everything OUTSIDE the state with a "spotlight" veil at
 # zorder 6.5 (add_non_<st>_veil). To make the out-of-state extent read, the whole
 # discussion is drawn ABOVE that veil (else it's washed out and looks clipped to
-# the state); reference cities/labels sit at zorder 20+, so these stay under them.
+# the state).
+#
+# The 'MD ###' STAMP is the exception: it goes above the reference layers too
+# (city dots 20, city labels 21), because the number is the product's name and a
+# road or town label crossing it makes it unreadable. It stays under the urban
+# key (26) and the map legend (101).
 _TINT_Z = 6.58          # faint whole-polygon tint (out-of-state reads dimly)
 _IN_FILL_Z = 6.72       # opaque in-state fill
 _IN_HATCH_Z = 6.73      # in-state hatch
 _LINE_Z = 6.75          # the TRUE discussion boundary (dashed)
-_TAG_Z = 6.80
+_TAG_Z = 25.0           # the 'MD ###' stamp -- see below
 _HATCH = "///"          # in-state emphasis texture
 
 

@@ -255,7 +255,7 @@ STATEMENT_COLORS = {
     "Special Weather Statement": "#7FFF00",   # chartreuse
     "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
 }
-STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+STATEMENT_HATCH = None          # no hatch: the dashed outline is the cue
 STATEMENT_DASH = (0, (6, 3))    # dashed outline = informational, sub-warning
 
 
@@ -369,15 +369,16 @@ def decide_alert_color(event, severity, headline="", description=""):
 #     tier hatch (diagonal / cross / dots) so the tier reads at a glance.
 # ---------------------------------------------------------------------------
 # Only WARNINGS carry a hatch (2026-07-28) -- a warning is the thing in effect
-# right now, and giving the watches their own texture made a county-wide watch
-# read as loud as the storm-based warning sitting inside it. Watches keep their
-# colour and translucent fill; the hatch is what separates the two tiers.
+# right now, and texturing the other tiers made a county-wide watch or a
+# state-sized advisory read as loud as the storm-based warning sitting inside
+# it. Watches, advisories and statements keep their colour and translucent fill
+# (and the statements their dashed outline); the hatch is what says "warning".
 FLOOD_STYLES = {
     "Flash Flood Warning": ("#00441B", "xxx"),
     "Flood Warning":       ("#006D2C", "///"),
     "Flash Flood Watch":   ("#238B45", None),
     "Flood Watch":         ("#41AB5D", None),
-    "Flood Advisory":      ("#74C476", ".."),
+    "Flood Advisory":      ("#74C476", None),
 }
 TROPICAL_COLOR = "#FF00FF"
 
@@ -393,22 +394,14 @@ def _flood_style(event):
         return ("#006D2C", "///")
     if "Watch" in event:
         return ("#41AB5D", None)
-    return ("#74C476", "..")
+    return ("#74C476", None)
 
 
 def _tier_hatch(event):
-    """Product-tier hatch: diagonal = Warning, dots = Advisory, bars = the
-    non-triad products. WATCHES get NONE -- see FLOOD_STYLES: a watch is a
-    county-wide 'could happen', and texturing it made it shout over the
-    storm-based warning drawn inside it. Its colour and fill still place it."""
-    e = event or ""
-    if "Warning" in e:
-        return "///"
-    if "Watch" in e:
-        return None
-    if "Advisory" in e:
-        return ".."
-    return "||"
+    """Product-tier hatch: diagonal for a WARNING, nothing for anything else
+    (see FLOOD_STYLES). Colour and fill place the other tiers, and a statement
+    additionally draws dashed."""
+    return "///" if "Warning" in (event or "") else None
 
 
 def wwa_style(event, base_color):
@@ -438,6 +431,13 @@ def wwa_style(event, base_color):
 SPC_MCD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
 SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
 MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
+
+# STAMPS -- the 'MD ###' / 'MPD ###' / 'WW ###' numbers and the storm-tag chips
+# -- draw ABOVE the reference layers. The number IS the product's name, and the
+# host charts put roads at zorder 10-11 and city labels at 12, which crossed
+# straight through a stamp and made it unreadable. Still below the legends (50).
+# Callers with a different stack pass their own tag_zorder.
+TAG_ZORDER = 13.0
 
 # WPC Mesoscale Precipitation Discussions -- the heavy-rain / flash-flood
 # counterpart to the SPC MCDs, from the same IEM host. Drawn as dashed teal
@@ -1103,7 +1103,8 @@ def _tag_polygon(ax, alert, color, extent, zorder):
 
 
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
-                accent="#00BFFF", label_statements=True):
+                accent="#00BFFF", label_statements=True,
+                tag_zorder=TAG_ZORDER):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
@@ -1137,7 +1138,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
         if label_statements and is_stmt and a.get("tag"):
-            _tag_polygon(ax, a, color, extent, zorder + 0.06)
+            _tag_polygon(ax, a, color, extent, tag_zorder)
 
     if legend and seen:
         handles, extra = alert_legend_handles(alerts)
@@ -1198,7 +1199,7 @@ def watch_records_in_view(extent, feats=None):
 
 
 def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
-                     feats=None):
+                     feats=None, tag_zorder=TAG_ZORDER):
     """Fetch + draw active SPC watches (parallelogram outlines) onto PlateCarree
     axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
     clipped -- a box that touches the view is drawn whole. With `label_watches`
@@ -1246,7 +1247,7 @@ def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
                 txt = f"WW {rec['number']}" + (" PDS" if rec["is_pds"] else "")
                 ax.text(lon, lat, txt, ha="center", va="center", fontsize=8,
                         fontweight="bold", color="white",
-                        zorder=watch_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
                         bbox=dict(boxstyle="round,pad=0.2", facecolor=color,
                                   edgecolor="white", linewidth=0.8, alpha=0.9),
                         path_effects=[pe.withStroke(linewidth=1.5,
@@ -1258,7 +1259,8 @@ def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
             "watches_info": info}
 
 
-def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
+def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True,
+                  tag_zorder=TAG_ZORDER):
     """Fetch + draw active SPC Mesoscale Discussions (dashed violet polygons with
     'MD ###' tags) onto PlateCarree axis `ax`, filtered to `extent` but NOT
     clipped. The severe-convective counterpart to the teal WPC MPDs; both are the
@@ -1290,7 +1292,7 @@ def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
                 cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
                 ax.text(cen.x, cen.y, f"MD {num}", ha="center", va="center",
                         fontsize=8, fontweight="bold", color="white",
-                        zorder=md_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
                         bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
                                   edgecolor="white", linewidth=0.8, alpha=0.9),
                         path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
@@ -1304,7 +1306,8 @@ def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
     return {"mds": n_md, "handles": list(handles.values())}
 
 
-def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
+def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True,
+                  tag_zorder=TAG_ZORDER):
     """Fetch + draw active WPC Mesoscale Precipitation Discussions (dashed teal
     polygons with 'MPD ###' tags) onto PlateCarree axis `ax`, filtered to `extent`
     (lon_min, lon_max, lat_min, lat_max) but NOT clipped -- a polygon that touches
@@ -1338,7 +1341,7 @@ def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
                 cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
                 ax.text(cen.x, cen.y, f"MPD {num}", ha="center", va="center",
                         fontsize=8, fontweight="bold", color="white",
-                        zorder=mpd_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
                         bbox=dict(boxstyle="round,pad=0.2", facecolor=MPD_COLOR,
                                   edgecolor="white", linewidth=0.8, alpha=0.9),
                         path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])

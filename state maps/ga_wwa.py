@@ -91,7 +91,7 @@ FLOOD_STYLES = {
     "Flood Warning":       ("#006D2C", "///"),  # deep green,    dense diagonal
     "Flash Flood Watch":   ("#238B45", None),   # mid green,     NO hatch (watch)
     "Flood Watch":         ("#41AB5D", None),   # lighter green, NO hatch (watch)
-    "Flood Advisory":      ("#74C476", ".."),   # pale green,    dots          (least urgent)
+    "Flood Advisory":      ("#74C476", None),   # pale green,    NO hatch (advisory)
 }
 
 
@@ -109,7 +109,7 @@ def _flood_style(event):
         return ("#006D2C", "///")
     if "Watch" in event:
         return ("#41AB5D", None)
-    return ("#74C476", "..")
+    return ("#74C476", None)
 
 
 # Tropical-cyclone wind hazards (hurricane / tropical storm / storm surge) share
@@ -132,7 +132,7 @@ STATEMENT_COLORS = {
     "Special Weather Statement": "#7FFF00",   # chartreuse
     "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
 }
-STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+STATEMENT_HATCH = None          # no hatch: the dashed outline is the cue
 
 
 def _is_statement(event):
@@ -200,19 +200,12 @@ def _is_convective(alert):
 
 
 def _tier_hatch(event):
-    """Product-tier hatch shared by every non-flood event so the tier reads at a
-    glance: diagonal = Warning, dots = Advisory, bars = other. WATCHES get NONE
-    -- a watch is a county-wide 'could happen', and texturing it made it shout
-    over the storm-based warning drawn inside it; its colour and translucent
-    fill still place it. Mirrors wwa_overlay._tier_hatch."""
-    e = event or ""
-    if "Warning" in e:
-        return "///"
-    if "Watch" in e:
-        return None
-    if "Advisory" in e:
-        return ".."
-    return "||"
+    """Product-tier hatch: diagonal for a WARNING, nothing for anything else.
+    Texturing the other tiers made a county-wide watch or a state-sized advisory
+    read as loud as the storm-based warning inside it; colour and fill place
+    them, and a statement additionally draws dashed. Mirrors
+    wwa_overlay._tier_hatch."""
+    return "///" if "Warning" in (event or "") else None
 
 
 def _wwa_style(event, base_color):
