@@ -92,6 +92,7 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -785,7 +786,7 @@ def draw_shortwave_axes_sh(ax, grid_x, grid_y, u, v, hgt, level, variable,
     leg_waves.get_title().set_color('white')
     leg_waves.get_title().set_fontweight('bold')
     wm.outline_legend(leg_waves)
-    ax.add_artist(leg_waves)
+    attach_legend(ax, leg_waves)
 
     return trough_count, ridge_count
 
@@ -1254,7 +1255,7 @@ def run_mslp():
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     wm.outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, (f"{DOMAIN_NAME} Surface Analysis \u2014 MSLP, Temperature & Winds (GFS)"

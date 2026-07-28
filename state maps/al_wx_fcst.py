@@ -138,6 +138,7 @@ from cartopy.mpl.path import shapely_to_path
 import pickle
 import time
 from xarray.backends import NetCDF4DataStore
+from fb_legend import attach_legend   # single-draw legend attach
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -2854,13 +2855,13 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     leg_flight.get_title().set_fontweight('bold')
     leg_flight.get_title().set_path_effects(text_outline)
     for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg_flight)
 
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)])]
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
     leg = ax.legend(handles=legend_handles, loc='upper right', fontsize=10.5, bbox_to_anchor=(0.99, 0.99), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.8, handletextpad=0.4, borderpad=0.4)
     leg.set_zorder(100)
     for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     # FrostByte watermark: bottom-right here -- the Station Flight Rules
     # legend owns this map's bottom-left corner.

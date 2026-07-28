@@ -564,6 +564,9 @@ PLAIN_ENGLISH = {
     "State Warnings & Alerts (WWA)": "Active convective hazards for your state — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch boxes.",
     "State Non-Convective W/W": "Active synoptic watches and warnings for your state — winter, heat and cold, wind, fire, marine, tropical.",
     "State Advisories": "Active advisories for your state — heat, fog, wind, air quality — on their own map.",
+    "State Excessive Rain (WPC Day 1)": "Today's flash-flood / excessive-rainfall risk for your state, from the Weather Prediction Center.",
+    "State Excessive Rain (WPC Day 2)": "Tomorrow's flash-flood / excessive-rainfall risk for your state.",
+    "State Excessive Rain (WPC Day 3)": "Day-3 flash-flood / excessive-rainfall risk for your state.",
     # ---- Utilities ----
     "Airport Weather (METAR)": "Current airport weather observation in aviation (METAR) format.",
     "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
@@ -624,6 +627,46 @@ PRODUCT_SYNONYMS = {
                                  "wind warning", "red flag", "non-convective", "state"],
     "State Advisories": ["advisory", "advisories", "heat advisory", "dense fog",
                          "air quality", "state"],
+    "State Excessive Rain (WPC Day 1)": ["flash flood", "flooding", "heavy rain",
+                                         "excessive rainfall", "ero", "wpc"],
+    "State Excessive Rain (WPC Day 2)": ["flash flood", "flooding", "heavy rain",
+                                         "excessive rainfall", "ero", "wpc"],
+    "State Excessive Rain (WPC Day 3)": ["flash flood", "flooding", "heavy rain",
+                                         "excessive rainfall", "ero", "wpc"],
+}
+
+# Helper-strip text for tabs that have no single "current product" combo to
+# describe. Only the Regional Maps tab carries the *_map_type pickers the strip
+# was originally wired to, so without these the strip kept showing the last
+# regional product no matter which tab you were on.
+TAB_HINTS = {
+    "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
+                  "WPC excessive-rain outlooks, active alerts, and city posters.",
+    "Preview": "Preview — finished maps and animation loops land here; use the player "
+               "controls to step, loop or export frames.",
+    "Utilities": "Utilities — housekeeping and one-off tools that sit outside the map "
+                 "products.",
+    "Guides": "Guides — the Weather School course plus the reading guides for satellite "
+              "RGB products and radio weather.",
+    "Settings": "Settings — API keys, defaults and preferences. Nothing here renders a map.",
+}
+
+# Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
+# a different family of plots, so the strip follows the sub-tab selection.
+SPECIALTY_SUBTAB_HINTS = {
+    "Tropical": "Tropical — storm tracks and cones, spaghetti models, and TC "
+                "diagnostics per basin.",
+    "Aviation": "Aviation — Skew-T soundings (observed or model) and model "
+                "cross-sections along a route.",
+    "Meteograms": "Meteograms — time series for one point: observed history, model "
+                  "forecast, and GEFS ensemble plumes.",
+    "Windrose": "Windrose — wind direction and speed climatology for a station.",
+    "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
+                     "disc, space weather and HF propagation.",
+    "Climate": "Climate — teleconnection indices and anomaly maps against normals.",
+    "Hydrology": "Hydrology — river flood and streamflow maps, plus single-gauge "
+                 "hydrographs.",
+    "Snow": "Snow — snow depth, snow water equivalent and snowfall analyses.",
 }
 
 # Curated starter set shown in the empty command palette (before typing).
@@ -769,6 +812,14 @@ SCRIPT_FILES = {
     "la_md": "state maps/la_md.py",
     "ms_md": "state maps/ms_md.py",
     "pa_md": "state maps/pa_md.py",
+    # State WPC Excessive Rainfall Outlook. One script per state; the day
+    # (1/2/3) rides in as --day, the way the WWA split uses --non-convective.
+    "ga_wpc": "state maps/ga_wpc.py",
+    "al_wpc": "state maps/al_wpc.py",
+    "fl_wpc": "state maps/fl_wpc.py",
+    "la_wpc": "state maps/la_wpc.py",
+    "ms_wpc": "state maps/ms_wpc.py",
+    "pa_wpc": "state maps/pa_wpc.py",
     "al_wx": "state maps/al_wx.py",
     "fl_wx": "state maps/fl_wx.py",
     "fl_spc": "state maps/fl_spc.py",
@@ -2523,9 +2574,7 @@ class WeatherLauncherApp(QMainWindow):
         # selected analysis/forecast product actually maps to, in one sentence,
         # so the jargon label above it stops being a mystery. Wired to the
         # *_map_type combos after the tabs are built (see _install_product_helper).
-        self._pe_helper = QLabel(
-            "Tip: press Ctrl+K (or click the search bar up top) to find any "
-            "map by plain-English name — try “hurricane”, “rain”, or “aurora”.")
+        self._pe_helper = QLabel(self._PE_HELPER_DEFAULT)
         self._pe_helper.setObjectName("HelperStrip")
         self._pe_helper.setWordWrap(True)
         outer.addWidget(self._pe_helper)
@@ -3368,6 +3417,12 @@ class WeatherLauncherApp(QMainWindow):
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
             self.on_generate_state_wwa(code)
 
+        def _mk_run_state_ero(day):
+            def _run():
+                code = self.combo_states.currentText().split()[-1].strip("()").lower()
+                self.on_generate_state_ero(code, day)
+            return _run
+
         STATIC = [
             # State Maps
             ("State Weather Map", "State Maps", "combo_states", "on_generate_state_map"),
@@ -3378,6 +3433,9 @@ class WeatherLauncherApp(QMainWindow):
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
             ("State Non-Convective W/W", "State Maps", "combo_states", _run_state_wwanc),
             ("State Advisories", "State Maps", "combo_states", _run_state_wwaadv),
+            ("State Excessive Rain (WPC Day 1)", "State Maps", "combo_states", _mk_run_state_ero(1)),
+            ("State Excessive Rain (WPC Day 2)", "State Maps", "combo_states", _mk_run_state_ero(2)),
+            ("State Excessive Rain (WPC Day 3)", "State Maps", "combo_states", _mk_run_state_ero(3)),
             # Regional Maps — satellite / radar / lightning
             ("Radar (Rain & Storms)", "Regional Maps", "radar_product", "on_run_radar"),
             ("Satellite Imagery", "Regional Maps", "sat_product", "on_run_sat"),
@@ -3507,7 +3565,12 @@ class WeatherLauncherApp(QMainWindow):
 
     def _install_product_helper(self):
         """Wire the always-on plain-English helper strip to every product
-        combo, and seed it with the default CONUS product."""
+        combo, and seed it with the default CONUS product.
+
+        The combos it describes ALL live on the Regional Maps tab, so the strip
+        also has to follow tab changes -- otherwise it keeps showing the last
+        regional product while you're on, say, Specialty Plots, captioning a
+        tab it has nothing to do with."""
         for name in ("conus_map_type", "atl_map_type", "au_map_type",
                      "wpac_map_type", "eu_map_type", "mideast_map_type",
                      "ant_map_type", "arc_map_type", "conus_past_type",
@@ -3518,12 +3581,45 @@ class WeatherLauncherApp(QMainWindow):
         cb = getattr(self, "conus_map_type", None)
         if cb is not None:
             self._update_product_helper(cb.currentText())
+        self.tabs.currentChanged.connect(lambda *_: self._refresh_product_helper())
+        sub = getattr(self, "specialty_subtabs", None)
+        if sub is not None:
+            sub.currentChanged.connect(lambda *_: self._refresh_product_helper())
+        self._refresh_product_helper()
 
     def _update_product_helper(self, text):
+        """A product picker changed. Remember it, then repaint -- the repaint
+        only actually shows it while the Regional Maps tab is up."""
         if not text:
             return
-        gloss = PLAIN_ENGLISH.get(text, "")
-        self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
+        self._pe_helper_product = text
+        self._refresh_product_helper()
+
+    def _refresh_product_helper(self):
+        """Paint the strip for whatever is on screen right now: the selected
+        product on Regional Maps, the active sub-tab on Specialty Plots, a
+        one-line description everywhere else."""
+        try:
+            tab = self.tabs.tabText(self.tabs.currentIndex())
+        except Exception:
+            return
+        if tab == "Regional Maps":
+            text = getattr(self, "_pe_helper_product", "")
+            if text:
+                gloss = PLAIN_ENGLISH.get(text, "")
+                self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
+                return
+            msg = ("Regional Maps — analysis and forecast charts for CONUS and every "
+                   "overseas region. Pick a category, then a product.")
+        elif tab == "Specialty Plots":
+            sub = getattr(self, "specialty_subtabs", None)
+            name = sub.tabText(sub.currentIndex()) if sub is not None else ""
+            msg = SPECIALTY_SUBTAB_HINTS.get(
+                name, "Specialty Plots — soundings, meteograms, tropical, climate, "
+                      "hydrology, snow and space-weather plots.")
+        else:
+            msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
+        self._pe_helper.setText(msg)
 
     def _apply_tab_icons(self):
         self.tabs.setIconSize(QSize(16, 16))
@@ -4207,6 +4303,17 @@ class WeatherLauncherApp(QMainWindow):
         c2.addWidget(ncv_b)
         c2.addWidget(adv_b)
         c2.addWidget(md_b)
+        # WPC Excessive Rainfall: one button PER DAY, so the day is chosen the
+        # same way the Regional Maps tab does it (a distinct entry per day)
+        # rather than by a separate combo. Each button's menu picks the state,
+        # exactly like its neighbours.
+        for _d in (1, 2, 3):
+            ero_b = _menu_btn(f"Excessive Rain D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
+                              lambda code, d=_d: self.on_generate_state_ero(code, d))
+            ero_b.setToolTip(
+                f"WPC Day-{_d} Excessive Rainfall Outlook (flash-flood risk), "
+                f"framed on the state — pick a state (GA, FL, AL, MS, LA, PA)")
+            c2.addWidget(ero_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
         sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
         c2.addWidget(sp_map_b)
@@ -4262,6 +4369,11 @@ class WeatherLauncherApp(QMainWindow):
         self.run_simple_script(f"{state}_wx", "DYNAMIC_CONUS")
 
     # States that carry the split single-purpose suite (SPC / WWA / NDFD forecast).
+    # Fallback helper-strip text: shown on any tab TAB_HINTS does not cover.
+    _PE_HELPER_DEFAULT = (
+        "Tip: press Ctrl+K (or click the search bar up top) to find any "
+        "map by plain-English name — try \u201churricane\u201d, \u201crain\u201d, or \u201caurora\u201d.")
+
     _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa"}
     # Ordered (label, code) pairs for the State Specialty menu-buttons.
     _SPECIALTY_STATE_ITEMS = [
@@ -4321,6 +4433,18 @@ class WeatherLauncherApp(QMainWindow):
             self.run_simple_script(f"{code}_md", "DYNAMIC_CONUS")
         else:
             self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
+
+    def on_generate_state_ero(self, code, day=1):
+        """State WPC Excessive Rainfall Outlook. One script per state with the
+        forecast day passed through as --day, so Day 1/2/3 stay separate
+        products in the palette and the chip bar (matching how the Regional
+        Maps tab lists its outlooks) without tripling the script count."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_wpc", "DYNAMIC_CONUS",
+                                   extra_args=["--day", str(day)])
+        else:
+            self._error(f"No excessive-rainfall map is configured for {code.upper()} yet.")
 
     # City 7-day poster card: combo label -> SCRIPT_FILES key.
     _CITY7DAY_KEYS = {"Rome, GA": "city7day_rome",
@@ -8564,7 +8688,13 @@ class WeatherLauncherApp(QMainWindow):
         a_ncv = menu.addAction(f"Non-Convective — {code.upper()}")
         a_adv = menu.addAction(f"Advisories — {code.upper()}")
         a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
+        a_ero = {d: menu.addAction(f"Excessive Rain D{d} — {code.upper()}")
+                 for d in (1, 2, 3)}
         chosen = menu.exec(QCursor.pos())
+        for _d, _act in a_ero.items():
+            if chosen is _act:
+                self.on_generate_state_ero(code, _d)
+                return
         if chosen is a_spc:
             self.on_generate_state_spc(code)
         elif chosen is a_wwa:

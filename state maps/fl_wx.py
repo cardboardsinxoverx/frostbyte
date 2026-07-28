@@ -124,6 +124,7 @@ import zipfile
 from scipy.interpolate import NearestNDInterpolator
 
 from smart_placement import resolve_label_placement, place_city_labels
+from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
 
@@ -3925,6 +3926,54 @@ def build_fl_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
     return fig, ax, clip_patch
 
 
+def add_urban_area_legend(ax, loc='lower right', bbox_to_anchor=(0.995, 0.02)):
+    """Standalone one-swatch legend naming the urban-area tint, for the
+    single-purpose maps (SPC / WWA / MD). Those maps inherit the tint from the
+    shared base builder, but their own legends are strictly data-driven, so an
+    'Urban Area' patch sitting among risk categories or active hazards would
+    read as another category. Hence its own plate.
+
+    Anchored bottom-right on purpose: the FrostByte watermark owns bottom-left
+    (fb_watermark defaults to corner='bl'), the hazard/risk legends own the top
+    corners, and the winterized-radar colorbars live in the figure's left
+    margin outside the axes -- bottom-right is the one clear corner on all
+    three map families.
+
+    Order-independent: it is a standalone artist, not ax.legend_, so it neither
+    evicts nor is evicted by the caller's own legend (the dual-legend behaviour
+    noted at the top of this file).
+
+    Swatch is drawn denser than the map (alpha 0.55 vs 0.35) so it still reads
+    as a dark footprint against the white legend plate. Never raises.
+    """
+    try:
+        from matplotlib.legend import Legend as _MplLegend
+        handle = mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6,
+                                alpha=0.55, label='Urban Area')
+        # Built directly rather than via ax.legend(): that setter would re-point
+        # ax.legend_ (evicting whatever the caller made) AND, once add_artist'd,
+        # draw the plate twice -- compositing framealpha/alpha over itself, so a
+        # 0.85 plate renders nearer opaque. As a plain artist it draws once and
+        # is immune to any later ax.legend() call.
+        leg = _MplLegend(ax, [handle], ['Urban Area'], loc=loc,
+                         bbox_to_anchor=bbox_to_anchor,
+                         fontsize=9, facecolor='white', framealpha=0.85,
+                         edgecolor=HEADER_ACCENT, fancybox=True,
+                         handletextpad=0.5, borderpad=0.35, handlelength=1.4)
+        leg.set_zorder(100)
+        for t in leg.get_texts():
+            t.set_color(HEADER_ACCENT)
+            t.set_fontweight('bold')
+            t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'),
+                                pe.Normal()])
+        outline_legend(leg)
+        attach_legend(ax, leg)
+        return leg
+    except Exception as e:
+        logging.warning(f"urban-area legend skipped: {e}")
+        return None
+
+
 def save_frostbyte_figure(fig, stem, dpi=300):
     """Dual-save a finished figure the way the main map does: a timestamped copy
     under <project>/output/<stem>_<ts>.png and a stable <project>/<stem>.png.
@@ -4881,6 +4930,12 @@ def generate_florida_weather_map():
         mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='Isobar (RAP Model)'),
         mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
+        # Base-geography swatch for the GDOT/Census urban-area footprint that
+        # tints the terrain under the cities (zorder 0.6). Drawn here a touch
+        # denser than on the map (0.55 vs 0.35) so it still reads as a dark
+        # footprint against the white legend plate instead of washing out.
+        mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55,
+                       label='Urban Area'),
         
         mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]),
         mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]),
@@ -4941,8 +4996,8 @@ def generate_florida_weather_map():
     outline_legend(leg)
     outline_legend(leg_flight)
 
-    ax.add_artist(leg)
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg)
+    attach_legend(ax, leg_flight)
 
     # Both legends now exist: register them as fixed obstacles and run the
     # bounded placer so no city card lands under a legend, and dense clusters

@@ -56,6 +56,7 @@ except Exception:
 from matplotlib.colors import (ListedColormap, BoundaryNorm,
                                LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
+from fb_legend import attach_legend   # single-draw legend attach
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 log = logging.getLogger('radar_mrms')
@@ -887,7 +888,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                           title='Precip type', framealpha=0.82, facecolor='#0b1016',
                           edgecolor=GLASS_ACCENT, labelcolor='white')
         if prev_leg is not None:
-            ax.add_artist(prev_leg)
+            attach_legend(ax, prev_leg)
         if ptleg:
             ptleg.set_zorder(51)
             ptleg.get_title().set_color('white')

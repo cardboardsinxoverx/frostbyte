@@ -94,6 +94,7 @@ import pickle
 import time
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
+from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
 
@@ -3729,7 +3730,7 @@ def generate_georgia_weather_map():
         leg_alerts.get_title().set_color("red") 
         leg_alerts.get_title().set_fontweight("bold")
         for t in leg_alerts.get_texts(): t.set_color("black")
-        ax.add_artist(leg_alerts)
+        attach_legend(ax, leg_alerts)
 
     legend_handles = [
         mlines.Line2D([], [], color='black', marker='*', ls='None', ms=9, mec='darkblue', label='City Dot'),
@@ -3777,8 +3778,8 @@ def generate_georgia_weather_map():
     leg_flight.get_title().set_path_effects(white_stroke)
     for text in leg_flight.get_texts(): text.set_color('black'); text.set_path_effects(white_stroke)
 
-    ax.add_artist(leg) 
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg)
+    attach_legend(ax, leg_flight)
 
     try: PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     except: PROJECT_ROOT = os.getcwd()

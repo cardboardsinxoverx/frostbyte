@@ -33,6 +33,7 @@ import cartopy.crs as ccrs
 from shapely.geometry import Polygon as ShpPolygon
 
 import wwa_overlay as _wwa
+from fb_legend import attach_legend   # single-draw legend attach
 
 # state code -> (base module, base-map builder, state-polygon getter, full name)
 _STATES = {
@@ -233,13 +234,19 @@ def generate_state_md(state):
             t.set_fontweight("bold")
         if outline_legend:
             outline_legend(leg, accent="#B026FF")
-        ax.add_artist(leg)
+        attach_legend(ax, leg)
     else:
         ax.text(0.5, 0.5, "No Active Mesoscale\nDiscussions", transform=ax.transAxes,
                 ha="center", va="center", fontsize=20, fontweight="bold", color="white",
                 zorder=100, bbox=dict(boxstyle="round,pad=0.6", facecolor="#006400",
                                       edgecolor="white", linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground="black")])
+
+    # Base-layer key on its own plate; getattr-guarded like the other
+    # optional base hooks so an un-ported state module can't break the map.
+    _urban_legend = getattr(base, "add_urban_area_legend", None)
+    if _urban_legend:
+        _urban_legend(ax)
 
     print("• Saving...", flush=True)
     save_fig(fig, f"{state}_md")

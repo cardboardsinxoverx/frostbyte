@@ -75,6 +75,7 @@ from siphon.catalog import TDSCatalog
 
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
+from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -1185,7 +1186,7 @@ def run_mslp():
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     wm.outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "

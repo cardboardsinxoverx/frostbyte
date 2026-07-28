@@ -72,6 +72,7 @@ from siphon.catalog import TDSCatalog
 
 import weather_maps as wm
 import antarctica_weather_maps as ant   # reuse its PURE helpers + station list
+from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_map_watermark
 except Exception:
@@ -1003,7 +1004,7 @@ def render_jet300(lat_max, lon0, valid_dt):
                 leg.get_title().set_color('white')
                 leg.get_title().set_fontweight('bold')
                 wm.outline_legend(leg)
-                ax.add_artist(leg)
+                attach_legend(ax, leg)
             jet_note = ' · STJ/PFJ/AJ axes + ★ jet max'
     except Exception as e:
         logging.error(f"jet classification overlay failed (chart continues): {e}")

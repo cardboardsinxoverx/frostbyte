@@ -478,7 +478,7 @@ def _is_us_view(ax, extent=None):
         return False
 
 
-def _draw_us_counties(ax, alpha=0.95, linewidth=0.9, zorder=3.0, halo_lw=None,
+def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
                       extent=None, scale=None, color=None):
     """Dash-accent US county lines on any axes whose view is a US one.
 
@@ -570,16 +570,18 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.9, zorder=3.0, halo_lw=None,
         # texture difference keeps a county line from ever being mistaken for
         # a state line where they run parallel.
         _dash = (0, (2.4, 1.6))
-        # Counties keep their casing even on the black-geography analysis
-        # charts (draw_geo_black clears GEO_HALO): there the casing is the
-        # ONLY thing separating a steel county line from the black state
-        # lines, and the un-cased line was the invisible layer Evan flagged.
-        _halo_color = GEO_HALO or 'black'
+        # Inverted with the rest of the geography stack (2026-07-27): BLACK
+        # core outlined in the county tier's own steel accent, so counties
+        # match the coast/border/state look while the hue still separates
+        # them from the state lines. An UN-cased caller (halo_lw=0, the CPC
+        # insets) keeps the steel CORE instead -- a bare black hairline is
+        # the invisible-layer problem all over again.
         if _halo:
             ax.add_feature(_county_feature(scale), facecolor='none', linestyle=_dash,
-                           edgecolor=_halo_color, linewidth=_halo,
+                           edgecolor=color, linewidth=_halo,
                            alpha=min(1.0, a_z * 0.9), zorder=zorder - 0.05)
-        ax.add_feature(feat, facecolor='none', edgecolor=color, linestyle=_dash,
+        ax.add_feature(feat, facecolor='none',
+                       edgecolor='black' if _halo else color, linestyle=_dash,
                        linewidth=lw_z, alpha=a_z, zorder=zorder)
     except Exception as _ce:
         logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
@@ -679,11 +681,11 @@ def draw_geo_black(ax, **kw):
 
 
 def draw_geo_cyan(ax, color=None, **kw):
-    """`_draw_geo_features` in the shared accent boundary theme: CYAN coast +
-    borders over a BLACK halo, run heavier than the raw defaults. This is the
-    suite-wide treatment -- surface, upper-air, CAPE, PWAT, outlooks, WWA, the
-    polar discs -- so geography reads the same everywhere. ``color`` overrides
-    the accent (the jet-level / WV upper-air charts pass 'red').
+    """`_draw_geo_features` in the shared accent boundary theme: BLACK coast +
+    borders outlined in a CYAN halo, run heavier than the raw defaults. This is
+    the suite-wide treatment -- surface, upper-air, CAPE, PWAT, outlooks, WWA,
+    the polar discs -- so geography reads the same everywhere. ``color``
+    overrides the accent (the jet-level / WV upper-air charts pass 'red').
 
     Why not plain black (what these charts used to do): the surface temperature
     colormap runs white -> navy -> magenta -> cyan -> green -> yellow -> red ->
@@ -715,8 +717,13 @@ def draw_geo_cyan(ax, color=None, **kw):
     -- so black boundaries were never really visible on those either."""
     global COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO
     _prev = (COAST_COLOR, BORDER_COLOR, STATE_COLOR, GEO_HALO)
-    COAST_COLOR = BORDER_COLOR = STATE_COLOR = (color or GLASS_ACCENT)
-    GEO_HALO = 'black'
+    # Inverted 2026-07-27 (Evan): BLACK core outlined in the accent, matching
+    # the black-on-white isobar/height flip. Same contrast pair as before --
+    # where black fails the fill is dark and the accent halo carries the line;
+    # where the accent fails the fill is bright and the black core carries it
+    # -- the roles just swapped, so the worst-case ratios are unchanged.
+    COAST_COLOR = BORDER_COLOR = STATE_COLOR = 'black'
+    GEO_HALO = (color or GLASS_ACCENT)
     # US views run their states heavier: inside CONUS there is barely any
     # national border in frame, so the STATE line is the political read that
     # the country border carries abroad. A foreign province (Saudi governorate,
@@ -1126,6 +1133,7 @@ import matplotlib.image as mpimg
 from matplotlib.image import BboxImage
 from matplotlib.transforms import Bbox, TransformedBbox
 from matplotlib.legend_handler import HandlerBase
+from fb_legend import attach_legend   # single-draw legend attach
 
 ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons') + _os.sep
 FRONT_ICON_FILES = {
@@ -5607,7 +5615,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
     leg_waves.get_title().set_color('white')
     leg_waves.get_title().set_fontweight('bold')
     outline_legend(leg_waves)
-    ax.add_artist(leg_waves)
+    attach_legend(ax, leg_waves)
 
     return trough_count, ridge_count
 
@@ -7997,7 +8005,7 @@ def generate_mslp_temp_map():
     leg.get_title().set_fontweight('bold')
     leg.get_frame().set_linewidth(1.5)
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
 
     draw_glass_map_header(fig, "CONUS Surface Analysis & High-Terrain Adjusted MSLP Gradient",
@@ -8682,7 +8690,7 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     if src_note:
         ax.text(0.008, 0.012, src_note, transform=ax.transAxes, fontsize=8.5,
@@ -11641,7 +11649,7 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     if meta:
         ax.text(0.008, 0.012, meta, transform=ax.transAxes, fontsize=8.5,
@@ -12219,7 +12227,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 leg_jets.get_title().set_color('white')
                 leg_jets.get_title().set_fontweight('bold')
                 outline_legend(leg_jets)
-                ax.add_artist(leg_jets)
+                attach_legend(ax, leg_jets)
 
             print("="*50 + "\n")
 
@@ -12978,7 +12986,7 @@ def generate_wwa_map(radar=False, kind='conv'):
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     # Source / valid-time stamp, bottom-left.
     stamps = []
@@ -13157,7 +13165,7 @@ def generate_md_map(radar=False):
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     # Source / valid-time stamp, bottom-left.
     stamps = ["SPC MCDs · WPC MPDs via IEM"]

@@ -23,6 +23,7 @@ from pa_wx import (build_pa_base_map, fetch_and_plot_spc_outlooks,
 import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
 from datetime import datetime
+from fb_legend import attach_legend   # single-draw legend attach
 
 # SPC category -> (legend label, edge color, line width). Mirrors the SPC_COLORS
 # used inside fetch_and_plot_spc_outlooks so the legend swatches match the map.
@@ -83,7 +84,10 @@ def generate_pa_spc_map():
     for t in leg.get_texts():
         t.set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
+
+    # Base-layer key on its own plate (see add_urban_area_legend).
+    base.add_urban_area_legend(ax)
 
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, "pa_spc_outlook")

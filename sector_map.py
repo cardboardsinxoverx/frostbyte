@@ -544,6 +544,13 @@ class _MesoSignals(QObject):
     ready = pyqtSignal(str, object)
 
 
+class _PreviewSignals(QObject):
+    """Carries the off-thread live-imagery preview back to the GUI thread.
+    Payload: (QImage-or-None, caption, token) -- the token lets the handler
+    drop results from a fetch the user has already navigated away from."""
+    ready = pyqtSignal(object, str, int)
+
+
 class _BasemapSignals(QObject):
     """Carries the off-thread basemap-render result back to the GUI thread.
     `ready` payload is the rendered PNG path; `failed` carries an error string."""
@@ -860,6 +867,7 @@ class _BaseMapDialog(QDialog):
         mid = QHBoxLayout()
         mid.setSpacing(8)
         outer.addLayout(mid, stretch=1)
+        self._mid = mid          # subclasses append the live-preview pane here
 
         self.scene = QGraphicsScene(self)
         self.view = SectorMapView(self.scene, self)
@@ -888,6 +896,7 @@ class _BaseMapDialog(QDialog):
 
         bottom = QHBoxLayout()
         self.generate_chk = QCheckBox("Generate immediately on pick")
+        self._preview_installed = False
         self.generate_chk.setChecked(True)
         bottom.addWidget(self.generate_chk)
         bottom.addStretch(1)
@@ -957,6 +966,177 @@ class _BaseMapDialog(QDialog):
         return [min(lons) - pad, max(lons) + pad,
                 max(-85.0, min(lats) - pad), min(85.0, max(lats) + pad)]
 
+    # -- live-imagery preview pane ---------------------------------------
+    # A thumbnail of what the instrument is looking at RIGHT NOW, so the sector
+    # is chosen against real weather instead of an empty basemap. Deliberately
+    # ONE fetch per dialog open (per bird for satellite): both upstreams are
+    # shared public services -- RainViewer publishes a hard request ceiling and
+    # 429s past it -- so hover-driven refetching is not an option.
+    _PREVIEW_W = 300
+
+    def _install_preview(self, title="Current imagery"):
+        """Add the preview column. Safe to call once, from a subclass __init__
+        after the base chrome exists."""
+        if self._preview_installed:
+            return
+        self._preview_installed = True
+        self._preview_token = 0
+        self._preview_sig = _PreviewSignals()
+        self._preview_sig.ready.connect(self._on_preview_ready)
+
+        wrap = QWidget()
+        wrap.setFixedWidth(self._PREVIEW_W + 16)
+        col = QVBoxLayout(wrap)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+
+        head = QLabel(title)
+        head.setStyleSheet(f"color:{PAL['muted']}; font-weight:bold; font-size:11px;")
+        col.addWidget(head)
+
+        self.preview_img = QLabel("")
+        self.preview_img.setFixedWidth(self._PREVIEW_W)
+        self.preview_img.setMinimumHeight(self._PREVIEW_W)
+        self.preview_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_img.setStyleSheet(
+            f"background:{PAL['surface']}; border:1px solid {PAL['border']}; "
+            f"border-radius:6px; color:{PAL['muted']};")
+        col.addWidget(self.preview_img)
+
+        self.preview_cap = QLabel("")
+        self.preview_cap.setWordWrap(True)
+        self.preview_cap.setStyleSheet(f"color:{PAL['muted']}; font-size:11px;")
+        col.addWidget(self.preview_cap)
+        col.addStretch(1)
+
+        self._preview_wrap = wrap
+        self._mid.addWidget(wrap)
+
+    def _start_preview(self, worker, loading="Loading current imagery…"):
+        """Run `worker()` off-thread; it returns (QImage|None, caption) or None.
+        Results arriving after the next _start_preview call are discarded."""
+        if not self._preview_installed:
+            return
+        self._preview_token += 1
+        token = self._preview_token
+        self.preview_img.setText(loading)
+        self.preview_img.setPixmap(QPixmap())
+        self.preview_cap.setText("")
+        # Bind the signal object HERE, not inside the thread: by the time a slow
+        # fetch returns the dialog may be gone, and touching self.* from the
+        # worker would then race the Qt teardown.
+        sig = self._preview_sig
+
+        def _work():
+            try:
+                out = worker()
+            except Exception as e:                       # never take the dialog down
+                out = (None, f"Preview unavailable ({type(e).__name__}).")
+            if not out:
+                out = (None, "Preview unavailable.")
+            img, cap = out
+            try:
+                sig.ready.emit(img, cap, token)
+            except Exception:
+                pass                                     # dialog already closed
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def closeEvent(self, ev):
+        # Invalidate any in-flight fetch: a result landing after this is for a
+        # dialog the user has already dismissed.
+        self._preview_token = getattr(self, "_preview_token", 0) + 1
+        super().closeEvent(ev)
+
+    def _on_preview_ready(self, img, caption, token):
+        if token != getattr(self, "_preview_token", -1):
+            return                                       # stale fetch
+        try:
+            self.preview_img.isVisible()                 # touch: raises if deleted
+        except RuntimeError:
+            return
+        if img is None:
+            self.preview_img.setPixmap(QPixmap())
+            self.preview_img.setText(caption or "Preview unavailable.")
+            self.preview_cap.setText("")
+            return
+        pix = QPixmap.fromImage(img).scaled(
+            self._PREVIEW_W, self._PREVIEW_W,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        self.preview_img.setText("")
+        self.preview_img.setPixmap(pix)
+        self.preview_cap.setText(caption or "")
+
+
+def _composite_over_basemap(rgba, lon_c, lat_c, extent, ppd=3.0):
+    """Lay a lon/lat-gridded RGBA overlay onto this module's themed basemap for
+    the same extent, returning one RGB array -- bare radar echoes on a
+    transparent field give no clue WHERE the storms are.
+
+    The overlay grid is NOT the basemap grid: RainViewer tiles are Web
+    Mercator, so their row spacing is non-linear in latitude while the cartopy
+    basemap is plain equirectangular. Pasting one on the other would slide the
+    echoes several degrees north/south across CONUS, so each basemap row/column
+    is matched to its nearest source cell instead. Nearest-neighbour is right
+    here: interpolating would smear the palette's category edges.
+
+    Best-effort -- returns None on any failure so the caller can fall back to
+    the bare overlay."""
+    try:
+        import numpy as _np
+        from PIL import Image as _PILImage
+
+        path = _ensure_basemap_png(_basemap_path(extent, ppd), extent, ppd)
+        base = _PILImage.open(path).convert("RGBA")
+        W, H = base.size
+        lon0, lon1, lat0, lat1 = extent
+
+        src_lon = _np.asarray(lon_c, dtype=float)
+        src_lat = _np.asarray(lat_c, dtype=float)
+        want_lon = _np.linspace(lon0, lon1, W)
+        want_lat = _np.linspace(lat1, lat0, H)        # image row 0 = north
+
+        def _nearest(src, want):
+            flip = src[0] > src[-1]                   # tiles run north->south
+            s = src[::-1] if flip else src
+            i = _np.clip(_np.searchsorted(s, want), 0, len(s) - 1)
+            i_lo = _np.clip(i - 1, 0, len(s) - 1)
+            i = _np.where(_np.abs(s[i_lo] - want) < _np.abs(s[i] - want), i_lo, i)
+            return (len(src) - 1 - i) if flip else i
+
+        rows = _nearest(src_lat, want_lat)
+        cols = _nearest(src_lon, want_lon)
+        over = _np.asarray(rgba)[rows][:, cols]
+        if over.ndim != 3 or over.shape[2] != 4:
+            return None
+
+        ov = _PILImage.fromarray(_np.ascontiguousarray(over.astype(_np.uint8)), "RGBA")
+        return _np.asarray(_PILImage.alpha_composite(base, ov).convert("RGB"))
+    except Exception:
+        return None
+
+
+def _qimage_from_array(arr):
+    """(H,W,3) or (H,W,4) uint8 numpy array -> a self-owned QImage.
+
+    .copy() is REQUIRED: QImage wraps the buffer without taking a reference, so
+    without it the array is freed on return from the worker and the widget
+    paints garbage (or segfaults)."""
+    from PyQt6.QtGui import QImage
+    import numpy as _np
+    a = _np.ascontiguousarray(arr)
+    if a.dtype != _np.uint8:
+        a = a.astype(_np.uint8)
+    h, w = a.shape[:2]
+    if a.ndim == 3 and a.shape[2] == 4:
+        fmt, stride = QImage.Format.Format_RGBA8888, 4 * w
+    elif a.ndim == 3 and a.shape[2] == 3:
+        fmt, stride = QImage.Format.Format_RGB888, 3 * w
+    else:
+        return None
+    return QImage(a.tobytes(), w, h, stride, fmt).copy()
+
 
 # ---------------------------------------------------------------------------
 # Satellite picker
@@ -988,6 +1168,7 @@ class SatSectorMapDialog(_BaseMapDialog):
         self._meso_sig.ready.connect(self._on_meso_ready)
         self._meso_token = 0          # bumped per rebuild to drop stale fetches
         self._geo_panel = None
+        self._install_preview("CURRENT VIEW")
         self._rebuild()
 
     def on_pick(self, key, label):
@@ -1043,6 +1224,46 @@ class SatSectorMapDialog(_BaseMapDialog):
 
         if self._meso_labels and self._geo_panel is not None:
             self._start_meso_fetch(bird)
+
+        self._start_bird_preview(bird)
+
+    # -- live full-disk preview for the selected bird ----------------------
+    # SLIDER id per bird, matched on the bird's combo label. IODC is checked
+    # BEFORE the generic Meteosat test, else "Meteosat-9 (IODC)" would fall
+    # through to the 0-degree prime satellite.
+    @staticmethod
+    def _slider_id_for_bird(bird):
+        b = (bird or "").lower()
+        if "goes-19" in b or "goes19" in b or "east" in b:
+            return "goes-19"
+        if "goes-18" in b or "goes18" in b or "west" in b:
+            return "goes-18"
+        if "himawari" in b:
+            return "himawari"
+        if "iodc" in b or "meteosat-9" in b or "45.5" in b:
+            return "meteosat-9"
+        if "meteosat" in b:
+            return "meteosat-0deg"
+        return None
+
+    def _start_bird_preview(self, bird):
+        sat_id = self._slider_id_for_bird(bird)
+        if sat_id is None:
+            self._start_preview(lambda: (None, "No live preview for this bird."))
+            return
+
+        def _work():
+            # zoom 0 = SLIDER's single lowest-res tile: one HTTP GET for a whole
+            # disk, which is all a 300 px thumbnail can show anyway.
+            import sat as _sat
+            out = _sat.fetch_himawari_geocolor(zoom=0, slider_sat=sat_id,
+                                               product="geocolor")
+            if not out:
+                return (None, "Live imagery unavailable right now.")
+            arr, ts = out
+            return (_qimage_from_array(arr), f"GeoColor · {ts}")
+
+        self._start_preview(_work, loading=f"Loading {sat_id} full disk…")
 
     # -- live mesoscale-floater positions (fetched off-thread from S3) -----
     def _start_meso_fetch(self, bird):
@@ -1213,6 +1434,40 @@ class RadarMapDialog(_BaseMapDialog):
                              title=label)
             x += panel.width + 18.0
         self.view.fit_all()
+
+        self._install_preview("CURRENT ECHOES")
+        self._start_radar_preview()
+
+    def _start_radar_preview(self):
+        """One low-zoom RainViewer mosaic over CONUS, so the region is picked
+        against where the echoes actually are.
+
+        RainViewer, not MRMS: the MRMS path renders from GRIB (a multi-second
+        download + decode per region), which is far too heavy to run on dialog
+        open. RainViewer already backs radar_world.py and serves a pre-rendered
+        tile mosaic. ONE fetch per open at zoom 3 -- the service publishes a
+        request ceiling and 429s past it, so this must not follow the cursor."""
+        extent = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
+
+        def _work():
+            import numpy as _np
+            import radar_world as _rw
+            man = _rw.fetch_manifest()
+            host = man.get("host", "")
+            frames = ((man.get("radar") or {}).get("past") or [])
+            if not host or not frames:
+                return (None, "RainViewer returned no recent frames.")
+            last = frames[-1]
+            lon_c, lat_c, rgba = _rw._stitch_tiles(host, last["path"], extent, 3)
+            import datetime as _dt
+            ts = _dt.datetime.fromtimestamp(
+                last.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            comp = _composite_over_basemap(rgba, lon_c, lat_c, extent)
+            return (_qimage_from_array(comp if comp is not None else rgba),
+                    f"RainViewer composite · {ts}\nPreview only — picking a "
+                    f"region renders the full NOAA MRMS mosaic.")
+
+        self._start_preview(_work, loading="Loading current echoes…")
 
     # -- SPC sub-sector grid (dashed N×N boxes, cells overlap ~10%) -------
     def _on_grid_change(self, idx):

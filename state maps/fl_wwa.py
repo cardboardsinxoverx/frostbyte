@@ -32,6 +32,7 @@ import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 from datetime import datetime
 from shapely.geometry import Polygon as ShpPolygon
+from fb_legend import attach_legend   # single-draw legend attach
 
 # SPC watches (keyless, from IEM -- same host the METAR/radar feeds use):
 # parallelogram boxes. Mesoscale discussions (SPC MCDs / WPC MPDs) now live on
@@ -442,7 +443,7 @@ def generate_fl_wwa_map(kind='conv'):
             t.set_color("black")
             t.set_fontweight("bold")
         outline_legend(leg, accent='red')
-        ax.add_artist(leg)
+        attach_legend(ax, leg)
     else:
         ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
                            'nonconv': "No Active Non-Convective\nWatches or Warnings",
@@ -452,6 +453,10 @@ def generate_fl_wwa_map(kind='conv'):
                 bbox=dict(boxstyle="round,pad=0.6", facecolor='#006400',
                           edgecolor='white', linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
+
+    # Base-layer key on its own plate -- drawn in BOTH branches above
+    # (the all-clear banner path has no legend of its own).
+    base.add_urban_area_legend(ax)
 
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, {'conv': "fl_wwa_alerts",
