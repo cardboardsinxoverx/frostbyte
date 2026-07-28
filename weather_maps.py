@@ -402,6 +402,20 @@ GEO_HALO     = None
 #                    and leave this flag OFF, so there is never a double-draw.
 DRAW_INTL_ROADS = False
 DRAW_US_ROADS   = False
+# Per-chart road restyle, honoured by BOTH road drawers (US Interstates AND the
+# Natural Earth international net) so a chart that recolours its roads gets the
+# whole net, on CONUS and overseas alike. None = the suite default white casing
+# with a thin black core. run_upper_air_pipeline sets/restores it per product.
+ROAD_STYLE = None   # {'casing_color','casing_lw','core_color','core_lw'} or None
+# Default road core. Chartreuse measures as the ONLY hue that never sinks into
+# any fill this suite uses: 5th-pct dE76 against the worst ramp is 65 (mean 85),
+# where the old WHITE core scored 4 (mean 15) -- white was invisible somewhere on
+# essentially every chart, leaving a 0.7-wide black line to carry the whole net.
+# It is also clear of every existing line family (nearest is gold at dE 50, and
+# roads are solid where isotherms are dashed). Tightest fill anywhere is the WPC
+# ERO 'Slight' yellow at dE 31 -- still above the ~25 vanish threshold, and those
+# bands are alpha-blended, so the black casing carries the separation regardless.
+ROAD_ACCENT = '#B2FF00'
 # --- Shared reference-layer z band -------------------------------------------
 # Bottom-to-top stacking of the reference stack every product shares:
 #   roads 9.5-11  ->  city dots  ->  Interstate shields 11.5/11.6  ->  STATION
@@ -7432,12 +7446,13 @@ def _get_major_road_geoms():
     return geoms
 
 
-def draw_major_roads(ax, extent=None, white_lw=1.4, black_lw=0.55,
+def draw_major_roads(ax, extent=None, casing_lw=2.18, core_lw=1.09,
                      zorder=9.5, max_span=150.0):
     """Overlay Natural Earth major highways -- the international interstate
     equivalent -- on `ax`, clipped to the current view for speed. Mirrors the
-    CONUS Interstate styling: a white halo with a thin black core so the net
-    reads over both bright temperature fills and satellite imagery.
+    CONUS Interstate styling (a chartreuse core rimmed in black) at ~0.78x the
+    line weight, so the overseas net reads as the same family without
+    out-shouting it.
 
     extent    [W, E, S, N]; taken from the axis (falling back to the module
               EXTENT) when None.
@@ -7465,26 +7480,52 @@ def draw_major_roads(ax, extent=None, white_lw=1.4, black_lw=0.55,
            if not (b[2] < W - pad or b[0] > E + pad or b[3] < S - pad or b[1] > N + pad)]
     if not vis:
         return
-    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor='white',
-                      facecolor='none', linewidth=white_lw, zorder=zorder, alpha=0.85)
-    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor='black',
-                      facecolor='none', linewidth=black_lw, zorder=zorder + 0.1, alpha=0.9)
+    st = ROAD_STYLE or {}
+    if st:
+        # Override widths are quoted for the heavier Interstate net; this one
+        # runs ~0.78x that by default, so scale to keep the two in proportion.
+        casing_c, core_c = st['casing_color'], st['core_color']
+        c_lw, k_lw = st['casing_lw'] * 0.78, st['core_lw'] * 0.78
+    else:
+        casing_c, core_c, c_lw, k_lw = 'black', ROAD_ACCENT, casing_lw, core_lw
+    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor=casing_c,
+                      facecolor='none', linewidth=c_lw, zorder=zorder, alpha=0.85)
+    ax.add_geometries(vis, ccrs.PlateCarree(), edgecolor=core_c,
+                      facecolor='none', linewidth=k_lw, zorder=zorder + 0.1, alpha=0.9)
 
 
-def draw_interstates_from_shapefile(ax, shapefile=INTERSTATES_SHP):
+def draw_interstates_from_shapefile(ax, shapefile=INTERSTATES_SHP,
+                                    casing_color='black', casing_lw=2.8,
+                                    core_color=ROAD_ACCENT, core_lw=1.4):
+    """US Interstates as a two-pass line: a wide `casing` with a narrower `core`
+    drawn over it. The default is a chartreuse road RIMMED in black.
+
+    It used to be the inverse -- a white road with a thin black centre -- which
+    measured badly against every fill in the suite (see ROAD_ACCENT). A DARK
+    casing is the robust choice: it separates the road from the light regions
+    that swallowed white, and where the fill is dark and the casing disappears,
+    the bright core still carries the line on its own.
+
+    Per-chart overridable, both by argument and by the ROAD_STYLE global (which
+    also reaches the international net -- see run_upper_air_pipeline)."""
+    st = ROAD_STYLE or {}
+    casing_color = st.get('casing_color', casing_color)
+    casing_lw = st.get('casing_lw', casing_lw)
+    core_color = st.get('core_color', core_color)
+    core_lw = st.get('core_lw', core_lw)
     if not os.path.exists(shapefile):
         logging.error(f"Shapefile not found: {shapefile}")
         return
     try:
         reader = shpreader.Reader(shapefile)
         road_geoms = list(reader.geometries())
-        
+
         if road_geoms:
-            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor='white', 
-                              facecolor='none', linewidth=1.8, zorder=10, alpha=0.85)
-            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor='black', 
-                              facecolor='none', linewidth=0.7, zorder=11, alpha=0.95)
-    except Exception as e: 
+            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor=casing_color,
+                              facecolor='none', linewidth=casing_lw, zorder=10, alpha=0.85)
+            ax.add_geometries(road_geoms, ccrs.PlateCarree(), edgecolor=core_color,
+                              facecolor='none', linewidth=core_lw, zorder=11, alpha=0.95)
+    except Exception as e:
         logging.error(f"Failed to draw interstates: {e}")
 
 # --- On-map text placement (shared by CONUS + every regional adapter) --------
@@ -7632,7 +7673,7 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     use it (with a 4 °C interval) to demote their isotherms to a background
     layer under the isohumes. Colors and the casing are per-chart overridable
     for fills that swallow the defaults (see generate_upper_air_map): the
-    temperature charts keep cyan/red but flip the casing to WHITE (the halo
+    temperature charts keep cyan/red but flip the casing to DARK GREY (the halo
     carries the contrast where line hue == fill hue, same trick as the surface
     draw_labeled_isotherms), and the vorticity chart runs both tiers gold."""
     levels_cold = np.arange(-90, 1, levels_interval)
@@ -11902,11 +11943,18 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                alpha=0.6)
             elif variable == 'temperature':
                 # Same-hue trap: cyan/red lines + labels vanish into the
-                # RdYlBu_r fill's own blue/red ends. White casing carries the
-                # contrast instead (heights stay white-SOLID-black-cased, so
-                # the families remain distinct).
+                # RdYlBu_r fill's own blue/red ends, so the CASING carries the
+                # contrast. It used to be white, which failed across the ramp's
+                # pale-yellow middle -- measured in CIE L*, white sits within
+                # dL*<20 of 40% of RdYlBu_r. This dark grey clears the fill
+                # (which bottoms out at L*28) over all but 15% of the ramp, and
+                # stays dL* 49/34 from the cyan/orange lines it has to separate.
+                # Mid greys are NOT usable here: #909090 lands dL* 2-13 from
+                # those same line colours and swallows them. Kept off pure black
+                # (dL* 24) so the isotherm family still reads apart from the
+                # white-SOLID-black-cased heights.
                 draw_isotherms(ax, grid_x, grid_y, temp_c,
-                               casing_color='white')
+                               casing_color='#383838')
             elif variable == 'vorticity':
                 # Seismic fill is saturated blue/red everywhere the chart
                 # matters; the (all-cold at 500 hPa) cyan tier sank into the
@@ -12301,7 +12349,34 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
     forecast VALID time here so the map header and filename reflect it."""
     if run_date is None:
         run_date = analysis_stamp()
-    
+
+    # Wind-speed charts run a YlOrBr fill, the one ramp where CYAN beats the
+    # chartreuse default outright (5th-pct dE 68 vs 65) -- and it puts the
+    # suite's own accent on its flagship charts. Keyed on the COLORMAP, not the
+    # level, so it follows the family (925/850/500) and can never leak onto the
+    # 300/200 jet charts, whose 'cool' fill IS cyan (dE 6 -- the road would
+    # vanish; that is also why their geography already flips to red).
+    #
+    # Set HERE rather than at the draw call because every one of these charts
+    # routes through this pipeline (CONUS analysis, SPC sectors, forecast_maps
+    # and all nine OCONUS adapters), and it has to reach the international road
+    # net as well as the US Interstates.
+    global ROAD_STYLE
+    _prev_road_style = ROAD_STYLE
+    if variable == 'wind_speed' and cmap == 'YlOrBr':
+        ROAD_STYLE = {'casing_color': 'black', 'casing_lw': 2.8,
+                      'core_color': GLASS_ACCENT, 'core_lw': 1.4}
+    try:
+        _run_upper_air_pipeline_body(level, variable, cmap, title, cb_label, levels,
+                                     wv_background, plot_vort_max, file_tag, run_date)
+    finally:
+        ROAD_STYLE = _prev_road_style
+
+
+def _run_upper_air_pipeline_body(level, variable, cmap, title, cb_label, levels,
+                                 wv_background, plot_vort_max, file_tag, run_date):
+    """The pipeline proper. Split out so run_upper_air_pipeline can wrap it in
+    the ROAD_STYLE save/restore without indenting the whole body."""
     grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(level, EXTENT)
     
     sat_ds, sat_var, wv_composite = None, None, None
