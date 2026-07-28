@@ -4627,7 +4627,7 @@ def generate_louisiana_weather_map():
 
     glossy_icon_cache = {}
     MESO_ICON_SIZE_PX = 24  
-    MESO_ZOOM = 0.30        
+    MESO_ZOOM = 0.235        
 
     for station in valid_mesonet_for_plot:
         lat, lon = station['lat'], station['lon']
@@ -4635,7 +4635,7 @@ def generate_louisiana_weather_map():
         temp_int = int(round(temp))
         
         # Reduced linewidth to 0.4 for a cleaner look
-        ax.scatter(lon, lat, s=120, c="#1900FF", marker='s', 
+        ax.scatter(lon, lat, s=73, c="#1900FF", marker='s', 
                    edgecolors='black', linewidth=0.4, 
                    transform=ccrs.PlateCarree(), zorder=9.5)
 
@@ -4653,11 +4653,11 @@ def generate_louisiana_weather_map():
         ax.add_artist(ab)
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
-                          fontsize=4.5, fontweight='bold', color='white',
+                          fontsize=3.5, fontweight='bold', color='white',
                           ha='center', va='center', 
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke as well
-        t_label.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
+        t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
     print("Done. ✅")
 
     # ==========================================
@@ -4667,7 +4667,7 @@ def generate_louisiana_weather_map():
     
     marble_icon_cache = {}
     MARBLE_SIZE_PX = 24
-    MARBLE_ZOOM = 0.30
+    MARBLE_ZOOM = 0.235
 
     for station in valid_gdot_for_plot:
         lat, lon = station['lat'], station['lon']
@@ -4678,7 +4678,7 @@ def generate_louisiana_weather_map():
         temp_int = int(round(temp))
         
         # Reduced linewidth to 0.4
-        ax.scatter(lon, lat, s=120, c="#9C00A1", marker='o', 
+        ax.scatter(lon, lat, s=73, c="#9C00A1", marker='o', 
                    edgecolors='black', linewidth=0.4, 
                    transform=ccrs.PlateCarree(), zorder=9.5)
         
@@ -4696,11 +4696,11 @@ def generate_louisiana_weather_map():
         ax.add_artist(ab)
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
-                          fontsize=4.5, fontweight='bold', color='white',
+                          fontsize=3.5, fontweight='bold', color='white',
                           ha='center', va='center', 
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke
-        t_label.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
+        t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
     print("Done. ✅")
 
     # ==========================================
