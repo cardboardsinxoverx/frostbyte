@@ -1069,6 +1069,16 @@ class _BaseMapDialog(QDialog):
         self.preview_cap.setText(caption or "")
 
 
+def _preview_ppd(extent, target_px=320.0):
+    """Pixels-per-degree that renders `extent` at roughly the preview pane's
+    width. A fixed ppd cannot serve both: at 3 px/deg the 59-deg CONUS view is a
+    sane 177 px wide, but a 12-deg sector collapses to 36 px and the pane shows
+    a blurry upscale. Clamped so a tiny sector doesn't demand a huge basemap
+    render (cost scales with ppd squared)."""
+    span = max(float(extent[1]) - float(extent[0]), 0.5)
+    return max(3.0, min(48.0, target_px / span))
+
+
 def _composite_over_basemap(rgba, lon_c, lat_c, extent, ppd=3.0):
     """Lay a lon/lat-gridded RGBA overlay onto this module's themed basemap for
     the same extent, returning one RGB array -- bare radar echoes on a
@@ -1469,9 +1479,17 @@ class RadarMapDialog(_BaseMapDialog):
         RainViewer, not MRMS: the MRMS path renders from GRIB (a multi-second
         download + decode per region), which is far too heavy to run on dialog
         open. RainViewer already backs radar_world.py and serves a pre-rendered
-        tile mosaic. ONE fetch per open at zoom 3 -- the service publishes a
-        request ceiling and 429s past it, so this must not follow the cursor."""
+        tile mosaic. ONE fetch per open -- the service publishes a request
+        ceiling and 429s past it, so this must not follow the cursor. Hovering a
+        sector re-crops the grid cached here, with no further network."""
         extent = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
+        self._rv_cache = None
+        self._rv_extra = []
+
+        def ts_of(frame):
+            import datetime as _dt
+            return _dt.datetime.fromtimestamp(
+                frame.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
         def _work():
             import numpy as _np
@@ -1482,16 +1500,123 @@ class RadarMapDialog(_BaseMapDialog):
             if not host or not frames:
                 return (None, "RainViewer returned no recent frames.")
             last = frames[-1]
-            lon_c, lat_c, rgba = _rw._stitch_tiles(host, last["path"], extent, 3)
-            import datetime as _dt
-            ts = _dt.datetime.fromtimestamp(
-                last.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            comp = _composite_over_basemap(rgba, lon_c, lat_c, extent)
+            # zoom 4, not 3: 8 tiles instead of 4 (still trivial against the
+            # request ceiling) but 35 px/deg instead of 17, which is what makes
+            # the per-sector crops legible -- a 7-deg sector lands at ~245 px,
+            # filling the pane. The decoded grid is cached so hovering a sector
+            # re-crops LOCALLY and never touches the network again.
+            lon_c, lat_c, rgba = _rw._stitch_tiles(host, last["path"], extent, 4)
+            self._rv_cache = (lon_c, lat_c, rgba, ts_of(last))
+            ts = ts_of(last)
+            comp = _composite_over_basemap(rgba, lon_c, lat_c, extent,
+                                           ppd=_preview_ppd(extent))
             return (_qimage_from_array(comp if comp is not None else rgba),
                     f"RainViewer composite · {ts}\nPreview only — picking a "
                     f"region renders the full NOAA MRMS mosaic.")
 
         self._start_preview(_work, loading="Loading current echoes…")
+
+    # -- per-sector preview on hover -------------------------------------
+    # Cropped from the mosaic _start_radar_preview already cached, so this is
+    # pure local work: no RainViewer request follows the cursor. Debounced so a
+    # sweep across the map doesn't queue a basemap render per box it grazes.
+    _HOVER_DEBOUNCE_MS = 350
+
+    def on_hover(self, item):
+        super().on_hover(item)
+        if not getattr(self, "_preview_installed", False):
+            return
+        t = getattr(self, "_hover_timer", None)
+        if t is not None:
+            t.stop()
+        key = getattr(item, "key", None)
+        extent = getattr(item, "extent", None)
+        label = getattr(item, "label", "")
+        if extent is None or getattr(self, "_rv_cache", None) is None:
+            return
+        if key == getattr(self, "_preview_key", None):
+            return                      # already showing this one
+        from PyQt6.QtCore import QTimer
+        t = QTimer(self)
+        t.setSingleShot(True)
+        t.timeout.connect(lambda: self._show_sector_preview(key, label, list(extent)))
+        t.start(self._HOVER_DEBOUNCE_MS)
+        self._hover_timer = t
+
+    def _show_sector_preview(self, key, label, extent):
+        cache = getattr(self, "_rv_cache", None)
+        if cache is None:
+            return
+        lon_c, lat_c, rgba, ts = cache
+        self._preview_key = key
+
+        def _work():
+            import numpy as _np
+            lo = _np.asarray(lon_c, dtype=float)
+            la = _np.asarray(lat_c, dtype=float)
+            W, E, S, N = extent
+            jx = _np.where((lo >= W) & (lo <= E))[0]
+            iy = _np.where((la >= S) & (la <= N))[0]
+            _lo, _la, _rgba, _ts = lo, la, rgba, ts
+            if jx.size < 4 or iy.size < 4:
+                # Outside the cached grid -- an OCONUS inset (Alaska, Hawaii,
+                # PR, Guam) sits far from the CONUS fetch. RainViewer IS global,
+                # so fetch that box once and keep it. Bounded on purpose: one
+                # fetch per distinct area, at most _MAX_EXTRA_GRIDS per dialog,
+                # and only after the cursor has settled -- this must never turn
+                # into a request per hover.
+                got = self._grid_for(extent)
+                if got is None:
+                    return (None, f"{label}\nLive echoes unavailable here.")
+                _lo, _la, _rgba, _ts = got
+                jx = _np.where((_lo >= W) & (_lo <= E))[0]
+                iy = _np.where((_la >= S) & (_la <= N))[0]
+                if jx.size < 4 or iy.size < 4:
+                    return (None, f"{label}\nLive echoes unavailable here.")
+            sub = _np.asarray(_rgba)[iy.min():iy.max() + 1, jx.min():jx.max() + 1]
+            comp = _composite_over_basemap(sub, _lo[jx.min():jx.max() + 1],
+                                           _la[iy.min():iy.max() + 1], extent,
+                                           ppd=_preview_ppd(extent))
+            img = _qimage_from_array(comp if comp is not None else sub)
+            return (img, f"{label}\nRainViewer · {_ts}")
+
+        self._start_preview(_work, loading=f"Cropping {label}…")
+
+    _MAX_EXTRA_GRIDS = 5        # OCONUS domains: alaska / hawaii / pr / guam
+
+    def _grid_for(self, extent):
+        """Mosaic covering `extent`, fetched once and reused. Runs on the
+        preview worker thread, never on the GUI thread. Returns
+        (lon, lat, rgba, ts) or None."""
+        import numpy as _np
+        pad = 0.5
+        W, E, S, N = extent
+        for (lo, la, rgba, ts) in getattr(self, "_rv_extra", []):
+            if (lo.min() <= W + pad and lo.max() >= E - pad
+                    and la.min() <= S + pad and la.max() >= N - pad):
+                return (lo, la, rgba, ts)
+        extra = getattr(self, "_rv_extra", [])
+        if len(extra) >= self._MAX_EXTRA_GRIDS:
+            return None
+        try:
+            import radar_world as _rw
+            man = _rw.fetch_manifest()
+            host = man.get("host", "")
+            frames = ((man.get("radar") or {}).get("past") or [])
+            if not host or not frames:
+                return None
+            last = frames[-1]
+            box = [W - 1.0, E + 1.0, max(-84.0, S - 1.0), min(84.0, N + 1.0)]
+            lo, la, rgba = _rw._stitch_tiles(host, last["path"], box, 4)
+            import datetime as _dt
+            ts = _dt.datetime.fromtimestamp(
+                last.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            got = (_np.asarray(lo, dtype=float), _np.asarray(la, dtype=float), rgba, ts)
+            extra.append(got)
+            self._rv_extra = extra
+            return got
+        except Exception:
+            return None
 
     # -- SPC sub-sector grid (dashed N×N boxes, cells overlap ~10%) -------
     def _on_grid_change(self, idx):
