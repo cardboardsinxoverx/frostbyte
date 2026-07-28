@@ -89,8 +89,8 @@ def _watch_style(props):
 FLOOD_STYLES = {
     "Flash Flood Warning": ("#00441B", "xxx"),  # darkest green, dense cross  (most urgent)
     "Flood Warning":       ("#006D2C", "///"),  # deep green,    dense diagonal
-    "Flash Flood Watch":   ("#238B45", "xx"),   # mid green,     sparse cross
-    "Flood Watch":         ("#41AB5D", "//"),   # lighter green, sparse diagonal
+    "Flash Flood Watch":   ("#238B45", None),   # mid green,     NO hatch (watch)
+    "Flood Watch":         ("#41AB5D", None),   # lighter green, NO hatch (watch)
     "Flood Advisory":      ("#74C476", ".."),   # pale green,    dots          (least urgent)
 }
 
@@ -108,7 +108,7 @@ def _flood_style(event):
     if "Warning" in event:
         return ("#006D2C", "///")
     if "Watch" in event:
-        return ("#41AB5D", "//")
+        return ("#41AB5D", None)
     return ("#74C476", "..")
 
 
@@ -201,12 +201,15 @@ def _is_convective(alert):
 
 def _tier_hatch(event):
     """Product-tier hatch shared by every non-flood event so the tier reads at a
-    glance: diagonal = Warning, cross = Watch, dots = Advisory, sparse = other."""
+    glance: diagonal = Warning, dots = Advisory, bars = other. WATCHES get NONE
+    -- a watch is a county-wide 'could happen', and texturing it made it shout
+    over the storm-based warning drawn inside it; its colour and translucent
+    fill still place it. Mirrors wwa_overlay._tier_hatch."""
     e = event or ""
     if "Warning" in e:
         return "///"
     if "Watch" in e:
-        return "xxx"
+        return None
     if "Advisory" in e:
         return ".."
     return "||"

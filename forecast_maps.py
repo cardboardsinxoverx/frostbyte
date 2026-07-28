@@ -1263,9 +1263,9 @@ def run_mslp():
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
     skip = 13
-    ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-             g_u[::skip, ::skip], g_v[::skip, ::skip],
-             transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+    wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                           g_u[::skip, ::skip], g_v[::skip, ::skip],
+                           transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
 
     wm.draw_major_cities(ax)
 

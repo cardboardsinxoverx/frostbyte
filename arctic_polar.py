@@ -513,7 +513,7 @@ def _shortwave_axes(ax, d, level, max_axes=9):
         return (0, 0)
 
 
-def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=5.5, zorder=2.5):
+def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=None, zorder=2.5):
     """Wind barbs with EVEN PROJECTED spacing: regrid_shape regrids the vectors
     onto the stereographic grid, so density is uniform across the disc — a naive
     lat/lon stride would bunch barbs absurdly toward the pole. Pass the RAW
@@ -521,11 +521,12 @@ def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=5.5, zorder=2.5
     flip_barb: SH convention, barbs point to the low-pressure side.
     Family styling: surface charts use length 5.5 / zorder 2.5, upper-air charts
     length 6 / zorder 4 (the engine's generate_upper_air_map values)."""
-    return ax.barbs(np.asarray(lon), np.asarray(lat),
-                    np.asarray(u_kt), np.asarray(v_kt),
-                    transform=ccrs.PlateCarree(), regrid_shape=n,
-                    length=length, linewidth=0.6, color=color,
-                    zorder=zorder)
+    return wm.barb_style(
+        ax.barbs(np.asarray(lon), np.asarray(lat),
+                 np.asarray(u_kt), np.asarray(v_kt),
+                 transform=ccrs.PlateCarree(), regrid_shape=n,
+                 length=wm.BARB_LEN if length is None else length,
+                 linewidth=wm.BARB_LW, color=color, zorder=zorder), color)
 
 
 # Per-station label nudges in POINTS (dx, dy from the dot). The Svalbard cluster
@@ -697,7 +698,7 @@ def render_z500(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon_c, lat_c, hgt_c / 10.0, np.arange(450, 601, 12))
     # Upper-air family barbs; vorticity charts run the denser engine spacing.
     _barbs(ax, d['lon'], d['lat'], np.asarray(u) * 1.94384, np.asarray(v) * 1.94384,
-           n=28, length=6, zorder=4)
+           n=28, zorder=4)
     # Vort-max markers (family styling: yellow X + value), detected on the
     # UNCLIPPED smoothed field (clipping makes tied plateaus that spray markers),
     # kept off the pole singularity zone AND off the rim (a half-clipped X with
@@ -855,7 +856,7 @@ def render_jet300(lat_min, lon0, valid_dt):
         pass
     # Projected-coords house heights; 24-dam (vs the sector 4) suits the disc.
     _house_contours(ax, proj, lon_c, lat_c, hgt_c / 10.0, np.arange(780, 991, 24))
-    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, zorder=4)
 
     # ---- jet classification & axes (engine machinery, disc-adapted) ----
     jet_note = ''
@@ -1145,7 +1146,7 @@ def render_t500(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon, lat, hgt / 10.0, np.arange(450, 601, 12))
     _barbs(ax, d['lon'], d['lat'],
            np.asarray(d['u']) * 1.94384, np.asarray(d['v']) * 1.94384,
-           length=6, zorder=4)
+           zorder=4)
     _shortwave_axes(ax, d, 50000)
     _finish(fig, ax, cf, '500 hPa Temperature (°C)',
             _fx('GFS Analysis — Arctic: 500 hPa Temperature & Heights'),
@@ -1173,7 +1174,7 @@ def render_wind500(lat_min, lon0, valid_dt):
     # 450-based ladder (not the engine's 480): keeps the whole disc on scale
     # from the NH polar-vortex 500-hPa lows to the sub-Arctic ridge.
     _house_contours(ax, proj, lon, lat, hgt_c / 10.0, np.arange(450, 601, 12))
-    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     _shortwave_axes(ax, d, 50000)
     _finish(fig, ax, cf, 'Wind Speed (knots)',
             _fx('GFS Analysis — Arctic: 500-hPa Wind Speeds and Heights'),
@@ -1219,7 +1220,7 @@ def render_wind850(lat_min, lon0, valid_dt):
     for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=8, fontsize=9):
         lb.set_fontweight('bold'); lb.set_color('white')
         lb.set_path_effects([pe.withStroke(linewidth=2.6, foreground='black'), pe.Normal()])
-    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     fig.text(0.045, 0.884, "Interior >1400 m masked — the 850 hPa surface is below the ice there",
              ha='left', va='bottom', fontsize=8.5, color='#ffd27f',
              path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
@@ -1256,7 +1257,7 @@ def render_rh700(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon, lat, hgt_c / 10.0, np.arange(210, 347, 8))
     _barbs(ax, d['lon'], d['lat'],
            np.asarray(d['u']) * 1.94384, np.asarray(d['v']) * 1.94384,
-           length=6, zorder=4)
+           zorder=4)
     # engine must see the SAME masked heights the contours show —
     # unmasked, it happily finds 'valleys' in underground heights
     # over the >2800 m domes and draws axes the drawn field can't
@@ -1298,7 +1299,7 @@ def render_divcon300(lat_min, lon0, valid_dt):
     except Exception:
         pass
     _house_contours(ax, proj, lon_c, lat_c, np.asarray(hgt_c) / 10.0, np.arange(780, 991, 24))
-    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, zorder=4)
     _finish(fig, ax, cf, 'Divergence ($10^{-5}$ s$^{-1}$)',
             _fx('GFS Analysis — Arctic: 300-hPa Divergence and Heights'),
             valid_dt, 'divcon300', lat_min,

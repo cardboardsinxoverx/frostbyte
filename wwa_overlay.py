@@ -368,11 +368,15 @@ def decide_alert_color(event, severity, headline="", description=""):
 #   * Everything else -> its decide_alert_color hue + a Warning/Watch/Advisory
 #     tier hatch (diagonal / cross / dots) so the tier reads at a glance.
 # ---------------------------------------------------------------------------
+# Only WARNINGS carry a hatch (2026-07-28) -- a warning is the thing in effect
+# right now, and giving the watches their own texture made a county-wide watch
+# read as loud as the storm-based warning sitting inside it. Watches keep their
+# colour and translucent fill; the hatch is what separates the two tiers.
 FLOOD_STYLES = {
     "Flash Flood Warning": ("#00441B", "xxx"),
     "Flood Warning":       ("#006D2C", "///"),
-    "Flash Flood Watch":   ("#238B45", "xx"),
-    "Flood Watch":         ("#41AB5D", "//"),
+    "Flash Flood Watch":   ("#238B45", None),
+    "Flood Watch":         ("#41AB5D", None),
     "Flood Advisory":      ("#74C476", ".."),
 }
 TROPICAL_COLOR = "#FF00FF"
@@ -388,17 +392,20 @@ def _flood_style(event):
     if "Warning" in event:
         return ("#006D2C", "///")
     if "Watch" in event:
-        return ("#41AB5D", "//")
+        return ("#41AB5D", None)
     return ("#74C476", "..")
 
 
 def _tier_hatch(event):
-    """Product-tier hatch: diagonal = Warning, cross = Watch, dots = Advisory."""
+    """Product-tier hatch: diagonal = Warning, dots = Advisory, bars = the
+    non-triad products. WATCHES get NONE -- see FLOOD_STYLES: a watch is a
+    county-wide 'could happen', and texturing it made it shout over the
+    storm-based warning drawn inside it. Its colour and fill still place it."""
     e = event or ""
     if "Warning" in e:
         return "///"
     if "Watch" in e:
-        return "xxx"
+        return None
     if "Advisory" in e:
         return ".."
     return "||"

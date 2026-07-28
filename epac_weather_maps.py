@@ -1067,9 +1067,9 @@ def run_mslp():
 
     if g_u is not None and g_v is not None:
         skip = 13
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-                 g_u[::skip, ::skip], g_v[::skip, ::skip],
-                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+        wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                               g_u[::skip, ::skip], g_v[::skip, ::skip],
+                               transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
 
     draw_epac_cities(ax)
 

@@ -123,6 +123,39 @@ OCEAN_COLOR = '#1A2A3A'
 LAND_COLOR = '#2B2B2B'
 GRIDLINE_COLOR = '#3932A0'
 TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
+
+# --- Wind-barb house style -------------------------------------------------
+# One place for barb geometry, so a barb is the same weight and size on every
+# product. Sized up and thickened from the old per-call values (length 5.5-6,
+# linewidth 0.6-0.7, often no rim), which read as hairlines over a busy fill --
+# worst on the shear charts, where plain black barbs disappeared into the dark
+# terrain. `barb_style` gives every barb a CONTRASTING rim (dark barbs get a
+# white one, light barbs black), the same trick the skew-T's hodograph barbs
+# use, so a barb reads over bright fills, dark land and open water alike.
+BARB_LEN = 6.5               # matplotlib barb length
+BARB_LW = 1.15               # shaft/feather weight
+BARB_RIM = 2.6               # contrast rim width
+
+
+def barb_rim_color(color):
+    """Rim colour that makes `color` read: light rim under a dark barb, dark
+    rim under a light one."""
+    try:
+        r, g, b = mcolors.to_rgb(color)
+        return 'white' if (0.299 * r + 0.587 * g + 0.114 * b) < 0.5 else 'black'
+    except Exception:
+        return 'black'
+
+
+def barb_style(b, color='black', rim=BARB_RIM):
+    """Apply the contrast rim to a barb collection. Returns it; never raises."""
+    try:
+        b.set_path_effects([pe.Stroke(linewidth=rim,
+                                      foreground=barb_rim_color(color)),
+                            pe.Normal()])
+    except Exception:
+        pass
+    return b
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
 OUTPUT_DIR = fb_paths.output_dir()
 
@@ -3124,7 +3157,7 @@ def draw_buoy_obs(ax, extent, obs=None):
             rad = np.deg2rad(o['wdir'])
             u, v = -o['wspd_kt'] * np.sin(rad), -o['wspd_kt'] * np.cos(rad)
             b = ax.barbs([lon], [lat], [u], [v], transform=ccrs.PlateCarree(),
-                         length=6, color='white', linewidth=1.1,
+                         length=BARB_LEN, color='white', linewidth=BARB_LW,
                          zorder=Z_STATION_PLOTS - 0.1)
             b.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'),
                                 pe.Normal()])
@@ -8019,8 +8052,10 @@ def generate_mslp_temp_map():
     if g_u is not None and g_v is not None:
         skip = sector_barb_skip(13)
         u_kts, v_kts = g_u[::skip, ::skip], g_v[::skip, ::skip]
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip], u_kts, v_kts, 
-                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+        barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                            u_kts, v_kts, transform=ccrs.PlateCarree(),
+                            length=BARB_LEN, color='black', linewidth=BARB_LW,
+                            zorder=2.5), 'black')
 
     draw_major_cities(ax)
 
@@ -8207,10 +8242,11 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
             # the AU/NZ adapter's run_mslp. Per-point (lat<0) rather than a basin
             # flag — a no-op for the NH basins and correct for any equator-
             # straddling domain. matplotlib accepts a bool array for flip_barb.
-            ax.barbs(grid_x[::skip, ::skip], ys,
-                     u_kt[::skip, ::skip], v_kt[::skip, ::skip],
-                     transform=ccrs.PlateCarree(), length=6, color='black', zorder=4,
-                     flip_barb=(ys < 0))
+            barb_style(ax.barbs(grid_x[::skip, ::skip], ys,
+                                u_kt[::skip, ::skip], v_kt[::skip, ::skip],
+                                transform=ccrs.PlateCarree(), length=BARB_LEN,
+                                color='black', linewidth=BARB_LW, zorder=4,
+                                flip_barb=(ys < 0)), 'black')
 
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
@@ -8757,9 +8793,10 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
         draw_isobars(ax, grid_x, grid_y, f['mslp'], np.arange(940, 1064, 4), fmt='%d mb')
     if f.get('u') is not None and f.get('v') is not None:
         skip = sector_barb_skip(13)
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-                 f['u'][::skip, ::skip], f['v'][::skip, ::skip],
-                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5)
+        barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                            f['u'][::skip, ::skip], f['v'][::skip, ::skip],
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color='black', linewidth=BARB_LW, zorder=2.5), 'black')
 
     reset_label_anchors()
     draw_major_cities(ax)
@@ -9050,10 +9087,10 @@ def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
 
     if f.get('u_kt') is not None and f.get('v_kt') is not None:
         skip = max(1, int(round(lat2d.shape[1] / 42.0)))
-        ax.barbs(lon2d[::skip, ::skip], lat2d[::skip, ::skip],
-                 f['u_kt'][::skip, ::skip], f['v_kt'][::skip, ::skip],
-                 transform=ccrs.PlateCarree(), length=5.5, color='black',
-                 zorder=2.5)
+        barb_style(ax.barbs(lon2d[::skip, ::skip], lat2d[::skip, ::skip],
+                            f['u_kt'][::skip, ::skip], f['v_kt'][::skip, ::skip],
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color='black', linewidth=BARB_LW, zorder=2.5), 'black')
         ax.text(0.988, 0.018, 'barbs: 10 m wind (kt)', transform=ax.transAxes,
                 ha='right', va='bottom', color='white', fontsize=10,
                 fontweight='bold', path_effects=TEXT_OUTLINE, zorder=10)
@@ -10220,8 +10257,8 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
         b = ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                      np.ma.masked_invalid(bu[::skip, ::skip]),
                      np.ma.masked_invalid(bv[::skip, ::skip]),
-                     transform=ccrs.PlateCarree(), length=5.5, color='white',
-                     linewidth=0.7, zorder=2.5)
+                     transform=ccrs.PlateCarree(), length=BARB_LEN, color='white',
+                     linewidth=BARB_LW, zorder=2.5)
         try:
             b.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'),
                                 pe.Normal()])
@@ -10585,11 +10622,14 @@ def render_shear_chart(grid_x, grid_y, mag_kt, kind, valid_date, title,
         # the frame whatever the spacing.
         dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
         skip = max(1, int(round((EXTENT[1] - EXTENT[0]) / 20.0 / max(dx, 1e-6))))
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-                 np.ma.masked_invalid(du_kt[::skip, ::skip]),
-                 np.ma.masked_invalid(dv_kt[::skip, ::skip]),
-                 transform=ccrs.PlateCarree(), length=5.5, color='black',
-                 linewidth=0.6, zorder=2.5)
+        # White over the shear charts' dark terrain/ocean, black-rimmed so the
+        # barb still reads where a pale shear fill sits under it.
+        barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                            np.ma.masked_invalid(du_kt[::skip, ::skip]),
+                            np.ma.masked_invalid(dv_kt[::skip, ::skip]),
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color='white', linewidth=BARB_LW, zorder=2.5),
+                   'white')
 
     reset_label_anchors()
     draw_major_cities(ax)
@@ -10707,26 +10747,23 @@ def render_muli_chart(grid_x, grid_y, li, valid_date, title, file_tag,
                colors='black', linewidths=0.6, alpha=0.5,
                transform=ccrs.PlateCarree(), zorder=2.0)
 
-    # Interleaved dual-level barbs (grid-aware thinning, same rule as the
-    # shear renderer); the 500 mb set rides the half-skip offset so the two
-    # levels never overplot at a point.
+    # Dual-level barbs, BOTH ANCHORED AT THE SAME POINT so the two levels share
+    # a barb head and you read the directional change between them at a glance
+    # -- the way the skew-T's hodograph stacks its 1/6 km AGL barbs. (They used
+    # to ride a half-skip offset from each other, which put the same grid
+    # point's two winds a half-cell apart and left them looking unrelated.)
     dx = float(np.nanmedian(np.abs(np.diff(grid_x, axis=1))))
     skip = max(2, int(round((EXTENT[1] - EXTENT[0]) / 20.0 / max(dx, 1e-6))))
-    off = skip // 2
-    for uu, vv, o, color in ((u850, v850, 0, LI_BARB_850),
-                             (u500, v500, off, LI_BARB_500)):
+    for uu, vv, color in ((u850, v850, LI_BARB_850),
+                          (u500, v500, LI_BARB_500)):
         if uu is None or vv is None:
             continue
-        b = ax.barbs(grid_x[o::skip, o::skip], grid_y[o::skip, o::skip],
-                     np.ma.masked_invalid(uu[o::skip, o::skip]),
-                     np.ma.masked_invalid(vv[o::skip, o::skip]),
-                     transform=ccrs.PlateCarree(), length=5.5, color=color,
-                     linewidth=0.7, zorder=2.5)
-        try:
-            b.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'),
-                                pe.Normal()])
-        except Exception:
-            pass
+        b = ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                     np.ma.masked_invalid(uu[::skip, ::skip]),
+                     np.ma.masked_invalid(vv[::skip, ::skip]),
+                     transform=ccrs.PlateCarree(), length=BARB_LEN, color=color,
+                     linewidth=BARB_LW, zorder=2.5)
+        barb_style(b, color)
 
     reset_label_anchors()
     draw_major_cities(ax)
@@ -12452,8 +12489,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                             transform=ccrs.PlateCarree(), clip_on=True)
 
         skip = sector_barb_skip(24 if not plot_vort_max else 16)
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip], u_wind_knots[::skip, ::skip], v_wind_knots[::skip, ::skip], 
-                 transform=ccrs.PlateCarree(), length=6, color='black', zorder=4)
+        barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                            u_wind_knots[::skip, ::skip], v_wind_knots[::skip, ::skip],
+                            transform=ccrs.PlateCarree(), length=BARB_LEN,
+                            color='black', linewidth=BARB_LW, zorder=4), 'black')
 
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
@@ -12835,10 +12874,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         if u850 is not None and v850 is not None:
             skip = sector_barb_skip(24)
             uk, vk = np.asarray(u850) * 1.94384, np.asarray(v850) * 1.94384
-            ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-                     uk[::skip, ::skip], vk[::skip, ::skip],
-                     transform=ccrs.PlateCarree(), length=6, color='black', zorder=4,
-                     flip_barb=(grid_y[::skip, ::skip] < 0))
+            barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                                uk[::skip, ::skip], vk[::skip, ::skip],
+                                transform=ccrs.PlateCarree(), length=BARB_LEN,
+                                color='black', linewidth=BARB_LW, zorder=4,
+                                flip_barb=(grid_y[::skip, ::skip] < 0)), 'black')
             ax.text(0.988, 0.018, 'barbs: 850 mb wind (kt)', transform=ax.transAxes,
                     ha='right', va='bottom', color='white', fontsize=10,
                     fontweight='bold', path_effects=TEXT_OUTLINE, zorder=10)
