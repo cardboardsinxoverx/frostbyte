@@ -771,11 +771,36 @@ def _threat_flags(props):
     return out
 
 
+def identity_fields(p):
+    """The identity + narrative fields for one raw NWS alert `properties` block:
+    id / office / etn / action / sender / onset / expires / areas / hazard /
+    threats / tag (see _alert_id, _hazard_text). Pure -- no network.
+
+    Public because the standalone STATE maps build their own alert dicts from the
+    same feed and need the same fields; sharing this keeps a warning's identifier
+    and wording identical whichever chart it lands on."""
+    p = p or {}
+    v = _parse_vtec(p)
+    return {
+        "id": _alert_id(p),
+        "office": _office(p),
+        "etn": v.get("etn", ""),
+        "action": v.get("action", ""),
+        "sender": p.get("senderName", "") or "",
+        "onset": _fmt_z(p.get("onset") or p.get("effective")),
+        "expires": _fmt_z(p.get("ends") or p.get("expires")),
+        "areas": " ".join((p.get("areaDesc") or "").split()),
+        "hazard": _hazard_text(p),
+        "threats": _threat_flags(p),
+        "tag": _alert_tag(p),
+    }
+
+
 def _alert_record(p, rings, zone=False):
     """The per-alert dict every draw/summary path consumes: geometry + styling
     (event / severity / color / rank / rings) alongside the identity and text
-    fields a chart panel or terminal summary prints (id / office / valid window /
-    areas / hazard). Pure -- no network."""
+    fields a chart panel or terminal summary prints (see identity_fields).
+    Pure -- no network."""
     event = p.get("event", "") or ""
     return {
         "event": event,
@@ -784,20 +809,9 @@ def _alert_record(p, rings, zone=False):
         "color": decide_alert_color(event, p.get("severity", ""),
                                     p.get("headline", ""), p.get("description", "")),
         "rank": _SEVERITY_RANK.get(event, 10),
-        "tag": _alert_tag(p),
         "rings": rings,
-        # --- identity / narrative (see _alert_id, _hazard_text) ---
-        "id": _alert_id(p),
-        "office": _office(p),
-        "sender": p.get("senderName", "") or "",
-        "action": _parse_vtec(p).get("action", ""),
-        "etn": _parse_vtec(p).get("etn", ""),
-        "onset": _fmt_z(p.get("onset") or p.get("effective")),
-        "expires": _fmt_z(p.get("ends") or p.get("expires")),
-        "areas": " ".join((p.get("areaDesc") or "").split()),
-        "hazard": _hazard_text(p),
-        "threats": _threat_flags(p),
         "zone": zone,
+        **identity_fields(p),
     }
 
 

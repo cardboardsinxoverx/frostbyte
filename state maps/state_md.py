@@ -215,10 +215,21 @@ def generate_state_md(state):
                 label="WPC Mesoscale Precip Disc."))
     print(f"  {n_mcd} SPC MCD(s), {n_mpd} WPC MPD(s) touching {state.upper()}.")
 
-    # Full discussion narrative -> terminal (the multi-paragraph SUMMARY home).
+    # Discussion narrative: onto the plate BELOW the map (each discussion's
+    # number, valid window, 'Concerning' and its full SUMMARY paragraph) and,
+    # unabridged, to the terminal. Fetched ONCE and shared -- the narrative
+    # costs a GET per discussion.
     print("• Active discussions (summary):", flush=True)
+    md_panel = None
     try:
-        _wwa.print_discussion_summaries(extent)
+        md_items = _wwa.discussion_summaries(extent, fetch_text=True)
+        _wwa.print_discussion_summaries(extent, items=md_items)
+        try:
+            import state_hazard_panel as _hazard_panel
+            md_panel = _hazard_panel.build_md_block(md_items,
+                                                    state=state.upper())
+        except Exception as _e:
+            logging.warning(f"Discussion plate skipped: {_e}")
     except Exception as e:
         logging.warning(f"discussion summary skipped: {e}")
 
@@ -252,7 +263,7 @@ def generate_state_md(state):
         _urban_legend(ax)
 
     print("• Saving...", flush=True)
-    save_fig(fig, f"{state}_md")
+    save_fig(fig, f"{state}_md", panel=md_panel)
     print("✅ MD map complete.\n")
 
 

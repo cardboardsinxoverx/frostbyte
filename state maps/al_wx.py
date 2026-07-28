@@ -1809,6 +1809,22 @@ def load_nws_zone_lookup(state="AL"):
         logging.error(f"Failed to fetch NWS API zones: {e}")
 
     return {}
+def _alert_identity(props):
+    """Identity + hazard fields for one raw NWS alert, via the shared
+    wwa_overlay parser. Returns {} if that module isn't importable, so a state
+    map still renders (just without the hazard-list detail)."""
+    try:
+        import sys as _sys, os as _os
+        _root = _os.path.abspath(_os.path.join(_os.path.dirname(
+            _os.path.abspath(__file__)), '..'))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        import wwa_overlay as _wwa
+        return _wwa.identity_fields(props)
+    except Exception:
+        return {}
+
+
 def get_nws_alerts(state, nws_zone_lookup):
     """
     Fetches active NWS alerts. 
@@ -1819,7 +1835,13 @@ def get_nws_alerts(state, nws_zone_lookup):
     
     # --- Helper to fetch missing zones on demand (With Retries) ---
     def fetch_single_zone(zone_id):
-        z_url = f"https://api.weather.gov/zones/forecast/{zone_id}"
+        # UGC 3rd char picks the endpoint: C -> county zone, Z -> forecast
+        # (public) zone. Asking /zones/forecast/ for a county id 404s, and the
+        # county-based products are exactly the ones that matter most here --
+        # Severe Thunderstorm and Tornado WATCHES are issued by county, so
+        # hardcoding 'forecast' silently dropped every watch from these maps.
+        z_type = "county" if len(zone_id) >= 3 and zone_id[2] == "C" else "forecast"
+        z_url = f"https://api.weather.gov/zones/{z_type}/{zone_id}"
         # Retry up to 3 times
         for attempt in range(1, 4):
             try:
@@ -1939,6 +1961,11 @@ def get_nws_alerts(state, nws_zone_lookup):
                     "headline": headline, "event": event, "severity": severity,
                     "polygons": polygons, "color": color,
                     "affected_areas": props.get("areaDesc", "Unknown Area").replace(';', ','),
+                    # Identity + hazard wording (VTEC id, issuing office, valid
+                    # window, the 'HAZARD.../* WHAT...' line) for the hazard-list
+                    # plate. Parsed by the shared wwa_overlay so a product reads
+                    # the same here as on the CONUS charts; {} when it's absent.
+                    **_alert_identity(props),
                     # True when the product shipped NO polygon and was resolved
                     # through the UGC zone lookup above. The WWA maps need this
                     # to tell a storm-based (convective) Special Weather
@@ -3973,10 +4000,15 @@ def add_urban_area_legend(ax, loc='lower right', bbox_to_anchor=(0.995, 0.02)):
         return None
 
 
-def save_frostbyte_figure(fig, stem, dpi=300):
+def save_frostbyte_figure(fig, stem, dpi=300, panel=None):
     """Dual-save a finished figure the way the main map does: a timestamped copy
     under <project>/output/<stem>_<ts>.png and a stable <project>/<stem>.png.
-    Closes the figure."""
+    Closes the figure.
+
+    `panel` is an optional hazard-list block (state_hazard_panel.build_block):
+    its plate is rendered as a strip and concatenated BELOW the map before both
+    files are written, so the map's own layout is untouched. Best-effort -- a
+    plate failure can never cost the map its render."""
     try:
         root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
     except Exception:
@@ -3999,13 +4031,20 @@ def save_frostbyte_figure(fig, stem, dpi=300):
         draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     fig.savefig(buf, format='png', facecolor=fig.get_facecolor(), dpi=dpi)
-    buf.seek(0)
+    png = buf.getvalue()
+    if panel is not None:
+        try:
+            import state_hazard_panel as _panel
+            png = _panel.compose(png, panel, dpi=dpi,
+                                 facecolor=fig.get_facecolor(),
+                                 width_in=fig.get_size_inches()[0])
+        except Exception as _e:
+            logging.warning(f"Hazard plate skipped: {_e}")
     with open(os.path.join(outdir, f"{stem}_{ts}.png"), 'wb') as f:
-        f.write(buf.getbuffer())
-    buf.seek(0)
+        f.write(png)
     stable = os.path.join(fb_paths.OUTPUT_DIR, f"{stem}.png")
     with open(stable, 'wb') as f:
-        f.write(buf.getbuffer())
+        f.write(png)
     plt.close(fig)
     print(f"✅ Saved: {stable}", flush=True)
     logging.info(f"Saved {stable} (+ {stem}_{ts}.png)")

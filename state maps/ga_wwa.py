@@ -309,8 +309,26 @@ def generate_ga_wwa_map(kind='conv'):
               and _is_convective(a) is conv]
     print(f"  {len(alerts)} active {kind_label.lower()} polygon(s).")
 
+    # --- State outline + SPC watch boxes, fetched BEFORE the banner. A watch
+    #     that clips the state belongs in the headline even when the NWS feed
+    #     carries no county watch for it (an SPC box can overlap a state whose
+    #     counties aren't in the watch), and the drawing loops below reuse both
+    #     rather than fetching twice. ---
+    ga_poly = get_georgia_polygon()
+    spc_watches = []
+    if conv:
+        print("• Fetching SPC watches...", flush=True)
+        spc_watches = fetch_spc_watches()
+    banner_alerts = list(alerts)
+    for _feat in spc_watches:
+        _wcolor, _wlabel = _watch_style(_feat.get('properties', {}) or {})
+        if any(_clip_polygon_to_ga(_ring, ga_poly)
+               for _ring in _geojson_rings(_feat.get('geometry'))):
+            banner_alerts.append({'event': 'Tornado Watch' if 'Tornado' in _wlabel
+                                   else 'Severe Thunderstorm Watch'})
+
     # --- Reactive banner (same logic the main map used to carry) ---
-    head_title, head_bg, head_text = determine_headline(alerts, None)
+    head_title, head_bg, head_text = determine_headline(banner_alerts, None)
     if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> tier title
         head_title = {
             'conv': "Georgia · Convective Watches, Warnings & Statements",
@@ -343,7 +361,6 @@ def generate_ga_wwa_map(kind='conv'):
     #     WWAs appear. Opacity is bumped vs. the old main-map overlay since alerts
     #     are the whole point of this map. ---
     print("• Plotting alert polygons (GA-clipped)...", flush=True)
-    ga_poly = get_georgia_polygon()
     alert_handles = {}
     ga_alert_count = 0
     for alert in alerts:
@@ -377,6 +394,10 @@ def generate_ga_wwa_map(kind='conv'):
                         p_hatch.set_clip_path(clip_patch)
                     drew_any = True
             if drew_any:
+                # The plate below the map lists what actually DREW -- an alert
+                # whose zones all fell outside the state resolves fine but has
+                # no business in this state's product list.
+                alert['_drew'] = True
                 ga_alert_count += 1
                 if event_name not in alert_handles:
                     alert_handles[event_name] = mpatches.Patch(
@@ -391,11 +412,8 @@ def generate_ga_wwa_map(kind='conv'):
     #     already arrive via the NWS alerts feed above; this adds the
     #     SPC-issued watch OUTLINE, GA-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
-    # SPC watches are convective by definition -- convective map only.
-    spc_watches = []
-    if conv:
-        print("• Fetching SPC watches...", flush=True)
-        spc_watches = fetch_spc_watches()
+    # SPC watches are convective by definition -- convective map only. They were
+    # fetched above, before the banner, so the headline could see them.
 
     n_watch = 0
     for feat in spc_watches:
@@ -458,10 +476,32 @@ def generate_ga_wwa_map(kind='conv'):
     # (the all-clear banner path has no legend of its own).
     base.add_urban_area_legend(ax)
 
+    # --- Hazard-list plate, composited BENEATH the map (state_hazard_panel):
+    #     the digest with full hazard wording on the convective chart, an index
+    #     by issuing office on the two synoptic ones. Best-effort -- the plate
+    #     can never cost the map its render. ---
+    try:
+        import state_hazard_panel as _hazard_panel
+        _watch_rows = []
+        for _feat in spc_watches:
+            _p = _feat.get('properties', {}) or {}
+            if any(_clip_polygon_to_ga(_r, ga_poly)
+                   for _r in _geojson_rings(_feat.get('geometry'))):
+                _watch_rows.append({'label': _watch_style(_p)[1],
+                                    'number': _p.get('number', ''),
+                                    'hazard': ''})
+        _panel_block = _hazard_panel.build_block(
+            [a for a in alerts if a.get('_drew')], kind=kind,
+                                                 watches=_watch_rows,
+                                                 state="Georgia")
+    except Exception as _e:
+        logging.warning(f"Hazard plate skipped: {_e}")
+        _panel_block = None
+
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, {'conv': "ga_wwa_alerts",
                                 'nonconv': "ga_wwanc_alerts",
-                                'advisory': "ga_wwaadv_alerts"}[kind])
+                                'advisory': "ga_wwaadv_alerts"}[kind], panel=_panel_block)
     print(f"✅ {kind_label.title()} map complete.\n")
 
 
