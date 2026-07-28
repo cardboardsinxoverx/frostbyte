@@ -33,6 +33,32 @@ fails SILENTLY for exactly one city, on someone else's machine, long after you
 added it — a bad ICAO just means the poster has no current-conditions block, a
 wrong timezone shifts every day label by hours, and a lat/lon that landed in the
 wrong state points the whole forecast somewhere else.
+
+TODO — NATIONAL COVERAGE (Evan, 2026-07-28)
+    Only five cities ship today, all in GA/FL/MS. The plan is most of the US, so
+    that a user anywhere can pick their own city rather than watching someone
+    else's. Nothing about the code needs to change to get there — it is data
+    entry into the dict above, in whatever batches suit.
+
+    Sensible next pass: one anchor city per state (the primary metro / main
+    ASOS), then fill in secondary markets where it is worth it. ~50 entries
+    covers the country thinly but usefully; ~150 covers it properly.
+
+    Known-good, already measured, so do NOT re-investigate:
+      * BUFKIT sounding coverage is fine nationally — 12 spot checks including
+        deliberately remote country (Marfa TX 7 km, Burns OR 8 km, Havre MT
+        6 km, Ely NV 7 km); the worst were Rapid City SD 80 km and Dodge City
+        KS 65 km, all inside fb_sounding's 250 km guard. Storm Ingredients will
+        be honest essentially anywhere.
+      * Throughput is a non-issue: users render one city on demand, so there is
+        no batch run, no rate-limit exposure and no per-city cost to us.
+
+    Cadence, so this does not turn into a chore:
+      * After each batch, run `python3 fb_cities.py --validate` once. That is
+        the whole per-city test — the mistakes are all static data errors.
+      * Do NOT schedule per-city renders. Upstream breakage (NWS API,
+        open-meteo, SPC) hits every city identically, so ONE canary city on a
+        daily run covers all of them.
 """
 
 # key -> preset. `state` drives the picker grouping; `region` is the human name
