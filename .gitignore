@@ -95,3 +95,8 @@ Thumbs.db
 !/icons/app/
 !/icons/*.png
 .claude/
+
+# Third-party reference material dropped in GUIDES/ -- the OpenStax calculus
+# text the Weather School math track links out to. Not ours to ship, and it is
+# a large binary; the guides we DO ship are tracked individually.
+/GUIDES/CalculusVolume1-OP.pdf
