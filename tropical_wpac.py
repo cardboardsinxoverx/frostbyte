@@ -79,6 +79,15 @@ GLASS_ACCENT = '#00BFFF'
 GLASS_FILL = '#222A35'
 AX_COLOR = '#2B2B2B'
 TEXT_COLOR = 'white'
+
+# --- Export density ---------------------------------------------------------------
+# Map geometry is DEFINED at MAP_DPI (the fixed JTWC-style px canvas) and every
+# element on it is sized in points or figure fractions, so rasterizing at a denser
+# dpi reproduces the identical picture -- same shape, same relative text weight and
+# line width -- on a finer pixel grid. Raise this one number for sharper exports;
+# pixel count (and PNG size) grows with its square.
+MAP_EXPORT_DPI = 220
+
 # --- Base-map palette (used when there's no satellite/SST layer over the map) ---
 # Deep desaturated navy sea + cool slate land reads as a real dark cartographic
 # map and pops off the grey figure border, instead of the near-flat grey-on-grey
@@ -3943,8 +3952,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # --- JTWC-style FIXED landscape canvas -------------------------------------------------
     # JTWC's ATCF warning graphics are always the SAME pixel canvas (~1994x1276); the map's
     # geographic window auto-zooms to the storm/cone, never the image size. Adopt the same
-    # convention: every map product targets a 1994x1276 px canvas at MAP_DPI. The map box's
-    # aspect is derived from the margins, and the EXTENT fit below matches it (span ratio ==
+    # convention: every map product targets a 1994x1276 px canvas at MAP_DPI. That is the
+    # LAYOUT reference only -- the file is rasterized at MAP_EXPORT_DPI, so the picture keeps
+    # this shape on a denser pixel grid. The map box's aspect is derived from the margins,
+    # and the EXTENT fit below matches it (span ratio ==
     # box ratio), so the map fills the box with no letterboxing. The cone product reuses the
     # identical map box but its canvas runs taller for the swatch strip + advisory panel.
     MAP_DPI = 150
@@ -5428,9 +5439,13 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _disp_s = f"     DISSEMINATED BY JTWC/NWS GUAM {_disp.strftime('%d%H%MZ')}" if _disp else ""
         _hdr = f"{_cls}   {storm_name}  ({storm_id})          ADVISORY VALID {time_str}{_disp_s}"
 
-        # --- Max significant wave height (from the JTWC text warning, when harvested) ---
+        # --- Max significant wave height (from the JTWC text warning, when harvested).
+        #     JTWC drops the line entirely on plenty of warnings (and on every prognostic
+        #     reasoning-only cycle), so an absent wave height drops the whole field rather
+        #     than printing a dead 'N/A' -- the movement line just ends after the motion. ---
         _wave = official_forecast.get('wave_ft') if official_forecast else None
-        _wave_s = f"{int(_wave)} FT" if _wave else "N/A"
+        _wave_s = (f"       MAX SIGNIFICANT WAVE HEIGHT  {int(_wave)} FT"
+                   if _wave else "")
 
         # --- Forecast PEAK: the plotted point of maximum winds -> valid time, position to
         #     0.01 deg, max winds, and JTWC-style gusts (1.2x, rounded to 5 kt). Uses the
@@ -5462,8 +5477,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             f"CURRENT CENTER  {_lat_s}  {_lon_s}       "
             f"MAX SUSTAINED WINDS  {int(round(initial_vmax))} kt ({_mph} mph)       "
             f"MSLP  {_mslp_s}\n"
-            f"PRESENT MOVEMENT  {_mv}       "
-            f"MAX SIGNIFICANT WAVE HEIGHT  {_wave_s}\n"
+            f"PRESENT MOVEMENT  {_mv}{_wave_s}\n"
             + (f"{_peak_s}\n" if _peak_s else "")
             + f"NEAREST POINTS OF APPROACH (bearing / distance from present center):\n"
             f"{_pts_block}"
@@ -5497,7 +5511,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         draw_map_watermark(ax)
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     map_image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_{timestamp_str}.png')
-    plt.savefig(map_image_path, dpi=MAP_DPI, facecolor=fig.get_facecolor(), pad_inches=0)
+    plt.savefig(map_image_path, dpi=MAP_EXPORT_DPI, facecolor=fig.get_facecolor(), pad_inches=0)
     if _FB_CAPTURE["on"]:
         _fb_pts = _fb_build_track_points(official_forecast, lat, lon, initial_vmax,
                                          mslp, storm_name, storm_id)
@@ -6071,9 +6085,9 @@ async def create_intensity_plot(tracks, title_suffix, storm_name, storm_id, vmax
         draw_map_watermark(ax)
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     image_path = os.path.join(output_dir, f'{storm_id}_{title_suffix.lower().replace(" ", "_")}_intensity_{timestamp_str}.png')
-    # Same 12x9 shape, exported denser (150 -> 220 dpi): text/lines render crisper without
-    # changing any layout math, since bbox_inches='tight' scales with dpi.
-    plt.savefig(image_path, bbox_inches='tight', pad_inches=0, dpi=220, facecolor=fig.get_facecolor())
+    # Same 12x9 shape, exported at the suite's MAP_EXPORT_DPI: text/lines render crisper
+    # without changing any layout math, since bbox_inches='tight' scales with dpi.
+    plt.savefig(image_path, bbox_inches='tight', pad_inches=0, dpi=MAP_EXPORT_DPI, facecolor=fig.get_facecolor())
     if _FB_CAPTURE["on"]:
         _fb_capture_fig(fig, f"{_capture_label(title_suffix, storm_name)} Intensity", ax=ax,
                         data_bodies=_fb_build_line_points(ax))
@@ -7128,7 +7142,7 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                 draw_map_watermark(ax_map)
             timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             map_image_path = os.path.join(OUTPUT_DIR, f'marine_{storm_id}_{timestamp_str}.png')
-            plt.savefig(map_image_path, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
+            plt.savefig(map_image_path, dpi=MAP_EXPORT_DPI, facecolor=fig.get_facecolor(), pad_inches=0)
             if _FB_CAPTURE["on"]:
                 _fb_capture_fig(fig, f"{storm_name} — Marine Key Messages")
             else:

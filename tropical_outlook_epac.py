@@ -475,6 +475,34 @@ def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
 
 
+# --- Storm labelling -------------------------------------------------------------
+# The ATCF id carries the number/basin tag ('EP072026' -> '07E') that NHC/CPHC keep
+# quoting alongside the name for the whole life of the system, so the map label
+# keeps it too instead of dropping it the moment the storm is named.
+_ATCF_BASIN_TAG = {'AL': 'L', 'EP': 'E', 'CP': 'C', 'WP': 'W', 'IO': 'W', 'SH': 'S'}
+
+
+def atcf_tag(atcf_id):
+    """'EP072026' -> '07E'. None when the id isn't a recognizable ATCF id."""
+    m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}$', str(atcf_id or '').strip())
+    if not m:
+        return None
+    tag = _ATCF_BASIN_TAG.get(m.group(1).upper())
+    return f"{m.group(2)}{tag}" if tag else None
+
+
+def storm_map_label(name, atcf_id):
+    """Marker label for a designated TC: 'GENEVIEVE (07E)'. An unnamed system falls
+    back to the bare tag, and a name that already IS the tag isn't doubled up."""
+    nm = str(name or '').strip()
+    tag = atcf_tag(atcf_id)
+    if not nm or nm.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        return tag or nm or str(atcf_id or '')
+    if tag and tag.upper() not in nm.upper():
+        return f"{nm} ({tag})"
+    return nm
+
+
 def _make_label_placer(min_dx=5.0, min_dy=1.9, step=2.0, tries=6):
     """Greedy vertical declutter for the formation-chance labels -> place(lon, lat).
 
@@ -766,8 +794,10 @@ async def seven_day_outlook_EPAC(output_path):
                         ax.scatter(lon, lat, color=color, marker=marker, s=250, edgecolors='black',
                                    linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10)
 
-                    # Add the storm label below it
-                    ax.text(lon, lat - 1.5, f"{storm.name}\n{vmax} kt", color='white',
+                    # Add the storm label below it ('GENEVIEVE (07E)' -- name AND ATCF tag)
+                    _label = storm_map_label(getattr(storm, 'name', None),
+                                             getattr(storm, 'id', storm_id) or storm_id)
+                    ax.text(lon, lat - 1.5, f"{_label}\n{vmax} kt", color='white',
                             fontweight='bold', ha='center', path_effects=text_outline,
                             transform=ccrs.PlateCarree(), zorder=11)
                 except Exception as e:

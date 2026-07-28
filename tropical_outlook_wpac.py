@@ -467,6 +467,35 @@ def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
 
 
+# --- Storm labelling -------------------------------------------------------------
+# The ATCF id carries the number/basin tag ('WP092026' -> '09W') that JTWC keeps
+# quoting alongside the name for the whole life of the system, so the map label
+# keeps it too instead of dropping it the moment the storm is named.
+_ATCF_BASIN_TAG = {'WP': 'W', 'IO': 'W', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
+
+
+def atcf_tag(atcf_id):
+    """'WP092026' -> '09W'. None when the id isn't a recognizable ATCF id."""
+    m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}$', str(atcf_id or '').strip())
+    if not m:
+        return None
+    tag = _ATCF_BASIN_TAG.get(m.group(1).upper())
+    return f"{m.group(2)}{tag}" if tag else None
+
+
+def storm_map_label(name, atcf_id):
+    """Marker label for a designated TC: 'HALONG (09W)'. A bare TD -- which the
+    realtime feed hands back as INVEST/UNNAMED/a spelled-out number -- falls back to
+    the tag alone, and a name that already IS the tag isn't doubled up."""
+    nm = str(name or '').strip()
+    tag = atcf_tag(atcf_id)
+    if not nm or nm.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        return tag or nm or str(atcf_id or '')
+    if tag and tag.upper() not in nm.upper():
+        return f"{nm} ({tag})"
+    return nm
+
+
 def _last_finite(seq):
     """Return the last finite value in a Tropycal track array. Realtime feeds
     often carry a NaN placeholder at the newest synoptic slot, so a bare [-1]
@@ -693,17 +722,11 @@ async def tropical_outlook_WPAC(output_path):
                     lat = _last_finite(getattr(storm, 'lat', None))
                     lon = _last_finite(getattr(storm, 'lon', None))
                     vmax = _last_finite(getattr(storm, 'vmax', None))
-                    name = getattr(storm, 'name', None) or storm_id
-                    # A bare TD often comes back as INVEST/UNNAMED/a spelled-out
-                    # number; prefer a clean "09W"-style tag built from the ATCF id
-                    # (e.g. WP092026 -> 09W) so the label reads like the JTWC product.
-                    if not name or str(name).upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
-                        m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}', atcf_id)
-                        if m:
-                            basin_tag = {'WP': 'W', 'IO': 'W', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}.get(m.group(1).upper(), 'W')
-                            name = f"{m.group(2)}{basin_tag}"
-                        else:
-                            name = str(storm_id)
+                    # Label reads like the JTWC product: 'HALONG (09W)' once named, and
+                    # the bare "09W" tag while the system is still an unnamed TD (the
+                    # realtime feed hands those back as INVEST/UNNAMED/a spelled-out
+                    # number).
+                    name = storm_map_label(getattr(storm, 'name', None), atcf_id) or str(storm_id)
 
                     if lat is None or lon is None:
                         logging.warning(f"{storm_id}: no finite position from Tropycal; skipping.")
