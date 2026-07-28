@@ -406,6 +406,10 @@ DRAW_US_ROADS   = False
 # Natural Earth international net) so a chart that recolours its roads gets the
 # whole net, on CONUS and overseas alike. None = the suite default white casing
 # with a thin black core. run_upper_air_pipeline sets/restores it per product.
+# Per-chart road restyle, honoured by BOTH road drawers (US Interstates AND the
+# Natural Earth net) so an override reaches the whole net at once. Nothing in
+# tree sets it today -- the suite runs one road identity everywhere (see
+# ROAD_ACCENT) -- it stays as the hook a future per-chart exception would use.
 ROAD_STYLE = None   # {'casing_color','casing_lw','core_color','core_lw'} or None
 # Master on/off for the road overlay, honoured by BOTH road drawers so one
 # switch covers the US Interstates and the international net together. On by
@@ -422,6 +426,14 @@ SHOW_ROADS = True
 # roads are solid where isotherms are dashed). Tightest fill anywhere is the WPC
 # ERO 'Slight' yellow at dE 31 -- still above the ~25 vanish threshold, and those
 # bands are alpha-blended, so the black casing carries the separation regardless.
+#
+# The wind charts briefly ran a CYAN core instead -- on their YlOrBr fill cyan
+# edges chartreuse 68 to 65. Reverted 2026-07-27: that comparison only scored
+# road-vs-FILL. Roads also have to separate from GEOGRAPHY, and draw_geo_cyan
+# haloes every coast and border in GLASS_ACCENT -- the identical #00BFFF, dE 0.
+# On road-dense views (Europe 850) the net and the coastline blurred into one
+# another. Chartreuse sits dE 137 from cyan geography and 139 from the red the
+# jet/WV charts use, so ONE road identity works on every chart.
 ROAD_ACCENT = '#B2FF00'
 # --- Shared reference-layer z band -------------------------------------------
 # Bottom-to-top stacking of the reference stack every product shares:
@@ -7516,7 +7528,7 @@ def draw_interstates_from_shapefile(ax, shapefile=INTERSTATES_SHP,
     the bright core still carries the line on its own.
 
     Per-chart overridable, both by argument and by the ROAD_STYLE global (which
-    also reaches the international net -- see run_upper_air_pipeline)."""
+    also reaches the international net)."""
     if not SHOW_ROADS:
         return
     st = ROAD_STYLE or {}
@@ -12363,33 +12375,6 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
     if run_date is None:
         run_date = analysis_stamp()
 
-    # Wind-speed charts run a YlOrBr fill, the one ramp where CYAN beats the
-    # chartreuse default outright (5th-pct dE 68 vs 65) -- and it puts the
-    # suite's own accent on its flagship charts. Keyed on the COLORMAP, not the
-    # level, so it follows the family (925/850/500) and can never leak onto the
-    # 300/200 jet charts, whose 'cool' fill IS cyan (dE 6 -- the road would
-    # vanish; that is also why their geography already flips to red).
-    #
-    # Set HERE rather than at the draw call because every one of these charts
-    # routes through this pipeline (CONUS analysis, SPC sectors, forecast_maps
-    # and all nine OCONUS adapters), and it has to reach the international road
-    # net as well as the US Interstates.
-    global ROAD_STYLE
-    _prev_road_style = ROAD_STYLE
-    if variable == 'wind_speed' and cmap == 'YlOrBr':
-        ROAD_STYLE = {'casing_color': 'black', 'casing_lw': 2.8,
-                      'core_color': GLASS_ACCENT, 'core_lw': 1.4}
-    try:
-        _run_upper_air_pipeline_body(level, variable, cmap, title, cb_label, levels,
-                                     wv_background, plot_vort_max, file_tag, run_date)
-    finally:
-        ROAD_STYLE = _prev_road_style
-
-
-def _run_upper_air_pipeline_body(level, variable, cmap, title, cb_label, levels,
-                                 wv_background, plot_vort_max, file_tag, run_date):
-    """The pipeline proper. Split out so run_upper_air_pipeline can wrap it in
-    the ROAD_STYLE save/restore without indenting the whole body."""
     grid_x, grid_y, hgt, u, v, temp, rh = blend_upper_air_models(level, EXTENT)
     
     sat_ds, sat_var, wv_composite = None, None, None
