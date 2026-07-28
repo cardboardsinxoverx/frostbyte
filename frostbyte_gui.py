@@ -112,6 +112,27 @@ for _wevar, _wecands in (
             if os.path.exists(_wep):
                 os.environ[_wevar] = _wep
                 break
+
+# Chromium GPU compositing OFF for the embedded views.
+#
+# On AMD/radeonsi (reproduced on Polaris/RX 580, X11) QtWebEngine renders the
+# page correctly in its own buffer and then fails to hand it to the compositor:
+#
+#     Failed to get native pixmap due to dma_buf acquisition failure.
+#     Compositor returned null texture
+#
+# The widget paints ONE FLAT COLOUR -- every embedded map (the region, state and
+# specialty pickers) comes up blank -- while the page itself is fine: its canvas
+# reports painted, setMode is defined, the QWebChannel bridge is up. Grabbing the
+# widget is what proves it: 1 unique colour without this flag, ~2100 with it.
+#
+# Nothing here needs the GPU: these are small static canvas maps and text panes,
+# so disabling it costs nothing measurable and covers whatever hardware a beta
+# user has. (--disable-gpu-compositing alone also cleared it on this box; the
+# blanket flag is the safer default for unknown GPUs.) setdefault so a user can
+# still override, and it MUST be set before the WebEngine import below.
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
     HAVE_WEBENGINE = True
