@@ -37,12 +37,15 @@ from fb_legend import attach_legend   # single-draw legend attach
 
 # state code -> (base module, base-map builder, state-polygon getter, full name)
 _STATES = {
-    "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",      "Georgia"),
-    "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",      "Alabama"),
-    "fl": ("fl_wx",     "build_fl_base_map", "get_florida_polygon",      "Florida"),
-    "la": ("la_wx",     "build_la_base_map", "get_louisiana_polygon",    "Louisiana"),
-    "ms": ("ms_wx",     "build_ms_base_map", "get_mississippi_polygon",  "Mississippi"),
-    "pa": ("pa_wx",     "build_pa_base_map", "get_pennsylvania_polygon", "Pennsylvania"),
+    "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",        "Georgia"),
+    "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",        "Alabama"),
+    "fl": ("fl_wx",     "build_fl_base_map", "get_florida_polygon",        "Florida"),
+    "la": ("la_wx",     "build_la_base_map", "get_louisiana_polygon",      "Louisiana"),
+    "ms": ("ms_wx",     "build_ms_base_map", "get_mississippi_polygon",    "Mississippi"),
+    "pa": ("pa_wx",     "build_pa_base_map", "get_pennsylvania_polygon",   "Pennsylvania"),
+    "tn": ("tn_wx",     "build_tn_base_map", "get_tennessee_polygon",      "Tennessee"),
+    "sc": ("sc_wx",     "build_sc_base_map", "get_south_carolina_polygon", "South Carolina"),
+    "nc": ("nc_wx",     "build_nc_base_map", "get_north_carolina_polygon", "North Carolina"),
 }
 
 

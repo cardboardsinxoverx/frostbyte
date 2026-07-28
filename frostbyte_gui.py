@@ -901,6 +901,9 @@ SCRIPT_FILES = {
     # "mn_wx": "state maps/mn_wx.py",
     # "sc_wx": "state maps/sc_wx.py",
     # "ca_wx": "state maps/ca_wx.py",
+    "tn_md": "state maps/tn_md.py",
+    "sc_md": "state maps/sc_md.py",
+    "nc_md": "state maps/nc_md.py",
     # "tn_wx": "state maps/tn_wx.py",
     # "va_wx": "state maps/va_wx.py",
     # "wv_wx": "state maps/wv_wx.py",
@@ -909,6 +912,9 @@ SCRIPT_FILES = {
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
     "eu_maps": "eu_weather_maps.py",
+    "tn_wpc": "state maps/tn_wpc.py",
+    "sc_wpc": "state maps/sc_wpc.py",
+    "nc_wpc": "state maps/nc_wpc.py",
     "au_maps": "au_weather_maps.py",
     "wpac_maps": "weather_maps_wpac.py",
     "epac_maps": "epac_weather_maps.py",
@@ -929,6 +935,18 @@ SCRIPT_FILES = {
     "trop_wpac": "tropical_wpac.py",
     "preflight_wpac": "preflight_wpac.py",
     "meso_wpac": "meso_wpac.py",
+    "tn_wx": "state maps/tn_wx.py",
+    "tn_spc": "state maps/tn_spc.py",
+    "tn_wwa": "state maps/tn_wwa.py",
+    "tn_ndfd_fcst": "state maps/tn_wx_fcst.py",
+    "sc_wx": "state maps/sc_wx.py",
+    "sc_spc": "state maps/sc_spc.py",
+    "sc_wwa": "state maps/sc_wwa.py",
+    "sc_ndfd_fcst": "state maps/sc_wx_fcst.py",
+    "nc_wx": "state maps/nc_wx.py",
+    "nc_spc": "state maps/nc_spc.py",
+    "nc_wwa": "state maps/nc_wwa.py",
+    "nc_ndfd_fcst": "state maps/nc_wx_fcst.py",
     "trop_outlook": "tropical_outlook_atl.py",
     "trop_outlook_epac": "tropical_outlook_epac.py",
     "trop_outlook_wpac": "tropical_outlook_wpac.py",
@@ -4316,11 +4334,12 @@ class WeatherLauncherApp(QMainWindow):
             "States", "Full current-conditions weather map for a state "
             "(radar, temps, winds)."))
         # Only the states updated to the latest version are exposed. The rest
-        # (CA, MN, MT, NC, OK, SC, TN, TX, VA, WV) are temporarily removed until
+        # (CA, MN, MT, OK, TX, VA, WV) are temporarily removed until
         # they're ported — their maps do not match the current suite.
         self.combo_states = _combo(
             ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"],
+             "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
+             "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
@@ -4338,7 +4357,8 @@ class WeatherLauncherApp(QMainWindow):
             "NDFD Forecasts", "Official National Weather Service forecast — "
             "highs, lows and rain chances for a state."))
         self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-                                  "Louisiana (LA)", "Mississippi (MS)", "Pennsylvania (PA)"], default="Georgia (GA)")
+                                  "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
+                                  "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"], default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
@@ -4463,7 +4483,7 @@ class WeatherLauncherApp(QMainWindow):
         "Tip: press Ctrl+K (or click the search bar up top) to find any "
         "map by plain-English name — try \u201churricane\u201d, \u201crain\u201d, or \u201caurora\u201d.")
 
-    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa"}
+    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa", "tn", "sc", "nc"}
     # Ordered (label, code) pairs for the State Specialty menu-buttons.
     _SPECIALTY_STATE_ITEMS = [
         ("Georgia (GA)", "ga"),
@@ -4910,6 +4930,9 @@ class WeatherLauncherApp(QMainWindow):
         self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
         cell.addWidget(self.conus_sector)
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
+        ("Tennessee (TN)", "tn"),
+        ("South Carolina (SC)", "sc"),
+        ("North Carolina (NC)", "nc"),
         cs_map_b.setToolTip("Pick the SPC sector zoom on a map")
         cell.addWidget(cs_map_b)
         self.conus_map_group, self.conus_map_type, _ = _grouped_picker(
