@@ -7597,15 +7597,14 @@ def draw_major_cities(ax):
         logging.warning(f"Reference overlay draw failed ({e})")
 
 def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
-                 line_color='white', casing_color='black',
+                 line_color='black', casing_color='white',
                  linewidth=2.4, casing_lw=4.5):
-    """Default white-on-black suits the surface products' saturated fills; the
-    upper-air heights flip to black-on-white (NCEP style) because white lines
-    vanished into the pale fill ends (dry-white BuGn, seismic's center) and
-    read as one more road among the white interstates. The 2.4/4.5 weight is
-    the DEFAULT (was 1.8/3.5): isobars/heights are the primary synoptic line
-    on every chart that draws them, and the old weight lost out to the dashed
-    overlay families."""
+    """Black-on-white (NCEP style) at 2.4/4.5 weight is the suite-wide default
+    for every isobar/height family: white lines vanished on pale fill ends
+    (dry-white BuGn, seismic's center) and read as one more road among the
+    white interstates, and one consistent rule -- the solid black-on-white
+    line is always pressure/height -- beats per-chart conventions. The old
+    white-on-black look remains available via the color knobs."""
     smoothed_p = gaussian_filter(grid_p, sigma=3.0)
 
     cs = ax.contour(grid_x, grid_y, smoothed_p, levels=levels,
@@ -7949,8 +7948,8 @@ def generate_mslp_temp_map():
             logging.error(f"Failed to plot METAR station models on Surface Map: {e}")
 
     # --- CUSTOM LEGEND ---
-    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)', 
-                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
 
     # Black line casing + normal colored symbols for the legend keys (the map's
     # multi-pass symbol halo can't be reproduced in a single legend line).
@@ -8659,8 +8658,8 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
     draw_major_cities(ax)
 
     wind_word = '10 m wind' if sustained else 'gust'
-    handles = [mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
-                             path_effects=[pe.Stroke(linewidth=3.0, foreground='black'),
+    handles = [mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                             path_effects=[pe.Stroke(linewidth=4.5, foreground='white'),
                                            pe.Normal()]),
                mpatches.Patch(facecolor='none', hatch='///', edgecolor='#FFD700',
                               label=f'Blowing dust ({wind_word} ≥ {mod_kt:.0f} kt, dry)'),
@@ -11883,8 +11882,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         else: h_levels = None
 
         if h_levels is not None:
-            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam',
-                         line_color='black', casing_color='white')
+            draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')
 
         if level in [92500, 85000, 70000, 50000]:
             temp_c = temp - 273.15

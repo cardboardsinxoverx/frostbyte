@@ -1163,8 +1163,8 @@ def run_mslp():
     fronts = (_overlay_synth_fronts(ax, extent, g_p, cover=g_cover)
               if DRAW_FRONTS else [])
 
-    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
     handles = [isobar_line]
     if fronts:
         FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
