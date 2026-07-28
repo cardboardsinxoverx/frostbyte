@@ -296,17 +296,27 @@ def fetch_sounding_params(lat, lon):
 # Thresholds below are regime boundaries, not bright lines, and the output says
 # so. They exist to name the limiting ingredient, which is the single most useful
 # sentence a convective discussion can contain.
+# Regime labels describe STORM MODE — how storms would organize if they fire —
+# and deliberately name no hazards.
+#
+# They used to. "damaging wind, hail and a tornado threat are on the table" read
+# as a forecast, and that is exactly how it got used: Qwen3-8B lifted the phrase
+# straight into a published X post for a day whose only SPC product was a 5%
+# WIND probability, with significant-tornado at 0.3 and no hail or tornado
+# probability anywhere in the input. The `note` field two keys away says the
+# regime "is NOT a severe-weather forecast" — a small model does not honor a
+# caveat buried in JSON, and honestly no model should have to. Hazard NAMING
+# belongs to the SPC outlook and the local AFD; this label's job is mode only.
 _REGIMES = (
-    # (name, what it means for the reader)
-    ("organized severe potential",
-     "supercells or an organized line are possible; damaging wind, hail and a "
-     "tornado threat are on the table"),
+    # (name, what it means for the reader — mode, never hazards)
+    ("organized storm mode",
+     "the wind profile can sustain and organize an updraft, so storms that do "
+     "form are more likely to persist and travel rather than collapse in place"),
     ("multicell clusters",
-     "storms can cluster and briefly organize; locally strong wind and small "
-     "hail, but the organized-severe risk is limited"),
+     "storms can cluster and briefly organize, but the wind profile does not "
+     "support long-lived rotating storms"),
     ("pulse and air-mass storms",
-     "storms fire, rain hard and collapse; the threats are downpours, frequent "
-     "lightning and brief gusty outflow rather than organized severe"),
+     "storms fire, rain hard and collapse near where they formed"),
     ("little to no convection",
      "not enough instability for meaningful thunderstorm coverage"),
 )
@@ -440,10 +450,12 @@ def summarize_sounding(snd):
                  "ONE hour, so they can be quoted together; "
                  "`peak_instability_*` and `strongest_cap_*` are separate "
                  "extremes over the window and may fall at other times, so do "
-                 "NOT pair them with the shear figures. `regime` is a heuristic "
-                 "label — a summary of the ingredients, NOT a severe-weather "
-                 "forecast, and it does not override the SPC outlook or the "
-                 "local AFD."),
+                 "NOT pair them with the shear figures. `regime` describes "
+                 "STORM MODE only and names no hazards on purpose: it is a "
+                 "heuristic label, NOT a severe-weather forecast. Name a "
+                 "specific hazard — tornado, hail, damaging wind — ONLY if the "
+                 "SPC outlook or the local AFD in this same payload names it. "
+                 "The regime label is never sufficient grounds on its own."),
     }
     if limiter:
         out["limiting_ingredient"] = limiter
@@ -672,6 +684,11 @@ _SYS = (
     "use its reasoning, attribute it ('the local forecast office is watching "
     "for...'). Use it as evidence, not as text to paraphrase wholesale — the "
     "day-by-day numbers still come from the gridded periods.\n"
+    "  NAMING A HAZARD. Say 'tornado', 'hail' or 'damaging wind' ONLY when "
+    "the SPC outlook or the local AFD in this payload names it. A storm-mode "
+    "label or a set of ingredients is never sufficient on its own — an "
+    "environment that COULD organize is not a forecast that it WILL, and a "
+    "hazard you name is one your reader will act on.\n"
     "  spc_convective_outlook — the Storm Prediction Center's risk AT THIS "
     "POINT. If a categorical risk or a severe probability is present, it is a "
     "hazard and belongs in the hazards section with its day.\n"

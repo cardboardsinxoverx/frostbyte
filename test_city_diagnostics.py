@@ -90,10 +90,12 @@ def test_co_location():
 def test_regimes():
     print("\nregime classification")
     cases = [
+        # Top-tier label names storm MODE, not hazards — see _REGIMES for why
+        # "damaging wind, hail and a tornado threat" had to come out of it.
         ("high CAPE + strong shear", dict(cape=3000, shear=45),
-         "organized severe potential"),
+         "organized storm mode"),
         ("high CAPE + 30 kt + SCP 2", dict(cape=2000, shear=31, scp=2.4),
-         "organized severe potential"),
+         "organized storm mode"),
         ("moderate CAPE + 28 kt", dict(cape=2000, shear=28), "multicell clusters"),
         ("high SCP but weak shear", dict(cape=2200, shear=24, scp=4.3),
          "multicell clusters"),
@@ -105,10 +107,22 @@ def test_regimes():
         got = cd.summarize_sounding({"by_hour": [row("00Z", **kw)]})["regime"]
         check(name, got == want, f"got '{got}'" if got != want else got)
 
+    # REGRESSION GUARD. Regime text must never name a hazard. Qwen3-8B lifted
+    # "damaging wind, hail and a tornado threat are on the table" out of the old
+    # label and published it for a day whose only SPC product was a 5% wind
+    # probability. A model will repeat a hazard phrase it is handed, so the
+    # label must not contain one.
+    for _name, _meaning in cd._REGIMES:
+        blob = f"{_name} {_meaning}".lower()
+        for banned in ("tornado", "hail", "damaging wind", "severe"):
+            check(f"regime text is hazard-free: '{banned}' not in '{_name}'",
+                  banned not in blob,
+                  "hazard naming belongs to SPC/AFD, never to a heuristic label")
+
     # A high composite must not reach the top tier on helicity alone.
     s = cd.summarize_sounding({"by_hour": [row("00Z", cape=2200, shear=24, scp=6.0)]})
-    check("SCP alone cannot claim organized severe",
-          s["regime"] != "organized severe potential",
+    check("SCP alone cannot claim the organized tier",
+          s["regime"] != "organized storm mode",
           "24 kt of deep shear is not an organized-severe environment")
 
 
