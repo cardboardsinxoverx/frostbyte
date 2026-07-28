@@ -400,6 +400,15 @@
         </div>
       </div>
       <div class="map-grid" id="humGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Remote Sensing Track</h2>
+          <p>Nobody watches the whole atmosphere in person. Everything you see in FrostByte arrives through two instruments &#8212; a radar looking out and a satellite looking down. Learn what each one actually measures, and what it quietly can't see.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="remGrid"></div>
     </div>
   </section>
 
@@ -2616,6 +2625,213 @@
   </div>
 </div>
 
+<!-- ============ REMOTE R1: RADAR ============ -->
+<div class="view" id="view-rradar">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">REMOTE R1</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Reading Radar</h1>
+      <p class="sub">A radar doesn't see rain. It shouts into the sky and times the echo &#8212; and from that echo alone it can tell you how heavy the rain is, which way it's moving, and whether the storm is rotating.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The idea is almost crude: fire a microwave pulse, then listen. Anything with substance &#8212; raindrops, hail, snow, bugs, a flock of birds &#8212; scatters a little energy back. The <b>delay</b> gives the range, the <b>strength</b> of the echo gives <b>reflectivity</b> in <code>dBZ</code>, and the antenna's direction gives the bearing. Sweep it around, tilt it up a notch, sweep again, and you've built a 3-D picture of the sky out of nothing but echoes.</p>
+
+      <div class="defn">
+        <span class="term">dBZ &#8212; and why 50 means trouble</span>
+        <p>Reflectivity is logarithmic, so each step up is a big jump in returned power. Roughly: <code>20 dBZ</code> drizzle, <code>35 dBZ</code> steady rain, <code>45 dBZ</code> heavy downpour, <code>50&#8211;55+ dBZ</code> torrential rain <em>or hail</em>. Reflectivity is dominated by drop <b>size</b> (to the sixth power), so a few big hailstones outshine millions of drizzle drops. That's why a hail core lights up the scale.</p>
+      </div>
+
+      <p>The second superpower is <b>Doppler</b>. If a target is moving toward the radar, the returned wave comes back slightly compressed; moving away, stretched. That shift gives <b>radial velocity</b> &#8212; motion along the beam only. Convention on every radar display you'll ever see: <b>green is coming toward the radar, red is going away</b>. And when a tight patch of green sits right beside a tight patch of red, you're looking at air spinning between them: a <b>velocity couplet</b>, the fingerprint of rotation.</p>
+    </div>
+
+    <!-- SWEEP LAB -->
+    <div class="lab" id="lab-rr">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Sweep</span>
+        <span class="s">Instrument R1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rr" aria-label="A radar display with a sweeping beam showing a supercell, switchable between reflectivity with a hook echo and radial velocity with a rotation couplet."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Product</label>
+            <div class="seg" id="rr-mode">
+              <button data-m="refl" aria-pressed="true">Reflectivity</button>
+              <button data-m="vel" aria-pressed="false">Velocity</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Storm rotation <span class="v" id="rr-rot-v">strong</span></label>
+            <input type="range" id="rr-rot" min="0" max="100" step="5" value="70">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Peak reflectivity</span><span class="val" id="rr-dbz">&#8212;</span></div>
+            <div class="ro"><span class="k">Couplet &#916;V</span><span class="val" id="rr-dv">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rr-verdict"><b>Work both products</b>Reflectivity shows you where the water is. Velocity shows you what the air is doing. You need both &#8212; every warning decision uses the pair.</div>
+          <div class="legend">
+            <span><i style="background:#39d98a"></i>toward radar</span>
+            <span><i style="background:#ff6a45"></i>away from radar</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Turn rotation up and switch to velocity: the green/red couplet tightens right where the reflectivity image shows the <b>hook echo</b> &#8212; that comma-tail of precipitation wrapping around the storm's back side. The hook is precipitation being dragged around a rotating updraft, so the two products are describing the same mesocyclone from Module 09, one in water and one in wind. When that couplet gets tight and strong at low levels, a warning goes out.</p>
+
+      <h2>What the beam can't see</h2>
+      <p>Here's the part that separates casual radar-watching from actually reading it: <b>the beam climbs</b>. It leaves the antenna at a slight upward tilt, and the Earth curves away beneath it, so the farther out you look, the higher in the storm you're sampling. At 50 km you're seeing the low levels; at 200 km the lowest available beam is kilometres up, sailing clean over the exact low-level rotation and heavy rain you care about.</p>
+    </div>
+
+    <!-- BEAM LAB -->
+    <div class="lab" id="lab-rb">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Climbing Beam</span>
+        <span class="s">Instrument R1&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rb" aria-label="A side view of a radar beam climbing with distance over the curving Earth, passing over the low levels of a distant storm and leaving a cone of silence overhead."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Storm distance <span class="v" id="rb-d-v">100 km</span></label>
+            <input type="range" id="rb-d" min="10" max="230" step="5" value="100">
+          </div>
+          <div class="ctl">
+            <label>Elevation tilt <span class="v" id="rb-e-v">0.5&#176;</span></label>
+            <input type="range" id="rb-e" min="0.5" max="6" step="0.5" value="0.5">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Beam centre height</span><span class="val" id="rb-h">&#8212;</span></div>
+            <div class="ro"><span class="k">Lowest level seen</span><span class="val" id="rb-miss" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rb-verdict"><b>Push the storm away</b>Slide the storm outward and watch the beam ride up over the part of it you most wanted to see.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Beam height uses the standard 4/3-Earth-radius model. The wedge directly above the radar &#8212; the cone of silence &#8212; is unscanned because the antenna can't point straight up.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Three more artifacts worth recognizing so you don't misread them: <b>ground clutter</b> (a permanent speckle of buildings and terrain right around the radar), the <b>bright band</b> (a ring of inflated reflectivity where snow melts into rain &#8212; wet-coated flakes are radar-loud, so a stratiform storm shows a false-looking donut), and <b>attenuation</b> (a heavy core absorbs the beam and leaves a weak shadow behind it, hiding whatever is downrange).</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Radar sees <em>whatever scatters</em>, not just weather. Evening &#8220;blooms&#8221; spreading outward from a fixed point at sunset are usually <b>bats or birds</b> leaving a roost; broad fine-grained returns on a warm still evening are <b>insects</b> (genuinely useful &#8212; they trace boundaries and outflow); and after a tornado, a lofted <b>debris ball</b> shows up as a reflectivity blob where no precipitation should be. Same instrument, wildly different targets.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">MRMS radar</span><span class="pd">Self-rendered national reflectivity and QPE, with warning polygons overlaid &#8212; the real version of the Sweep.</span></div>
+        <div class="prod"><span class="pn">Worldwide radar</span><span class="pd">RainViewer composites over 21 world regions when you're outside US radar coverage.</span></div>
+        <div class="prod"><span class="pn">Simulated reflectivity</span><span class="pd">Model-forecast radar (refc) &#8212; tomorrow's storms drawn in the product you just learned to read.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="rsat">Next: Reading Satellite &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ REMOTE R2: SATELLITE ============ -->
+<div class="view" id="view-rsat">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">REMOTE R2</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Reading Satellite</h1>
+      <p class="sub">A weather satellite isn't a camera. It's a set of instruments each tuned to a different wavelength &#8212; and each one shows you a genuinely different atmosphere.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">First, two families. <b>Geostationary</b> satellites (GOES, Himawari, Meteosat) sit 35,786 km up, orbiting at exactly the speed the Earth turns, so they hover over one spot forever and can film the same hemisphere every few minutes. That's where loops come from. <b>Polar-orbiting</b> satellites fly low &#8212; a few hundred kilometres &#8212; so they see far more sharply, but they only pass over any given place a couple of times a day. Continuous but coarse, or sharp but occasional: pick one, which is why forecasters use both.</p>
+
+      <div class="defn">
+        <span class="term">Three channels, three atmospheres</span>
+        <p><b>Visible</b> is reflected sunlight &#8212; sharp, intuitive, and completely blind at night. <b>Infrared</b> measures emitted heat, converts it to a <b>brightness temperature</b>, and works in the dark; since the troposphere cools with height (Module 01), <b>cold means high</b>, so IR is really a cloud-top-height map. <b>Water vapour</b> channels see moisture in the middle and upper troposphere &#8212; and their magic trick is showing you the <em>flow itself</em> in air with no clouds at all.</p>
+      </div>
+    </div>
+
+    <!-- CHANNEL LAB -->
+    <div class="lab" id="lab-rs">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Channel Picker</span>
+        <span class="s">Instrument R2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rs" aria-label="The same weather scene rendered as visible, infrared, and water-vapour satellite imagery, showing how each channel reveals different features."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Channel</label>
+            <div class="seg" id="rs-ch">
+              <button data-c="vis" aria-pressed="true">Visible</button>
+              <button data-c="ir" aria-pressed="false">Infrared</button>
+              <button data-c="wv" aria-pressed="false">Water vapour</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Time of day</label>
+            <div class="seg" id="rs-tod">
+              <button data-t="day" aria-pressed="true">Daylight</button>
+              <button data-t="night" aria-pressed="false">Night</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Coldest top</span><span class="val" id="rs-bt">&#8212;</span></div>
+            <div class="ro"><span class="k">Implied top height</span><span class="val" id="rs-ht">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rs-verdict"><b>Switch channels</b>Same sky, same moment. Watch which features appear and vanish as you change wavelength &#8212; and try night.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The scene holds a deep thunderstorm, a low stratus deck, thin cirrus, and a dry slot. Only one channel shows you all four honestly.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Run the experiment and the lesson lands itself. In <b>visible</b>, the thunderstorm and the low stratus deck look almost identical &#8212; both brilliant white &#8212; and the thin cirrus nearly disappears. Switch to <b>infrared</b> and the deep storm goes bitter cold (dark/enhanced) while the stratus, whose top is warm and low, nearly vanishes into the background. Switch to <b>night</b> and visible goes black entirely, while IR carries on untroubled. And the <b>water-vapour</b> channel throws away the low clouds altogether to show you swirls and dark dry slots in apparently empty sky.</p>
+
+      <div class="defn">
+        <span class="term">Why forecasters love water vapour</span>
+        <p>Because it makes the <b>dynamics</b> visible. A dark, sharp-edged dry slot is descending air, usually right behind an upper trough &#8212; the S3/S4 features you learned to hunt at 300 and 500 hPa, drawn in moisture instead of contours. You can watch a shortwave dig and a jet streak's dry surge on a WV loop without a single model field.</p>
+      </div>
+
+      <p>Two practical cautions. Everything above is measuring <b>cloud tops</b>, not what's happening underneath &#8212; a satellite cannot see rain reaching the ground; that's radar's job (R1), and the pair together is how you build the truth. And at high latitudes or far from the sub-satellite point, geostationary views arrive at a slant, so tall clouds get displaced from their true position (<b>parallax</b>) and the imagery smears near the limb.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The most useful thing a satellite tells you in five seconds: find the <b>coldest tops</b>, and look for a small bump colder than the anvil around it. That's an <b>overshooting top</b> &#8212; an updraft strong enough to punch through the tropopause (Module 01's lid) before collapsing back. Overshooting tops mark the strongest cells in a line, often before the radar signature matures.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Satellite suite</span><span class="pd">GOES-East/West, Himawari and Meteosat &#8212; visible, IR, and water-vapour bands over any sector.</span></div>
+        <div class="prod"><span class="pn">RGB composites</span><span class="pd">Multi-channel recipes (GeoColor, Air Mass, Dust, Night Microphysics) with reading guides for each.</span></div>
+        <div class="prod"><span class="pn">Passive microwave</span><span class="pd">The channel that <em>can</em> see through cloud tops &#8212; how forecasters find a hurricane's true eyewall structure.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -2677,10 +2893,16 @@
     {n:"H4", id:"hair", title:"Air Quality &amp; Pressure", obj:"Smoke, ozone, dust and pollen \u2014 plus what falling barometric pressure does to joints, sinuses, and migraines.", tags:["PM2.5","Ozone","Barometric"], ready:true}
   ];
   renderCards(SYNOPTIC, document.getElementById("synGrid"), "SYNOPTIC");
+  var REMOTE = [
+    {n:"R1", id:"rradar", title:"Reading Radar", obj:"How a radar turns echoes into a storm \u2014 reflectivity, velocity, the signatures that matter, and the beam's blind spots.", tags:["dBZ","Doppler","Hook echo"], ready:true},
+    {n:"R2", id:"rsat", title:"Reading Satellite", obj:"Visible, infrared, and water-vapour channels: three different sensors seeing three different atmospheres.", tags:["IR","Water vapour","Brightness temp"], ready:true},
+    {n:"R3", id:null, title:"Dual-Pol &amp; Hydrometeor ID", obj:"How a modern radar tells hail from rain from debris \u2014 and what a tornado's debris ball looks like.", tags:["ZDR","CC","Debris ball"], ready:false}
+  ];
   renderCards(HUMAN, document.getElementById("humGrid"), "APPLIED");
+  renderCards(REMOTE, document.getElementById("remGrid"), "REMOTE");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -5801,6 +6023,373 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
+  /* =====================================================================
+     REMOTE R1-A -- THE SWEEP (radar PPI)
+     ===================================================================== */
+  var Sweep = (function(){
+    var cv = document.getElementById("cv-rr");
+    var st = {mode:"refl", rot:70};
+    var ang=0, raf=0, running=false;
+    var DBZ=[[15,"#04e9e7"],[25,"#019ff4"],[35,"#0300f4"],[40,"#02fd02"],
+             [45,"#01c501"],[50,"#fdf802"],[55,"#fd9500"],[60,"#fd0000"],[70,"#f800fd"]];
+    function dbzColor(d){
+      if(d<12) return null;
+      for(var i=DBZ.length-1;i>=0;i--){ if(d>=DBZ[i][0]) return DBZ[i][1]; }
+      return DBZ[0][1];
+    }
+    /* storm field: supercell body + hook wrapping the mesocyclone */
+    function geom(W,H){
+      var R=Math.min(W,H)*0.46, cx=W*0.5, cy=H*0.5;
+      return {cx:cx, cy:cy, R:R, sx:cx-R*0.16, sy:cy-R*0.20, mx:cx-R*0.30, my:cy+R*0.06};
+    }
+    function reflAt(x,y,g){
+      var rot=st.rot/100;
+      // main core (elongated NE-SW)
+      var dx=(x-g.sx), dy=(y-g.sy);
+      var a=-0.6, u=dx*Math.cos(a)-dy*Math.sin(a), v=dx*Math.sin(a)+dy*Math.cos(a);
+      var core=62*Math.exp(-(u*u/(2*Math.pow(g.R*0.20,2)) + v*v/(2*Math.pow(g.R*0.10,2))));
+      // forward-flank precip shield
+      var fx=x-(g.sx+g.R*0.16), fy=y-(g.sy+g.R*0.10);
+      core=Math.max(core, 38*Math.exp(-(fx*fx+fy*fy)/(2*Math.pow(g.R*0.22,2))));
+      // hook: arc of precip wrapping counter-clockwise around the meso
+      if(rot>0.15){
+        var hr=g.R*0.13, best=0;
+        for(var t=-0.5; t<3.4; t+=0.16){
+          var hx=g.mx+Math.cos(t)*hr*(1+0.30*t/3.4), hy=g.my-Math.sin(t)*hr*(1+0.30*t/3.4);
+          var d2=(x-hx)*(x-hx)+(y-hy)*(y-hy);
+          var val=(46+8*rot)*Math.exp(-d2/(2*Math.pow(g.R*0.035,2)));
+          if(val>best) best=val;
+        }
+        core=Math.max(core, best*Math.min(1,rot*1.4));
+      }
+      return core;
+    }
+    function velAt(x,y,g){
+      var rot=st.rot/100;
+      var base=-16*((x-g.cx)/g.R);              // broad storm-relative flow
+      var dx=x-g.mx, dy=y-g.my, r=Math.hypot(dx,dy);
+      var rmax=g.R*0.085;
+      var tang=(r<rmax? r/rmax : rmax/Math.max(r,1))*62*rot;   // Rankine vortex
+      var vr=tang*(-dy/Math.max(r,1));          // radial component (toward radar = -x-ish)
+      return base+vr;
+    }
+    function draw(){
+      var f=fit(cv,0.82), ctx=f.ctx, W=f.w, H=f.h;
+      var g=geom(W,H);
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="#04101c"; ctx.fillRect(0,0,W,H);
+      // range rings
+      ctx.strokeStyle="rgba(150,190,225,0.15)"; ctx.lineWidth=1;
+      for(var k=1;k<=4;k++){ ctx.beginPath(); ctx.arc(g.cx,g.cy,g.R*k/4,0,Math.PI*2); ctx.stroke(); }
+      ctx.beginPath(); ctx.moveTo(g.cx-g.R,g.cy); ctx.lineTo(g.cx+g.R,g.cy);
+      ctx.moveTo(g.cx,g.cy-g.R); ctx.lineTo(g.cx,g.cy+g.R); ctx.stroke();
+      // field
+      var step=Math.max(3, Math.round(g.R/54));
+      for(var y=g.cy-g.R; y<g.cy+g.R; y+=step){
+        for(var x=g.cx-g.R; x<g.cx+g.R; x+=step){
+          if(Math.hypot(x-g.cx,y-g.cy)>g.R) continue;
+          if(st.mode==="refl"){
+            var d=reflAt(x,y,g), c=dbzColor(d);
+            if(!c) continue;
+            ctx.fillStyle=c; ctx.globalAlpha=0.92; ctx.fillRect(x,y,step,step); ctx.globalAlpha=1;
+          } else {
+            var refl=reflAt(x,y,g);
+            if(refl<14) continue;                        // velocity only where there are targets
+            var v=velAt(x,y,g), m=Math.min(1,Math.abs(v)/60);
+            ctx.fillStyle = v<0 ? "rgba("+Math.round(30+40*m)+","+Math.round(150+90*m)+","+Math.round(90+40*m)+","+(0.25+0.7*m)+")"
+                                : "rgba("+Math.round(200+55*m)+","+Math.round(90-50*m)+","+Math.round(60-30*m)+","+(0.25+0.7*m)+")";
+            ctx.fillRect(x,y,step,step);
+          }
+        }
+      }
+      // couplet marker
+      if(st.mode==="vel" && st.rot>=35){
+        ctx.strokeStyle="rgba(255,255,255,0.9)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.arc(g.mx,g.my,g.R*0.10,0,Math.PI*2); ctx.stroke();
+        ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(255,255,255,0.9)";
+        ctx.textAlign="center"; ctx.textBaseline="bottom";
+        ctx.fillText("COUPLET", g.mx, g.my-g.R*0.10-4);
+      }
+      if(st.mode==="refl" && st.rot>=35){
+        ctx.strokeStyle="rgba(255,255,255,0.75)"; ctx.lineWidth=1.4; ctx.setLineDash([3,3]);
+        ctx.beginPath(); ctx.arc(g.mx,g.my,g.R*0.13,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+        ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(255,255,255,0.85)";
+        ctx.textAlign="center"; ctx.textBaseline="bottom";
+        ctx.fillText("HOOK ECHO", g.mx, g.my-g.R*0.13-4);
+      }
+      // sweeping beam
+      ctx.save(); ctx.beginPath(); ctx.arc(g.cx,g.cy,g.R,0,Math.PI*2); ctx.clip();
+      var grad=ctx.createLinearGradient(g.cx,g.cy, g.cx+Math.cos(ang)*g.R, g.cy+Math.sin(ang)*g.R);
+      grad.addColorStop(0,"rgba(0,255,180,0.30)"); grad.addColorStop(1,"rgba(0,255,180,0)");
+      ctx.strokeStyle=grad; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.moveTo(g.cx,g.cy); ctx.lineTo(g.cx+Math.cos(ang)*g.R, g.cy+Math.sin(ang)*g.R); ctx.stroke();
+      ctx.restore();
+      // radar site
+      ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(g.cx,g.cy,3,0,Math.PI*2); ctx.fill();
+      // legend strip
+      if(st.mode==="refl"){
+        var lx=10, ly=H-16;
+        for(var i2=0;i2<DBZ.length;i2++){ ctx.fillStyle=DBZ[i2][1]; ctx.fillRect(lx+i2*16, ly, 15, 8); }
+        ctx.font="8px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)";
+        ctx.textAlign="left"; ctx.textBaseline="bottom"; ctx.fillText("dBZ 15", lx, ly-2);
+        ctx.textAlign="right"; ctx.fillText("70", lx+DBZ.length*16-2, ly-2);
+      }
+      // readouts
+      var peak=0;
+      for(var yy=g.cy-g.R; yy<g.cy+g.R; yy+=4) for(var xx=g.cx-g.R; xx<g.cx+g.R; xx+=4){
+        var dd=reflAt(xx,yy,g); if(dd>peak) peak=dd; }
+      var dv=Math.round(2*62*(st.rot/100));
+      document.getElementById("rr-dbz").textContent=Math.round(Math.min(peak,72))+" dBZ";
+      document.getElementById("rr-dv").textContent=dv+" kt";
+      var v2=document.getElementById("rr-verdict"), msg;
+      if(st.rot>=70 && st.mode==="vel") msg="A tight, strong couplet: "+dv+" kt of gate-to-gate shear. This is what a tornado warning looks like on velocity \u2014 inbound and outbound slammed together over a few kilometres.";
+      else if(st.rot>=70) msg="Classic supercell signature: a hook echo wrapping precipitation around the back-right flank, and a "+Math.round(Math.min(peak,72))+" dBZ core that almost certainly contains hail. Now check velocity.";
+      else if(st.rot<=20 && st.mode==="vel") msg="Barely any couplet \u2014 just the broad storm-relative flow across the display. Non-rotating storms show smooth velocity, not paired green and red.";
+      else if(st.rot<=20) msg="No hook, no notch: a blobby multicell core. Heavy rain and gusty wind, but nothing organizing around a rotating updraft.";
+      else msg="A developing couplet worth watching. This is the stage where warning decisions get hard \u2014 is it tightening or falling apart?";
+      v2.innerHTML="<b>"+(st.mode==="refl"?"Reflectivity":"Radial velocity")+"</b>"+msg;
+    }
+    function loop(){
+      if(!document.getElementById("view-rradar").classList.contains("active")){ running=false; return; }
+      ang+=0.035; if(ang>Math.PI*2) ang-=Math.PI*2;
+      draw(); raf=requestAnimationFrame(loop);
+    }
+    function start(){ if(REDUCED){ draw(); return; } if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); }
+    var bound=false;
+    function bind(){
+      document.getElementById("rr-mode").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.mode=b.getAttribute("data-m");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      document.getElementById("rr-rot").addEventListener("input", function(){
+        st.rot=+this.value;
+        document.getElementById("rr-rot-v").textContent = st.rot<20?"none":st.rot<50?"weak":st.rot<75?"strong":"violent";
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); start(); };
+  })();
+
+  /* =====================================================================
+     REMOTE R1-B -- THE CLIMBING BEAM
+     ===================================================================== */
+  var Beam = (function(){
+    var cv = document.getElementById("cv-rb");
+    var st = {d:100, el:0.5};
+    function beamKm(rangeKm, elDeg){        // 4/3 earth radius model
+      var ae=8500, r=rangeKm, e=elDeg*Math.PI/180;
+      return r*Math.sin(e) + (r*r)/(2*ae);
+    }
+    function draw(){
+      var f=fit(cv,0.55), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
+      var ml=42, mr=W-14, gy=H-30, mt=14, RNG=240, ZT=16;
+      function X(km){ return ml+km/RNG*(mr-ml); }
+      function Y(z){ return gy-z/ZT*(gy-mt); }
+      // grid
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.strokeStyle="rgba(150,190,225,0.09)"; ctx.lineWidth=1; ctx.fillStyle="#00bfff";
+      ctx.textAlign="center";
+      for(var d=0;d<=RNG;d+=60){ ctx.beginPath(); ctx.moveTo(X(d),mt); ctx.lineTo(X(d),gy); ctx.stroke(); ctx.fillText(d+" km", X(d), gy+12); }
+      ctx.textAlign="right";
+      for(var z=0;z<=ZT;z+=4){ ctx.beginPath(); ctx.moveTo(ml,Y(z)); ctx.lineTo(mr,Y(z)); ctx.stroke(); ctx.fillText(z+" km", ml-5, Y(z)); }
+      // curving earth surface
+      ctx.strokeStyle="rgba(228,238,248,0.55)"; ctx.lineWidth=2; ctx.beginPath();
+      for(var e=0;e<=RNG;e+=4){ var drop=-(e*e)/(2*8500); var xx=X(e), yy=Y(drop);
+        if(e===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy); }
+      ctx.stroke();
+      // storm column at chosen distance
+      var sx=X(st.d), sw=Math.max(10,(mr-ml)*0.055);
+      var gtop=Y(13);
+      var grd=ctx.createLinearGradient(0,gy,0,gtop);
+      grd.addColorStop(0,"rgba(219,233,246,0.30)"); grd.addColorStop(1,"rgba(219,233,246,0.10)");
+      ctx.fillStyle=grd; ctx.fillRect(sx-sw/2, gtop, sw, gy-gtop);
+      ctx.fillStyle="rgba(219,233,246,0.13)";
+      ctx.beginPath(); ctx.ellipse(sx+sw*0.4, gtop+6, sw*1.5, 7, 0, 0, Math.PI*2); ctx.fill();
+      // beam (centre + width 0.95 deg) -- clipped to the plot box so a steep
+      // tilt at long range can't spill its trace outside the axes
+      ctx.save();
+      ctx.beginPath(); ctx.rect(ml, mt, mr-ml, gy-mt); ctx.clip();
+      var hw=0.475*Math.PI/180;
+      function beamPath(offset){
+        ctx.beginPath();
+        for(var r=0;r<=RNG;r+=4){
+          var z=r*Math.sin(st.el*Math.PI/180+offset)+(r*r)/(2*8500);
+          var xx2=X(r), yy2=Y(z);
+          if(r===0) ctx.moveTo(xx2,yy2); else ctx.lineTo(xx2,yy2);
+        }
+      }
+      ctx.strokeStyle="rgba(0,191,255,0.30)"; ctx.lineWidth=1;
+      beamPath(hw); ctx.stroke(); beamPath(-hw); ctx.stroke();
+      ctx.strokeStyle="#00bfff"; ctx.lineWidth=2; beamPath(0); ctx.stroke();
+      // sampled height marker at the storm
+      var hC=beamKm(st.d, st.el), hLo=st.d*Math.sin((st.el-0.475)*Math.PI/180)+(st.d*st.d)/(2*8500);
+      ctx.fillStyle="#00bfff"; ctx.beginPath(); ctx.arc(sx, Y(hC), 4, 0, Math.PI*2); ctx.fill();
+      // unseen slab
+      if(hLo>0.15){
+        ctx.fillStyle="rgba(255,106,69,0.20)"; ctx.fillRect(sx-sw/2, Y(hLo), sw, gy-Y(hLo));
+        ctx.strokeStyle="rgba(255,106,69,0.7)"; ctx.setLineDash([3,3]); ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(sx-sw/2,Y(hLo)); ctx.lineTo(sx+sw/2,Y(hLo)); ctx.stroke(); ctx.setLineDash([]);
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,106,69,0.95)";
+        ctx.textAlign="left"; ctx.textBaseline="middle";
+        ctx.fillText("unseen", sx+sw/2+4, Y(hLo/2));
+      }
+      ctx.restore();
+      if(hC>ZT){
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(0,191,255,0.9)";
+        ctx.textAlign="center"; ctx.textBaseline="top";
+        ctx.fillText("beam is off the top of this chart (" + hC.toFixed(1) + " km)", (ml+mr)/2, mt+3);
+      }
+      // cone of silence
+      ctx.fillStyle="rgba(150,190,225,0.10)";
+      ctx.beginPath(); ctx.moveTo(X(0),Y(0)); ctx.lineTo(X(18),Y(ZT)); ctx.lineTo(X(0),Y(ZT)); ctx.closePath(); ctx.fill();
+      ctx.font="8px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.6)";
+      ctx.textAlign="left"; ctx.textBaseline="top"; ctx.fillText("cone of", X(1), Y(ZT)+3); ctx.fillText("silence", X(1), Y(ZT)+12);
+      // radar
+      ctx.fillStyle="#e4eef8"; ctx.beginPath(); ctx.arc(X(0),Y(0)-3,3.5,0,Math.PI*2); ctx.fill();
+      // readouts
+      document.getElementById("rb-h").textContent=hC.toFixed(1)+" km";
+      document.getElementById("rb-miss").textContent = hLo<=0.15 ? "the surface \u2014 full column" : "nothing below "+hLo.toFixed(1)+" km";
+      var v=document.getElementById("rb-verdict"), msg;
+      if(hLo<=0.15) msg="Close enough that the beam still samples near the ground. This is where radar is at its best \u2014 low-level rotation, the actual rain hitting roofs, everything.";
+      else if(hC>=6) msg="At "+st.d+" km the beam centre is "+hC.toFixed(1)+" km up \u2014 mid-storm. Low-level rotation, a developing tornado, even the heaviest low-level rain can be completely invisible from here.";
+      else if(hC>=3) msg="The beam is "+hC.toFixed(1)+" km up: you're seeing the storm's middle, not its base. Distant echoes always look weaker than the storm really is at ground level.";
+      else msg="The beam has climbed to "+hC.toFixed(1)+" km \u2014 still useful, but the lowest "+hLo.toFixed(1)+" km of the storm is already out of reach.";
+      v.innerHTML="<b>Beam at "+hC.toFixed(1)+" km, "+st.d+" km out</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("rb-d").addEventListener("input", function(){ st.d=+this.value; document.getElementById("rb-d-v").textContent=st.d+" km"; draw(); });
+      document.getElementById("rb-e").addEventListener("input", function(){ st.el=+this.value; document.getElementById("rb-e-v").textContent=st.el.toFixed(1)+"\u00b0"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     REMOTE R2 -- THE CHANNEL PICKER
+     ===================================================================== */
+  var Chan = (function(){
+    var cv = document.getElementById("cv-rs");
+    var st = {ch:"vis", tod:"day"};
+    /* scene features: [cx,cy,rx,ry, topKm, opticalThickness, label] in fractions */
+    function feats(W,H){
+      return [
+        {x:0.30,y:0.52,rx:0.13,ry:0.15, top:14.0, thick:1.00, lab:"deep convection"},
+        {x:0.63,y:0.30,rx:0.19,ry:0.09, top:11.0, thick:0.35, lab:"thin cirrus"},
+        {x:0.70,y:0.70,rx:0.20,ry:0.12, top: 1.2, thick:0.95, lab:"low stratus"}
+      ].map(function(f){ return {x:f.x*W,y:f.y*H,rx:f.rx*W,ry:f.ry*H,top:f.top,thick:f.thick,lab:f.lab}; });
+    }
+    function cover(x,y,F){   // returns {top, thick} of the dominant cloud at (x,y)
+      var best={top:0,thick:0};
+      for(var i=0;i<F.length;i++){
+        var f=F[i];
+        var d=Math.pow((x-f.x)/f.rx,2)+Math.pow((y-f.y)/f.ry,2);
+        if(d<1.6){
+          var amt=f.thick*Math.exp(-d*1.7);
+          if(amt>0.06 && f.top>best.top){ best={top:f.top, thick:amt}; }
+        }
+      }
+      return best;
+    }
+    function wvField(x,y,W,H){
+      // moist swirl + a dry slot cutting through it
+      var sw=Math.sin(x/W*5.2 + Math.cos(y/H*3.1)*1.6);
+      var dry=Math.exp(-Math.pow((x/W-0.52)-(y/H-0.5)*0.55,2)/0.010);
+      return clamp(0.55+0.35*sw-0.75*dry,0,1);
+    }
+    // Cloud-top brightness temperature. Tropospheric lapse to the tropopause,
+    // then keep cooling (slower) so an overshooting top reads COLDER than the
+    // anvil around it -- which is the signature the lesson tells you to hunt.
+    function btC(topKm){
+      return topKm<=11 ? 15-6.5*topKm : -56.5-2.0*(topKm-11);
+    }
+    function draw(){
+      var f2=fit(cv,0.64), ctx=f2.ctx, W=f2.w, H=f2.h;
+      ctx.clearRect(0,0,W,H);
+      var F=feats(W,H), night=(st.tod==="night");
+      var step=3;
+      for(var y=0;y<H;y+=step){
+        for(var x=0;x<W;x+=step){
+          var c=cover(x,y,F), col;
+          if(st.ch==="vis"){
+            if(night){ col="rgb(6,10,16)"; }
+            else {
+              var g=Math.round(28+215*Math.min(1,c.thick*1.05));
+              col="rgb("+g+","+g+","+Math.min(255,g+6)+")";
+            }
+          } else if(st.ch==="ir"){
+            var t=c.thick>0.10 ? btC(c.top) : 18;              // surface ~18C
+            var norm=clamp((25-t)/95,0,1);                      // colder -> brighter
+            var g2=Math.round(20+200*norm);
+            if(t<-60){ col="rgb("+Math.round(255)+","+Math.round(120-(-t-60)*2)+","+Math.round(40)+")"; }
+            else col="rgb("+g2+","+g2+","+g2+")";
+          } else {
+            var mo=wvField(x,y,W,H);
+            // high thick cloud dominates WV too
+            if(c.top>7 && c.thick>0.15) mo=Math.max(mo,0.93);
+            var r=Math.round(20+70*mo), gg=Math.round(35+150*mo), b=Math.round(45+120*mo);
+            col="rgb("+r+","+gg+","+b+")";
+          }
+          ctx.fillStyle=col; ctx.fillRect(x,y,step,step);
+        }
+      }
+      // overshooting-top marker in IR
+      if(st.ch==="ir"){
+        var d0=F[0];
+        ctx.strokeStyle="rgba(255,255,255,0.85)"; ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.arc(d0.x-d0.rx*0.15, d0.y-d0.ry*0.2, 7, 0, Math.PI*2); ctx.stroke();
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,255,255,0.9)";
+        ctx.textAlign="center"; ctx.textBaseline="bottom";
+        ctx.fillText("overshooting top", d0.x-d0.rx*0.15, d0.y-d0.ry*0.2-9);
+      }
+      if(st.ch==="wv"){
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,255,255,0.75)";
+        ctx.textAlign="center"; ctx.textBaseline="middle";
+        ctx.fillText("dry slot (sinking air)", W*0.60, H*0.55);
+      }
+      // labels
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      F.forEach(function(f){
+        var vis = st.ch==="vis" ? (!night) : st.ch==="ir" ? true : (f.top>7);
+        ctx.fillStyle= vis ? "rgba(0,191,255,0.85)" : "rgba(120,150,180,0.35)";
+        ctx.fillText(f.lab, f.x, f.y+f.ry+10);
+      });
+      // channel chip
+      ctx.font="700 10px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(0,191,255,0.9)";
+      ctx.fillText(st.ch==="vis"?"BAND 2 \u00b7 VISIBLE 0.64 \u00b5m":st.ch==="ir"?"BAND 13 \u00b7 CLEAN IR 10.3 \u00b5m":"BAND 9 \u00b7 WATER VAPOUR 6.9 \u00b5m", 10, 9);
+      if(night && st.ch==="vis"){
+        ctx.font="700 12px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.75)";
+        ctx.textAlign="center"; ctx.textBaseline="middle";
+        ctx.fillText("no reflected sunlight \u2014 visible is blind at night", W/2, H/2);
+      }
+      // readouts
+      var coldest=btC(14.0);
+      document.getElementById("rs-bt").textContent=Math.round(coldest)+"\u00b0C";
+      document.getElementById("rs-ht").textContent="~14 km";
+      var v=document.getElementById("rs-verdict"), msg;
+      if(st.ch==="vis" && night) msg="Nothing. Visible imagery is reflected sunlight, so at night it simply stops existing \u2014 which is exactly why infrared, which senses emitted heat, runs the overnight shift.";
+      else if(st.ch==="vis") msg="Sharp and intuitive \u2014 but notice the storm and the low stratus are both blinding white. Visible tells you a cloud is THICK, not how HIGH it is, so it can't separate a thunderstorm from a fog deck.";
+      else if(st.ch==="ir") msg="Now height sorts itself out: the deep storm's top is around "+Math.round(coldest)+"\u00b0C and lights up the enhancement, while the warm low stratus nearly disappears into the background. Cold = high = strong, day or night.";
+      else msg="Low clouds are gone entirely \u2014 this channel senses mid- and upper-level moisture. The dark gash is a dry slot of sinking air behind an upper trough: the S3/S4 dynamics you learned, drawn in moisture rather than contours.";
+      v.innerHTML="<b>"+(st.ch==="vis"?"Visible":st.ch==="ir"?"Infrared":"Water vapour")+(night?" \u00b7 night":"")+"</b>"+msg;
+    }
+    var bound=false;
+    function seg(id, key){
+      document.getElementById(id).addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st[key]=b.getAttribute(key==="ch"?"data-c":"data-t");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    function bind(){ seg("rs-ch","ch"); seg("rs-tod","tod"); }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -5825,7 +6414,9 @@
     hheat:     function(){ HHeat(); },
     hmeds:     function(){ HMed(); },
     hcold:     function(){ HCold(); },
-    hair:      function(){ HAir(); }
+    hair:      function(){ HAir(); },
+    rradar:    function(){ Sweep(); Beam(); },
+    rsat:      function(){ Chan(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
