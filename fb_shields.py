@@ -395,7 +395,8 @@ def _ne_roads():
 
 def draw_road_net(ax, extent, major_color, secondary_color, zorder=3.0,
                   major_lw=1.5, secondary_lw=1.0, alpha=1.0, clip_patch=None,
-                  max_span=DETAIL_MAX_SPAN):
+                  max_span=DETAIL_MAX_SPAN,
+                  casing_color='white', casing_extra=1.4):
     """Draw the highway reference net for a zoomed US view, TIGER first.
 
     The state maps used to draw Natural Earth's 10m roads while the shields were
@@ -403,6 +404,13 @@ def draw_road_net(ax, extent, major_color, secondary_color, zorder=3.0,
     beside its own line. This draws the SAME geometry the placer indexes: the
     per-state primary+secondary file where one covers the view, Natural Earth
     only as the fallback for a state whose file isn't installed.
+
+    Each tier is drawn as a two-pass line: a wider `casing_color` stroke first,
+    then the colour itself on top, so the net reads as an outlined road rather
+    than a bare stroke. The state maps run a dark-red major tier over hillshaded
+    terrain, county lines and radar fill, where an un-cased line muddies into
+    the background -- the white casing is what separates it. Pass
+    casing_color=None for the old bare-line look.
 
     Returns the artists added, already clipped if `clip_patch` was given."""
     import cartopy.crs as ccrs
@@ -412,6 +420,16 @@ def draw_road_net(ax, extent, major_color, secondary_color, zorder=3.0,
     def _add(geoms, color, lw):
         if not geoms:
             return
+        # Casing goes on FIRST and slightly under: same geometry, wider stroke.
+        # Sub-zorder rather than relying on insertion order, so a caller that
+        # draws the tiers out of order still gets the colour on top.
+        if casing_color:
+            c = ax.add_geometries(geoms, ccrs.PlateCarree(), facecolor='none',
+                                  edgecolor=casing_color, linewidth=lw + casing_extra,
+                                  zorder=zorder - 0.01, alpha=alpha)
+            if clip_patch is not None:
+                c.set_clip_path(clip_patch)
+            added.append(c)
         p = ax.add_geometries(geoms, ccrs.PlateCarree(), facecolor='none',
                               edgecolor=color, linewidth=lw, zorder=zorder,
                               alpha=alpha)
