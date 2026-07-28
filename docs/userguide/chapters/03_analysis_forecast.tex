@@ -41,7 +41,7 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
 \menu{Outlooks}    & (CONUS) SPC convective/tornado/hail/wind and fire outlooks, WPC excessive-rain, and CPC 6--10 / 8--14 day temperature and precipitation.\\
-\menu{Hazards (WWA)} & (CONUS) Live NWS hazard maps, split by kind: \emph{Convective Hazards} (tornado / severe watches and warnings, flash flood, Special Weather Statements, SPC watch boxes), \emph{Non-Convective W/W} (winter, flood, marine, and other watches/warnings), \emph{Advisories} (heat, fog, wind, air quality) on their own map, and the \emph{Mesoscale Discussions} chart (SPC MCDs + WPC MPDs).\\
+\menu{Hazards (WWA)} & (CONUS) Live NWS hazard maps, split by kind---see Section~\ref{sec:hazards}. \emph{Convective Hazards}, \emph{Non-Convective W/W}, \emph{Advisories}, and the \emph{Mesoscale Discussions} chart.\\
 \menu{Severe 14-Day} & (CONUS) GEFS-ensemble probabilities of any severe, thunderstorms, tornado, hail, and damaging wind out to two weeks.\\
 \end{tabularx}
 \end{optbox}
@@ -77,6 +77,76 @@ precipitation, cloud cover, simulated reflectivity, and simulated satellite).
 
 \shot[0.62]{map_gfs850.png}{An 850\,mb forecast with streamlines. Toggle \emph{Fronts} to
 overlay analyzed frontal boundaries.}{fig:gfs850}
+
+\section{Live hazards: watches, warnings, and advisories}
+\label{sec:hazards}
+
+The \menu{Hazards (WWA)} category draws what the National Weather Service has in effect
+right now. A typical afternoon posts well over a hundred products, and the broad synoptic
+areas bury the tight storm boxes if you draw them together---so the hazards ride
+\textbf{three} maps, split first on whether the hazard is thunderstorm-driven and then, on
+the non-convective side, by tier.
+
+\begin{optbox}[The four hazard charts]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Convective Hazards} & Tornado and severe thunderstorm warnings and watches, flash flood, snow squall, special marine, dust storm, and the storm-based Special / Marine Weather Statements---the sub-severe rung below a severe thunderstorm warning. SPC watch parallelograms are drawn on top, each tagged with its watch number.\\
+\menu{Non-Convective W/W} & The synoptic watches and warnings: winter, heat and cold, wind, fire, marine, tropical, and coastal.\\
+\menu{Advisories}       & The advisory tier on its own map---heat, fog, wind, air quality, areal flood.\\
+\menu{Mesoscale Discussions} & SPC Mesoscale Discussions (violet) and WPC Mesoscale Precipitation Discussions (teal), each tagged with its number.\\
+\end{tabularx}
+\end{optbox}
+
+\subsection*{The product list under the map}
+
+The polygons tell you \emph{where} a hazard is. The plate beneath the map tells you
+\emph{which product} it is and \emph{what} it warns about, so the identifiers a forecaster
+would quote travel inside the saved image.
+
+On the convective chart each entry gives the event, its VTEC identifier, and when it
+lapses, then the office's own hazard wording underneath:
+
+\begin{center}\small\ttfamily
+Severe Thunderstorm Warning \; $\cdot$ \; KTWC SV.W \#0070 \; $\cdot$ \; til 05:15Z\\
+\normalfont\itshape\quad 60 mph wind gusts and half dollar size hail. \; $\cdot$ \; Cochise, AZ
+\end{center}
+
+\noindent
+The identifier reads office, phenomenon, significance, and event tracking number---so
+\texttt{KTWC SV.W \#0070} is Tucson's seventieth severe thunderstorm warning of the year.
+Products issued without VTEC, such as a Special Weather Statement, fall back to their
+AWIPS identifier (\texttt{SPSTAE}). Nothing is truncated: long products wrap onto extra
+lines, and anything the plate has no room to detail is still \emph{named}, by identifier,
+in a roll-up line grouped by event.
+
+\begin{tipbox}
+\textbf{Watch numbers.} An SPC watch's number is the same event tracking number the
+county-based watches inside it carry---so the \texttt{WW \#523} on the box and the
+\texttt{\#0523} on a county's Severe Thunderstorm Watch are the same watch.
+\end{tipbox}
+
+\shot[0.72]{hazards_wwa.png}{The convective hazard chart---marine warning polygons over the
+eastern Gulf, with the product list on its own plate beneath the map.}{fig:hazwwa}
+
+\shot[0.96]{hazards_plate.png}{The plate from that chart, close up: each warning's
+identifier and expiry, then its hazard wording and the zones it covers.}{fig:hazplate}
+
+\subsection*{Indexed by office}
+
+The two synoptic charts do something different, because they are dense in a different
+way---eighty advisories from seventy offices, mostly the same few hazards repeated. Rather
+than spell out six of them and hide the rest, their plate is an \textbf{index by issuing
+office}: each WFO's ICAO identifier with its products and issue numbers listed beneath it,
+alphabetically, so every single product on the map is named.
+
+\shot[0.96]{hazards_index.png}{The advisory chart's plate: seventy-nine advisories from
+sixty-nine offices, every one of them named.}{fig:hazindex}
+
+\begin{tipbox}
+\textbf{The full detail is in the terminal.} Whatever the plate summarises, the run's log
+pane prints the complete listing---every product with its issuing office, valid window,
+every county or marine zone named, and the full hazard text. The mesoscale-discussion
+chart carries each discussion's whole SUMMARY paragraph on the plate itself.
+\end{tipbox}
 
 \section{Two weeks of severe weather}
 
