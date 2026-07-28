@@ -4987,14 +4987,16 @@ def generate_alabama_weather_map():
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
-    # Data key cornered top-left (open NW land, clear of the top-right watermark
-    # and the bottom-right flight-rules box); registered as a fixed obstacle
-    # below so city cards reflow around it.
-    leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=10,
-                    bbox_to_anchor=(0.01, 0.99), facecolor='white', framealpha=0.9,
+    # Data key cornered BOTTOM-RIGHT: that corner is Georgia and the Florida
+    # panhandle, both under the non-Alabama veil, so the key covering them costs
+    # nothing -- while the top-left it used to hold is open Alabama the station
+    # cards want. Sized down a notch from 10pt: less plate, less overlap.
+    # Registered as a fixed obstacle below so city cards reflow around it.
+    leg = ax.legend(handles=legend_handles, loc='lower right', fontsize=8.5,
+                    bbox_to_anchor=(0.99, 0.01), facecolor='white', framealpha=0.9,
                     edgecolor=HEADER_ACCENT, fancybox=True, ncol=2,
-                    handletextpad=0.4, borderpad=0.35, columnspacing=0.8,
-                    labelspacing=0.4, handlelength=1.6, markerscale=0.85)
+                    handletextpad=0.35, borderpad=0.3, columnspacing=0.7,
+                    labelspacing=0.32, handlelength=1.4, markerscale=0.75)
     leg.set_zorder(100)
 
     main_leg_stroke = [pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()]
@@ -5005,13 +5007,16 @@ def generate_alabama_weather_map():
         t.set_path_effects(main_leg_stroke) 
 
     # --- FLIGHT CATEGORY LEGEND (Bottom Left) ---
+    # This corner is Mississippi and the Gulf, but Alabama's southwest (Mobile)
+    # reaches toward it -- so this is the box that gets sized down hard, markers
+    # included, to keep it off the state itself.
     arrow_icon = mlines.Line2D([], [], color='black', marker='>', 
-                               linestyle='None', markersize=12, 
+                               linestyle='None', markersize=8, 
                                mec='black', mfc='black', label='Wind Direction')
 
     def make_circle_handle(color, label):
         return mlines.Line2D([], [], color=color, marker='o', linestyle='None',
-                             markersize=12, mec='black', mfc=color, label=label)
+                             markersize=8, mec='black', mfc=color, label=label)
 
     flight_handles = [
         make_circle_handle(FLIGHT_CATEGORY_COLORS["VFR"], 'VFR (Clear)'),
@@ -5021,10 +5026,11 @@ def generate_alabama_weather_map():
         arrow_icon 
     ]
 
-    leg_flight = ax.legend(handles=flight_handles, loc='lower right', fontsize=10, 
-                           title="Station Flight Rules",
-                           bbox_to_anchor=(0.99, 0.01), facecolor='white', 
-                           framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True)
+    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=7.5,
+                           title="Station Flight Rules", title_fontsize=8.5,
+                           bbox_to_anchor=(0.01, 0.01), facecolor='white',
+                           framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True,
+                           handletextpad=0.35, borderpad=0.3, labelspacing=0.3)
     leg_flight.set_zorder(100)
 
     title = leg_flight.get_title()
@@ -5069,8 +5075,8 @@ def generate_alabama_weather_map():
     if not os.path.exists(OUTPUT_DIR): 
         os.makedirs(OUTPUT_DIR)
     
-    # FrostByte watermark: bottom-right here -- the Station Flight Rules
-    # legend owns this map's bottom-left corner.
+    # FrostByte watermark: TOP-right -- both legends now sit along the bottom
+    # edge (flight rules left, data key right), leaving the top corners open.
     if draw_map_watermark:
         draw_map_watermark(ax, corner='tr')
     # Quiet creator credit, bottom-right corner (matches the split-out GA
