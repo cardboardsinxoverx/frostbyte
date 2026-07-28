@@ -451,15 +451,26 @@ def draw_broadcast_header(fig, main_title, sub_title, right_badge_text="LIVE",
              ha='left', va='center', transform=fig.transFigure, zorder=12)
 
     # --- 4. Right Badge ---
+    # The plate is sized to its label, not to the canvas alone: on the shorter
+    # landscape canvases 0.07*wf came out narrower than a long badge like
+    # "FORECAST", which then ran past the right edge of the figure. The
+    # aspect-scaled width stays the floor, so short badges look unchanged.
+    badge_txt = fig.text(0.0, 0.91, right_badge_text, color='white', fontsize=12,
+                         fontweight='bold', ha='center', va='center',
+                         transform=fig.transFigure, zorder=14)
     badge_w = 0.07 * wf
+    try:
+        renderer = fig.canvas.get_renderer()
+        t_w = badge_txt.get_window_extent(renderer=renderer).width / fig.bbox.width
+        badge_w = max(badge_w, t_w + 0.020 * wf)
+    except Exception:
+        pass
     badge_x = 0.99 - badge_w
     badge_ax = fig.add_axes([badge_x, 0.89, badge_w, 0.04], zorder=13)
     badge_ax.set_axis_off()
     badge_gloss = create_aggressive_gloss(HEADER_ACCENT)
     badge_ax.imshow(badge_gloss, aspect='auto', extent=[0, 1, 0, 1])
-
-    fig.text(badge_x + badge_w / 2, 0.91, right_badge_text, color='white', fontsize=12, fontweight='bold',
-             ha='center', va='center', transform=fig.transFigure, zorder=14)
+    badge_txt.set_x(badge_x + badge_w / 2)
 
 # --- CACHING & DATA HELPERS ---
 def filter_outliers(data_array, variable_name="data"):
