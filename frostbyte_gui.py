@@ -160,7 +160,7 @@ import traceback
 from interactive_viewer import InteractiveViewer
 
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
-from sector_map import (SatSectorMapDialog, RadarMapDialog, StationMapDialog,
+from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
                         GaugeMapDialog,
@@ -667,6 +667,9 @@ PRODUCT_SYNONYMS = {
 TAB_HINTS = {
     "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
                   "WPC excessive-rain outlooks, active alerts, and city posters.",
+    "Satellite & Radar": "Satellite & Radar — live imagery pickers. Choose a sector "
+                         "on the map (or the combos above it); the side pane previews "
+                         "what that view looks like right now.",
     "Preview": "Preview — finished maps and animation loops land here; use the player "
                "controls to step, loop or export frames.",
     "Utilities": "Utilities — housekeeping and one-off tools that sit outside the map "
@@ -674,6 +677,18 @@ TAB_HINTS = {
     "Guides": "Guides — the Weather School course plus the reading guides for satellite "
               "RGB products and radio weather.",
     "Settings": "Settings — API keys, defaults and preferences. Nothing here renders a map.",
+}
+
+# Same idea one level down for the Satellite & Radar child tabs.
+SATRAD_SUBTAB_HINTS = {
+    "Satellite": "Satellite — GOES / Himawari / Meteosat imagery and storm "
+                 "floaters. Click a sector on the map (or use the combos); the "
+                 "side pane previews that view live, and Generate renders the "
+                 "full product or an animation.",
+    "Radar": "Radar — NOAA MRMS mosaics for the US plus the RainViewer "
+             "worldwide composite. Click a sector, split one with Sub-sectors, "
+             "or SHIFT-drag a custom box; the side pane previews the echoes "
+             "there right now.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -763,7 +778,8 @@ _ERROR_PATTERNS = [
 
 # Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
 TAB_GLYPH = {
-    "State Maps": "🗺", "Regional Maps": "🌎", "Specialty Plots": "📈",
+    "State Maps": "🗺", "Regional Maps": "🌎", "Satellite & Radar": "🛰",
+    "Specialty Plots": "📈",
     "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
 }
 
@@ -2515,8 +2531,16 @@ class WeatherLauncherApp(QMainWindow):
         # layout unchanged — that entry is the inner content widget.
         # Preview is deliberately NOT wrapped: its animation-refit logic
         # measures the live pane and it wants to fill every pixel.
+        # Satellite & Radar IS wrapped like the rest even though its embedded
+        # map panels want to fill the window -- widgetResizable still grows
+        # the page to the viewport, so they DO fill; what the wrap prevents is
+        # the page's large minimum reaching the window. A window whose
+        # minimum height exceeds the screen makes the window manager drop the
+        # native maximize button entirely (measured: unwrapped pushed the
+        # window minimum to 1079x1093 vs 835x681).
         self._tab_pages = {}
-        for name in ("State Maps", "Regional Maps", "Specialty Plots",
+        for name in ("State Maps", "Regional Maps", "Satellite & Radar",
+                     "Specialty Plots",
                      "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
@@ -2531,7 +2555,10 @@ class WeatherLauncherApp(QMainWindow):
                 QVBoxLayout(content).setContentsMargins(8, 8, 8, 8)
                 scroll.setWidget(content)
                 host_lay.addWidget(scroll)
-            self.tabs.addTab(host, name)
+            # Qt reads a lone "&" as an Alt-mnemonic marker ("Satellite &
+            # Radar" would render as "Satellite Radar" with R underlined), so
+            # escape it for display; _tab_name() un-escapes for lookups.
+            self.tabs.addTab(host, name.replace("&", "&&"))
             self._tab_pages[name] = content
 
         # --- Animation player state ---
@@ -2630,6 +2657,7 @@ class WeatherLauncherApp(QMainWindow):
 
         self.setup_state_maps_tab()
         self.setup_regional_maps_tab()
+        self.setup_sat_radar_tab()
         self.setup_specialty_plots_tab()
         self.setup_utilities_tab()
         self.setup_guides_tab()
@@ -3309,9 +3337,13 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     # Global product search (Ctrl+K command palette) + navigation helpers
     # ----------------------------------------------------------------------
+    def _tab_name(self, i):
+        """Logical name of main tab `i` (un-escapes the && ampersand)."""
+        return self.tabs.tabText(i).replace("&&", "&")
+
     def _goto_tab(self, name):
         for i in range(self.tabs.count()):
-            if self.tabs.tabText(i) == name:
+            if self._tab_name(i) == name:
                 self.tabs.setCurrentIndex(i)
                 return
 
@@ -3377,11 +3409,26 @@ class WeatherLauncherApp(QMainWindow):
         def _rev(launch=False):
             self._goto_tab(tab)
             if anchor is not None:
+                self._reveal_subtabs(anchor)
                 self._ensure_visible(anchor)
                 self._flash_widget(anchor)
             if launch and run is not None:
                 run()
         return _rev
+
+    def _reveal_subtabs(self, w):
+        """Switch every enclosing QTabWidget (Specialty's sub-tab strip, the
+        Satellite & Radar child tabs) to the page holding `w`, so a palette
+        reveal actually puts the anchor on screen instead of flashing a widget
+        on a hidden sub-tab."""
+        p = w.parentWidget() if w is not None else None
+        while p is not None:
+            if isinstance(p, QTabWidget):
+                for i in range(p.count()):
+                    if p.widget(i).isAncestorOf(w):
+                        p.setCurrentIndex(i)
+                        break
+            p = p.parentWidget()
 
     def _mk_entry(self, title, sub, tab, reveal, plain=None, extra_kw=()):
         gloss = plain if plain is not None else PLAIN_ENGLISH.get(title, "")
@@ -3465,10 +3512,10 @@ class WeatherLauncherApp(QMainWindow):
             ("State Excessive Rain (WPC Day 1)", "State Maps", "combo_states", _mk_run_state_ero(1)),
             ("State Excessive Rain (WPC Day 2)", "State Maps", "combo_states", _mk_run_state_ero(2)),
             ("State Excessive Rain (WPC Day 3)", "State Maps", "combo_states", _mk_run_state_ero(3)),
-            # Regional Maps — satellite / radar / lightning
-            ("Radar (Rain & Storms)", "Regional Maps", "radar_product", "on_run_radar"),
-            ("Satellite Imagery", "Regional Maps", "sat_product", "on_run_sat"),
-            ("Lightning (GLM)", "Regional Maps", "glm_switch", None),
+            # Satellite & Radar — the dedicated imagery tab
+            ("Radar (Rain & Storms)", "Satellite & Radar", "radar_product", "on_run_radar"),
+            ("Satellite Imagery", "Satellite & Radar", "sat_product", "on_run_sat"),
+            ("Lightning (GLM)", "Satellite & Radar", "glm_switch", None),
             # Specialty Plots
             ("Storm Tracker / Hurricanes", "Specialty Plots", "trop_storm_id", "on_run_tropical"),
             ("Tropical Outlook (7-Day)", "Specialty Plots", "trop_outlook_basin", "on_run_7day_outlook"),
@@ -3611,9 +3658,11 @@ class WeatherLauncherApp(QMainWindow):
         if cb is not None:
             self._update_product_helper(cb.currentText())
         self.tabs.currentChanged.connect(lambda *_: self._refresh_product_helper())
-        sub = getattr(self, "specialty_subtabs", None)
-        if sub is not None:
-            sub.currentChanged.connect(lambda *_: self._refresh_product_helper())
+        for sub_attr in ("specialty_subtabs", "satrad_subtabs"):
+            sub = getattr(self, sub_attr, None)
+            if sub is not None:
+                sub.currentChanged.connect(
+                    lambda *_: self._refresh_product_helper())
         self._refresh_product_helper()
 
     def _update_product_helper(self, text):
@@ -3629,7 +3678,7 @@ class WeatherLauncherApp(QMainWindow):
         product on Regional Maps, the active sub-tab on Specialty Plots, a
         one-line description everywhere else."""
         try:
-            tab = self.tabs.tabText(self.tabs.currentIndex())
+            tab = self._tab_name(self.tabs.currentIndex())
         except Exception:
             return
         if tab == "Regional Maps":
@@ -3646,6 +3695,10 @@ class WeatherLauncherApp(QMainWindow):
             msg = SPECIALTY_SUBTAB_HINTS.get(
                 name, "Specialty Plots — soundings, meteograms, tropical, climate, "
                       "hydrology, snow and space-weather plots.")
+        elif tab == "Satellite & Radar":
+            sub = getattr(self, "satrad_subtabs", None)
+            name = sub.tabText(sub.currentIndex()) if sub is not None else ""
+            msg = SATRAD_SUBTAB_HINTS.get(name, TAB_HINTS.get(tab, ""))
         else:
             msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
         self._pe_helper.setText(msg)
@@ -3653,7 +3706,7 @@ class WeatherLauncherApp(QMainWindow):
     def _apply_tab_icons(self):
         self.tabs.setIconSize(QSize(16, 16))
         for i in range(self.tabs.count()):
-            ch = TAB_GLYPH.get(self.tabs.tabText(i))
+            ch = TAB_GLYPH.get(self._tab_name(i))
             if ch:
                 self.tabs.setTabIcon(i, _emoji_icon(ch, 18))
 
@@ -5336,11 +5389,105 @@ class WeatherLauncherApp(QMainWindow):
         self._on_fcst_region_change("CONUS")   # set initial enabled/visible state
         self._on_fcst_mode()                   # gray the inactive output cluster
 
-        # ---- Card 3: Satellite ----
-        self._build_satellite_card(lay)
-        # ---- Card 4: Radar (self-rendered NOAA MRMS) ----
-        self._build_radar_card(lay)
         lay.addStretch(1)
+
+    def setup_sat_radar_tab(self):
+        """Satellite & Radar: a dedicated main tab with a child tab per
+        instrument. Each page is its product card on top of an always-on
+        clickable sector map (the old 🗺 Map popup, embedded as a side panel)
+        whose live pane previews the SELECTED sector — not just the full
+        disk / full CONUS mosaic."""
+        page = self._tab_pages["Satellite & Radar"]
+        lay = page.layout()
+        sub = QTabWidget()
+        self.satrad_subtabs = sub
+        lay.addWidget(sub, 1)
+
+        sat_page = QWidget()
+        sv = QVBoxLayout(sat_page)
+        sv.setContentsMargins(6, 6, 6, 6)
+        sv.setSpacing(6)
+        sub.addTab(sat_page, "Satellite")
+        rad_page = QWidget()
+        rv = QVBoxLayout(rad_page)
+        rv.setContentsMargins(6, 6, 6, 6)
+        rv.setSpacing(6)
+        sub.addTab(rad_page, "Radar")
+
+        self._build_satellite_card(sv)
+        self._build_radar_card(rv)
+
+        # Embedded map panels (sector_map.py). Built AFTER the cards so the
+        # combos they mirror exist; their live fetches wait for first show.
+        self.sat_map_panel = SatSectorMapPanel(
+            self, self.SATELLITES, current_bird=self.sat_bird.currentText(),
+            on_picked=self._on_sat_panel_pick)
+        sv.addWidget(self.sat_map_panel, 1)
+        self.radar_map_panel = RadarMapPanel(
+            self, on_picked=self._on_radar_panel_pick)
+        rv.addWidget(self.radar_map_panel, 1)
+
+        # Seed the panels with the cards' current selections so the live
+        # preview shows the right sector from the very first tab open.
+        self._sync_sat_panel()
+        self._sync_radar_panel()
+
+    # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
+    def _sync_sat_panel(self):
+        """Card combos -> satellite panel: follow the bird and preview the
+        selected sector."""
+        p = getattr(self, "sat_map_panel", None)
+        if p is None:
+            return
+        p.set_bird(self.sat_bird.currentText())
+        p.show_sector(self._current_region(), self.sat_sector.currentText())
+
+    def _sync_radar_panel(self):
+        """Card combos -> radar panel: preview the selected region (custom
+        map-drawn boxes pass their stashed extent through)."""
+        p = getattr(self, "radar_map_panel", None)
+        if p is None:
+            return
+        key = self._radar_region_key()
+        if key == self._RADAR_CUSTOM_ITEM:
+            if getattr(self, "_radar_custom", None):
+                ext, lbl = self._radar_custom
+                p.show_region("__custom__", extent=list(ext), label=lbl)
+            return
+        p.show_region(key, label=self.radar_region.currentText())
+
+    def _on_sat_panel_pick(self, info):
+        """Satellite panel pick: mirror it into the Bird/Sector combos (the
+        normal cascades repopulate products) and honor Generate-on-pick."""
+        if info.get("bird") and info["bird"] != self.sat_bird.currentText():
+            self.sat_bird.setCurrentText(info["bird"])
+        if info.get("label"):
+            self.sat_sector.setCurrentText(info["label"])
+        if info.get("generate"):
+            self.on_run_sat()
+
+    def _on_radar_panel_pick(self, info):
+        """Radar panel pick: regular picks set the region cascade; quadrant
+        sub-sectors and shift-drawn boxes stash their extent behind the
+        'custom (map)' combo entry and run via radar_mrms.py --extent."""
+        if info.get("extent"):
+            self._radar_custom = (info["extent"],
+                                  info.get("label") or "Custom box")
+            # Custom boxes live under the CONUS group; repopulating it appends
+            # the custom entry now that _radar_custom exists.
+            if self.radar_continent.currentText() != "CONUS":
+                self.radar_continent.setCurrentText("CONUS")
+            else:
+                self._populate_radar_regions("CONUS")
+            idx = self.radar_region.findData(self._RADAR_CUSTOM_ITEM)
+            if idx >= 0:
+                self.radar_region.setCurrentIndex(idx)
+            self.radar_region.setToolTip(
+                f"{self._radar_custom[1]}: {self._radar_custom[0]}")
+        else:
+            self._set_radar_region(info["key"])
+        if info.get("generate"):
+            self.on_run_radar()
 
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
@@ -5689,11 +5836,11 @@ class WeatherLauncherApp(QMainWindow):
         f1.addWidget(self.sat_pos_label)
         f1.addWidget(QLabel("Sector"))
         self.sat_sector = _combo(width=200)
+        self.sat_sector.setToolTip(
+            "Pick a sector here or click one on the map below — hover a box "
+            "to highlight it (right-click lists overlapping sectors); the "
+            "side pane shows what that view looks like right now")
         f1.addWidget(self.sat_sector)
-        map_b = _btn("🗺 Map", self.on_sat_map_pick, width=66, kind="outline")
-        map_b.setToolTip("Pick the sector on a map — hover to highlight, click "
-                         "to select (right-click lists overlapping sectors)")
-        f1.addWidget(map_b)
         self.sat_product = _combo(width=260)
         f1.addWidget(self.sat_product)
         f1.addStretch(1)
@@ -5838,17 +5985,11 @@ class WeatherLauncherApp(QMainWindow):
             "MRMS regions (CONUS sectors + AK/HI/PR/Guam) render NOAA MRMS; "
             "everything else renders the RainViewer worldwide composite "
             "(1000+ radars, 150+ countries — reflectivity only, ~10-min "
-            "cadence). For smaller US views, click 🗺 Map and use the "
-            "‘Sub-sectors’ dropdown to split a sector into a 2×2 / 3×3 / 4×4 "
+            "cadence). For smaller US views, use the map below: the "
+            "‘Sub-sectors’ dropdown splits a sector into a 2×2 / 3×3 / 4×4 "
             "grid — or SHIFT-drag your own box.")
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
-        rmap_b = _btn("🗺 Map", self.on_radar_map_pick, width=66, kind="outline")
-        rmap_b.setToolTip("Pick the MRMS region on a map — CONUS sectors plus "
-                          "Alaska/Hawaii/PR/Guam insets. The ‘Sub-sectors’ dropdown "
-                          "splits a sector into a 2×2 / 3×3 / 4×4 grid of smaller "
-                          "boxes; SHIFT-drag draws a custom box.")
-        r1.addWidget(rmap_b)
         r1.addWidget(QLabel("Product"))
         self.radar_product = _combo(
             ["Reflectivity", "QPE 1-hr", "QPE 24-hr", "QPE 72-hr"],
@@ -6010,48 +6151,9 @@ class WeatherLauncherApp(QMainWindow):
             "(RainViewer · 10-min cadence · max 13 frames ≈ 2 h · MP4 auto-saved)"
             if world else
             "(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
-
-    # ---- COD-style map pickers (sector_map.py) ----
-    def on_sat_map_pick(self):
-        """Open the clickable sector map for the satellite card. A pick sets
-        the Bird+Sector combos (the normal cascades repopulate products) and,
-        if the dialog's checkbox is on, fires Generate immediately."""
-        dlg = SatSectorMapDialog(self, self.SATELLITES,
-                                 current_bird=self.sat_bird.currentText())
-        if not dlg.exec() or not dlg.picked_label:
-            return
-        if dlg.picked_bird != self.sat_bird.currentText():
-            self.sat_bird.setCurrentText(dlg.picked_bird)
-        self.sat_sector.setCurrentText(dlg.picked_label)
-        if dlg.generate_now:
-            self.on_run_sat()
-
-    def on_radar_map_pick(self):
-        """Clickable MRMS region map: CONUS + SPC sector boxes with the OCONUS
-        domains (Alaska/Hawaii/PR/Guam) as insets. Regular picks set the region
-        combo (keys match radar_mrms.py REGIONS); quadrant sub-sectors and
-        shift-drawn boxes stash their extent behind the 'custom (map)' combo
-        entry and run via radar_mrms.py --extent."""
-        dlg = RadarMapDialog(self)
-        if not dlg.exec() or not dlg.picked_key:
-            return
-        if dlg.picked_extent:
-            self._radar_custom = (dlg.picked_extent, dlg.picked_label)
-            # Custom boxes live under the CONUS group; repopulating it appends
-            # the custom entry now that _radar_custom exists.
-            if self.radar_continent.currentText() != "CONUS":
-                self.radar_continent.setCurrentText("CONUS")
-            else:
-                self._populate_radar_regions("CONUS")
-            idx = self.radar_region.findData(self._RADAR_CUSTOM_ITEM)
-            if idx >= 0:
-                self.radar_region.setCurrentIndex(idx)
-            self.radar_region.setToolTip(
-                f"{dlg.picked_label}: {dlg.picked_extent}")
-        else:
-            self._set_radar_region(dlg.picked_key)
-        if dlg.generate_now:
-            self.on_run_radar()
+        # Mirror the selection into the embedded map panel's live preview
+        # (guarded: the card is built before the panel exists).
+        self._sync_radar_panel()
 
     def _sat_info(self):
         return self.SATELLITES.get(self.sat_bird.currentText(),
@@ -6075,6 +6177,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_sector_change(self):
         self.update_sat_products(self._current_region())
+        # Mirror the selection into the embedded map panel's live preview
+        # (guarded: the card is built before the panel exists).
+        self._sync_sat_panel()
 
     def update_sat_products(self, selected_region):
         products = self.sat_product_codes.get(selected_region,
@@ -7534,7 +7639,8 @@ class WeatherLauncherApp(QMainWindow):
     # between versions: counts differ -> that tab's saved state is discarded
     # wholesale rather than restored one slot off. Settings/Preview/Guides are
     # deliberately excluded (credentials live there).
-    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Specialty Plots", "Utilities")
+    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Satellite & Radar",
+                      "Specialty Plots", "Utilities")
 
     def _ui_state_widgets(self, tab):
         page = self._tab_pages.get(tab)
@@ -9689,8 +9795,8 @@ class WeatherLauncherApp(QMainWindow):
         extent = label = None
         if region == self._RADAR_CUSTOM_ITEM:
             if not getattr(self, "_radar_custom", None):
-                self._error("No custom radar box yet — pick one on the "
-                            "🗺 Map (quadrant sub-sectors or shift-drag).",
+                self._error("No custom radar box yet — pick one on the map "
+                            "below (quadrant sub-sectors or SHIFT-drag).",
                             title="Radar")
                 return
             extent, label = self._radar_custom
@@ -9737,9 +9843,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _run_radar_world(self, region):
         """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity
-        only; no --product/--wwa flags and no custom-extent path (the 🗺 Map
-        picker draws MRMS boxes). Same animate contract as the MRMS branch, but
-        frames cap at RainViewer's 13-deep history."""
+        only; no --product/--wwa flags and no custom-extent path (the embedded
+        map panel draws MRMS boxes). Same animate contract as the MRMS branch,
+        but frames cap at RainViewer's 13-deep history."""
         script = SCRIPT_FILES["radar_world"]
         if self.radar_animate.isChecked():
             self._anim_reset()
