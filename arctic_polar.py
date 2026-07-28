@@ -634,7 +634,7 @@ def _finish(fig, ax, cf, cbar_label, title, valid_dt, product, lat_min, src_line
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     tag = f"arc_polar_{product}" + (f"_f{_FHR:03d}" if _FHR > 0 else "")
     out = os.path.join(wm.OUTPUT_DIR, f"{tag}_{valid_dt.strftime('%Y%m%d_%H%MZ')}.png")
-    plt.savefig(out, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     logging.info(f"✅ Saved: {out}")
     print(f"✅ Saved: {out}", flush=True)

@@ -1081,7 +1081,7 @@ def run_mslp():
         wm.OUTPUT_DIR, f"wpac_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands (near-square sub-domains centre
     # the map in the 18x11 figure) exactly as save_map_buf does for every other

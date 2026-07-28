@@ -1312,7 +1312,7 @@ def run_mslp():
         wm.OUTPUT_DIR, f"me_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     _crop_sides(out_path)
     logging.info(f"✅ Mideast surface analysis saved: {out_path}")
@@ -1534,7 +1534,7 @@ def run_dust():
         wm.OUTPUT_DIR, f"me_dust{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     _crop_sides(out_path)
     logging.info(f"✅ Mideast dust/shamal potential saved: {out_path}")

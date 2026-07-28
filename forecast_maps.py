@@ -1203,7 +1203,7 @@ def run_mslp():
             f"fcst_{MODEL}_mslp_temp_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     if callable(wm.POST_SAVE_HOOK):
         try:
@@ -2401,7 +2401,7 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)

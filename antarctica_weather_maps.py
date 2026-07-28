@@ -1272,7 +1272,7 @@ def run_mslp():
         f"ant_{DOMAIN_CODE.lower()}_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands the near-square PH/city domains
     # leave when cartopy centres them in the 18x11 figure \u2014 exactly what

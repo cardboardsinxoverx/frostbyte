@@ -126,6 +126,20 @@ TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 INTERSTATES_SHP = './shapefiles/tl_2023_us_primaryroads.shp'
 OUTPUT_DIR = fb_paths.output_dir()
 
+# Raster resolution of every saved map PNG. The figure stays 18x11 INCHES, so
+# this scales pixels only: identical framing, identical relative text/line
+# weight, just more detail per element. 100 was matplotlib's default (the old
+# buf saves) and mslp/pwat hardcoded 150 — both are now this one knob, so the
+# whole suite ships at one resolution. 200 dpi -> 3600x2200 full-CONUS before
+# the side crop. Dial per run with FB_MAP_DPI (e.g. 150 on a slow box, 300 for
+# print); the adapters that ride this module (Europe / Australia / Mideast /
+# Atlantic / W.Pacific / polar) inherit it, and forecast_maps reads it as
+# wm.FIG_DPI so the analysis and forecast suites always match.
+try:
+    FIG_DPI = max(72, int(os.environ.get('FB_MAP_DPI', '200')))
+except ValueError:
+    FIG_DPI = 200
+
 # ====================================================================
 # PAST-HOUR (ARCHIVE) ANALYSIS — COD-mesoanalysis-style time scrolling
 # ====================================================================
@@ -262,8 +276,14 @@ def _crop_sides(path, tol=12, pad_px=10, flush=True):
     auto-fit) sets the crop, so nothing drawn is ever clipped. CONUS full
     renders span the width already -> effectively a no-op. Re-maps the pending
     georeference fractions across the trim, then (when `flush`) writes the
-    sidecar for this map."""
+    sidecar for this map.
+
+    `pad_px` is quoted at the 100-dpi baseline and scaled to FIG_DPI, so the
+    breathing room beside the map stays the same FRACTION of the chart at any
+    output resolution (a raw pixel pad would tighten as dpi rises and change
+    the aspect ratio of every cropped product)."""
     global _PENDING_GEO
+    pad_px = max(1, int(round(pad_px * FIG_DPI / 100.0)))
     try:
         from PIL import Image
         im = Image.open(path).convert('RGB')
@@ -305,7 +325,14 @@ def _compact_rows(path, tol=12, pad_px=28, min_gap=64):
     row matches the corner — the same thing that broke the old _crop_sides. It
     is deliberately left that way: switching it to _crop_sides' content test
     would activate row collapsing everywhere at once, and because row content
-    varies frame to frame it would give animation frames differing heights."""
+    varies frame to frame it would give animation frames differing heights.
+
+    `pad_px` / `min_gap` are quoted at the 100-dpi baseline and scaled to
+    FIG_DPI, so what counts as a dead band -- and how much of it survives --
+    stays proportional and a higher-resolution render keeps the same shape."""
+    scale = FIG_DPI / 100.0
+    pad_px = max(2, int(round(pad_px * scale)))
+    min_gap = max(4, int(round(min_gap * scale)))
     try:
         from PIL import Image
         im = Image.open(path).convert('RGB')
@@ -8081,7 +8108,7 @@ def generate_mslp_temp_map():
     
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(f"mslp_temp_{run_date.strftime('%Y%m%d_%H%M')}.png"))
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=FIG_DPI, facecolor=fig.get_facecolor())
     if callable(POST_SAVE_HOOK):
         try:
             POST_SAVE_HOOK(out_path)
@@ -8090,7 +8117,7 @@ def generate_mslp_temp_map():
     logging.info(f"✅ Adjusted High-Terrain Map Saved: {out_path}")
     
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     return buf, run_date
@@ -8185,7 +8212,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
         add_clean_colorbar(fig, ax, cf, cb_label)
 
         buf = io.BytesIO()
-        plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+        plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
         plt.close(fig)
         buf.seek(0)
         return buf
@@ -8384,7 +8411,7 @@ def generate_pwat_map():
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(f"pwat_{run_date.strftime('%Y%m%d_%H%M')}.png"))
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=FIG_DPI, facecolor=fig.get_facecolor())
     if callable(POST_SAVE_HOOK):
         try:
             POST_SAVE_HOOK(out_path)
@@ -8393,7 +8420,7 @@ def generate_pwat_map():
     logging.info(f"✅ PWAT Analysis Map Saved: {out_path}")
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     return buf, run_date
@@ -8462,7 +8489,7 @@ def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
     add_clean_colorbar(fig, ax, cf_pw, 'Total Precipitable Water (in)')
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -8772,7 +8799,7 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
                         else '10 m Wind Gust (knots)'))
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -9063,7 +9090,7 @@ def render_smoke_chart(f, kind, title, file_tag, run_date, src_note=None):
     glassify_colorbar(fig, cb)
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -10204,7 +10231,7 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
     add_clean_colorbar(fig, ax, cf, spec['label'])
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -10394,7 +10421,7 @@ def render_tropo_chart(grid_x, grid_y, field, valid_date, title, file_tag,
     add_clean_colorbar(fig, ax, cf, spec['label'])
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -10526,7 +10553,7 @@ def render_shear_chart(grid_x, grid_y, mag_kt, kind, valid_date, title,
     add_clean_colorbar(fig, ax, cf, spec['label'])
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -10668,7 +10695,7 @@ def render_muli_chart(grid_x, grid_y, li, valid_date, title, file_tag,
     add_clean_colorbar(fig, ax, cf, 'Most-Unstable Lifted Index (°C)')
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -11733,7 +11760,7 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(
@@ -12362,7 +12389,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                               x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
         buf = io.BytesIO()
-        plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+        plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
         plt.close(fig)
         buf.seek(0)
         return buf
@@ -12785,7 +12812,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
         out_path = os.path.join(OUTPUT_DIR, filename)
-        plt.savefig(out_path, facecolor=fig.get_facecolor())
+        plt.savefig(out_path, dpi=FIG_DPI, facecolor=fig.get_facecolor())
         plt.close(fig)
         if callable(POST_SAVE_HOOK):
             try:
@@ -13468,7 +13495,7 @@ def generate_wwa_map(radar=False, kind='conv'):
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     tag = {'conv': 'wwa', 'nonconv': 'wwanc', 'advisory': 'wwaadv'}[kind]
@@ -13719,7 +13746,7 @@ def generate_md_map(radar=False):
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', facecolor=fig.get_facecolor())
+    plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     out_path = os.path.join(OUTPUT_DIR, sector_filename(

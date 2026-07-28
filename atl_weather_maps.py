@@ -1279,7 +1279,7 @@ def run_mslp():
         wm.OUTPUT_DIR, f"atl_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Now the box fills the frame (same ~1.87 aspect as the Pacific adapters),
     # so use the shared side-crop like them instead of the old row-compact that

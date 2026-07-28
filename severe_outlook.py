@@ -349,7 +349,7 @@ def render_calendar(hazard, data, overlays_by_day):
                              x0=x_l, width=x_r - x_l, badge_text="FROSTBYTE")
 
     buf = io.BytesIO()
-    plt.savefig(buf, format="png", facecolor=fig.get_facecolor(), dpi=110)
+    plt.savefig(buf, format="png", facecolor=fig.get_facecolor(), dpi=wm.FIG_DPI)
     plt.close(fig)
     buf.seek(0)
     out = os.path.join(wm.OUTPUT_DIR, wm.sector_filename(
@@ -422,7 +422,7 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
                              badge_text="FROSTBYTE", ax=ax)
 
     buf = io.BytesIO()
-    plt.savefig(buf, format="png", facecolor=fig.get_facecolor())
+    plt.savefig(buf, format="png", facecolor=fig.get_facecolor(), dpi=wm.FIG_DPI)
     plt.close(fig)
     buf.seek(0)
     if out_path is None:
