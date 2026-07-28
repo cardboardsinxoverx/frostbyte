@@ -100,3 +100,13 @@ Thumbs.db
 # text the Weather School math track links out to. Not ours to ship, and it is
 # a large binary; the guides we DO ship are tracked individually.
 /GUIDES/CalculusVolume1-OP.pdf
+
+# Convenience link so the user guide shows up beside the other guides locally.
+# Deliberately NOT tracked: git only stores it as a symlink, and a Windows
+# checkout without core.symlinks materialises that as a 41-byte text file
+# holding the target path -- a stub that looks like a PDF and opens as garbage.
+# The real copy is docs/userguide/frostbyte_userguide.pdf, which is what
+# frostbyte_gui.py opens (USER_GUIDE_PDF) and what the app stage ships.
+# Recreate locally with:
+#   ln -sfn ../docs/userguide/frostbyte_userguide.pdf GUIDES/
+/GUIDES/frostbyte_userguide.pdf
