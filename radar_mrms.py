@@ -210,7 +210,14 @@ REGIONS = {
     "ak_west":         (-170.0, -158.0, 62.0, 67.5, "ALASKA"),
     "hawaii": (-161.0, -154.0, 18.4, 22.6, "HAWAII"),
     "pr":     (-68.0, -64.5, 17.3, 19.0, "CARIB"),    # Puerto Rico + USVI
-    "guam":   (144.0, 146.4, 12.8, 15.6, "GUAM"),     # Guam + Marianas
+    # Guam + the Marianas. The old 2.4 x 2.8 deg box was both mis-shaped (taller
+    # than wide -- the only portrait product in the suite) and too tight: it cut
+    # off most of the PGUA umbrella. PGUA sits at 13.45N 144.81E with ~230 km
+    # range (~2.1 deg), so the useful area is ~142.7-146.9 / 11.4-15.6, and the
+    # GUAM mosaic itself carries 140-150 / 9-18. This box covers the whole
+    # umbrella plus the full island chain (Guam, Rota, Tinian, Saipan) and
+    # lands at a normal 1.36 landscape aspect.
+    "guam":   (141.6, 148.4, 10.9, 15.9, "GUAM"),
 }
 
 
