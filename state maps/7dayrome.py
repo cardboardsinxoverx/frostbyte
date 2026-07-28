@@ -69,23 +69,32 @@ LOGO_PATH = os.path.join(ICON_DIR, "frostbyte_metoc_icon.png")
 
 # City 7-day poster presets. The whole renderer reads the module globals set by
 # _apply_city(), so 7dayjax.py can run this engine with a different preset.
-CITIES = {
-    "rome": {"title": "ROME, GA", "station": "KRMG",
-             "lat": "34.2570", "lon": "-85.1647",
-             "loc": "Rome", "region": "Georgia", "tz": "US/Eastern"},
-    "jax":  {"title": "JACKSONVILLE, FL", "station": "KJAX",
-             "lat": "30.4941", "lon": "-81.6879",
-             "loc": "Jacksonville", "region": "Florida", "tz": "US/Eastern"},
-    "biloxi": {"title": "BILOXI, MS", "station": "KBIX",
-               "lat": "30.3960", "lon": "-88.8853",
-               "loc": "Biloxi", "region": "Mississippi", "tz": "US/Central"},
-    "atlanta": {"title": "ATLANTA, GA", "station": "KATL",
-                "lat": "33.7490", "lon": "-84.3880",
-                "loc": "Atlanta", "region": "Georgia", "tz": "US/Eastern"},
-    "savannah": {"title": "SAVANNAH, GA", "station": "KSAV",
-                 "lat": "32.0809", "lon": "-81.0912",
-                 "loc": "Savannah", "region": "Georgia", "tz": "US/Eastern"},
-}
+# The city catalog lives in fb_cities so that adding a city is ONE dict entry
+# instead of edits here, a new launcher file, and two more in the GUI. The
+# literal below is a fallback only — it keeps this engine runnable if it is ever
+# copied somewhere without the rest of the project, and is deliberately not the
+# place to add cities (fb_cities.validate() cannot check what it cannot see).
+try:
+    import fb_cities as _fb_cities
+    CITIES = {k: _fb_cities.preset(k) for k in _fb_cities.CITIES}
+except Exception:                                     # noqa: BLE001
+    CITIES = {
+        "rome": {"title": "ROME, GA", "station": "KRMG",
+                 "lat": "34.2570", "lon": "-85.1647",
+                 "loc": "Rome", "region": "Georgia", "tz": "US/Eastern"},
+        "jax":  {"title": "JACKSONVILLE, FL", "station": "KJAX",
+                 "lat": "30.4941", "lon": "-81.6879",
+                 "loc": "Jacksonville", "region": "Florida", "tz": "US/Eastern"},
+        "biloxi": {"title": "BILOXI, MS", "station": "KBIX",
+                   "lat": "30.3960", "lon": "-88.8853",
+                   "loc": "Biloxi", "region": "Mississippi", "tz": "US/Central"},
+        "atlanta": {"title": "ATLANTA, GA", "station": "KATL",
+                    "lat": "33.7490", "lon": "-84.3880",
+                    "loc": "Atlanta", "region": "Georgia", "tz": "US/Eastern"},
+        "savannah": {"title": "SAVANNAH, GA", "station": "KSAV",
+                     "lat": "32.0809", "lon": "-81.0912",
+                     "loc": "Savannah", "region": "Georgia", "tz": "US/Eastern"},
+    }
 
 
 def _apply_city(key):
