@@ -8,6 +8,21 @@ what actually matters this week — and packages it three ways:
   * a short card sized to post as image 2 next to the 7-day graphic
   * an X text pack: a lead post, a numbered thread, and alt-text for the poster
 
+THE CARDS ARE LAID OUT, NOT TYPESET. Both are "FrostByte Glass" documents built
+on fb_glass_card: a chip'd header, a headline with one phrase in accent, then —
+on the long card — prose down the left and an evidence rail down the right
+holding the active alert, the storm-ingredients stat grid, the hazards list and
+per-period confidence meters. That shape is why the model returns STRUCTURED
+sections rather than six paragraphs (see _SCHEMA): hazards are an icon list,
+confidence is a pair of meters, and the short card's three topic tiles are
+titled by topic, not "Point 1".
+
+The layout also enforces what the prompt asks for. An active alert is printed by
+the banner and nowhere else, restatements of the alert name are stripped, a
+hazard that merely repeats the banner is dropped, and every Z time is shown with
+its local equivalent. The old card said one advisory four times, because nothing
+stopped it.
+
 REQUIRES AN AI ENGINE — either the bundled local model or an Anthropic API key
 (see fb_llm; a keyless install uses the local one). No template fallback — the
 value here is the prose.
@@ -33,16 +48,16 @@ import os
 import re
 import sys
 import json
-import textwrap
 import logging
 import argparse
 import importlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 import matplotlib
 matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+
+import fb_glass_card as G      # the "FrostByte Glass" card primitives
 
 _UA = "FrostByte-CityDiscussion/1.0 (frostbyte weather app)"
 
@@ -67,20 +82,33 @@ except Exception:
 X_POST_CHARS = 280
 X_ALT_CHARS = 1000
 
-# The long-form card's sections, in render order. Mirrors auto_briefing's shape
-# so the two products read as one family.
+# The long-form card's sections, in render order.
+#
+# HALF OF THESE ARE NO LONGER PROSE. `hazards`, `key_points` and `confidence`
+# come back as structured objects, because the card renders them as components —
+# an icon list, three topic tiles, a pair of meters — and prose cannot be laid
+# out that way without the renderer parsing English back into fields. The list
+# stays [(key, label)] because the GUI's review dialog walks it to build the
+# reviewable text; that helper formats non-string values on its own.
 SECTIONS = [
     ("headline", "Headline"),
     ("synopsis", "Pattern Synopsis"),
     ("near_term", "Today and Tonight"),
     ("extended", "Days 3-7"),
+    ("key_points", "Key Points"),
     ("hazards", "Hazards and Impacts"),
     ("confidence", "Forecast Confidence"),
+    ("alert_detail", "Active Alert"),
 ]
 
+# Sections that are genuinely paragraphs. Everything else in SECTIONS is
+# structured and gets its own renderer.
+PROSE_SECTIONS = ("headline", "synopsis", "near_term", "extended", "alert_detail")
+
 # NOTE — "Storm Ingredients" is NOT in SECTIONS, and that is deliberate. It is
-# rendered by `format_ingredients()` straight from the derived assessment, and
-# the model never touches it. See that function for what happened when it did.
+# rendered by `format_ingredients()` / `ingredient_tiles()` straight from the
+# derived assessment, and the model never touches it. See format_ingredients()
+# for what happened when it did.
 
 
 # ===========================================================================
@@ -641,15 +669,59 @@ def build_payload(city, ordered_days, hourly=None, alerts=None, metar=None,
 # ===========================================================================
 # LLM
 # ===========================================================================
+
+# Icon/accent keys the card can draw, and the confidence levels it can meter.
+# Both are enums in the schema so a grammar-constrained local model cannot
+# invent a kind the renderer has no glyph for.
+HAZARD_KINDS = ["storm", "heat", "cold", "winter", "wind", "rain", "air",
+                "sun", "calm"]
+CONFIDENCE_LEVELS = ["high", "moderate", "low"]
+
+
+def _obj(props, required=None):
+    return {"type": "object", "properties": props,
+            "required": required or list(props), "additionalProperties": False}
+
+
+_STR = {"type": "string"}
+
+# NOTE — no `ingredients` field, and there never will be. See
+# format_ingredients() for the measurement that settled it: asked for the
+# parameters as a schema field, an 8B invented every one of them.
 _SCHEMA = {
     "type": "object",
     "properties": {
-        **{k: {"type": "string"} for k, _l in SECTIONS},
-        "x_lead": {"type": "string"},
-        "x_thread": {"type": "array", "items": {"type": "string"}},
-        "alt_text": {"type": "string"},
+        "headline": _STR,
+        # The phrase the card prints in cyan. A substring of `headline`, so the
+        # accent can be applied without the renderer guessing what matters.
+        "headline_focus": _STR,
+        "synopsis": _STR,
+        "near_term": _STR,
+        "extended": _STR,
+        "alert_detail": _STR,
+        "key_points": {"type": "array", "items": _obj(
+            {"label": _STR, "kind": {"type": "string", "enum": HAZARD_KINDS},
+             "text": _STR, "note": _STR})},
+        # `when` is REQUIRED, and the card refuses to print a hazard without
+        # one. An impact with no time attached is not actionable — "damaging
+        # wind possible" is a fact about the week, "Sat Aug 1 afternoon into
+        # evening" is something a reader can plan around. The writer supplies
+        # the words; `_stamp_dates` puts the real calendar dates in.
+        "hazards": {"type": "array", "items": _obj(
+            {"kind": {"type": "string", "enum": HAZARD_KINDS},
+             "title": _STR, "detail": _STR, "when": _STR})},
+        "confidence": _obj({
+            "periods": {"type": "array", "items": _obj(
+                {"label": _STR,
+                 "level": {"type": "string", "enum": CONFIDENCE_LEVELS}})},
+            "caveat": _STR}),
+        "x_lead": _STR,
+        "x_thread": {"type": "array", "items": _STR},
+        "alt_text": _STR,
     },
-    "required": [k for k, _l in SECTIONS] + ["x_lead", "x_thread", "alt_text"],
+    "required": ["headline", "headline_focus", "synopsis", "near_term",
+                 "extended", "alert_detail", "key_points", "hazards",
+                 "confidence", "x_lead", "x_thread", "alt_text"],
     "additionalProperties": False,
 }
 
@@ -714,7 +786,7 @@ _SYS = (
     "stand-in and run higher on a capped or elevated profile. When the two "
     "disagree, quote the effective one and say so.\n"
     "    DO NOT WRITE OUT THE PARAMETER VALUES. The card already prints an exact "
-    "'Storm Ingredients' line, formatted by the app from these same numbers, so "
+    "'Storm Ingredients' grid, formatted by the app from these same numbers, so "
     "you do not need to reproduce them and must not restate them from memory — "
     "a figure you retype is a figure you can get wrong. Reason FROM them and "
     "describe what they support in words ('enough instability to build storms "
@@ -741,14 +813,50 @@ _SYS = (
     "Lead with what changes. A week where every day is the same is worth saying "
     "plainly and briefly; a week with one wet day, one cold front or one heat "
     "peak should be built around that day. Give specific numbers and name the "
-    "days. Use US units and US spelling. No emoji anywhere.\n\n"
-    "SECTIONS: headline — one sentence, the single thing that matters this week. "
-    "synopsis — the shape of the week and what drives it. near_term — today and "
-    "tonight in detail. extended — days 3 through 7, focused on trends and the "
-    "days that stand out. hazards — heat, cold, storms, wind, air quality, or "
-    "any active alert, with timing; if the week is genuinely quiet, say so "
-    "plainly instead of manufacturing concern. confidence — where the forecast "
-    "is solid and where it could shift.\n\n"
+    "days. Use US units and US spelling. Give times in LOCAL time, never in Z — "
+    "the card converts the timestamps it prints itself. No emoji anywhere.\n\n"
+    "WHAT YOU RETURN, AND WHERE IT LANDS. This is not one block of text. The "
+    "card gives every field its own place on the page — a banner, three tiles, "
+    "an icon list, a pair of meters — so anything you say twice is PRINTED "
+    "twice, side by side, and that is the most common way this product goes "
+    "wrong. Say each thing once, in the field that owns it:\n"
+    "  headline — one sentence: the single thing that matters this week.\n"
+    "  headline_focus — the part of that sentence carrying it, copied "
+    "character-for-character out of `headline` (a phrase, not the whole "
+    "sentence). The card prints it in colour, so it must appear verbatim.\n"
+    "  synopsis — the shape of the week and what drives it. near_term — today "
+    "and tonight in detail. extended — days 3 through 7, focused on trends and "
+    "the days that stand out. In these three you may mark AT MOST two short "
+    "phrases per section by wrapping them in double asterisks (**like this**); "
+    "the card sets those in bold. Never bold a whole sentence.\n"
+    "  alert_detail — ONE sentence for the active-alert banner: what it means "
+    "and through when. The card supplies the alert's NAME from the data, so do "
+    "not repeat the name. THE BANNER IS THE ONLY PLACE THE ALERT IS STATED — do "
+    "not restate it in the synopsis, the near term, the key points or the "
+    "hazards. Empty string when nothing is active.\n"
+    "  key_points — EXACTLY THREE, for the short card that posts beside the "
+    "graphic. `label` is a two-or-three-word topic name in plain words (STORMS "
+    "AHEAD, HEAT TONIGHT, MAIN THREATS, QUIET STRETCH) — never 'Point 1'. "
+    "`kind` picks the icon. `text` is one or two sentences, and may use the "
+    "same bold markers. `note` is a short closing line of about six words — the "
+    "timing, the expiry, or the bottom line.\n"
+    "  hazards — two to four entries for the hazards panel, each a short bold "
+    "`title`, a `detail` clause that completes it, and a `when`. These must ADD "
+    "to the key points, not repeat them. If the week is genuinely quiet, say so "
+    "in one entry with kind 'calm' rather than manufacturing concern.\n"
+    "    `when` IS NOT OPTIONAL AND THE CARD WILL NOT PRINT A HAZARD WITHOUT "
+    "ONE. Give the day or days and the time of day, in plain words and LOCAL "
+    "time — 'Saturday afternoon through Monday evening', 'tonight through "
+    "8 PM', 'Wednesday morning'. Name the day even when it is today: say "
+    "'today' or 'tonight', never 'later' or 'at times'. Always start from a day "
+    "word so the app can attach the calendar date; it prints the date itself, "
+    "so do not write one. Keep it under about eight words, and do not repeat "
+    "the timing again inside `detail`.\n"
+    "  confidence — two or three `periods`. Each `label` names its days and "
+    "what it covers ('Days 1-3 - heat and cooling trend'), and `level` is high, "
+    "moderate or low. Then one `caveat` sentence on what could still shift. Do "
+    "not give a single blanket confidence for the whole week when the near term "
+    "and the extended deserve different answers.\n\n"
     "X POST PACK — this is for a public post beside the 7-day graphic:\n"
     "x_lead: the opening post. HARD LIMIT 260 characters. It must stand alone as "
     "a complete forecast statement for someone who reads nothing else — the "
@@ -763,6 +871,100 @@ _SYS = (
     "lows and conditions in plain prose. This is read aloud, so write sentences, "
     "not a table."
 )
+
+
+def normalize(disc):
+    """Make a draft safe to render, whatever the engine actually produced.
+
+    A structured schema buys layout, not obedience. A local 8B under a grammar
+    will happily return four key points, a confidence level spelled "Moderate",
+    or a `headline_focus` that is a paraphrase rather than a substring — none of
+    which are worth failing a render over, and all of which have a right answer.
+    So the draft is repaired here, once, before either card or the review dialog
+    sees it. Mutates and returns the same dict.
+    """
+    def _s(v):
+        return v.strip() if isinstance(v, str) else ""
+
+    for k in PROSE_SECTIONS:
+        disc[k] = _s(disc.get(k))
+
+    # The accent phrase must literally occur in the headline; the renderer
+    # highlights by string match and silently accents nothing otherwise.
+    focus = _s(disc.get("headline_focus"))
+    disc["headline_focus"] = focus if focus and focus in disc["headline"] else ""
+
+    pts = []
+    for p in (disc.get("key_points") or []):
+        if not isinstance(p, dict) or not _s(p.get("text")):
+            continue
+        pts.append({"label": (_s(p.get("label")) or "Forecast").upper(),
+                    "kind": _kind(p.get("kind")), "text": _s(p.get("text")),
+                    "note": _s(p.get("note"))})
+    disc["key_points"] = pts[:3]
+
+    haz = []
+    for h in (disc.get("hazards") or []):
+        if not isinstance(h, dict):
+            continue
+        title, detail = _s(h.get("title")), _s(h.get("detail"))
+        if not (title or detail):
+            continue
+        # A grammar can force the FIELD to exist; it cannot force it to say
+        # anything. When `when` comes back empty or vague, lift the timing out
+        # of the prose — the writer nearly always put it there ("accompany
+        # storms, Saturday through Monday") even when it left the field blank.
+        when = (_timing(_s(h.get("when"))) or _timing(detail) or _timing(title))
+        haz.append({"kind": _kind(h.get("kind")), "title": title,
+                    "detail": detail, "when": when})
+    disc["hazards"] = haz[:4]
+
+    conf = disc.get("confidence")
+    conf = conf if isinstance(conf, dict) else {}
+    periods = []
+    for p in (conf.get("periods") or []):
+        if not isinstance(p, dict) or not _s(p.get("label")):
+            continue
+        lvl = _s(p.get("level")).lower()
+        periods.append({"label": _s(p["label"]),
+                        "level": lvl if lvl in CONFIDENCE_LEVELS else "moderate"})
+    disc["confidence"] = {"periods": periods[:3], "caveat": _s(conf.get("caveat"))}
+
+    disc["x_lead"] = _s(disc.get("x_lead"))
+    disc["x_thread"] = [_s(p) for p in (disc.get("x_thread") or []) if _s(p)]
+    disc["alt_text"] = _s(disc.get("alt_text"))
+    return disc
+
+
+def _kind(k):
+    k = (k or "").strip().lower()
+    return k if k in HAZARD_KINDS else "storm"
+
+
+# Day words the card can pin a real date to. Ordered longest-first inside the
+# alternation so "this afternoon" wins over a bare "afternoon" would-be match.
+_DAY_WORDS = ("today", "tonight", "tomorrow", "overnight",
+              "this morning", "this afternoon", "this evening",
+              "monday", "tuesday", "wednesday", "thursday", "friday",
+              "saturday", "sunday")
+_TIMING_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(_DAY_WORDS, key=len, reverse=True)) + r")\b"
+    r"[^,.;:(]*", re.I)          # stop at a parenthetical: "tonight (Heat
+                                 # Advisory)" is a timing plus a restatement
+
+
+def _timing(text):
+    """The first day-anchored timing phrase in `text`, or "".
+
+    Anchored on a DAY WORD deliberately: "in the afternoon" is not a forecast
+    time, "Saturday afternoon" is. A phrase that names no day cannot be dated,
+    and an undated impact is the thing this field exists to prevent.
+    """
+    m = _TIMING_RE.search(str(text or ""))
+    if not m:
+        return ""
+    phrase = " ".join(m.group(0).split())
+    return phrase[:52].rstrip(" -–—")
 
 
 def llm_discussion(payload, model_id=None):
@@ -780,8 +982,9 @@ def llm_discussion(payload, model_id=None):
         schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id)
     if res is None:
         return None
-    out = res["data"]
-    missing = [lbl for k, lbl in SECTIONS if not (out.get(k) or "").strip()]
+    out = normalize(res["data"])
+    missing = [lbl for k, lbl in SECTIONS
+               if k != "alert_detail" and not out.get(k)]
     if missing:
         log.warning("empty section(s): %s", ", ".join(missing))
     out['engine'] = res["engine"]
@@ -794,9 +997,14 @@ def revise(payload, current, note, model_id=None):
     Returns the full revised draft with `verdict` and `response` set, or None.
     See fb_ai.REVIEW_PROTOCOL — a request the forecast data will not carry gets
     declined rather than written, which is the point of reviewing at all."""
-    return fb_ai.revise(_SYS, _SCHEMA, payload, current, note,
-                        model_id=model_id, max_tokens=24000,
-                        data_label="forecast data") if fb_ai else None
+    if fb_ai is None:
+        return None
+    out = fb_ai.revise(_SYS, _SCHEMA, payload, current, note,
+                       model_id=model_id, max_tokens=24000,
+                       data_label="forecast data")
+    # Revised drafts go through the same repair as first drafts — a review round
+    # is another chance to come back with four key points or a stray level.
+    return normalize(out) if isinstance(out, dict) else out
 
 
 # ===========================================================================
@@ -850,77 +1058,580 @@ def write_x_pack(payload, disc, output):
 # ===========================================================================
 # CARD
 # ===========================================================================
-def _wrap(text, width):
-    lines = []
-    for para in str(text).split("\n"):
-        lines.extend(textwrap.wrap(para, width=width) or [""])
-    return lines
+# The "FrostByte Glass" layout. Primitives live in fb_glass_card; what is here
+# is the arrangement — where the alert goes, what the rail holds, which numbers
+# get a tile.
+#
+# TWO PASSES. Nothing about a card's height is knowable until its prose has been
+# wrapped, so each layout runs first against a DRY card (measures, draws
+# nothing), and again against a real one at the height the dry pass reported.
+# Same function both times — there is no second layout to keep in sync.
+CARD_W = 1950                 # px at 150 dpi -> the 13.0 in figure the suite uses
+MARGIN = 58
+PROSE_W = 1000                # main column on the full card
+RAIL_GAP = 46
+BODY_SIZE, BODY_LINE = 21, 35
+SHORT_H = 975                 # the short card is a fixed size: it posts paired
+                              # with the 7-day poster and must not jitter
+# Body copy sits between muted and full white — muted enough that the bolded
+# phrases carry, bright enough to read at poster distance.
+PROSE_COLOR = G.mix(G.MUTED, G.TEXT, 0.55)
+TILE_COLOR = G.mix(G.MUTED, G.TEXT, 0.80)
+
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+           "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _tzinfo(payload):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(payload.get('location', {}).get('timezone') or "UTC")
+    except Exception:                                     # noqa: BLE001
+        return timezone.utc
+
+
+def _parse_z(s):
+    """'2026-07-29 02:00Z' -> aware UTC datetime, or None."""
+    try:
+        return datetime.strptime(str(s).strip(), "%Y-%m-%d %H:%MZ").replace(
+            tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clock(dt):
+    return dt.strftime("%-I:%M %p %Z") if dt.minute else dt.strftime("%-I %p %Z")
+
+
+def _z_local(valid_utc, tz):
+    """('29/02:00Z', '10 PM EDT') for a sounding timestamp.
+
+    EVERY Z TIME ON THE CARD IS SHOWN WITH ITS LOCAL EQUIVALENT. The forecast
+    parameters are only meaningful with a wall-clock time attached — '02:00Z' is
+    a lookup, '10 PM EDT tonight' is information — and the reader of a city
+    poster is not carrying a UTC conversion in their head.
+    """
+    dt = _parse_z(valid_utc)
+    if dt is None:
+        return str(valid_utc or ""), ""
+    return dt.strftime("%d/%H:%MZ"), _clock(dt.astimezone(tz))
+
+
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday",
+             "saturday", "sunday")
+
+
+def _stamp_dates(phrase, payload):
+    """"Saturday afternoon through Monday" -> "SAT AUG 1 AFTERNOON THROUGH MON AUG 3".
+
+    THE WRITER SUPPLIES THE WORDS, PYTHON SUPPLIES THE DATES. A model asked for
+    a date will produce a plausible one — the lesson format_ingredients was
+    built on — and a wrong date on a hazard is worse than no hazard panel at
+    all. So the day words are resolved here against the card's own issuance
+    time and timezone: 'Saturday' becomes the NEXT Saturday within the week the
+    poster covers, 'tonight' becomes tonight's date.
+
+    Weekday names are abbreviated to three letters because the rail column is
+    382 px wide and a spelled-out day plus a date does not fit beside the rest.
+    """
+    if not phrase:
+        return ""
+    tz = _tzinfo(payload)
+    now = _parse_z(payload.get('generated_utc')) or datetime.now(timezone.utc)
+    today = now.astimezone(tz).date()
+
+    def _date(word):
+        w = word.lower()
+        if w == "tomorrow":
+            return today + timedelta(days=1)
+        if w in _WEEKDAYS:
+            # Forward-looking: the next occurrence, today included. A 7-day
+            # poster never refers to a day that has already gone.
+            return today + timedelta(days=(_WEEKDAYS.index(w) - today.weekday()) % 7)
+        return today                       # today / tonight / overnight / this X
+
+    def _sub(m):
+        word = m.group(0)
+        d = _date(word)
+        label = word[:3] if word.lower() in _WEEKDAYS else word
+        return "{} {} {}".format(label.upper(), _MONTHS[d.month - 1], d.day)
+
+    pattern = re.compile(r"\b(?:" + "|".join(
+        sorted(_DAY_WORDS, key=len, reverse=True)) + r")\b", re.I)
+    return pattern.sub(_sub, phrase).upper()
+
+
+def ingredient_tiles(assessment):
+    """[(label, value, unit)] for the storm-ingredients grid.
+
+    The grid form of format_ingredients(), under the same contract and for the
+    same measured reason: these numbers are formatted here from floats, the
+    model has no field to put them in, and no engine choice can change them.
+    Everything comes from the ONE most-organized hour except the last tile,
+    which is labelled 'peak' precisely because it does not.
+    """
+    if not assessment:
+        return []
+    mo = assessment.get("most_organized_hour") or {}
+    tiles = []
+
+    def add(key, label, unit, fmt="{:.0f}", src=None):
+        v = (src or mo).get(key)
+        if v is not None:
+            tiles.append((label, fmt.format(v).replace("-", "−"), unit))
+
+    add("mucape_jkg", "MUCAPE", "J/kg", "{:,.0f}")
+    add("mlcin_jkg", "MLCIN", "J/kg")
+    if mo.get("effective_bulk_shear_kt") is not None:
+        add("effective_bulk_shear_kt", "Eff. bulk shear", "kt")
+    else:
+        add("bulk_shear_0_6km_kt", "0-6 km shear", "kt")
+    add("effective_srh_m2s2", "Eff. SRH", "m2/s2")
+    add("supercell_composite_effective", "Supercell comp.", None, "{:.1f}")
+    add("significant_tornado_fixed_layer", "Sig. tornado", None, "{:.1f}")
+    add("lcl_height_agl_m", "LCL height", "m AGL")
+    add("peak_instability_jkg", "Peak CAPE", "J/kg", "{:,.0f}", src=assessment)
+    return tiles[:8]
+
+
+def _engine_chip(engine):
+    """'Local (Qwen3-8B-Q4_K_M)' -> 'LOCAL AI · QWEN3-8B-Q4_K_M'."""
+    s = str(engine or "").strip()
+    m = re.match(r"^(Local|Claude)\s*\((.+)\)$", s)
+    if not m:
+        return s.upper()
+    kind = "LOCAL AI" if m.group(1) == "Local" else "CLAUDE"
+    return f"{kind} · {m.group(2).upper()}"
+
+
+def _header(c, payload, disc):
+    """Eyebrow, title, chip row, emblem. Returns the y the body begins at."""
+    loc = payload['location']
+    tz = _tzinfo(payload)
+    c.emblem(CARD_W - MARGIN, 46, size=112)
+
+    c.text(MARGIN, 52, "FROSTBYTE · FORECAST DISCUSSION", size=12.5,
+           kind="mono", weight="bold", color=G.CYAN, spacing=0.38)
+
+    place = loc.get('title') or loc.get('name') or ""
+    lead, size = "7-Day Outlook — ", 44
+    avail = CARD_W - 2 * MARGIN - 230          # stay clear of the emblem
+    while size > 24 and G.text_width(lead + place, "title", size, "bold") > avail:
+        size -= 2
+    w = c.text(MARGIN, 84, lead, size=size, kind="title", weight="bold",
+               color=G.TEXT)
+    c.text(MARGIN + w, 84, place, size=size, kind="title", weight="bold",
+           color=G.CYAN_BRIGHT)
+
+    alerts = payload.get('active_alerts') or []
+    issued = _parse_z(payload.get('generated_utc'))
+    # (text, colour, glyph, border, drop_order) — drop_order is the sequence the
+    # row sheds chips in when it will not fit. The station and the alert count
+    # are never dropped; the engine name and the product label are the first to
+    # go, because neither changes what the reader does next.
+    chips = [(loc.get('station', '') or "NWS", G.TEXT, None, G.BORDER, 99)]
+    chips.append(("{}-DAY NWS FORECAST".format(len(payload.get('seven_day') or [])),
+                  G.MUTED, None, G.BORDER, 2))
+    if alerts:
+        chips.append(("{} ACTIVE ALERT{}".format(len(alerts),
+                                                 "" if len(alerts) == 1 else "S"),
+                      G.WARNING, "alert", G.alpha(G.WARNING, 0.55), 99))
+    if disc.get('engine'):
+        chips.append((_engine_chip(disc['engine']), G.MUTED, None, G.BORDER, 1))
+    if issued:
+        chips.append(("ISSUED {} {} · {:%H:%M}Z · {}".format(
+            _MONTHS[issued.month - 1], issued.day, issued,
+            _clock(issued.astimezone(tz))), G.MUTED, None, G.BORDER, 3))
+
+    # The row must clear the emblem, and an overflowing metadata row is the one
+    # thing on this card that looks like a bug rather than a dense design. Shrink
+    # first, then shed the chips that carry the least.
+    avail = CARD_W - MARGIN - 136 - MARGIN
+    size, spacing = 12.5, 0.2
+
+    def _row_w(items, sz, sp):
+        return sum(G.chip_width(t, size=sz, glyph=g, spacing=sp)
+                   for t, _c, g, _b, _d in items) + 12 * (len(items) - 1)
+
+    while _row_w(chips, size, spacing) > avail:
+        if size > 10.0:
+            size -= 0.5
+        elif spacing > 0.1:
+            spacing = 0.1
+        elif len(chips) > 2:
+            drop = min(chips, key=lambda t: t[4])
+            chips = [ch for ch in chips if ch is not drop]
+        else:
+            break
+
+    x = MARGIN
+    for text, color, glyph, border, _d in chips:
+        fill = G.mix(G.SURFACE, color, 0.05) if glyph else G.SURFACE
+        x += c.chip(x, 152, text, h=30, size=size, spacing=spacing, color=color,
+                    border=border, fill=fill, glyph=glyph) + 12
+    return 214
+
+
+def _alert_names(payload):
+    return [str(a.get('event') or "").strip().lower()
+            for a in (payload.get('active_alerts') or []) if a.get('event')]
+
+
+def _strip_restated(detail, name):
+    """Drop a leading repeat of the alert's own name from the banner detail.
+
+    The banner prints the name in 23 px type directly above; a sentence opening
+    "Heat Advisory in effect through 8 PM" then says it twice in two lines. The
+    writer is told not to, and a local model does it anyway — measured — so the
+    fix is here rather than in the prompt.
+    """
+    d, n = detail.strip(), name.strip()
+    if n and d.lower().startswith(n.lower()):
+        d = d[len(n):].lstrip(" :,–—-").strip()
+        if d:
+            d = d[0].upper() + d[1:]
+    return d or detail.strip()
+
+
+def _alert_banner(c, x, y, w, payload, disc, compact=False):
+    """The ONE place an active alert is stated. Returns the height used.
+
+    Rule 1 of this layout, and the reason the writer is told to keep the alert
+    out of every other field: the old card restated the advisory in the
+    headline, the near term, the hazards and the confidence, so a single
+    advisory printed four times and crowded out the rest of the week.
+    """
+    alerts = payload.get('active_alerts') or []
+    if not alerts:
+        return 0
+    name = (alerts[0].get('event') or "Active Alert").strip()
+    detail = _strip_restated(disc.get('alert_detail') or "", name)
+    if len(alerts) > 1:
+        extra = ", ".join((a.get('event') or "").strip() for a in alerts[1:] if a.get('event'))
+        if extra:
+            detail = (detail + "  Also in effect: " + extra + ".").strip()
+
+    if compact:                                    # short card: one-line ribbon
+        h = 66
+        c.panel(x, y, w, h, radius=14, fill=G.mix(G.SURFACE, G.WARNING, 0.055),
+                fill2=G.mix(G.SURFACE_2, G.WARNING, 0.03),
+                border=G.alpha(G.WARNING, 0.45), left_bar=G.WARNING)
+        if not c.dry:
+            G.GLYPHS['alert'](c.ax, x + 44, y + h / 2, 22, G.WARNING, 6)
+        tw = c.text(x + 68, y + h / 2 - 12, name.upper(), size=19, kind="title",
+                    weight="bold", color=G.WARNING, spacing=0.2)
+        c.rich(x + 68 + tw + 22, y + h / 2 - 11, max(200, w - tw - 140),
+               G.styled(detail, G.MUTED, bold_color=G.TEXT), size=17,
+               line_h=22, z=6)
+        return h
+
+    # full card: a rail panel, so the detail can run to as many lines as it needs
+    pad, inner = 20, w - 40
+    dh = c.wrapped_height(inner, detail, size=16.5, line_h=24) if detail else 0
+    h = pad + 22 + 30 + dh + pad
+    c.panel(x, y, w, h, radius=14, fill=G.mix(G.SURFACE, G.WARNING, 0.055),
+            fill2=G.mix(G.SURFACE_2, G.WARNING, 0.03),
+            border=G.alpha(G.WARNING, 0.45), left_bar=G.WARNING)
+    if not c.dry:
+        G.GLYPHS['alert'](c.ax, x + pad + 9, y + pad + 8, 18, G.WARNING, 6)
+    c.text(x + pad + 26, y + pad, "ACTIVE ALERT", size=13, kind="mono",
+           weight="bold", color=G.WARNING, spacing=0.26)
+    c.text(x + pad, y + pad + 26, name, size=23, kind="title", weight="bold",
+           color=G.TEXT)
+    if detail:
+        c.rich(x + pad, y + pad + 60, inner,
+               G.styled(detail, G.MUTED, bold_color=G.TEXT), size=16.5,
+               line_h=24, z=6)
+    return h
+
+
+def _headline(c, x, y, w, disc, size=44):
+    """The big statement, with the writer's chosen phrase in cyan."""
+    words = G.accented(disc.get('headline') or "", disc.get('headline_focus'),
+                       color=G.TEXT, focus_color=G.CYAN_BRIGHT, weight="bold")
+    h = c.rich(x, y, w, words, size=size, line_h=round(size * 1.28),
+               kind="title", z=6)
+    c.accent_rule(x, y + h + 22, w=190, h=3)
+    return h + 22 + 3
+
+
+def _footer(c, left, right, y):
+    c.rule(MARGIN, y, CARD_W - MARGIN, color=G.BORDER)
+    c.text(MARGIN, y + 20, left, size=12, kind="mono", weight="bold",
+           color=G.FAINT, spacing=0.2)
+    c.text(CARD_W - MARGIN, y + 20, right, size=12, kind="mono", weight="bold",
+           color=G.FAINT, ha="right", spacing=0.2)
+    return 20 + 18
+
+
+# --- short card ------------------------------------------------------------
+def _layout_short(c, payload, disc):
+    """Headline + three topic tiles. Sized to post as image 2 beside the 7-day
+    graphic, so it must read complete on its own at thumbnail size."""
+    y = _header(c, payload, disc)
+    if payload.get('active_alerts'):
+        y += _alert_banner(c, MARGIN, y, CARD_W - 2 * MARGIN, payload, disc,
+                           compact=True) + 42
+    else:
+        y += 18
+
+    inner = CARD_W - 2 * MARGIN
+    y += _headline(c, MARGIN, y, inner - 220, disc, size=42) + 44
+
+    points = disc.get('key_points') or []
+    if points:
+        gap, n = 24, len(points)
+        tw = (inner - gap * (n - 1)) / float(n)
+        pad = 34
+        body_h = max(c.wrapped_height(tw - 2 * pad, p['text'], size=19,
+                                      line_h=30) for p in points)
+        # `slack` is whatever the dry pass came up short of the fixed height;
+        # the tiles absorb it, so the footer stays pinned to the bottom edge
+        # instead of leaving a band of empty card under the row.
+        th = pad + 44 + 22 + body_h + 40 + pad + getattr(c, 'slack', 0)
+        for i, p in enumerate(points):
+            tx = MARGIN + i * (tw + gap)
+            color = G.KIND_COLOR.get(p['kind'], G.CYAN)
+            c.panel(tx, y, tw, th, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
+            c.icon_badge(tx + pad, y + pad, 44, glyph=p['kind'], color=color)
+            lab_x = tx + pad + 60
+            c.text(lab_x, y + pad + 14, p['label'], kind="title", weight="bold",
+                   color=color, spacing=0.32,
+                   size=G.fit_size(p['label'], tx + tw - pad - lab_x, "title",
+                                   15, "bold", spacing=0.32, min_size=11))
+            c.paragraph(tx + pad, y + pad + 66, tw - 2 * pad, p['text'],
+                        size=19, line_h=30, color=TILE_COLOR, bold_color=G.TEXT)
+            if p.get('note'):
+                c.text(tx + pad, y + th - pad - 16, p['note'], size=14,
+                       color=G.FAINT)
+        y += th
+    y += 34
+    return y + _footer(c, "FROSTBYTE · AI-GENERATED DISCUSSION · SHORT BRIEF",
+                       "STORM INGREDIENTS + DAY-BY-DAY DETAIL → FULL DISCUSSION",
+                       y) + 22
+
+
+# --- full card -------------------------------------------------------------
+def _prose_column(c, payload, disc, x, y, w):
+    """Pattern Synopsis / Today & Tonight / Days 3-7."""
+    y0 = y
+    for key, label in (("synopsis", "Pattern Synopsis"),
+                       ("near_term", "Today & Tonight"),
+                       ("extended", "Days 3-7")):
+        body = disc.get(key) or ""
+        if not body:
+            continue
+        y += c.section_head(x, y, w, label) + 14
+        y += c.paragraph(x, y, w, body, size=BODY_SIZE, line_h=BODY_LINE,
+                         color=PROSE_COLOR, bold_color=G.TEXT) + 34
+    return y - y0
+
+
+def _ingredients_panel(c, payload, x, y, w):
+    """The stat grid — never a sentence, and never model-written."""
+    tiles = ingredient_tiles(payload.get('convective_assessment'))
+    if not tiles:
+        return 0
+    a = payload['convective_assessment']
+    tz = _tzinfo(payload)
+    pad, gap = 22, 12
+    cw = (w - 2 * pad - gap) / 2.0
+    th = 66
+    rows = (len(tiles) + 1) // 2
+
+    notes = []
+    mo = a.get('most_organized_hour') or {}
+    if mo.get('valid_utc'):
+        z, loc_t = _z_local(mo['valid_utc'], tz)
+        notes.append("VALID {}{}".format(z, "  ·  " + loc_t if loc_t else ""))
+    if a.get('peak_instability_time_utc') and \
+            a['peak_instability_time_utc'] != mo.get('valid_utc'):
+        z, loc_t = _z_local(a['peak_instability_time_utc'], tz)
+        notes.append("PEAK CAPE {}{}".format(z, "  ·  " + loc_t if loc_t else ""))
+
+    regime = a.get('regime')
+    meaning = a.get('what_that_means') or ""
+    reg_h = 0
+    if regime:
+        reg_words = (G.styled("Regime: **{}** ".format(regime), G.MUTED,
+                              bold_color=G.CYAN_BRIGHT)
+                     + G.styled("— " + meaning + "." if meaning else "", G.MUTED))
+        reg_h = 18 + (G.line_count(reg_words, w - 2 * pad - 28, 15.5)) * 23 + 18
+
+    h = (pad + 24 + rows * th + (rows - 1) * gap
+         + (len(notes) * 20 + 12 if notes else 0)
+         + (reg_h + 16 if reg_h else 0) + pad)
+    c.panel(x, y, w, h, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
+    c.text(x + pad, y + pad, "STORM INGREDIENTS", size=13, kind="title",
+           weight="bold", color=G.CYAN, spacing=0.32)
+
+    ty = y + pad + 32
+    for i, (label, value, unit) in enumerate(tiles):
+        r, col = divmod(i, 2)
+        c.stat_tile(x + pad + col * (cw + gap), ty + r * (th + gap), cw, th,
+                    label, value, unit)
+    ny = ty + rows * th + (rows - 1) * gap + 12
+    for note in notes:
+        c.text(x + pad, ny, note, kind="mono", weight="bold", color=G.FAINT,
+               spacing=0.17,
+               size=G.fit_size(note, w - 2 * pad, "mono", 11.5, "bold", spacing=0.17))
+        ny += 20
+    if reg_h:
+        ry = ny + (4 if notes else 12)
+        c.panel(x + pad, ry, w - 2 * pad, reg_h, radius=10,
+                fill=G.mix(G.INSET, G.CYAN, 0.07), border=G.alpha(G.CYAN, 0.30),
+                highlight=0, z=3)
+        c.rich(x + pad + 14, ry + 16, w - 2 * pad - 28, reg_words, size=15.5,
+               line_h=23, z=5)
+    return h
+
+
+TIMING_COLOR = G.mix(G.FAINT, G.CYAN, 0.55)
+
+
+def _hazards_panel(c, payload, disc, x, y, w, skip_alerts=()):
+    """The hazards list: what, and WHEN, with a real calendar date on every row.
+
+    `skip_alerts` holds the active alerts' names. A hazard entry titled "Heat
+    Advisory Today" beside a banner reading "Heat Advisory" is the duplication
+    this layout exists to remove, and the writer cannot be relied on to avoid
+    it — so it is dropped here.
+
+    A HAZARD WITH NO TIMING IS NOT PRINTED. "Damaging wind possible" with no day
+    on it is a fact about the week rather than something a reader can act on,
+    and the panel is supplementary — the same content is in the prose — so
+    dropping the row is safer than publishing an undated impact. `normalize`
+    tries the writer's `when`, then the detail, then the title before it gets
+    here, so this should be rare; it logs when it fires.
+    """
+    haz = []
+    for hz in (disc.get('hazards') or []):
+        if any(n and n in hz['title'].lower() for n in skip_alerts):
+            continue
+        if not hz.get('when'):
+            log.warning("hazard dropped — no timing could be determined: %r",
+                        hz.get('title') or hz.get('detail'))
+            continue
+        haz.append(hz)
+    if not haz:
+        return 0
+    pad = 22
+    inner = w - 2 * pad - 44
+    rows = []
+    for hz in haz:
+        # The trailing space is load-bearing: spans are welded into one word
+        # unless the SOURCE separates them, which is what keeps a period next to
+        # the phrase it ends — and would otherwise give "lightningaccompany".
+        words = (G.styled(hz['title'] + " ", G.TEXT, weight="bold")
+                 + G.styled(hz['detail'],
+                            G.SUCCESS if hz['kind'] == "calm" else G.MUTED))
+        when = _stamp_dates(hz['when'], payload)
+        rows.append((hz, words, G.line_count(words, inner, 15.5) * 23, when))
+    h = pad + 26 + sum(max(r[2], 34) + 22 + 18 for r in rows) - 18 + pad
+    c.panel(x, y, w, h, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
+    c.text(x + pad, y + pad, "HAZARDS & IMPACTS", size=13, kind="title",
+           weight="bold", color=G.CYAN, spacing=0.32)
+    ry = y + pad + 34
+    for hz, words, wh, when in rows:
+        color = G.KIND_COLOR.get(hz['kind'], G.CYAN)
+        c.icon_badge(x + pad, ry - 4, 30, glyph=hz['kind'], color=color)
+        c.rich(x + pad + 44, ry, inner, words, size=15.5, line_h=23, z=5)
+        ty = ry + max(wh, 34) + 3
+        c.text(x + pad + 44, ty, when, kind="mono", weight="bold",
+               color=TIMING_COLOR, spacing=0.14,
+               size=G.fit_size(when, inner, "mono", 11.5, "bold", spacing=0.14,
+                               min_size=8.5))
+        ry += max(wh, 34) + 22 + 18
+    return h
+
+
+_LEVEL = {"high": (1.00, G.CYAN, "HIGH"), "moderate": (0.62, G.WARNING, "MODERATE"),
+          "low": (0.30, G.DANGER, "LOW")}
+
+
+def _confidence_panel(c, disc, x, y, w):
+    conf = disc.get('confidence') or {}
+    periods, caveat = conf.get('periods') or [], conf.get('caveat') or ""
+    if not periods:
+        return 0
+    pad = 22
+    inner = w - 2 * pad
+    cav_h = c.wrapped_height(inner, caveat, size=14.5, line_h=21) if caveat else 0
+    h = pad + 26 + len(periods) * 50 + (cav_h + 14 if cav_h else 0) + pad
+    c.panel(x, y, w, h, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
+    c.text(x + pad, y + pad, "FORECAST CONFIDENCE", size=13, kind="title",
+           weight="bold", color=G.CYAN, spacing=0.32)
+    ry = y + pad + 34
+    for p in periods:
+        frac, color, word = _LEVEL.get(p['level'], _LEVEL['moderate'])
+        lw = c.text(x + pad + inner, ry, word, size=13, kind="title",
+                    weight="bold", color=color, ha="right", spacing=0.23)
+        # The level is the answer, so it keeps its size and the label yields to
+        # it — a writer-supplied label can be any length at all.
+        c.text(x + pad, ry, p['label'], color=G.MUTED,
+               size=G.fit_size(p['label'], inner - lw - 18, "body", 15,
+                               "normal", min_size=11))
+        c.meter(x + pad, ry + 28, inner, frac, color=color)
+        ry += 50
+    if cav_h:
+        c.paragraph(x + pad, ry + 12, inner, caveat, size=14.5, line_h=21,
+                    color=G.FAINT)
+    return h
+
+
+def _layout_full(c, payload, disc):
+    """Prose on the left, evidence on the right — the AFD write-up plus the
+    numbers and hazards that back it, none of them said twice."""
+    y = _header(c, payload, disc)
+    y += _headline(c, MARGIN, y, CARD_W - 2 * MARGIN - 240, disc, size=40) + 46
+
+    rail_x = MARGIN + PROSE_W + RAIL_GAP
+    rail_w = CARD_W - MARGIN - rail_x
+    col_w = (rail_w - 24) / 2.0
+    top = y
+
+    prose_h = _prose_column(c, payload, disc, MARGIN, top, PROSE_W)
+
+    # Rail column A: what is happening now, and the numbers behind it.
+    ay = top
+    ah = _alert_banner(c, rail_x, ay, col_w, payload, disc)
+    ay += ah + (22 if ah else 0)
+    ih = _ingredients_panel(c, payload, rail_x, ay, col_w)
+    ay += ih
+
+    # Rail column B: what it means, and how sure we are.
+    bx, by = rail_x + col_w + 24, top
+    hh = _hazards_panel(c, payload, disc, bx, by, col_w,
+                        skip_alerts=_alert_names(payload) if ah else ())
+    by += hh + (22 if hh else 0)
+    ch = _confidence_panel(c, disc, bx, by, col_w)
+    by += ch
+
+    y = top + max(prose_h, ay - top, by - top) + 40
+    return y + _footer(
+        c, "FROSTBYTE · AI-GENERATED DISCUSSION · FULL DISCUSSION",
+        "GENERATED {}".format(payload.get('generated_utc', '')), y) + 22
 
 
 def render_card(payload, disc, output, style="full"):
-    """Discussion card. `full` is the long-form AFD write-up; `short` is the
-    headline + hazards + the thread, sized to post as image 2 beside the
-    7-day graphic."""
-    from forecast_meteogram import (draw_frostbyte_header, GLASS_ACCENT,
-                                    FIG_BG_COLOR, TEXT_OUTLINE)
-    loc = payload['location']
-    if style == "short":
-        blocks = [("Headline", _wrap(disc.get("headline", ""), 96)),
-                  ("Hazards", _wrap(disc.get("hazards", ""), 96))]
-        for i, p in enumerate((disc.get("x_thread") or [])[:4], start=1):
-            blocks.append((f"Point {i}", _wrap(p, 96)))
-        wrap_w = 96
-    else:
-        blocks = []
-        for k, lbl in SECTIONS:
-            if (disc.get(k) or "").strip():
-                blocks.append((lbl, _wrap(disc[k], 108)))
-            # The parameter callout goes in after the hazards it supports, and
-            # is formatted from the derived assessment rather than from anything
-            # the model wrote — see format_ingredients().
-            if k == "hazards":
-                ing = format_ingredients(payload.get("convective_assessment"))
-                if ing:
-                    blocks.append(("Storm Ingredients", _wrap(ing, 108)))
-        wrap_w = 108
-    total_lines = sum(2 + len(b) for _l, b in blocks)
+    """Discussion card. `full` is the long-form write-up with its evidence rail;
+    `short` is the headline and three topic tiles, sized to post as image 2
+    beside the 7-day graphic.
 
-    W, line_in, top_pad, bot_pad = 13.0, 0.205, 1.7, 0.5
-    H = top_pad + bot_pad + total_lines * line_in
-    fig = plt.figure(figsize=(W, H), facecolor=FIG_BG_COLOR)
-
-    title = f"Forecast Discussion — {loc.get('title') or loc.get('name')}"
-    title_fs = 1.9 * W
-    if len(title) > 46:
-        title_fs *= 46.0 / len(title)
-    draw_frostbyte_header(fig, title, x0=0.045, x1=0.955,
-                          band_bottom=1.0 - (0.037 * W + 0.55) / H,
-                          plate_h=(0.037 * W) / H, badge_size=(0.055 * W) / H,
-                          badge_align='center', main_fontsize=title_fs)
-
-    days = payload.get('seven_day') or []
-    src = (f"{loc.get('station','')}  ·  {len(days)}-day NWS forecast"
-           f"  ·  {len(payload.get('active_alerts') or [])} active alert(s)"
-           f"  ·  {disc.get('engine', '')}"
-           f"  ·  generated {payload['generated_utc']}")
-    fig.text(0.045, 1.0 - 1.25 / H, src, fontsize=9.5, color=GLASS_ACCENT,
-             fontweight='bold', path_effects=TEXT_OUTLINE, ha='left', va='center')
-
-    y, dy = 1.0 - top_pad / H, line_in / H
-    for label, body in blocks:
-        fig.text(0.045, y, label.upper(), fontsize=13, fontweight='bold',
-                 color=GLASS_ACCENT, path_effects=TEXT_OUTLINE, va='top')
-        y -= dy
-        for ln in body:
-            fig.text(0.045, y, ln, fontsize=11, color='white', va='top',
-                     family='DejaVu Sans')
-            y -= dy
-        y -= dy
-
-    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
-    fig.savefig(output, dpi=150, facecolor=FIG_BG_COLOR)
-    plt.close(fig)
-    return output
+    Drafts written before the structured schema (flat strings for hazards and
+    confidence) are repaired by `normalize` on the way in, so an old
+    `--from-json` bundle still renders rather than crashing the render job.
+    """
+    disc = normalize(dict(disc))
+    layout = _layout_short if style == "short" else _layout_full
+    h = layout(G.Card(CARD_W, None), payload, disc)      # dry pass: measure
+    slack = 0
+    if style == "short" and h < SHORT_H:
+        slack, h = SHORT_H - h, SHORT_H
+    c = G.Card(CARD_W, round(h))
+    c.slack = slack
+    layout(c, payload, disc)
+    return c.save(output)
 
 
 # ===========================================================================
@@ -954,6 +1665,24 @@ def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
     stamp = stamp or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out_dir = out_dir or os.path.join(OUTPUT_DIR, "city_discussion")
     made = {}
+
+    # The draft is banked beside the artifacts, ALWAYS. Two reasons, and the
+    # second is why it is not behind a flag:
+    #   * Layout work must not cost a model run. Re-render this file with
+    #     --from-json and the cards come back in about a second, identical every
+    #     time, so a spacing change can be judged against the previous PNG
+    #     instead of against a differently-worded draft.
+    #   * It is the record of what the writer actually said for a card that has
+    #     already been posted. Without it, "why did it say that" is unanswerable.
+    bundle = os.path.join(out_dir, f"{key}_draft_{stamp}.json")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(bundle)) or ".", exist_ok=True)
+        with open(bundle, "w", encoding="utf-8") as f:
+            json.dump({"payload": payload, "discussion": disc}, f, indent=1,
+                      default=str)
+        made['draft'] = bundle
+    except Exception as e:                                # noqa: BLE001
+        log.info("could not bank the draft (%s: %s)", type(e).__name__, e)
 
     txt, over = write_x_pack(payload, disc,
                              os.path.join(out_dir, f"{key}_x_pack_{stamp}.txt"))
@@ -1017,9 +1746,11 @@ def main(argv=None):
                     help="dump the gathered forecast payload and exit "
                          "(no API call — use to check the inputs)")
     ap.add_argument("--from-json", default=None, metavar="PATH",
-                    help="render an approved draft: a JSON file holding "
-                         "{payload, discussion}. No fetch, no AI call — this is "
-                         "how the GUI's review loop hands work back.")
+                    help="re-render a saved draft: a JSON file holding "
+                         "{payload, discussion}. No fetch, no AI call. Every run "
+                         "banks one as *_draft_*.json, so this is how you iterate "
+                         "on the CARD without paying for a new write — and it is "
+                         "how the GUI's review loop hands approved work back.")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 

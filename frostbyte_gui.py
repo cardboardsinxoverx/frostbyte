@@ -1972,6 +1972,38 @@ def _esc(s):
             .replace(">", "&gt;"))
 
 
+def _section_text(val):
+    """One draft section as reviewable prose, whatever shape it came back in.
+
+    City discussions return structured sections now — hazards as a list of
+    {title, detail}, confidence as {periods, caveat}, key points as tiles —
+    because the card lays them out as components. The reviewer still has to be
+    able to READ them, and read them as sentences, so they are flattened here
+    rather than being dumped as JSON at the person judging the writing.
+    """
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        if "periods" in val or "caveat" in val:          # forecast confidence
+            lines = ["  · {} — {}".format(str(p.get("label", "")).strip(),
+                                          str(p.get("level", "")).upper())
+                     for p in (val.get("periods") or []) if isinstance(p, dict)]
+            if str(val.get("caveat") or "").strip():
+                lines.append(val["caveat"].strip())
+            return "\n".join(lines)
+        # A record — a hazard or a key point. Its human-readable fields, in
+        # reading order, on one line; `kind` is an icon key, not prose.
+        bits = [str(val[k]).strip() for k in ("label", "title", "text", "detail",
+                                              "note")
+                if str(val.get(k) or "").strip()]
+        return " — ".join(bits)
+    if isinstance(val, list):
+        return "\n".join("  · " + _section_text(i) for i in val if i)
+    return str(val)
+
+
 def discussion_to_text(disc, sections):
     """A written discussion as plain reviewable text.
 
@@ -1980,7 +2012,7 @@ def discussion_to_text(disc, sections):
     need to see before you paste it anywhere."""
     out = []
     for key, label in sections:
-        body = (disc.get(key) or "").strip()
+        body = _section_text(disc.get(key))
         if body:
             out += [label.upper(), body, ""]
     if disc.get("x_lead"):
