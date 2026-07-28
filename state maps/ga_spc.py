@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Standalone Georgia SPC Outlook map (Day-1 Convective + Fire Weather).
+"""Standalone Georgia SPC Outlook map (Day 1/2/3 Convective + Fire Weather).
 
 Split out of ga_wx_old.py so the main GA surface map isn't overloaded. Reuses
 the exact FrostByte GA base map (terrain, counties, roads, interstate shields,
@@ -42,21 +42,33 @@ _SPC_LEGEND = [
 ]
 
 
-def generate_ga_spc_map():
+def _day_from_argv(argv):
+    """--day N | -d N | a bare trailing 1/2/3; defaults to Day 1."""
+    for i, a in enumerate(argv):
+        if a in ("--day", "-d") and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--day="):
+            return a.split("=", 1)[1]
+    bare = [a for a in argv if not a.startswith("-")]
+    return bare[0] if bare else 1
+
+
+def generate_ga_spc_map(day=1):
+    day = int(day) if str(day) in ('1','2','3') else 1
     print("\n" + "=" * 40)
-    print(" 🌩  GEORGIA SPC OUTLOOK MAP ")
+    print(f" 🌩  GEORGIA SPC OUTLOOK MAP -- DAY {day} ")
     print("=" * 40)
 
     now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
     print("• Building FrostByte GA base map...", flush=True)
     fig, ax, clip_patch = build_ga_base_map(
         "Georgia · SPC Outlook",
-        f"Day 1 Convective & Fire Weather · Generated: {now}",
+        f"Day {day} Convective & Fire Weather · Generated: {now}",
         right_badge="SPC")
 
     print("• Fetching + plotting SPC outlooks...", flush=True)
     try:
-        active = fetch_and_plot_spc_outlooks(ax, clip_patch)
+        active = fetch_and_plot_spc_outlooks(ax, clip_patch, day=day)
     except Exception as e:
         logging.warning(f"SPC fetch failed: {e}")
         active = set()
@@ -74,7 +86,7 @@ def generate_ga_spc_map():
                                       label='No active SPC outlooks'))
 
     leg = ax.legend(handles=handles, loc='upper right', bbox_to_anchor=(1.0, 1.0),
-                    title="SPC Risk Categories", fontsize=11, facecolor='white',
+                    title=f"SPC Risk Categories · Day {day}", fontsize=11, facecolor='white',
                     framealpha=0.92, edgecolor=HEADER_ACCENT, fancybox=True, ncol=1)
     leg.set_zorder(100)
     leg.get_title().set_fontweight('bold')
@@ -88,13 +100,13 @@ def generate_ga_spc_map():
     base.add_urban_area_legend(ax)
 
     print("• Saving...", flush=True)
-    save_frostbyte_figure(fig, "ga_spc_outlook")
+    save_frostbyte_figure(fig, f"ga_spc_outlook_day{day}")
     print("✅ SPC map complete.\n")
 
 
 if __name__ == "__main__":
     try:
-        generate_ga_spc_map()
+        generate_ga_spc_map(_day_from_argv(sys.argv[1:]))
     except KeyboardInterrupt:
         logging.info("SPC map cancelled by user.")
     except Exception as e:

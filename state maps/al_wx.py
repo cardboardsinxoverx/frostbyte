@@ -1958,7 +1958,15 @@ def get_nws_alerts(state, nws_zone_lookup):
         logging.error(f"Error fetching NWS alerts: {e}")
         return []
 
-def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
+# SPC day -> (wind/RH categorical layer, dry-thunderstorm layer) on the
+# fire_weather/SPC_firewx MapServer. NOTE Day 3 INVERTS the pair: its layers are
+# 7 = "Day 3 Dry Thunderstorm" and 8 = "Day 3 Winds and Low Humidity", where
+# Days 1-2 run categorical-then-dry (1/2 and 4/5). Verified against the service
+# layer list 2026-07-27.
+_SPC_FIRE_LAYERS = {1: (1, 2), 2: (4, 5), 3: (8, 7)}
+
+
+def fetch_and_plot_spc_outlooks(ax, clip_patch=None, day=1):
     """Fetch SPC Day-1 Convective and Fire Weather outlooks and paint them as
     translucent, color-SHADED risk areas (not hatching).
 
@@ -1968,7 +1976,7 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
     category and cut every higher category out of the lower ones -- producing
     exclusive bands -- then fill each band with its color at a fixed alpha plus a
     solid rim for definition."""
-    logging.info("Fetching SPC Outlooks (Convective & Fire)...")
+    logging.info(f"Fetching SPC Day-{day} Outlooks (Convective & Fire)...")
 
     active_labels = set()
 
@@ -1995,11 +2003,13 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
     _SPC_FIREWX = ("https://mapservices.weather.noaa.gov/vector/rest/services/"
                    "fire_weather/SPC_firewx/MapServer/{layer}/query"
                    "?where=1%3D1&outFields=*&outSR=4326&f=geojson")
+    day = int(day) if day in (1, 2, 3, '1', '2', '3') else 1
+    _fw_cat, _fw_dry = _SPC_FIRE_LAYERS[day]
     endpoints = [
-        ("https://www.spc.noaa.gov/products/outlook/day1otlk_cat.lyr.geojson",
+        (f"https://www.spc.noaa.gov/products/outlook/day{day}otlk_cat.lyr.geojson",
          "Convective", None),
-        (_SPC_FIREWX.format(layer=1), "Fire", {5: 'ELEV', 8: 'CRIT', 10: 'EXT'}),
-        (_SPC_FIREWX.format(layer=2), "Fire (dry t-storm)", {5: 'IDRT', 8: 'SDRT'}),
+        (_SPC_FIREWX.format(layer=_fw_cat), "Fire", {5: 'ELEV', 8: 'CRIT', 10: 'EXT'}),
+        (_SPC_FIREWX.format(layer=_fw_dry), "Fire (dry t-storm)", {5: 'IDRT', 8: 'SDRT'}),
     ]
 
     # Legend honesty: report back only categories whose bands actually enter

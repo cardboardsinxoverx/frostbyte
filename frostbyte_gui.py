@@ -581,7 +581,9 @@ PLAIN_ENGLISH = {
     # ---- State maps ----
     "State Weather Map": "A detailed current-conditions weather map for your state.",
     "State NDFD Forecast": "The official National Weather Service forecast (highs, lows, rain chances) for your state.",
-    "State Severe Outlook (SPC)": "The Day-1 severe-storm / fire-weather risk for your state.",
+    "State Severe Outlook (SPC Day 1)": "Today's severe-storm / fire-weather risk for your state.",
+    "State Severe Outlook (SPC Day 2)": "Tomorrow's severe-storm / fire-weather risk for your state.",
+    "State Severe Outlook (SPC Day 3)": "Day-3 severe-storm / fire-weather risk for your state.",
     "State Warnings & Alerts (WWA)": "Active convective hazards for your state — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch boxes.",
     "State Non-Convective W/W": "Active synoptic watches and warnings for your state — winter, heat and cold, wind, fire, marine, tropical.",
     "State Advisories": "Active advisories for your state — heat, fog, wind, air quality — on their own map.",
@@ -641,7 +643,9 @@ PRODUCT_SYNONYMS = {
     "Airport Forecast (TAF)": ["airport", "taf", "aviation", "forecast"],
     "State NDFD Forecast": ["forecast", "highs", "lows", "temperature", "rain chance", "tomorrow"],
     "State Weather Map": ["state", "local", "radar", "current conditions"],
-    "State Severe Outlook (SPC)": ["severe", "tornado", "thunderstorm", "storm risk"],
+    "State Severe Outlook (SPC Day 1)": ["severe", "tornado", "thunderstorm", "storm risk", "spc"],
+    "State Severe Outlook (SPC Day 2)": ["severe", "tornado", "thunderstorm", "storm risk", "spc"],
+    "State Severe Outlook (SPC Day 3)": ["severe", "tornado", "thunderstorm", "storm risk", "spc"],
     "State Warnings & Alerts (WWA)": ["warnings", "alerts", "watch", "tornado warning",
                                       "special weather statement", "sps", "convective"],
     "State Non-Convective W/W": ["winter storm warning", "heat warning", "freeze",
@@ -3422,9 +3426,11 @@ class WeatherLauncherApp(QMainWindow):
 
         # (3) Static table: (title, tab, anchor-attr, handler-attr). A handler
         # of None (or a missing attr) makes the entry reveal-only.
-        def _run_state_spc():
-            code = self.combo_states.currentText().split()[-1].strip("()").lower()
-            self.on_generate_state_spc(code)
+        def _mk_run_state_spc(day):
+            def _run():
+                code = self.combo_states.currentText().split()[-1].strip("()").lower()
+                self.on_generate_state_spc(code, day)
+            return _run
 
         def _run_state_wwanc():
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
@@ -3450,7 +3456,9 @@ class WeatherLauncherApp(QMainWindow):
             ("State NDFD Forecast", "State Maps", "combo_ndfd", "on_generate_ndfd_map"),
             ("City 7-Day Forecast Poster", "State Maps", "combo_city7day", "on_generate_city7day"),
             ("Daily Climate Report (Gauges)", "State Maps", "combo_climrep_state", "on_generate_climate_report"),
-            ("State Severe Outlook (SPC)", "State Maps", "combo_states", _run_state_spc),
+            ("State Severe Outlook (SPC Day 1)", "State Maps", "combo_states", _mk_run_state_spc(1)),
+            ("State Severe Outlook (SPC Day 2)", "State Maps", "combo_states", _mk_run_state_spc(2)),
+            ("State Severe Outlook (SPC Day 3)", "State Maps", "combo_states", _mk_run_state_spc(3)),
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
             ("State Non-Convective W/W", "State Maps", "combo_states", _run_state_wwanc),
             ("State Advisories", "State Maps", "combo_states", _run_state_wwaadv),
@@ -4297,9 +4305,15 @@ class WeatherLauncherApp(QMainWindow):
         c2.addWidget(_section_header(
             "State Specialty", "Severe-storm outlook and active watches / "
             "warnings for a state."))
-        spc_b = _menu_btn("SPC Outlook  ▾", self._SPECIALTY_STATE_ITEMS,
-                          self.on_generate_state_spc)
-        spc_b.setToolTip("Day-1 SPC convective/fire outlook — pick a state (GA, FL, AL, MS, LA)")
+        # One button per outlook day, the same shape as Excessive Rain below.
+        spc_btns = []
+        for _d in (1, 2, 3):
+            _b = _menu_btn(f"SPC Outlook D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
+                           lambda code, d=_d: self.on_generate_state_spc(code, d))
+            _b.setToolTip(f"Day-{_d} SPC convective + fire-weather outlook, framed on "
+                          f"the state — pick a state (GA, FL, AL, MS, LA, PA)")
+            spc_btns.append(_b)
+        spc_b = spc_btns[0]
         wwa_b = _menu_btn("Convective  ▾", self._SPECIALTY_STATE_ITEMS,
                           self.on_generate_state_wwa)
         wwa_b.setToolTip("Thunderstorm hazards — tornado / severe watches and "
@@ -4319,7 +4333,8 @@ class WeatherLauncherApp(QMainWindow):
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
                         "pick a state (GA, FL, AL, MS, LA, PA)")
-        c2.addWidget(spc_b)
+        for _b in spc_btns:
+            c2.addWidget(_b)
         c2.addWidget(wwa_b)
         c2.addWidget(ncv_b)
         c2.addWidget(adv_b)
@@ -4413,10 +4428,14 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._error("Selected NDFD state not configured.")
 
-    def on_generate_state_spc(self, code):
+    def on_generate_state_spc(self, code, day=1):
+        """State SPC outlook. Convective is issued for Days 1-3; the fire-weather
+        layers exist for all three too (the service inverts the pair on Day 3 --
+        see _SPC_FIRE_LAYERS in the state base modules)."""
         code = code.lower()
         if code in self._SPECIALTY_STATES:
-            self.run_simple_script(f"{code}_spc", "DYNAMIC_CONUS")
+            self.run_simple_script(f"{code}_spc", "DYNAMIC_CONUS",
+                                   extra_args=["--day", str(day)])
         else:
             self._error(f"No SPC outlook map is configured for {code.upper()} yet.")
 
@@ -8745,7 +8764,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         code = dlg.picked_key.split()[-1].strip("()").lower()
         menu = QMenu(self)
-        a_spc = menu.addAction(f"SPC Outlook — {code.upper()}")
+        a_spc = {d: menu.addAction(f"SPC Outlook D{d} — {code.upper()}") for d in (1, 2, 3)}
         a_wwa = menu.addAction(f"Convective — {code.upper()}")
         a_ncv = menu.addAction(f"Non-Convective — {code.upper()}")
         a_adv = menu.addAction(f"Advisories — {code.upper()}")
@@ -8757,9 +8776,11 @@ class WeatherLauncherApp(QMainWindow):
             if chosen is _act:
                 self.on_generate_state_ero(code, _d)
                 return
-        if chosen is a_spc:
-            self.on_generate_state_spc(code)
-        elif chosen is a_wwa:
+        for _d, _act in a_spc.items():
+            if chosen is _act:
+                self.on_generate_state_spc(code, _d)
+                return
+        if chosen is a_wwa:
             self.on_generate_state_wwa(code)
         elif chosen is a_ncv:
             self.on_generate_state_wwanc(code)
