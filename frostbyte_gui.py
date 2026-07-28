@@ -1816,6 +1816,52 @@ class GuideDialog(QDialog):
             pass
 
 
+def install_qt_excepthook():
+    """Stop an unhandled Python exception from killing the whole app.
+
+    PyQt6 changed this from PyQt5 and it is brutal: when an exception escapes a
+    slot invoked from C++, PyQt6 calls qFatal() and the process takes SIGABRT.
+    No traceback dialog, no chance to save — the window vanishes mid-render.
+    That is how a forecast-discussion run took the GUI down with it.
+
+    Installing a sys.excepthook changes the outcome entirely. Measured on this
+    build: a plain exception raised inside a slot aborts with signal 6 when no
+    hook is set, and returns cleanly when one is. So the hook is not decoration,
+    it is the difference between "a feature failed" and "the app died".
+
+    The traceback still goes to the terminal, unchanged, so nothing is hidden.
+
+    NOTE it cannot catch everything: SystemExit bypasses sys.excepthook by
+    design, which is why library code must raise real exceptions rather than
+    SystemExit, and why AiWorker catches BaseException.
+    """
+    import traceback as _tb
+
+    def _hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        _tb.print_exception(exc_type, exc, tb)
+        try:
+            from PyQt6.QtWidgets import QApplication as _QA, QMessageBox as _QMB
+            if _QA.instance() is None:
+                return
+            where = ""
+            for frame in reversed(_tb.extract_tb(tb)):
+                if "frostbyte" in frame.filename or frame.filename.endswith(".py"):
+                    where = f"\n\n{os.path.basename(frame.filename)}:{frame.lineno}"
+                    break
+            _QMB.critical(
+                None, "Something went wrong",
+                f"{exc_type.__name__}: {exc}{where}\n\n"
+                "The app is still running — the full details are in the "
+                "terminal. Whatever you were doing did not finish.")
+        except Exception:                            # noqa: BLE001
+            pass                                     # never fail inside the hook
+
+    sys.excepthook = _hook
+
+
 class AiWorker(QThread):
     """Runs one blocking fb_ai call off the GUI thread.
 
@@ -1833,7 +1879,12 @@ class AiWorker(QThread):
     def run(self):
         try:
             result = self._fn()
-        except Exception as e:                       # noqa: BLE001
+        except BaseException as e:                   # noqa: BLE001
+            # BaseException, not Exception, on purpose. city_discussion's
+            # gather_standalone raises SystemExit for a bad city or an empty
+            # NWS response — perfectly reasonable in a CLI, fatal here: it is
+            # not an Exception, so it escapes the worker, and an exception
+            # escaping a slot takes the whole GUI down (see install_qt_excepthook).
             print(f"[ai] worker failed: {type(e).__name__}: {e}", flush=True)
             result = None
         self.done.emit(result)
@@ -11092,6 +11143,7 @@ if __name__ == "__main__":
                 "FrostByte.WeatherLauncher")
         except Exception:
             pass
+    install_qt_excepthook()
     app = QApplication(sys.argv)
     app.setWindowIcon(_app_icon())
     win = WeatherLauncherApp()

@@ -986,13 +986,16 @@ def gather_standalone(city_key):
     standalone runs share the poster's data path (a fresh fetch, though — see
     the module docstring)."""
     eng = _engine()
+    # ValueError, not SystemExit: this is a library function as well as a CLI
+    # one, and SystemExit is a BaseException — it slips past every `except
+    # Exception` between here and the GUI's worker thread.
     if city_key not in eng.CITIES:
-        raise SystemExit(f"Unknown city '{city_key}' — choices: "
+        raise ValueError(f"Unknown city '{city_key}' — choices: "
                          f"{', '.join(eng.CITIES)}")
     eng._apply_city(city_key)
     _curr, days = eng.get_weather_data()
     if not days:
-        raise SystemExit(f"No NWS forecast returned for {city_key}.")
+        raise ValueError(f"No NWS forecast returned for {city_key}.")
     return build_payload(eng.CITIES[city_key], days,
                          hourly=eng.get_hourly_forecast(),
                          alerts=eng.get_active_alerts(),
