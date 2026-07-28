@@ -1343,6 +1343,11 @@ _RADAR_LABELS = {
     "north_ga_al": "North GA + North AL",
     "alaska": "Alaska", "hawaii": "Hawaii", "pr": "Puerto Rico / USVI",
     "guam": "Guam / Marianas",
+    "ak_southcentral": "AK Southcentral (Anchorage)",
+    "ak_interior":     "AK Interior (Fairbanks)",
+    "ak_southeast":    "AK Southeast (Juneau/Sitka)",
+    "ak_southwest":    "AK Southwest (Bethel)",
+    "ak_west":         "AK West (Nome)",
 }
 
 
@@ -1426,11 +1431,30 @@ class RadarMapDialog(_BaseMapDialog):
         ppd = 1500.0 / (extent[1] - extent[0])
         self._main = MapPanel(self.scene, self, extent, conus_boxes, ppd)
 
-        x, y = 0.0, self._main.height + 26.0
+        # Nest sub-sectors inside their parent panel rather than giving each one
+        # its own inset: the five Alaska ak_* boxes all sit inside the alaska
+        # mosaic, and as separate panels they'd swamp the OCONUS row. Detected
+        # geometrically (strictly-inside + smaller), so any future hi_*/pr_*
+        # split nests itself without touching this code.
+        def _inside(a, b):
+            return (a[0] >= b[0] and a[1] <= b[1] and a[2] >= b[2] and a[3] <= b[3]
+                    and (a[1] - a[0]) < (b[1] - b[0]))
+
+        parents, children = [], {}
         for key, label, box in insets:
+            host = next((k for k, _l, b in insets if k != key and _inside(box, b)), None)
+            if host:
+                children.setdefault(host, []).append((key, label, box))
+            else:
+                parents.append((key, label, box))
+
+        x, y = 0.0, self._main.height + 26.0
+        for key, label, box in parents:
             ippd = 240.0 / max(box[1] - box[0], 3.0)
-            panel = MapPanel(self.scene, self, box,
-                             {key: (label, box)}, ippd, origin=(x, y),
+            boxes = {key: (label, box)}
+            for ckey, clabel, cbox in children.get(key, []):
+                boxes[ckey] = (clabel, cbox)
+            panel = MapPanel(self.scene, self, box, boxes, ippd, origin=(x, y),
                              title=label)
             x += panel.width + 18.0
         self.view.fit_all()

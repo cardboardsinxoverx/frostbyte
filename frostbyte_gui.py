@@ -5911,6 +5911,14 @@ class WeatherLauncherApp(QMainWindow):
             ("north_ga_al", "North GA + North AL"))),
         ("N. America", (
             ("alaska",  "Alaska"),
+            # Alaska sub-sectors: the full-state box spans 43 deg, so a real
+            # echo cluster is a few pixels on it. These frame the areas the
+            # state's WSR-88Ds actually cover.
+            ("ak_southcentral", "Alaska - Southcentral (Anchorage)"),
+            ("ak_interior",     "Alaska - Interior (Fairbanks)"),
+            ("ak_southeast",    "Alaska - Southeast (Juneau/Sitka)"),
+            ("ak_southwest",    "Alaska - Southwest (Bethel/King Salmon)"),
+            ("ak_west",         "Alaska - West (Nome)"),
             ("hawaii",  "Hawaii"),
             ("pr",      "Puerto Rico + USVI"),
             ("canada",  "Canada"),
