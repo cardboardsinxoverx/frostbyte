@@ -7202,7 +7202,10 @@ def blend_upper_air_models(level, extent):
     grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
 
     native = fetch_upper_air_model is _NATIVE_UA_FETCH
-    base_tag = 'RAP' if native else 'GFS'
+    # Adapters that patch fetch_upper_air_model can name the actual source
+    # (forecast_maps sets this to the active model's label); the OCONUS GFS
+    # adapters keep the historical 'GFS' default.
+    base_tag = 'RAP' if native else (globals().get('_UA_BASE_TAG') or 'GFS')
     logging.info(f"Fetching and processing {base_tag} upper-air data...")
     base_i = _interp_upper_to_grid(fetch_upper_air_model(level), grid_x, grid_y)
     if base_i is None:
@@ -9945,11 +9948,15 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
     """Isobaric profiles + surface pressure for the parcel/shear engines, on
     a strided grid (13-km RAP / 0.25° GFS is overkill for these displays;
     stride=2 halves each dimension). want_thermo pulls T/RH (parcel engine),
-    want_winds pulls u/v (shear engine) — kept separate because HRRR's
-    NOAAPort feed has no isobaric RH, so the shear-only fetch must be able
-    to skip thermo. Level sets can differ per variable (feeds vary), so
-    they're intersected. Returns dict(p, T, RH, Z, U, V, psfc, lon, lat);
-    unrequested stacks come back None."""
+    want_winds pulls u/v (shear engine) — kept separate so the shear-only
+    fetch never pays for thermo. Requested variables are intersected with
+    what the dataset actually carries (NCSS 400s the whole request on one
+    absent name); feeds that post dewpoint instead of RH (HRRR NOAAPort)
+    get RH reconstructed exactly from T + Td. Level sets can differ per
+    variable (feeds vary), so they're intersected. Returns dict(p, T, RH,
+    Z, U, V, psfc, lon, lat); unrequested stacks come back None. NOTE:
+    callers doing parcel/EL math must check _profile_reaches — a stack that
+    tops at 500 hPa (HRRR) fetches fine but can't support CAPE integrals."""
     logging.info("Fetching isobaric profile stack ("
                  + ("T/RH/" if want_thermo else "") + ("u/v/" if want_winds else "")
                  + "Z + psfc)"
@@ -9969,6 +9976,11 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
                      east=extent[1] + 1, west=extent[0] - 1)
         q.accept('netcdf4')
         q.add_lonlat(True)
+        # Intersect the wish list with what the dataset ACTUALLY carries —
+        # NCSS 400s the ENTIRE request if any one variable is absent (the
+        # HRRR isobaric-RH case). Feeds that post dewpoint instead of RH
+        # (HRRR NOAAPort) get RH reconstructed exactly from T + Td below.
+        avail = set(getattr(ncss, 'variables', []) or [])
         want = {'Z': 'Geopotential_height_isobaric'}
         if want_thermo:
             want['T'] = 'Temperature_isobaric'
@@ -9976,6 +9988,27 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
         if want_winds:
             want['U'] = 'u-component_of_wind_isobaric'
             want['V'] = 'v-component_of_wind_isobaric'
+        rh_from_td = False
+        if avail:
+            if want_thermo and 'Relative_humidity_isobaric' not in avail:
+                if 'Dewpoint_temperature_isobaric' in avail:
+                    want['RH'] = 'Dewpoint_temperature_isobaric'
+                    rh_from_td = True
+                    logging.info("    No isobaric RH on this feed; fetching "
+                                 "dewpoint and reconstructing RH from T + Td.")
+                else:
+                    logging.error("This feed carries neither isobaric RH nor "
+                                  "dewpoint — the thermo profile can't be "
+                                  "built here (use gfs/nam).")
+                    return None
+            missing = [v for v in want.values() if v not in avail]
+            if missing or 'Pressure_surface' not in avail:
+                logging.error("Profile stack unavailable on this feed "
+                              f"(missing: "
+                              + ", ".join(missing
+                                          + ([] if 'Pressure_surface' in avail
+                                             else ['Pressure_surface'])) + ").")
+                return None
         q.variables('Pressure_surface', *want.values())
         if stride and stride > 1:
             q.add_query_parameter(horizStride=int(stride))
@@ -10014,6 +10047,13 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
             return a[idx]
 
         stacks = {k: stack(k) for k in want}
+        if rh_from_td:
+            # Exact RH from T + Td (Bolton 1980) — same reconstruction the
+            # upper-air forecast path uses for this feed.
+            t_k, td_k = stacks['T'], stacks['RH']
+            es = 6.112 * np.exp(17.67 * (t_k - 273.15) / (t_k - 29.65))
+            e = 6.112 * np.exp(17.67 * (td_k - 273.15) / (td_k - 29.65))
+            stacks['RH'] = np.clip(100.0 * e / np.maximum(es, 1e-6), 0.0, 105.0)
         psfc = np.ma.filled(data.variables['Pressure_surface'][:], np.nan).squeeze()
         lat = np.ma.filled(data.variables['lat' if 'lat' in data.variables
                                           else 'latitude'][:], np.nan).squeeze()
@@ -10032,6 +10072,21 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
     except Exception as e:
         logging.error(f"Profile stack fetch failed: {e}")
         return None
+
+
+def _profile_reaches(prof, need_pa, what):
+    """Parcel/shear math silently truncates when the profile stack stops
+    short (a CAPE integral ending at 500 hPa misses most of the positive
+    area; an 'effective' EL search never finds the EL). Refuse loudly
+    instead of rendering a plausible-looking wrong chart."""
+    top = float(np.nanmin(np.asarray(prof['p'], dtype='float64')))
+    if top > need_pa:
+        logging.error(f"{what}: this feed's profile stack tops out at "
+                      f"{int(top / 100)} hPa — this product needs data to "
+                      f"{int(need_pa / 100)} hPa. Use a model with full "
+                      f"isobaric profiles (gfs/nam).")
+        return False
+    return True
 
 
 # --- CAPE chart styling / renderer ----------------------------------
@@ -10286,6 +10341,8 @@ def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
     # computed products
     prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt)
     if not prof:
+        return None
+    if not _profile_reaches(prof, 30000.0, kind):
         return None
     out = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
                                 prof['Z'], prof['psfc'])
@@ -10579,6 +10636,8 @@ def generate_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
                                want_thermo=(kind == 'eshear'), want_winds=True)
     if not prof:
         return None
+    if kind == 'eshear' and not _profile_reaches(prof, 30000.0, 'eshear'):
+        return None
     if kind == 'eshear':
         du, dv, _eff = compute_effective_shear(prof['p'], prof['T'], prof['RH'],
                                                prof['Z'], prof['psfc'],
@@ -10717,6 +10776,8 @@ def generate_muli_map(catalog=RAP_CATALOG, valid_dt=None, title=None,
                                stride=stride, want_thermo=True, want_winds=True)
     if not prof:
         return None
+    if not _profile_reaches(prof, 50000.0, 'muli'):
+        return None
     li = compute_mu_li(prof['p'], prof['T'], prof['RH'], prof['psfc'])
     p = prof['p']
     k850 = int(np.argmin(np.abs(p - 85000.0)))
@@ -10755,6 +10816,8 @@ def generate_composite_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
                                stride=stride, want_thermo=True, want_winds=True)
     if not prof:
         return None
+    if not _profile_reaches(prof, 30000.0, kind):
+        return None
     out = compute_composites(prof['p'], prof['T'], prof['RH'], prof['Z'],
                              prof['psfc'], prof['U'], prof['V'],
                              lat=prof['lat'])
@@ -10779,6 +10842,8 @@ def generate_cape_shear_map(kind, catalog=RAP_CATALOG, valid_dt=None,
     prof = fetch_profile_stack(EXTENT, catalog=catalog, valid_dt=valid_dt,
                                stride=stride, want_thermo=True, want_winds=True)
     if not prof:
+        return None
+    if not _profile_reaches(prof, 30000.0, kind):
         return None
     s = _eff_layer_scan(prof['p'], prof['T'], prof['RH'], prof['Z'],
                         prof['psfc'], scan=(kind != 'sbshear'))

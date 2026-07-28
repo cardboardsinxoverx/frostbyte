@@ -70,10 +70,12 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # Global-coverage models only (polar data). fm's other keys are CONUS grids.
 GLOBAL_MODELS = ('gfs', 'ecmwf')
 
-# CONUS-radar / convective-only products (hrrr/nam3k-gated) — no Antarctic data.
-# Skipped by `all`; still reachable individually so the CLI never lies about
-# what exists, they just fall through fm's own model gating.
-POLAR_DEAD = {'refc', 'simsat', 'simwv', 'smoke', 'smokecol', 'cprecip', 'haboob'}
+# CAM-imagery / HRRR-tracer products (hrrr/nam3k-gated in fm) — no Antarctic
+# data. Skipped by `all`; still reachable individually so the CLI never lies
+# about what exists, they just fall through fm's own model gating. cprecip
+# and haboob are NOT here: both run on the default gfs (ACPCP / gust+dryness
+# gates are global fields), so `all` renders them over the Antarctic box.
+POLAR_DEAD = {'refc', 'simsat', 'simwv', 'smoke', 'smokecol'}
 
 OUTPUT_BASE = os.path.join(os.getcwd(), 'output', 'antarctica')
 
@@ -169,6 +171,21 @@ def main():
         logging.error(f"Could not resolve a {fm._md()['label']} cycle: {e}")
         sys.exit(1)
 
+    # Same one-shot preflights as fm.main(): snap hours onto what the feed
+    # posts (off-cadence GFS/ECMWF hours would render mislabeled neighbors)
+    # and explain the p6/p12/p24 window floor ONCE instead of skipping every
+    # frame with an INFO note and exiting 0 with no output.
+    hours = fm._preflight_hours(hours, args.command)
+    if not hours:
+        logging.error(f"No requested forecast hour is reachable for "
+                      f"{fm._md()['label']} on this cycle; nothing to render.")
+        sys.exit(1)
+    if args.command in fm._WINDOW_FLOOR:
+        need, menu = fm._WINDOW_FLOOR[args.command]
+        if max(hours) < need or need > fm._cycle_max_fhr():
+            fm._explain_window_floor(need, menu)
+            sys.exit(1)
+
     # Multi-hour THREDDS politeness: declare the whole valid-time window so the
     # fetchers pull each level's range in one request (same trick as fm.main).
     if (len(hours) > 1 and fm.RUN_DT is not None
@@ -178,8 +195,9 @@ def main():
 
     def _dispatch(cmd):
         if cmd == 'all':
+            skip = POLAR_DEAD | fm._unsupported_products()
             for name, fn in fm.COMMANDS.items():
-                if name in POLAR_DEAD:
+                if name in skip:
                     continue
                 try:
                     fn()
@@ -199,10 +217,10 @@ def main():
     if animate:
         if args.command == 'all':
             logging.error("--animate needs a single product, not 'all'.")
-            return
+            sys.exit(2)
         if len(hours) < 2:
             logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
-            return
+            sys.exit(2)
         frames_dir = os.path.join(
             wm.OUTPUT_DIR, f"anim_antfcst_{model}_{args.command}_"
             f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
@@ -216,6 +234,8 @@ def main():
         os.makedirs(stage_dir, exist_ok=True)
         wm.OUTPUT_DIR = stage_dir
 
+    import time as _time
+    t_start = _time.time()
     for i, h in enumerate(hours):
         fm.FHR = h
         fm.VALID_DT = (fm.RUN_DT + timedelta(hours=h)) if fm.RUN_DT else None
@@ -259,6 +279,22 @@ def main():
             ant._finish_animation(frames_dir, frames, fps)   # reuse the AU/ANT encoder
         else:
             logging.error("Animation produced fewer than 2 frames; nothing to play.")
+            sys.exit(1)
+    else:
+        # Honest exit status (same rule as fm.main): no chart on disk = the
+        # run failed, and the GUI's 'Success.' banner keys off the exit code.
+        try:
+            produced = any(
+                fn.lower().endswith('.png')
+                and os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                >= t_start - 1.0
+                for fn in os.listdir(wm.OUTPUT_DIR))
+        except OSError:
+            produced = False
+        if not produced:
+            logging.error("No charts were produced — every requested "
+                          "product/frame failed (see the errors above).")
+            sys.exit(1)
 
 
 if __name__ == "__main__":
