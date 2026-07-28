@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          pyqtSignal, pyqtSlot, QUrl)
+                          QThread, pyqtSignal, pyqtSlot, QUrl)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -67,7 +67,23 @@ from PyQt6.QtWidgets import (
     QComboBox, QCheckBox, QProgressBar, QPlainTextEdit, QTabWidget, QSlider,
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
+    QTextBrowser,
 )
+
+# Optional Claude-powered features (Explain-this-map, natural-language search).
+# Guarded: fb_ai itself no-ops without a key, but a missing module must never
+# take the GUI down.
+try:
+    import fb_ai
+except Exception:
+    fb_ai = None
+# The engine layer under fb_ai — imported directly too, because the Settings
+# page manages the local model (install state, download, engine preference)
+# rather than any one AI feature.
+try:
+    import fb_llm
+except Exception:
+    fb_llm = None
 
 # QtWebEngine (in-app HTML/JS panes: Weather School, interactive products).
 # Guarded: without it every HTML product falls back to the system browser, so
@@ -148,6 +164,45 @@ except Exception:
 
 # Fuzzy scoring for the Ctrl+K product search — stdlib only (no new deps).
 import difflib
+
+# Words that show up when someone DESCRIBES what they want but never in a
+# product name — the signal that a Ctrl+K query is a question for Claude rather
+# than a label to word-match. Deliberately excludes weather nouns: "storms" and
+# "rain" appear in both kinds of query and would misfire.
+_NL_INTENT_WORDS = frozenset("""
+    will would should can could is are am do does did has have was were
+    what whats what's why how when where which who whos who's
+    my me mine we our us you your i im i'm
+    going gonna get got need want expect expecting likely chance chances
+    tomorrow today tonight yesterday now later week weekend
+    near around here there outside safe dangerous worth
+    tell show explain find looking look about
+""".split())
+
+
+def _looks_like_a_question(q, scored):
+    """True when a Ctrl+K query reads as a description rather than a product
+    name. Signals, cheapest first: nothing matched at all; it ends in a question
+    mark; it is a long phrase (6+ words — nothing in the catalog is named that);
+    it carries words that only appear in questions ("will it", "what's the",
+    "near me"); or it is a multi-word query whose best match is weak.
+
+    The 75.0 floor is measured, not guessed: real product-name queries score
+    87-280 against this catalog ("hurricane cone atlantic" is the weakest at
+    87.3) while off-catalog phrasings top out near 63 ("zzzqqq no matches at
+    all"). It only applies at 3+ words, because plenty of legitimate one-word
+    searches score below it ("flooding" is 44.6)."""
+    if not scored:
+        return True
+    ql = q.lower().rstrip()
+    if ql.endswith("?"):
+        return True
+    words = [w.strip(".,!?;:'\"") for w in ql.split()]
+    if len(words) >= 6:
+        return True
+    if len(words) >= 4 and any(w in _NL_INTENT_WORDS for w in words):
+        return True
+    return len(words) >= 3 and scored[0][0] < 75.0
 
 from PIL import Image
 
@@ -853,6 +908,9 @@ SCRIPT_FILES = {
     "la_md": "state maps/la_md.py",
     "ms_md": "state maps/ms_md.py",
     "pa_md": "state maps/pa_md.py",
+    "tn_md": "state maps/tn_md.py",
+    "sc_md": "state maps/sc_md.py",
+    "nc_md": "state maps/nc_md.py",
     # State WPC Excessive Rainfall Outlook. One script per state; the day
     # (1/2/3) rides in as --day, the way the WWA split uses --non-convective.
     "ga_wpc": "state maps/ga_wpc.py",
@@ -861,6 +919,9 @@ SCRIPT_FILES = {
     "la_wpc": "state maps/la_wpc.py",
     "ms_wpc": "state maps/ms_wpc.py",
     "pa_wpc": "state maps/pa_wpc.py",
+    "tn_wpc": "state maps/tn_wpc.py",
+    "sc_wpc": "state maps/sc_wpc.py",
+    "nc_wpc": "state maps/nc_wpc.py",
     "al_wx": "state maps/al_wx.py",
     "fl_wx": "state maps/fl_wx.py",
     "fl_spc": "state maps/fl_spc.py",
@@ -881,6 +942,18 @@ SCRIPT_FILES = {
     "pa_spc": "state maps/pa_spc.py",
     "pa_wwa": "state maps/pa_wwa.py",
     "pa_ndfd_fcst": "state maps/pa_wx_fcst.py",
+    "tn_wx": "state maps/tn_wx.py",
+    "tn_spc": "state maps/tn_spc.py",
+    "tn_wwa": "state maps/tn_wwa.py",
+    "tn_ndfd_fcst": "state maps/tn_wx_fcst.py",
+    "sc_wx": "state maps/sc_wx.py",
+    "sc_spc": "state maps/sc_spc.py",
+    "sc_wwa": "state maps/sc_wwa.py",
+    "sc_ndfd_fcst": "state maps/sc_wx_fcst.py",
+    "nc_wx": "state maps/nc_wx.py",
+    "nc_spc": "state maps/nc_spc.py",
+    "nc_wwa": "state maps/nc_wwa.py",
+    "nc_ndfd_fcst": "state maps/nc_wx_fcst.py",
     # City 7-day broadcast posters (shared engine lives in 7dayrome.py;
     # 7dayjax.py is a thin --city jax launcher of the same renderer).
     "city7day_rome": "state maps/7dayrome.py",
@@ -901,9 +974,6 @@ SCRIPT_FILES = {
     # "mn_wx": "state maps/mn_wx.py",
     # "sc_wx": "state maps/sc_wx.py",
     # "ca_wx": "state maps/ca_wx.py",
-    "tn_md": "state maps/tn_md.py",
-    "sc_md": "state maps/sc_md.py",
-    "nc_md": "state maps/nc_md.py",
     # "tn_wx": "state maps/tn_wx.py",
     # "va_wx": "state maps/va_wx.py",
     # "wv_wx": "state maps/wv_wx.py",
@@ -912,9 +982,6 @@ SCRIPT_FILES = {
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
     "eu_maps": "eu_weather_maps.py",
-    "tn_wpc": "state maps/tn_wpc.py",
-    "sc_wpc": "state maps/sc_wpc.py",
-    "nc_wpc": "state maps/nc_wpc.py",
     "au_maps": "au_weather_maps.py",
     "wpac_maps": "weather_maps_wpac.py",
     "epac_maps": "epac_weather_maps.py",
@@ -935,18 +1002,6 @@ SCRIPT_FILES = {
     "trop_wpac": "tropical_wpac.py",
     "preflight_wpac": "preflight_wpac.py",
     "meso_wpac": "meso_wpac.py",
-    "tn_wx": "state maps/tn_wx.py",
-    "tn_spc": "state maps/tn_spc.py",
-    "tn_wwa": "state maps/tn_wwa.py",
-    "tn_ndfd_fcst": "state maps/tn_wx_fcst.py",
-    "sc_wx": "state maps/sc_wx.py",
-    "sc_spc": "state maps/sc_spc.py",
-    "sc_wwa": "state maps/sc_wwa.py",
-    "sc_ndfd_fcst": "state maps/sc_wx_fcst.py",
-    "nc_wx": "state maps/nc_wx.py",
-    "nc_spc": "state maps/nc_spc.py",
-    "nc_wwa": "state maps/nc_wwa.py",
-    "nc_ndfd_fcst": "state maps/nc_wx_fcst.py",
     "trop_outlook": "tropical_outlook_atl.py",
     "trop_outlook_epac": "tropical_outlook_epac.py",
     "trop_outlook_wpac": "tropical_outlook_wpac.py",
@@ -977,6 +1032,10 @@ SCRIPT_FILES = {
     "auto_briefing": "auto_briefing.py",
     "locator": "locator_map.py",
     "tc_diag": "tc_diagnostics.py",
+    "tc_discussion": "tc_discussion.py",
+    # Render-only path for an approved city discussion (--from-json); the
+    # unreviewed path runs inside the poster script instead.
+    "city_discussion": "city_discussion.py",
     "tc_recon": "tc_recon.py",
 }
 
@@ -1725,6 +1784,246 @@ class GuideDialog(QDialog):
             pass
 
 
+class AiWorker(QThread):
+    """Runs one blocking fb_ai call off the GUI thread.
+
+    fb_ai never raises (it returns None on every failure path), but a QThread
+    that lets an exception escape run() prints to stderr and drops the signal,
+    so catch anyway and deliver None. Callers keep a reference until `done`
+    fires — a garbage-collected QThread takes the running call with it."""
+
+    done = pyqtSignal(object)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self):
+        try:
+            result = self._fn()
+        except Exception as e:                       # noqa: BLE001
+            print(f"[ai] worker failed: {type(e).__name__}: {e}", flush=True)
+            result = None
+        self.done.emit(result)
+
+
+class ExplainDialog(QDialog):
+    """Claude's read of the product PNG on screen.
+
+    Non-modal on purpose: the whole point is to look at the map and the
+    explanation side by side, so this must not block the Preview tab. One
+    instance is cached and re-filled per explain, and it starts in a 'thinking'
+    state so the round trip is visible rather than looking hung."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Explain this map")
+        self.setModal(False)
+        self.resize(560, 720)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        self._title = QLabel("")
+        self._title.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._title.setWordWrap(True)
+        lay.addWidget(self._title)
+
+        self._body = QTextBrowser()
+        self._body.setOpenExternalLinks(True)
+        self._body.setStyleSheet(
+            f"background:{C('inset')}; color:{C('text')}; "
+            f"border:1px solid {C('border')}; border-radius:6px; padding:8px;")
+        lay.addWidget(self._body, 1)
+
+        self._footer = QLabel("")
+        self._footer.setObjectName("Faint")
+        self._footer.setWordWrap(True)
+        lay.addWidget(self._footer)
+
+    def show_pending(self, product_title):
+        self._title.setText(product_title or "Product")
+        self._body.setHtml(
+            f"<p style='color:{C('text_muted')}'>Reading the map…</p>")
+        self._footer.setText("Claude is looking at the image now — a few seconds.")
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def show_result(self, product_title, data):
+        self._title.setText(product_title or "Product")
+        cy, mut = C("cyan"), C("text_muted")
+        parts = [f"<p style='font-size:13px;'><b>{_esc(data.get('headline',''))}</b></p>"]
+        reading = data.get("reading") or []
+        if reading:
+            parts.append(f"<p style='color:{cy}; font-weight:bold; "
+                         f"margin-bottom:2px;'>WHAT'S ON THE MAP</p><ul>")
+            parts += [f"<li style='margin-bottom:5px;'>{_esc(r)}</li>" for r in reading]
+            parts.append("</ul>")
+        if data.get("so_what"):
+            parts.append(f"<p style='color:{cy}; font-weight:bold; "
+                         f"margin-bottom:2px;'>WHAT IT MEANS</p>"
+                         f"<p>{_esc(data['so_what'])}</p>")
+        if data.get("caveats"):
+            parts.append(f"<p style='color:{cy}; font-weight:bold; "
+                         f"margin-bottom:2px;'>WORTH KNOWING</p>"
+                         f"<p style='color:{mut};'>{_esc(data['caveats'])}</p>")
+        self._body.setHtml("".join(parts))
+        self._footer.setText(
+            f"{data.get('engine', 'Claude')} — read from the image only. "
+            "An AI reading of a chart, not an official forecast; verify anything "
+            "operational against NWS/SPC/NHC products.")
+        self.show()
+        self.raise_()
+
+    def show_error(self, product_title, msg):
+        self._title.setText(product_title or "Product")
+        self._body.setHtml(f"<p style='color:{C('danger')};'>{_esc(msg)}</p>")
+        self._footer.setText("")
+        self.show()
+
+
+def _esc(s):
+    """Minimal HTML escape for model-authored text going into a QTextBrowser."""
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def discussion_to_text(disc, sections):
+    """A written discussion as plain reviewable text.
+
+    `sections` is the module's [(key, label)] list. The X post pack, when the
+    product has one, is appended with per-post character counts — the number you
+    need to see before you paste it anywhere."""
+    out = []
+    for key, label in sections:
+        body = (disc.get(key) or "").strip()
+        if body:
+            out += [label.upper(), body, ""]
+    if disc.get("x_lead"):
+        out += ["-" * 68, "X POST PACK", ""]
+        lead = (disc.get("x_lead") or "").strip()
+        out += [f"[post 1 — {len(lead)} chars]", lead, ""]
+        for i, p in enumerate((disc.get("x_thread") or []), start=2):
+            p = (p or "").strip()
+            out += [f"[post {i} — {len(p)} chars]", p, ""]
+        alt = (disc.get("alt_text") or "").strip()
+        if alt:
+            out += [f"[image alt text — {len(alt)} chars]", alt, ""]
+    return "\n".join(out).strip()
+
+
+class DiscussionReviewDialog(QDialog):
+    """Read the draft, ask for changes, approve — then the image gets made.
+
+    The draft is shown as text because that is what you are actually judging;
+    the card is just this text in a frame. Notes go back to the model, which
+    either applies the change or pushes back when the data will not carry it —
+    so the reply panel is not decoration, it is where you find out that the
+    thing you asked for was not supportable.
+
+    The dialog owns no AI logic: `on_revise(note, done_cb)` is supplied by the
+    window, which runs it off-thread."""
+
+    def __init__(self, parent, title, text, engine="", on_revise=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Review — {title}")
+        self.setModal(True)
+        self.resize(900, 800)
+        self._on_revise = on_revise
+        self.approved = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        head = QLabel(f"{title}")
+        head.setStyleSheet("font-size:15px; font-weight:bold;")
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        sub = QLabel("Read it, ask for any changes, then approve to render the "
+                     "image product. Nothing is written to disk until you approve.")
+        sub.setObjectName("Muted"); sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        f = QFont("DejaVu Sans"); f.setPointSize(10)
+        self.body.setFont(f)
+        self.body.setPlainText(text)
+        lay.addWidget(self.body, 1)
+
+        self.reply = QLabel("")
+        self.reply.setWordWrap(True)
+        self.reply.setVisible(False)
+        lay.addWidget(self.reply)
+
+        lay.addWidget(QLabel("Ask for a change:"))
+        self.note = QPlainTextEdit()
+        self.note.setPlaceholderText(
+            "e.g. lead with the weekend storms instead of the heat · make post 1 "
+            "shorter · say more about Thursday · drop the confidence section")
+        self.note.setFixedHeight(72)
+        lay.addWidget(self.note)
+
+        row = QHBoxLayout()
+        self.send_btn = _btn("Send to Claude", self._send, width=140)
+        row.addWidget(self.send_btn)
+        self.status = QLabel(f"Engine: {engine}" if engine else "")
+        self.status.setObjectName("Faint")
+        row.addWidget(self.status, 1)
+        self.approve_btn = _btn("Approve & make image", self._approve, width=190)
+        row.addWidget(self.approve_btn)
+        cancel = _btn("Cancel", self.reject, width=90, kind="outline")
+        row.addWidget(cancel)
+        lay.addLayout(row)
+
+    # -- interaction -------------------------------------------------------
+    def _send(self):
+        note = self.note.toPlainText().strip()
+        if not note or self._on_revise is None:
+            return
+        self.send_btn.setEnabled(False)
+        self.send_btn.setText("thinking…")
+        self.approve_btn.setEnabled(False)
+        self.reply.setVisible(True)
+        self.reply.setStyleSheet(f"color:{C('text_muted')};")
+        self.reply.setText("Reading your note against the data…")
+        self._on_revise(note, self._revised)
+
+    def _revised(self, result):
+        """(text, verdict, response, engine) — or None when the call failed."""
+        self.send_btn.setEnabled(True)
+        self.send_btn.setText("Send to Claude")
+        self.approve_btn.setEnabled(True)
+        if not result:
+            self.reply.setStyleSheet(f"color:{C('danger')};")
+            self.reply.setText("That revision request failed — the draft above "
+                               "is unchanged. Check the terminal log.")
+            return
+        text, verdict, response, engine = result
+        colors = {"applied": C("success"),
+                  "applied_with_changes": C("warning"),
+                  "declined": C("danger")}
+        labels = {"applied": "APPLIED",
+                  "applied_with_changes": "APPLIED WITH CHANGES",
+                  "declined": "DECLINED"}
+        self.reply.setStyleSheet(f"color:{colors.get(verdict, C('text'))};")
+        self.reply.setText(f"{labels.get(verdict, verdict.upper())} — {response}")
+        # A declined request leaves the draft as it was, so only repaint the
+        # body when something actually changed.
+        if verdict != "declined":
+            self.body.setPlainText(text)
+        self.note.clear()
+        if engine:
+            self.status.setText(f"Engine: {engine}")
+
+    def _approve(self):
+        self.approved = True
+        self.accept()
+
+
 class HtmlWindow(QDialog):
     """In-app browser pane (QWebEngineView) for local HTML/JS content — Weather
     School and the interactive regional/specialty product outputs. Non-modal so
@@ -2002,6 +2301,11 @@ class ProductPreviewWindow(QWidget):
         self.gis_btn = _btn("⤓ GIS", self._gis, width=66, kind="outline")
         self.gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world file "
                                 "(for QGIS / Google Earth)")
+        self.explain_btn = _btn("✨ Explain", self._explain, width=88,
+                                kind="outline")
+        self.explain_btn.setToolTip(
+            "Have Claude read this chart and explain what's on it, in plain "
+            "language. Uses your Anthropic API key (a few cents).")
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
@@ -2010,6 +2314,7 @@ class ProductPreviewWindow(QWidget):
         bl.addWidget(self.next_btn)
         bl.addSpacing(8)
         bl.addWidget(self.name_lbl, 1)
+        bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
         bl.addWidget(self.folder_btn)
         root.addWidget(bar)
@@ -2056,6 +2361,7 @@ class ProductPreviewWindow(QWidget):
             self.label.clear_source("No product on screen.")
             self.name_lbl.setText("")
             self.gis_btn.setEnabled(False)
+            self.explain_btn.setEnabled(False)
             self.folder_btn.setEnabled(False)
             self.setWindowTitle(f"FrostByte — {self._run_title}")
             return
@@ -2073,6 +2379,11 @@ class ProductPreviewWindow(QWidget):
             "Click anywhere on the map for a point forecast (plume / meteogram)"
             if clickable else "")
         self.gis_btn.setEnabled(clickable)
+        # Explain needs a readable image, not a georeference — so it is live for
+        # every product here. It is the one AI feature the bundled local model
+        # cannot serve (text-only), hence the explicit "vision" task kind.
+        self.explain_btn.setEnabled(os.path.exists(path) and fb_ai is not None
+                                    and fb_ai.available("vision"))
         self.folder_btn.setEnabled(os.path.exists(path))
         self.setWindowTitle(
             f"FrostByte — {self._run_title}  ·  {os.path.basename(path)} "
@@ -2081,6 +2392,11 @@ class ProductPreviewWindow(QWidget):
     # -- actions -------------------------------------------------------------
     def _gis(self):
         self.owner._run_gis_export(self._current())
+
+    def _explain(self):
+        path = self._current()
+        self.owner.explain_image(path, f"{self._run_title} — "
+                                       f"{os.path.basename(path)}" if path else "")
 
     def _folder(self):
         path = self._current()
@@ -2332,10 +2648,16 @@ class CommandPalette(QDialog):
 
     FLOOR = 12.0            # minimum fuzzy score to show a typed match
 
-    def __init__(self, parent, index, on_choose):
+    def __init__(self, parent, index, on_choose, on_ai=None):
         super().__init__(parent)
         self._index = index
         self._on_choose = on_choose
+        # Optional natural-language fallback: on_ai(query, done_cb) hands the
+        # query to Claude off-thread and calls done_cb(entries, note). None when
+        # no API key is configured, in which case the palette behaves exactly as
+        # it always has.
+        self._on_ai = on_ai
+        self._ai_busy = False
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.Dialog)
         self.setModal(True)
@@ -2354,7 +2676,9 @@ class CommandPalette(QDialog):
         self.search = QLineEdit()
         self.search.setObjectName("PaletteSearch")
         self.search.setPlaceholderText(
-            "Search maps: try flooding, tornado, muggy, aurora, ham radio…")
+            "Search maps: try flooding, tornado, muggy, aurora, ham radio…"
+            if on_ai is None else
+            "Search maps, or just describe what you want to see…")
         self.search.setClearButtonEnabled(True)
         v.addWidget(self.search)
 
@@ -2435,10 +2759,88 @@ class CommandPalette(QDialog):
             scored = [(_fuzzy_score(q, e), e) for e in self._index]
             scored = [(s, e) for s, e in scored if s >= self.FLOOR]
             scored.sort(key=lambda se: se[0], reverse=True)
-            if not scored:
+            # Word matching can only find products you can already NAME. When
+            # the query reads like a question, hoist the AI row to the top and
+            # preselect it, because the word matches below are noise: scoring a
+            # sentence lights up half the catalog on filler words ("in", "the",
+            # "storms") and does so with a HIGH top score, so neither score nor
+            # match count separates a description from a product name.
+            natural = self._on_ai is not None and _looks_like_a_question(q, scored)
+            if not scored and self._on_ai is None:
                 self._add_header("No matches — try a simpler word (rain, storm, snow, sun)")
-            for _s, e in scored[:30]:
+            if natural:
+                self._add_ai_row(q, preselect=True)
+                if scored:
+                    self._add_header("WORD MATCHES")
+            for _s, e in scored[:12 if natural else 30]:
                 self._add_entry(e)
+            if self._on_ai is not None and not natural:
+                self._add_ai_row(q)
+            if natural:
+                return                      # AI row is already the selection
+        idx = self._first_selectable()
+        if idx >= 0:
+            self.results.setCurrentRow(idx)
+
+    def _add_ai_row(self, query, preselect=False):
+        it = QListWidgetItem()
+        it.setData(Qt.ItemDataRole.UserRole, {"__ai__": True, "query": query})
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(1)
+        title = QLabel(f"✨  Ask Claude:  “{query}”")
+        title.setStyleSheet(f"color:{C('cyan')}; font-weight:bold;")
+        sub = QLabel("Describe what you want to see and Claude picks the charts")
+        sub.setStyleSheet(f"color:{C('text_faint')}; font-size:10px;")
+        lay.addWidget(title)
+        lay.addWidget(sub)
+        it.setSizeHint(w.sizeHint())
+        self.results.addItem(it)
+        self.results.setItemWidget(it, w)
+        if preselect:
+            self.results.setCurrentRow(self.results.count() - 1)
+
+    def _add_note(self, text):
+        """A wrapped, non-selectable caption line (Claude's note above picks)."""
+        it = QListWidgetItem()
+        it.setFlags(Qt.ItemFlag.NoItemFlags)
+        w = QLabel(text)
+        w.setWordWrap(True)
+        w.setContentsMargins(8, 4, 8, 6)
+        w.setStyleSheet(f"color:{C('text_muted')}; font-size:11px;")
+        w.setFixedWidth(self.results.width() - 24 if self.results.width() > 60
+                        else 520)
+        it.setSizeHint(w.sizeHint())
+        self.results.addItem(it)
+        self.results.setItemWidget(it, w)
+
+    def _ask_ai(self, query):
+        """Hand the query to the owner's AI router and show a waiting state."""
+        if self._on_ai is None or self._ai_busy:
+            return
+        self._ai_busy = True
+        self.results.clear()
+        self._add_header(f"ASKING CLAUDE — “{query}”")
+        self._add_note("Reading your question against the product catalog…")
+        self._on_ai(query, self._show_ai_results)
+
+    def _show_ai_results(self, entries, note):
+        """Owner callback (GUI thread) with resolved index entries + a note."""
+        self._ai_busy = False
+        # Closed (Esc) while the request was in flight — nothing to paint into.
+        if not self.isVisible():
+            return
+        self.results.clear()
+        self._add_header("CLAUDE'S PICKS")
+        if note:
+            self._add_note(note)
+        if not entries:
+            self._add_note("No usable match came back. Try naming a variable "
+                           "(CAPE, shear, rainfall) or a plain word (flooding, "
+                           "snow, wind).")
+        for e in entries:
+            self._add_entry(e)
         idx = self._first_selectable()
         if idx >= 0:
             self.results.setCurrentRow(idx)
@@ -2462,6 +2864,11 @@ class CommandPalette(QDialog):
             return
         entry = it.data(Qt.ItemDataRole.UserRole)
         if entry is None:
+            return
+        # The AI row isn't a product — it re-populates this palette in place,
+        # so the dialog must stay open.
+        if entry.get("__ai__"):
+            self._ask_ai(entry.get("query", ""))
             return
         self.accept()
         # Defer so the dialog is fully closed before we drive the main window.
@@ -2494,6 +2901,8 @@ class WeatherLauncherApp(QMainWindow):
 
         self.sig_invoke.connect(lambda fn: fn())
         self._runners = set()          # keep ScriptRunner refs alive
+        self._ai_workers = set()       # keep in-flight AiWorker threads alive
+        self._explain_dlg = None       # the one reusable ExplainDialog
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
         self._skewt_windows = []       # keep skew-T dialogs alive
         self._viewer = None            # the one reusable InteractiveViewer
@@ -2504,7 +2913,7 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_regions = set()
         # Anthropic bring-your-own-key (optional) for AI weather briefings.
         self.anthropic_key = ""
-        self.briefing_model = "claude-opus-4-8"
+        self.briefing_model = "claude-opus-5"
         self._load_settings()
 
         central = QWidget()
@@ -2691,6 +3100,8 @@ class WeatherLauncherApp(QMainWindow):
         self._palette_sc.activated.connect(self._open_palette)
 
         self._refresh_chips()
+        # Every AI-gated control starts disabled unless a key is configured.
+        self._refresh_ai_controls()
         # Restore last session's picker selections (combos/switches/station
         # fields) so regulars pick up exactly where they left off.
         self._restore_ui_state()
@@ -2749,6 +3160,11 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world "
                                      "file (for QGIS / Google Earth)")
         self.deck_gis_btn.setEnabled(False)
+        # AI read of the chart on screen. Enabled only when an Anthropic key is
+        # configured — the feature is optional and never a dead button.
+        self.deck_explain_btn = _btn("✨ Explain", self.on_explain_map, width=88,
+                                     kind="outline")
+        self.deck_explain_btn.setEnabled(False)
         # Opens the file browser at the exact per-product/date subfolder holding
         # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
         # itself where the OS supports it — no more hunting from the root.
@@ -2772,6 +3188,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_next_btn)
         dbl.addSpacing(8)
         dbl.addWidget(self.deck_title, 1)
+        dbl.addWidget(self.deck_explain_btn)
         dbl.addWidget(self.deck_gis_btn)
         dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
@@ -3059,6 +3476,202 @@ class WeatherLauncherApp(QMainWindow):
             return None
         return (lat, lon)
 
+    # -- AI: shared off-thread runner ---------------------------------------
+    def _run_ai(self, fn, on_done):
+        """Run `fn()` on a worker thread and deliver its result to `on_done` on
+        the GUI thread.
+
+        The marshalling is the point. A QThread signal connected straight to a
+        plain Python callable has no receiver thread affinity for Qt to queue
+        against, so the callback can execute on the worker thread — and touching
+        widgets from there is a crash waiting to happen. Bouncing through
+        `sig_invoke` (which belongs to this window) forces a queued hop back to
+        the GUI thread, the same trick the rest of the app uses for worker
+        callbacks."""
+        worker = AiWorker(fn, self)
+        self._ai_workers.add(worker)                  # keep alive until done
+
+        def _deliver(result):
+            self._ai_workers.discard(worker)
+            self.sig_invoke.emit(lambda: on_done(result))
+
+        worker.done.connect(_deliver)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        return worker
+
+    # -- AI: draft / review / approve loop ----------------------------------
+    def _review_discussion(self, title, sections, gather_fn, draft_fn,
+                           revise_fn, render_fn):
+        """Draft a written product, let the user push back on it, then render.
+
+        Split across two processes on purpose. The draft/revise turns run HERE,
+        in the GUI, because a conversation cannot survive a subprocess exiting
+        between rounds. Rendering is then handed to the normal script with
+        `--from-json`, so an approved draft produces artifacts through exactly
+        the same code path an un-reviewed run uses — no second renderer to keep
+        in sync, and the job card behaves as it always does.
+
+        Callbacks: gather_fn() -> payload; draft_fn(payload) -> draft;
+        revise_fn(payload, draft, note) -> revised draft;
+        render_fn(payload, approved_draft) -> spawns the render job.
+        """
+        card = self._make_job_card(f"Drafting: {title}", closable=True)
+        card.set_status("Gathering data…"); card.set_busy(True)
+
+        state = {}
+
+        def _drafted(result):
+            if not result:
+                card.set_busy(False); card.mark_done(False)
+                self._error(
+                    "Couldn't draft that discussion — the data fetch or the AI "
+                    "request failed. The terminal log has the specific error.")
+                return
+            payload, draft = result
+            state['payload'], state['draft'] = payload, draft
+            card.set_busy(False)
+            card.set_status("Waiting on your review")
+
+            dlg = DiscussionReviewDialog(
+                self, title, discussion_to_text(draft, sections),
+                engine=draft.get("engine", ""),
+                on_revise=lambda note, done: self._revise_turn(
+                    state, sections, revise_fn, note, done))
+            dlg.exec()
+            if not dlg.approved:
+                card.set_status("Discarded — nothing written")
+                card.mark_done(True)
+                return
+            card.set_status("Approved — rendering")
+            card.mark_done(True)
+            render_fn(state['payload'], state['draft'])
+
+        def _work():
+            payload = gather_fn()
+            if payload is None:
+                return None
+            draft = draft_fn(payload)
+            return (payload, draft) if draft else None
+
+        self._run_ai(_work, _drafted)
+
+    def _revise_turn(self, state, sections, revise_fn, note, done_cb):
+        """One review round. Keeps the previous draft on any failure — a bad
+        round must never destroy work the user already accepted."""
+        def _work():
+            return revise_fn(state['payload'], state['draft'], note)
+
+        def _finished(revised):
+            if not revised:
+                done_cb(None)
+                return
+            verdict = revised.get("verdict", "applied")
+            response = revised.get("response", "")
+            if verdict != "declined":
+                state['draft'] = revised
+            done_cb((discussion_to_text(state['draft'], sections), verdict,
+                     response, revised.get("engine", "")))
+
+        self._run_ai(_work, _finished)
+
+    def _spawn_from_draft(self, script_key, payload, draft, extra_args=()):
+        """Write {payload, discussion} to the scratch dir and spawn the script's
+        render-only path against it."""
+        script = SCRIPT_FILES.get(script_key)
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        tmpdir = os.path.join(fb_paths.OUTPUT_DIR, ".drafts")
+        os.makedirs(tmpdir, exist_ok=True)
+        path = os.path.join(
+            tmpdir, f"{script_key}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"payload": payload, "discussion": draft}, f, default=str)
+        self._spawn_job([sys.executable, script, "--from-json", path]
+                        + list(extra_args), "DYNAMIC_CONUS")
+
+    # -- AI: explain the map on screen --------------------------------------
+    def _update_explain_tip(self):
+        """Keep the Explain tooltip honest about why it is or isn't available."""
+        if fb_ai is None:
+            tip = "AI features are unavailable in this install."
+        elif not fb_ai.available("vision"):
+            tip = fb_ai.unavailable_reason("vision")
+        elif not self.deck_explain_btn.isEnabled():
+            tip = ("Explain reads a still map — bring an image result on screen "
+                   "(animations and text cards can't be read).")
+        else:
+            tip = ("Have Claude read this chart and explain what's on it, in "
+                   "plain language. Uses your Anthropic API key (a few cents).")
+        self.deck_explain_btn.setToolTip(tip)
+
+    def _explain_meta(self, desc):
+        """What the app already knows about the slide on screen, handed to the
+        model so it doesn't have to infer the chart's identity from the title
+        bar. The georeference sidecar (when present) pins the map's extent, and
+        the file's mtime is when it was rendered."""
+        path = desc.get("path", "")
+        meta = {"product": desc.get("title") or os.path.basename(path),
+                "file": os.path.basename(path)}
+        try:
+            with open(path + ".geo.json") as f:
+                side = json.load(f)
+            w, e, s, n = side["extent"]
+            meta["map_extent"] = {"west": round(w, 2), "east": round(e, 2),
+                                  "south": round(s, 2), "north": round(n, 2)}
+        except Exception:
+            pass
+        try:
+            meta["rendered_utc"] = datetime.fromtimestamp(
+                os.path.getmtime(path), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            pass
+        return meta
+
+    def on_explain_map(self):
+        """Send the image slide on screen to Claude and show its read of it."""
+        if not (0 <= self._result_idx < len(self._results)):
+            return
+        desc = self._results[self._result_idx]
+        if desc.get("kind") != "image":
+            self._error("There's no map image on screen to explain.")
+            return
+        self.explain_image(desc.get("path", ""), desc.get("title", ""))
+
+    def explain_image(self, path, title=""):
+        """Explain one product PNG. Shared by the Preview tab's deck bar and the
+        pop-out product windows, which is where multi-product runs land."""
+        if not path or not os.path.exists(path):
+            self._error("There's no map image on screen to explain.")
+            return
+        if fb_ai is None or not fb_ai.available("vision"):
+            self._error(fb_ai.unavailable_reason("vision") if fb_ai else
+                        "AI features are unavailable in this install.",
+                        title="AI features are off")
+            return
+
+        title = title or os.path.basename(path)
+        if getattr(self, "_explain_dlg", None) is None:
+            self._explain_dlg = ExplainDialog(self)
+        self._explain_dlg.show_pending(title)
+        self.deck_explain_btn.setEnabled(False)
+
+        meta = self._explain_meta({"path": path, "title": title})
+
+        def _finished(result):
+            if result:
+                self._explain_dlg.show_result(title, result)
+            else:
+                self._explain_dlg.show_error(
+                    title,
+                    "Couldn't read that map — the request failed or was declined. "
+                    "Check your API key in Settings and your network connection; "
+                    "the terminal log has the specific error.")
+            self._update_deck_nav()
+
+        self._run_ai(lambda: fb_ai.explain_map(path, meta), _finished)
+
     def on_export_gis(self):
         """Export the map currently on the Preview tab to GeoTIFF + KMZ + world
         file (into a 'gis' folder beside the source PNG)."""
@@ -3296,8 +3909,9 @@ class WeatherLauncherApp(QMainWindow):
             self.deck_title.setText("")
             for b in (self.deck_prev_btn, self.deck_next_btn,
                       self.deck_close_btn, self.deck_clear_btn,
-                      self.deck_folder_btn):
+                      self.deck_folder_btn, self.deck_explain_btn):
                 b.setEnabled(False)
+            self._update_explain_tip()
             self._set_deck_badge(False)
             return
         self.deck_counter.setText(f"{i + 1} / {n}")
@@ -3308,7 +3922,16 @@ class WeatherLauncherApp(QMainWindow):
         # Folder button is live whenever the slide on screen is backed by a
         # real file (images + animations; text results have none).
         self.deck_folder_btn.setEnabled(bool(self._current_result_path()))
-        self.deck_title.setText(self._results[i].get("title", "") if 0 <= i < n else "")
+        # Explain reads a still image, so it is offered for image slides only
+        # (an animation's frames and a text card have nothing to look at), and
+        # only when an engine that can actually see an image is configured —
+        # which today means Claude, not the bundled local model.
+        cur = self._results[i] if 0 <= i < n else {}
+        self.deck_explain_btn.setEnabled(
+            cur.get("kind") == "image" and bool(cur.get("path"))
+            and fb_ai is not None and fb_ai.available("vision"))
+        self._update_explain_tip()
+        self.deck_title.setText(cur.get("title", ""))
         # Badge when newer slides exist to the right of the one on screen.
         self._set_deck_badge(0 <= i < n - 1)
 
@@ -3642,12 +4265,65 @@ class WeatherLauncherApp(QMainWindow):
             self._chip_bar.addWidget(b)
         self._chip_bar.addStretch(1)
 
+    def _palette_ask_ai(self, query, done_cb):
+        """Palette callback: route a natural-language query through Claude.
+
+        Runs off the GUI thread; `done_cb(entries, note)` is invoked back on the
+        GUI thread with real product-index entries (so Enter / Ctrl+Enter behave
+        exactly as they do for a word match)."""
+        if fb_ai is None or not fb_ai.available():
+            done_cb([], "AI search needs an Anthropic API key (Settings).")
+            return
+        catalog = [(e["title"], e["tab"], e.get("plain", ""))
+                   for e in self._product_index]
+
+        def _finished(result):
+            if not result:
+                done_cb([], "That search failed — check your API key and network; "
+                            "the terminal log has the specific error.")
+                return
+            done_cb(self._resolve_ai_picks(result.get("picks") or []),
+                    result.get("note", ""))
+
+        self._run_ai(lambda: fb_ai.route_query(query, catalog), _finished)
+
+    def _resolve_ai_picks(self, picks):
+        """Turn Claude's echoed titles back into live product-index entries.
+
+        Exact title match first; a near-miss (stray punctuation, a reworded
+        suffix) falls back to the same fuzzy scorer the typed search uses, and
+        anything that still doesn't resolve is dropped rather than shown as a
+        row that can't be opened. The entry is copied with `plain` replaced by
+        the model's one-line reason, so the existing row renderer displays it."""
+        by_title = {e["title"]: e for e in self._product_index}
+        out, seen = [], set()
+        for p in picks:
+            title = str(p.get("title", "")).strip()
+            if not title:
+                continue
+            entry = by_title.get(title)
+            if entry is None:
+                scored = [(_fuzzy_score(title, e), e) for e in self._product_index]
+                scored.sort(key=lambda se: se[0], reverse=True)
+                if scored and scored[0][0] >= 40.0:   # near-miss, not a guess
+                    entry = scored[0][1]
+            if entry is None or entry["title"] in seen:
+                continue
+            seen.add(entry["title"])
+            out.append(dict(entry, plain=str(p.get("why", "")) or entry.get("plain", "")))
+        return out
+
     def _open_palette(self):
         if getattr(self, "_product_index", None) is None:
             return
-        if self._palette is None:
-            self._palette = CommandPalette(self, self._product_index,
-                                           self._reveal_entry)
+        # Rebuilt only when AI availability flips, so turning the API key on or
+        # off in Settings takes effect without a restart. (Compare the flag, not
+        # the bound method — `self._x is not self._x` is always True.)
+        want_ai = fb_ai is not None and fb_ai.available()
+        if self._palette is None or bool(self._palette._on_ai) != want_ai:
+            self._palette = CommandPalette(
+                self, self._product_index, self._reveal_entry,
+                self._palette_ask_ai if want_ai else None)
         self._palette.open_fresh()
         self._palette.adjustSize()
         pr = self.frameGeometry()
@@ -4440,6 +5116,21 @@ class WeatherLauncherApp(QMainWindow):
                                       "Biloxi, MS"],
                                      default="Rome, GA")
         c3.addWidget(self.combo_city7day)
+        # AI forecast discussion, written from the SAME data the poster renders
+        # (so the text can never contradict the graphic beside it). Off by
+        # default — it costs an API call — and disabled without a key.
+        self.city7_discussion = _switch("+ AI discussion & X posts")
+        self.city7_discussion.setToolTip(
+            "Also write an NWS-style forecast discussion for this city: a "
+            "long-form card, a short card to post as image 2, and a ready-to-"
+            "paste X thread with image alt-text. Uses your Anthropic API key.")
+        c3.addWidget(self.city7_discussion)
+        self.city7_review = _switch("Review discussion first")
+        self.city7_review.setToolTip(
+            "Read the discussion and X posts as text and ask for changes before "
+            "anything is written. Claude applies what the forecast supports and "
+            "pushes back on what it doesn't. The poster is made either way.")
+        c3.addWidget(self.city7_review)
         c3.addWidget(_btn("Generate Poster", self.on_generate_city7day))
         g.addWidget(col3, 0, 3)
         self._state_cards["city7"] = col3
@@ -4492,6 +5183,9 @@ class WeatherLauncherApp(QMainWindow):
         ("Mississippi (MS)", "ms"),
         ("Louisiana (LA)", "la"),
         ("Pennsylvania (PA)", "pa"),
+        ("Tennessee (TN)", "tn"),
+        ("South Carolina (SC)", "sc"),
+        ("North Carolina (NC)", "nc"),
     ]
 
     def on_generate_ndfd_map(self):
@@ -4568,10 +5262,34 @@ class WeatherLauncherApp(QMainWindow):
 
     def on_generate_city7day(self):
         key = self._CITY7DAY_KEYS.get(self.combo_city7day.currentText())
-        if key:
-            self.run_simple_script(key, "DYNAMIC_CONUS")
-        else:
+        if not key:
             self._error("Selected city is not configured.")
+            return
+        want_disc = self.city7_discussion.isChecked()
+        if want_disc and (fb_ai is None or not fb_ai.available()):
+            self._error(fb_ai.unavailable_reason() if fb_ai else
+                        "AI features are unavailable in this install.",
+                        title="AI features are off")
+            return
+
+        # The poster always renders, review or not. With review on it is spawned
+        # WITHOUT --discussion and the discussion runs as its own draft/approve
+        # flow, so a long review can never hold the poster hostage.
+        review = want_disc and self.city7_review.isChecked()
+        args = ["--discussion"] if (want_disc and not review) else []
+        self.run_simple_script(key, "DYNAMIC_CONUS", extra_args=args)
+        if not review:
+            return
+
+        # "city7day_rome" -> "rome", the key city_discussion's engine uses.
+        city = key.replace("city7day_", "")
+        import city_discussion as CD
+        self._review_discussion(
+            f"Forecast Discussion — {self.combo_city7day.currentText()}",
+            CD.SECTIONS,
+            lambda: CD.gather_standalone(city), CD.llm_discussion, CD.revise,
+            lambda payload, draft: self._spawn_from_draft(
+                "city_discussion", payload, draft, ["--card", "both"]))
 
     def _climrep_state_code(self):
         return self.combo_climrep_state.currentText().split()[-1].strip("()")
@@ -4930,9 +5648,6 @@ class WeatherLauncherApp(QMainWindow):
         self.conus_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
         cell.addWidget(self.conus_sector)
         cs_map_b = _btn("🗺", self.on_conus_sector_map, width=32, kind="outline")
-        ("Tennessee (TN)", "tn"),
-        ("South Carolina (SC)", "sc"),
-        ("North Carolina (NC)", "nc"),
         cs_map_b.setToolTip("Pick the SPC sector zoom on a map")
         cell.addWidget(cs_map_b)
         self.conus_map_group, self.conus_map_type, _ = _grouped_picker(
@@ -7625,7 +8340,9 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_key = str(data.get("eumetsat_key", "") or "")
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
-        self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-4-8")
+        self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
+        # Which engine text features prefer: auto | local | claude.
+        self.ai_backend = str(data.get("ai_backend", "") or "auto")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
         # Interactive-mode toggle survives relaunches. Without this the switch
         # silently reverts to static every restart, which reads as "the popup
@@ -7651,6 +8368,9 @@ class WeatherLauncherApp(QMainWindow):
         if self.anthropic_key:
             os.environ["ANTHROPIC_API_KEY"] = self.anthropic_key
         os.environ["FROSTBYTE_BRIEFING_MODEL"] = self.briefing_model
+        os.environ["FROSTBYTE_AI_MODEL"] = self.briefing_model
+        # Spawned jobs (discussions, briefings) resolve their engine from this.
+        os.environ["FROSTBYTE_AI_BACKEND"] = self.ai_backend
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
@@ -7895,16 +8615,23 @@ class WeatherLauncherApp(QMainWindow):
         aframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
         av = QVBoxLayout(aframe); av.setContentsMargins(12, 12, 12, 12)
-        atitle = QLabel("Anthropic API key  —  AI weather briefings (optional)")
+        atitle = QLabel("Anthropic API key  —  AI features (optional)")
         atitle.setStyleSheet("font-size:15px; font-weight:bold;")
         av.addWidget(atitle)
         adesc = QLabel(
-            "Optional. Enables the AI-written briefing (click any map → “Weather "
-            "briefing here”). Without a key, briefings still work from a built-in "
-            "template — this just upgrades the wording to a forecaster-style write-up.\n"
+            "Optional. Turns on four things:\n"
+            "  •  ✨ Explain — Claude reads the product on screen and explains "
+            "what's on it, in plain language\n"
+            "  •  Ask Claude — describe what you want in Ctrl+K search instead of "
+            "naming the product\n"
+            "  •  AI weather briefings — click any map → “Weather briefing here” "
+            "(works without a key too, from a template)\n"
+            "  •  AI storm discussions — a forecaster-style write-up of a tropical "
+            "cyclone's track and intensity\n"
             "Get a personal key at https://platform.claude.com  →  API keys "
-            "(usage-billed: a briefing is ~a few cents on Opus, well under a cent on "
-            "Haiku). This is a developer API key, NOT a Claude Pro/Max subscription.")
+            "(usage-billed: a briefing or map read is ~a few cents on Opus, well "
+            "under a cent on Haiku). This is a developer API key, NOT a Claude "
+            "Pro/Max subscription.")
         adesc.setObjectName("Muted")
         av.addWidget(adesc)
 
@@ -7942,6 +8669,58 @@ class WeatherLauncherApp(QMainWindow):
         av.addWidget(afooter)
         lay.addWidget(aframe)
 
+        # --- Local AI model (no key, runs on this machine) ------------------
+        lframe = QFrame(); lframe.setObjectName("Surface")
+        lframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        lv = QVBoxLayout(lframe); lv.setContentsMargins(12, 12, 12, 12)
+        ltitle = QLabel("Local AI model  —  no API key, no cost, works offline")
+        ltitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        lv.addWidget(ltitle)
+        ldesc = QLabel(
+            "Runs an open-weights model on your own GPU instead of calling "
+            "Claude. Once it's downloaded, AI briefings, storm discussions, city "
+            "discussions and Ctrl+K search all work with no key and no per-use "
+            "cost.\n"
+            "  •  One-time 4.9 GB download; needs roughly 6 GB of free video "
+            "memory to run well\n"
+            "  •  ✨ Explain still needs Claude — reading a map image is "
+            "something this text-only model can't do\n"
+            "  •  Quality is below Claude on long reasoning. If you have a key, "
+            "leave the preference on Claude and keep this as the offline fallback.")
+        ldesc.setObjectName("Muted")
+        lv.addWidget(ldesc)
+
+        lrow = _hrow(lv)
+        llab = QLabel("Prefer engine"); llab.setFixedWidth(120); lrow.addWidget(llab)
+        self.settings_backend_combo = _combo(list(self._AI_BACKENDS), width=260)
+        lrow.addWidget(self.settings_backend_combo)
+        bhint = QLabel("Auto = local when there's no key")
+        bhint.setObjectName("Muted"); lrow.addWidget(bhint)
+        lrow.addStretch(1)
+
+        lbtns = _hrow(lv)
+        self.local_model_btn = _btn("Download model", self._download_local_model,
+                                    width=160)
+        lbtns.addWidget(self.local_model_btn)
+        lbtns.addWidget(_btn("Save", self._save_ai_backend, width=90))
+        lbtns.addStretch(1)
+
+        self.local_model_status = QLabel("")
+        lv.addWidget(self.local_model_status)
+        lfooter = QLabel("Stored in the app's llm/ folder. Delete that folder to "
+                         "reclaim the space; FrostByte falls back to Claude, or to "
+                         "template briefings, without it.")
+        lfooter.setObjectName("Faint")
+        lv.addWidget(lfooter)
+        lay.addWidget(lframe)
+
+        for disp, val in self._AI_BACKENDS.items():
+            if val == getattr(self, "ai_backend", "auto"):
+                self.settings_backend_combo.setCurrentText(disp)
+                break
+        self._refresh_local_ai_status()
+
         lay.addStretch(1)
 
         if self.eumetsat_key:
@@ -7967,10 +8746,106 @@ class WeatherLauncherApp(QMainWindow):
     # Anthropic API key (optional) — AI weather briefings
     # ----------------------------------------------------------------------
     _BRIEFING_MODELS = {
-        "Claude Opus 4.8 (best)": "claude-opus-4-8",
+        "Claude Opus 5 (best)": "claude-opus-5",
+        "Claude Opus 4.8": "claude-opus-4-8",
         "Claude Sonnet 5 (balanced)": "claude-sonnet-5",
         "Claude Haiku 4.5 (cheapest)": "claude-haiku-4-5",
     }
+
+    # Which engine text features should prefer. "Auto" is deliberately
+    # local-first: it is free and offline, and a user who has paid for a key
+    # can say so explicitly rather than being billed by default.
+    _AI_BACKENDS = {
+        "Auto — local if installed, else Claude": "auto",
+        "Local model only (free, offline)": "local",
+        "Claude only (best quality)": "claude",
+    }
+
+    def _refresh_local_ai_status(self):
+        """Status line + button state for the local-model box."""
+        if not hasattr(self, "local_model_status"):
+            return
+        if fb_llm is None:
+            self.local_model_status.setText(
+                "Local AI is unavailable in this install.")
+            self.local_model_btn.setEnabled(False)
+            return
+        busy = bool(getattr(self, "_local_dl_running", False))
+        have_bin = bool(fb_llm.server_bin())
+        mdl = fb_llm.model_path()
+        if busy:
+            pass                                  # progress text owns the label
+        elif not have_bin:
+            self.local_model_status.setText(
+                "The llama.cpp runtime isn't bundled in this install, so the "
+                "local model can't run here.")
+        elif mdl:
+            gpu = next((f"{n} ({t} MiB)" for _i, n, t in fb_llm.list_devices()
+                        if _i == fb_llm.pick_device()), "CPU")
+            state = "loaded and ready" if fb_llm.server_healthy() else "not loaded"
+            self.local_model_status.setText(
+                f"Installed: {os.path.basename(mdl)}  ·  {state}  ·  GPU: {gpu}\n"
+                f"Text features will use: {fb_llm.engine_label('text')}")
+        else:
+            self.local_model_status.setText(
+                "Not installed. Download it to use the AI features without an "
+                "API key.")
+        self.local_model_btn.setEnabled(
+            not busy and have_bin and not mdl)
+        self.local_model_btn.setText(
+            "Downloading…" if busy else
+            ("Installed" if mdl else "Download model  (4.9 GB)"))
+
+    def _download_local_model(self):
+        """Fetch the local weights on a worker thread, with progress."""
+        if fb_llm is None or getattr(self, "_local_dl_running", False):
+            return
+        self._local_dl_running = True
+        self._refresh_local_ai_status()
+
+        def _progress(done, total):
+            # Emitted from the worker thread — sig_invoke queues it back onto
+            # the GUI thread, which is the only place a widget may be touched.
+            pct = 100.0 * done / total
+            self.sig_invoke.emit(lambda: self.local_model_status.setText(
+                f"Downloading…  {pct:.1f}%   "
+                f"({done / 1e9:.2f} / {total / 1e9:.2f} GB)"))
+
+        def _work():
+            return fb_llm.fetch_model(progress=_progress)
+
+        def _done(path):
+            self._local_dl_running = False
+            if path:
+                self._refresh_local_ai_status()
+                self._info("Local AI model ready",
+                           "The local AI model is installed. AI features now "
+                           "work without an API key.\n\nThe first request takes "
+                           "a few seconds while the model loads onto the GPU; "
+                           "after that it stays resident and answers in about "
+                           "two seconds.")
+            else:
+                self.local_model_status.setText(
+                    "Download failed — check your connection and try again.")
+                self._refresh_local_ai_status()
+            self._refresh_ai_controls()
+
+        self._run_ai(_work, _done)
+
+    def _save_ai_backend(self):
+        """Persist the engine preference and apply it without a restart."""
+        disp = self.settings_backend_combo.currentText()
+        val = self._AI_BACKENDS.get(disp, "auto")
+        self.ai_backend = val
+        os.environ["FROSTBYTE_AI_BACKEND"] = val
+        try:
+            self._update_config(ai_backend=val)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._refresh_local_ai_status()
+        self._refresh_ai_controls()
+        self._info("AI engine updated", f"AI engine preference saved: {disp}")
 
     def _has_anthropic_key(self):
         return bool(self.anthropic_key)
@@ -7978,7 +8853,7 @@ class WeatherLauncherApp(QMainWindow):
     def _save_anthropic_key(self):
         key = self.settings_anthropic_entry.text().strip()
         model = self._BRIEFING_MODELS.get(self.settings_model_combo.currentText(),
-                                          "claude-opus-4-8")
+                                          "claude-opus-5")
         self.anthropic_key = key
         self.briefing_model = model
         if key:
@@ -7986,15 +8861,55 @@ class WeatherLauncherApp(QMainWindow):
         else:
             os.environ.pop("ANTHROPIC_API_KEY", None)
         os.environ["FROSTBYTE_BRIEFING_MODEL"] = model
+        os.environ["FROSTBYTE_AI_MODEL"] = model
         try:
             self._update_config(anthropic_key=key, briefing_model=model)
             self._update_anthropic_status()
+            self._refresh_ai_controls()
             self._info("Settings saved",
                        f"Anthropic key saved to:\n{self._config_path()}\n\n"
-                       f"AI briefings are now "
-                       f"{'enabled — click a map → Weather briefing here.' if key else 'off (template briefings still work).'}")
+                       + ("AI features are now on: ✨ Explain on any product, "
+                          "Ask Claude in Ctrl+K search, AI weather briefings, "
+                          "and AI storm discussions."
+                          if key else
+                          "AI features are off (template briefings still work)."))
         except Exception as e:                       # noqa: BLE001
             self._error(f"Could not write settings:\n{e}", title="Save failed")
+
+    def _refresh_ai_controls(self):
+        """Re-evaluate every AI-gated control after the engine changes, so
+        adding a key or installing the local model takes effect without
+        restarting the app. Called once at startup too, which is what disables
+        them on an install with no engine at all."""
+        try:
+            self._update_deck_nav()             # ✨ Explain on the preview deck
+        except Exception:
+            pass
+        try:
+            self._refresh_local_ai_status()
+        except Exception:
+            pass
+        try:
+            on = fb_ai is not None and fb_ai.available()
+            self.city7_discussion.setEnabled(on)
+            self.city7_review.setEnabled(on)
+            if not on:
+                self.city7_discussion.setChecked(False)
+                self.city7_review.setChecked(False)
+                self.city7_discussion.setToolTip(
+                    fb_ai.unavailable_reason() if fb_ai else
+                    "AI features are unavailable in this install.")
+        except Exception:
+            pass
+        try:
+            ok, why = self._tc_discussion_ready()
+            self.tcdisc_run_btn.setEnabled(ok)
+            self.tcdisc_run_btn.setToolTip(why or (
+                "Write the forecast reasoning behind this storm's cone — model "
+                "spread by tau, who's left/right of the official track, what the "
+                "intensity aids support. Uses your Anthropic API key."))
+        except Exception:
+            pass
 
     def _clear_anthropic_key(self):
         self.anthropic_key = ""
@@ -8005,6 +8920,7 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:                            # noqa: BLE001
             pass
         self._update_anthropic_status()
+        self._refresh_ai_controls()
 
     def _update_anthropic_status(self):
         if not hasattr(self, "anthropic_status_label"):
@@ -8338,6 +9254,33 @@ class WeatherLauncherApp(QMainWindow):
             "Dvorak: ADT scene-typed CI# curve + AiDT + best-track (T#/CI# ↔ MSW).")
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_tc_diag, width=60))
+
+        # AI TC discussion (tc_discussion.py): the reasoning BEHIND the cone —
+        # model spread by tau, who's left/right of the official track, what the
+        # intensity aids support. Needs an Anthropic key, so the Generate button
+        # is gated on one being configured.
+        r = _hrow(trop)
+        r.addWidget(_bold("TC Discussion"))
+        self.tcdisc_storm = _entry("storm (Erin, AL052026) — blank = pick",
+                                   width=210)
+        r.addWidget(self.tcdisc_storm)
+        self.tcdisc_pick_btn = _btn("Active storms…", self.on_pick_tc_storm,
+                                    width=120, kind="outline")
+        self.tcdisc_pick_btn.setToolTip(
+            "List the storms NHC currently has advisories out on (Atlantic, "
+            "eastern Pacific, central Pacific) and pick one")
+        r.addWidget(self.tcdisc_pick_btn)
+        self.tcdisc_review = _switch("Review first")
+        self.tcdisc_review.setToolTip(
+            "Read the discussion as text and ask for changes before the image "
+            "is made. Claude applies what the guidance supports and pushes back "
+            "on what it doesn't. Off = straight to the image.")
+        r.addWidget(self.tcdisc_review)
+        r.addStretch(1)
+        self.tcdisc_run_btn = _btn("Generate", self.on_run_tc_discussion,
+                                   width=60)
+        r.addWidget(self.tcdisc_run_btn)
+        self._specialty_named_rows["tcdisc"] = r.parentWidget()
 
         # Hurricane Hunter recon (tc_recon.py): HDOB flight-track map + time
         # series for the newest NOAA/USAF mission (NHC recon archive is
@@ -9211,6 +10154,83 @@ class WeatherLauncherApp(QMainWindow):
                  "Dvorak Trend": "dvorak"}).get(prod, "shear")
         cmd = [sys.executable, script, mode, storm_id]
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
+    # -- AI TC discussion ---------------------------------------------------
+    def _tc_discussion_ready(self):
+        """(ok, why-not) for the TC-discussion controls."""
+        script = SCRIPT_FILES.get("tc_discussion")
+        if not (script and os.path.exists(script)):
+            return False, f"Script not found: {script}"
+        if fb_ai is None or not fb_ai.available():
+            return False, (fb_ai.unavailable_reason() if fb_ai else
+                           "AI features are unavailable in this install.")
+        return True, ""
+
+    def on_pick_tc_storm(self):
+        """Fetch the active-storm list off-thread and offer it as a menu."""
+        script = SCRIPT_FILES.get("tc_discussion")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        btn = self.tcdisc_pick_btn
+        btn.setEnabled(False)
+        btn.setText("checking…")
+
+        def _work():
+            try:
+                import tc_discussion
+                return tc_discussion.list_active_storms()
+            except Exception as e:                   # noqa: BLE001
+                return e
+
+        def _done(result):
+            btn.setEnabled(True)
+            btn.setText("Active storms…")
+            if isinstance(result, Exception) or result is None:
+                self._error(f"Could not reach NHC for the active-storm list.\n\n"
+                            f"{result}")
+                return
+            if not result:
+                self._info("No active storms",
+                           "NHC has no active advisories in the Atlantic, "
+                           "eastern Pacific or central Pacific right now.")
+                return
+            menu = QMenu(self)
+            for s in result:
+                label = (f"{s['name'] or s['id']}  ({s['id']}) — "
+                         f"{s['vmax_kt']} kt / {s['mslp_mb']} mb")
+                menu.addAction(label, lambda _c=False, sid=s['id']:
+                               self.tcdisc_storm.setText(sid))
+            menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+        self._run_ai(_work, _done)
+
+    def on_run_tc_discussion(self):
+        ok, why = self._tc_discussion_ready()
+        if not ok:
+            self._error(why, title="AI features are off")
+            return
+        storm = self.tcdisc_storm.text().strip()
+        if not storm:
+            self._error("Pick a storm first — use “Active storms…”, or type a "
+                        "name (Erin) or ATCF id (AL052026).")
+            return
+        if not self.tcdisc_review.isChecked():
+            cmd = [sys.executable, SCRIPT_FILES["tc_discussion"], storm]
+            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            return
+
+        import tc_discussion as TD
+
+        def _gather():
+            s = TD.resolve_storm(storm)
+            return TD.gather(s) if s else None
+
+        self._review_discussion(
+            f"TC Discussion — {storm}", TD.SECTIONS,
+            _gather, TD.llm_discussion, TD.revise,
+            lambda payload, draft: self._spawn_from_draft(
+                "tc_discussion", payload, draft))
 
     def _show_report(self, title, text, width=880, height=520):
         """Resizable monospace report window. A QMessageBox clips a multi-line

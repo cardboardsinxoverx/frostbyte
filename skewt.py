@@ -561,6 +561,51 @@ BUFKIT_LAYOUT = {
 }
 
 
+def hydrostatic_heights(pressure_hpa, tmpc, dwpc):
+    """Geopotential heights derived from the sounding's own thermal structure.
+
+    BUFKIT text as the IEM webservice serves it carries PRES/TMPC/TMWC/DWPC/
+    THTE/DRCT/SKNT/OMEG and **no height column**, so heights have to be derived.
+    Doing that from the standard atmosphere is materially wrong for every
+    layer-depth quantity built on top of them — 0-1/0-6 km bulk shear, storm-
+    relative helicity, the 0-500 m vector behind the critical angle, LCL and EL
+    heights AGL. Measured on a 96F / 77F-dewpoint Georgia profile, the standard
+    atmosphere runs ~370 m short by 480 hPa, so a "0-6 km" shear was really
+    being measured over 6.4 km.
+
+    Integrating the hypsometric equation over the profile's own virtual
+    temperature fixes that with no extra data:
+
+        dz = (Rd * Tv_bar / g) * ln(p_bottom / p_top)
+
+    The MSL datum is anchored to the standard height of the surface pressure.
+    That anchor is arbitrary, and harmless: everything downstream uses height
+    DIFFERENCES or AGL (`z - z[0]`).
+
+    Returns a metres array, or None if the calculation fails — callers should
+    fall back to `pressure_to_height_std` rather than losing the profile.
+    """
+    try:
+        p = np.asarray(pressure_hpa, dtype=float)
+        if p.size < 2:
+            return None
+        pq = p * units.hPa
+        w = mpcalc.saturation_mixing_ratio(pq, np.asarray(dwpc, dtype=float) * units.degC)
+        tv = mpcalc.virtual_temperature(
+            np.asarray(tmpc, dtype=float) * units.degC, w).to('K').magnitude
+        Rd, g = 287.047, 9.80665
+        z = np.empty(p.size, dtype=float)
+        z[0] = mpcalc.pressure_to_height_std(pq[0]).to('m').magnitude
+        for k in range(1, p.size):
+            z[k] = z[k - 1] + (Rd * 0.5 * (tv[k] + tv[k - 1]) / g) * np.log(p[k - 1] / p[k])
+        if not np.all(np.isfinite(z)):
+            return None
+        return z
+    except Exception as e:                            # noqa: BLE001
+        logger.debug(f"hydrostatic heights failed: {e}")
+        return None
+
+
 def bufkit_run_time(text):
     """The model run stamped in a BUFKIT file's `TIME = yymmdd/hhmm` line."""
     m = re.search(r'TIME\s*=\s*(\d{6})/(\d{2})\d{2}', text)
@@ -675,8 +720,19 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
             
             df.replace(-9999.00, np.nan, inplace=True)
             required_cols = ['PRES', 'TMPC', 'DWPC', 'DRCT', 'SKNT']
-            
-            df = df[required_cols].copy().dropna().drop_duplicates(subset=['PRES'], keep='last')
+            # Carry HGHT through the row filtering when the source has it, so a
+            # real geopotential stays aligned with the rows that survive. Only
+            # the required columns gate dropna — a file with an all-missing
+            # HGHT must not delete the whole profile.
+            keep = required_cols + (['HGHT'] if 'HGHT' in df.columns else [])
+            df = (df[keep].copy()
+                  .dropna(subset=required_cols)
+                  .drop_duplicates(subset=['PRES'], keep='last'))
+            raw_hght = None
+            if 'HGHT' in df.columns:
+                _hh = df.pop('HGHT')
+                if _hh.notna().all():
+                    raw_hght = _hh.to_numpy(dtype=float)
             df.rename(columns={'PRES': 'pressure', 'TMPC': 'temperature', 'DWPC': 'dewpoint'}, inplace=True)
             
             wind_speed = df['SKNT'].values * units.knots
@@ -686,7 +742,19 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
             df['u'] = u.to('m/s').magnitude
             df['v'] = v.to('m/s').magnitude
             
-            df['height'] = mpcalc.pressure_to_height_std(df['pressure'].to_numpy() * units.hPa).to('meters').magnitude
+            # Prefer a real HGHT column when the source carries one (the raw
+            # mirror files do; the IEM webservice does not), then the profile's
+            # own hydrostatic thicknesses, and only then the standard
+            # atmosphere. See hydrostatic_heights() for why this matters.
+            _h = raw_hght
+            if _h is None:
+                _h = hydrostatic_heights(df['pressure'].to_numpy(),
+                                         df['temperature'].to_numpy(),
+                                         df['dewpoint'].to_numpy())
+            if _h is None:
+                _h = mpcalc.pressure_to_height_std(
+                    df['pressure'].to_numpy() * units.hPa).to('meters').magnitude
+            df['height'] = _h
             
             return df, valid_time
             

@@ -103,6 +103,12 @@ def _apply_city(key):
 
 _apply_city("rome")
 
+# --discussion flags, read in __main__. Defined at module level so importing
+# this engine (city_discussion reuses its fetchers) can never NameError inside
+# draw_full_graphic.
+want_discussion = False
+discussion_card = "both"
+
 WIND_DIRS = {
     "N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5,
     "E": 90, "ESE": 112.5, "SE": 135, "SSE": 157.5,
@@ -1263,11 +1269,30 @@ def draw_full_graphic():
     print(f"✅ Saved: {path}")
     plt.close()
 
+    # --- Optional AI forecast discussion (--discussion) ---------------------
+    # Handed the data THIS run just rendered, not a fresh fetch: NWS reissues
+    # every few hours, so a re-fetching discussion can contradict the poster
+    # sitting beside it on the timeline. Never fatal — the poster is the
+    # product, the discussion is a bonus.
+    if want_discussion:
+        try:
+            import city_discussion
+            payload = city_discussion.build_payload(
+                CITIES[CITY_KEY], data, hourly=hourly_data, alerts=alerts,
+                metar=live_now, extras=extras)
+            city_discussion.run(payload, card=discussion_card)
+        except Exception as e:
+            print(f"Forecast discussion skipped ({type(e).__name__}: {e})")
+
 if __name__ == "__main__":
     if "--city" in _sys.argv:
         want = _sys.argv[_sys.argv.index("--city") + 1].lower()
         if want not in CITIES:
             raise SystemExit(f"Unknown city '{want}' — choices: {', '.join(CITIES)}")
         _apply_city(want)
+    want_discussion = "--discussion" in _sys.argv
+    discussion_card = "both"
+    if "--card" in _sys.argv:
+        discussion_card = _sys.argv[_sys.argv.index("--card") + 1].lower()
     print(f"FrostByte City 7-Day: {CITY_TITLE}")
     draw_full_graphic()

@@ -30,6 +30,14 @@ venv/
 bot/
 /frostbyte/
 
+# --- Local LLM engine (fb_llm) ---
+# The llama.cpp binaries and the ~4.7 GB of model weights. Downloaded on
+# demand from Settings, never committed — the whole point is that the repo
+# stays source-only and the weights are fetched per install.
+llm/
+*.gguf
+*.gguf.part
+
 # --- Runtime output & caches (unanchored: also catches "state maps/.wx_cache") ---
 output/
 outputs/
