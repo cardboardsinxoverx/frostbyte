@@ -12085,8 +12085,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                            linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
                                            zorder=4.2)
                     cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                    # inline=False: an inline label DELETES the contour under
+                    # itself, and on a compact jet core that is a third of the
+                    # loop gone -- measured 108 of 1131 path vertices removed
+                    # for ONE label, which is the "streaks get cut off" look.
+                    # Shortening the text does not help (matplotlib just places
+                    # more labels: '%d kt' removed 129). The labels already have
+                    # a black stroke under bold white text, so they read fine
+                    # sitting ON the line, and the line stays whole.
                     clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
-                                               inline=True, inline_spacing=8, fontsize=11)
+                                               inline=False, fontsize=11)
                     for lbl in clabels_streak:
                         lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
                         lbl.set_fontweight('bold')
@@ -12098,7 +12106,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                        colors=['#FF1493', '#00FFFF', '#39FF14', 'white'], linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
                 cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
 
-                clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=True, inline_spacing=8, fontsize=12)
+                clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=False, fontsize=12)
                 for lbl in clabels_streak:
                     lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
                     lbl.set_fontweight('bold')
@@ -12937,6 +12945,111 @@ def run_sbshear():
     generate_cape_shear_map('sbshear', title='RAP Analysis: SBCAPE & Sfc-6 km Bulk Shear',
                             file_tag='sbshear')
 
+# --- Hazard list panel (BELOW the map, on the figure background) -----------
+# The panel names the products the chart drew -- event, VTEC id, expiry, areas,
+# hazard wording -- and deliberately does NOT overlay the map: a hazard chart's
+# whole job is the geography under the polygons, so the list rides the dead
+# background band beneath the map frame instead of covering ground. That band
+# has to be RESERVED before the axes are placed, so the block is built in two
+# steps: _wwa_panel_block (pure; sizes the band from the alert list) then
+# _draw_wwa_panel (draws into it once the figure exists).
+_PANEL_FS = 8.0                 # panel font size (pt) at full CONUS-bar width
+_PANEL_LS = 1.42                # line spacing multiple
+_PANEL_COLS = 2                 # side-by-side columns of entries
+_PANEL_BOT_IN = 0.18            # plate's gap from the figure's bottom edge (in)
+_PANEL_GAP_IN = 0.28            # clearance between the plate and the lon labels
+_PANEL_REF_W_IN = 15.5          # map width the font size is tuned for (0.86*18)
+
+
+def _wwa_panel_block(alerts, watches, *, kind='conv', limit=8):
+    """Size + content for the hazard list band, WITHOUT a figure -- the band is
+    EXTRA figure height (the map keeps its full 18x11 box; an equal-aspect map
+    squeezed into a shorter box would shrink in width too), so its size has to be
+    known before the figure is created.
+
+    Returns {'header', 'entries', 'rows', 'height_in', 'band_in'} or None when
+    nothing is active. Each entry is (id_row, detail_row): the event + its VTEC
+    id ('KMRX SV.W #0158') + expiry, then the areas and the NWS hazard wording
+    ('60 mph wind gusts and quarter size hail'). SPC watch boxes follow the NWS
+    alerts with their WW numbers. Most-severe-first, capped at `limit` -- the
+    overflow (a CONUS advisory chart can post 150+) is counted in the header and
+    deferred to the terminal summary."""
+    import wwa_overlay as _wwa
+    if not alerts and not watches:
+        return None
+    entries = []
+    shown = _wwa.alert_summaries(alerts, limit)
+    for a in shown:
+        entries.append((_wwa.alert_id_line(a),
+                        _wwa.alert_hazard_line(a, max_chars=76)))
+    for w in _wwa.watch_summaries(watches):
+        pds = ' PDS' if w.get('is_pds') else ''
+        win = f"  ·  til {w['expires']}" if w.get('expires') else ''
+        entries.append((f"{w['label']}{pds}  ·  WW #{w['number']}{win}",
+                        w.get('hazard') or ''))
+    extra = len(alerts) - len(shown)
+    head = {'conv': 'Active Convective Hazards',
+            'nonconv': 'Active Watches & Warnings',
+            'advisory': 'Active Advisories'}[kind]
+    header = f"{head}  ({len(alerts) + len(watches)} in view"
+    header += f"; top {len(entries)} listed, rest in terminal)" if extra else ")"
+    rows = -(-len(entries) // _PANEL_COLS)            # ceil
+    # Header row + two rows per entry, in inches, plus the plate's own padding.
+    height_in = (1 + 2 * rows) * _PANEL_FS * _PANEL_LS / 72.0 + 0.16
+    return {"header": header, "entries": entries, "rows": rows,
+            "height_in": height_in,
+            "band_in": height_in + _PANEL_BOT_IN + _PANEL_GAP_IN}
+
+
+def _draw_wwa_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
+    """Draw the hazard list `block` (from _wwa_panel_block) into the band at the
+    bottom of the figure: a framed plate on the background, the header on top,
+    then the entries down two columns. With `ax`, the plate is aligned to the
+    map's DRAWN width (after cartopy's equal-aspect shrink) the same way
+    draw_glass_map_header aligns the title bar, so plate and map frame share
+    edges on any domain -- and the text is scaled down with it so a squarer
+    sector's narrower plate doesn't overrun. Figure coords throughout."""
+    if not block:
+        return
+    import matplotlib.patches as mpatches
+    if ax is not None:
+        try:
+            ax.apply_aspect()
+            pos = ax.get_position()
+            x0, width = pos.x0, pos.width
+        except Exception as e:
+            logging.warning(f"Hazard panel ax-alignment failed: {e}")
+    fig_w, fig_h = fig.get_size_inches()
+    # Font tuned for the full-width CONUS bar; narrow (squarer) domains scale it.
+    scale = min(1.0, (width * fig_w) / _PANEL_REF_W_IN)
+    fs = _PANEL_FS * scale
+    h = block["height_in"] / fig_h
+    y0 = _PANEL_BOT_IN / fig_h
+    fig.add_artist(mpatches.FancyBboxPatch(
+        (x0, y0), width, h, boxstyle='round,pad=0.006',
+        transform=fig.transFigure, facecolor=LAND_COLOR, edgecolor=GLASS_ACCENT,
+        linewidth=1.2, alpha=0.85, zorder=2))
+    line_h = fs * _PANEL_LS / (fig_h * 72.0)
+    pad_x, pad_y = 0.008 * scale, 0.10 / fig_h
+    top = y0 + h - pad_y
+    stroke = [pe.withStroke(linewidth=2.2, foreground='black')]
+    fig.text(x0 + pad_x, top, block["header"], fontsize=fs + 0.6,
+             color=GLASS_ACCENT, fontweight='bold', va='top', ha='left',
+             zorder=3, path_effects=stroke)
+    col_w = (width - 2 * pad_x) / _PANEL_COLS
+    for i, (id_row, detail_row) in enumerate(block["entries"]):
+        col, row = divmod(i, block["rows"]) if block["rows"] else (0, 0)
+        x = x0 + pad_x + col * col_w
+        y = top - line_h * (1.2 + 2 * row)
+        fig.text(x, y, f"▶ {id_row}", fontsize=fs, color='white',
+                 fontweight='bold', va='top', ha='left', zorder=3,
+                 path_effects=stroke)
+        if detail_row:
+            fig.text(x + 0.006 * scale, y - line_h, detail_row,
+                     fontsize=fs - 0.4, color='#CFE8FF', va='top', ha='left',
+                     zorder=3, path_effects=stroke)
+
+
 def generate_wwa_map(radar=False, kind='conv'):
     """Render the CONUS (or --sector) hazard chart on the FrostByte base map:
     live NWS WWA polygons (storm-based + zone-resolved), drawn by the shared
@@ -12971,8 +13084,46 @@ def generate_wwa_map(radar=False, kind='conv'):
     run_date = datetime.now(timezone.utc)
     extent = tuple(EXTENT)                          # (lon_min, lon_max, lat_min, lat_max)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
+    advisory = (kind == 'advisory')
+    conv = (kind == 'conv')
+    # Convective chart takes every tier (no convective advisory exists); the
+    # other two are the non-convective half, split warn/watch vs. advisory.
+    tiers = None if conv else (_wwa.ADVISORY_TIERS if advisory
+                               else _wwa.WATCH_WARN_TIERS)
+
+    # --- FETCH FIRST. The hazard list rides a band beneath the map, and that
+    #     band has to be reserved before the axes are placed -- so pull the
+    #     alerts (and the SPC watch boxes, whose features are reused by the draw
+    #     below rather than downloaded twice) and size the panel up front. ---
+    try:
+        alerts, valid = _wwa.fetch_alerts(extent, winter=True, tiers=tiers,
+                                          convective=conv)
+    except Exception as e:
+        logging.warning(f"WWA alert fetch failed: {e}")
+        alerts, valid = [], None
+    watch_feats, watch_info = None, []
+    if conv:
+        try:
+            watch_feats = _wwa.fetch_spc_watches()
+            watch_info = _wwa.watch_records_in_view(extent, watch_feats)
+        except Exception as e:
+            logging.warning(f"SPC watch fetch skipped: {e}")
+    try:
+        panel = _wwa_panel_block(alerts, watch_info, kind=kind,
+                                 limit=8 if conv else 6)
+    except Exception as e:
+        logging.warning(f"Hazard list panel skipped: {e}")
+        panel = None
+    # The band is ADDED to the figure height rather than taken out of the map
+    # box: the map is equal-aspect, so a shorter box shrinks it in width too.
+    band = panel["band_in"] if panel else 0.0
+    fig_h = 11.0 + band
+
+    fig = plt.figure(figsize=(18, fig_h), facecolor=FIG_BG_COLOR)
+    # Same map box as every other chart (1.44 / 0.55 / 15.48 / 9.46 inches),
+    # just floated up by the band so the panel has the strip beneath it.
+    ax = fig.add_axes([0.08, (0.55 + band) / fig_h, 0.86, 9.46 / fig_h],
+                      projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
     # Shared accent geography so boundaries stay legible under the translucent
@@ -13005,17 +13156,6 @@ def generate_wwa_map(radar=False, kind='conv'):
     #     zone-based areas), drawn WITHOUT their own legend so it can be merged
     #     with the SPC entries into one combined legend below. ---
     advisory = (kind == 'advisory')
-    conv = (kind == 'conv')
-    # Convective chart takes every tier (no convective advisory exists); the
-    # other two are the non-convective half, split warn/watch vs. advisory.
-    tiers = None if conv else (_wwa.ADVISORY_TIERS if advisory
-                               else _wwa.WATCH_WARN_TIERS)
-    try:
-        alerts, valid = _wwa.fetch_alerts(extent, winter=True, tiers=tiers,
-                                          convective=conv)
-    except Exception as e:
-        logging.warning(f"WWA alert fetch failed: {e}")
-        alerts, valid = [], None
     try:
         _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
     except Exception as e:
@@ -13027,16 +13167,23 @@ def generate_wwa_map(radar=False, kind='conv'):
 
     # --- SPC watches (the mesoscale discussions live on the dedicated `md`
     #     chart, not here, so this hazard map stays uncluttered). They're
-    #     watches -- they belong on the convective chart only. ---
-    spc = {'watches': 0, 'handles': []}
+    #     watches -- they belong on the convective chart only. Reuses the
+    #     features fetched above for the panel. ---
+    spc = {'watches': 0, 'handles': [], 'watches_info': watch_info}
     if conv:
         try:
-            spc = _wwa.draw_spc_watches(ax, extent)
+            spc = _wwa.draw_spc_watches(ax, extent, feats=watch_feats)
         except Exception as e:
             logging.warning(f"SPC watch overlay skipped: {e}")
 
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
+
+    # --- Hazard LIST panel, in the band reserved beneath the map ---
+    try:
+        _draw_wwa_panel(fig, panel)
+    except Exception as e:
+        logging.warning(f"Hazard list panel skipped: {e}")
 
     # --- One combined 'Active Hazards' legend (NWS families, then SPC watches).
     #     'No active ...' banner when the whole domain is clear. ---
@@ -13104,6 +13251,17 @@ def generate_wwa_map(radar=False, kind='conv'):
              'advisory': 'Advisory'}[kind]
     logging.info(f"{label} chart: {len(alerts)} NWS alert(s), "
                  f"{spc['watches']} SPC watch(es).")
+
+    # --- Full listing to the TERMINAL -- every product drawn, with the wording
+    #     that won't fit in the map panel (the map keeps the top few). ---
+    print(f"\n• Active hazards in view ({len(alerts)} NWS"
+          + (f", {spc['watches']} SPC watch" if conv else "") + "):")
+    try:
+        _wwa.print_alert_summaries(alerts)
+        if conv:
+            _wwa.print_watch_summaries(spc.get('watches_info') or [])
+    except Exception as e:
+        logging.warning(f"Hazard summary print skipped: {e}")
     return out_path
 
 
