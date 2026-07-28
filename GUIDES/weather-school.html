@@ -409,6 +409,15 @@
         </div>
       </div>
       <div class="map-grid" id="remGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Radio Track</h2>
+          <p>The atmosphere is a radio component. It bends signals around the curve of the Earth, mirrors them off charged layers 300 km up, and swallows them whole when the sun misbehaves. Start at the sun, work down to the troposphere.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="radGrid"></div>
     </div>
   </section>
 
@@ -654,7 +663,7 @@
     <div class="tiein">
       <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
       <div class="tiein-grid">
-        <div class="prod"><span class="pn">Surface dew point</span><span class="pd">Map 2-metre dew point to find the moist air &#8212; the raw material for clouds and storms.</span></div>
+        <div class="prod"><span class="pn">Surface dew point</span><span class="pd">Map 2-meter dew point to find the moist air &#8212; the raw material for clouds and storms.</span></div>
         <div class="prod"><span class="pn">Relative humidity suite</span><span class="pd">RH at 925 / 850 / 700 / 500 hPa shows which layers are saturated and where cloud decks will form.</span></div>
         <div class="prod"><span class="pn">PWAT analysis</span><span class="pd">Precipitable water totals the moisture in the whole column &#8212; the deep-tropical-moisture flag for heavy rain.</span></div>
       </div>
@@ -946,7 +955,7 @@
     <div class="tiein">
       <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
       <div class="tiein-grid">
-        <div class="prod"><span class="pn">2-metre temperature</span><span class="pd">The surface temperature analysis &#8212; the ground-level result of exactly the radiation balance you just explored.</span></div>
+        <div class="prod"><span class="pn">2-meter temperature</span><span class="pd">The surface temperature analysis &#8212; the ground-level result of exactly the radiation balance you just explored.</span></div>
         <div class="prod"><span class="pn">Temperature anomaly maps</span><span class="pd">How today departs from the climate normal &#8212; warm and cold air masses lit up against the average.</span></div>
         <div class="prod"><span class="pn">850 hPa temps &amp; thickness</span><span class="pd">Track warm and cold advection aloft &#8212; the heat the wind is moving in to shape tomorrow.</span></div>
       </div>
@@ -989,7 +998,7 @@
       </div>
       <div class="lab-body">
         <div class="lab-canvas-wrap">
-          <canvas class="lab-canvas" id="cv-atmos" aria-label="A vertical slice of the atmosphere from the surface to 100 kilometres, showing the temperature profile through the layers, with a balloon probe you can move up and down."></canvas>
+          <canvas class="lab-canvas" id="cv-atmos" aria-label="A vertical slice of the atmosphere from the surface to 100 kilometers, showing the temperature profile through the layers, with a balloon probe you can move up and down."></canvas>
         </div>
         <div class="lab-side">
           <div class="ctl">
@@ -1016,7 +1025,7 @@
       <summary><span class="tagopt">Math track &#183; Part 1</span> The derivative: a slope you already read <span class="chev">&#9656;</span></summary>
       <div class="mathbox-body">
         <p>Every time you eyeballed that temperature profile, you were reading a <b>derivative</b>. A derivative is nothing but a <b>slope</b>: how fast one thing changes as another changes. How fast temperature changes as you climb is written <span class="mono" style="color:var(--accent-2)">dT/dz</span> &#8212; and meteorologists have been saying it out loud this whole lesson: it's the <b>lapse rate</b>.</p>
-        <div class="eqn">lapse rate &#915; = &minus; dT/dz<span class="note">"how many degrees do I lose per kilometre of climb" &#8212; the minus sign just makes cooling-with-height a positive number</span></div>
+        <div class="eqn">lapse rate &#915; = &minus; dT/dz<span class="note">"how many degrees do I lose per kilometer of climb" &#8212; the minus sign just makes cooling-with-height a positive number</span></div>
         <p>Slide the probe below and watch the <b>tangent line</b> &#8212; the local slope &#8212; tilt as you climb. Where the line leans left, temperature falls with height. Where it flips and leans right, you've hit an <b>inversion</b>: warm over cold, the stable lid from this lesson. The layer boundaries you learned aren't drawn by committee &#8212; they're where <em>the derivative changes sign</em>.</p>
 
         <div class="lab" style="margin:0">
@@ -1100,18 +1109,18 @@
         </div>
         <div class="lab-side">
           <div class="ctl">
-            <label>Low centre <span class="v" id="iso-low-v">984 hPa</span></label>
+            <label>Low center <span class="v" id="iso-low-v">984 hPa</span></label>
             <input type="range" id="iso-low" min="952" max="1008" step="2" value="984">
           </div>
           <div class="ctl">
-            <label>High centre <span class="v" id="iso-high-v">1030 hPa</span></label>
+            <label>High center <span class="v" id="iso-high-v">1030 hPa</span></label>
             <input type="range" id="iso-high" min="1016" max="1044" step="2" value="1030">
           </div>
           <div class="readouts">
             <div class="ro"><span class="k">Under the cursor</span><span class="val" id="iso-probe">&#8212;</span></div>
             <div class="ro"><span class="k">Tightest packing</span><span class="val" id="iso-grad" style="font-size:13px">&#8212;</span></div>
           </div>
-          <div class="verdict" id="iso-verdict"><b>Deepen the low</b>Drag the low centre down and watch the isobars crowd together between the two centres. That crowded corridor is where the wind howls.</div>
+          <div class="verdict" id="iso-verdict"><b>Deepen the low</b>Drag the low center down and watch the isobars crowd together between the two centers. That crowded corridor is where the wind howls.</div>
           <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Move the mouse over the map to probe the pressure at any point &#8212; exactly what a station barometer reports.</p>
         </div>
       </div>
@@ -1194,7 +1203,7 @@
     <div class="tiein">
       <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
       <div class="tiein-grid">
-        <div class="prod"><span class="pn">Surface MSLP analysis</span><span class="pd">The real isobar machine &#8212; sea-level pressure every 4 hPa with the highs and lows labelled.</span></div>
+        <div class="prod"><span class="pn">Surface MSLP analysis</span><span class="pd">The real isobar machine &#8212; sea-level pressure every 4 hPa with the highs and lows labeled.</span></div>
         <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">A single station's pressure trace through time &#8212; watch it dive as a low approaches and snap back behind it.</span></div>
         <div class="prod"><span class="pn">Polar pressure maps</span><span class="pd">MSLP at the ends of the Earth &#8212; with the high-terrain mask you now understand the reason for.</span></div>
       </div>
@@ -1259,7 +1268,7 @@
     </div>
 
     <div class="prose">
-      <p>Play the four classics: nose cold and surface cold &#8594; <b>snow</b>. Strong nose over a <em>deep</em> cold wedge &#8594; <b>sleet</b> rattling off the windows. Strong nose over a <em>shallow</em> sub-freezing skim at the ground &#8594; <b>freezing rain</b>, liquid that becomes glaze on contact. Everything warm &#8594; plain <b>rain</b>. Forecasters agonize over a degree or two in a layer a few hundred metres thick &#8212; now you know why.</p>
+      <p>Play the four classics: nose cold and surface cold &#8594; <b>snow</b>. Strong nose over a <em>deep</em> cold wedge &#8594; <b>sleet</b> rattling off the windows. Strong nose over a <em>shallow</em> sub-freezing skim at the ground &#8594; <b>freezing rain</b>, liquid that becomes glaze on contact. Everything warm &#8594; plain <b>rain</b>. Forecasters agonize over a degree or two in a layer a few hundred meters thick &#8212; now you know why.</p>
     </div>
 
     <div class="fieldnote">
@@ -1411,7 +1420,7 @@
 
     <div class="prose">
       <h2>The other storm: the cyclone itself</h2>
-      <p>Zoom out. The low-pressure systems that sweep the mid-latitudes are storms too &#8212; a thousand kilometres wide, living for a week. And they have a life cycle you can now read fluently, because it's told entirely in fronts: a <b>wave</b> forms on a stationary boundary, the low deepens as warm air rises over the warm front and cold air digs in behind the cold front, and finally the cold front <b>catches</b> the warm front, occludes the system, and cuts the storm off from its warm fuel. Birth, deepening, occlusion, decay &#8212; the Norwegian cyclone model, and it's on every surface map you'll ever read.</p>
+      <p>Zoom out. The low-pressure systems that sweep the mid-latitudes are storms too &#8212; a thousand kilometers wide, living for a week. And they have a life cycle you can now read fluently, because it's told entirely in fronts: a <b>wave</b> forms on a stationary boundary, the low deepens as warm air rises over the warm front and cold air digs in behind the cold front, and finally the cold front <b>catches</b> the warm front, occludes the system, and cuts the storm off from its warm fuel. Birth, deepening, occlusion, decay &#8212; the Norwegian cyclone model, and it's on every surface map you'll ever read.</p>
     </div>
 
     <!-- CYCLONE LAB -->
@@ -1515,7 +1524,7 @@
 
       <div class="defn">
         <span class="term">The warm core &#8212; and why the eye is the low</span>
-        <p>All that released heat makes the storm's core <b>warmer</b> than its surroundings at every height &#8212; the signature <b>warm core</b>. Warm air is light, so the column above the centre weighs less, and Module 04 tells you exactly what that means: <b>lower surface pressure</b>. The deeper the warmth, the lower the pressure, the harder the surrounding air rushes in. The calm, clear <b>eye</b> sits in the middle &#8212; air sinking gently, warming as it compresses.</p>
+        <p>All that released heat makes the storm's core <b>warmer</b> than its surroundings at every height &#8212; the signature <b>warm core</b>. Warm air is light, so the column above the center weighs less, and Module 04 tells you exactly what that means: <b>lower surface pressure</b>. The deeper the warmth, the lower the pressure, the harder the surrounding air rushes in. The calm, clear <b>eye</b> sits in the middle &#8212; air sinking gently, warming as it compresses.</p>
       </div>
 
       <p>Because it's an engine, its <b>speed limit</b> comes from the temperature gap between the hot intake (sea surface) and the cold exhaust (tropopause). Meteorologists call it <b>potential intensity</b> &#8212; the strongest wind this ocean and this atmosphere can support. Real storms rarely reach it, but nothing exceeds it for long.</p>
@@ -1561,7 +1570,7 @@
       <div class="tiein-grid">
         <div class="prod"><span class="pn">Ocean SST &amp; currents</span><span class="pd">The intake gauge &#8212; sea-surface temperature and warm eddies along the storm's path.</span></div>
         <div class="prod"><span class="pn">TC diagnostics</span><span class="pd">Intensity consensus (ADT/SATCON) &#8212; how strong the engine is actually running right now.</span></div>
-        <div class="prod"><span class="pn">Storm shear close-up</span><span class="pd">The storm-centred environment check: is anything about to break the machine?</span></div>
+        <div class="prod"><span class="pn">Storm shear close-up</span><span class="pd">The storm-centered environment check: is anything about to break the machine?</span></div>
       </div>
     </div>
 
@@ -1697,7 +1706,7 @@
             <div class="ro"><span class="k">Best 24-h change</span><span class="val" id="sh-ri">&#8212;</span></div>
           </div>
           <div class="verdict" id="sh-verdict"><b>Start the clock</b>A 35-kt storm gets 72 hours over your chosen environment. See what walks out the other side.</div>
-          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The stacked disks at right are the storm's low-, mid-, and high-level centres. Shear slides them apart &#8212; a tilted stack can't keep its heat over its own core.</p>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The stacked disks at right are the storm's low-, mid-, and high-level centers. Shear slides them apart &#8212; a tilted stack can't keep its heat over its own core.</p>
         </div>
       </div>
     </div>
@@ -1738,7 +1747,7 @@
 
       <div class="defn">
         <span class="term">What the cone is NOT</span>
-        <p>It is <b>not the storm's size</b> &#8212; a compact storm can have a fat cone and a giant storm a skinny one. It is <b>not the damage area</b> &#8212; impacts routinely reach hundreds of kilometres outside it. And it is <b>not a guarantee</b>: by construction, <b>one storm in three leaves the cone</b> somewhere along the forecast. The cone answers exactly one question: <em>where might the centre go?</em></p>
+        <p>It is <b>not the storm's size</b> &#8212; a compact storm can have a fat cone and a giant storm a skinny one. It is <b>not the damage area</b> &#8212; impacts routinely reach hundreds of kilometers outside it. And it is <b>not a guarantee</b>: by construction, <b>one storm in three leaves the cone</b> somewhere along the forecast. The cone answers exactly one question: <em>where might the center go?</em></p>
       </div>
     </div>
 
@@ -1776,12 +1785,12 @@
     </div>
 
     <div class="prose">
-      <p>How to use it like a professional: <b>ignore the skinny black line</b> in the middle &#8212; centre-line fixation is the classic error. If you're anywhere inside the cone, prepare the same way. If you're just outside it, remember the one-in-three rule and watch the trend from advisory to advisory: a cone that keeps <em>shifting toward you</em> matters more than where any single one sits.</p>
+      <p>How to use it like a professional: <b>ignore the skinny black line</b> in the middle &#8212; center-line fixation is the classic error. If you're anywhere inside the cone, prepare the same way. If you're just outside it, remember the one-in-three rule and watch the trend from advisory to advisory: a cone that keeps <em>shifting toward you</em> matters more than where any single one sits.</p>
     </div>
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
-      <p>The deadliest cone mistake is treating its edge as a wall. In <b>Hurricane Ian (2022)</b>, early cones centred on Tampa Bay &#8212; and some coverage read the Fort Myers area as &#8220;spared&#8221; because it sat near the cone's edge. The centre came ashore there. Everyone inside the cone shares the risk; the edge is a statistic, not a shield.</p>
+      <p>The deadliest cone mistake is treating its edge as a wall. In <b>Hurricane Ian (2022)</b>, early cones centered on Tampa Bay &#8212; and some coverage read the Fort Myers area as &#8220;spared&#8221; because it sat near the cone's edge. The center came ashore there. Everyone inside the cone shares the risk; the edge is a statistic, not a shield.</p>
     </div>
 
     <div class="tiein">
@@ -1789,7 +1798,7 @@
       <div class="tiein-grid">
         <div class="prod"><span class="pn">Forecast cones</span><span class="pd">ATL / EPAC / WPAC cones with wind-radii detail, counties, and the intermediate-advisory stamp.</span></div>
         <div class="prod"><span class="pn">Spaghetti &amp; ensembles</span><span class="pd">The member tracks under the hood &#8212; GEFS, ECMWF, and the multi-model consensus.</span></div>
-        <div class="prod"><span class="pn">Marine Key Messages</span><span class="pd">The hazards framed the way NHC wants them read &#8212; impacts first, centre-line last.</span></div>
+        <div class="prod"><span class="pn">Marine Key Messages</span><span class="pd">The hazards framed the way NHC wants them read &#8212; impacts first, center-line last.</span></div>
       </div>
     </div>
 
@@ -1923,10 +1932,10 @@
   </div>
   <div class="wrap">
     <div class="prose">
-      <p class="lead">From orbit, a hurricane's intensity is an educated guess &#8212; pattern-matching cloud shapes (the Dvorak technique) that can miss by a whole category. So the <b>Hurricane Hunters</b> &#8212; Air Force C-130s and NOAA's P-3s &#8212; fly an <b>alpha pattern</b>: straight cuts through the centre from opposite quadrants, again and again. Every pass measures flight-level wind, <b>SFMR</b> surface wind (a radiometer reading the foam on the sea), and extrapolated central pressure, radioed out in <b>HDOB</b> messages every 30 seconds. A <b>dropsonde</b> punched out over the centre falls on a parachute, sampling all the way to the sea &#8212; a Skew-T from inside the eye.</p>
+      <p class="lead">From orbit, a hurricane's intensity is an educated guess &#8212; pattern-matching cloud shapes (the Dvorak technique) that can miss by a whole category. So the <b>Hurricane Hunters</b> &#8212; Air Force C-130s and NOAA's P-3s &#8212; fly an <b>alpha pattern</b>: straight cuts through the center from opposite quadrants, again and again. Every pass measures flight-level wind, <b>SFMR</b> surface wind (a radiometer reading the foam on the sea), and extrapolated central pressure, radioed out in <b>HDOB</b> messages every 30 seconds. A <b>dropsonde</b> punched out over the center falls on a parachute, sampling all the way to the sea &#8212; a Skew-T from inside the eye.</p>
 
       <div class="defn">
-        <span class="term">What a centre pass looks like on the gauges</span>
+        <span class="term">What a center pass looks like on the gauges</span>
         <p>Inbound, the wind climbs to a violent maximum in the <b>eyewall</b> &#8212; then collapses to near calm in seconds as the plane breaks into the <b>eye</b>, while the pressure trace bottoms out in a V. The other eyewall arrives just as suddenly on the way out. That double spike around a calm, low-pressure core is the fingerprint you'll see in the instrument below &#8212; and in real HDOB series.</p>
       </div>
     </div>
@@ -1940,7 +1949,7 @@
       </div>
       <div class="lab-body">
         <div class="lab-canvas-wrap">
-          <canvas class="lab-canvas" id="cv-rec" aria-label="A reconnaissance aircraft flying an alpha pattern through a hurricane in plan view, while strip charts record the wind double-spike and pressure V of each eye crossing, dropping sondes at the centre."></canvas>
+          <canvas class="lab-canvas" id="cv-rec" aria-label="A reconnaissance aircraft flying an alpha pattern through a hurricane in plan view, while strip charts record the wind double-spike and pressure V of each eye crossing, dropping sondes at the center."></canvas>
         </div>
         <div class="lab-side">
           <div class="ctl">
@@ -1951,7 +1960,7 @@
             <div class="ro"><span class="k">Peak wind this flight</span><span class="val" id="rc-max">&#8212;</span></div>
             <div class="ro"><span class="k">Min pressure (extrap)</span><span class="val" id="rc-min">&#8212;</span></div>
           </div>
-          <div class="verdict" id="rc-verdict"><b>On station</b>Watch the traces: wind spikes in each eyewall, dies in the eye, and the pressure V marks the centre fix. Sondes drop at every centre crossing.</div>
+          <div class="verdict" id="rc-verdict"><b>On station</b>Watch the traces: wind spikes in each eyewall, dies in the eye, and the pressure V marks the center fix. Sondes drop at every center crossing.</div>
           <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Crank the intensity: the eyewall spikes sharpen, the pressure V deepens, and the eye tightens &#8212; exactly how a strengthening storm reads from the flight deck.</p>
         </div>
       </div>
@@ -1959,7 +1968,7 @@
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
-      <p>Recon data routinely moves the official intensity <b>10&#8211;20 kt</b> away from the satellite estimate &#8212; in either direction &#8212; and a single centre fix can shift the whole forecast track. When you see &#8220;based on aircraft data&#8221; in an NHC discussion, the cone you're reading was just corrected by people bouncing through the eyewall at 10,000 feet.</p>
+      <p>Recon data routinely moves the official intensity <b>10&#8211;20 kt</b> away from the satellite estimate &#8212; in either direction &#8212; and a single center fix can shift the whole forecast track. When you see &#8220;based on aircraft data&#8221; in an NHC discussion, the cone you're reading was just corrected by people bouncing through the eyewall at 10,000 feet.</p>
     </div>
 
     <div class="tiein">
@@ -2094,7 +2103,7 @@
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
-      <p>The famous <b>540 line</b>: where the 1000&#8211;500 hPa thickness equals 540 decametres, the layer averages near freezing &#8212; the classic first guess at the <b>rain/snow line</b>. It's crude (Module 07's warm nose can override it), but when a forecaster glances at a thickness chart and mutters &#8220;north of 540,&#8221; they're reading column height as temperature, exactly like this instrument.</p>
+      <p>The famous <b>540 line</b>: where the 1000&#8211;500 hPa thickness equals 540 decameters, the layer averages near freezing &#8212; the classic first guess at the <b>rain/snow line</b>. It's crude (Module 07's warm nose can override it), but when a forecaster glances at a thickness chart and mutters &#8220;north of 540,&#8221; they're reading column height as temperature, exactly like this instrument.</p>
     </div>
 
     <div class="tiein">
@@ -2349,7 +2358,7 @@
     <div class="mednote">
       <span class="ttl">Read this first</span>
       <p>This lesson is <b>general education about how drug classes interact with weather</b> &#8212; the same information on public heat-safety guidance and in your pharmacy leaflets, explained properly. It is <b>not medical advice</b>, and it can't account for your particular health, doses, or combinations.</p>
-      <p><b>Never stop, skip, or change a prescribed medication because of the weather.</b> Doing that is often far more dangerous than the heat &#8212; the risk here is managed by <em>adjusting behaviour</em> (shade, timing, hydration, air conditioning), not by adjusting doses. Bring anything here to <b>your doctor or pharmacist</b>; a pharmacist will happily walk through your specific list, free, in about five minutes.</p>
+      <p><b>Never stop, skip, or change a prescribed medication because of the weather.</b> Doing that is often far more dangerous than the heat &#8212; the risk here is managed by <em>adjusting behavior</em> (shade, timing, hydration, air conditioning), not by adjusting doses. Bring anything here to <b>your doctor or pharmacist</b>; a pharmacist will happily walk through your specific list, free, in about five minutes.</p>
     </div>
 
     <div class="prose">
@@ -2377,10 +2386,10 @@
       <summary><span class="tagopt">Optional pharmacology</span> Going deeper: the receptor-level story <span class="chev">&#9656;</span></summary>
       <div class="mathbox-body">
         <p><b>Sweating is cholinergic &#8212; and that's the quirk that matters.</b> Eccrine sweat glands are sympathetically innervated but signal through <b>acetylcholine on muscarinic (M3) receptors</b>, not noradrenaline. So any drug with <b>muscarinic antagonism</b> &#8212; first-generation antihistamines, tricyclics, oxybutynin, benztropine, low-potency antipsychotics &#8212; produces <b>anhidrosis</b> as a direct extension of its side-effect profile. The anticholinergic toxidrome's &#8220;dry as a bone, hot as a hare&#8221; is literally a description of failed thermoregulation.</p>
-        <p><b>The setpoint is dopaminergic and serotonergic.</b> The preoptic anterior hypothalamus integrates thermal input; <b>D2 blockade</b> shifts heat-dissipation behaviour and response thresholds, which is why antipsychotics impair heat tolerance beyond their anticholinergic load &#8212; and, at the extreme, why <b>neuroleptic malignant syndrome</b> presents with hyperthermia and rigidity. In the opposite direction, excess serotonergic activity (<b>serotonin syndrome</b>, 5-HT<sub>2A</sub>-mediated) also produces hyperthermia with clonus and agitation. Both can be mistaken for heat stroke in a hot environment &#8212; the clinical distinction is <b>rigidity</b> (NMS, lead-pipe) versus <b>clonus and hyperreflexia</b> (serotonin syndrome) versus neither (classic heat stroke).</p>
+        <p><b>The setpoint is dopaminergic and serotonergic.</b> The preoptic anterior hypothalamus integrates thermal input; <b>D2 blockade</b> shifts heat-dissipation behavior and response thresholds, which is why antipsychotics impair heat tolerance beyond their anticholinergic load &#8212; and, at the extreme, why <b>neuroleptic malignant syndrome</b> presents with hyperthermia and rigidity. In the opposite direction, excess serotonergic activity (<b>serotonin syndrome</b>, 5-HT<sub>2A</sub>-mediated) also produces hyperthermia with clonus and agitation. Both can be mistaken for heat stroke in a hot environment &#8212; the clinical distinction is <b>rigidity</b> (NMS, lead-pipe) versus <b>clonus and hyperreflexia</b> (serotonin syndrome) versus neither (classic heat stroke).</p>
         <p><b>Cardiovascular ceiling.</b> Heat dissipation needs cutaneous vasodilation plus a rise in cardiac output, largely by heart rate. <b>&#946;<sub>1</sub>-blockade</b> caps the chronotropic response; non-selective agents add <b>&#946;<sub>2</sub>-mediated</b> loss of vasodilation. Layer on a <b>thiazide</b> or <b>loop diuretic</b> reducing plasma volume, and preload, stroke volume, and skin perfusion all fall together &#8212; the frail-elderly heat-wave phenotype in one sentence.</p>
         <p><b>Renal and electrolyte handling.</b> Sweat is hypotonic but voluminous; replacing it with plain water while on an <b>SSRI</b> (SIADH-like effect) or a <b>thiazide</b> risks <b>hyponatraemia</b> &#8212; confusion that mimics heat stroke. <b>Lithium</b> deserves its own line: it's handled like sodium by the proximal tubule, so dehydration drives reabsorption and <b>lithium levels rise</b> &#8212; a genuine toxicity risk in a heat wave, and the standard advice is maintained hydration and level monitoring, decided by the prescriber.</p>
-        <p><b>Cold has its own pharmacology</b>, less discussed: <b>vasodilators</b> and <b>alcohol</b> increase heat loss while creating a false sensation of warmth; <b>beta-blockers</b> can worsen peripheral vasoconstriction and Raynaud's; sedatives blunt shivering and the behavioural drive to seek shelter, which is why hypothermia so often involves alcohol.</p>
+        <p><b>Cold has its own pharmacology</b>, less discussed: <b>vasodilators</b> and <b>alcohol</b> increase heat loss while creating a false sensation of warmth; <b>beta-blockers</b> can worsen peripheral vasoconstriction and Raynaud's; sedatives blunt shivering and the behavioral drive to seek shelter, which is why hypothermia so often involves alcohol.</p>
         <p class="mono" style="font-size:12px;color:var(--ink-faint);letter-spacing:0.02em">Mechanisms are taught here to build intuition, not to guide therapy. Dose, duration, interactions, and individual physiology all change the picture &#8212; that conversation belongs to you and your prescriber.</p>
       </div>
     </details>
@@ -2432,7 +2441,7 @@
 
     <div class="prose">
       <p>The instrument's real lesson is the <b>multiplication</b>. A 33&#176;C afternoon is unremarkable. A 33&#176;C afternoon for someone over 65, on a diuretic and an anticholinergic, in an apartment without air conditioning, is a genuine emergency in slow motion &#8212; and no single one of those factors would have looked alarming on its own. <b>That's</b> why heat-wave deaths cluster in people whose individual risk factors each looked minor.</p>
-      <p>What you actually do with this: nothing about your pills. Everything about your <b>plan</b>. Move activity to early morning, find air conditioning for a few hours a day (libraries, malls, cooling centres &#8212; a few hours genuinely resets the risk), pre-hydrate rather than catching up, wear light loose clothing, and <b>check on the people on your street who match the profile</b>. Then, at your next appointment or pharmacy visit, ask the question the label never answered: <em>&#8220;which of my medications affect how I handle heat, and what should I watch for?&#8221;</em></p>
+      <p>What you actually do with this: nothing about your pills. Everything about your <b>plan</b>. Move activity to early morning, find air conditioning for a few hours a day (libraries, malls, cooling centers &#8212; a few hours genuinely resets the risk), pre-hydrate rather than catching up, wear light loose clothing, and <b>check on the people on your street who match the profile</b>. Then, at your next appointment or pharmacy visit, ask the question the label never answered: <em>&#8220;which of my medications affect how I handle heat, and what should I watch for?&#8221;</em></p>
     </div>
 
     <div class="emerg">
@@ -2467,14 +2476,14 @@
   </div>
   <div class="wrap">
     <div class="prose">
-      <p class="lead">In cold, your body defends its core by <b>sacrificing the shell</b>: blood vessels in the skin and limbs clamp down, keeping warm blood around the organs. Then shivering kicks in &#8212; muscle activity purely to generate heat, at real metabolic cost. Both defences work well, and both have limits. <b>Wind chill</b> is the number describing how much faster you lose the fight: wind strips away the thin layer of air your body has warmed, so 20&#176;F in a 25 mph wind takes exposed skin down as fast as a much colder calm day.</p>
+      <p class="lead">In cold, your body defends its core by <b>sacrificing the shell</b>: blood vessels in the skin and limbs clamp down, keeping warm blood around the organs. Then shivering kicks in &#8212; muscle activity purely to generate heat, at real metabolic cost. Both defenses work well, and both have limits. <b>Wind chill</b> is the number describing how much faster you lose the fight: wind strips away the thin layer of air your body has warmed, so 20&#176;F in a 25 mph wind takes exposed skin down as fast as a much colder calm day.</p>
 
       <div class="defn">
         <span class="term">Frostbite is a clock, not a threshold</span>
         <p>Wind chill charts have a second axis people miss: <b>time to frostbite on exposed skin</b>. At &#8722;15&#176;F wind chill you have about 30 minutes; at &#8722;35&#176;F, about 10; at &#8722;60&#176;F, five. The forecast isn't telling you whether it's dangerous &#8212; it's telling you <em>how long</em> you have.</p>
       </div>
 
-      <p>And the danger that actually fills emergency rooms: <b>cold + exertion + a heart</b>. Cold constricts vessels and raises blood pressure; heavy exertion (shovelling wet snow, pushing a car) spikes demand; cold air can also constrict coronary arteries. Snow-shovelling deaths spike within hours of heavy snowfall, and they are overwhelmingly <b>cardiac</b>, not hypothermic.</p>
+      <p>And the danger that actually fills emergency rooms: <b>cold + exertion + a heart</b>. Cold constricts vessels and raises blood pressure; heavy exertion (shoveling wet snow, pushing a car) spikes demand; cold air can also constrict coronary arteries. Snow-shoveling deaths spike within hours of heavy snowfall, and they are overwhelmingly <b>cardiac</b>, not hypothermic.</p>
     </div>
 
     <!-- COLD LAB -->
@@ -2519,7 +2528,7 @@
       <span class="ttl">&#9888; Hypothermia &#183; recognize the stages</span>
       <p><b>Mild:</b> shivering, cold hands, clumsiness, slurred speech. Get to shelter, remove wet clothing, add dry layers and blankets, warm sweet drinks if fully alert.</p>
       <p><b>Moderate to severe &#8212; call emergency services:</b> <b>shivering stops</b> (a bad sign, not a good one), confusion or apathy, drowsiness, slow weak pulse and breathing. Sometimes &#8220;paradoxical undressing.&#8221; Handle the person <b>gently</b>, insulate them from the ground, cover the head, and do not rub limbs or offer alcohol &#8212; rough handling or rewarming the limbs first can be dangerous. Someone cold and apparently lifeless can still be revived: <b>&#8220;they're not dead until they're warm and dead.&#8221;</b></p>
-      <p><b>Chest pain, pressure, or breathlessness while shovelling snow is a 911 call</b> &#8212; stop immediately, sit down, and get help. Do not &#8220;walk it off.&#8221;</p>
+      <p><b>Chest pain, pressure, or breathlessness while shoveling snow is a 911 call</b> &#8212; stop immediately, sit down, and get help. Do not &#8220;walk it off.&#8221;</p>
     </div>
 
     <div class="fieldnote">
@@ -2532,7 +2541,7 @@
       <div class="tiein-grid">
         <div class="prod"><span class="pn">Surface temp &amp; wind</span><span class="pd">The two wind-chill inputs, mapped &#8212; and the wind field is the part people underestimate.</span></div>
         <div class="prod"><span class="pn">WWA overlay</span><span class="pd">Cold-weather advisories, extreme-cold warnings, and winter-storm products as issued.</span></div>
-        <div class="prod"><span class="pn">Snowfall forecasts</span><span class="pd">Heavy wet snow is the shovelling-cardiac setup &#8212; plan for help before it falls.</span></div>
+        <div class="prod"><span class="pn">Snowfall forecasts</span><span class="pd">Heavy wet snow is the shoveling-cardiac setup &#8212; plan for help before it falls.</span></div>
       </div>
     </div>
 
@@ -2554,11 +2563,11 @@
   </div>
   <div class="wrap">
     <div class="prose">
-      <p class="lead">The dangerous part of smoke isn't the smell &#8212; it's <b>PM2.5</b>, particles under 2.5 micrometres. They're small enough to pass the nose and throat entirely and reach the deepest airways, where they trigger inflammation and cross into the bloodstream. That's why wildfire smoke shows up in emergency-room data as <b>asthma attacks and heart attacks</b>, not just coughs. <b>Ozone</b> is different chemistry, same neighbourhood: it forms on hot sunny afternoons from traffic and industrial emissions, peaks in mid-afternoon, and acts like a chemical sunburn on the airway lining.</p>
+      <p class="lead">The dangerous part of smoke isn't the smell &#8212; it's <b>PM2.5</b>, particles under 2.5 micrometers. They're small enough to pass the nose and throat entirely and reach the deepest airways, where they trigger inflammation and cross into the bloodstream. That's why wildfire smoke shows up in emergency-room data as <b>asthma attacks and heart attacks</b>, not just coughs. <b>Ozone</b> is different chemistry, same neighborhood: it forms on hot sunny afternoons from traffic and industrial emissions, peaks in mid-afternoon, and acts like a chemical sunburn on the airway lining.</p>
 
       <div class="defn">
         <span class="term">Weather decides whether pollution is a problem</span>
-        <p>Emissions are only half the story; <b>ventilation</b> is the other half. Module 06's stability decides it: a deep unstable afternoon mixes pollutants through kilometres of atmosphere and dilutes them. A <b>temperature inversion</b> &#8212; the warm-over-cold lid you met in Module 01 &#8212; caps the mixing depth to a few hundred metres, and the same emissions concentrate into an unbreathable layer. Cold clear nights with light wind build these lids beautifully, which is why valley smog and smoke are usually <em>morning</em> problems.</p>
+        <p>Emissions are only half the story; <b>ventilation</b> is the other half. Module 06's stability decides it: a deep unstable afternoon mixes pollutants through kilometers of atmosphere and dilutes them. A <b>temperature inversion</b> &#8212; the warm-over-cold lid you met in Module 01 &#8212; caps the mixing depth to a few hundred meters, and the same emissions concentrate into an unbreathable layer. Cold clear nights with light wind build these lids beautifully, which is why valley smog and smoke are usually <em>morning</em> problems.</p>
       </div>
     </div>
 
@@ -2571,7 +2580,7 @@
       </div>
       <div class="lab-body">
         <div class="lab-canvas-wrap">
-          <canvas class="lab-canvas" id="cv-ha" aria-label="A valley where emissions either mix through a deep boundary layer or concentrate under a shallow inversion lid, with an air-quality index colour bar responding."></canvas>
+          <canvas class="lab-canvas" id="cv-ha" aria-label="A valley where emissions either mix through a deep boundary layer or concentrate under a shallow inversion lid, with an air-quality index color bar responding."></canvas>
         </div>
         <div class="lab-side">
           <div class="ctl">
@@ -2687,7 +2696,7 @@
       <p>Turn rotation up and switch to velocity: the green/red couplet tightens right where the reflectivity image shows the <b>hook echo</b> &#8212; that comma-tail of precipitation wrapping around the storm's back side. The hook is precipitation being dragged around a rotating updraft, so the two products are describing the same mesocyclone from Module 09, one in water and one in wind. When that couplet gets tight and strong at low levels, a warning goes out.</p>
 
       <h2>What the beam can't see</h2>
-      <p>Here's the part that separates casual radar-watching from actually reading it: <b>the beam climbs</b>. It leaves the antenna at a slight upward tilt, and the Earth curves away beneath it, so the farther out you look, the higher in the storm you're sampling. At 50 km you're seeing the low levels; at 200 km the lowest available beam is kilometres up, sailing clean over the exact low-level rotation and heavy rain you care about.</p>
+      <p>Here's the part that separates casual radar-watching from actually reading it: <b>the beam climbs</b>. It leaves the antenna at a slight upward tilt, and the Earth curves away beneath it, so the farther out you look, the higher in the storm you're sampling. At 50 km you're seeing the low levels; at 200 km the lowest available beam is kilometers up, sailing clean over the exact low-level rotation and heavy rain you care about.</p>
     </div>
 
     <!-- BEAM LAB -->
@@ -2711,7 +2720,7 @@
             <input type="range" id="rb-e" min="0.5" max="6" step="0.5" value="0.5">
           </div>
           <div class="readouts">
-            <div class="ro"><span class="k">Beam centre height</span><span class="val" id="rb-h">&#8212;</span></div>
+            <div class="ro"><span class="k">Beam center height</span><span class="val" id="rb-h">&#8212;</span></div>
             <div class="ro"><span class="k">Lowest level seen</span><span class="val" id="rb-miss" style="font-size:13px">&#8212;</span></div>
           </div>
           <div class="verdict" id="rb-verdict"><b>Push the storm away</b>Slide the storm outward and watch the beam ride up over the part of it you most wanted to see.</div>
@@ -2756,11 +2765,11 @@
   </div>
   <div class="wrap">
     <div class="prose">
-      <p class="lead">First, two families. <b>Geostationary</b> satellites (GOES, Himawari, Meteosat) sit 35,786 km up, orbiting at exactly the speed the Earth turns, so they hover over one spot forever and can film the same hemisphere every few minutes. That's where loops come from. <b>Polar-orbiting</b> satellites fly low &#8212; a few hundred kilometres &#8212; so they see far more sharply, but they only pass over any given place a couple of times a day. Continuous but coarse, or sharp but occasional: pick one, which is why forecasters use both.</p>
+      <p class="lead">First, two families. <b>Geostationary</b> satellites (GOES, Himawari, Meteosat) sit 35,786 km up, orbiting at exactly the speed the Earth turns, so they hover over one spot forever and can film the same hemisphere every few minutes. That's where loops come from. <b>Polar-orbiting</b> satellites fly low &#8212; a few hundred kilometers &#8212; so they see far more sharply, but they only pass over any given place a couple of times a day. Continuous but coarse, or sharp but occasional: pick one, which is why forecasters use both.</p>
 
       <div class="defn">
         <span class="term">Three channels, three atmospheres</span>
-        <p><b>Visible</b> is reflected sunlight &#8212; sharp, intuitive, and completely blind at night. <b>Infrared</b> measures emitted heat, converts it to a <b>brightness temperature</b>, and works in the dark; since the troposphere cools with height (Module 01), <b>cold means high</b>, so IR is really a cloud-top-height map. <b>Water vapour</b> channels see moisture in the middle and upper troposphere &#8212; and their magic trick is showing you the <em>flow itself</em> in air with no clouds at all.</p>
+        <p><b>Visible</b> is reflected sunlight &#8212; sharp, intuitive, and completely blind at night. <b>Infrared</b> measures emitted heat, converts it to a <b>brightness temperature</b>, and works in the dark; since the troposphere cools with height (Module 01), <b>cold means high</b>, so IR is really a cloud-top-height map. <b>Water vapor</b> channels see moisture in the middle and upper troposphere &#8212; and their magic trick is showing you the <em>flow itself</em> in air with no clouds at all.</p>
       </div>
     </div>
 
@@ -2773,7 +2782,7 @@
       </div>
       <div class="lab-body">
         <div class="lab-canvas-wrap">
-          <canvas class="lab-canvas" id="cv-rs" aria-label="The same weather scene rendered as visible, infrared, and water-vapour satellite imagery, showing how each channel reveals different features."></canvas>
+          <canvas class="lab-canvas" id="cv-rs" aria-label="The same weather scene rendered as visible, infrared, and water-vapor satellite imagery, showing how each channel reveals different features."></canvas>
         </div>
         <div class="lab-side">
           <div class="ctl">
@@ -2781,7 +2790,7 @@
             <div class="seg" id="rs-ch">
               <button data-c="vis" aria-pressed="true">Visible</button>
               <button data-c="ir" aria-pressed="false">Infrared</button>
-              <button data-c="wv" aria-pressed="false">Water vapour</button>
+              <button data-c="wv" aria-pressed="false">Water vapor</button>
             </div>
           </div>
           <div class="ctl">
@@ -2802,10 +2811,10 @@
     </div>
 
     <div class="prose">
-      <p>Run the experiment and the lesson lands itself. In <b>visible</b>, the thunderstorm and the low stratus deck look almost identical &#8212; both brilliant white &#8212; and the thin cirrus nearly disappears. Switch to <b>infrared</b> and the deep storm goes bitter cold (dark/enhanced) while the stratus, whose top is warm and low, nearly vanishes into the background. Switch to <b>night</b> and visible goes black entirely, while IR carries on untroubled. And the <b>water-vapour</b> channel throws away the low clouds altogether to show you swirls and dark dry slots in apparently empty sky.</p>
+      <p>Run the experiment and the lesson lands itself. In <b>visible</b>, the thunderstorm and the low stratus deck look almost identical &#8212; both brilliant white &#8212; and the thin cirrus nearly disappears. Switch to <b>infrared</b> and the deep storm goes bitter cold (dark/enhanced) while the stratus, whose top is warm and low, nearly vanishes into the background. Switch to <b>night</b> and visible goes black entirely, while IR carries on untroubled. And the <b>water-vapor</b> channel throws away the low clouds altogether to show you swirls and dark dry slots in apparently empty sky.</p>
 
       <div class="defn">
-        <span class="term">Why forecasters love water vapour</span>
+        <span class="term">Why forecasters love water vapor</span>
         <p>Because it makes the <b>dynamics</b> visible. A dark, sharp-edged dry slot is descending air, usually right behind an upper trough &#8212; the S3/S4 features you learned to hunt at 300 and 500 hPa, drawn in moisture instead of contours. You can watch a shortwave dig and a jet streak's dry surge on a WV loop without a single model field.</p>
       </div>
 
@@ -2820,7 +2829,7 @@
     <div class="tiein">
       <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
       <div class="tiein-grid">
-        <div class="prod"><span class="pn">Satellite suite</span><span class="pd">GOES-East/West, Himawari and Meteosat &#8212; visible, IR, and water-vapour bands over any sector.</span></div>
+        <div class="prod"><span class="pn">Satellite suite</span><span class="pd">GOES-East/West, Himawari and Meteosat &#8212; visible, IR, and water-vapor bands over any sector.</span></div>
         <div class="prod"><span class="pn">RGB composites</span><span class="pd">Multi-channel recipes (GeoColor, Air Mass, Dust, Night Microphysics) with reading guides for each.</span></div>
         <div class="prod"><span class="pn">Passive microwave</span><span class="pd">The channel that <em>can</em> see through cloud tops &#8212; how forecasters find a hurricane's true eyewall structure.</span></div>
       </div>
@@ -2828,6 +2837,492 @@
 
     <div class="prose" style="padding-bottom:40px">
       <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SYNOPTIC S5: VORTICITY ============ -->
+<div class="view" id="view-svort">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S5</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Vorticity &amp; Shortwaves</h1>
+      <p class="sub">&#8220;Vort max approaching&#8221; is the most-used phrase in a forecast discussion and the least-explained. It means spin is arriving &#8212; and spin, correctly read, tells you exactly where the air is rising.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead"><b>Vorticity</b> is just <b>spin</b>. Drop an imaginary paddlewheel into the flow: if it turns counterclockwise (in the Northern Hemisphere), that's <b>positive</b> vorticity. Two completely different things can spin it &#8212; and telling them apart is the whole skill. <b>Curvature</b>: air rounding the base of a trough turns, so it spins. <b>Shear</b>: air moving faster on one side of the paddlewheel than the other pushes it around even in perfectly straight flow. A jet streak's flanks (S3) are shear vorticity factories.</p>
+
+      <div class="defn">
+        <span class="term">Why forecasters care: PVA</span>
+        <p>The rule that matters isn't about vorticity's value but its <b>movement</b>. Where vorticity is <em>increasing</em> because a spin maximum is moving in &#8212; <b>positive vorticity advection</b>, PVA &#8212; the atmosphere responds with <b>rising motion</b>, and rising motion means clouds, precipitation, and falling surface pressure. Downstream (ahead) of a vort max you get PVA and lift; upstream (behind) you get <b>NVA</b>, sinking, and clearing. That's why the ridge behind a trough is sunny.</p>
+      </div>
+
+      <p>The features carrying these spin maxima around are <b>shortwaves</b>: small, fast ripples riding through the big slow <b>longwave</b> pattern. Longwaves set the season's character &#8212; where the ridge and trough live for weeks. Shortwaves are the individual storms, sliding through in a day or two. When a forecaster says a shortwave is &#8220;digging,&#8221; they mean its trough is amplifying southward, and the spin it carries is about to arrive over you.</p>
+    </div>
+
+    <!-- VORTICITY LAB -->
+    <div class="lab" id="lab-sv">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Paddlewheel</span>
+        <span class="s">Instrument S5&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-sv" aria-label="A 500 hPa height field with a shortwave trough, shaded vorticity, and a paddlewheel you can move to feel curvature and shear spin, with rising motion marked downstream of the vorticity maximum."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Trough amplitude <span class="v" id="sv-amp-v">digging</span></label>
+            <input type="range" id="sv-amp" min="10" max="100" step="5" value="65">
+          </div>
+          <div class="ctl">
+            <label>Show</label>
+            <div class="seg" id="sv-show">
+              <button data-s="both" aria-pressed="true">Heights + vorticity</button>
+              <button data-s="hgt" aria-pressed="false">Heights only</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Under the paddlewheel</span><span class="val" id="sv-spin" style="font-size:12.5px">&#8212;</span></div>
+            <div class="ro"><span class="k">Vertical motion</span><span class="val" id="sv-vv" style="font-size:13px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="sv-verdict"><b>Move the paddlewheel</b>Sweep the cursor across the trough. The wheel spins one way in the base, the other way under the ridge &#8212; and the lift is not where the spin is strongest.</div>
+          <div class="legend">
+            <span><i style="background:#ffb020"></i>positive vorticity</span>
+            <span><i style="background:#4a90ff"></i>negative</span>
+            <span><i style="background:#39d98a"></i>PVA &#183; rising</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Sweep across and watch the readout flip. In the <b>trough base</b> the wheel spins hard counterclockwise &#8212; a big positive number &#8212; but the strongest <em>lift</em> sits <b>downstream</b>, ahead of the trough axis, where that spin is being advected in. Under the <b>ridge</b> the wheel reverses, the advection turns negative, and the air sinks. Once you see it this way, a 500 hPa vorticity chart stops being abstract shading and becomes a map of where tomorrow's clouds will be.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The trap that catches everyone: <b>the vort max is not where the weather is</b>. New forecasters put the rain on the bullseye; experienced ones put it <b>downstream</b>, in the PVA. And a vort max moving over a charged baroclinic zone (S1) with a divergent jet quadrant overhead (S3) is the full ignition sequence &#8212; three lessons pointing at the same spot on the map.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">500 hPa heights &amp; vorticity</span><span class="pd">The real chart this instrument imitates &#8212; find the vort max, then look downstream for the weather.</span></div>
+        <div class="prod"><span class="pn">Shortwave axes overlay</span><span class="pd">FrostByte detects and draws trough and ridge axes for you, so the shortwaves are labeled on the map.</span></div>
+        <div class="prod"><span class="pn">Forecast model suite</span><span class="pd">Loop 500 hPa vorticity through time and watch the shortwaves march &#8212; the single most useful forecasting loop there is.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Synoptic track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ REMOTE R3: DUAL-POL ============ -->
+<div class="view" id="view-rdual">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">REMOTE R3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Dual-Pol &amp; Hydrometeor ID</h1>
+      <p class="sub">Old radar told you <em>how much</em> was up there. Modern radar sends two pulses &#8212; one horizontal, one vertical &#8212; and by comparing the echoes it can tell you <em>what</em> it is: rain, hail, snow, or a house.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The trick is <b>shape</b>. A falling raindrop isn't a teardrop &#8212; air resistance squashes it into a hamburger bun, wider than it is tall, and the bigger the drop the flatter it gets. Hail tumbles chaotically, so on average it looks round. Snowflakes are big, fluffy, and mostly air. Tornado debris &#8212; boards, shingles, insulation &#8212; is shaped like nothing in particular and oriented every which way. Send a horizontally polarized pulse and a vertically polarized one, compare what returns, and those differences become measurements.</p>
+
+      <div class="defn">
+        <span class="term">The three numbers</span>
+        <p><b>ZDR</b> (differential reflectivity) compares horizontal to vertical return: <b>high positive ZDR = flat targets = big raindrops</b>; near zero = round or tumbling (hail); slightly negative happens with odd shapes. <b>CC</b> (correlation coefficient) measures how <em>consistently</em> shaped the targets in a beam volume are: <b>near 1.0 = uniform</b> (all rain, all snow), and <b>below about 0.9 = a jumble</b> &#8212; mixed phases, or debris. <b>KDP</b> (specific differential phase) tracks liquid water content and, unlike reflectivity, isn't fooled by a few giant hailstones.</p>
+      </div>
+
+      <p>Put them together and you can do genuine forensics. A 65 dBZ core with <b>low ZDR</b> is hail, not a monsoon &#8212; reflectivity alone can't tell those apart, because size dominates the echo. A bright band (R1) shows up as a ring of <b>high ZDR with dipping CC</b>, because melting snowflakes are wet, floppy, and inconsistent. And the one that matters most at 2 a.m.:</p>
+
+      <div class="defn">
+        <span class="term">The debris ball &#8212; radar confirmation of a tornado</span>
+        <p>When a tornado lofts real debris, the radar sees a target population that is <b>large, randomly shaped, and randomly oriented</b>. That produces an unmistakable trio at the couplet: decent reflectivity, <b>ZDR near or below zero</b>, and <b>CC collapsing well below 0.9</b>. That combination is a <b>tornadic debris signature</b> &#8212; and it means a tornado is <em>on the ground right now, doing damage</em>. It's the difference between a warning that says &#8220;radar indicated&#8221; and one that says &#8220;confirmed.&#8221;</p>
+      </div>
+    </div>
+
+    <!-- DUAL-POL LAB -->
+    <div class="lab" id="lab-rd">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Forensics Panel</span>
+        <span class="s">Instrument R3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-rd" aria-label="A dual-polarization panel showing target shapes and the resulting reflectivity, ZDR and correlation coefficient values for rain, big drops, hail, snow, melting layer, and tornado debris."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>What's in the beam?</label>
+            <div class="seg" id="rd-tgt">
+              <button data-t="rain" aria-pressed="true">Light rain</button>
+              <button data-t="big" aria-pressed="false">Big drops</button>
+              <button data-t="hail" aria-pressed="false">Hail</button>
+              <button data-t="snow" aria-pressed="false">Snow</button>
+              <button data-t="melt" aria-pressed="false">Melting layer</button>
+              <button data-t="debris" aria-pressed="false">Tornado debris</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Z &#183; reflectivity</span><span class="val" id="rd-z">&#8212;</span></div>
+            <div class="ro"><span class="k">ZDR</span><span class="val" id="rd-zdr">&#8212;</span></div>
+            <div class="ro"><span class="k">CC</span><span class="val" id="rd-cc">&#8212;</span></div>
+            <div class="ro"><span class="k">Verdict</span><span class="val" id="rd-id" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="rd-verdict"><b>Read the trio</b>Reflectivity alone is ambiguous. Add ZDR and CC and the target identifies itself.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">The panel draws the actual target shapes the radar is comparing &#8212; flat drops, tumbling stones, fluffy flakes, random debris &#8212; beside the two polarized pulses.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Dual-pol also finds things that aren't weather at all: <b>birds and bats</b> show low CC (they're not shaped like drops), <b>ground clutter</b> shows chaotic values, and a <b>smoke plume</b> from a large fire has its own signature. When you see a forecaster say &#8220;that's biological,&#8221; they're reading CC. The same physics that confirms tornadoes also cleans junk off the map.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">MRMS radar</span><span class="pd">Reflectivity and QPE built from the dual-pol era's better rain estimates &#8212; KDP is why modern QPE beats the old Z-R relationship.</span></div>
+        <div class="prod"><span class="pn">Winterized radar</span><span class="pd">Precip-type coloring leans on exactly these variables to separate rain, mix, and snow.</span></div>
+        <div class="prod"><span class="pn">WWA overlay</span><span class="pd">When a warning upgrades to &#8220;confirmed tornado,&#8221; a debris signature is often the reason &#8212; watch the polygons change.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Remote sensing track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ RADIO D1: SPACE WEATHER ============ -->
+<div class="view" id="view-dspace">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">RADIO D1</span><span class="eyebrow">Track flagship</span></div>
+      <h1>Space Weather</h1>
+      <p class="sub">Everything else in this course happens in the bottom 15 km of air. This lesson starts 150 million kilometers away, because the sun has weather too &#8212; and its storms reach us.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">The sun is a churning ball of plasma with a magnetic field that tangles, snaps, and reorganizes on an <b>11-year cycle</b>. At solar minimum its face is nearly blank. At maximum it's freckled with <b>sunspots</b> &#8212; cooler regions where intense magnetism has bottled up the flow &#8212; and those spots are where the violence happens. Two kinds of violence matter to us, and confusing them is the classic beginner's error.</p>
+
+      <div class="defn">
+        <span class="term">Flares vs. CMEs &#8212; light versus matter</span>
+        <p>A <b>solar flare</b> is a flash of <b>electromagnetic radiation</b> &#8212; X-rays and extreme UV. It travels at the speed of light, so it arrives in <b>8 minutes</b> with no warning whatsoever, and its effect is on the daylit side of Earth only. A <b>coronal mass ejection</b> (CME) is a physical <b>cloud of plasma</b> blasted outward. It's slow by comparison &#8212; typically <b>1 to 3 days</b> in transit &#8212; which is why space-weather forecasters can actually warn you about it. Flares cause radio blackouts; CMEs cause geomagnetic storms and aurora.</p>
+      </div>
+
+      <p>Three numbers do most of the work. <b>Sunspot number</b> and <b>F10.7</b> (radio flux at 10.7 cm) measure how active and how ionizing the sun currently is &#8212; high values mean a well-charged ionosphere and, as the next lesson shows, excellent long-distance radio. The <b>Kp index</b> (0&#8211;9) measures how disturbed Earth's magnetic field is right now: below 4 is quiet, 5 or more is an official <b>geomagnetic storm</b>, and 7+ pushes aurora deep into the mid-latitudes. And the <b>R-scale</b> (R1&#8211;R5) rates radio blackouts from ongoing flares.</p>
+    </div>
+
+    <!-- SPACE WX LAB -->
+    <div class="lab" id="lab-dw">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Sun-Earth Line</span>
+        <span class="s">Instrument D1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-dw" aria-label="The sun and Earth with a flare's light arriving in minutes and a coronal mass ejection's plasma cloud traveling for days, compressing the magnetosphere and driving the auroral oval equatorward."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Event</label>
+            <div class="seg" id="dw-ev">
+              <button data-e="quiet" aria-pressed="true">Quiet sun</button>
+              <button data-e="flare" aria-pressed="false">X-class flare</button>
+              <button data-e="cme" aria-pressed="false">CME impact</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Solar cycle phase <span class="v" id="dw-cyc-v">rising</span></label>
+            <input type="range" id="dw-cyc" min="0" max="100" step="5" value="60">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Kp index</span><span class="val" id="dw-kp">&#8212;</span></div>
+            <div class="ro"><span class="k">F10.7 flux</span><span class="val" id="dw-f107">&#8212;</span></div>
+            <div class="ro"><span class="k">Aurora reaches</span><span class="val" id="dw-aur" style="font-size:12.5px">&#8212;</span></div>
+            <div class="ro"><span class="k">Radio blackout</span><span class="val" id="dw-r" style="font-size:12.5px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="dw-verdict"><b>Fire the sun</b>Try a flare, then a CME. Watch what arrives instantly and what takes days &#8212; and which one lights the sky.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>The aurora itself is the visible receipt: charged particles funneled down Earth's magnetic field lines slam into the thermosphere (Module 01's top layer, 100&#8211;300 km up) and make oxygen and nitrogen glow &#8212; green from atomic oxygen low down, red higher up, purple-blue from nitrogen. The <b>auroral oval</b> is normally a ring parked over the poles; a geomagnetic storm <b>expands it equatorward</b>, which is exactly why a Kp of 8 puts northern lights over the Lower 48.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The benchmark event is the <b>Carrington Event of 1859</b>: aurora reported near the tropics, and telegraph lines that sparked, shocked operators, and in some cases kept working with their batteries disconnected &#8212; running purely on induced current. A repeat today would be a grid and satellite problem, not just a radio one. That's why space-weather forecasting exists as a government service at all.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Space weather dashboard</span><span class="pd">Kp, solar wind, flare activity and alerts on one panel &#8212; the numbers from this lesson, live.</span></div>
+        <div class="prod"><span class="pn">Aurora forecast</span><span class="pd">The OVATION auroral oval on a polar map: where the ring sits tonight and how far south it reaches.</span></div>
+        <div class="prod"><span class="pn">HF propagation suite</span><span class="pd">The consequences &#8212; MUF, foF2 and absorption maps, which the next two lessons teach you to read.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="dionos">Next: The Ionosphere &amp; HF &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ RADIO D2: IONOSPHERE ============ -->
+<div class="view" id="view-dionos">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">RADIO D2</span><span class="eyebrow">Specialty track</span></div>
+      <h1>The Ionosphere &amp; HF</h1>
+      <p class="sub">A five-watt radio in Georgia can be heard in New Zealand. Not by punching through space &#8212; by bouncing off a mirror the sun builds fresh every morning, 300 km overhead.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Up where the air is thin (Module 01's thermosphere), solar UV knocks electrons loose from atoms, leaving a charged layer: the <b>ionosphere</b>. Charged gas refracts radio waves &#8212; and if the bend is strong enough, the wave curves all the way back to Earth. To the operator it behaves like a mirror in the sky, and one bounce (a <b>hop</b>) can cover up to about 4,000 km. Chain a few hops and you're on the far side of the planet.</p>
+
+      <div class="defn">
+        <span class="term">The layers, and what each one does to you</span>
+        <p><b>D region</b> (~60&#8211;90 km) is the villain: too dense to reflect HF, it just <b>absorbs</b>. It exists only in daylight and vanishes after sunset. <b>E region</b> (~100 km) gives short hops and occasionally goes wildly, patchily reflective &#8212; <b>sporadic E</b>, the summer surprise that opens VHF. <b>F2 region</b> (~250&#8211;400 km) is the workhorse: highest, most charged, and responsible for nearly all long-distance HF.</p>
+      </div>
+
+      <p>Two numbers govern everything. <b>foF2</b> is the highest frequency the F2 layer can reflect straight up &#8212; a direct measure of how well-charged it is. <b>MUF</b>, the maximum usable frequency for a given path, is higher than foF2 because a shallow bounce needs less bending than a vertical one. Go above the MUF and your signal sails into space. Go too far below it and the D region eats you &#8212; that lower bound is the <b>LUF</b>. Working HF means picking a band that sits in the window between them, and that window <b>moves all day</b>.</p>
+    </div>
+
+    <!-- IONOSPHERE LAB -->
+    <div class="lab" id="lab-di">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Sky Mirror</span>
+        <span class="s">Instrument D2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-di" aria-label="A ray-trace of radio waves leaving an antenna at several angles: low frequencies reflect off the ionosphere and return to Earth, high frequencies punch through into space, and a skip zone of no reception appears near the transmitter."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Frequency <span class="v" id="di-f-v">14 MHz</span></label>
+            <input type="range" id="di-f" min="2" max="40" step="1" value="14">
+          </div>
+          <div class="ctl">
+            <label>Time of day</label>
+            <div class="seg" id="di-tod">
+              <button data-t="day" aria-pressed="true">Midday</button>
+              <button data-t="night" aria-pressed="false">Night</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Solar activity <span class="v" id="di-s-v">moderate</span></label>
+            <input type="range" id="di-s" min="0" max="100" step="5" value="55">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">foF2</span><span class="val" id="di-fof2">&#8212;</span></div>
+            <div class="ro"><span class="k">MUF (3000 km)</span><span class="val" id="di-muf">&#8212;</span></div>
+            <div class="ro"><span class="k">Skip zone</span><span class="val" id="di-skip">&#8212;</span></div>
+            <div class="ro"><span class="k">Verdict</span><span class="val" id="di-ok" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="di-verdict"><b>Tune the band</b>Raise the frequency until the rays stop coming back &#8212; you've just found the MUF by ear, the way operators actually do it.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Notice the <b>skip zone</b> the instrument draws: a doughnut of silence between your ground-wave range and where the first hop lands. Someone 300 km away may not hear you at all while someone 3,000 km away hears you perfectly. That surprises everyone the first time, and it's a pure consequence of the geometry.</p>
+
+      <p>Then flip to <b>night</b>. The D region evaporates, so absorption disappears and the low bands (160, 80, 40 m) come alive. But the F2 layer also loses charge without sunlight, so foF2 falls and the <b>high bands close</b>. That's the daily rhythm of HF: high frequencies by day, low frequencies by night. The transition itself is the sweet spot &#8212; along the <b>gray line</b>, the moving terminator between day and night, the D region has collapsed while the F2 layer is still charged. For a little while, both effects favor you, and operators chase that line around the world.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>This is why the 11-year cycle matters to a hobbyist. At <b>solar maximum</b>, foF2 runs high and 10 m and 6 m open for worldwide contacts on a few watts. At <b>solar minimum</b>, those same bands can sit dead for months while the low bands carry everything. Same antenna, same radio &#8212; a different sun.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">MUF &amp; foF2 maps</span><span class="pd">Global maximum-usable-frequency and F2 critical-frequency charts &#8212; this instrument's numbers on the real ionosphere.</span></div>
+        <div class="prod"><span class="pn">Gray-line map</span><span class="pd">The day/night terminator drawn for right now, so you can chase the enhancement around the planet.</span></div>
+        <div class="prod"><span class="pn">Band conditions</span><span class="pd">A per-band readout of what's open, built on the same solar inputs from D1.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="dblack">Next: Blackouts &amp; Absorption &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ RADIO D3: BLACKOUTS ============ -->
+<div class="view" id="view-dblack">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">RADIO D3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Blackouts &amp; Absorption</h1>
+      <p class="sub">The sun gives HF radio its mirror. The same sun can take the whole band away in under a minute &#8212; and knowing which kind of outage you're in tells you whether to wait ten minutes or two days.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">When an <b>X-ray flare</b> hits, its energy doesn't reach the F2 layer where the useful reflection happens &#8212; it dumps into the <b>D region</b>, the absorbing layer far below. Suddenly that layer is far denser than usual, and every HF signal trying to pass through on its way up (and back down) gets eaten. This is a <b>sudden ionospheric disturbance</b>: the bands go from busy to graveyard-silent in seconds, on the <b>daylit half of the planet only</b>. Because it's driven by light, it starts with the flare and fades as the flare fades &#8212; minutes to an hour or two.</p>
+
+      <div class="defn">
+        <span class="term">Three outages with three different clocks</span>
+        <p><b>Flare blackout (R-scale, minutes to hours):</b> D-region absorption on the dayside. Lowest frequencies suffer worst. Wait it out. <b>Polar cap absorption (hours to days):</b> energetic protons follow field lines into the polar caps, so <b>routes crossing the poles</b> fail while mid-latitude paths are fine &#8212; reroute rather than wait. <b>Ionospheric storm (a day or more):</b> a CME's geomagnetic storm churns the F2 layer itself, so foF2 collapses and the MUF crashes; the mirror hasn't been blocked, it's been degraded. The aurora is beautiful and the bands are ruined at the same time.</p>
+      </div>
+    </div>
+
+    <!-- ABSORPTION LAB -->
+    <div class="lab" id="lab-db">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Absorption Map</span>
+        <span class="s">Instrument D3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-db" aria-label="A world map showing D-region absorption concentrated on the sunlit hemisphere during a flare, polar cap absorption during a proton event, and degraded mid-latitude propagation during an ionospheric storm."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Event type</label>
+            <div class="seg" id="db-ev">
+              <button data-e="quiet" aria-pressed="true">Quiet</button>
+              <button data-e="flare" aria-pressed="false">Flare (R3)</button>
+              <button data-e="proton" aria-pressed="false">Proton event</button>
+              <button data-e="storm" aria-pressed="false">Geomagnetic storm</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Your band <span class="v" id="db-f-v">14 MHz</span></label>
+            <input type="range" id="db-f" min="2" max="30" step="1" value="14">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Absorption</span><span class="val" id="db-abs">&#8212;</span></div>
+            <div class="ro"><span class="k">Expect it to last</span><span class="val" id="db-dur" style="font-size:12.5px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="db-verdict"><b>Diagnose the outage</b>Each event has a different footprint. Where it hits tells you what it is &#8212; and what to do about it.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Absorption scales roughly as 1/frequency&#178;, so the low bands take the beating first. During a moderate flare, 28 MHz may be fine while 3.5 MHz is gone.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Drop the frequency slider during a flare and watch the damage climb: absorption goes roughly as <b>1/f&#178;</b>, so 80 m dies while 10 m shrugs. That's the practical response to a blackout &#8212; <b>go higher</b>, if the MUF still allows it. During a <b>proton event</b>, look at the footprint instead: the polar caps are the casualty, so a transatlantic path over Greenland fails while the same distance farther south works fine. Airlines make the same decision, rerouting polar flights for exactly this reason.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Emergency communicators plan around this. After a big flare, HF nets that were rock-solid go silent precisely when they're needed &#8212; so the standard practice is to have a <b>higher-frequency alternative, a lower one, and a non-HF fallback</b>. A blackout is not equipment failure; it's the ionosphere doing something predictable that you can plan for.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">D-region absorption (DRAP)</span><span class="pd">NOAA's absorption model mapped globally &#8212; the flare footprint from this instrument, live.</span></div>
+        <div class="prod"><span class="pn">Space weather dashboard</span><span class="pd">Flare alerts, proton flux, and Kp: which of the three outages you're actually in.</span></div>
+        <div class="prod"><span class="pn">Aurora forecast</span><span class="pd">During an ionospheric storm, the auroral oval shows you where the F2 layer is being torn up.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="dtropo">Next: Tropospheric Ducting &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ RADIO D4: TROPO DUCTING ============ -->
+<div class="view" id="view-dtropo">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">RADIO D4</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Tropospheric Ducting</h1>
+      <p class="sub">Above 30 MHz the ionosphere mostly stops helping, and signals are supposed to die at the horizon. Then an ordinary temperature inversion turns the lowest kilometer of air into a waveguide, and a repeater 400 miles away appears out of nowhere.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">VHF and UHF travel in nearly straight lines, so range is normally limited by the curve of the Earth &#8212; the same geometry that made the radar beam climb in R1. But radio waves bend a little in air, and how much depends on the <b>refractive index</b>, which is set by temperature, pressure, and above all <b>moisture</b>. Stack the atmosphere the wrong way and the bending becomes strong enough to <b>curve the beam downward faster than the Earth curves away</b>. At that point the signal is trapped, bouncing between the ground and an invisible ceiling: a <b>duct</b>.</p>
+
+      <div class="defn">
+        <span class="term">The recipe: warm and dry over cool and moist</span>
+        <p>Ducts form where the refractive index drops sharply with height &#8212; which means a <b>temperature inversion</b> (Module 01's warm-over-cold) with <b>dry air sitting on moist air</b>. Three classic setups: the <b>marine layer</b>, where cool damp ocean air sits under a warm dry subsidence inversion (the West Coast's summer standard, and why coastal VHF paths can run for hundreds of miles); <b>nocturnal radiation inversions</b> on clear calm nights inland; and the <b>subsidence inversion</b> under a strong high-pressure system, which can duct over an entire region for days.</p>
+      </div>
+    </div>
+
+    <!-- DUCT LAB -->
+    <div class="lab" id="lab-dt">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Waveguide</span>
+        <span class="s">Instrument D4&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-dt" aria-label="A side view where VHF rays either escape upward in a normal atmosphere or bend back down and skip along inside a low-level duct created by a temperature inversion, dramatically extending range."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Inversion strength <span class="v" id="dt-inv-v">moderate</span></label>
+            <input type="range" id="dt-inv" min="0" max="100" step="5" value="55">
+          </div>
+          <div class="ctl">
+            <label>Duct depth <span class="v" id="dt-h-v">300 m</span></label>
+            <input type="range" id="dt-h" min="80" max="900" step="20" value="300">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Refractivity gradient</span><span class="val" id="dt-grad" style="font-size:13px">&#8212;</span></div>
+            <div class="ro"><span class="k">Usable range</span><span class="val" id="dt-range">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="dt-verdict"><b>Build a duct</b>Strengthen the inversion until the rays stop escaping. The moment they turn back down, your range multiplies.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Ducting is frequency-dependent: a shallow duct traps only higher frequencies, so 70 cm may duct beautifully while 2 m stays local.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>One caution worth internalizing: a duct only helps if <b>both stations are inside it</b>. Get above the inversion &#8212; up a mountain, or in an aircraft &#8212; and the duct is useless to you; the trapped energy is down there, not up here. That's why the best ducting contacts are often made from sea level, and why mountaintop operators can miss an opening their coastal friends are enjoying.</p>
+      <p>The same physics matters far beyond hobby radio. Ducting extends radar horizons (and creates false low-level echoes &#8212; some of R1's ground clutter is a duct carrying the beam farther than it should go), it lets distant TV and cell signals interfere with local ones, and it's operationally critical to naval radar and communications.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The tell that an opening is coming doesn't involve a radio at all: a <b>strong summer high</b> parked offshore, a coastal <b>marine layer</b> with fog or low stratus, or a <b>clear calm night</b> with the temperature and dew point converging (Module 03's fog signature). If the weather looks like fog is forming, check the bands &#8212; the same inversion does both.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Tropospheric ducting maps</span><span class="pd">Forecast duct strength and height across regions &#8212; where the waveguide is set up tonight.</span></div>
+        <div class="prod"><span class="pn">Soundings</span><span class="pd">Find the inversion yourself on a Skew-T: the temperature kink and the dry layer above it are the duct.</span></div>
+        <div class="prod"><span class="pn">Surface analysis</span><span class="pd">Spot the sprawling high and the marine layer that build ducts in the first place.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Radio track complete &#8212; back to the map</button></div>
     </div>
   </div>
 </div>
@@ -2882,27 +3377,34 @@
     {n:"S2", id:"sthick", title:"Thickness & the Thermal Wind", obj:"Why cold columns are short, warm columns are tall, and the jet stream has no choice but to exist.", tags:["Thickness","540 line","Shear"], ready:true},
     {n:"S3", id:"sjet", title:"Jet Streaks & Their Quadrants", obj:"The fast cores inside the jet, and the four quadrants that decide where surface lows are born.", tags:["Jet streak","Divergence"], ready:true},
     {n:"S4", id:"stopdown", title:"The Top-Down Method", obj:"The forecaster's workflow: start at 300 hPa and interrogate every level down to the surface.", tags:["300\u2192sfc","Workflow"], ready:true, flag:true},
-    {n:"S5", id:null, title:"Vorticity & Shortwaves", obj:"Spin in the flow, the waves that carry it, and why 'vort max' is forecaster shorthand for trouble.", tags:["Vorticity","Shortwaves"], ready:false}
+    {n:"S5", id:"svort", title:"Vorticity & Shortwaves", obj:"Spin in the flow, the waves that carry it, and why 'vort max' is forecaster shorthand for trouble.", tags:["Vorticity","Shortwaves","PVA"], ready:true}
   ];
   renderCards(MODULES, document.getElementById("mapGrid"), "MODULE");
   renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
   var HUMAN = [
     {n:"H1", id:"hheat", title:"Heat &amp; the Body", obj:"How you shed heat, why humidity breaks the system, and the difference between exhaustion and a medical emergency.", tags:["WBGT","Heat index","Sweat"], ready:true},
     {n:"H2", id:"hmeds", title:"Medications &amp; Weather", obj:"How common drug classes change your heat and cold tolerance \u2014 the mechanisms, plainly, with the pharmacology available underneath.", tags:["Thermoregulation","Drug classes"], ready:true, flag:true},
-    {n:"H3", id:"hcold", title:"Cold &amp; the Body", obj:"Wind chill and frostbite clocks, hypothermia's stages, and why shovelling snow kills more people than the cold itself.", tags:["Wind chill","Hypothermia","Cardiac"], ready:true},
+    {n:"H3", id:"hcold", title:"Cold &amp; the Body", obj:"Wind chill and frostbite clocks, hypothermia's stages, and why shoveling snow kills more people than the cold itself.", tags:["Wind chill","Hypothermia","Cardiac"], ready:true},
     {n:"H4", id:"hair", title:"Air Quality &amp; Pressure", obj:"Smoke, ozone, dust and pollen \u2014 plus what falling barometric pressure does to joints, sinuses, and migraines.", tags:["PM2.5","Ozone","Barometric"], ready:true}
   ];
   renderCards(SYNOPTIC, document.getElementById("synGrid"), "SYNOPTIC");
   var REMOTE = [
     {n:"R1", id:"rradar", title:"Reading Radar", obj:"How a radar turns echoes into a storm \u2014 reflectivity, velocity, the signatures that matter, and the beam's blind spots.", tags:["dBZ","Doppler","Hook echo"], ready:true},
-    {n:"R2", id:"rsat", title:"Reading Satellite", obj:"Visible, infrared, and water-vapour channels: three different sensors seeing three different atmospheres.", tags:["IR","Water vapour","Brightness temp"], ready:true},
-    {n:"R3", id:null, title:"Dual-Pol &amp; Hydrometeor ID", obj:"How a modern radar tells hail from rain from debris \u2014 and what a tornado's debris ball looks like.", tags:["ZDR","CC","Debris ball"], ready:false}
+    {n:"R2", id:"rsat", title:"Reading Satellite", obj:"Visible, infrared, and water-vapor channels: three different sensors seeing three different atmospheres.", tags:["IR","Water vapor","Brightness temp"], ready:true},
+    {n:"R3", id:"rdual", title:"Dual-Pol &amp; Hydrometeor ID", obj:"How a modern radar tells hail from rain from debris \u2014 and what a tornado's debris ball looks like.", tags:["ZDR","CC","Debris ball"], ready:true}
   ];
   renderCards(HUMAN, document.getElementById("humGrid"), "APPLIED");
+  var RADIO = [
+    {n:"D1", id:"dspace", title:"Space Weather", obj:"The sun's weather, and why a flare 150 million km away can silence a radio in seconds.", tags:["Flares","CMEs","Kp index"], ready:true, flag:true},
+    {n:"D2", id:"dionos", title:"The Ionosphere &amp; HF", obj:"How charged layers mirror shortwave signals around the planet \u2014 MUF, skip zones, and the day/night flip.", tags:["foF2","MUF","Skip zone"], ready:true},
+    {n:"D3", id:"dblack", title:"Blackouts &amp; Absorption", obj:"When the same sun that enables long-distance radio takes it away: D-region absorption, polar routes, and aurora.", tags:["DRAP","R-scale","Aurora"], ready:true},
+    {n:"D4", id:"dtropo", title:"Tropospheric Ducting", obj:"Down at VHF and above, an ordinary temperature inversion becomes a waveguide hundreds of miles long.", tags:["Ducting","Inversions","VHF"], ready:true}
+  ];
   renderCards(REMOTE, document.getElementById("remGrid"), "REMOTE");
+  renderCards(RADIO, document.getElementById("radGrid"), "RADIO");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -3708,7 +4210,7 @@
         ctx.strokeStyle = (lev%20===0) ? "rgba(228,238,248,0.6)" : "rgba(228,238,248,0.33)";
         march(lev);
       }
-      // centre markers
+      // center markers
       ctx.font="700 26px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
       ctx.fillStyle="#ff6a45"; ctx.fillText("L", LC.u*W, LC.v*H);
       ctx.fillStyle="#4a90ff"; ctx.fillText("H", HC.u*W, HC.v*H);
@@ -3731,9 +4233,9 @@
         document.getElementById("iso-probe").textContent = "\u2014";
       }
       var v=document.getElementById("iso-verdict");
-      if(st.low<=960) v.innerHTML="<b>That's a monster</b>A "+st.low+" hPa low packs the isobars into a wall \u2014 "+desc+" between the centres. Real storms this deep make the news.";
+      if(st.low<=960) v.innerHTML="<b>That's a monster</b>A "+st.low+" hPa low packs the isobars into a wall \u2014 "+desc+" between the centers. Real storms this deep make the news.";
       else if(per100>=4) v.innerHTML="<b>Tight corridor</b>The squeeze between the low and the high is where the isobars crowd \u2014 and where the strongest wind lives.";
-      else v.innerHTML="<b>Deepen the low</b>Drag the low centre down and watch the isobars crowd together between the two centres. That crowded corridor is where the wind howls.";
+      else v.innerHTML="<b>Deepen the low</b>Drag the low center down and watch the isobars crowd together between the two centers. That crowded corridor is where the wind howls.";
     }
     var bound=false;
     function bind(){
@@ -4271,7 +4773,7 @@
         stage="Occluded \u2014 mature";
         vmsg="The faster cold front has caught the warm front and lifted the warm sector off the ground \u2014 the purple occlusion. Cut off from its fuel, the low fills and winds down over the next couple of days.";
       }
-      // low centre
+      // low center
       ctx.fillStyle="#ff6a45"; ctx.font="700 24px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle";
       ctx.fillText("L", cx, cy-2);
       ctx.font="10px ui-monospace, monospace"; ctx.fillText(p+"", cx, cy+16);
@@ -4358,7 +4860,7 @@
   var MovTherm = (function(){
     var cv = document.getElementById("cv-mvt");
     var st = {u:15, heat:false};
-    var sim = {t:0, xc:0.05, xb:0.3, hist:[]};   // bubble centre, balloon x (fractions)
+    var sim = {t:0, xc:0.05, xb:0.3, hist:[]};   // bubble center, balloon x (fractions)
     var raf=0, running=false;
     var XS=0.62;                                  // station x (fraction)
     function baseT(){ return 15 + (st.heat? Math.min(8, sim.q) : 0); }
@@ -4821,7 +5323,7 @@
       document.getElementById("gn-limit").textContent=lim;
       var v=document.getElementById("gn-verdict");
       if(pct<15) v.innerHTML="<b>Not today</b>The cluster fires convection and watches it die. "+(lim.charAt(0).toUpperCase()+lim.slice(1))+" \u2014 and one missing ingredient is a veto, not a discount.";
-      else if(pct<50) v.innerHTML="<b>Worth watching</b>Some banding, a hint of a centre. This is invest territory \u2014 the outlook map would shade this yellow or orange and wait for the weak ingredient to improve.";
+      else if(pct<50) v.innerHTML="<b>Worth watching</b>Some banding, a hint of a center. This is invest territory \u2014 the outlook map would shade this yellow or orange and wait for the weak ingredient to improve.";
       else v.innerHTML="<b>Genesis likely</b>Curved bands wrapping a persistent core over hot water in calm, moist air \u2014 expect advisories. Every dial you set is on the forecaster's morning checklist.";
     }
     var bound=false;
@@ -5030,7 +5532,7 @@
       ctx.clearRect(0,0,W,H);
       ctx.fillStyle="rgba(8,19,31,0.35)"; ctx.fillRect(0,0,W,H);
       var y0=H*0.52, coast=W*0.42, m2px=H*0.042;
-      var h = 3.0*Math.pow(st.v/100,2)*(0.6+0.4*st.size)*SHELF[st.shelf];   // metres
+      var h = 3.0*Math.pow(st.v/100,2)*(0.6+0.4*st.size)*SHELF[st.shelf];   // meters
       function landE(x){ return Math.pow(Math.max(0,(x-coast)/(W-coast)),1.15)*10; } // m
       function landY(x){ return y0-landE(x)*m2px; }
       // sea bottom (shelf profile)
@@ -5262,7 +5764,7 @@
       }
       ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="top"; ctx.textAlign="left";
       ctx.fillStyle="#00bfff"; ctx.fillText("FLIGHT-LEVEL WIND", ml+4, scT+4);
-      ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.fillText("PRESSURE (V = centre fix)", ml+4, scT+14);
+      ctx.fillStyle="rgba(228,238,248,0.85)"; ctx.fillText("PRESSURE (V = center fix)", ml+4, scT+14);
       // readouts
       if(sim.maxW>0){
         document.getElementById("rc-max").textContent=Math.round(sim.maxW)+" kt";
@@ -5352,7 +5854,7 @@
       document.getElementById("ba-cls").textContent=cls;
       var v=document.getElementById("ba-verdict");
       if(p<=0.01) v.innerHTML="<b>Battery charged</b>"+st.dt+"\u00b0 of contrast is leaning against the divider. Available energy grows with the SQUARE of the contrast \u2014 double the \u0394T, quadruple the storm.";
-      else if(p<0.95) v.innerHTML="<b>Discharging\u2026</b>The heavy cold air slumps under, the warm air rides up over \u2014 the centre of mass drops, and every metre it drops becomes wind.";
+      else if(p<0.95) v.innerHTML="<b>Discharging\u2026</b>The heavy cold air slumps under, the warm air rides up over \u2014 the center of mass drops, and every meter it drops becomes wind.";
       else v.innerHTML="<b>Discharged: "+cls+"</b>The layers have re-stacked (cold under warm) and "+Math.round(ke*100)+" units of stored energy went into the winds of one mid-latitude storm. Recharge: turn up the contrast.";
     }
     function loop(){
@@ -5832,7 +6334,7 @@
       var v=document.getElementById("hm-verdict"), msg;
       var nMed=Object.keys(st.med).filter(function(k){return st.med[k];}).length;
       if(band>=4) msg="Every factor is multiplying the last. This is the profile behind heat-wave death statistics \u2014 and notice how ordinary each single ingredient looked on its own. Air conditioning for even a few hours breaks the chain.";
-      else if(band===3) msg="Serious risk. The plan is behavioural: shift activity to early morning, get to a cool space midday, hydrate ahead of thirst \u2014 and have someone check in.";
+      else if(band===3) msg="Serious risk. The plan is behavioral: shift activity to early morning, get to a cool space midday, hydrate ahead of thirst \u2014 and have someone check in.";
       else if(nMed>=2) msg="Two or more classes on board means more than one cooling tool is impaired at once. The same weather is a different day for this body than for someone else's.";
       else if(band===2) msg="Meaningful risk. Note how much of it came from the person and situation, not just the thermometer.";
       else msg="Low risk today \u2014 but add a medication class or two and watch what happens to the same weather.";
@@ -6006,7 +6508,7 @@
       if(st.mix<=400) msg="The lid has dropped to "+st.mix+" m \u2014 the same emissions are now trapped in a layer thinner than a tall building's height. Classic valley morning: worst air of the day under the calmest, clearest sky.";
       else if(pm>=150) msg="Hazardous concentrations. Exercise multiplies your dose 10\u201320\u00d7, so the single most protective thing is to skip the outdoor workout entirely.";
       else if(pm>=55) msg="Unhealthy air. Sensitive groups (asthma, COPD, heart disease, children, elderly) should stay in filtered air; everyone else should ease off hard exertion.";
-      else if(st.mix>=2200) msg="A deep well-mixed afternoon dilutes the same emissions through kilometres of atmosphere. Nothing changed at the source \u2014 the atmosphere just did the work.";
+      else if(st.mix>=2200) msg="A deep well-mixed afternoon dilutes the same emissions through kilometers of atmosphere. Nothing changed at the source \u2014 the atmosphere just did the work.";
       else msg="Moderate air. Watch the mixing depth as much as the smoke plume: the lid decides whether today's emissions bother you at all.";
       v.innerHTML="<b>"+cat[0]+" \u00b7 "+Math.round(pm)+" \u00b5g/m\u00b3</b>"+msg;
     }
@@ -6142,7 +6644,7 @@
       document.getElementById("rr-dbz").textContent=Math.round(Math.min(peak,72))+" dBZ";
       document.getElementById("rr-dv").textContent=dv+" kt";
       var v2=document.getElementById("rr-verdict"), msg;
-      if(st.rot>=70 && st.mode==="vel") msg="A tight, strong couplet: "+dv+" kt of gate-to-gate shear. This is what a tornado warning looks like on velocity \u2014 inbound and outbound slammed together over a few kilometres.";
+      if(st.rot>=70 && st.mode==="vel") msg="A tight, strong couplet: "+dv+" kt of gate-to-gate shear. This is what a tornado warning looks like on velocity \u2014 inbound and outbound slammed together over a few kilometers.";
       else if(st.rot>=70) msg="Classic supercell signature: a hook echo wrapping precipitation around the back-right flank, and a "+Math.round(Math.min(peak,72))+" dBZ core that almost certainly contains hail. Now check velocity.";
       else if(st.rot<=20 && st.mode==="vel") msg="Barely any couplet \u2014 just the broad storm-relative flow across the display. Non-rotating storms show smooth velocity, not paired green and red.";
       else if(st.rot<=20) msg="No hook, no notch: a blobby multicell core. Heavy rain and gusty wind, but nothing organizing around a rotating updraft.";
@@ -6209,7 +6711,7 @@
       ctx.fillStyle=grd; ctx.fillRect(sx-sw/2, gtop, sw, gy-gtop);
       ctx.fillStyle="rgba(219,233,246,0.13)";
       ctx.beginPath(); ctx.ellipse(sx+sw*0.4, gtop+6, sw*1.5, 7, 0, 0, Math.PI*2); ctx.fill();
-      // beam (centre + width 0.95 deg) -- clipped to the plot box so a steep
+      // beam (center + width 0.95 deg) -- clipped to the plot box so a steep
       // tilt at long range can't spill its trace outside the axes
       ctx.save();
       ctx.beginPath(); ctx.rect(ml, mt, mr-ml, gy-mt); ctx.clip();
@@ -6255,7 +6757,7 @@
       document.getElementById("rb-miss").textContent = hLo<=0.15 ? "the surface \u2014 full column" : "nothing below "+hLo.toFixed(1)+" km";
       var v=document.getElementById("rb-verdict"), msg;
       if(hLo<=0.15) msg="Close enough that the beam still samples near the ground. This is where radar is at its best \u2014 low-level rotation, the actual rain hitting roofs, everything.";
-      else if(hC>=6) msg="At "+st.d+" km the beam centre is "+hC.toFixed(1)+" km up \u2014 mid-storm. Low-level rotation, a developing tornado, even the heaviest low-level rain can be completely invisible from here.";
+      else if(hC>=6) msg="At "+st.d+" km the beam center is "+hC.toFixed(1)+" km up \u2014 mid-storm. Low-level rotation, a developing tornado, even the heaviest low-level rain can be completely invisible from here.";
       else if(hC>=3) msg="The beam is "+hC.toFixed(1)+" km up: you're seeing the storm's middle, not its base. Distant echoes always look weaker than the storm really is at ground level.";
       else msg="The beam has climbed to "+hC.toFixed(1)+" km \u2014 still useful, but the lowest "+hLo.toFixed(1)+" km of the storm is already out of reach.";
       v.innerHTML="<b>Beam at "+hC.toFixed(1)+" km, "+st.d+" km out</b>"+msg;
@@ -6360,7 +6862,7 @@
       // channel chip
       ctx.font="700 10px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
       ctx.fillStyle="rgba(0,191,255,0.9)";
-      ctx.fillText(st.ch==="vis"?"BAND 2 \u00b7 VISIBLE 0.64 \u00b5m":st.ch==="ir"?"BAND 13 \u00b7 CLEAN IR 10.3 \u00b5m":"BAND 9 \u00b7 WATER VAPOUR 6.9 \u00b5m", 10, 9);
+      ctx.fillText(st.ch==="vis"?"BAND 2 \u00b7 VISIBLE 0.64 \u00b5m":st.ch==="ir"?"BAND 13 \u00b7 CLEAN IR 10.3 \u00b5m":"BAND 9 \u00b7 WATER VAPOR 6.9 \u00b5m", 10, 9);
       if(night && st.ch==="vis"){
         ctx.font="700 12px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.75)";
         ctx.textAlign="center"; ctx.textBaseline="middle";
@@ -6375,7 +6877,7 @@
       else if(st.ch==="vis") msg="Sharp and intuitive \u2014 but notice the storm and the low stratus are both blinding white. Visible tells you a cloud is THICK, not how HIGH it is, so it can't separate a thunderstorm from a fog deck.";
       else if(st.ch==="ir") msg="Now height sorts itself out: the deep storm's top is around "+Math.round(coldest)+"\u00b0C and lights up the enhancement, while the warm low stratus nearly disappears into the background. Cold = high = strong, day or night.";
       else msg="Low clouds are gone entirely \u2014 this channel senses mid- and upper-level moisture. The dark gash is a dry slot of sinking air behind an upper trough: the S3/S4 dynamics you learned, drawn in moisture rather than contours.";
-      v.innerHTML="<b>"+(st.ch==="vis"?"Visible":st.ch==="ir"?"Infrared":"Water vapour")+(night?" \u00b7 night":"")+"</b>"+msg;
+      v.innerHTML="<b>"+(st.ch==="vis"?"Visible":st.ch==="ir"?"Infrared":"Water vapor")+(night?" \u00b7 night":"")+"</b>"+msg;
     }
     var bound=false;
     function seg(id, key){
@@ -6387,6 +6889,671 @@
       });
     }
     function bind(){ seg("rs-ch","ch"); seg("rs-tod","tod"); }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     SYNOPTIC S5 -- THE PADDLEWHEEL (vorticity)
+     ===================================================================== */
+  var Vort = (function(){
+    var cv = document.getElementById("cv-sv");
+    var st = {amp:65, show:"both", mx:null, my:null};
+    // 500 hPa heights: fall toward the pole (canvas y up = north), with a
+    // NEGATIVE anomaly at x=0.42W so the contours dip south there -- a trough.
+    function hgt(x,y,W,H){
+      var a=st.amp/100;
+      return y/H*100 - 60*a*Math.exp(-Math.pow((x-W*0.42)/(W*0.17),2))*(1-y/H*0.35);
+    }
+    // Geostrophic relative vorticity has the SAME sign as the height laplacian:
+    // a height minimum (trough) is positive/counterclockwise vorticity.
+    function vort(x,y,W,H){
+      var e=Math.max(4,W*0.012);
+      var lap=(hgt(x+e,y,W,H)+hgt(x-e,y,W,H)+hgt(x,y+e,W,H)+hgt(x,y-e,W,H)-4*hgt(x,y,W,H))/(e*e);
+      return lap*1200;
+    }
+    function draw(){
+      var f=fit(cv,0.68), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.4)"; ctx.fillRect(0,0,W,H);
+      // vorticity shading
+      if(st.show==="both"){
+        var step=Math.max(4,Math.round(W/90));
+        for(var y=0;y<H;y+=step) for(var x=0;x<W;x+=step){
+          var v=vort(x,y,W,H);
+          if(Math.abs(v)<0.35) continue;
+          var m=Math.min(1,Math.abs(v)/3.2);
+          ctx.fillStyle = v>0 ? "rgba(255,176,32,"+(0.10+0.42*m)+")" : "rgba(74,144,255,"+(0.07+0.28*m)+")";
+          ctx.fillRect(x,y,step,step);
+        }
+      }
+      // height contours (marching along rows is enough for a monotone-ish field)
+      ctx.lineWidth=1.5; ctx.strokeStyle="rgba(228,238,248,0.65)";
+      for(var lev=10; lev<=150; lev+=12){
+        ctx.beginPath(); var drew=false;
+        for(var xx=0; xx<=W; xx+=4){
+          // solve y for hgt=lev by scanning
+          var found=null;
+          for(var yy=0; yy<=H; yy+=3){ if(hgt(xx,yy,W,H)>=lev){ found=yy; break; } }
+          if(found===null){ drew=false; continue; }
+          if(!drew){ ctx.moveTo(xx,found); drew=true; } else ctx.lineTo(xx,found);
+        }
+        ctx.stroke();
+      }
+      // trough axis
+      ctx.strokeStyle="rgba(255,106,69,0.7)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.8;
+      ctx.beginPath(); ctx.moveTo(W*0.42,0); ctx.lineTo(W*0.42,H); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(255,106,69,0.85)";
+      ctx.textAlign="center"; ctx.textBaseline="top"; ctx.fillText("TROUGH AXIS", W*0.42, 6);
+      // vort max marker + downstream PVA zone
+      var vmY=H*0.55, vmX=W*0.42;
+      ctx.fillStyle="#ffb020"; ctx.font="700 12px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.fillText("\u2715", vmX, vmY);
+      ctx.font="8.5px ui-monospace, monospace"; ctx.fillText("vort max", vmX, vmY+13);
+      if(st.show==="both"){
+        var pvaX=W*0.60;
+        ctx.strokeStyle="rgba(52,211,153,0.75)"; ctx.setLineDash([4,3]); ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.ellipse(pvaX, vmY, W*0.10, H*0.24, 0, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(52,211,153,0.9)"; ctx.textAlign="center";
+        ctx.fillText("PVA \u2191 rising", pvaX, vmY-H*0.24-8);
+        for(var a2=0;a2<3;a2++){ var ax=pvaX-W*0.05+a2*W*0.05;
+          ctx.strokeStyle="rgba(52,211,153,0.7)"; ctx.lineWidth=1.6;
+          ctx.beginPath(); ctx.moveTo(ax, vmY+22); ctx.lineTo(ax, vmY-8); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(ax,vmY-8); ctx.lineTo(ax-3,vmY-2); ctx.moveTo(ax,vmY-8); ctx.lineTo(ax+3,vmY-2); ctx.stroke(); }
+      }
+      // paddlewheel at cursor
+      var spin="\u2014", vv="\u2014";
+      if(st.mx!==null){
+        var v2=vort(st.mx,st.my,W,H);
+        var adv=vort(st.mx-W*0.06,st.my,W,H)-vort(st.mx+W*0.06,st.my,W,H); // upstream minus downstream
+        ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.arc(st.mx,st.my,13,0,Math.PI*2); ctx.stroke();
+        for(var s=0;s<4;s++){ var an=s*Math.PI/2 + (v2>0? 0.5 : -0.5);
+          ctx.beginPath(); ctx.moveTo(st.mx,st.my); ctx.lineTo(st.mx+Math.cos(an)*13, st.my+Math.sin(an)*13); ctx.stroke(); }
+        // spin direction arrow
+        ctx.strokeStyle=v2>0?"#ffb020":"#4a90ff"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.arc(st.mx,st.my,18, v2>0?0.4:-2.6, v2>0?2.4:-0.6); ctx.stroke();
+        spin=(v2>0?"+":"")+v2.toFixed(1)+" (" + (v2>0?"counterclockwise":"clockwise") + ")";
+        vv = adv>0.25 ? "rising \u2191 (PVA)" : adv<-0.25 ? "sinking \u2193 (NVA)" : "little change";
+      }
+      document.getElementById("sv-spin").textContent=spin;
+      document.getElementById("sv-vv").textContent=vv;
+      var vd=document.getElementById("sv-verdict"), msg;
+      if(st.mx===null) msg="Sweep the cursor across the trough. The wheel spins one way in the base, the other way under the ridge \u2014 and the lift is not where the spin is strongest.";
+      else if(vv.indexOf("PVA")>=0) msg="Positive vorticity advection: spin is being carried INTO this column, so the atmosphere lifts to compensate. Clouds, precipitation, and falling surface pressure live here \u2014 downstream of the vort max, not on it.";
+      else if(vv.indexOf("NVA")>=0) msg="Negative advection \u2014 spin is leaving. Air sinks, dries, and clears. This is the sunny side of a passing shortwave, usually right behind the trough.";
+      else msg="Near the vorticity maximum itself the advection is small \u2014 which is exactly why the bullseye is not where the weather is. Look downstream.";
+      vd.innerHTML="<b>"+(st.amp>=70?"Digging shortwave":st.amp>=40?"Open shortwave":"Weak ripple")+"</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sv-amp").addEventListener("input", function(){
+        st.amp=+this.value;
+        document.getElementById("sv-amp-v").textContent = st.amp<35?"weak ripple":st.amp<70?"open wave":"digging";
+        draw();
+      });
+      document.getElementById("sv-show").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.show=b.getAttribute("data-s");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      cv.addEventListener("mousemove", function(e){ var r=cv.getBoundingClientRect(); st.mx=e.clientX-r.left; st.my=e.clientY-r.top; draw(); });
+      cv.addEventListener("mouseleave", function(){ st.mx=null; st.my=null; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     REMOTE R3 -- THE FORENSICS PANEL (dual-pol)
+     ===================================================================== */
+  var Dual = (function(){
+    var cv = document.getElementById("cv-rd");
+    var st = {tgt:"rain"};
+    var T={
+      rain:  {z:28, zdr:0.8, cc:0.99, id:"light rain", note:"Small drops are only slightly flattened, so ZDR is modestly positive and CC is essentially perfect \u2014 every target in the beam is the same kind of thing."},
+      big:   {z:50, zdr:3.6, cc:0.98, id:"heavy rain, big drops", note:"Big drops squash into flat discs, so ZDR climbs hard. High Z with HIGH ZDR is a downpour \u2014 not hail. This is the distinction reflectivity alone cannot make."},
+      hail:  {z:64, zdr:0.3, cc:0.95, id:"hail core", note:"Hail tumbles as it falls, so it looks round on average: ZDR collapses toward zero even though Z is enormous. Big Z with LOW ZDR is the hail fingerprint."},
+      snow:  {z:24, zdr:0.4, cc:0.98, id:"dry snow", note:"Dry flakes are low-density and mostly air \u2014 weak returns, small ZDR, high CC. Snow underreads on reflectivity, which is why radar-estimated snowfall is unreliable."},
+      melt:  {z:38, zdr:2.4, cc:0.90, id:"melting layer (bright band)", note:"Wet, floppy, half-melted flakes: inflated Z, high ZDR, and CC dipping because the beam holds a mixture of phases. This ring is R1's bright band, explained."},
+      debris:{z:46, zdr:-0.4, cc:0.62, id:"TORNADO DEBRIS", note:"Boards, shingles and dirt: large, random shapes at random orientations. ZDR falls to zero or below and CC COLLAPSES. With a velocity couplet at the same spot, this means a tornado is on the ground now."}
+    };
+    function shape(ctx,x,y,kind,i){
+      ctx.strokeStyle="rgba(228,238,248,0.9)"; ctx.lineWidth=1.4; ctx.fillStyle="rgba(0,191,255,0.30)";
+      if(kind==="rain"||kind==="big"){
+        var w=kind==="big"?13:8, h=kind==="big"?6:6.5;
+        ctx.beginPath(); ctx.ellipse(x,y,w,h,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+      } else if(kind==="hail"){
+        ctx.beginPath();
+        for(var k=0;k<7;k++){ var a=k/7*6.283+i, r=8+((k*i)%3); var px=x+Math.cos(a)*r, py=y+Math.sin(a)*r;
+          if(k===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      } else if(kind==="snow"){
+        ctx.fillStyle="rgba(228,238,248,0.20)";
+        ctx.beginPath(); ctx.arc(x,y,9,0,Math.PI*2); ctx.fill();
+        for(var s=0;s<6;s++){ var an=s*Math.PI/3+i*0.4;
+          ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+Math.cos(an)*10,y+Math.sin(an)*10); ctx.stroke(); }
+      } else if(kind==="melt"){
+        ctx.fillStyle="rgba(0,191,255,0.22)";
+        ctx.beginPath(); ctx.ellipse(x,y,11,7,0.3,0,Math.PI*2); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle="rgba(228,238,248,0.5)";
+        for(var m=0;m<3;m++){ ctx.beginPath(); ctx.moveTo(x-6+m*6,y-7); ctx.lineTo(x-4+m*6,y+7); ctx.stroke(); }
+      } else {
+        ctx.fillStyle="rgba(255,106,69,0.28)"; ctx.strokeStyle="rgba(255,106,69,0.9)";
+        ctx.save(); ctx.translate(x,y); ctx.rotate(i*1.7);
+        ctx.beginPath(); ctx.rect(-11,-3.5,22,7); ctx.fill(); ctx.stroke(); ctx.restore();
+      }
+    }
+    function draw(){
+      var f=fit(cv,0.7), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.4)"; ctx.fillRect(0,0,W,H);
+      var d=T[st.tgt];
+      // beam volume box with targets
+      var bx=14, by=18, bw=W*0.52, bh=H*0.54;
+      ctx.strokeStyle="rgba(150,190,225,0.30)"; ctx.lineWidth=1.4; ctx.strokeRect(bx,by,bw,bh);
+      ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)";
+      ctx.textAlign="left"; ctx.textBaseline="bottom"; ctx.fillText("INSIDE THE BEAM VOLUME", bx, by-4);
+      var n=9;
+      for(var i=0;i<n;i++){
+        var px=bx+bw*(0.16+0.68*((i*37)%100)/100), py=by+bh*(0.16+0.68*((i*61)%100)/100);
+        shape(ctx,px,py,st.tgt,i);
+      }
+      // polarization pulses
+      var pyy=by+bh+30;
+      ctx.strokeStyle="#00bfff"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(bx,pyy); ctx.lineTo(bx+70,pyy); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(bx+90,pyy-16); ctx.lineTo(bx+90,pyy+16); ctx.stroke();
+      ctx.fillStyle="rgba(150,190,225,0.75)"; ctx.textBaseline="top"; ctx.textAlign="left";
+      ctx.fillText("horizontal pulse", bx, pyy+8);
+      ctx.fillText("vertical", bx+84, pyy+22);
+      // bars
+      var lx=W*0.60, lw=W*0.33;
+      function bar(row,label,val,min,max,color,fmt){
+        var y=by+row*34;
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)";
+        ctx.textAlign="left"; ctx.textBaseline="bottom"; ctx.fillText(label, lx, y-3);
+        ctx.fillStyle="rgba(255,255,255,0.07)"; ctx.fillRect(lx, y, lw, 12);
+        var fr=clamp((val-min)/(max-min),0,1);
+        ctx.fillStyle=color; ctx.fillRect(lx, y, lw*fr, 12);
+        ctx.fillStyle="#e4eef8"; ctx.font="700 10px ui-monospace, monospace";
+        ctx.textAlign="right"; ctx.textBaseline="middle"; ctx.fillText(fmt, lx+lw-3, y+6);
+      }
+      bar(0,"Z (dBZ)", d.z, 0, 70, "rgba(0,191,255,0.75)", d.z+" dBZ");
+      bar(1,"ZDR (dB)", d.zdr, -1, 5, d.zdr<0.5?"rgba(255,106,69,0.8)":"rgba(52,211,153,0.8)", d.zdr.toFixed(1)+" dB");
+      bar(2,"CC", d.cc, 0.5, 1.0, d.cc<0.90?"rgba(255,106,69,0.85)":"rgba(52,211,153,0.8)", d.cc.toFixed(2));
+      // CC danger line
+      var ccY=by+2*34;
+      var dx=lx+lw*((0.90-0.5)/0.5);
+      ctx.strokeStyle="rgba(255,106,69,0.8)"; ctx.setLineDash([3,3]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(dx,ccY-3); ctx.lineTo(dx,ccY+15); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="8px ui-monospace, monospace"; ctx.fillStyle="rgba(255,106,69,0.85)";
+      ctx.textAlign="center"; ctx.textBaseline="top"; ctx.fillText("0.90", dx, ccY+17);
+      // verdict chip
+      var chipY=by+3*34+16;
+      var danger=(st.tgt==="debris");
+      ctx.fillStyle= danger? "rgba(255,106,69,0.16)" : "rgba(0,191,255,0.10)";
+      ctx.fillRect(lx, chipY, lw, 26);
+      ctx.strokeStyle= danger? "rgba(255,106,69,0.7)" : "rgba(0,191,255,0.4)"; ctx.lineWidth=1;
+      ctx.strokeRect(lx, chipY, lw, 26);
+      ctx.font="700 10px ui-monospace, monospace"; ctx.fillStyle= danger? "#ff6a45":"#00bfff";
+      ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.fillText(d.id.toUpperCase(), lx+lw/2, chipY+13);
+      document.getElementById("rd-z").textContent=d.z+" dBZ";
+      document.getElementById("rd-zdr").textContent=d.zdr.toFixed(1)+" dB";
+      document.getElementById("rd-cc").textContent=d.cc.toFixed(2);
+      var idEl=document.getElementById("rd-id");
+      idEl.textContent=d.id; idEl.style.color= danger? "#ff6a45":"";
+      document.getElementById("rd-verdict").innerHTML="<b>"+d.id+"</b>"+d.note;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("rd-tgt").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.tgt=b.getAttribute("data-t");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     RADIO D1 -- THE SUN-EARTH LINE
+     ===================================================================== */
+  var SpaceWx = (function(){
+    var cv = document.getElementById("cv-dw");
+    var st = {ev:"quiet", cyc:60};
+    var t=0, raf=0, running=false;
+    function draw(){
+      var f=fit(cv,0.56), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="#050b14"; ctx.fillRect(0,0,W,H);
+      // stars
+      ctx.fillStyle="rgba(255,255,255,0.25)";
+      for(var s=0;s<40;s++) ctx.fillRect((s*137)%W, (s*89)%H, 1, 1);
+      var sunX=W*0.13, cy=H*0.5, earthX=W*0.82;
+      var cyc=st.cyc/100;
+      // sun
+      var sr=Math.min(W,H)*0.13;
+      var g=ctx.createRadialGradient(sunX,cy,sr*0.3,sunX,cy,sr*1.7);
+      g.addColorStop(0,"rgba(255,220,120,0.95)"); g.addColorStop(0.5,"rgba(255,150,40,0.55)"); g.addColorStop(1,"rgba(255,120,20,0)");
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(sunX,cy,sr*1.7,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="#ffd070"; ctx.beginPath(); ctx.arc(sunX,cy,sr,0,Math.PI*2); ctx.fill();
+      // sunspots scale with cycle
+      var ns=Math.round(cyc*7);
+      ctx.fillStyle="rgba(120,60,10,0.85)";
+      for(var k=0;k<ns;k++){ var a=k*1.9, rr=sr*(0.25+0.5*((k*7)%5)/5);
+        ctx.beginPath(); ctx.arc(sunX+Math.cos(a)*rr, cy+Math.sin(a)*rr*0.8, 2.2+((k*3)%3), 0, Math.PI*2); ctx.fill(); }
+      // earth + magnetosphere
+      var er=Math.min(W,H)*0.055;
+      var comp = st.ev==="cme" ? 0.55 : 1.0;
+      ctx.strokeStyle="rgba(0,191,255,0.45)"; ctx.lineWidth=1.6;
+      ctx.beginPath(); ctx.ellipse(earthX+er*0.6, cy, er*2.6*comp, er*2.2, 0, Math.PI*0.55, Math.PI*1.45); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(earthX+er*0.9, cy, er*3.6*comp, er*3.0, 0, Math.PI*0.62, Math.PI*1.38); ctx.stroke();
+      ctx.fillStyle="#2b6cff"; ctx.beginPath(); ctx.arc(earthX,cy,er,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="rgba(52,211,153,0.55)"; ctx.beginPath(); ctx.arc(earthX-er*0.25,cy-er*0.2,er*0.45,0,Math.PI*2); ctx.fill();
+      // auroral ovals: expand equatorward with Kp
+      var kp = st.ev==="cme" ? Math.round(5+3*cyc) : st.ev==="flare" ? Math.round(2+cyc) : Math.round(1+2*cyc);
+      kp=clamp(kp,0,9);
+      // Equatorward edge of the auroral oval vs Kp -- roughly the standard
+      // visibility table (Kp0 ~67 deg, Kp5 ~55, Kp9 ~45 geomagnetic).
+      var ovalLat = 67 - kp*2.5;
+      var frac=(90-ovalLat)/90;
+      ctx.strokeStyle="rgba(52,211,153,"+(0.45+0.05*kp)+")"; ctx.lineWidth=2;
+      [1,-1].forEach(function(sgn){
+        ctx.beginPath();
+        ctx.ellipse(earthX, cy - sgn*er*Math.cos(frac*1.35), er*0.72*frac*1.5, er*0.22, 0, 0, Math.PI*2);
+        ctx.stroke();
+      });
+      // event
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="middle";
+      if(st.ev==="flare"){
+        // instant light: dashed line all the way + lit dayside
+        var ph=(t%60)/60;
+        ctx.strokeStyle="rgba(255,240,150,"+(0.35+0.5*Math.abs(Math.sin(t*0.15)))+")"; ctx.lineWidth=2;
+        ctx.setLineDash([9,6]); ctx.beginPath(); ctx.moveTo(sunX+sr,cy); ctx.lineTo(earthX-er,cy); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(255,90,60,0.30)";
+        ctx.beginPath(); ctx.arc(earthX,cy,er, Math.PI*0.5, Math.PI*1.5); ctx.fill();
+        ctx.fillStyle="rgba(255,240,150,0.95)";
+        ctx.fillText("X-rays \u00b7 8 MINUTES \u00b7 speed of light", (sunX+earthX)/2, cy-22);
+        ctx.fillStyle="rgba(255,120,90,0.95)";
+        ctx.fillText("dayside HF absorbed", earthX, cy+er+16);
+        // flare on limb
+        ctx.strokeStyle="rgba(255,240,150,0.9)"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.arc(sunX+sr*0.75, cy-sr*0.5, sr*0.35, -1.2, 0.9); ctx.stroke();
+      } else if(st.ev==="cme"){
+        var prog=(t%180)/180;
+        var px=sunX+sr + (earthX-er-sunX-sr)*prog;
+        ctx.fillStyle="rgba(255,140,80,0.20)";
+        ctx.beginPath(); ctx.ellipse(px, cy, sr*0.85, sr*1.25, 0, 0, Math.PI*2); ctx.fill();
+        ctx.strokeStyle="rgba(255,160,90,0.75)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.ellipse(px, cy, sr*0.85, sr*1.25, 0, 0, Math.PI*2); ctx.stroke();
+        ctx.fillStyle="rgba(255,180,120,0.95)";
+        ctx.fillText("plasma cloud \u00b7 1\u20133 DAYS in transit", (sunX+earthX)/2, cy-sr*1.5);
+        if(prog>0.9){
+          ctx.fillStyle="rgba(52,211,153,0.95)";
+          ctx.fillText("magnetosphere compressed \u00b7 aurora flares up", earthX, cy+er*3.4);
+        }
+      } else {
+        ctx.strokeStyle="rgba(255,200,120,0.25)"; ctx.lineWidth=1;
+        for(var w=0;w<3;w++){ ctx.beginPath();
+          ctx.moveTo(sunX+sr+8, cy-14+w*14); ctx.lineTo(earthX-er*3.8, cy-14+w*14); ctx.stroke(); }
+        ctx.fillStyle="rgba(200,220,240,0.6)";
+        ctx.fillText("steady solar wind", (sunX+earthX)/2, cy-sr*1.2);
+      }
+      // labels
+      ctx.fillStyle="rgba(255,220,120,0.8)"; ctx.fillText("SUN", sunX, cy+sr*1.9);
+      ctx.fillStyle="rgba(120,180,255,0.85)"; ctx.fillText("EARTH", earthX, cy+er*4.6);
+      // readouts
+      var f107=Math.round(68+cyc*140);
+      document.getElementById("dw-kp").textContent="Kp "+kp;
+      document.getElementById("dw-f107").textContent=f107+" sfu";
+      document.getElementById("dw-aur").textContent = kp>=8 ? "deep mid-latitudes (~"+Math.round(ovalLat)+"\u00b0)"
+        : kp>=6 ? "northern tier US (~"+Math.round(ovalLat)+"\u00b0)"
+        : kp>=4 ? "Canada / far north (~"+Math.round(ovalLat)+"\u00b0)" : "polar only (~"+Math.round(ovalLat)+"\u00b0)";
+      document.getElementById("dw-r").textContent = st.ev==="flare" ? "R3 \u00b7 wide dayside" : st.ev==="cme" ? "R1 possible" : "none";
+      var v=document.getElementById("dw-verdict"), msg;
+      if(st.ev==="flare") msg="Light, not matter. The X-rays crossed 150 million km in 8 minutes with zero warning, dumped into the D region, and shut down HF on the sunlit half of Earth. No aurora from this \u2014 flares blackout, they don't glow.";
+      else if(st.ev==="cme") msg="Matter, not light. A plasma cloud takes days to arrive, which is why this one CAN be forecast. It squashes the magnetosphere, drives Kp to "+kp+", and pushes the auroral oval equatorward \u2014 aurora and degraded HF together.";
+      else msg="Quiet sun: steady solar wind, a small polar auroral ring, and F10.7 near "+f107+". At this cycle phase the ionosphere is "+(cyc>0.6?"well charged \u2014 good high-band conditions":"weakly charged \u2014 the high bands will struggle")+".";
+      v.innerHTML="<b>"+(st.ev==="flare"?"X-class flare":st.ev==="cme"?"CME impact":"Quiet sun")+" \u00b7 Kp "+kp+"</b>"+msg;
+    }
+    function loop(){
+      if(!document.getElementById("view-dspace").classList.contains("active")){ running=false; return; }
+      t++; draw(); raf=requestAnimationFrame(loop);
+    }
+    function start(){ if(REDUCED){ t=170; draw(); return; } if(running) return; running=true; cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); }
+    var bound=false;
+    function bind(){
+      document.getElementById("dw-ev").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.ev=b.getAttribute("data-e"); t=0;
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        if(REDUCED) draw();
+      });
+      document.getElementById("dw-cyc").addEventListener("input", function(){
+        st.cyc=+this.value;
+        document.getElementById("dw-cyc-v").textContent = st.cyc<25?"solar minimum":st.cyc<55?"rising":st.cyc<80?"active":"solar maximum";
+        if(REDUCED) draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); start(); };
+  })();
+
+  /* =====================================================================
+     RADIO D2 -- THE SKY MIRROR (HF ray trace)
+     ===================================================================== */
+  var SkyMir = (function(){
+    var cv = document.getElementById("cv-di");
+    var st = {f:14, tod:"day", s:55};
+    function fof2(){
+      var base = st.tod==="day" ? 6.5 : 4.0;
+      return base + (st.s/100)*(st.tod==="day" ? 7.5 : 3.5);
+    }
+    function muf(){ return fof2()*3.0; }          // ~3x for a 3000 km path
+    function draw(){
+      var f=fit(cv,0.58), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(6,14,24,0.85)"; ctx.fillRect(0,0,W,H);
+      var gy=H-26, txX=W*0.10;
+      var F2=H*0.30, Dh=H*0.74;
+      // layers
+      ctx.fillStyle="rgba(0,191,255,0.10)"; ctx.fillRect(0,F2-14,W,28);
+      ctx.strokeStyle="rgba(0,191,255,0.55)"; ctx.setLineDash([5,4]); ctx.lineWidth=1.2;
+      ctx.beginPath(); ctx.moveTo(0,F2); ctx.lineTo(W,F2); ctx.stroke();
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle"; ctx.textAlign="left";
+      ctx.fillStyle="rgba(0,191,255,0.85)"; ctx.fillText("F2 layer \u00b7 ~300 km", 6, F2-20);
+      if(st.tod==="day"){
+        ctx.fillStyle="rgba(255,106,69,0.13)"; ctx.fillRect(0,Dh-9,W,18);
+        ctx.strokeStyle="rgba(255,106,69,0.5)";
+        ctx.beginPath(); ctx.moveTo(0,Dh); ctx.lineTo(W,Dh); ctx.stroke();
+        ctx.fillStyle="rgba(255,106,69,0.85)"; ctx.fillText("D region \u00b7 absorbs (daytime only)", 6, Dh-15);
+      } else {
+        ctx.fillStyle="rgba(150,190,225,0.5)"; ctx.fillText("D region gone \u2014 no absorption", 6, Dh-15);
+      }
+      ctx.setLineDash([]);
+      // ground
+      ctx.strokeStyle="rgba(228,238,248,0.6)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke();
+      var M=muf(), ok=st.f<=M, absorbed = (st.tod==="day" && st.f<=3.5);
+      // rays at several launch angles
+      var angles=[18,26,34,44,56];
+      var farthest=0;
+      angles.forEach(function(deg,i){
+        var esc = st.f > M*Math.cos(deg*Math.PI/180)/Math.cos(18*Math.PI/180)*0.92;
+        ctx.lineWidth=1.7;
+        if(absorbed){
+          // ray dies in the D region
+          ctx.strokeStyle="rgba(255,106,69,0.55)";
+          var lenA=(Dh-gy)/Math.tan(-deg*Math.PI/180);
+          ctx.beginPath(); ctx.moveTo(txX,gy);
+          ctx.lineTo(txX+Math.abs(lenA)*0.9, Dh+4); ctx.stroke();
+          return;
+        }
+        if(esc){
+          ctx.strokeStyle="rgba(150,190,225,0.35)";
+          ctx.beginPath(); ctx.moveTo(txX,gy);
+          var t2=(F2-gy)/(-Math.tan(deg*Math.PI/180));
+          var xF=txX+t2;
+          ctx.lineTo(xF,F2);
+          ctx.lineTo(xF+(W-xF)*0.9, F2-(W-xF)*0.55); ctx.stroke();
+          ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.font="8px ui-monospace, monospace";
+          ctx.textAlign="left"; if(i===0) ctx.fillText("escapes to space", Math.min(W-90,xF+20), F2-30);
+        } else {
+          // reflect off F2 back to ground
+          var t3=(F2-gy)/(-Math.tan(deg*Math.PI/180));
+          var xF2=txX+t3, land=xF2+t3;
+          if(land>farthest) farthest=land;
+          ctx.strokeStyle="rgba(52,211,153,0.85)";
+          ctx.beginPath(); ctx.moveTo(txX,gy); ctx.lineTo(xF2,F2); ctx.lineTo(Math.min(land,W-2),gy); ctx.stroke();
+          if(land<W-4){
+            ctx.fillStyle="#39d98a"; ctx.beginPath(); ctx.arc(land,gy-4,3,0,Math.PI*2); ctx.fill();
+          }
+        }
+      });
+      // ground wave + skip zone
+      var gw=W*0.10;
+      ctx.strokeStyle="rgba(228,238,248,0.5)"; ctx.lineWidth=4;
+      ctx.beginPath(); ctx.moveTo(txX,gy+6); ctx.lineTo(txX+gw,gy+6); ctx.stroke();
+      // nearest landing
+      var nearest=1e9;
+      angles.forEach(function(deg){
+        var t4=(F2-gy)/(-Math.tan(deg*Math.PI/180)); var land=txX+2*t4;
+        var esc = st.f > muf()*Math.cos(deg*Math.PI/180)/Math.cos(18*Math.PI/180)*0.92;
+        if(!esc && land<nearest) nearest=land;
+      });
+      if(!absorbed && nearest<1e8 && nearest>txX+gw){
+        ctx.strokeStyle="rgba(255,176,32,0.7)"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.moveTo(txX+gw,gy+14); ctx.lineTo(nearest,gy+14); ctx.stroke();
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,176,32,0.9)";
+        ctx.textAlign="center"; ctx.textBaseline="top";
+        ctx.fillText("SKIP ZONE \u00b7 nothing heard", (txX+gw+nearest)/2, gy+18);
+      }
+      // transmitter
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(txX,gy); ctx.lineTo(txX,gy-16); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(txX-6,gy-16); ctx.lineTo(txX,gy-22); ctx.lineTo(txX+6,gy-16); ctx.stroke();
+      // readouts
+      var kmPerPx=6000/W;
+      document.getElementById("di-fof2").textContent=fof2().toFixed(1)+" MHz";
+      document.getElementById("di-muf").textContent=M.toFixed(1)+" MHz";
+      document.getElementById("di-skip").textContent = absorbed ? "absorbed" :
+        (nearest<1e8 ? Math.round((nearest-txX)*kmPerPx)+" km" : "\u2014");
+      var okEl=document.getElementById("di-ok");
+      okEl.textContent = absorbed ? "D-region absorption" : ok ? "band open" : "above the MUF";
+      okEl.style.color = absorbed ? "#ff6a45" : ok ? "#39d98a" : "#ffb020";
+      var v=document.getElementById("di-verdict"), msg;
+      if(absorbed) msg="At "+st.f+" MHz in daylight the D region simply eats the signal before it can reach the F2 layer. This is why 80 m is a nighttime band \u2014 come back after sunset.";
+      else if(!ok) msg=st.f+" MHz is above the "+M.toFixed(1)+" MHz MUF: the rays bend, but not enough, and sail off into space. Nobody hears you anywhere. Drop a band.";
+      else if(st.f>M*0.80) msg="Just under the MUF \u2014 the sweet spot. The highest usable frequency gives the longest hops and the least absorption, which is why operators work as high as conditions allow.";
+      else msg="Comfortably open. Rays reflect off the F2 layer and land "+Math.round((nearest-txX)*kmPerPx)+"\u2013"+Math.round((farthest-txX)*kmPerPx)+" km out \u2014 with a skip zone of silence in between, closer in.";
+      v.innerHTML="<b>"+st.f+" MHz \u00b7 "+(st.tod==="day"?"midday":"night")+" \u00b7 MUF "+M.toFixed(1)+" MHz</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("di-f").addEventListener("input", function(){ st.f=+this.value; document.getElementById("di-f-v").textContent=st.f+" MHz"; draw(); });
+      document.getElementById("di-s").addEventListener("input", function(){
+        st.s=+this.value;
+        document.getElementById("di-s-v").textContent= st.s<30?"low (solar min)":st.s<70?"moderate":"high (solar max)";
+        draw();
+      });
+      document.getElementById("di-tod").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.tod=b.getAttribute("data-t");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     RADIO D3 -- THE ABSORPTION MAP
+     ===================================================================== */
+  var AbsMap = (function(){
+    var cv = document.getElementById("cv-db");
+    var st = {ev:"quiet", f:14};
+    function absAt(u,v){    // u=lon frac, v=lat frac (0=N pole)
+      var lat=90-v*180;
+      var dayside=Math.cos((u-0.32)*Math.PI*2);          // sub-solar near u=0.32
+      var solar=Math.max(0,dayside)*Math.cos(lat*Math.PI/180);
+      var f2=Math.pow(14/Math.max(st.f,2),2);
+      if(st.ev==="flare") return 22*solar*f2;
+      if(st.ev==="proton") return (Math.abs(lat)>60? 14:0.4)*f2*(Math.abs(lat)>60?1:0.2);
+      if(st.ev==="storm") return (3+7*Math.max(0,(Math.abs(lat)-40)/50))*f2*0.55;
+      return 1.4*solar*f2;
+    }
+    function draw(){
+      var f=fit(cv,0.55), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var step=Math.max(3,Math.round(W/110));
+      var peak=0;
+      for(var y=0;y<H;y+=step) for(var x=0;x<W;x+=step){
+        var a=absAt(x/W, y/H);
+        if(a>peak) peak=a;
+        var m=clamp(a/16,0,1);
+        var r=Math.round(18+230*m), g=Math.round(30+90*(1-m)+40*m), b=Math.round(52+120*(1-m));
+        ctx.fillStyle="rgb("+r+","+g+","+b+")";
+        ctx.fillRect(x,y,step,step);
+      }
+      // graticule + equator/poles
+      ctx.strokeStyle="rgba(255,255,255,0.10)"; ctx.lineWidth=1;
+      for(var gx=0;gx<W;gx+=W/8){ ctx.beginPath(); ctx.moveTo(gx,0); ctx.lineTo(gx,H); ctx.stroke(); }
+      for(var gyy=0;gyy<H;gyy+=H/6){ ctx.beginPath(); ctx.moveTo(0,gyy); ctx.lineTo(W,gyy); ctx.stroke(); }
+      ctx.strokeStyle="rgba(255,255,255,0.22)"; ctx.setLineDash([4,4]);
+      ctx.beginPath(); ctx.moveTo(0,H/2); ctx.lineTo(W,H/2); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(255,255,255,0.55)";
+      ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillText("N POLE", 4, 3); ctx.textBaseline="bottom"; ctx.fillText("S POLE", 4, H-3);
+      ctx.textBaseline="middle"; ctx.fillText("equator", 4, H/2-7);
+      // subsolar marker
+      ctx.fillStyle="rgba(255,220,120,0.9)";
+      ctx.beginPath(); ctx.arc(W*0.32, H*0.45, 4, 0, Math.PI*2); ctx.fill();
+      ctx.font="8px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillText("sub-solar", W*0.32, H*0.45+7);
+      // label
+      var LBL={quiet:"QUIET \u00b7 normal daytime absorption", flare:"R3 FLARE \u00b7 dayside blackout",
+               proton:"PROTON EVENT \u00b7 polar cap absorption", storm:"GEOMAGNETIC STORM \u00b7 degraded F2"};
+      ctx.font="700 10px ui-monospace, monospace"; ctx.fillStyle="#e4eef8";
+      ctx.textAlign="right"; ctx.textBaseline="top"; ctx.fillText(LBL[st.ev], W-6, 5);
+      var lvl = peak>14?"total blackout":peak>8?"severe":peak>3.5?"moderate":peak>1.2?"minor":"negligible";
+      // The 1/f^2 scaling runs away at the low end; real absorption products
+      // saturate, so cap the displayed figure instead of printing ~500 dB.
+      var shown = peak>30 ? ">30" : peak.toFixed(1);
+      document.getElementById("db-abs").textContent=lvl+" ("+shown+" dB)";
+      document.getElementById("db-dur").textContent =
+        st.ev==="flare" ? "minutes to ~2 hours" : st.ev==="proton" ? "hours to days (polar routes)" :
+        st.ev==="storm" ? "a day or more" : "normal diurnal cycle";
+      var v=document.getElementById("db-verdict"), msg;
+      if(st.ev==="flare") msg="The footprint is the DAYSIDE, centered on the sub-solar point \u2014 that shape is the diagnosis. At "+st.f+" MHz you're taking "+peak.toFixed(1)+" dB. Night-side paths are untouched; go higher in frequency, or wait it out.";
+      else if(st.ev==="proton") msg="Only the polar caps are lit up \u2014 protons following field lines into high latitudes. Trans-polar paths fail while mid-latitude paths of the same length work fine. Reroute south rather than waiting.";
+      else if(st.ev==="storm") msg="Not absorption so much as a wrecked mirror: the F2 layer is churned, foF2 falls, and the MUF crashes. Broad mid-to-high-latitude degradation for a day or more \u2014 the price of the aurora.";
+      else msg="Ordinary daytime absorption around the sub-solar point. This is the baseline the D region imposes every day \u2014 it's why the low bands are quiet in the afternoon and loud at 2 a.m.";
+      v.innerHTML="<b>"+lvl.charAt(0).toUpperCase()+lvl.slice(1)+" absorption at "+st.f+" MHz</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("db-ev").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.ev=b.getAttribute("data-e");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      document.getElementById("db-f").addEventListener("input", function(){ st.f=+this.value; document.getElementById("db-f-v").textContent=st.f+" MHz"; draw(); });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     RADIO D4 -- THE WAVEGUIDE (tropo ducting)
+     ===================================================================== */
+  var Duct = (function(){
+    var cv = document.getElementById("cv-dt");
+    var st = {inv:55, h:300};
+    function grad(){ return -(79 + st.inv*1.9); }     // N-units per km; < -157 = trapping
+    function draw(){
+      var f=fit(cv,0.58), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.4)"; ctx.fillRect(0,0,W,H);
+      var gy=H-28, mt=14, ZT=1400;                    // meters shown
+      function Y(m){ return gy-(m/ZT)*(gy-mt); }
+      var trapping = grad() < -157;
+      var duckY=Y(st.h);
+      // duct layer
+      if(trapping){
+        var g=ctx.createLinearGradient(0,duckY,0,gy);
+        g.addColorStop(0,"rgba(0,191,255,0.18)"); g.addColorStop(1,"rgba(0,191,255,0.05)");
+        ctx.fillStyle=g; ctx.fillRect(0,duckY,W,gy-duckY);
+      }
+      // inversion line
+      ctx.strokeStyle=trapping?"rgba(255,106,69,0.85)":"rgba(255,106,69,0.35)";
+      ctx.setLineDash([6,4]); ctx.lineWidth=1.8;
+      ctx.beginPath(); ctx.moveTo(0,duckY); ctx.lineTo(W,duckY); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="bottom"; ctx.textAlign="right";
+      ctx.fillStyle=trapping?"rgba(255,106,69,0.95)":"rgba(255,106,69,0.6)";
+      ctx.fillText((trapping?"DUCT CEILING \u00b7 ":"inversion \u00b7 ")+st.h+" m", W-6, duckY-4);
+      // warm-dry / cool-moist labels
+      ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(255,106,69,0.55)"; ctx.fillText("warm, dry air above", 6, duckY+4-18);
+      ctx.fillStyle="rgba(0,191,255,0.6)"; ctx.fillText("cool, moist air below", 6, duckY+6);
+      // ground
+      ctx.strokeStyle="rgba(228,238,248,0.6)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke();
+      // rays from a low antenna
+      var txX=20;
+      var launches=[1.2, 2.4, 3.8];
+      var maxX=txX;
+      launches.forEach(function(deg,i){
+        var slope=Math.tan(deg*Math.PI/180)*3.2;      // exaggerated for display
+        ctx.lineWidth=1.7;
+        if(trapping){
+          ctx.strokeStyle="rgba(52,211,153,0.85)";
+          // bounce between ground and duct ceiling
+          var x=txX, y=gy, up=true, hops=0;
+          ctx.beginPath(); ctx.moveTo(x,y);
+          while(x<W && hops<14){
+            var dy = up ? (duckY-y) : (gy-y);
+            var dx = Math.abs(dy)/slope;
+            x+=dx; y=up?duckY:gy;
+            ctx.lineTo(Math.min(x,W), y);
+            up=!up; hops++;
+          }
+          ctx.stroke();
+          maxX=W;
+        } else {
+          ctx.strokeStyle="rgba(150,190,225,0.45)";
+          ctx.beginPath(); ctx.moveTo(txX,gy);
+          var xe=txX+(gy-mt)/slope;
+          ctx.lineTo(Math.min(xe,W), mt);
+          ctx.stroke();
+          if(i===0){
+            ctx.fillStyle="rgba(150,190,225,0.7)"; ctx.font="8.5px ui-monospace, monospace";
+            ctx.textAlign="left"; ctx.textBaseline="top";
+            ctx.fillText("escapes upward \u2014 range ends at the horizon", Math.min(xe+6,W-190), mt+4);
+          }
+          maxX=Math.max(maxX, W*0.30);
+        }
+      });
+      // antennas
+      function ant(x){
+        ctx.strokeStyle="#e4eef8"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.moveTo(x,gy); ctx.lineTo(x,gy-14); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x-5,gy-14); ctx.lineTo(x,gy-20); ctx.lineTo(x+5,gy-14); ctx.stroke();
+      }
+      ant(txX);
+      if(trapping){ ant(W-22);
+        ctx.fillStyle="rgba(52,211,153,0.9)"; ctx.font="8.5px ui-monospace, monospace";
+        ctx.textAlign="right"; ctx.textBaseline="top"; ctx.fillText("heard!", W-30, gy-34);
+      }
+      // a station above the duct that can't hear it
+      if(trapping){
+        var mx=W*0.62;
+        ctx.fillStyle="rgba(20,38,58,0.95)";
+        ctx.beginPath(); ctx.moveTo(mx-42,gy); ctx.lineTo(mx,Y(st.h+380)); ctx.lineTo(mx+42,gy); ctx.closePath(); ctx.fill();
+        ant(mx);
+        ctx.fillStyle="rgba(255,106,69,0.85)"; ctx.font="8px ui-monospace, monospace";
+        ctx.textAlign="center"; ctx.textBaseline="bottom";
+        ctx.fillText("above the duct \u2014 hears nothing", mx, Y(st.h+380)-6);
+      }
+      // readouts
+      var rangeKm = trapping ? Math.round(400+st.inv*6 + (600-Math.abs(st.h-300))*0.25) : Math.round(60+st.h*0.02);
+      document.getElementById("dt-grad").textContent=Math.round(grad())+" N/km"+(trapping?" \u00b7 trapping":"");
+      document.getElementById("dt-range").textContent=rangeKm+" km";
+      var v=document.getElementById("dt-verdict"), msg;
+      if(!trapping) msg="The refractivity gradient is "+Math.round(grad())+" N/km \u2014 not steep enough. Rays bend a little but still escape, so VHF range stays line-of-sight, roughly to the horizon.";
+      else if(st.h<150) msg="A very shallow duct: it traps, but only the higher frequencies fit inside it. 70 cm might be wide open while 2 m stays stubbornly local \u2014 duct depth sets the cutoff.";
+      else msg="Trapping. The gradient passed \u2212157 N/km, so rays bend downward faster than the Earth curves away and skip along inside the duct. Range jumps to roughly "+rangeKm+" km \u2014 and note the mountaintop station, which hears none of it.";
+      v.innerHTML="<b>"+(trapping?"Ducting \u00b7 "+rangeKm+" km":"No duct \u00b7 line-of-sight")+"</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("dt-inv").addEventListener("input", function(){
+        st.inv=+this.value;
+        document.getElementById("dt-inv-v").textContent= st.inv<30?"weak":st.inv<70?"moderate":"strong";
+        draw();
+      });
+      document.getElementById("dt-h").addEventListener("input", function(){ st.h=+this.value; document.getElementById("dt-h-v").textContent=st.h+" m"; draw(); });
+    }
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
@@ -6416,7 +7583,13 @@
     hcold:     function(){ HCold(); },
     hair:      function(){ HAir(); },
     rradar:    function(){ Sweep(); Beam(); },
-    rsat:      function(){ Chan(); }
+    rsat:      function(){ Chan(); },
+    rdual:     function(){ Dual(); },
+    svort:     function(){ Vort(); },
+    dspace:    function(){ SpaceWx(); },
+    dionos:    function(){ SkyMir(); },
+    dblack:    function(){ AbsMap(); },
+    dtropo:    function(){ Duct(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
