@@ -12952,102 +12952,327 @@ def run_sbshear():
 # background band beneath the map frame instead of covering ground. That band
 # has to be RESERVED before the axes are placed, so the block is built in two
 # steps: _wwa_panel_block (pure; sizes the band from the alert list) then
-# _draw_wwa_panel (draws into it once the figure exists).
+# _draw_list_panel (draws into it once the figure exists).
 _PANEL_FS = 8.0                 # panel font size (pt) at full CONUS-bar width
 _PANEL_LS = 1.42                # line spacing multiple
 _PANEL_COLS = 2                 # side-by-side columns of entries
 _PANEL_BOT_IN = 0.18            # plate's gap from the figure's bottom edge (in)
-_PANEL_GAP_IN = 0.28            # clearance between the plate and the lon labels
+_PANEL_LABEL_IN = 0.42          # room for the lon tick labels under the map frame
 _PANEL_REF_W_IN = 15.5          # map width the font size is tuned for (0.86*18)
+_PANEL_PAD_FRAC = 0.008         # plate's inner x-pad, as a figure-width fraction
+_PANEL_MAX_LINES = 20           # wrapped text lines the plate will carry in total
+_PANEL_FOOT_MAX = 10            # full-width roll-up lines under the columns
+_MAP_BOX_W_IN, _MAP_BOX_H_IN = 0.86 * 18, 9.46      # the shared map box
 
 
-def _wwa_panel_block(alerts, watches, *, kind='conv', limit=8):
+def _drawn_map_w_in(extent):
+    """The map's DRAWN width in inches. Equal aspect means a domain taller than
+    the box (se: 0.69 vs the box's 0.61) is height-limited and drawn NARROWER
+    than the box -- which is the width the hazard plate matches and wraps its
+    text to, so it has to be known before the figure exists."""
+    try:
+        lat_span = abs(extent[3] - extent[2]) or 1.0
+        return min(_MAP_BOX_W_IN,
+                   _MAP_BOX_H_IN * abs(extent[1] - extent[0]) / lat_span)
+    except Exception:
+        return _MAP_BOX_W_IN
+
+
+def _aspect_slack_in(extent):
+    """Unused inches BELOW the map inside its box. The map is equal-aspect, so a
+    domain wider than the box (CONUS: 0.46 tall vs the box's 0.61) is
+    width-limited -- cartopy shrinks it in height and CENTRES it, leaving dead
+    background above and below. The hazard plate has to know about that half
+    beneath the map, or it reserves a band the chart already had."""
+    try:
+        lon_span = abs(extent[1] - extent[0]) or 1.0
+        drawn_h = min(_MAP_BOX_H_IN,
+                      _MAP_BOX_W_IN * abs(extent[3] - extent[2]) / lon_span)
+        return max(0.0, (_MAP_BOX_H_IN - drawn_h) / 2.0)
+    except Exception:
+        return 0.0
+
+
+def _panel_metrics(map_w_in, cols=_PANEL_COLS):
+    """(font size, x-pad in figure fractions, chars per line for the bold id row,
+    the lighter detail row, and a FULL-WIDTH roll-up row) for a plate `map_w_in`
+    inches wide. The char counts come from the line width in points over an
+    average glyph width (~0.60 em bold, ~0.55 em regular for DejaVu Sans) --
+    deliberately on the conservative side, since underestimating only wraps a
+    line early."""
+    scale = min(1.0, map_w_in / _PANEL_REF_W_IN)
+    fs = _PANEL_FS * scale
+    pad_x = _PANEL_PAD_FRAC * scale                       # fraction of fig width
+    full_pt = (map_w_in - 2 * pad_x * 18.0) * 72.0
+    col_pt = full_pt / max(1, cols) - 0.14 * 72.0
+    return (fs, pad_x,
+            max(20, int(col_pt / (fs * 0.60))),
+            max(20, int(col_pt / ((fs - 0.4) * 0.55))),
+            max(40, int(full_pt / ((fs - 0.6) * 0.55))))
+
+
+def _plural(n, one, many):
+    """'1 product' / '2 products' -- panel headers count live data, so the
+    singular case turns up on a quiet chart."""
+    return f"{n} {one if n == 1 else many}"
+
+
+def _wrap(text, chars):
+    """`text` wrapped to `chars`-wide lines ([] when empty). Newlines are kept as
+    hard breaks, so a caller can hand over pre-split lines (the advisory index
+    lists one product per line) and still have over-long ones wrap."""
+    import textwrap
+    out = []
+    for para in (text or "").split("\n"):
+        if para:
+            out.extend(textwrap.wrap(para, chars) or [para])
+    return out
+
+
+def _split_columns(items, cols):
+    """Split `items` into at most `cols` CONTIGUOUS columns, minimising the
+    tallest one (binary-search the height, greedy feasibility check). Order is
+    preserved within and across columns, so severity/alphabetical order still
+    reads down column 1 then column 2."""
+    heights = [len(a) + len(b) for a, b in items]
+    if cols <= 1 or len(items) <= 1:
+        return [items]
+
+    def fits(limit):
+        used, cur = 1, 0
+        for n in heights:
+            if cur and cur + n > limit:
+                used, cur = used + 1, n
+                if used > cols:
+                    return False
+            else:
+                cur += n
+        return True
+
+    lo, hi = max(heights), sum(heights)
+    while lo < hi:                                    # smallest feasible height
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    out, cur, cur_n = [], [], 0
+    for it, n in zip(items, heights):
+        if cur and cur_n + n > lo:
+            out.append(cur); cur, cur_n = [], 0
+        cur.append(it); cur_n += n
+    out.append(cur)
+    return [c for c in out if c]
+
+
+def _panel_block(header_text, rows, *, map_w_in=_MAP_BOX_W_IN,
+                 max_lines=_PANEL_MAX_LINES, footer_text="",
+                 cols=_PANEL_COLS):
+    """The shared list-plate engine: turn `rows` -- (id_text, detail_text) pairs,
+    already ordered most-important-first -- into a sized, wrapped, two-column
+    block for the band beneath a map. Used by the hazard charts and the
+    mesoscale-discussion chart, so both read identically.
+
+    Returns {'header', 'columns', 'rows', 'height_in', 'band_in'} or None when
+    `rows` is empty. NOTHING is truncated: text wraps to the column width, and
+    what bounds the plate is how many ENTRIES fit in `max_lines` of wrapped text
+    -- the caller reports the remainder (see the '{n} listed' headers) and prints
+    it in full to the terminal. `header_text` may contain '{n}', which is
+    substituted with the number of entries that made it in.
+
+    `footer_text` is a flowed roll-up (see wwa_overlay.rollup_text) wrapped
+    across the FULL plate width beneath the columns -- how the products that
+    didn't earn a detailed entry still get named."""
+    if not rows:
+        return None
+    _fs, _pad, id_chars, det_chars, full_chars = _panel_metrics(map_w_in, cols)
+    items = [(_wrap(i, id_chars), _wrap(d, det_chars)) for i, d in rows]
+
+    # Take entries until the wrapped text fills the line budget (the first always
+    # goes in, however long it wrapped).
+    packed, used = [], 0
+    for it in items:
+        n = len(it[0]) + len(it[1])
+        if packed and used + n > max_lines:
+            break
+        packed.append(it); used += n
+
+    # Balance the columns by LINE count, not entry count -- one 9-line zone
+    # product beside four 2-line warnings would leave a column half empty.
+    columns = _split_columns(packed, cols)
+    rows_n = max(sum(len(a) + len(b) for a, b in col) for col in columns)
+
+    # Roll-up: full-width, its own cap (a 150-product CONUS advisory day is ~7
+    # lines of ids), and it says so when even that overflows.
+    footer, foot_cut = _wrap(footer_text, full_chars), False
+    if len(footer) > _PANEL_FOOT_MAX:
+        footer, foot_cut = footer[:_PANEL_FOOT_MAX], True
+        footer[-1] += " …"
+
+    # Header row + the tallest column + the roll-up, in inches, plus the plate's
+    # own padding.
+    height_in = (1 + rows_n + len(footer)) * _PANEL_FS * _PANEL_LS / 72.0 + 0.16
+    # Extra figure height needed = the plate, its bottom margin and the lon-label
+    # strip, LESS the map box's own 0.55" bottom margin (the plate reuses it).
+    band_in = height_in + _PANEL_BOT_IN + _PANEL_LABEL_IN - 0.55
+    return {"header": header_text.replace("{n}", str(len(packed))),
+            "columns": columns, "rows": rows_n, "n_shown": len(packed),
+            "cols": cols, "footer": footer, "footer_truncated": foot_cut,
+            "height_in": height_in, "band_in": band_in}
+
+
+def _wwa_panel_block(alerts, watches, *, kind='conv', limit=8,
+                     map_w_in=_MAP_BOX_W_IN):
     """Size + content for the hazard list band, WITHOUT a figure -- the band is
     EXTRA figure height (the map keeps its full 18x11 box; an equal-aspect map
     squeezed into a shorter box would shrink in width too), so its size has to be
-    known before the figure is created.
+    known before the figure is created. `map_w_in` is the map's drawn width (see
+    _drawn_map_w_in), which sets the column width the text wraps to.
 
-    Returns {'header', 'entries', 'rows', 'height_in', 'band_in'} or None when
-    nothing is active. Each entry is (id_row, detail_row): the event + its VTEC
-    id ('KMRX SV.W #0158') + expiry, then the areas and the NWS hazard wording
-    ('60 mph wind gusts and quarter size hail'). SPC watch boxes follow the NWS
-    alerts with their WW numbers. Most-severe-first, capped at `limit` -- the
-    overflow (a CONUS advisory chart can post 150+) is counted in the header and
-    deferred to the terminal summary."""
+    Each entry is the event + its VTEC id ('KMRX SV.W #0158') + expiry, then the
+    NWS hazard wording ('60 mph wind gusts and quarter size hail') and the areas
+    named -- full text, wrapped by _panel_block. SPC watch boxes follow the NWS
+    alerts with their WW numbers, most-severe-first."""
     import wwa_overlay as _wwa
     if not alerts and not watches:
         return None
-    entries = []
-    shown = _wwa.alert_summaries(alerts, limit)
-    for a in shown:
-        entries.append((_wwa.alert_id_line(a),
-                        _wwa.alert_hazard_line(a, max_chars=76)))
-    for w in _wwa.watch_summaries(watches):
+    ordered = _wwa.alert_summaries(alerts)             # ALL of them, severity order
+    ordered_w = _wwa.watch_summaries(watches)
+
+    def _akey(a):
+        """Which PRODUCT an alert belongs to: its VTEC event, or its full id
+        line for the VTEC-less ones. Two zone segments of one advisory are one
+        product -- both for folding entries and for the 'in view' count."""
+        return ((a["event"], a["office"], a["etn"]) if a.get("etn")
+                else (a["event"], a.get("id"), a.get("onset"), a.get("areas")))
+
+    # One VTEC event is often filed as SEVERAL alerts (an office splits its zones
+    # across segments), so the detailed list would spend two rows saying
+    # 'KLMK HT.Y #0005' twice. Fold them into one entry carrying every zone the
+    # event covers; the VTEC-less products (SPS) can't collide, so they don't
+    # fold. Copies -- the originals still feed the terminal listing.
+    detail_src, by_key = [], {}
+    for a in ordered:
+        key = (a["event"], a["office"], a["etn"]) if a.get("etn") else None
+        if key and key in by_key:
+            merged = by_key[key]
+            if a.get("areas") and a["areas"] not in merged["areas"]:
+                merged["areas"] = f"{merged['areas']}; {a['areas']}".strip('; ')
+            continue
+        rec = dict(a)
+        detail_src.append(rec)
+        if key:
+            by_key[key] = rec
+        if len(detail_src) >= limit:
+            break
+    rows = [(_wwa.alert_id_line(a), _wwa.alert_hazard_line(a))
+            for a in detail_src]
+    for w in ordered_w:
         pds = ' PDS' if w.get('is_pds') else ''
         win = f"  ·  til {w['expires']}" if w.get('expires') else ''
-        entries.append((f"{w['label']}{pds}  ·  WW #{w['number']}{win}",
-                        w.get('hazard') or ''))
-    extra = len(alerts) - len(shown)
+        rows.append((f"{w['label']}{pds}  ·  WW #{w['number']}{win}",
+                     w.get('hazard') or ''))
     head = {'conv': 'Active Convective Hazards',
             'nonconv': 'Active Watches & Warnings',
             'advisory': 'Active Advisories'}[kind]
-    header = f"{head}  ({len(alerts) + len(watches)} in view"
-    header += f"; top {len(entries)} listed, rest in terminal)" if extra else ")"
-    rows = -(-len(entries) // _PANEL_COLS)            # ceil
-    # Header row + two rows per entry, in inches, plus the plate's own padding.
-    height_in = (1 + 2 * rows) * _PANEL_FS * _PANEL_LS / 72.0 + 0.16
-    return {"header": header, "entries": entries, "rows": rows,
-            "height_in": height_in,
-            "band_in": height_in + _PANEL_BOT_IN + _PANEL_GAP_IN}
+
+    # Two passes: the first settles how many products the columns can DETAIL
+    # (which depends on how far each one wrapped), the second adds the roll-up
+    # naming everything that missed the cut. The entry packing is identical
+    # either way -- the roll-up has its own budget -- so n_shown can't oscillate.
+    block = _panel_block(head, rows, map_w_in=map_w_in)   # header set below
+    if not block:
+        return None
+    n_a = min(block["n_shown"], len(detail_src))
+    n_w = max(0, block["n_shown"] - len(detail_src))
+    detailed = {_akey(a) for a in detail_src[:n_a]}
+    rest = [a for a in ordered if _akey(a) not in detailed]
+    rest_w = ordered_w[n_w:]
+    if not rest and not rest_w:                        # everything got detailed
+        block["header"] = (f"{head}  "
+                           f"({_plural(block['n_shown'], 'product', 'products')}"
+                           f" in view)")
+        return block
+    # Count what the plate actually NAMES, so the header and the roll-up can't
+    # disagree: the roll-up folds an office's repeat ids, which a raw alert
+    # count (one per zone segment) would not.
+    n_rolled = (sum(len(ids) for _, ids in _wwa.group_alert_ids(rest))
+                + len(rest_w))
+    total = block["n_shown"] + n_rolled
+    foot = _wwa.rollup_text(rest, rest_w)
+    block = _panel_block(f"{head}  ({_plural(total, 'product', 'products')} "
+                         f"in view; {{n}} detailed, rest by id below)", rows,
+                         map_w_in=map_w_in, footer_text=foot)
+    if block and block["footer_truncated"]:
+        block["header"] = block["header"].replace("rest by id below)",
+                                                  "rest in terminal)")
+    return block
 
 
-def _draw_wwa_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
+def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
     """Draw the hazard list `block` (from _wwa_panel_block) into the band at the
     bottom of the figure: a framed plate on the background, the header on top,
-    then the entries down two columns. With `ax`, the plate is aligned to the
-    map's DRAWN width (after cartopy's equal-aspect shrink) the same way
-    draw_glass_map_header aligns the title bar, so plate and map frame share
-    edges on any domain -- and the text is scaled down with it so a squarer
-    sector's narrower plate doesn't overrun. Figure coords throughout."""
+    then the entries down two columns.
+
+    With `ax` the plate is anchored to the map's DRAWN box (after cartopy's
+    equal-aspect shrink), the same way draw_glass_map_header anchors the title
+    bar: same left/right edges, and its top tucked one lon-label strip under the
+    map's bottom edge so no background band opens up between map and plate. Its
+    text scales with that width so a squarer sector's narrower plate doesn't
+    overrun. Figure coords throughout."""
     if not block:
         return
     import matplotlib.patches as mpatches
+    fig_w, fig_h = fig.get_size_inches()
+    h = block["height_in"] / fig_h
+    y0 = _PANEL_BOT_IN / fig_h
     if ax is not None:
         try:
             ax.apply_aspect()
             pos = ax.get_position()
             x0, width = pos.x0, pos.width
+            # Ride up under the map's drawn bottom edge; never off-figure.
+            y0 = max(y0, pos.y0 - (_PANEL_LABEL_IN / fig_h) - h)
         except Exception as e:
             logging.warning(f"Hazard panel ax-alignment failed: {e}")
-    fig_w, fig_h = fig.get_size_inches()
-    # Font tuned for the full-width CONUS bar; narrow (squarer) domains scale it.
-    scale = min(1.0, (width * fig_w) / _PANEL_REF_W_IN)
-    fs = _PANEL_FS * scale
-    h = block["height_in"] / fig_h
-    y0 = _PANEL_BOT_IN / fig_h
+    # Font tuned for the full-width CONUS bar; narrow (squarer) domains scale it
+    # -- the same metrics the block wrapped its text to.
+    ncol = block.get("cols", _PANEL_COLS)
+    fs, pad_x, _idc, _dtc, _fc = _panel_metrics(width * fig_w, ncol)
     fig.add_artist(mpatches.FancyBboxPatch(
         (x0, y0), width, h, boxstyle='round,pad=0.006',
         transform=fig.transFigure, facecolor=LAND_COLOR, edgecolor=GLASS_ACCENT,
         linewidth=1.2, alpha=0.85, zorder=2))
     line_h = fs * _PANEL_LS / (fig_h * 72.0)
-    pad_x, pad_y = 0.008 * scale, 0.10 / fig_h
+    pad_y = 0.10 / fig_h
     top = y0 + h - pad_y
     stroke = [pe.withStroke(linewidth=2.2, foreground='black')]
     fig.text(x0 + pad_x, top, block["header"], fontsize=fs + 0.6,
              color=GLASS_ACCENT, fontweight='bold', va='top', ha='left',
              zorder=3, path_effects=stroke)
-    col_w = (width - 2 * pad_x) / _PANEL_COLS
-    for i, (id_row, detail_row) in enumerate(block["entries"]):
-        col, row = divmod(i, block["rows"]) if block["rows"] else (0, 0)
-        x = x0 + pad_x + col * col_w
-        y = top - line_h * (1.2 + 2 * row)
-        fig.text(x, y, f"▶ {id_row}", fontsize=fs, color='white',
-                 fontweight='bold', va='top', ha='left', zorder=3,
-                 path_effects=stroke)
-        if detail_row:
-            fig.text(x + 0.006 * scale, y - line_h, detail_row,
-                     fontsize=fs - 0.4, color='#CFE8FF', va='top', ha='left',
-                     zorder=3, path_effects=stroke)
+    col_w = (width - 2 * pad_x) / ncol
+    indent = 0.006 * (fs / _PANEL_FS)
+    for c, column in enumerate(block["columns"]):
+        x = x0 + pad_x + c * col_w
+        y = top - line_h * 1.2                       # under the header row
+        for id_lines, detail_lines in column:
+            for n, line in enumerate(id_lines):
+                fig.text(x, y, f"▶ {line}" if n == 0 else f"   {line}",
+                         fontsize=fs, color='white', fontweight='bold',
+                         va='top', ha='left', zorder=3, path_effects=stroke)
+                y -= line_h
+            for line in detail_lines:
+                fig.text(x + indent, y, line, fontsize=fs - 0.4,
+                         color='#CFE8FF', va='top', ha='left', zorder=3,
+                         path_effects=stroke)
+                y -= line_h
+    # Roll-up: full width beneath the columns, dimmer than the detailed entries
+    # so it reads as an index rather than as more of the same.
+    y = top - line_h * (1.2 + block["rows"])
+    for line in block.get("footer") or []:
+        fig.text(x0 + pad_x, y, line, fontsize=fs - 0.6, color='#93AFC6',
+                 va='top', ha='left', zorder=3, path_effects=stroke)
+        y -= line_h
 
 
 def generate_wwa_map(radar=False, kind='conv'):
@@ -13109,14 +13334,25 @@ def generate_wwa_map(radar=False, kind='conv'):
         except Exception as e:
             logging.warning(f"SPC watch fetch skipped: {e}")
     try:
-        panel = _wwa_panel_block(alerts, watch_info, kind=kind,
-                                 limit=8 if conv else 6)
+        # The two SYNOPTIC charts carry an INDEX BY OFFICE instead of a digest --
+        # broad zone products in bulk (~80 advisories from ~70 WFOs), where
+        # 'who has what out' beats hazard wording for six of them. The
+        # convective chart keeps the digest + roll-up: short-fused storm
+        # warnings, and their gust/hail wording is the whole point.
+        panel = (_wwa_panel_block(alerts, watch_info, kind=kind, limit=8,
+                                  map_w_in=_drawn_map_w_in(extent))
+                 if conv else
+                 _wwa_index_block(alerts, kind=kind,
+                                  map_w_in=_drawn_map_w_in(extent)))
     except Exception as e:
         logging.warning(f"Hazard list panel skipped: {e}")
         panel = None
     # The band is ADDED to the figure height rather than taken out of the map
     # box: the map is equal-aspect, so a shorter box shrinks it in width too.
-    band = panel["band_in"] if panel else 0.0
+    # A width-limited domain (CONUS) already leaves dead background under the
+    # map inside its box -- the plate moves up into THAT first, so only what's
+    # left over grows the figure.
+    band = max(0.0, panel["band_in"] - _aspect_slack_in(extent)) if panel else 0.0
     fig_h = 11.0 + band
 
     fig = plt.figure(figsize=(18, fig_h), facecolor=FIG_BG_COLOR)
@@ -13155,7 +13391,6 @@ def generate_wwa_map(radar=False, kind='conv'):
     # --- NWS Watches / Warnings / Advisories (storm-based polygons + winter
     #     zone-based areas), drawn WITHOUT their own legend so it can be merged
     #     with the SPC entries into one combined legend below. ---
-    advisory = (kind == 'advisory')
     try:
         _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
     except Exception as e:
@@ -13179,9 +13414,10 @@ def generate_wwa_map(radar=False, kind='conv'):
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
 
-    # --- Hazard LIST panel, in the band reserved beneath the map ---
+    # --- Hazard LIST panel, in the band reserved beneath the map (aligned to
+    #     the map's drawn width, like the header bar). ---
     try:
-        _draw_wwa_panel(fig, panel)
+        _draw_list_panel(fig, panel, ax)
     except Exception as e:
         logging.warning(f"Hazard list panel skipped: {e}")
 
@@ -13274,30 +13510,80 @@ def run_wwanc(): generate_wwa_map(radar=_HAZARD_RADAR, kind='nonconv')
 def run_wwaadv(): generate_wwa_map(radar=_HAZARD_RADAR, kind='advisory')
 
 
-def _draw_md_list_panel(ax, items, *, limit=8):
-    """Upper-left panel listing the active mesoscale discussions (tag + number,
-    issuing center, valid window, and the short 'Concerning' phrase) so the
-    numbers travel inside the saved image. Compact; overflow past `limit` is
-    noted and deferred to the terminal summary. No-op when nothing is active."""
-    if not items:
-        return
-    lines = ["Active Mesoscale Discussions"]
-    for d in items[:limit]:
+def _wwa_index_block(alerts, *, kind='advisory', map_w_in=_MAP_BOX_W_IN):
+    """The plate for the two SYNOPTIC hazard charts (`wwaadv`, `wwanc`), which is
+    an INDEX rather than a digest: one WFO ICAO per entry with that office's
+    products and issue numbers listed beneath it --
+
+        KLZK
+          Flood Advisory #0134
+          Heat Advisory #0013
+
+    A busy afternoon posts ~80 advisories from ~70 offices; spelling out hazard
+    wording for six of them and rolling up the rest answers 'what' but never
+    'who has what out'. The index answers that for EVERY product, and the
+    polygons on the map (plus the terminal listing) carry the rest. Offices run
+    alphabetically -- this is a lookup table, not a severity ranking -- in as
+    many columns as it takes to keep the plate to ~16 rows (max 6).
+
+    (The CONVECTIVE chart keeps the digest: it lists a handful of short-fused
+    storm warnings whose gust/hail wording IS the point, not a field of broad
+    zone products.)"""
+    import wwa_overlay as _wwa
+    if not alerts:
+        return None
+    by = {}
+    for a in _wwa.alert_summaries(alerts):
+        # One VTEC event filed as several zone segments is ONE advisory here.
+        by.setdefault(a["office"] or "(no office)", {})[
+            (a["event"], a["etn"])] = True
+    rows, n_products = [], 0
+    for office in sorted(by):
+        products = sorted(by[office], key=lambda k: (k[0], k[1]))
+        n_products += len(products)
+        rows.append((office, "\n".join(f"{ev} #{etn}" if etn else ev
+                                       for ev, etn in products)))
+    total_lines = sum(1 + len(v) for v in by.values())
+    cols = min(6, max(_PANEL_COLS, -(-total_lines // 16)))
+    label, noun = {'advisory': ("Active Advisories", "advisories"),
+                   'nonconv': ("Active Watches & Warnings",
+                               "watches / warnings")}.get(
+        kind, ("Active Hazards", "products"))
+    head = (f"{label} by WFO  ({n_products} {noun} · "
+            f"{_plural(len(rows), 'office', 'offices')}")
+    block = _panel_block(head + ")", rows, map_w_in=map_w_in, cols=cols,
+                         max_lines=28 * cols)
+    if block and block["n_shown"] < len(rows):
+        block["header"] = f"{head}; {block['n_shown']} listed, rest in terminal)"
+    return block
+
+
+def _md_panel_block(items, *, map_w_in=_MAP_BOX_W_IN):
+    """Size + content for the mesoscale-discussion list band -- the same plate
+    the hazard charts carry (see _panel_block), so the two products read alike.
+
+    Each entry is 'SPC MD #1779 · valid 04:14Z-05:45Z' over the discussion's
+    'Concerning' phrase and its FULL SUMMARY paragraph -- the forecaster's own
+    words, wrapped rather than clipped, which is the whole point of the product.
+    The plate's line budget is raised: a discussion is 3-6 lines of narrative
+    where a warning is 2, and there are rarely more than a handful active."""
+    rows = []
+    for d in items:
         tag = "MD" if d["kind"] == "SPC MCD" else "MPD"
         win = f"{d['issued']}-{d['expires']}".strip("-")
-        lines.append(f"{tag} {d['num']} ({d['center']})  {win}".rstrip())
-        if d["concerning"]:
-            c = d["concerning"]
-            lines.append(f"   {c[:44] + '…' if len(c) > 46 else c}")
-    extra = len(items) - limit
-    if extra > 0:
-        lines.append(f"… +{extra} more (see terminal)")
-    ax.text(0.012, 0.985, "\n".join(lines), transform=ax.transAxes,
-            fontsize=8.2, color='white', fontweight='bold', va='top', ha='left',
-            zorder=51, linespacing=1.35,
-            path_effects=[pe.withStroke(linewidth=2.2, foreground='black')],
-            bbox=dict(facecolor=LAND_COLOR, edgecolor=GLASS_ACCENT,
-                      boxstyle='round,pad=0.5', alpha=0.85))
+        rows.append((f"{d['center']} {tag} #{d['num']}"
+                     + (f"  ·  valid {win}" if win else ""),
+                     "  ·  ".join(x for x in (d.get("concerning"),
+                                              d.get("summary")) if x)))
+    total = len(items)
+    block = _panel_block(f"Active Mesoscale Discussions  ({total} in view; "
+                         f"{{n}} listed)", rows, map_w_in=map_w_in,
+                         max_lines=_PANEL_MAX_LINES + 8)
+    if block and block["n_shown"] >= total:
+        block["header"] = f"Active Mesoscale Discussions  ({total} in view)"
+    elif block:
+        block["header"] = block["header"][:-1] + ", rest in terminal)"
+    return block
 
 
 def generate_md_map(radar=False):
@@ -13322,8 +13608,27 @@ def generate_md_map(radar=False):
     run_date = datetime.now(timezone.utc)
     extent = tuple(EXTENT)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.05, 0.86, 0.86], projection=ccrs.PlateCarree())
+    # --- FETCH FIRST (same as the hazard charts): the list plate rides a band
+    #     beneath the map, and that band has to be reserved before the axes are
+    #     placed. Pulled WITH the narrative text so the panel can carry the full
+    #     SUMMARY paragraph; the terminal block reuses these same items rather
+    #     than re-fetching every discussion's product text. ---
+    try:
+        items = _wwa.discussion_summaries(extent, fetch_text=True)
+    except Exception as e:
+        logging.warning(f"Discussion list skipped: {e}")
+        items = []
+    try:
+        panel = _md_panel_block(items, map_w_in=_drawn_map_w_in(extent))
+    except Exception as e:
+        logging.warning(f"Discussion list panel skipped: {e}")
+        panel = None
+    band = max(0.0, panel["band_in"] - _aspect_slack_in(extent)) if panel else 0.0
+    fig_h = 11.0 + band
+
+    fig = plt.figure(figsize=(18, fig_h), facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes([0.08, (0.55 + band) / fig_h, 0.86, 9.46 / fig_h],
+                      projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
     # Shared accent geography (matches the WWA chart).
@@ -13366,19 +13671,17 @@ def generate_md_map(radar=False):
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
 
-    # --- Active-discussion list panel (numbers ride inside the image) ---
+    # --- Active-discussion list plate, in the band reserved beneath the map ---
     try:
-        items = _wwa.discussion_summaries(extent, fetch_text=False)
+        _draw_list_panel(fig, panel, ax)
     except Exception as e:
-        logging.warning(f"Discussion list skipped: {e}")
-        items = []
-    _draw_md_list_panel(ax, items)
+        logging.warning(f"Discussion list panel skipped: {e}")
 
-    # --- Full summary (with the SUMMARY paragraph) to the TERMINAL -- the home
-    #     for the multi-paragraph narrative that won't fit on the map. ---
+    # --- Same listing to the TERMINAL, unwrapped and uncapped (the plate keeps
+    #     what fits; a busy day's tail lands here). ---
     print("\n• Active SPC/WPC mesoscale discussions in view:")
     try:
-        _wwa.print_discussion_summaries(extent)
+        _wwa.print_discussion_summaries(extent, items=items)
     except Exception as e:
         logging.warning(f"Discussion summary print skipped: {e}")
 
