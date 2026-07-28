@@ -4234,7 +4234,7 @@ class WeatherLauncherApp(QMainWindow):
     # ----------------------------------------------------------------------
     def _build_state_picker_panel(self, lay):
         """Clickable state map (gui_web/state_picker.html) atop the State Maps
-        tab. Bright states are the ported full-suite six; clicking one aims
+        tab. Bright states are the ported full-suite nine; clicking one aims
         the States + NDFD combos (and the nationwide climate-report state).
         Any other state is dimmed but still clickable — it aims only the
         Daily Climate Report card. Amber dots are the City 7-Day poster
