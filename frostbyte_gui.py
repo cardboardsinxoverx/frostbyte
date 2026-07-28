@@ -35,6 +35,12 @@ try:
     import fb_cli_stations
 except Exception:
     fb_cli_stations = None
+# The city-poster catalog. Same deal: a missing catalog only empties the
+# 7-day city pickers, it never stops the GUI from starting.
+try:
+    import fb_cities
+except Exception:
+    fb_cities = None
 # --- end FrostByte paths ---
 import re
 import sys
@@ -77,6 +83,20 @@ try:
     import fb_ai
 except Exception:
     fb_ai = None
+# What this OS can actually do (job ceilings, task scheduling, notifications).
+# Controls that depend on a capability gate themselves on this rather than
+# raising from inside a click handler.
+try:
+    import fb_platform
+except Exception:
+    fb_platform = None
+# City catalog for the 7-day poster pickers. Guarded like the rest: the call
+# sites already read `if fb_cities else ...`, so a missing catalog degrades to
+# the Georgia default instead of taking the window down.
+try:
+    import fb_cities
+except Exception:
+    fb_cities = None
 # The engine layer under fb_ai — imported directly too, because the Settings
 # page manages the local model (install state, download, engine preference)
 # rather than any one AI feature.
@@ -956,6 +976,11 @@ SCRIPT_FILES = {
     "nc_ndfd_fcst": "state maps/nc_wx_fcst.py",
     # City 7-day broadcast posters (shared engine lives in 7dayrome.py;
     # 7dayjax.py is a thin --city jax launcher of the same renderer).
+    # Canonical entry: the shared engine, driven by --city from fb_cities. This
+    # is what the GUI launches, so a new city needs no new file and no new key.
+    "city7day": "state maps/7dayrome.py",
+    # The original per-city launchers. Kept because they are shipped filenames
+    # people may have scripted against; nothing in the GUI routes through them.
     "city7day_rome": "state maps/7dayrome.py",
     "city7day_jax": "state maps/7dayjax.py",
     "city7day_biloxi": "state maps/7daybiloxi.py",
@@ -2587,24 +2612,56 @@ class ManageWatchesDialog(QDialog):
             QApplication.restoreOverrideCursor()
         QMessageBox.information(self, "Watch check", out)
 
-    # --- cron install/remove (user-initiated persistent config) ---
+    # --- scheduled checks (user-initiated persistent config) ---
+    # Was hardwired to crontab, which on Windows meant a button that looked
+    # live and raised when pressed. fb_platform reports whether ANY scheduler
+    # is drivable and implements cron / schtasks behind one call.
+    _TASK_NAME = "FrostByteLocationWatch"
+
     def _cron_installed(self):
+        if fb_platform is None or not fb_platform.can_schedule():
+            return False
         try:
-            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-            return self.CRON_MARK in (cur.stdout or "")
+            if fb_platform.scheduler() == "cron":
+                cur = subprocess.run(["crontab", "-l"], capture_output=True,
+                                     text=True)
+                return self.CRON_MARK in (cur.stdout or "")
+            r = subprocess.run(["schtasks", "/Query", "/TN", self._TASK_NAME],
+                               capture_output=True, text=True,
+                               creationflags=fb_platform.NO_WINDOW)
+            return r.returncode == 0
         except Exception:                            # noqa: BLE001
             return False
 
     def _update_cron_state(self):
+        # No scheduler on this OS: say so plainly and disable, rather than
+        # offering a control that can only fail.
+        if fb_platform is None or not fb_platform.can_schedule():
+            self._cron_btn.setEnabled(False)
+            self._cron_btn.setText("Hourly alerts unavailable")
+            why = (fb_platform.why_no_scheduler() if fb_platform else
+                   "Scheduling isn't available on this system.")
+            self._cron_btn.setToolTip(why)
+            self._cron_lbl.setText(why + "  Manual checks still work.")
+            return
         on = self._cron_installed()
+        self._cron_btn.setEnabled(True)
         self._cron_btn.setText("Disable hourly alerts" if on else "Enable hourly alerts")
+        where = ("cron job running watch_locations.sh"
+                 if fb_platform.scheduler() == "cron" else
+                 "Windows scheduled task")
         self._cron_lbl.setText(
             "Hourly background checks are ON — desktop alerts will fire when a "
             "rule crosses." if on else
-            "Background checks are OFF. Enable to get desktop alerts hourly "
-            "(installs a cron job running watch_locations.sh).")
+            f"Background checks are OFF. Enable to get desktop alerts hourly "
+            f"(installs a {where}).")
 
     def _toggle_cron(self):
+        if fb_platform is None or not fb_platform.can_schedule():
+            return
+        if fb_platform.scheduler() != "cron":
+            self._toggle_task_scheduler()
+            return
         on = self._cron_installed()
         line = f"0 * * * * {self._script}"
         if on:
@@ -2632,6 +2689,23 @@ class ManageWatchesDialog(QDialog):
                 subprocess.run(["crontab", "-"], input=new, text=True)
             except Exception as e:                   # noqa: BLE001
                 QMessageBox.warning(self, "Cron", f"Could not update crontab:\n{e}")
+        self._update_cron_state()
+
+    def _toggle_task_scheduler(self):
+        """Windows half of the same toggle, via fb_platform (schtasks)."""
+        on = self._cron_installed()
+        verb = "Remove" if on else "Install"
+        if QMessageBox.question(
+                self, f"{verb} alerts",
+                f"{verb} the hourly FrostByte location-watch task?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        if on:
+            ok, msg = fb_platform.unschedule(self._TASK_NAME)
+        else:
+            ok, msg = fb_platform.schedule_hourly(self._TASK_NAME, self._script)
+        if not ok:
+            QMessageBox.warning(self, "Scheduled task", msg)
         self._update_cron_state()
 
 
@@ -4985,7 +5059,17 @@ class WeatherLauncherApp(QMainWindow):
                 self.combo_climrep_state.setFocus(
                     Qt.FocusReason.OtherFocusReason)
         elif kind == "city":
+            # The city list is now per-state, so the state combo has to move
+            # first or findText looks in the wrong state's cities.
             city = d.get("city", "")
+            key = fb_cities.find(city) if fb_cities else None
+            if key:
+                st = fb_cities.CITIES[key].get("state", "")
+                i = self.combo_city7day_state.findText(f"({st})",
+                                                       Qt.MatchFlag.MatchEndsWith)
+                if i >= 0:
+                    self.combo_city7day_state.setCurrentIndex(i)
+                    self._refresh_city7day_cities()
             j = self.combo_city7day.findText(city)
             if j >= 0:
                 self.combo_city7day.setCurrentIndex(j)
@@ -5111,11 +5195,20 @@ class WeatherLauncherApp(QMainWindow):
         c3.addWidget(_section_header(
             "City 7-Day Poster", "Broadcast-style 7-day forecast poster for a "
             "city — highs/lows, icons, hourly temp and rain-chance charts."))
-        self.combo_city7day = _combo(["Rome, GA", "Atlanta, GA",
-                                      "Savannah, GA", "Jacksonville, FL",
-                                      "Biloxi, MS"],
-                                     default="Rome, GA")
+        # State then city, the same two-stage shape the climate report uses —
+        # a flat combo stops being usable somewhere around twenty entries, and
+        # this catalog is meant to grow to most of the country.
+        _c_states = fb_cities.states() if fb_cities else ["GA"]
+        _c_names = fb_cities.STATE_NAMES if fb_cities else {"GA": "Georgia"}
+        self.combo_city7day_state = _combo(
+            [f"{_c_names.get(s, s)} ({s})" for s in _c_states],
+            default="Georgia (GA)", on_change=self._refresh_city7day_cities)
+        self.combo_city7day_state.setToolTip("States with a 7-day city poster")
+        c3.addWidget(self.combo_city7day_state)
+        self.combo_city7day = _combo([])
+        self.combo_city7day.setToolTip("City to render the poster for")
         c3.addWidget(self.combo_city7day)
+        self._refresh_city7day_cities()
         # AI forecast discussion, written from the SAME data the poster renders
         # (so the text can never contradict the graphic beside it). Off by
         # default — it costs an API call — and disabled without a key.
@@ -5254,17 +5347,30 @@ class WeatherLauncherApp(QMainWindow):
             self._error(f"No excessive-rainfall map is configured for {code.upper()} yet.")
 
     # City 7-day poster card: combo label -> SCRIPT_FILES key.
-    _CITY7DAY_KEYS = {"Rome, GA": "city7day_rome",
-                      "Atlanta, GA": "city7day_atlanta",
-                      "Savannah, GA": "city7day_savannah",
-                      "Jacksonville, FL": "city7day_jax",
-                      "Biloxi, MS": "city7day_biloxi"}
+    def _city7day_state_code(self):
+        return self.combo_city7day_state.currentText().split()[-1].strip("()")
+
+    def _refresh_city7day_cities(self, *_a):
+        """Repopulate the city combo for the picked state. Guarded: the state
+        combo fires on_change during construction, before the city combo
+        exists — the same trap the climate-report pair has."""
+        cb = getattr(self, "combo_city7day", None)
+        if cb is None or fb_cities is None:
+            return
+        cb.clear()
+        for _key, lbl in fb_cities.by_state(self._city7day_state_code()):
+            cb.addItem(lbl)
 
     def on_generate_city7day(self):
-        key = self._CITY7DAY_KEYS.get(self.combo_city7day.currentText())
-        if not key:
+        city = (fb_cities.find(self.combo_city7day.currentText())
+                if fb_cities else None)
+        if not city:
             self._error("Selected city is not configured.")
             return
+        # One shared engine driven by --city, so a new city needs no launcher
+        # file and no entry here. The five original 7day<city>.py launchers are
+        # still shipped and still work; they just are not how this runs.
+        key = "city7day"
         want_disc = self.city7_discussion.isChecked()
         if want_disc and (fb_ai is None or not fb_ai.available()):
             self._error(fb_ai.unavailable_reason() if fb_ai else
@@ -5276,13 +5382,13 @@ class WeatherLauncherApp(QMainWindow):
         # WITHOUT --discussion and the discussion runs as its own draft/approve
         # flow, so a long review can never hold the poster hostage.
         review = want_disc and self.city7_review.isChecked()
-        args = ["--discussion"] if (want_disc and not review) else []
+        args = ["--city", city]
+        if want_disc and not review:
+            args.append("--discussion")
         self.run_simple_script(key, "DYNAMIC_CONUS", extra_args=args)
         if not review:
             return
 
-        # "city7day_rome" -> "rome", the key city_discussion's engine uses.
-        city = key.replace("city7day_", "")
         import city_discussion as CD
         self._review_discussion(
             f"Forecast Discussion — {self.combo_city7day.currentText()}",
@@ -8769,6 +8875,20 @@ class WeatherLauncherApp(QMainWindow):
             self.local_model_status.setText(
                 "Local AI is unavailable in this install.")
             self.local_model_btn.setEnabled(False)
+            return
+        # No engine binary for this OS: say so honestly instead of offering a
+        # 4.9 GB download that lands next to nothing that can run it. This is
+        # the Windows build's normal state — the .exe ships Claude-only, and
+        # the local engine is a Linux-desktop opt-in.
+        if not fb_llm.server_bin():
+            plat = (" on Windows" if (fb_platform and fb_platform.IS_WINDOWS)
+                    else "")
+            self.local_model_status.setText(
+                f"The local AI engine isn't bundled{plat}. Use an Anthropic API "
+                "key above for the AI features, or install llama-server "
+                "yourself and restart.")
+            self.local_model_btn.setEnabled(False)
+            self.local_model_btn.setText("Engine not installed")
             return
         busy = bool(getattr(self, "_local_dl_running", False))
         have_bin = bool(fb_llm.server_bin())

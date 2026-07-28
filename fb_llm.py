@@ -81,7 +81,23 @@ DEFAULT_CLAUDE_MODEL = "claude-opus-5"
 
 # Where the fetch script puts things. Both are overridable because the packaged
 # build will land them somewhere else entirely (see the beta-packaging work).
-LLM_DIR = os.environ.get("FROSTBYTE_LLM_DIR", os.path.join(HERE, "llm"))
+# Weights land here, and it must be USER-WRITABLE. It used to default to the
+# install directory, which is Program Files on Windows and /usr/lib on a .deb:
+# the installer elevates but the APP does not, so a runtime 4.9 GB download
+# there fails even for an administrator. A bundled llm/ next to the source is
+# still honoured when it exists (dev trees, and any build that does ship one).
+def _default_llm_dir():
+    bundled = os.path.join(HERE, "llm")
+    if os.path.isdir(bundled):
+        return bundled
+    try:
+        import fb_platform
+        return os.path.join(fb_platform.user_data_dir(), "llm")
+    except Exception:
+        return bundled
+
+
+LLM_DIR = os.environ.get("FROSTBYTE_LLM_DIR") or _default_llm_dir()
 BIN_DIR = os.path.join(LLM_DIR, "bin")
 MODEL_DIR = os.path.join(LLM_DIR, "models")
 
@@ -145,10 +161,18 @@ def _merge_output_config(kw, fmt):
 def server_bin():
     """Path to `llama-server`, or None. Checks the bundled copy first so a
     FrostByte install is self-contained, then PATH for a system build."""
-    local = os.path.join(BIN_DIR, "llama-server")
-    if os.path.isfile(local) and os.access(local, os.X_OK):
+    name = "llama-server"
+    try:
+        import fb_platform
+        name = fb_platform.exe(name)       # llama-server.exe on Windows
+    except Exception:
+        pass
+    local = os.path.join(BIN_DIR, name)
+    # os.access(X_OK) is meaningless on Windows (it reports True for any
+    # readable file), so only gate on it where it means something.
+    if os.path.isfile(local) and (os.name != "posix" or os.access(local, os.X_OK)):
         return local
-    return shutil.which("llama-server")
+    return shutil.which(name)
 
 
 def model_path():
@@ -374,11 +398,18 @@ def _spawn_server():
 
     log.info("starting llama-server: %s", " ".join(cmd))
     try:
+        # Own process group, so killing the GUI's job group cannot take the
+        # shared server down under a cron run that is still using it. On
+        # Windows the equivalent is a new process group flag, and
+        # CREATE_NO_WINDOW keeps a console from flashing up on every spawn.
+        _kw = {}
+        if os.name == "posix":
+            _kw["start_new_session"] = True
+        else:
+            _kw["creationflags"] = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         _proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            # Own process group, so killing the GUI's job group cannot take
-            # the shared server down under a cron run that is still using it.
-            start_new_session=True)
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_kw)
     except Exception as e:                                 # noqa: BLE001
         log.warning("could not start llama-server (%s: %s)", type(e).__name__, e)
         _proc = None
@@ -448,11 +479,18 @@ def _server_pid():
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return None
+    # Validate that the pid is still OUR server and not a recycled number.
+    # /proc is Linux-only; psutil answers the same question anywhere and is
+    # already a dependency.
     try:
-        with open("/proc/{}/cmdline".format(pid), "rb") as f:
-            cmd = f.read().decode("utf-8", "ignore")
-    except OSError:
-        return None
+        import psutil
+        cmd = " ".join(psutil.Process(pid).cmdline())
+    except Exception:
+        try:
+            with open("/proc/{}/cmdline".format(pid), "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore")
+        except OSError:
+            return None
     return pid if ("llama-server" in cmd and str(PORT) in cmd) else None
 
 
@@ -533,13 +571,23 @@ def stop_server(force=False):
     if pid is None:
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        # SIGTERM/SIGKILL do not exist on Windows; psutil maps terminate()
+        # and kill() onto whatever the OS actually provides.
+        if os.name == "posix":
+            os.kill(pid, signal.SIGTERM)
+        else:
+            import psutil
+            psutil.Process(pid).terminate()
         for _ in range(20):                                # up to 10 s
             time.sleep(0.5)
             if not _alive(pid):
                 break
         else:
-            os.kill(pid, signal.SIGKILL)
+            if os.name == "posix":
+                os.kill(pid, signal.SIGKILL)
+            else:
+                import psutil
+                psutil.Process(pid).kill()
     except (OSError, ProcessLookupError):
         pass
     try:

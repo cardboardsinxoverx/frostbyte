@@ -43,12 +43,21 @@ KEEP_NAMES = {
 
 
 def _boot_id():
-    """Kernel boot UUID; changes only on reboot. None on non-Linux -> no-op."""
+    """A marker that changes on reboot and not otherwise, on any OS.
+
+    Read /proc directly, which meant this returned None on Windows and the
+    once-per-boot prune silently never ran there. fb_platform derives it from
+    psutil.boot_time() (already a dependency), which satisfies the same
+    requirement everywhere and replaces the /proc read on Linux too."""
     try:
-        with open('/proc/sys/kernel/random/boot_id') as f:
-            return f.read().strip()
-    except OSError:
-        return None
+        import fb_platform
+        return fb_platform.boot_id()
+    except Exception:                                # noqa: BLE001
+        try:
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                return f.read().strip()
+        except OSError:
+            return None
 
 
 def prune_cache_once_per_boot(dry_run=False, log=print):
