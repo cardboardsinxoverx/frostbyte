@@ -118,3 +118,10 @@ Thumbs.db
 # Recreate locally with:
 #   ln -sfn ../docs/userguide/frostbyte_userguide.pdf GUIDES/
 /GUIDES/frostbyte_userguide.pdf
+
+# --- shrink_shapefiles.py working dirs ---
+# Staging for the shrunk copies, and the safety backup of the originals that
+# --apply moves aside. Neither belongs in the repo; --revert consumes the
+# backup, and you delete it once a render has been verified.
+.shapefile_shrink/
+.shapefile_originals/
