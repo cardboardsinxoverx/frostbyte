@@ -76,8 +76,8 @@ try:
     S3FS_AVAILABLE = True
 except ImportError:
     S3FS_AVAILABLE = False
-    logging.warning("s3fs library not found. Himawari S3 data will be unavailable.")
-    logging.warning("Install it with: pip install s3fs")
+    logging.warning("The s3fs package is missing from this install, so "
+                    "Himawari imagery is unavailable (pip install s3fs).")
 
 # --- APPLYING FROSTBYTE THEME GLOBALS ---
 plt.rcParams['font.family'] = 'DejaVu Sans'
@@ -2443,8 +2443,10 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                                  dtend=aged_end).first()
         if aged is None or str(aged) == str(product):
             raise RuntimeError(_NRT_403_MSG) from None
-        logging.warning(f"EUMETSAT refused the {date:%H:%M} slot (HTTP 403, NRT licence "
-                        f"gate); falling back to the newest unrestricted slot: {aged}")
+        logging.warning(f"EUMETSAT won't serve the {date:%H:%M} image to this "
+                        f"account (the newest images need a paid near-real-"
+                        f"time licence); using the newest one it will "
+                        f"serve instead: {aged}")
         _ledger_append("nrt_fallback", channel=channel, product=str(aged)[-44:])
         try:
             local_filename = _tailor_to_disk(aged)
@@ -3093,11 +3095,13 @@ def get_latest_goes_file(satellite_name, scan_area, product_name, channel, offse
             latest_file_ds = datasets[-1 - offset]
             return latest_file_ds.access_urls['OPeNDAP']
         except Exception as e:
-            logging.warning(f"Failed to access catalog (Attempt {attempt + 1}/{max_attempts}): {e}")
+            logging.warning(f"Couldn't reach the image server "
+                            f"(try {attempt + 1} of {max_attempts}): {e}")
             if attempt < max_attempts - 1:
                 time.sleep(5) 
             else:
-                logging.error(f"Failed to access current catalog or find file: {e}")
+                logging.error(f"Couldn't reach the image server or find "
+                              f"the latest image: {e}")
                 raise RuntimeError(f"Failed to find latest file in current catalog at {current_catalog_url}: {e}")
 
 def get_latest_goes_fd_file(satellite_name, channel_str, max_attempts=18, offset=0):
@@ -3117,7 +3121,8 @@ def get_latest_glm_file(satellite_name, region_type, max_attempts=18):
         logging.warning(f"GLM is only available for GOES satellites, not {satellite_name}")
         return None
     if not S3FS_AVAILABLE:
-        logging.warning("s3fs library not found. GLM S3 data unavailable.")
+        logging.warning("The s3fs package is missing from this install, so "
+                        "lightning data is unavailable (pip install s3fs).")
         return None
     if 'east' in satellite_name.lower():
         bucket = 'noaa-goes19'
@@ -3178,7 +3183,8 @@ def get_glm_files_window(satellite_name, end_dt, window_seconds=GLM_WINDOW_SEC):
         logging.warning(f"GLM is only available for GOES satellites, not {satellite_name}")
         return []
     if not S3FS_AVAILABLE:
-        logging.warning("s3fs library not found. GLM S3 data unavailable.")
+        logging.warning("The s3fs package is missing from this install, so "
+                        "lightning data is unavailable (pip install s3fs).")
         return []
 
     fs = s3fs.S3FileSystem(anon=True)
@@ -7624,8 +7630,9 @@ if __name__ == "__main__":
              print(f"EUMETSAT SERVER FAILURE: {e}")
              sys.exit(1)
         elif "Failed to find latest file" in str(e):
-             logging.critical(f"THREDDS CATALOG FAILURE: {e}")
-             print(f"THREDDS CATALOG FAILURE: {e}")
+             logging.critical(f"Couldn't find the latest image on the data "
+                              f"server: {e}")
+             print(f"Couldn't find the latest image on the data server: {e}")
              sys.exit(1)
         elif "Failed to find any Himawari data" in str(e):
              logging.critical(f"HIMAWARI S3 FAILURE: {e}")

@@ -5839,7 +5839,8 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
                             json.dumps([lon0, lon1, lat0, lat1]), out_path, sector],
                            cwd=proj_dir, timeout=420, capture_output=True, text=True)
         if r.returncode != 0:
-            logging.error(f"Composite WV subprocess failed: {r.stderr.strip()[-300:]}")
+            logging.error(f"The water-vapor composite step failed: "
+                          f"{r.stderr.strip()[-300:]}")
             if '403' in (r.stderr or '') and sector in _SEVIRI_COMPOSITE_SECTORS:
                 try:
                     with open(_memo, 'w') as _mf:
@@ -5956,7 +5957,8 @@ def fetch_goes_wv_single(extent, bird):
                             json.dumps([lon0, lon1, lat0, lat1]), out_path, sat_id, bucket],
                            cwd=proj_dir, timeout=300, capture_output=True, text=True)
         if r.returncode != 0:
-            logging.error(f"GOES-single WV subprocess failed: {(r.stderr or '').strip()[-300:]}")
+            logging.error(f"The GOES water-vapor step failed: "
+                          f"{(r.stderr or '').strip()[-300:]}")
             return None
         d = np.load(out_path)
         res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
@@ -6415,7 +6417,8 @@ def fetch_nam3k_upper(level, extent):
         r = requests.get(_NAM3K_CGI, params=params, timeout=180)
         r.raise_for_status()
         if not r.content.startswith(b'GRIB'):
-            logging.warning("NAM nest filter returned non-GRIB; RAP-only.")
+            logging.warning("The NAM 3 km data came back unreadable; using "
+                            "the RAP alone for this chart.")
             return None
         tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
         tf.write(r.content); tf.close(); path = tf.name
@@ -9997,9 +10000,11 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
                     logging.info("    No isobaric RH on this feed; fetching "
                                  "dewpoint and reconstructing RH from T + Td.")
                 else:
-                    logging.error("This feed carries neither isobaric RH nor "
-                                  "dewpoint — the thermo profile can't be "
-                                  "built here (use gfs/nam).")
+                    logging.error("This model's data has no humidity or "
+                                  "dewpoint on the upper-air levels, so the "
+                                  "temperature/moisture profile this chart "
+                                  "needs can't be built. Switch the model "
+                                  "to GFS or NAM.")
                     return None
             missing = [v for v in want.values() if v not in avail]
             if missing or 'Pressure_surface' not in avail:
@@ -10081,10 +10086,10 @@ def _profile_reaches(prof, need_pa, what):
     instead of rendering a plausible-looking wrong chart."""
     top = float(np.nanmin(np.asarray(prof['p'], dtype='float64')))
     if top > need_pa:
-        logging.error(f"{what}: this feed's profile stack tops out at "
-                      f"{int(top / 100)} hPa — this product needs data to "
-                      f"{int(need_pa / 100)} hPa. Use a model with full "
-                      f"isobaric profiles (gfs/nam).")
+        logging.error(f"{what}: this model's data stops at "
+                      f"{int(top / 100)} mb, and this chart needs it up to "
+                      f"{int(need_pa / 100)} mb. Switch the model to GFS "
+                      f"or NAM.")
         return False
     return True
 
@@ -12679,7 +12684,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     grid_x, grid_y, hgt500, _u, _v, _t, _r = blend_upper_air_models(50000, EXTENT)
     _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = blend_upper_air_models(100000, EXTENT)
     if grid_x is None or hgt500 is None or hgt1000 is None:
-        logging.error("Thickness: upper-air fetch failed (need BOTH 500 and 1000 hPa heights).")
+        logging.error("Thickness needs both the 500 mb and 1000 mb height "
+                      "fields, and at least one of them didn't download.")
         return
 
     thk = gaussian_filter((np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)  # dam

@@ -518,5 +518,5 @@ if __name__ == "__main__":
     try:
         sst_currents_ATL(output)
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         raise

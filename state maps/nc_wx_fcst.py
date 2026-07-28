@@ -741,7 +741,8 @@ def fetch_ndfd_data():
     def safe_get(var, target, tol):
         short = var.split("_")[0]
         if var not in datasets:
-            logging.warning(f"[NDFD] {short}: NOT in datasets (download returned nothing)")
+            logging.warning(f"The {short} forecast grid didn't download, so that "
+                                f"field will be blank on the map.")
             return None
         da = datasets[var][var]
         res = get_closest_time(da, target, tol)
@@ -749,14 +750,19 @@ def fetch_ndfd_data():
             try:
                 times = da.metpy.time.values
                 diffs = np.abs((times - np.datetime64(target)).astype("timedelta64[h]")).astype(float)
-                logging.warning(f"[NDFD] {short}: TIME MISS -> closest {diffs.min():.1f}h away, "
-                                f"tol={tol}h, n_times={len(times)}")
+                logging.warning(f"No {short} forecast is available within {tol} h of "
+                                f"the time being mapped (the closest is "
+                                f"{diffs.min():.1f} h away, out of "
+                                f"{len(times)} times), so that field will "
+                                f"be blank.")
             except Exception as e:
-                logging.warning(f"[NDFD] {short}: returned None ({e})")
+                logging.warning(f"Couldn't match a forecast time for {short} "
+                                f"({e}), so that field will be blank.")
             return None
         try:
             if float(np.isnan(np.asarray(res.values)).mean()) > 0.99:
-                logging.warning(f"[NDFD] {short}: grid is ALL-NaN at this time")
+                logging.warning(f"The {short} forecast grid has no values at this "
+                                f"time, so that field will be blank.")
         except Exception:
             pass
         return res

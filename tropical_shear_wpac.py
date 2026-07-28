@@ -435,6 +435,6 @@ if __name__ == "__main__":
     try:
         ok = asyncio.run(shear_map_WPAC(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)
     sys.exit(0 if ok else 1)

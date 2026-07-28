@@ -287,7 +287,8 @@ def fetch_composite_ir(extent, timeout=420):
             # Last non-empty stderr line: a fixed tail slice starts mid-traceback on
             # 3.12's caret lines and reads as garbage.
             _tail = [ln for ln in (r.stderr or '').strip().splitlines() if ln.strip()]
-            logging.error(f"Composite IR subprocess failed: {_tail[-1] if _tail else 'no stderr'}")
+            logging.error(f"The infrared composite step failed: "
+                          f"{_tail[-1] if _tail else 'no details reported'}")
             return None
         d = np.load(out_path)
         lon, lat, ir, ts = d['lon'].copy(), d['lat'].copy(), d['ir'].copy(), str(d['ts'])
@@ -945,5 +946,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(seven_day_outlook_EPAC(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)

@@ -158,7 +158,7 @@ def get_model_ncss(model_key, first_time, last_time=None):
         logger.info(f"Connected to NCSS: {ncss_url}")
         ncss = NCSS(ncss_url)
     except Exception as e:
-        logger.error(f"Failed to query {model['title']} THREDDS Catalog: {e}")
+        logger.error(f"Couldn't reach the {model['title']} data server: {e}")
         raise
 
     begin = end = None
@@ -281,7 +281,7 @@ def download_data(ncss, bbox, target_time, variables, use_360, stride=1):
         logger.info("Data successfully conditioned and parsed into memory.")
         return ds
     except Exception as e:
-        logger.error(f"Data retrieval sequence failed: {e}")
+        logger.error(f"Couldn't download the data for this cross-section: {e}")
         raise
 
 def resolve_location_string(lat, lon):
@@ -570,7 +570,9 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     # only reaches 500 hPa) instead of showing a blank upper half.
     top_hpa = max(100.0, float(np.nanmin(isobaric_pa)) / 100.0)
     if top_hpa > 110:
-        logger.warning(f"This feed's isobaric data tops out at {top_hpa:.0f} hPa; chart capped there.")
+        logger.warning(f"This model's data only goes up to {top_hpa:.0f} mb, "
+                       f"so the chart stops there instead of showing a "
+                       f"blank upper half.")
 
     ax1.set_yscale('log')
     ax1.set_ylim(1030, top_hpa)
@@ -915,8 +917,10 @@ if __name__ == "__main__":
         s, n, w, e = model['bounds']
         for wp in waypoints:
             if not (s <= wp['lat'] <= n and w <= wp['lon'] <= e):
-                logger.error(f"{wp['label']} is outside the {model['title']} CONUS domain "
-                             f"({s}-{n}N, {abs(w)}W-{abs(e)}W). Use --model gfs for this route.")
+                logger.error(f"{wp['label']} is outside the area the "
+                             f"{model['title']} covers ({s}-{n}N, "
+                             f"{abs(w)}W-{abs(e)}W). Switch the model to "
+                             f"GFS for this route.")
                 sys.exit(1)
 
     try:

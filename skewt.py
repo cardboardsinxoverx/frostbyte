@@ -680,8 +680,9 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
     model_lower = model.lower()
 
     if skewt_fcst_sites and not skewt_fcst_sites.has_model(station_code, model_lower):
-        logger.warning(f"{station_code} isn't in the {model.upper()} BUFKIT set "
-                       f"(it carries {skewt_fcst_sites.FORECAST_SITES[station_code][4]}) "
+        logger.warning(f"{station_code} isn't listed as a {model.upper()} "
+                       f"forecast-sounding site (it carries "
+                       f"{skewt_fcst_sites.FORECAST_SITES[station_code][4]}) "
                        "— trying anyway.")
 
     # ROUTE 1: Iowa State IEM API (Extremely fast & reliable for core models)
@@ -1933,7 +1934,7 @@ async def generate_skewt_plot(args):
         logger.info(f"Precipitation Type Diagnosis: {precip_type} | Confidence: {precip_conf} | Reason: {precip_reason}")
 
     except Exception as e:
-        logger.error(f"Error in data preparation: {e}", exc_info=True)
+        logger.error(f"Couldn't prepare the sounding data: {e}", exc_info=True)
         raise e
 
     try:

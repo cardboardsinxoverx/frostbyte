@@ -1253,7 +1253,8 @@ async def generate_montana_map():
                         if clip_patch: ab.set_clip_path(clip_patch)
                         ax.add_artist(ab)
                     except Exception as e:
-                        logging.warning(f"Error loading icon or creating HPacker for {condition}: {e}")
+                        logging.warning(f"Couldn't draw the weather icon for {condition} "
+                                       f"({e}); showing it as text instead.")
                         cond_text_obj = ax.text(plot_lon, plot_lat - 0.28, cond_text, color='darkred',
                                 bbox=dict(boxstyle="round,pad=0.3", facecolor='lightyellow', alpha=0.8),
                                 transform=ccrs.PlateCarree(), fontsize=FONT_SIZE_WEATHER,
@@ -1728,7 +1729,8 @@ async def generate_northwest_map():
                         if clip_patch: ab.set_clip_path(clip_patch)
                         ax.add_artist(ab)
                     except Exception as e:
-                        logging.warning(f"Error loading icon or creating HPacker for {condition}: {e}")
+                        logging.warning(f"Couldn't draw the weather icon for {condition} "
+                                       f"({e}); showing it as text instead.")
                         cond_text_obj = ax.text(plot_lon, plot_lat - 0.28, cond_text, color='darkred',
                                 bbox=dict(boxstyle="round,pad=0.3", facecolor='lightyellow', alpha=0.8),
                                 transform=ccrs.PlateCarree(), fontsize=FONT_SIZE_WEATHER,

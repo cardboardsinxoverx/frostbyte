@@ -158,7 +158,9 @@ def main():
     try:
         import s3fs
     except ImportError:
-        logging.error("s3fs not installed; cannot pre-fetch. `pip install s3fs`")
+        logging.error("The s3fs package is missing from this install, so "
+                      "satellite images can't be pre-fetched "
+                      "(pip install s3fs).")
         return 1
     fs = s3fs.S3FileSystem(anon=True)
 

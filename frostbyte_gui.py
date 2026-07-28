@@ -840,6 +840,13 @@ _ERROR_PATTERNS = [
      "The data source is throttling or temporarily overloaded.",
      "Wait a few minutes and re-run — hammering it immediately usually "
      "extends the throttle."),
+    (re.compile(r"Nothing to make: the forecast hours|"
+                r"past the end of this .* run", re.I),
+     "That forecast hour is further out than this model run goes.",
+     "Short-range models (especially the HRRR) don't run as far into the "
+     "future as the GFS or ECMWF, and off-hour runs are shorter still. The "
+     "job's log says the last hour this run reaches — set the forecast hour "
+     "at or below it, or switch to a longer-range model."),
     (re.compile(r"MemoryError|Cannot allocate memory|\[exit -9\]|"
                 r"\[exit 137\]|Killed", re.I),
      "The render ran out of memory and was stopped.",
@@ -3006,11 +3013,11 @@ class WeatherLauncherApp(QMainWindow):
         self._search_bar.clicked.connect(self._open_palette)
         outer.addWidget(self._search_bar)
 
-        # One-click launch chips: the user's recent products (padded with the
-        # curated QUICKSTART_PRODUCTS on a fresh install). Populated in
-        # _refresh_chips() once the product index exists — a click sets the
-        # pickers AND runs, so a returning forecaster's daily maps are one
-        # click and a first launch has an obvious "start here".
+        # Jump-to chips: the user's recent products (padded with the curated
+        # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
+        # once the product index exists — a click reveals the tab and arms the
+        # pickers but deliberately does NOT run, so a stray click can't fire a
+        # job (and the forecaster still gets to set the hour/model first).
         chip_host = QWidget()
         self._chip_bar = QHBoxLayout(chip_host)
         self._chip_bar.setContentsMargins(2, 0, 2, 0)
@@ -4295,9 +4302,9 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_chips()
 
     def _refresh_chips(self):
-        """Rebuild the one-click launch chips under the search bar: the user's
-        recents first, padded to five with curated starters. A chip click arms
-        the product's pickers and runs it immediately."""
+        """Rebuild the jump-to chips under the search bar: the user's recents
+        first, padded to five with curated starters. A chip click reveals the
+        product's tab and arms its pickers — it never launches the run."""
         if getattr(self, "_chip_bar", None) is None \
                 or getattr(self, "_product_index", None) is None:
             return
@@ -4334,8 +4341,9 @@ class WeatherLauncherApp(QMainWindow):
                 f"QPushButton:hover {{ border:1px solid {C('cyan')}; }}")
             gloss = entry.get("plain") or ""
             b.setToolTip((gloss + "\n\n" if gloss else "")
-                         + "Click to set up and run this product now.")
-            b.clicked.connect(lambda _c=False, e=entry: self._reveal_entry(e, launch=True))
+                         + "Click to jump to this product's controls "
+                           "(it won't run until you press Generate).")
+            b.clicked.connect(lambda _c=False, e=entry: self._reveal_entry(e, launch=False))
             self._chip_bar.addWidget(b)
         self._chip_bar.addStretch(1)
 

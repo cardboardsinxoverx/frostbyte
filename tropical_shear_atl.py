@@ -162,7 +162,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
                   - ds["v"].sel(isobaricInhPa=850).values).astype(np.float32)
             ds.close()
         except Exception as e:
-            logging.warning(f"GFS shear: {key} grib parse failed ({e}).")
+            logging.warning(f"Couldn't read the {key} GFS wind file ({e}); "
+                            f"trying an earlier run.")
             continue
         finally:
             try:
@@ -188,7 +189,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
         logging.info(f"GFS shear fetched (cycle {key}, grid {du.shape}).")
         return {'lon': lon, 'lat': lat, 'du': du, 'dv': dv, 'cycle': cyc}
 
-    logging.error("GFS shear: no f000 available in the last 5 synoptic cycles.")
+    logging.error("None of the last five GFS runs had usable wind data for "
+                  "the shear analysis; try again in a little while.")
     return None
 
 
@@ -547,6 +549,6 @@ if __name__ == "__main__":
     try:
         ok = asyncio.run(shear_map_ATL(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)
     sys.exit(0 if ok else 1)

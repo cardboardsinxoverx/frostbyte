@@ -94,13 +94,15 @@ MODELS = {
         kind='thredds', label='GFS 0.25\u00b0', max_fhr=384, stride=1, range_cache=True,
         profile=True,     # full-troposphere isobaric T/RH stack for parcel products
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml',
-        step_note='3-hourly to F240, 12-hourly to F384'),
+        step_note='every 3 hours out to hour 240, then every 12 hours '
+                  'out to hour 384'),
     'nam': dict(
         kind='thredds', label='NAM 12 km', max_fhr=84, stride=1, range_cache=True,
         profile=True,     # T/Z/u/v to 100 hPa; RH on its own set to 300 hPa
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/NAM/CONUS_12km/latest.xml',
-        step_note='hourly to F36, 3-hourly to F84 (RH sits on its own level set '
-                  'and is fetched separately)'),
+        step_note='every hour out to hour 36, then every 3 hours out to '
+                  'hour 84 (humidity is stored on a different set of levels, '
+                  'so it is downloaded separately)'),
     'hrrr': dict(
         kind='thredds', label='HRRR 2.5 km', max_fhr=48, stride=3, range_cache=True,
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml',
@@ -127,21 +129,26 @@ MODELS = {
         file_tpl='hrrr.t{hh:02d}z.wrfsfcf{fhr:02d}.grib2',
         dir_tpl='/hrrr.{ymd}/conus',
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{ymd}/conus/',
-        step_note='hourly; THREDDS products reach F18 on every cycle; NOMADS '
-                  'products (precip windows, simsat/simwv, smoke) reach F48 '
-                  'on 00/06/12/18z cycles; levels limited to '
-                  '1000/925/850/700/500 hPa (no 300 mb on this feed)'),
+        step_note='every hour out to hour 18 — that is as far as most HRRR '
+                  'products go, on any run. Rain/snow totals, simulated '
+                  'satellite and smoke reach hour 48, but only on the 00Z, '
+                  '06Z, 12Z and 18Z runs. Upper-air charts are limited to '
+                  '1000, 925, 850, 700 and 500 mb (there is no 300 mb '
+                  'in this data)'),
+    # Served through the NOMADS grib filter, not OPeNDAP -- the OPeNDAP
+    # endpoint was retired (SCN 25-81).
     'nam3k': dict(
         kind='nomads_filter', label='NAM 3 km CONUS Nest', max_fhr=60, cycles=(0, 6, 12, 18),
         filt='filter_nam_conusnest.pl',
         file_tpl='nam.t{hh:02d}z.conusnest.hiresf{fhr:02d}.tm00.grib2',
         dir_tpl='/nam.{ymd}',
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/nam/prod/nam.{ymd}/',
-        step_note='hourly to F60 (NOMADS grib filter; OPeNDAP was retired, SCN 25-81)'),
+        step_note='every hour out to hour 60'),
     'ecmwf': dict(
         kind='ecmwf', label='ECMWF IFS 0.25\u00b0 (open data)', max_fhr=360, cycles=(0, 12),
         base='https://data.ecmwf.int/forecasts',
-        step_note='3-hourly to F144, 6-hourly to F360 (00z/12z runs)'),
+        step_note='every 3 hours out to hour 144, then every 6 hours out to '
+                  'hour 360 (00Z and 12Z runs only)'),
 }
 
 # --- Run state (set in main) ----------------------------------------
@@ -996,8 +1003,9 @@ def fetch_ecmwf_upper(level):
     md = _md()
     fhr = _snap_ecmwf(FHR)
     if fhr != FHR:
-        logging.warning(f"ECMWF steps are 3-hourly to F144 / 6-hourly beyond; "
-                        f"using F{fhr:03d} for requested F{FHR:03d}.")
+        logging.warning(f"The ECMWF only posts a forecast every 3 hours out "
+                        f"to hour 144 and every 6 hours after that, so hour "
+                        f"{FHR} was moved to hour {fhr}.")
     lev = str(int(level / 100))
     logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{fhr:03d})...")
     path = None
@@ -1932,8 +1940,11 @@ def _nam3k_field(params, names, fhr=None, what='field'):
         if got is None and len(msgs) == 1:
             got = next(iter(msgs.values()))
         if got is None:
-            logging.error(f"No {what} message in the {_md()['label']} grib "
-                          f"(have: {sorted(msgs)}).")
+            logging.error(f"The {_md()['label']} file the server sent back "
+                          f"has no {what} field in it (it contains: "
+                          f"{', '.join(sorted(msgs)) or 'nothing usable'}). "
+                          f"This usually means the run is still being "
+                          f"posted — try again shortly.")
             return None
         v, la, lo = _grib_subset(*got, list(wm.EXTENT))
         return v, la, lo
@@ -2006,8 +2017,11 @@ def _ecmwf_sfc_field(param, fhr_snapped):
         if got is None and len(msgs) == 1:
             got = next(iter(msgs.values()))
         if got is None:
-            logging.error(f"No '{param}' message in the ECMWF grib "
-                          f"(have: {sorted(msgs)}).")
+            logging.error(f"The ECMWF file the server sent back has no "
+                          f"'{param}' field in it (it contains: "
+                          f"{', '.join(sorted(msgs)) or 'nothing usable'}). "
+                          f"This usually means the run is still being "
+                          f"posted — try again shortly.")
             out = None
         else:
             out = _grib_subset(*got, list(wm.EXTENT))
@@ -2165,7 +2179,8 @@ def fetch_accum_precip(kind, h0, h1):
             try:
                 return _hrrr_apcp_nomads(h0, h1)
             except Exception as e:
-                logging.error(f"HRRR NOMADS precip fetch failed: {e}")
+                logging.error(f"Couldn't download the HRRR rainfall data "
+                              f"past hour 18: {e}")
                 return None
         cands = _ACPCP_CANDS if kind == 'conv' else _APCP_CANDS
         return _thredds_accum_window(cands, h0, h1)
@@ -2184,8 +2199,10 @@ def fetch_accum_precip(kind, h0, h1):
     # ecmwf: tp is metres accumulated from F0 at every posted step
     f1, f0 = _snap_ecmwf(h1), _snap_ecmwf(h0)
     if abs(f1 - h1) > _BND_TOL or abs(f0 - h0) > _BND_TOL:
-        logging.error(f"ECMWF posts 3-hourly steps to F144 / 6-hourly beyond; "
-                      f"the (F{h0:g}, F{h1:g}] window doesn't sit on them.")
+        logging.error(f"The ECMWF only posts a forecast every 3 hours out to "
+                      f"hour 144 and every 6 hours after that, so a total "
+                      f"covering hour {h0:g} to hour {h1:g} can't be built "
+                      f"from it.")
         return None
     got1 = _ecmwf_sfc_field('tp', f1)
     if got1 is None:
@@ -2566,11 +2583,12 @@ def run_slpprecip():
     if F >= step:
         precip = fetch_accum_precip('total', F - step, F)
     else:
-        logging.warning("    F000 has no accumulation window yet; rendering "
-                        "MSLP/thickness only.")
+        logging.warning("    Nothing has rained yet at forecast hour 0, so "
+                        "this frame shows pressure and thickness only.")
     mslp = _fetch_mslp_hpa()
     if precip is None and mslp is None:
-        logging.error("Neither precip nor MSLP available; no chart.")
+        logging.error("Neither the rainfall nor the pressure field came "
+                      "back from the server, so there is nothing to draw.")
         return
     fig, ax, tray = _open_chart()
     pf = None
@@ -2602,7 +2620,8 @@ def run_cprecip():
     step = _accum_cadence()
     logging.info(f"CONUS convective-precip forecast ({_md()['label']}, F{F:03d})...")
     if F < step:
-        logging.error("F000 has no accumulation window; pick F%02d or later." % step)
+        logging.error("Nothing has rained yet at forecast hour 0 — pick "
+                      "forecast hour %d or later." % step)
         return
     precip = fetch_accum_precip('conv', F - step, F)
     if precip is None:
@@ -2680,18 +2699,22 @@ def _explain_window_floor(hours_back, menu_name):
     window can only exist once the run has simulated that many hours."""
     cyc_max = _cycle_max_fhr()
     if cyc_max < hours_back:
-        reach = (f"this {RUN_DT:%HZ} cycle only reaches F{cyc_max:03d}, so "
-                 f"{hours_back}-h windows NEVER fit it — pick a 00/06/12/18Z "
-                 f"cycle in the run picker" if RUN_DT is not None else
-                 f"this cycle only reaches F{cyc_max:03d}")
+        reach = (f"And this {RUN_DT:%HZ} run only goes out to hour {cyc_max}, "
+                 f"so a {hours_back}-hour total never fits in it — pick a "
+                 f"00Z, 06Z, 12Z or 18Z run instead."
+                 if RUN_DT is not None else
+                 f"And this run only goes out to hour {cyc_max}, so a "
+                 f"{hours_back}-hour total never fits in it.")
     else:
-        reach = f"the first frame with enough history is F{hours_back:03d}"
+        reach = (f"So the earliest forecast hour with enough of the run "
+                 f"behind it is hour {hours_back}.")
     logging.error(
-        f"{menu_name} sums THIS RUN's own precip over the {hours_back} h "
-        f"ending at each frame — a run starts its rain bucket at zero at "
-        f"F000 (past rainfall lives in observations, not in the model), so "
-        f"{reach}. For what actually fell in the last {hours_back} h use "
-        f"the Radar card's MRMS QPE; for this run's total so far use ptotal.")
+        f"{menu_name} adds up the rain this run itself forecasts over the "
+        f"{hours_back} hours ending at each frame. Every run starts with its "
+        f"rain total at zero at hour 0 (what already fell is in the "
+        f"observations, not in the model). {reach} For rain that has actually "
+        f"fallen in the last {hours_back} hours, use MRMS QPE on the Radar "
+        f"card; for this run's total so far, use ptotal.")
 
 
 def _run_accum_window(hours_back, tag, menu_name):
@@ -2767,7 +2790,8 @@ def run_ptotal():
     and later frames come nearly free)."""
     F = _snap_to_cadence()
     if F <= 0:
-        logging.error("ptotal needs F > 0 (nothing has accumulated at F000).")
+        logging.error("A run-total needs a forecast hour above 0 — nothing "
+                      "has accumulated yet at hour 0.")
         return
     logging.info(f"CONUS total-accumulation forecast ({_md()['label']}, F{F:03d})...")
     got = fetch_accum_precip('total', 0, F)
@@ -2972,10 +2996,11 @@ def run_simwv():
     data availability: the NAM nest publishes a single 11 µm window Tb
     (BRTMP) and no WV-band channel, and no other backend has one at all."""
     if MODEL != 'hrrr':
-        logging.error("Simulated water vapor needs the HRRR (--model hrrr): "
-                      "its NOMADS wrfsfc files carry a GOES WV-band synthetic "
-                      "Tb (SBT123). The NAM nest posts only the 11 µm window "
-                      "channel (BRTMP), and no other backend has one at all.")
+        logging.error("Simulated water vapor is only available from the "
+                      "HRRR — switch the model to HRRR. It is the only one "
+                      "here that publishes a water-vapor-channel image; the "
+                      "NAM nest publishes an infrared one only (try "
+                      "simulated IR satellite instead).")
         return
     logging.info(f"CONUS simulated WV satellite ({_md()['label']}, F{FHR:03d})...")
     try:
@@ -3235,10 +3260,9 @@ def _fcst_smoke(kind):
     wm.render_smoke_chart. HRRR-only: no other backend runs a smoke tracer
     (the UCAR THREDDS HRRR feed doesn't carry these fields either)."""
     if MODEL != 'hrrr':
-        logging.error("Smoke products need the HRRR (--model hrrr): the "
-                      "operational HRRR-Smoke tracer (MASSDEN/COLMD) lives "
-                      "only in its NOMADS wrfsfc files — no other backend "
-                      "carries model smoke.")
+        logging.error("Smoke charts are only available from the HRRR — "
+                      "switch the model to HRRR. It is the only model here "
+                      "that forecasts wildfire smoke.")
         return
     logging.info(f"CONUS HRRR-Smoke forecast ({'8 m' if kind == 'sfc' else 'column'}, "
                  f"F{FHR:03d})...")
@@ -3326,9 +3350,10 @@ def _level_ok(*levels):
     bad = [l for l in levels if l not in lv]
     if bad:
         have = "/".join(str(int(p / 100)) for p in sorted(lv, reverse=True))
-        want = ", ".join(f"{int(l / 100)} hPa" for l in bad)
-        logging.error(f"{_md()['label']}'s feed carries only {have} hPa; "
-                      f"{want} products aren't available for this model.")
+        want = ", ".join(f"{int(l / 100)} mb" for l in bad)
+        logging.error(f"The {_md()['label']} data only includes the {have} "
+                      f"mb levels, so a {want} chart isn't available for "
+                      f"this model. Switch the model to GFS or NAM.")
         return False
     return True
 
@@ -3341,14 +3366,17 @@ def _profile_ok(what):
     physically impossible there — not just un-plumbed."""
     md = _md()
     if md['kind'] != 'thredds':
-        logging.error(f"{what} needs a THREDDS model with full isobaric "
-                      f"profiles (gfs/nam); '{MODEL}' has no profile path here.")
+        logging.error(f"{what} is built from a full top-to-bottom "
+                      f"temperature and humidity profile, which isn't "
+                      f"available for the {md['label']} here. Switch the "
+                      f"model to GFS or NAM.")
         return False
     if not md.get('profile', True):
-        logging.error(f"{what} needs the full isobaric T/RH profile stack; "
-                      f"{md['label']}'s feed carries no isobaric RH and stops "
-                      f"at 500 hPa, so it can't be computed there. "
-                      f"Use --model gfs or --model nam.")
+        logging.error(f"{what} needs temperature and humidity through the "
+                      f"whole depth of the atmosphere. The {md['label']} "
+                      f"data stops at 500 mb (about 18,000 ft) and has no "
+                      f"humidity on those levels, so this can't be worked "
+                      f"out from it. Switch the model to GFS or NAM.")
         return False
     return True
 
@@ -3629,8 +3657,12 @@ def run_pwat():
                 msgs = _read_grib_messages(path)
                 got = next((msgs[nm] for nm in ('pwat', 'tciwv', 'tcwv') if nm in msgs), None)
                 if got is None:
-                    logging.error(f"No PWAT message in the {md['label']} grib "
-                                  f"(have: {sorted(msgs)}).")
+                    logging.error(f"The {md['label']} file the server sent "
+                                  f"back has no precipitable-water field in "
+                                  f"it (it contains: "
+                                  f"{', '.join(sorted(msgs)) or 'nothing usable'}). "
+                                  f"The run may still be posting — try "
+                                  f"again shortly.")
                     return
                 pw, lat2d, lon2d = _grib_subset(*got, list(wm.EXTENT))
             finally:
@@ -3645,8 +3677,12 @@ def run_pwat():
                 msgs = _read_grib_messages(path)
                 got = next((msgs[nm] for nm in ('tcwv', 'tciwv', 'pwat') if nm in msgs), None)
                 if got is None:
-                    logging.error(f"No tcwv message in the ECMWF grib "
-                                  f"(have: {sorted(msgs)}).")
+                    logging.error(f"The ECMWF file the server sent back has "
+                                  f"no precipitable-water field in it (it "
+                                  f"contains: "
+                                  f"{', '.join(sorted(msgs)) or 'nothing usable'}). "
+                                  f"The run may still be posting — try "
+                                  f"again shortly.")
                     return
                 pw, lat2d, lon2d = _grib_subset(*got, list(wm.EXTENT))
             finally:
@@ -3677,8 +3713,9 @@ def _fcst_cape(kind, prod_title):
         if not _profile_ok(kind):
             return
     elif md['kind'] != 'thredds':
-        logging.error(f"CAPE products need a THREDDS model (gfs/nam/hrrr); "
-                      f"'{MODEL}' has no gridded CAPE path here yet.")
+        logging.error(f"CAPE charts aren't available for the {md['label']} "
+                      f"in this suite — switch the model to GFS, NAM or "
+                      f"HRRR.")
         return
     wm.generate_cape_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
                          title=_title(prod_title),
@@ -3721,15 +3758,16 @@ def _fcst_shear(kind, prod_title):
         if not _profile_ok('eshear'):
             return
     elif kind in ('shear6', 'shear8') and not _md().get('profile', True):
-        logging.error(f"{kind} needs winds above 500 hPa; {md['label']}'s "
-                      f"feed tops at 500 hPa (~5.7 km), so a "
-                      f"{kind[-1]} km layer can't be built there. "
-                      f"Use --model gfs or --model nam (shear1/shear3 do "
-                      f"work on hrrr).")
+        logging.error(f"A surface-to-{kind[-1]} km shear chart needs winds "
+                      f"well above 500 mb, and the {md['label']} data stops "
+                      f"there (about 18,000 ft). Switch the model to GFS or "
+                      f"NAM — the 1 km and 3 km shear charts do work on the "
+                      f"HRRR.")
         return
     elif md['kind'] != 'thredds':
-        logging.error(f"Shear products need a THREDDS model (gfs/nam/hrrr); "
-                      f"'{MODEL}' has no isobaric wind-stack path here yet.")
+        logging.error(f"Shear charts aren't available for the {md['label']} "
+                      f"in this suite — switch the model to GFS, NAM or "
+                      f"HRRR.")
         return
     wm.generate_shear_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
                           title=_title(prod_title),
@@ -3932,8 +3970,9 @@ def _resolve_run():
     else:
         _ecmwf_resolve_run()
     if RUN_DT is not None:
-        logging.info(f"{_md()['label']} cycle {RUN_DT:%Y-%m-%d %HZ}; "
-                     f"steps: {_md()['step_note']}.")
+        logging.info(f"Using the {_md()['label']} run from "
+                     f"{RUN_DT:%Y-%m-%d %HZ}. This model posts a forecast "
+                     f"{_md()['step_note']}.")
 
 
 # Commands the HRRR path serves from NOMADS wrfsfc files (which reach F48 on
@@ -3968,8 +4007,10 @@ def _preflight_hours(hours, command):
                               * _feed_step(h), _md()['max_fhr'])
                           for h in hours})
     if snapped != list(hours):
-        logging.info(f"{_md()['label']} posting cadence: hours snapped to "
-                     + ", ".join(f"F{h:03d}" for h in snapped) + ".")
+        logging.info(f"{_md()['label']} doesn't post every hour, so the "
+                     f"forecast hours were moved to the nearest ones it does "
+                     f"have: "
+                     + ", ".join(f"hour {h}" for h in snapped) + ".")
     hours = snapped
 
     if MODEL == 'hrrr':
@@ -3978,28 +4019,52 @@ def _preflight_hours(hours, command):
         dropped = [h for h in hours if h > horizon]
         if dropped:
             if horizon == 18 and command not in _HRRR_NOMADS_CMDS:
-                why = ("the THREDDS NOAAPort feed stops at F18 on every "
-                       "cycle; only the NOMADS-fed products (precip windows, "
-                       "simsat/simwv, smoke) reach F48, and only on "
-                       "00/06/12/18z cycles")
+                why = ("this HRRR product only goes out to hour 18, on every "
+                       "run. (Rain/snow totals, simulated satellite and smoke "
+                       "reach hour 48, but only on the 00Z, 06Z, 12Z and 18Z "
+                       "runs.)")
             else:
-                why = (f"this {RUN_DT:%HZ} cycle's files only reach "
-                       f"F{horizon:03d} (00/06/12/18z cycles reach F48)"
+                why = (f"the {RUN_DT:%HZ} run only goes out to hour "
+                       f"{horizon} — the 00Z, 06Z, 12Z and 18Z runs are the "
+                       f"ones that reach hour 48."
                        if RUN_DT is not None else
-                       f"this cycle only reaches F{horizon:03d}")
-            logging.warning("Dropping "
-                            + ", ".join(f"F{h:03d}" for h in dropped)
-                            + f": {why}.")
+                       f"this run only goes out to hour {horizon}.")
+            logging.warning("Skipping "
+                            + ", ".join(f"hour {h}" for h in dropped)
+                            + f": {why}")
             hours = [h for h in hours if h <= horizon]
 
     if MODEL == 'gfs' and command == 'p6':
         dropped = [h for h in hours if h > 240]
         if dropped:
-            logging.warning("GFS precip records go 12-hourly past F240 — a "
-                            "6-h window can't be built there; dropping "
-                            + ", ".join(f"F{h:03d}" for h in dropped) + ".")
+            logging.warning("Past hour 240 the GFS only reports rainfall "
+                            "every 12 hours, so a 6-hour total can't be built "
+                            "that far out; skipping "
+                            + ", ".join(f"hour {h}" for h in dropped) + ".")
             hours = [h for h in hours if h <= 240]
     return hours
+
+
+def _reachable_max(command):
+    """The furthest forecast hour this model/cycle/product can actually
+    serve — the same ceiling _preflight_hours() trims to. Used to tell the
+    user what to ask for instead, rather than just that they asked wrong."""
+    if MODEL == 'hrrr':
+        return (_cycle_max_fhr() if command in _HRRR_NOMADS_CMDS
+                else int(_md().get('thredds_max_fhr', _md()['max_fhr'])))
+    if MODEL == 'gfs' and command == 'p6':
+        return 240
+    return _cycle_max_fhr()
+
+
+def _explain_no_hours(command):
+    """Plain-language version of the empty-preflight exit: say what the run
+    actually reaches and what to ask for, not just that nothing was left."""
+    ceiling = _reachable_max(command)
+    logging.error(f"Nothing to make: the forecast hours you asked for are "
+                  f"past the end of this {_md()['label']} run, which goes "
+                  f"out to hour {ceiling}. Pick a forecast hour of {ceiling} "
+                  f"or less and run it again.")
 
 
 def main():
@@ -4155,7 +4220,7 @@ def main():
         try:
             list_runs()
         except Exception as e:
-            logging.error(f"Could not list {_md()['label']} cycles: {e}")
+            logging.error(f"Couldn't get the list of {_md()['label']} runs from the server: {e}")
             sys.exit(1)
         return
 
@@ -4166,7 +4231,7 @@ def main():
             RUN_PIN = datetime.strptime(run_spec, '%Y%m%d%H').replace(
                 tzinfo=timezone.utc)
         except ValueError:
-            logging.error(f"--run wants YYYYMMDDHH (got '{run_spec}').")
+            logging.error(f"--run needs a date and hour like 2026072812 (got '{run_spec}').")
             sys.exit(2)
 
     hours = _parse_fhr_spec(args.fhr, MODELS[MODEL]['max_fhr'])
@@ -4174,21 +4239,22 @@ def main():
     try:
         _resolve_run()
     except Exception as e:
-        logging.error(f"Could not resolve a {_md()['label']} cycle: {e}")
+        logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)
 
     hours = _preflight_hours(hours, args.command)
     if not hours:
-        logging.error(f"No requested forecast hour is reachable for "
-                      f"{_md()['label']} on this cycle; nothing to render.")
+        _explain_no_hours(args.command)
         sys.exit(1)
 
     # Profile-stack products: say it ONCE up front, not once per frame.
     if args.command in _PROFILE_CMDS:
         if args.command in ('shear6', 'shear8'):
             if not _md().get('profile', True) or _md()['kind'] != 'thredds':
-                logging.error(f"{args.command} needs winds above 500 hPa — "
-                              f"gfs/nam only on this suite.")
+                logging.error(f"A surface-to-{args.command[-1]} km shear "
+                              f"chart needs winds well above 500 mb — only "
+                              f"the GFS and NAM reach that high in this "
+                              f"suite.")
                 sys.exit(1)
         elif not _profile_ok(args.command):
             sys.exit(1)

@@ -259,7 +259,8 @@ def fetch_composite_ir(extent, timeout=420):
                             json.dumps([lon0, lon1, lat0, lat1]), out_path],
                            cwd=proj_dir, timeout=timeout, capture_output=True, text=True)
         if r.returncode != 0:
-            logging.error(f"Composite IR subprocess failed: {r.stderr.strip()[-300:]}")
+            logging.error(f"The infrared composite step failed: "
+                          f"{r.stderr.strip()[-300:]}")
             if '403' in (r.stderr or ''):
                 try:
                     with open(_memo, 'w') as _mf:
@@ -834,5 +835,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(seven_day_outlook_ATL(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)

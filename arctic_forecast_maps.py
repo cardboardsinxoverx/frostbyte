@@ -164,14 +164,14 @@ def main():
         try:
             fm.RUN_PIN = datetime.strptime(run_spec, '%Y%m%d%H').replace(tzinfo=timezone.utc)
         except ValueError:
-            logging.error(f"--run wants YYYYMMDDHH (got '{run_spec}').")
+            logging.error(f"--run needs a date and hour like 2026072812 (got '{run_spec}').")
             sys.exit(2)
 
     hours = fm._parse_fhr_spec(args.fhr, fm.MODELS[model]['max_fhr'])
     try:
         fm._resolve_run()
     except Exception as e:
-        logging.error(f"Could not resolve a {fm._md()['label']} cycle: {e}")
+        logging.error(f"Couldn't work out which {fm._md()['label']} run to use: {e}")
         sys.exit(1)
 
     # Same one-shot preflights as fm.main(): snap hours onto what the feed
@@ -180,8 +180,7 @@ def main():
     # frame with an INFO note and exiting 0 with no output.
     hours = fm._preflight_hours(hours, args.command)
     if not hours:
-        logging.error(f"No requested forecast hour is reachable for "
-                      f"{fm._md()['label']} on this cycle; nothing to render.")
+        fm._explain_no_hours(args.command)
         sys.exit(1)
     if args.command in fm._WINDOW_FLOOR:
         need, menu = fm._WINDOW_FLOOR[args.command]
