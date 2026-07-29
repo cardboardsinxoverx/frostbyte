@@ -7195,6 +7195,20 @@ def _anim_pool_init():
         os.nice(5)
     except (AttributeError, OSError):
         pass
+    # Die with the driver. A worker blocked in an S3 read never notices the parent
+    # is gone -- it finishes its ~176 tiles, keeps its ~10 sockets, and starves the
+    # NEXT run of bandwidth. Orphans used to pile up for a whole session and only
+    # cleared on reboot. PR_SET_PDEATHSIG (1) is delivered when the thread that
+    # spawned us exits, which for a ProcessPoolExecutor submit is the driver's own
+    # thread -- so it covers SIGKILL too, which no atexit/finally can.
+    try:
+        if os.getppid() == 1:               # parent died before we got here
+            os._exit(0)
+        import ctypes
+        import signal as _signal
+        ctypes.CDLL("libc.so.6").prctl(1, _signal.SIGTERM)
+    except Exception:
+        pass
 
 
 _WORKER_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
