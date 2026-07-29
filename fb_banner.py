@@ -278,24 +278,44 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     sub_cy = sub_y + sub_h / 2
     ss = max(8, int(round(min(0.34 * 0.38 * full_pt, 0.55 * sub_h * fh * 72))))
 
-    # --- Right chip: the OFFICIAL time. Drawn only when the caller knows one —
-    #     an empty right end beats a chip that says nothing. The chip and byline
-    #     are placed BEFORE the sub-bar text so that text can be fitted against
-    #     them: the specialty plots hand over long qualifier lines (the locator's
-    #     'click anywhere · → briefing · meteogram · ...') that otherwise run
-    #     straight under the byline and off the edge. ---
+    # --- Right chip: the OFFICIAL time and the DATA BEHIND THE CHART. Drawn
+    #     only when the caller knows one — an empty right end beats a chip that
+    #     says nothing. The chip and byline are placed BEFORE the sub-bar text so
+    #     that text can be fitted against them: the specialty plots hand over
+    #     long qualifier lines (the locator's 'click anywhere · → briefing ·
+    #     meteogram · ...') that otherwise run straight under the byline and off
+    #     the edge.
+    #
+    #     The chip used to carry one model run and nothing else, which under-sold
+    #     every blended product — a surface analysis that is RAP + HRRR + RTMA +
+    #     METAR + NDBC + WPC fronts said only 'RAP RUN 11Z'. It now carries the
+    #     whole source list (see note_source), so the type SHRINKS to fit rather
+    #     than the list being truncated: a six-source chip is wide and small, a
+    #     one-source chip looks exactly as it always did. ---
     byline_x = in_r - gap_x
     if stamp:
         chip = str(stamp).upper()
         cs = max(8, min(ss, int(round(0.29 * 0.38 * full_pt))))
-        bw = text_frac_w(fig, chip, cs) + (0.16 * h_in) / fw
+        pad_w = (0.16 * h_in) / fw
+        # A long source list may eat at most this much of the safe box; the
+        # sub-bar's own time text and the byline own the rest.
+        chip_max_w = 0.62 * max(in_r - text_x, 0.10)
+        while cs > 5 and text_frac_w(fig, chip, cs) + pad_w > chip_max_w:
+            cs -= 1
+        # Floor reached and still too wide (a narrow product with a long list):
+        # drop whole sources off the END rather than shrink into illegibility —
+        # the run that carries the field leads the list and survives.
+        while (' · ' in chip.rstrip('…')
+               and text_frac_w(fig, chip, cs) + pad_w > chip_max_w):
+            chip = chip.rstrip('…').rsplit(' · ', 1)[0] + ' …'
+        bw = text_frac_w(fig, chip, cs) + pad_w
         bh = sub_h * 0.72
         bx = in_r - bw - (0.09 * h_in) / fw
         _bar(fig, bx, sub_cy - bh / 2, bw, bh, accent,
              shine_alpha=0.55, shine_y=0.95, zorder=33)
         fig.text(bx + bw / 2, sub_cy, chip, color='white', fontsize=cs, fontweight='bold',
                  ha='center', va='center', zorder=34,
-                 path_effects=[pe.withStroke(linewidth=max(2, cs / 6.0), foreground='black')])
+                 path_effects=[pe.withStroke(linewidth=max(1.2, cs / 6.0), foreground='black')])
         byline_x = bx - gap_x
     sub_limit = byline_x - gap_x
     if byline:
@@ -475,15 +495,25 @@ def make_room_on_top(fig, h_in):
 
 
 # ---------------------------------------------------------------------------
-# OFFICIAL-TIME STAMPS
+# OFFICIAL-TIME STAMPS AND THE SOURCE LIST
 # The chip must carry a time the ISSUING CENTER owns, never the moment the
-# image was rendered (the sub-bar already shows that). Products that know one
-# call set_stamp(); model charts get theirs for free from note_model_dataset()
-# at the THREDDS chokepoint. Both are ONE-SHOT: the banner consumes and clears
-# them so a stamp can never leak onto the next figure.
+# image was rendered (the sub-bar already shows that) — AND it must name every
+# dataset the chart was actually drawn from. A blended surface analysis is RAP
+# plus HRRR plus RTMA plus METAR plus NDBC plus the WPC front analysis; a chip
+# that says 'RAP RUN 11Z' is not wrong so much as incomplete.
+#
+# Three ways in, all ONE-SHOT (the banner consumes and clears them, so nothing
+# can leak onto the next figure):
+#   set_stamp()          — the issuing center's own time ('ISSUED 19Z').
+#   note_model_dataset() — free for every model chart, at the THREDDS chokepoint.
+#   note_source()        — everything else: obs networks, satellite, analyses,
+#                          hand-rolled model feeds (ICON, HRRR-on-S3).
+# Register at the point a fetch SUCCEEDS, and drop_source() in the failure path,
+# so the chip lists what drew rather than what was attempted.
 # ---------------------------------------------------------------------------
 _STAMP = None
-_MODEL_STAMP = None
+_SOURCES = []          # ordered, deduped; the chip is ' · '.join of these
+_SOURCE_USES = {}      # label -> how many fetches still claim it (see drop_source)
 
 
 def set_stamp(text):
@@ -492,17 +522,56 @@ def set_stamp(text):
     _STAMP = (str(text).strip() or None) if text else None
 
 
+def note_source(label):
+    """Record one dataset this figure is drawn from ('METAR', 'NDBC BUOY',
+    'GOES-19 CH9 WV', 'WPC FRONTS', 'HRRR RUN 12Z').
+
+    Order is fetch order, which is also reading order: the model that carries
+    the field comes first, the obs and analyses that refine it follow. The chip
+    lists each source ONCE no matter how many layers came from it."""
+    if not label:
+        return
+    text = ' '.join(str(label).split()).upper()
+    if not text:
+        return
+    if text not in _SOURCES:
+        _SOURCES.append(text)
+    _SOURCE_USES[text] = _SOURCE_USES.get(text, 0) + 1
+
+
+def drop_source(label):
+    """Un-register a source whose fetch failed after it was noted. The chip has
+    to be honest about the tier that actually drew: a THREDDS dataset resolves
+    (and registers) before its NCSS query runs, and that query can still come
+    back empty.
+
+    Reference-counted, because one run legitimately backs several layers — the
+    thickness chart pulls RAP heights AND a RAP precip rate. If the precip pull
+    alone dies, RAP still drew the chart and must stay on the chip; only the
+    LAST claim on a label takes it off."""
+    if not label:
+        return
+    text = ' '.join(str(label).split()).upper()
+    for i, s in enumerate(_SOURCES):
+        if s == text or s.startswith(text + ' '):
+            n = _SOURCE_USES.get(s, 1) - 1
+            if n > 0:
+                _SOURCE_USES[s] = n
+            else:
+                _SOURCE_USES.pop(s, None)
+                del _SOURCES[i]
+            return
+
+
 def note_model_dataset(url, ds_name=None, cycle=None):
     """Record the model run behind this figure, from a THREDDS dataset name
     ('RAP_CONUS_13km_20260728_2100.grib2') or an explicit cycle datetime.
+    Returns the label it registered (or None), so a caller can drop_source() it
+    if the fetch it opened goes on to fail.
 
-    FIRST fetch wins: a tiered blend (HRRR>RAP>GFS) pulls its primary tier
-    first, and that's the run the chart is really built on — later tiers only
-    patch it. If a product's fetch order ever puts a secondary tier first, its
-    render should call set_stamp() explicitly rather than trust this."""
-    global _MODEL_STAMP
-    if _MODEL_STAMP is not None:
-        return
+    EVERY tier registers, in fetch order. A tiered blend (HRRR>RAP>GFS) really
+    is drawn from all three, and the chip now says so instead of naming only
+    whichever one happened to be pulled first."""
     # Model name from the catalog PATH (.../grib/NCEP/RAP/CONUS_13km/...) — the
     # anchor is '/NCEP/', not 'grib', or every stamp reads 'NCEP'. The dataset
     # NAME is only the fallback: UCAR files RAP under its internal 'RR' prefix
@@ -522,13 +591,32 @@ def note_model_dataset(url, ds_name=None, cycle=None):
     model = model or 'MODEL'
     if hh is None and cycle is not None:
         hh = f"{cycle.hour:02d}"
-    _MODEL_STAMP = f"{model} RUN {hh}Z" if hh else None
+    if hh is None:
+        return None
+    label = f"{model} RUN {hh}Z"
+    note_source(label)
+    return label
 
 
 def take_stamp():
-    """Consume the pending stamp: an explicit set_stamp() beats the auto-captured
-    model run. Clears BOTH so nothing leaks to the next figure."""
-    global _STAMP, _MODEL_STAMP
-    out = _STAMP or _MODEL_STAMP
-    _STAMP = _MODEL_STAMP = None
-    return out
+    """Consume the pending chip text: the explicit stamp first (it names the
+    issuing center's own time), then every source noted, ' · ' separated.
+    Clears everything so nothing leaks to the next figure.
+
+    A source is dropped when the explicit stamp already speaks for it —
+    forecast_maps stamps 'GFS INIT 06Z' over the auto-captured 'GFS RUN 06Z',
+    and the chip should not carry both."""
+    global _STAMP, _SOURCES, _SOURCE_USES
+    parts = []
+    if _STAMP:
+        parts.append(_STAMP.upper())
+    head = parts[0] if parts else ''
+    for s in _SOURCES:
+        tok = s.split(' ', 1)[0]
+        if head and (s == head or tok in head.split()):
+            continue
+        parts.append(s)
+    _STAMP = None
+    _SOURCES = []
+    _SOURCE_USES = {}
+    return ' · '.join(parts) or None

@@ -664,6 +664,7 @@ def fetch_meteosat_wv():
                      valid.strftime('%Y-%m-%d %H%MZ'), sublon)
         # EUMETSAT pixels are going on the map -> engine draws the para. 6 credit.
         wm._EUMETSAT_IN_FRAME = True
+        wm.fb_banner.note_source('METEOSAT IODC WV_062')
         return sat_ds, sat_var
     except Exception as e:
         logging.warning("Meteosat WV fetch failed (%s); falling back to "

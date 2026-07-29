@@ -170,6 +170,10 @@ def build_overlays(hazard, windows, want_spc=True):
             cache[key] = _overlay_for_day(hazard, spc_day)
         if cache[key]:
             out[i] = cache[key]
+    if out:
+        # The panels carry SPC's own outlines over the GEFS probabilities, so
+        # the banner chip names both feeds, not just the ensemble cycle.
+        wm.fb_banner.note_source('SPC DAY 1-8 OUTLOOKS')
     return out
 
 

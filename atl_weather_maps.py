@@ -478,6 +478,7 @@ def fetch_goes_ch9_atl():
         ds = xr.open_dataset(latest_url).metpy.parse_cf()
         var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
         logging.info("✅ GOES-East Full Disk WV fetched.")
+        wm.fb_banner.note_source('GOES-EAST CH9 WV')
         return ds, var
     except Exception as e:
         logging.error(f"Failed to fetch GOES-East Full Disk WV: {e}")

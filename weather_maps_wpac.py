@@ -492,6 +492,7 @@ def fetch_himawari_wv():
         ds, var = sat.isatss_to_dataarray(arr_c, extent_m, tslot=tslot)
         logging.info("✅ Himawari-9 WV fetched (@ %s).",
                      tslot.strftime('%Y-%m-%d %H%MZ'))
+        wm.fb_banner.note_source('HIMAWARI-9 WV')
         return ds, var
     except Exception as e:
         logging.warning("Himawari WV fetch failed (%s); falling back to "

@@ -203,34 +203,65 @@ def analysis_stamp():
     return ANALYSIS_DT if ANALYSIS_DT is not None else datetime.now(timezone.utc)
 
 
+# Label of the most recent model run registered on the banner's source list
+# (see _note_model / _drop_last_model). A THREDDS dataset resolves — and is
+# registered — BEFORE its NCSS query runs, and that query can still come back
+# empty, so every model fetcher's failure path un-registers what it opened.
+_LAST_MODEL_SOURCE = None
+
+
+def _note_model(url, ds_name=None, cycle=None):
+    """Register this model run on the banner's source list and remember the
+    label, so the caller's `except` can drop it if the fetch dies."""
+    global _LAST_MODEL_SOURCE
+    try:
+        _LAST_MODEL_SOURCE = fb_banner.note_model_dataset(url, ds_name=ds_name,
+                                                          cycle=cycle)
+    except Exception:
+        _LAST_MODEL_SOURCE = None
+    return _LAST_MODEL_SOURCE
+
+
+def _drop_last_model():
+    """Un-register the model run opened by the enclosing fetcher. Called from
+    the failure paths so the chip names the tiers that actually drew — a blend
+    that fell back to GFS must not still advertise the HRRR it couldn't get."""
+    global _LAST_MODEL_SOURCE
+    try:
+        if _LAST_MODEL_SOURCE:
+            fb_banner.drop_source(_LAST_MODEL_SOURCE)
+    except Exception:
+        pass
+    _LAST_MODEL_SOURCE = None
+
+
 def _tds_subset(latest_xml_url):
     """NCSS handle honoring ANALYSIS_DT: datasets[0] of latest.xml (the
     newest run) when live; the collection's 'Best ... Time Series' dataset
     when a past hour is requested. Falls back to the newest run if a
     collection has no Best dataset (shouldn't happen on UCAR grib feeds)."""
+    global _LAST_MODEL_SOURCE
+    # Clear FIRST: if the catalog itself is unreachable, this fetcher opened
+    # nothing, and its except-block must not drop the PREVIOUS tier's label.
+    _LAST_MODEL_SOURCE = None
     if ANALYSIS_DT is None:
         ds = TDSCatalog(latest_xml_url).datasets[0]
-        # Note the model run for the broadcast banner's official-time chip. The
-        # dataset name carries the cycle (RAP_CONUS_13km_20260728_2100.grib2);
-        # first fetch wins, so a tiered blend stamps its primary tier.
-        try:
-            import fb_banner
-            fb_banner.note_model_dataset(latest_xml_url, ds_name=str(ds))
-        except Exception:
-            pass
+        # Note the model run for the broadcast banner's chip. The dataset name
+        # carries the cycle (RAP_CONUS_13km_20260728_2100.grib2). EVERY tier
+        # registers: a blended chart is drawn from all of them and the chip
+        # lists them in fetch order.
+        _note_model(latest_xml_url, ds_name=str(ds))
         return ds.subset()
     cat = TDSCatalog(latest_xml_url.replace('latest.xml', 'catalog.xml'))
     for name in cat.datasets:
         if str(name).startswith('Best'):
-            try:
-                import fb_banner
-                fb_banner.note_model_dataset(latest_xml_url, cycle=ANALYSIS_DT)
-            except Exception:
-                pass
+            _note_model(latest_xml_url, cycle=ANALYSIS_DT)
             return cat.datasets[name].subset()
     logging.warning(f"No 'Best' time series under {latest_xml_url}; archive "
                     f"hour will ride the newest run instead.")
-    return TDSCatalog(latest_xml_url).datasets[0].subset()
+    ds = TDSCatalog(latest_xml_url).datasets[0]
+    _note_model(latest_xml_url, ds_name=str(ds))
+    return ds.subset()
 
 
 def latest_dataset(catalog_url):
@@ -240,11 +271,10 @@ def latest_dataset(catalog_url):
     fetchers that reach THREDDS directly (CAPE layers, the profile stack, the
     regional adapters' GFS pulls) bypass _tds_subset and would otherwise render
     with no official time at all."""
+    global _LAST_MODEL_SOURCE
+    _LAST_MODEL_SOURCE = None          # see _tds_subset
     ds = TDSCatalog(catalog_url).datasets[0]
-    try:
-        fb_banner.note_model_dataset(catalog_url, ds_name=str(ds))
-    except Exception:
-        pass
+    _note_model(catalog_url, ds_name=str(ds))
     return ds
 
 
@@ -1213,6 +1243,11 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
                               min_in=min(BANNER_MIN_IN, h_want))
         _stash_geo(fig, ax)
         return
+
+    # Legacy gel-bar header (FB_BANNER_THEME=0): it carries no chip, but the
+    # pending stamp/source list still has to be consumed here — otherwise the
+    # sources this figure registered would leak onto the next one.
+    fb_banner.take_stamp()
 
     bh = 0.052
     icon_top = 0.995                       # top edge shared by the emblem and the bar
@@ -2558,6 +2593,8 @@ def fetch_and_plot_wpc_fronts(ax, extent):
                     count += 1
 
         print(f"✅ Plotted {count} frontal features.\n")
+        if count:
+            fb_banner.note_source('WPC SFC ANALYSIS')
 
     except Exception as e:
         print(f"❌ Error plotting fronts: {e}")
@@ -2778,6 +2815,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
         except Exception: continue
             
     print(f"Done. Plotted {count} Pressure Centers. ✅\n")
+    if count:
+        # Same NOAA vector service as the fronts (natl_fcst_wx_chart), so it is
+        # the same WPC surface analysis on the chip — one entry, not two.
+        fb_banner.note_source('WPC SFC ANALYSIS')
 
 
 # ====================================================================
@@ -2871,6 +2912,8 @@ def fetch_buoy_obs(extent, max_age_h=2.0):
             'wtmp_f': wtmp * 1.8 + 32.0 if wtmp is not None else None,
         })
     logging.info(f"NDBC latest_obs: {len(obs)} fresh marine stations in extent.")
+    if obs:
+        fb_banner.note_source('NDBC BUOY')
     return obs
 
 
@@ -3009,6 +3052,8 @@ def fetch_buoy_obs_past(extent, target_dt, window_min=60):
         })
     logging.info(f"NDBC archive: {len(obs)} marine stations near "
                  f"{target_dt:%Y-%m-%d %HZ} (±{window_min} min).")
+    if obs:
+        fb_banner.note_source('NDBC BUOY')
     return obs
 
 
@@ -3735,6 +3780,8 @@ def fetch_metar_obs(extent, max_age_h=2.0):
     for o in obs:                                          # drop scratch keys
         o.pop('_altim_inhg', None); o.pop('_elev_m', None)
     logging.info(f"AWC METAR cache: {len(obs)} fresh land stations in extent.")
+    if obs:
+        fb_banner.note_source('METAR')
     return obs
 
 
@@ -3830,6 +3877,11 @@ def fetch_metar_obs_past(extent, target_dt, window_min=45):
         target_dt = target_dt.replace(tzinfo=timezone.utc)
     ckey = (tuple(nets), int(target_dt.timestamp()) // 600, window_min)
     if ckey in _IEM_PAST_CACHE:
+        # Register on the cached path too — an animation's later frames reuse
+        # this bucket, and a chip that lists METAR on frame 1 and drops it on
+        # frame 2 would read as the obs having gone away.
+        if _IEM_PAST_CACHE[ckey]:
+            fb_banner.note_source('METAR (IEM ARCHIVE)')
         return [dict(o) for o in _IEM_PAST_CACHE[ckey]]
     win = timedelta(minutes=window_min)
     s, e = target_dt - win, target_dt + win
@@ -3921,6 +3973,8 @@ def fetch_metar_obs_past(extent, target_dt, window_min=45):
     logging.info(f"IEM archive METARs: {len(obs)} stations near "
                  f"{target_dt:%Y-%m-%d %HZ} (±{window_min} min).")
     _IEM_PAST_CACHE[ckey] = [dict(o) for o in obs]
+    if obs:
+        fb_banner.note_source('METAR (IEM ARCHIVE)')
     return obs
 
 
@@ -5933,6 +5987,12 @@ def _flag_seviri(sector, result):
     """Record whether `result` (a composite grid or None) carries EUMETSAT pixels."""
     global _EUMETSAT_IN_FRAME
     _EUMETSAT_IN_FRAME = bool(result is not None and sector in _SEVIRI_COMPOSITE_SECTORS)
+    # Same chokepoint names the imagery on the banner's source list — only when
+    # a grid actually came back, since every bail-out above returns None and the
+    # chart then falls through to the single bird or the RH simulation.
+    if result is not None:
+        fb_banner.note_source('GOES + METEOSAT CH9 WV' if _EUMETSAT_IN_FRAME
+                              else 'GOES CH9 WV COMPOSITE')
     return result
 
 
@@ -6116,6 +6176,7 @@ def fetch_goes_wv_single(extent, bird):
             res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
             d.close()
             logging.info(f"GOES-single WV: grid cache hit ({os.path.basename(cache_path)}).")
+            fb_banner.note_source(f"GOES-{sat_id} CH9 WV")
             return res
     except Exception as e:
         logging.info(f"GOES-single WV: unreadable grid cache ({e}); refetching.")
@@ -6159,6 +6220,7 @@ def fetch_goes_wv_single(extent, bird):
         except OSError:
             pass
         logging.info(f"✅ Single-bird {bird} WV fetched (valid {res[3]}).")
+        fb_banner.note_source(f"GOES-{sat_id} CH9 WV")
         return res
     except Exception as e:
         logging.error(f"GOES-single WV fetch failed: {e}")
@@ -6191,6 +6253,7 @@ def fetch_goes_ch9():
         ds = ds.metpy.parse_cf()
         var = ds['Sectorized_CMI'] if 'Sectorized_CMI' in ds else ds['CMI']
         logging.info("✅ GOES-16 Data Fetched Successfully.")
+        fb_banner.note_source('GOES-EAST CH9 WV')
         return ds, var
     except ImportError:
         logging.error("MetPy is required for real GOES overlays. Run: pip install metpy")
@@ -6257,6 +6320,7 @@ def fetch_hrrr_sfc(extent):
         }
     except Exception as e:
         logging.error(f"HRRR Surface Fetch Failed: {e}")
+        _drop_last_model()
         return None
 
 def fetch_rtma_sfc(extent):
@@ -6320,6 +6384,7 @@ def fetch_rtma_sfc(extent):
         }
     except Exception as e:
         logging.error(f"RTMA Fetch Failed: {e}")
+        _drop_last_model()
         return None
 
 def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
@@ -6384,6 +6449,7 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
         return {'lat': lat, 'lon': lon, 'pwat': pw}
     except Exception as e:
         logging.error(f"GFS PWAT Fetch Failed: {e}")
+        _drop_last_model()
         return None
 
 def fetch_goes_tpw(extent):
@@ -6460,6 +6526,7 @@ def fetch_goes_tpw(extent):
             logging.warning(f"GOES TPW: only {n} usable clear-sky pixels; skipping truth layer.")
             return None
         logging.info(f"GOES TPW: {n} clear-sky retrievals @ {scan_dt:%H:%M}Z ({os.path.basename(key)})")
+        fb_banner.note_source('GOES-19 L2 TPW')
         return lon[good], lat[good], tpw[good], scan_dt
     except Exception as e:
         logging.error(f"GOES TPW Fetch Failed: {e}")
@@ -6510,6 +6577,7 @@ def fetch_upper_air_model(level):
 
     except Exception as e:
         logging.error(f"RAP fetch failed at {level} Pa: {e}")
+        _drop_last_model()
         return None
 
 
@@ -6625,6 +6693,9 @@ def fetch_nam3k_upper(level, extent):
             return v
 
         _, la, lo = msgs['gh']
+        # NOMADS CGI, not THREDDS — nothing registered this tier on the way in,
+        # so the nest names itself here, on the success path only.
+        fb_banner.note_source(f"NAM 3KM RUN {cycle:%H}Z")
         return {
             'lat': la[::s, ::s], 'lon': lo[::s, ::s],
             'hgt': clamp('gh', -800, 35000),
@@ -6863,6 +6934,8 @@ def fetch_icon_upper(level_pa, extent):
     hgt = sub('FI', -8000, 340000)
     if hgt is not None:
         hgt = hgt / 9.80665                    # geopotential (m2/s2) -> height (m)
+    # DWD opendata, not THREDDS: the blend tier names itself for the chip.
+    fb_banner.note_source(f"{model.upper()} RUN {cyc:%H}Z")
     return {
         'lat': lat[idx], 'lon': lon[idx],
         'hgt': hgt,
@@ -6954,6 +7027,7 @@ def fetch_icon_surface(extent):
     u = g('U_10M', -150, 150)
     v = g('V_10M', -150, 150)
     p = g('PMSL', 87000, 109000)
+    fb_banner.note_source(f"{model.upper()} RUN {cyc:%H}Z")
     return {
         'lat': lat[idx], 'lon': lon[idx],
         'temp_f': (t_k - 273.15) * 9 / 5 + 32 if t_k is not None else None,
@@ -7631,7 +7705,8 @@ def fetch_ocean_currents(extent):
 
         print("Success! ✅ (ocean masked)")
         ds.close()
-            
+        fb_banner.note_source('RTOFS')
+
         return lats, lons, w_temp, w_u, w_v, salinity
 
     except Exception as e:
@@ -8592,6 +8667,16 @@ def generate_pwat_map():
     if rap_data and rap_data.get('pwat') is not None: tier_names.append('RAP')
     if gfs_data and gfs_data.get('pwat') is not None: tier_names.append('GFS (fringe)')
     src_line = 'Blend: ' + ' ▸ '.join(tier_names) if tier_names else 'Blend: unavailable'
+    # The banner chip has to agree with that line: a tier whose FETCH worked but
+    # carried no PWAT variable never touched this field, so take it back off the
+    # source list (the GOES correction stays on it only when goes_scan landed).
+    for _m, _in_blend in (('HRRR', 'HRRR' in tier_names),
+                          ('RAP', 'RAP' in tier_names),
+                          ('GFS', any(t.startswith('GFS') for t in tier_names))):
+        if not _in_blend:
+            fb_banner.drop_source(_m)
+    if goes_scan is None:
+        fb_banner.drop_source('GOES-19 L2 TPW')
     if goes_scan is not None:
         src_line += f'  |  GOES-19 L2 TPW corrected ({goes_scan:%H:%M}Z clear-sky)'
     else:
@@ -8817,6 +8902,7 @@ def fetch_rap_dust_fields(extent, want_refc=False):
             gust_is_sustained=False)
     except Exception as e:
         logging.error(f"RAP dust/haboob fetch failed: {e}")
+        _drop_last_model()
         return None
 
 
@@ -9199,6 +9285,7 @@ def fetch_hrrr_smoke(kind):
             v_kt = _grib_box_small(*mv, list(EXTENT))[0] * 1.94384
         logging.info(f"✅ HRRR-Smoke F00 fetched (cycle {run:%Y-%m-%d %HZ}, "
                      f"{smoke.shape}).")
+        fb_banner.note_source(f"HRRR-SMOKE RUN {run:%H}Z")
         return dict(smoke=smoke, u_kt=u_kt, v_kt=v_kt, lat2d=la, lon2d=lo, run=run)
     except Exception as e:
         logging.error(f"HRRR-Smoke fetch failed: {e}")
@@ -10152,6 +10239,7 @@ def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
                 'layers': layers}
     except Exception as e:
         logging.error(f"CAPE layer fetch failed: {e}")
+        _drop_last_model()
         return None
 
 
@@ -10285,6 +10373,7 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
                 'psfc': fields[-1], 'lon': lon, 'lat': lat}
     except Exception as e:
         logging.error(f"Profile stack fetch failed: {e}")
+        _drop_last_model()
         return None
 
 
@@ -11932,8 +12021,23 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
 
     # Broadcast banner chip: these charts are stamped with the render time
     # (run_date below is 'now'), so the chip carries the ISSUING CENTER's own
-    # time instead — the only official clock on an outlook.
+    # time instead — the only official clock on an outlook — plus the product
+    # it was drawn from. An outlook is one agency's polygons and nothing else,
+    # so that pair IS the whole source list.
     set_banner_stamp(_official_stamp(meta))
+    if by_key:
+        if kind == 'spc':
+            fb_banner.note_source(f"SPC DAY {day} CATEGORICAL")
+            if dryt:
+                fb_banner.note_source('SPC SIG-SEVERE HATCH')
+        elif kind == 'ero':
+            fb_banner.note_source(f"WPC DAY {day} ERO")
+        elif kind == 'fire':
+            fb_banner.note_source(f"SPC DAY {day} FIRE WX")
+        elif kind == 'cpc':
+            fb_banner.note_source(f"CPC {CPC_SERVICES[lead][0]} {var.upper()}")
+        else:
+            fb_banner.note_source(f"SPC DAY {day} {SPC_PROB_HAZARDS[kind][0].upper()} PROB")
 
     # SPC-style impacted-cities table under the map (the SPC-issued families
     # only — categorical, prob hazards, fire). Measured BEFORE the figure
@@ -12878,6 +12982,7 @@ def _fetch_precip_rate_ncss(catalog_url, extent, fhr_hook=None):
             scale = 1.0
         if var is None:
             logging.info("Precip layer: dataset has no precipitation variable; skipping.")
+            _drop_last_model()
             return None
         q = ds.query()
         q.lonlat_box(north=extent[3] + 2, south=extent[2] - 2,
@@ -12904,6 +13009,7 @@ def _fetch_precip_rate_ncss(catalog_url, extent, fhr_hook=None):
         return lon2d, lat2d, v * scale
     except Exception as e:
         logging.warning(f"Precip layer unavailable ({e}).")
+        _drop_last_model()
         return None
 
 
@@ -13686,11 +13792,15 @@ def generate_wwa_map(radar=False, kind='conv'):
     except Exception as e:
         logging.warning(f"WWA alert fetch failed: {e}")
         alerts, valid = [], None
+    if alerts:
+        fb_banner.note_source('NWS WATCHES/WARNINGS')
     watch_feats, watch_info = None, []
     if conv:
         try:
             watch_feats = _wwa.fetch_spc_watches()
             watch_info = _wwa.watch_records_in_view(extent, watch_feats)
+            if watch_info:
+                fb_banner.note_source('SPC WATCH BOXES')
         except Exception as e:
             logging.warning(f"SPC watch fetch skipped: {e}")
     try:
@@ -13745,6 +13855,8 @@ def generate_wwa_map(radar=False, kind='conv'):
             import radar_mrms
             radar_valid = radar_mrms.overlay_reflectivity(ax, extent, zorder=2.0,
                                                           alpha=0.85)
+            if radar_valid is not None:
+                fb_banner.note_source(f"MRMS RADAR {radar_valid:%H:%M}Z")
         except Exception as e:
             logging.warning(f"WWA radar underlay skipped: {e}")
 
@@ -14013,6 +14125,8 @@ def generate_md_map(radar=False):
             import radar_mrms
             radar_valid = radar_mrms.overlay_reflectivity(ax, extent, zorder=2.0,
                                                           alpha=0.85)
+            if radar_valid is not None:
+                fb_banner.note_source(f"MRMS RADAR {radar_valid:%H:%M}Z")
         except Exception as e:
             logging.warning(f"MD radar underlay skipped: {e}")
 
@@ -14022,11 +14136,15 @@ def generate_md_map(radar=False):
     except Exception as e:
         logging.warning(f"SPC MCD overlay skipped: {e}")
         mcd = {'mds': 0, 'handles': []}
+    if mcd.get('mds'):
+        fb_banner.note_source('SPC MCD')
     try:
         mpd = _wwa.draw_wpc_mpds(ax, extent)
     except Exception as e:
         logging.warning(f"WPC MPD overlay skipped: {e}")
         mpd = {'mpds': 0, 'handles': []}
+    if mpd.get('mpds'):
+        fb_banner.note_source('WPC MPD')
 
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)

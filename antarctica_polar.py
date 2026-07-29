@@ -152,7 +152,9 @@ def _fetch_isobaric(lat_max, level, valid_dt=None, want_thermo=False):
     if key in _CACHE:
         return _CACHE[key]
     n, s, w, e = ant._clamped_box(_cap(lat_max))
-    ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+    # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
+    # banner's source list — the chip names every dataset a chart drew from.
+    ds = wm.latest_dataset(GFS_CATALOG).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
@@ -208,7 +210,9 @@ def _fetch_surface(lat_max, valid_dt=None):
     if key in _CACHE:
         return _CACHE[key]
     n, s, w, e = ant._clamped_box(_cap(lat_max))
-    ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+    # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
+    # banner's source list — the chip names every dataset a chart drew from.
+    ds = wm.latest_dataset(GFS_CATALOG).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
