@@ -1103,6 +1103,7 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
 # flat gel bar.
 # ---------------------------------------------------------------------------
 import fb_banner
+from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
 BANNER_THEME = fb_banner.banner_enabled()
 BANNER_ACCENT = fb_banner.BANNER_ACCENT
 set_banner_stamp = fb_banner.set_stamp     # products announce an official time
@@ -5919,6 +5920,21 @@ def fetch_rap_full(extent):
 _SEVIRI_COMPOSITE_SECTORS = {'composite_atlantic', 'composite_tropatl', 'composite_natl'}
 COMPOSITE_WV_TTL_MIN = 20   # reuse a fetched grid this long (GOES FD cadence is 10 min)
 
+# Set by fetch_composite_wv when the grid it hands back actually contains a
+# Meteosat pane; generate_upper_air_map reads it to decide whether the EUMETSAT
+# licence para. 6 attribution belongs on the chart. A module global (rather than a
+# return value) because the regional adapters monkeypatch fetch_composite_wv and
+# thread the result through unchanged -- the flag rides along without touching
+# every wrapper's signature.
+_EUMETSAT_IN_FRAME = False
+
+
+def _flag_seviri(sector, result):
+    """Record whether `result` (a composite grid or None) carries EUMETSAT pixels."""
+    global _EUMETSAT_IN_FRAME
+    _EUMETSAT_IN_FRAME = bool(result is not None and sector in _SEVIRI_COMPOSITE_SECTORS)
+    return result
+
 
 def fetch_composite_wv(extent=None, sector='composite_conus'):
     """Composite Ch 9 Water Vapor over `extent` for the given sat.py sector
@@ -5943,6 +5959,8 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
       * the finished grid is cached (fb_comp_wv_<hash>.npz, 20 min TTL) --
         re-renders and animation reruns skip the subprocess entirely."""
     import subprocess, tempfile, json, hashlib, time as _time
+    global _EUMETSAT_IN_FRAME
+    _EUMETSAT_IN_FRAME = False      # clear first: every bail-out below draws no Meteosat
     if ANALYSIS_DT is not None:
         logging.info("Composite WV: archive hour requested (real satellite is "
                      "current-only); falling back to the RH simulation.")
@@ -5979,7 +5997,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
             res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
             d.close()
             logging.info(f"Composite WV: grid cache hit ({os.path.basename(cache_path)}).")
-            return res
+            return _flag_seviri(sector, res)
     except Exception as e:
         logging.info(f"Composite WV: unreadable grid cache ({e}); refetching.")
 
@@ -6024,7 +6042,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
         except OSError:
             pass
         logging.info(f"✅ Composite WV fetched (valid {res[3]}).")
-        return res
+        return _flag_seviri(sector, res)
     except Exception as e:
         logging.error(f"Composite WV fetch failed: {e}")
         return None
@@ -6058,6 +6076,9 @@ def fetch_goes_wv_single(extent, bird):
     so it renders through the SAME composite imshow path, or None -> caller falls
     back to fetch_goes_ch9 then the RH simulation.
 
+    Always GOES-only, so it clears the EUMETSAT attribution flag: an SPC sector
+    rendered after an Atlantic one in the same process must not inherit its credit.
+
     Reuses sat.py's per-side fetch + geostationary->lonlat resample
     (sat._composite_fetch_side / _resample_geos_to_lonlat) for JUST this bird: no
     second bird, no seam, no blend. Rides the FULL DISK feed index-cropped to the
@@ -6068,6 +6089,8 @@ def fetch_goes_wv_single(extent, bird):
     finished grid (fb_goes_wv_<hash>.npz, TTL GOES_WV_SINGLE_TTL_MIN) keyed by
     (bird, extent) so re-renders and animation reruns skip the subprocess."""
     import subprocess, tempfile, json, hashlib, time as _time
+    global _EUMETSAT_IN_FRAME
+    _EUMETSAT_IN_FRAME = False
     if ANALYSIS_DT is not None:
         logging.info("GOES-single WV: archive hour requested (real satellite is "
                      "current-only); falling back to the RH simulation.")
@@ -6147,7 +6170,12 @@ def fetch_goes_wv_single(extent, bird):
 
 
 def fetch_goes_ch9():
-    """Fetches real GOES-16 Ch 9 Water Vapor for the background overlay."""
+    """Fetches real GOES-16 Ch 9 Water Vapor for the background overlay.
+
+    NOAA imagery, so it clears the EUMETSAT attribution flag (the Mideast adapter
+    replaces this function with a Meteosat fetcher that sets it instead)."""
+    global _EUMETSAT_IN_FRAME
+    _EUMETSAT_IN_FRAME = False
     if ANALYSIS_DT is not None:
         logging.info("Archive hour requested: real GOES imagery is current-only; "
                      "the 500wv product falls back to its RH-simulated WV.")
@@ -12139,6 +12167,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                 transform=ccrs.PlateCarree(), cmap=wv_cmap, norm=norm,
                                 zorder=1.5, alpha=0.90, interpolation='nearest')
 
+            # EUMETSAT licence para. 6: the Atlantic sectors blend a Meteosat pane
+            # into this grid (flag set by fetch_composite_wv, which is the one place
+            # that knows the sector -- the ATL adapter monkeypatches the wrapper but
+            # still calls through). GOES-only grids stay uncredited.
+            if _EUMETSAT_IN_FRAME:
+                ax.text(0.005, 0.006, eumetsat_credit(), transform=ax.transAxes,
+                        fontsize=6.5, color='#D8DCE0', ha='left', va='bottom',
+                        zorder=12, path_effects=[pe.withStroke(
+                            linewidth=2, foreground='black')])
+
             cax = fig.add_axes(_cbar_rect_under_map(ax))
             cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')
             cbar.set_label('Temp (°C)', fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
@@ -12193,6 +12231,15 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                 transform=sat_proj, cmap=wv_cmap, norm=norm,
                                 zorder=1.5, alpha=0.90, interpolation='nearest',
                                 regrid_shape=2000)
+
+            # Same single-bird slot serves GOES Ch9 (CONUS) and Meteosat IODC (the
+            # Mideast adapter patches fetch_goes_ch9); only the latter sets the flag,
+            # so only the latter earns the EUMETSAT licence para. 6 attribution.
+            if _EUMETSAT_IN_FRAME:
+                ax.text(0.005, 0.006, eumetsat_credit(), transform=ax.transAxes,
+                        fontsize=6.5, color='#D8DCE0', ha='left', va='bottom',
+                        zorder=12, path_effects=[pe.withStroke(
+                            linewidth=2, foreground='black')])
 
             cax = fig.add_axes(_cbar_rect_under_map(ax))
             cbar = fig.colorbar(main_cf, cax=cax, orientation='horizontal', extend='both')

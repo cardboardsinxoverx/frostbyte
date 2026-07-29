@@ -9,6 +9,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 import fb_banner        # broadcast banner (shared house header)
+from fb_attribution import eumetsat_credit        # EUMETSAT licence para. 6
 # --- end FrostByte paths ---
 import logging
 import re
@@ -4945,6 +4946,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # like GeoColor's night side and stays neutral under the colored track layers.
     # GeoColor: warped from its geostationary CRS onto the PlateCarree map.
     _bg_drawn = False
+    _used_seviri = False
     if comp_ir is not None:
         try:
             _clon, _clat, _cir = comp_ir[0], comp_ir[1], comp_ir[2]
@@ -4956,6 +4958,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                       zorder=1.0, interpolation='bilinear',
                       alpha=(0.82 if _sst_drawn else 1.0))
             _bg_drawn = True
+            _used_seviri = True     # EUMETSAT pixels on the canvas -> licence para. 6
         except Exception as e:
             print(f"[DEBUG] Failed to plot composite IR background: {e}")
     if not _bg_drawn and sat_img is not None:
@@ -5801,6 +5804,14 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         time_str_box = synoptic_floor(_init_src).strftime("%H00 UTC %d %b %Y")
     
     ax.text(0.02, 0.98, time_str_box, transform=ax.transAxes, fontsize=11, fontweight='bold', color='white', va='top', ha='left', path_effects=text_outline, bbox=dict(facecolor=AX_COLOR, alpha=0.8, edgecolor='black', pad=5), zorder=12)
+
+    # EUMETSAT licence para. 6: mandatory attribution whenever Meteosat pixels are
+    # in the published frame (composite background only -- the GeoColor fallback
+    # is NOAA/CIRA and must not carry it).
+    if _used_seviri:
+        ax.text(0.02, 0.015, eumetsat_credit(), transform=ax.transAxes, fontsize=7,
+                color='#D8DCE0', va='bottom', ha='left', path_effects=text_outline,
+                zorder=12)
 
     if is_ensemble:
         # Member-MSLP bar on the LEFT edge, ticks and label on its left side so the map's

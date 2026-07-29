@@ -42,6 +42,7 @@ from matplotlib import patheffects
 import xml.etree.ElementTree as ET
 import numpy as np
 import fb_banner        # broadcast banner (shared house header)
+from fb_attribution import with_eumetsat_credit   # EUMETSAT licence para. 6
 from matplotlib.legend_handler import HandlerBase
 
 # Import Tropycal for active storm fetching
@@ -525,6 +526,7 @@ async def seven_day_outlook_ATL(output_path):
             # Satellite background: composite IR (lon/lat grid, drawn natively) or
             # the GeoColor full-disk jpg (warped from its geostationary frame;
             # regrid_shape keeps the warp sharp on the now-PlateCarree axes).
+            used_seviri = False       # EUMETSAT pixels actually on the canvas?
             if comp_ir is not None:
                 try:
                     _clon, _clat, _cir = comp_ir[0], comp_ir[1], comp_ir[2]
@@ -534,6 +536,7 @@ async def seven_day_outlook_ATL(output_path):
                               extent=[_clon[0], _clon[-1], _clat[0], _clat[-1]],
                               transform=ccrs.PlateCarree(), cmap=_cmap, vmin=-90, vmax=35,
                               zorder=1, interpolation='bilinear', alpha=0.8)
+                    used_seviri = True
                 except Exception as e:
                     logging.error(f"Failed to plot composite IR background: {e}")
             elif img is not None:
@@ -804,6 +807,19 @@ async def seven_day_outlook_ATL(output_path):
                 text.set_color('white')
                 text.set_fontweight('bold')
                 text.set_path_effects(legend_outline)
+
+            # Background credit, bottom LEFT (the right side of this layout is
+            # legend + creator credit). Names what actually drew, and carries the
+            # EUMETSAT licence para. 6 attribution whenever Meteosat pixels are in
+            # the frame -- the GeoColor fallback must not inherit that credit.
+            _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
+                   else 'NOAA/CIRA GeoColor' if img is not None else None)
+            if _bg:
+                _byline = f'Background: {_bg}'
+                if used_seviri:
+                    _byline = with_eumetsat_credit(_byline)
+                fig.text(ax_x0, 0.03 / fig_height, _byline,
+                         ha='left', va='bottom', fontsize=7.5, color='#9AA0A6')
 
             # Creator credit, bottom right: the badge-left slot the other
             # FrostByte charts use is occupied by the legend on this layout.

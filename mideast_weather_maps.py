@@ -581,6 +581,7 @@ def fetch_meteosat_wv():
     missing eumdac/EUMETSAT keys, the Data Store NRT licence-gate 403, an
     empty catalog slot — also degrades to that fallback rather than aborting
     the map."""
+    wm._EUMETSAT_IN_FRAME = False    # cleared until EUMETSAT pixels really land
     if FHR > 0:
         logging.info("500wv at F%03d: using RH-simulated WV (Meteosat is "
                      "observed-only, not valid at forecast hours).", FHR)
@@ -661,6 +662,8 @@ def fetch_meteosat_wv():
         sat_ds, sat_var = _seviri_to_cf_dataset(arr_c, x_m, y_m, sublon, valid)
         logging.info("✅ Meteosat IODC WV fetched (@ %s, sub-lon %.1fE).",
                      valid.strftime('%Y-%m-%d %H%MZ'), sublon)
+        # EUMETSAT pixels are going on the map -> engine draws the para. 6 credit.
+        wm._EUMETSAT_IN_FRAME = True
         return sat_ds, sat_var
     except Exception as e:
         logging.warning("Meteosat WV fetch failed (%s); falling back to "

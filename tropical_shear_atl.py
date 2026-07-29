@@ -72,6 +72,10 @@ from tropical_outlook_atl import (
 # carries the identical brand mark.
 from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SIZE  # noqa: F401
 
+# EUMETSAT licence para. 6 attribution (mandatory on any published image that
+# contains Meteosat pixels).
+from fb_attribution import with_eumetsat_credit
+
 # Favorability bins (deep-layer shear, kt) -- single source of truth lives in
 # tc_diagnostics so the per-storm shear TREND and this basin shear MAP always
 # bin/color identically.
@@ -258,6 +262,7 @@ async def shear_map_ATL(output_path):
     # Satellite background: composite IR (lon/lat grid, drawn natively) or the
     # GeoColor full-disk jpg (warped from its geostationary frame).
     sat_valid = None
+    used_seviri = False          # EUMETSAT pixels actually on the canvas?
     if comp_ir is not None:
         try:
             _clon, _clat, _cir, sat_valid = comp_ir
@@ -267,6 +272,7 @@ async def shear_map_ATL(output_path):
                       extent=[_clon[0], _clon[-1], _clat[0], _clat[-1]],
                       transform=ccrs.PlateCarree(), cmap=_cmap, vmin=-90, vmax=35,
                       zorder=1, interpolation='bilinear', alpha=0.8)
+            used_seviri = True
         except Exception as e:
             logging.error(f"Failed to plot composite IR background: {e}")
     elif img is not None:
@@ -523,9 +529,15 @@ async def shear_map_ATL(output_path):
 
     # Data-credit byline, bottom right, with the creator credit stacked under
     # it (the badge-left slot the other charts use is occupied by the legend).
-    fig.text(ax_x0 + ax_w, 0.16 / fig_height,
-             'Shear: GFS 0.25° analysis  ·  Areas: NHC 7-day outlook  ·  '
-             'Background: GOES-East + Meteosat-0° IR composite',
+    # Background credit tracks what ACTUALLY drew: the cross-agency composite, or
+    # the NOAA/CIRA GeoColor jpg the fetcher falls back to. Crediting Meteosat for
+    # a frame it didn't contribute was both wrong and a licence-attribution miss.
+    _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
+           else 'NOAA/CIRA GeoColor' if img is not None else 'none')
+    _byline = f'Shear: GFS 0.25° analysis  ·  Areas: NHC 7-day outlook  ·  Background: {_bg}'
+    if used_seviri:
+        _byline = with_eumetsat_credit(_byline)
+    fig.text(ax_x0 + ax_w, 0.16 / fig_height, _byline,
              ha='right', va='bottom', fontsize=8.5, color=BYLINE_GRAY)
     fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
              ha='right', va='bottom', fontsize=7.5, color=BYLINE_GRAY)

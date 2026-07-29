@@ -347,6 +347,7 @@ def _dedupe_gridliner_labels(gl):
 
 
 import fb_banner                       # broadcast banner (shared with the maps)
+from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
 
 # Margins, in inches, between the map axes and the edges of the SAVED image.
 # The banner and every save site read the same numbers, so the banner always
@@ -416,13 +417,17 @@ def frost_image_box(ax):
 
 
 def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
-                        stamp=None, box=None):
+                        stamp=None, box=None, attribution=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
     top is aligned to the emblem's top. Everything is placed in figure
     coordinates derived from the settled map position, so it lines up regardless
-    of cartopy's aspect adjustment."""
+    of cartopy's aspect adjustment.
+
+    `attribution`: provider credit required by licence (see fb_attribution) --
+    drawn in the map's bottom-left corner. Pass it ONLY when that provider's
+    pixels are actually in the frame; it rides both header styles."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
@@ -439,6 +444,16 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
         draw_map_watermark(ax)
     except Exception:
         pass
+
+    # Provider attribution (EUMETSAT licence para. 6 and friends): in-map corner,
+    # ahead of the banner branch so it survives either header style.
+    if attribution:
+        try:
+            ax.text(0.005, 0.006, attribution, transform=ax.transAxes, fontsize=6.5,
+                    color='#D8DCE0', ha='left', va='bottom', zorder=26,
+                    path_effects=TEXT_OUTLINE)
+        except Exception:
+            pass
 
     if fb_banner.banner_enabled():
         # House header for the whole family (FB_BANNER_THEME=0 opts back out).
@@ -2953,9 +2968,11 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
 
     title_top = f"{sat_name} {region_display} | {nice_channel}"
     title_bottom = timestamp_str if timestamp_str else ""
-    
+
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+    # Every plot_seviri frame IS EUMETSAT imagery -> licence para. 6 attribution.
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
+                        attribution=eumetsat_credit())
     
     fig.canvas.draw()
     pos = ax.get_position()
@@ -4997,11 +5014,30 @@ def _resample_geos_to_lonlat(x_m, y_m, values, proj, tgt_lon1d, tgt_lat1d):
                                                         tgt_lon1d, tgt_lat1d))
 
 
+def _goes_scan_start(path):
+    """Scan-start time from an ABI filename's `_sYYYYDDDHHMMSSm` token, as a
+    tz-aware UTC datetime. None if the token is missing/unparseable."""
+    import re
+    m = re.search(r'_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})', os.path.basename(str(path)))
+    if not m:
+        return None
+    y, doy, hh, mm, ss = (int(g) for g in m.groups())
+    try:
+        return (dt(y, 1, 1, tzinfo=timezone.utc)
+                + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss))
+    except ValueError:
+        return None
+
+
 def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
-                          extent=None, offset=0, skip=2):
+                          extent=None, offset=0, skip=2, target_time=None):
     """Newest GOES imagery for one satellite side, decimated by `skip`. scan_area
     is 'CONUS' or 'FullDisk' (full disk index-cropped to `extent` in geostationary
     space before load so only that slice is read).
+
+    `target_time` (tz-aware UTC) selects the scan NEAREST that time instead of the
+    newest one -- used by the cross-agency composites so the GOES pane is aged to
+    match whatever slot the Meteosat pane landed on (see build_composite_grid).
 
     channel_str a STRING ('14') -> single-channel CMIP file; returns
         (x_m, y_m, proj, values2d, timestamp_str, channel_num)
@@ -5023,6 +5059,10 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
     _side = 'east' if any(sat_id == s for _, s in GOES_BUCKET_CHAIN['east']) else 'west'
     _chain = [(bucket, sat_id)] + [p for p in GOES_BUCKET_CHAIN[_side] if p[1] != sat_id]
     now_utc = dt.now(timezone.utc)
+    # Walk hour-directories back from the target slot (+30 min so the nearest scan
+    # AFTER it is in reach) rather than from now, or an hour-old target falls off
+    # the end of the lookback window.
+    anchor = (target_time + timedelta(minutes=30)) if target_time else now_utc
     lookback = max(12, (offset + 2) * 2)
     url = None
     for _k, (_bkt, _sid) in enumerate(_chain):
@@ -5031,7 +5071,7 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
                   else f"OR_{product}-M6C{channel_str}_G{_sid}_")
         seen, files = set(), []
         for attempt in range(lookback):
-            t = now_utc - timedelta(minutes=attempt * 10)
+            t = anchor - timedelta(minutes=attempt * 10)
             d = f"{base}/{t.year}/{t.timetuple().tm_yday:03d}/{t.hour:02d}/"
             if d in seen:
                 continue
@@ -5041,11 +5081,23 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
             except Exception:
                 pass
         files = sorted(set(files), reverse=True)
-        if offset < len(files):
+        sel = None
+        if target_time is not None:
+            dated = [(f, _goes_scan_start(f)) for f in files]
+            dated = [(f, s) for f, s in dated if s is not None]
+            if dated:
+                sel, _sstart = min(dated, key=lambda fs:
+                                   abs((fs[1] - target_time).total_seconds()))
+                logging.info(f"Composite: G{_sid} {scan_area} time-matched to "
+                             f"{target_time:%H:%M}Z -> scan {_sstart:%H:%M}Z "
+                             f"({(_sstart - target_time).total_seconds() / 60:+.0f} min).")
+        if sel is None and offset < len(files):
+            sel = files[offset]
+        if sel is not None:
             if _k > 0:
                 logging.warning(f"Composite fallback: G{sat_id} had no {scan_area} data; "
                                 f"serving side from STANDBY G{_sid} ({_bkt}).")
-            url = f"s3://{files[offset]}"
+            url = f"s3://{sel}"
             bucket, sat_id = _bkt, _sid
             break
     if url is None:
@@ -5215,19 +5267,43 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     # covers the WEST side of the seam, bird 2 the EAST side.
     birds = cfg.get('birds', ('goes_west', 'goes_east'))
 
-    def _fetch_bird(bird_key):
+    def _fetch_bird(bird_key, target_time=None):
         b = COMPOSITE_BIRDS[bird_key]
         if b['kind'] == 'goes':
             return _composite_fetch_side(b['sat_id'], b['bucket'], channel_str,
-                                         scan, ext, offset, skip)
+                                         scan, ext, offset, skip,
+                                         target_time=target_time)
         if b['kind'] == 'seviri':
             return _composite_fetch_seviri(product_code, offset)
         raise ValueError(f"Unknown composite bird kind '{b['kind']}'")
 
-    progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
-    wx, wy, wproj, wval, wts, chn = _fetch_bird(birds[0])
-    progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
-    ex, ey, eproj, eval_, ets, _ = _fetch_bird(birds[1])
+    # Cross-agency pairs: EUMETSAT's NRT licence gate 403s anything under an hour
+    # old, so fetch_seviri's aged-slot fallback routinely hands back a scene ~65 min
+    # in the past. Blending that against a live GOES pane walks convection across
+    # the seam. Fetch the Meteosat side FIRST and age the GOES side to whatever slot
+    # it landed on -- one coherent scene, an hour old, with an honest timestamp.
+    # GOES-GOES sectors are unaffected (both sides stay at `offset`).
+    sev_idx = next((i for i, b in enumerate(birds)
+                    if COMPOSITE_BIRDS[b]['kind'] == 'seviri'), None)
+    sides = [None, None]
+    if sev_idx is None:
+        progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
+        sides[0] = _fetch_bird(birds[0])
+        progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
+        sides[1] = _fetch_bird(birds[1])
+    else:
+        other = 1 - sev_idx
+        progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[sev_idx]]['short']} data...")
+        sides[sev_idx] = _fetch_bird(birds[sev_idx])
+        _sev_t = _parse_ts_dt(sides[sev_idx][4])
+        if _sev_t is None:
+            logging.warning("Composite: Meteosat slot time unparseable; taking the "
+                            "latest GOES scan (panes may be up to an hour apart).")
+        progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[other]]['short']} data...")
+        sides[other] = _fetch_bird(birds[other], target_time=_sev_t)
+
+    wx, wy, wproj, wval, wts, chn = sides[0]
+    ex, ey, eproj, eval_, ets, _ = sides[1]
 
     progress(0.55, "Resampling to common grid...")
     tgt_lon = np.arange(lon0, lon1, res)
@@ -5571,7 +5647,11 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         title_bottom += f"  |  {_gtag}"
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> licence para. 6.
+    # GOES-GOES sectors carry no EUMETSAT pixels and must not claim the credit.
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
+                        attribution=(eumetsat_credit() if any(
+                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None))
 
     fig.canvas.draw()
     pos = ax.get_position()
