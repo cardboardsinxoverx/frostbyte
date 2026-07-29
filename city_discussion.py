@@ -1556,23 +1556,34 @@ def _confidence_panel(c, disc, x, y, w):
         return 0
     pad = 22
     inner = w - 2 * pad
+    # THE LEVEL WORD GETS ITS OWN ROW. It used to share one with the label,
+    # right-aligned, and the label shrank to fill whatever was left over — but
+    # `fit_size` bottoms out at its min_size and then just overflows, so a label
+    # as ordinary as "Days 4-7 - cooling trend and scattered showers" ran
+    # straight under MODERATE. Stacking them means neither has to yield: the
+    # label wraps to as many lines as it needs and the word keeps its size.
+    LABEL_SIZE, LABEL_LH = 15, 21
+    label_hs = [c.wrapped_height(inner, p.get('label') or "",
+                                 size=LABEL_SIZE, line_h=LABEL_LH) or LABEL_LH
+                for p in periods]
+    ROW_TAIL = 50            # word row, meter, and the gap to the next period
     cav_h = c.wrapped_height(inner, caveat, size=14.5, line_h=21) if caveat else 0
-    h = pad + 26 + len(periods) * 50 + (cav_h + 14 if cav_h else 0) + pad
+    h = (pad + 26 + sum(lh + ROW_TAIL for lh in label_hs)
+         + (cav_h + 14 if cav_h else 0) + pad)
     c.panel(x, y, w, h, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
     c.text(x + pad, y + pad, "FORECAST CONFIDENCE", size=13, kind="title",
            weight="bold", color=G.CYAN, spacing=0.32)
     ry = y + pad + 34
-    for p in periods:
+    for p, lh in zip(periods, label_hs):
         frac, color, word = _LEVEL.get(p['level'], _LEVEL['moderate'])
-        lw = c.text(x + pad + inner, ry, word, size=13, kind="title",
-                    weight="bold", color=color, ha="right", spacing=0.23)
-        # The level is the answer, so it keeps its size and the label yields to
-        # it — a writer-supplied label can be any length at all.
-        c.text(x + pad, ry, p['label'], color=G.MUTED,
-               size=G.fit_size(p['label'], inner - lw - 18, "body", 15,
-                               "normal", min_size=11))
-        c.meter(x + pad, ry + 28, inner, frac, color=color)
-        ry += 50
+        c.paragraph(x + pad, ry, inner, p.get('label') or "", color=G.MUTED,
+                    size=LABEL_SIZE, line_h=LABEL_LH)
+        # Right-aligned over the right end of the bar it describes, so the word
+        # still reads as the level and not as a second heading.
+        c.text(x + pad + inner, ry + lh + 2, word, size=13, kind="title",
+               weight="bold", color=color, ha="right", spacing=0.23)
+        c.meter(x + pad, ry + lh + 26, inner, frac, color=color)
+        ry += lh + ROW_TAIL
     if cav_h:
         c.paragraph(x + pad, ry + 12, inner, caveat, size=14.5, line_h=21,
                     color=G.FAINT)
