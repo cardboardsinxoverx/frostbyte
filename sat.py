@@ -3462,11 +3462,25 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
 
     Tiles download CONCURRENTLY (S3 GETs are I/O-bound) but parse on the main
     thread as they arrive -- h5netcdf isn't reliably thread-safe for concurrent
-    opens, and freeing each tile's bytes right away keeps peak RAM low."""
+    opens, and freeing each tile's bytes right away keeps peak RAM low. Tiles also
+    go through fb_goes_cache, so a slot fetched once is read off disk thereafter."""
     fs = s3fs.S3FileSystem(anon=True)
     H = 35785831.0                       # perspective_point_height (m); rad*H -> metres
 
     def _fetch(u):
+        """Cached local path when fb_goes_cache can supply one, else raw bytes off
+        S3. That module keys on the S3 object path and is satellite-agnostic, so
+        ISatSS tiles ride the same on-disk mirror GOES frames use -- and an N-frame
+        animation walking back through the same 10-min slots stops re-downloading
+        the same ~88 tiles per channel every run. Degrades to the live read on any
+        miss or failure, so a broken cache costs speed and never a render."""
+        if _goes_cache is not None:
+            try:
+                p = _goes_cache.store(u, fs=fs, min_bytes=1024)
+                if p:
+                    return p
+            except Exception:
+                pass
         return fs.cat_file(u)
 
     s = max(1, int(tile_stride))
@@ -3474,7 +3488,10 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     xs_all, ys_all = [], []              # collect coord vectors per tile
     with ThreadPoolExecutor(max_workers=min(12, len(urls) or 1)) as _ex:
         for b in _ex.map(_fetch, urls):  # yields in URL order; downloads run ahead
-            ds = xr.open_dataset(io.BytesIO(b), engine='h5netcdf')
+            # str -> cached file (h5netcdf reads it in place, no RAM copy of the
+            # whole tile); bytes -> live S3 read, exactly as before.
+            ds = xr.open_dataset(b if isinstance(b, str) else io.BytesIO(b),
+                                 engine='h5netcdf')
             cmi = ds['Sectorized_CMI']
             # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
             xr_ = ds['x'].values[::s].astype('float64') * 1e-6 * H
