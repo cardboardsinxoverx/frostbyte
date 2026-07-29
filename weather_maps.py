@@ -5922,6 +5922,12 @@ def fetch_rap_full(extent):
 
         temp_var = find_var(['Temperature_height_above_ground', 'Temperature_surface', 'tmp2m'])
         dp_var = find_var(['Dewpoint_temperature_height_above_ground', 'Dewpoint_temperature_surface', 'dpt2m'])
+        # The UCAR RAP CONUS 13 km feed carries NO 2 m dewpoint under any of
+        # those names — only 2 m RH. Without this fallback RAP contributed
+        # temperature and MSLP to the surface blend but ZERO dewpoint, so the
+        # dewpoint chart (and the RH chart derived from T/Td) was quietly
+        # HRRR+RTMA-only and went blank everywhere those two don't reach.
+        rap_rh_var = find_var(['Relative_humidity_height_above_ground']) if not dp_var else None
         u_var = find_var(['u-component_of_wind_height_above_ground', 'u-component_of_wind_surface'])
         v_var = find_var(['v-component_of_wind_height_above_ground', 'v-component_of_wind_surface'])
         sfc_press_var = find_var(['MSLP_MAPS_System_Reduction_msl', 'Pressure_reduced_to_MSL_msl'])
@@ -5934,7 +5940,8 @@ def fetch_rap_full(extent):
         query.accept('netcdf4')
         query.add_lonlat(True)
 
-        vars_to_fetch = [v for v in [temp_var, dp_var, u_var, v_var, sfc_press_var, orog_var, pw_var] if v]
+        vars_to_fetch = [v for v in [temp_var, dp_var, rap_rh_var, u_var, v_var,
+                                     sfc_press_var, orog_var, pw_var] if v]
         query.variables(*vars_to_fetch)
         _apply_analysis_time(query)
         data = ncss.get_data(query)
@@ -5948,7 +5955,12 @@ def fetch_rap_full(extent):
             return val
 
         t_k = get_val(temp_var)
-        dp_k = get_val(dp_var) if dp_var else np.full_like(t_k, np.nan)
+        if dp_var:
+            dp_f = (get_val(dp_var) - 273.15) * 9 / 5 + 32
+        elif rap_rh_var:
+            dp_f = compute_dewpoint(t_k, get_val(rap_rh_var)) * 9 / 5 + 32   # °C -> °F
+        else:
+            dp_f = np.full_like(t_k, np.nan)
         p_sfc = get_val(sfc_press_var)
         elev = get_val(orog_var) if orog_var else np.zeros_like(t_k)
         
@@ -5957,13 +5969,14 @@ def fetch_rap_full(extent):
         return {
             'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
             'temp': (t_k - 273.15) * 9/5 + 32,
-            'dewpoint': (dp_k - 273.15) * 9/5 + 32,
+            'dewpoint': dp_f,
             'u': get_val(u_var) * 1.94384, 'v': get_val(v_var) * 1.94384,
             'pressure': calculated_mslp,
             'pwat': get_val(pw_var) if pw_var else None   # kg/m^2 == mm
         }
     except Exception as e:
         logging.error(f"RAP Surface Fetch Failed: {e}")
+        _drop_last_model()
         return None
 
 # Composite sectors whose second bird is Meteosat/SEVIRI (EUMETSAT Data Tailor):
@@ -6386,6 +6399,121 @@ def fetch_rtma_sfc(extent):
         logging.error(f"RTMA Fetch Failed: {e}")
         _drop_last_model()
         return None
+
+def fetch_gfs_sfc(extent, buffer=8.0):
+    """GFS 0.25° surface fields (2 m T/Td, 10 m wind, MSLP) in the SAME dict
+    shape as fetch_rap_full, for the surface blend's FRINGE tier.
+
+    RAP, HRRR and RTMA are CONUS models on Lambert grids: their domains fall
+    away at the corners of a lon/lat frame, which is why a full-CONUS chart
+    opens a blank wedge over the eastern Pacific, the Gulf's southern reach
+    and the Bahamas — the dewpoint fill, the isobars and the barbs are all
+    distance-masked off there because there is no model data within 30 km.
+    GFS is global and fills exactly that ring (see blend_surface_models, which
+    drops every GFS point that lands near a CONUS-model one, so the coarse
+    field never touches the interior).
+
+    Same time contract as fetch_gfs_pwat: pinned to the run's analysis hour
+    (f000), or to the --past archive hour off the Best time series."""
+    valid_dt = ANALYSIS_DT
+    logging.info("Fetching GFS 0.25 surface fields (fringe tier beyond the "
+                 "CONUS models)...")
+    try:
+        import re
+        bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
+        gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+        if ANALYSIS_DT is not None:
+            ncss = _tds_subset(gfs_cat)
+            ds_name = ''
+        else:
+            ds0 = latest_dataset(gfs_cat)
+            ncss = ds0.subset()
+            ds_name = ds0.name
+        available = set(ncss.variables)
+
+        def find_var(options):
+            for opt in options:
+                if opt in available:
+                    return opt
+            return None
+
+        t_var = find_var(['Temperature_height_above_ground'])
+        dp_var = find_var(['Dewpoint_temperature_height_above_ground'])
+        rh_var = find_var(['Relative_humidity_height_above_ground'])
+        u_var = find_var(['u-component_of_wind_height_above_ground'])
+        v_var = find_var(['v-component_of_wind_height_above_ground'])
+        p_var = find_var(['Pressure_reduced_to_MSL_msl',
+                          'MSLP_Eta_model_reduction_msl'])
+        if t_var is None or p_var is None:
+            logging.info("GFS fringe: feed carries no 2 m temperature / MSLP; "
+                         "the chart renders on the CONUS models alone.")
+            _drop_last_model()
+            return None
+
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(*[v for v in (t_var, dp_var, rh_var, u_var, v_var, p_var) if v])
+        if valid_dt is not None:
+            query.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+        else:
+            # Pin to the run's analysis hour (f000); without a time filter NCSS
+            # defaults to 'present', a few forecast hours into the run.
+            m = re.search(r'(\d{8})_(\d{4})', ds_name)
+            if m:
+                query.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        data = ncss.get_data(query)
+
+        def get(name):
+            """One field, squeezed to 2-D. A height_above_ground variable comes
+            back with ALL its levels (T at 2/80/100 m, wind at 10..100 m) since
+            NCSS takes one vertical filter for the whole request — index 0 is
+            the lowest, i.e. the 2 m / 10 m level we want."""
+            if not name:
+                return None
+            v = np.ma.filled(np.squeeze(data.variables[name][:]), np.nan)
+            while v.ndim > 2:
+                v = v[0]
+            return np.asarray(v, dtype='float64')
+
+        lat = data.variables[next(v for v in data.variables if 'lat' in v.lower())][:]
+        lon = data.variables[next(v for v in data.variables if 'lon' in v.lower())][:]
+        lat = np.ma.filled(np.squeeze(lat), np.nan).astype('float64')
+        lon = np.ma.filled(np.squeeze(lon), np.nan).astype('float64')
+        if lat.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        # GFS serves 0-360; the CONUS blend mesh is -180..180. Skipping this
+        # wrap is the classic west-hemisphere failure (see fetch_gfs_pwat).
+        if extent[0] < 0:
+            lon = np.where(lon > 180.0, lon - 360.0, lon)
+
+        t_k = get(t_var)
+        dp_k = get(dp_var)
+        if dp_k is None:
+            rh = get(rh_var)
+            dp_f = (compute_dewpoint(t_k, rh) * 9.0 / 5.0 + 32.0
+                    if rh is not None else np.full_like(t_k, np.nan))
+        else:
+            dp_f = (dp_k - 273.15) * 9.0 / 5.0 + 32.0
+        u_ms, v_ms = get(u_var), get(v_var)
+        p_pa = get(p_var)
+
+        logging.info(f"GFS fringe fetched ({np.asarray(t_k).shape}).")
+        return {
+            'lat': lat, 'lon': lon,
+            'temp': (t_k - 273.15) * 9.0 / 5.0 + 32.0,
+            'dewpoint': dp_f,
+            'u': u_ms * 1.94384 if u_ms is not None else None,
+            'v': v_ms * 1.94384 if v_ms is not None else None,
+            'pressure': p_pa / 100.0,
+        }
+    except Exception as e:
+        logging.warning(f"GFS fringe unavailable ({e}); the chart renders on "
+                        f"the CONUS models alone.")
+        _drop_last_model()
+        return None
+
 
 def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
     """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it pins
@@ -7104,7 +7232,26 @@ def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
 # 4. BLENDERS
 # ====================================================================
 
-def blend_surface_models(rap_data, hrrr_data, rtma_data, extent):
+# How far a GFS fringe point must sit from the nearest CONUS-model point to be
+# used at all: inside that radius the CONUS models already own the pixel and a
+# coarse global point would only drag their gradients.
+#
+# It also can't be too LARGE. Excluded points leave a void ring of (this + the
+# 0.25° GFS spacing) between the two clouds, and any display pixel more than
+# 0.3° from every point is masked out by interp_group — at 0.25° that left a
+# handful of single-pixel holes stranded in the seam. 0.20 keeps the worst-case
+# gap at 0.45°, so the farthest pixel in it sits 0.22° from a point and lives.
+GFS_FRINGE_MIN_DEG = 0.20
+
+
+def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
+    """Unified surface analysis grid from the CONUS models, with GFS filling
+    the ring beyond their domains.
+
+    `gfs_data` (fetch_gfs_sfc) is a FRINGE tier only — every one of its points
+    within GFS_FRINGE_MIN_DEG of a CONUS-model point is discarded, so RAP /
+    HRRR / RTMA still own every pixel they cover and the 0.25° field appears
+    only where the alternative is a hole."""
     from scipy.spatial import Delaunay, cKDTree
     from scipy.interpolate import LinearNDInterpolator
     logging.info("Blending Unified Surface Models (KDTree Spatial Masking)...")
@@ -7122,39 +7269,72 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent):
     pts_wind, vals_u, vals_v = [], [], []
     pts_p, vals_p = [], []
     
-    def add_to_blend(data_dict, step):
+    def add_to_blend(data_dict, step, beyond=None):
+        """Fold one source's native points into the shared cloud.
+
+        `beyond` = min_deg turns this source into a FRINGE tier: for each
+        field independently, only the points farther than min_deg from the
+        points ALREADY collected for THAT field are kept.
+
+        Per-field is the whole trick. The sources do not carry the same
+        variables — RAP's 13 km feed has no 2 m dewpoint at all (it is derived
+        from RH above), RTMA has no MSLP — so one shared coverage test would
+        measure the fringe against the wrong field and leave real holes: a
+        temperature-based test says 'RAP covers Mexico, skip it' and the
+        dewpoint chart keeps the blank it was supposed to lose."""
         if not data_dict: return
-        
+
         lon = data_dict['lon'][::step, ::step].flatten()
         lat = data_dict['lat'][::step, ::step].flatten()
         lon = np.where(lon > 180, lon - 360, lon)
-        
-        def extract(var_name, vmin, vmax):
+        here = (np.column_stack((np.ma.getdata(lon), np.ma.getdata(lat)))
+                if beyond is not None else None)
+
+        def fringe_mask(pts_list, field):
+            """True where this source sits beyond everything collected so far
+            for `field`. No prior points at all -> the whole source is fringe."""
+            if beyond is None:
+                return None
+            if not pts_list:
+                logging.info(f"  GFS fringe [{field}]: no other source carries "
+                             f"this field — GFS supplies all {here.shape[0]} points.")
+                return np.ones(here.shape[0], dtype=bool)
+            d, _ = cKDTree(np.ma.getdata(np.vstack(pts_list))).query(here, workers=-1)
+            keep = d > beyond
+            logging.info(f"  GFS fringe [{field}]: {int(keep.sum())} of "
+                         f"{keep.size} points lie beyond the CONUS models "
+                         f"(>{beyond}°).")
+            return keep
+
+        def extract(var_name, vmin, vmax, keep=None):
             if data_dict.get(var_name) is None: return None, None
             arr = np.ma.filled(data_dict[var_name][::step, ::step].flatten(), np.nan)
             valid = (~np.isnan(arr)) & (arr > vmin) & (arr < vmax)
+            if keep is not None: valid &= keep
             if not np.any(valid): return None, None
             return np.column_stack((lon[valid], lat[valid])), arr[valid]
 
-        p_t, v_t = extract('temp', -100, 150)
+        p_t, v_t = extract('temp', -100, 150, fringe_mask(pts_t, 'temp'))
         if p_t is not None:
             pts_t.append(p_t)
             vals_t.append(v_t)
-            
-        p_dp, v_dp = extract('dewpoint', -100, 150)
+
+        p_dp, v_dp = extract('dewpoint', -100, 150, fringe_mask(pts_dp, 'dewpoint'))
         if p_dp is not None:
             pts_dp.append(p_dp)
             vals_dp.append(v_dp)
-            
-        p_p, v_p = extract('pressure', 800, 1150)
+
+        p_p, v_p = extract('pressure', 800, 1150, fringe_mask(pts_p, 'mslp'))
         if p_p is not None:
             pts_p.append(p_p)
             vals_p.append(v_p)
-            
+
         if data_dict.get('u') is not None and data_dict.get('v') is not None:
+            keep_w = fringe_mask(pts_wind, 'wind')
             u_arr = np.ma.filled(data_dict['u'][::step, ::step].flatten(), np.nan)
             v_arr = np.ma.filled(data_dict['v'][::step, ::step].flatten(), np.nan)
             valid_w = (~np.isnan(u_arr)) & (np.abs(u_arr) < 200) & (~np.isnan(v_arr)) & (np.abs(v_arr) < 200)
+            if keep_w is not None: valid_w &= keep_w
             if np.any(valid_w):
                 pts_wind.append(np.column_stack((lon[valid_w], lat[valid_w])))
                 vals_u.append(u_arr[valid_w])
@@ -7163,6 +7343,17 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent):
     add_to_blend(rap_data, 1)
     add_to_blend(hrrr_data, 3)
     add_to_blend(rtma_data, 3)
+
+    # --- GFS fringe: the ring the CONUS models don't reach ---------------
+    # Added LAST, and measured per field against the cloud that already
+    # exists, so the global model can only ever fill holes. With no CONUS
+    # model at all (every tier failed) GFS carries the chart outright rather
+    # than the render aborting on an empty blend.
+    if gfs_data:
+        if not pts_t:
+            logging.warning("Surface blend: no CONUS model available; the "
+                            "chart is GFS 0.25° throughout.")
+        add_to_blend(gfs_data, 1, beyond=GFS_FRINGE_MIN_DEG)
 
     def make_cloud(pts_list, *reuse):
         """Per-point-set geometry, built ONCE and shared by every field on the
@@ -8240,11 +8431,13 @@ def generate_mslp_temp_map():
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = fetch_hrrr_sfc(EXTENT)
     rtma_data = fetch_rtma_sfc(EXTENT)
-    
-    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(rap_data, hrrr_data, rtma_data, EXTENT)
+    gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
+
+    grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
+        rap_data, hrrr_data, rtma_data, EXTENT, gfs_data=gfs_data)
     # The native source grids (RTMA 2.5 km especially) are dead once blended;
     # drop them BEFORE the figure work so they don't sit under the render peak.
-    del rap_data, hrrr_data, rtma_data
+    del rap_data, hrrr_data, rtma_data, gfs_data
 
     # --- SURFACE OBS: fold the measured marine (NDBC buoy / C-MAN) AND land
     #     (METAR) surface into the blended grids BEFORE anything is contoured,
@@ -8534,10 +8727,11 @@ def generate_surface_rh_map():
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = fetch_hrrr_sfc(EXTENT)
     rtma_data = fetch_rtma_sfc(EXTENT)
+    gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
     grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
-        rap_data, hrrr_data, rtma_data, EXTENT)
-    del rap_data, hrrr_data, rtma_data   # dead post-blend; free before render
+        rap_data, hrrr_data, rtma_data, EXTENT, gfs_data=gfs_data)
+    del rap_data, hrrr_data, rtma_data, gfs_data   # dead post-blend; free before render
     if g_temp is None or g_dp is None:
         logging.error("Surface RH map aborted: blend produced no "
                       "temperature/dewpoint field.")
@@ -8575,10 +8769,11 @@ def generate_surface_dewpoint_map():
     rap_data = fetch_rap_full(EXTENT)
     hrrr_data = fetch_hrrr_sfc(EXTENT)
     rtma_data = fetch_rtma_sfc(EXTENT)
+    gfs_data = fetch_gfs_sfc(EXTENT)      # fringe only, past the CONUS domains
 
     grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = blend_surface_models(
-        rap_data, hrrr_data, rtma_data, EXTENT)
-    del rap_data, hrrr_data, rtma_data   # dead post-blend; free before render
+        rap_data, hrrr_data, rtma_data, EXTENT, gfs_data=gfs_data)
+    del rap_data, hrrr_data, rtma_data, gfs_data   # dead post-blend; free before render
     if g_dp is None:
         logging.error("Surface dewpoint map aborted: blend produced no "
                       "dewpoint field.")
