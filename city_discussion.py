@@ -285,6 +285,21 @@ def fetch_convective(lat, lon, days=3, timeout=25):
             "by_day": [dict(date=k, **v) for k, v in sorted(by_day.items())]}
 
 
+# The discussion's profile is HRRR, anchored on FORECAST HOUR 0 — the analysis
+# of the latest run — with the forward hours coming from that same run.
+#
+# WHY IT IS PINNED. fb_sounding's default walk is hrrr -> namm -> rap -> nam,
+# and forecast hours count from the RUN'S INIT, not from now. HRRR runs hourly,
+# so its f00 is at most an hour or two old; NAM and NAM-nest run 4x/day, so on
+# a site with no HRRR the walk would quietly land on the 00Z NAM and hand this
+# morning's discussion an f01 valid 01Z — last night's sounding, presented as
+# current. Pinning removes that failure mode instead of hoping the first model
+# answers, and the fallback below can never reintroduce it.
+SOUNDING_MODEL = "hrrr"
+SOUNDING_FALLBACK = "namm"                  # NAM 3 km nest
+SOUNDING_HOURS = (0, 3, 6, 9, 12, 15)
+
+
 def fetch_sounding_params(lat, lon):
     """Real severe-weather parameters from the nearest forecast sounding.
 
@@ -298,10 +313,23 @@ def fetch_sounding_params(lat, lon):
     except Exception:
         return None
     try:
-        # Through tomorrow morning: convection is a day-1/day-2 question, and
-        # every extra hour is another fetch.
-        return fb_sounding.point_parameters(lat, lon,
-                                            hours=(1, 4, 7, 10, 13, 16))
+        # HRRR, straight off the cycle: it runs hourly, so f00 IS the analysis.
+        snd = fb_sounding.point_parameters(lat, lon, hours=SOUNDING_HOURS,
+                                           model=SOUNDING_MODEL)
+        if snd:
+            return snd
+        # No HRRR at any site in range, or the mirror is down. The NAM 3 km nest
+        # covers the gap, but it runs 4x/day, so its hours are ANCHORED TO NOW:
+        # by late morning the 00Z run is at f11, and that — not f00 — is the
+        # profile valid at this moment.
+        for mdl in (SOUNDING_FALLBACK, None):         # nest first, then the walk
+            log.info("sounding: no HRRR — trying %s anchored to now",
+                     mdl or "the model walk")
+            snd = fb_sounding.point_parameters(lat, lon, hours=SOUNDING_HOURS,
+                                               model=mdl, anchor="now")
+            if snd:
+                return snd
+        return None
     except Exception as e:                            # noqa: BLE001
         log.info("sounding params unavailable (%s: %s)", type(e).__name__, e)
         return None
@@ -967,19 +995,24 @@ def _timing(text):
     return phrase[:52].rstrip(" -–—")
 
 
-def llm_discussion(payload, model_id=None):
+def llm_discussion(payload, model_id=None, backend=None):
     """The written discussion + X pack, or None on any failure.
 
     Runs on whichever engine fb_llm resolves — the bundled local model on a
-    keyless install, Claude when a key is configured. Budget generously: the cap
-    covers thinking AND output together, and an under-budgeted request does not
-    error, it returns empty strings for the later fields.
+    keyless install, Claude when a key is configured. `backend` ("local" or
+    "claude") forces one instead: fb_llm treats an explicit choice as an
+    instruction and will NOT silently fall through to the other, which is the
+    point when you are comparing the two on the same forecast. Budget
+    generously: the cap covers thinking AND output together, and an
+    under-budgeted request does not error, it returns empty strings for the
+    later fields.
     """
     res = fb_llm.complete(
         system=_SYS,
         user=("Write the discussion and X pack for this forecast:\n\n"
               + json.dumps(payload, indent=1, default=str)),
-        schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id)
+        schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id,
+        backend=backend)
     if res is None:
         return None
     out = normalize(res["data"])
@@ -1649,7 +1682,7 @@ def render_card(payload, disc, output, style="full"):
 # ENTRY POINTS
 # ===========================================================================
 def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
-        discussion=None):
+        discussion=None, backend=None):
     """Write every requested artifact for an already-built payload.
 
     This is what `7dayrome.py --discussion` calls, so the discussion is written
@@ -1664,7 +1697,7 @@ def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
             print(fb_llm.unavailable_reason("text") if fb_llm else
                   "AI features are unavailable in this install.", file=sys.stderr)
             return None
-        disc = llm_discussion(payload, model_id)
+        disc = llm_discussion(payload, model_id, backend=backend)
         if not disc:
             print("The discussion request failed — see the log above.",
                   file=sys.stderr)
@@ -1752,6 +1785,12 @@ def main(argv=None):
     ap.add_argument("--card", default="both", choices=("full", "short", "both"),
                     help="which discussion card(s) to render")
     ap.add_argument("--model", default=None, help="override the Claude model id")
+    ap.add_argument("--engine", default=None,
+                    choices=("auto", "local", "claude"),
+                    help="which engine writes it: auto (local first, then "
+                         "Claude), or force one. Forcing does NOT fall through "
+                         "to the other — that is the point when comparing them "
+                         "on the same forecast.")
     ap.add_argument("--outdir", default=None, help="output directory")
     ap.add_argument("--json", action="store_true",
                     help="dump the gathered forecast payload and exit "
@@ -1781,6 +1820,7 @@ def main(argv=None):
         return 0
     print("PROGRESS: 45 Writing the discussion", flush=True)
     result = run(payload, out_dir=args.outdir, model_id=args.model,
+                 backend=(None if args.engine in (None, "auto") else args.engine),
                  card=args.card)
     print("PROGRESS: 100 Done", flush=True)
     return 0 if result else 4

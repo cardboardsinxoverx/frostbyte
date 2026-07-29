@@ -44,6 +44,7 @@ import asyncio
 import logging
 import argparse
 import warnings
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -454,21 +455,50 @@ def _effective_layer(df):
 # ===========================================================================
 # POINT ENTRY
 # ===========================================================================
+def hours_since_init(site_code, model):
+    """Forecast hour whose valid time is NOW, for this site's latest run.
+
+    A run's f00 IS its initialization, so the offset is just now minus that.
+    This exists because forecast hours count from the CYCLE, not from the
+    clock: an hourly model is at f01 an hour after it runs, but a model that
+    runs 4x/day is at f11 by late morning — and asking that one for f01 hands
+    back last night's air. Returns None when f00 will not fetch."""
+    p = profiles(site_code, model, (0,))
+    if 0 not in p:
+        return None
+    init = p[0][1]
+    if init.tzinfo is None:
+        init = init.replace(tzinfo=timezone.utc)
+    return max(0, int(round((datetime.now(timezone.utc) - init).total_seconds()
+                            / 3600.0)))
+
+
 def point_parameters(lat, lon, hours=(0, 3, 6, 9, 12), model=None,
-                     max_km=250.0):
+                     max_km=250.0, anchor=None):
     """Severe parameters near a point, for a handful of forecast hours.
 
     Walks MODEL_ORDER (or just `model`) and then the nearest sites carrying it,
     taking the first combination that actually answers. A single site can be
     missing from a cycle; failing over rather than giving up is why this returns
     something on most runs.
+
+    `hours` count from the run's initialization. Pass anchor="now" to shift them
+    so the FIRST one lands on the current hour instead — what a 4x/day model
+    needs if it is not to answer a "right now" question with its 00Z profile.
+    Costs one extra f00 fetch per site tried, to learn the cycle.
     """
     models = (model,) if model else MODEL_ORDER
     for mdl in models:
         for code, dist, name, icao in nearest_sites(lat, lon, mdl,
                                                     max_km=max_km):
+            fhrs = hours
+            if anchor == "now":
+                off = hours_since_init(code, mdl)
+                if off is None:
+                    continue              # cannot date the cycle -> cannot trust it
+                fhrs = tuple(off + h for h in hours)
             rows = []
-            for fhr, (df, valid) in sorted(profiles(code, mdl, hours).items()):
+            for fhr, (df, valid) in sorted(profiles(code, mdl, fhrs).items()):
                 try:
                     prm = parameters(df)
                 except Exception as e:                # noqa: BLE001
