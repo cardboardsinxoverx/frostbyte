@@ -235,14 +235,14 @@ FONT_SIZE_LEGEND = 10
 # Header Colors
 HEADER_MAIN_BG = 'white'
 HEADER_SUB_BG = 'black'
-HEADER_ACCENT = '#00AEEF' # Cyan/Blue
+HEADER_ACCENT = '#00BFFF' # Cyan/Blue (FrostByte GLASS_ACCENT)
 
 # The "City Badge" style (Black box, White text, Square corners)
 CITY_BADGE_STYLE = dict(boxstyle="square,pad=0.3", facecolor='black', 
                         edgecolor='none', alpha=1.0) 
 # The "Data Box" style (White box, Cyan border, Square corners)
 DATA_BOX_STYLE = dict(boxstyle="square,pad=0.4", facecolor='white', 
-                      edgecolor='#00AEEF', linewidth=2, alpha=0.9)
+                      edgecolor='#00BFFF', linewidth=2, alpha=0.9)
 
 # --- AVIATION FLIGHT RULES COLORS ---
 FLIGHT_CATEGORY_COLORS = {
@@ -813,7 +813,7 @@ def create_aggressive_gloss(base_color, n_points=256):
         c_bot        = (0.85, 0.85, 0.85) # Reflective Grey
 
     # 1b. FrostByte cyan (the DEFAULT title bar) — glossy "icy glass" look.
-    elif base_color == HEADER_ACCENT or base_color == '#00AEEF':
+    elif base_color == '#00AEEF':      # legacy state-maps cyan only
         c_top        = (0.82, 0.97, 1.00)  # icy white-cyan highlight
         c_mid_upper  = (0.00, 0.68, 0.94)  # HEADER_ACCENT cyan
         c_mid_lower  = (0.00, 0.39, 0.62)  # deep cyan (horizon)

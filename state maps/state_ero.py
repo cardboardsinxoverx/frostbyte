@@ -111,7 +111,7 @@ def generate_state_ero(state, day=1):
     save_fig = getattr(base, "save_frostbyte_figure")
     outline_legend = getattr(base, "outline_legend", None)
     urban_legend = getattr(base, "add_urban_area_legend", None)
-    accent = getattr(base, "HEADER_ACCENT", "#00AEEF")
+    accent = getattr(base, "HEADER_ACCENT", "#00BFFF")
 
     now = datetime.now().strftime("%Y-%m-%d %I:%M %p")
     print("\n" + "=" * 48)
