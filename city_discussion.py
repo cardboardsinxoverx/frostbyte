@@ -390,6 +390,59 @@ def _peak(rows, key, want_max=True):
     return (max if want_max else min)(vals, key=lambda t: t[0])
 
 
+# Which CAPE an hour should be READ WITH.
+#
+# MUCAPE is the maximum over parcel origins in the lowest 300 hPa, so it is
+# always >= SBCAPE and >= MLCAPE, and in a well-mixed afternoon boundary layer
+# all three are the same number — the most-unstable parcel IS the surface
+# parcel. They only separate when the surface is stable and the unstable air
+# sits above an inversion, which is elevated convection, and that is exactly
+# the case worth naming out loud. (MUCAPE is not computed from a convective
+# temperature — that is a different quantity, the surface temperature needed to
+# erode the cap. MU is a search over parcel origins, nothing more.)
+#
+# So the flavour is chosen from the PROFILE rather than from the clock. That
+# reproduces the forecaster's rule of thumb — surface-based by day, mixed-layer
+# or elevated overnight — without having to know the hour, and it stays right
+# on the days that break the rule: a cold-front passage at 3 PM that kills the
+# surface parcel, or a well-mixed midnight behind a dryline.
+PARCEL_MATCH = 0.90        # within 10% of MUCAPE means that parcel IS the MU one
+
+
+def _parcel(row):
+    """(label, cape, cin, elevated) — the parcel this hour should be read with.
+
+    Returns (None, None, None, False) when the hour has no CAPE at all."""
+    mu = _num(row.get("mucape_jkg"))
+    sb = _num(row.get("sbcape_jkg"))
+    ml = _num(row.get("mlcape_jkg"))
+    if mu is None:
+        for cape_k, cin_k, lbl in (("mlcape_jkg", "mlcin_jkg", "MLCAPE"),
+                                   ("sbcape_jkg", "sbcin_jkg", "SBCAPE")):
+            v = _num(row.get(cape_k))
+            if v is not None:
+                return lbl, v, _num(row.get(cin_k)), False
+        return None, None, None, False
+    if mu > 0:
+        if sb is not None and sb >= PARCEL_MATCH * mu:
+            return "SBCAPE", sb, _num(row.get("sbcin_jkg")), False
+        if ml is not None and ml >= PARCEL_MATCH * mu:
+            return "MLCAPE", ml, _num(row.get("mlcin_jkg")), False
+    # Neither near-surface parcel accounts for it: the unstable air is above
+    # the boundary layer.
+    #
+    # The CIN reported here is deliberately MLCIN, NOT MUCIN. The most-unstable
+    # parcel is selected to maximise CAPE, so its own inhibition is near zero by
+    # construction — measured on this profile, MUCIN −32 J/kg against MLCIN −53.
+    # Quoting MUCIN as "the cap" would understate it and, worse, hide the very
+    # thing that makes the hour elevated: it is the inhibition on the parcels
+    # BELOW that keeps the surface out of it.
+    return ("MUCAPE", mu,
+            _num(row.get("mlcin_jkg")) if row.get("mlcin_jkg") is not None
+            else _num(row.get("mucin_jkg")),
+            bool(mu > 0 and (sb is None or sb < 0.5 * mu)))
+
+
 def _classify(row):
     """Regime index for ONE hour, from that hour's own co-located values.
 
@@ -452,7 +505,9 @@ def summarize_sounding(snd):
         -(_num(t[1].get("mucape_jkg")) or 0)))
     regime, meaning = _REGIMES[best_idx]
 
-    cape = _num(best.get("mucape_jkg")) or _num(best.get("mlcape_jkg"))
+    parcel_lbl, parcel_cape, parcel_cin, parcel_elev = _parcel(best)
+    cape = parcel_cape if parcel_cape is not None else (
+        _num(best.get("mucape_jkg")) or _num(best.get("mlcape_jkg")))
     shear = (_num(best.get("effective_bulk_shear_kt")) or
              _num(best.get("bulk_shear_0_6km_kt")))
     shear_label = ("effective bulk shear"
@@ -469,8 +524,8 @@ def summarize_sounding(snd):
                    "organize them".format(shear_label[0].upper() + shear_label[1:],
                                           shear, cape, best.get("valid_utc", "")))
     elif best_idx == 3 and cape is not None:
-        limiter = ("instability is the limiting ingredient — MUCAPE peaks near "
-                   "{:.0f} J/kg".format(cape))
+        limiter = ("instability is the limiting ingredient — {} peaks near "
+                   "{:.0f} J/kg".format(parcel_lbl or "MUCAPE", cape))
     elif best_idx == 0 and cin is not None and cin <= -75:
         limiter = ("the cap is the question — {:.0f} J/kg of MLCIN at {} must "
                    "break for the environment to be realized".format(
@@ -486,7 +541,17 @@ def summarize_sounding(snd):
                                     rows[-1].get("valid_utc", "?")),
         "most_organized_hour": {
             "valid_utc": best.get("valid_utc"),
+            # The parcel this hour is READ WITH, chosen from the profile (see
+            # _parcel). All three CAPEs stay below it, so nothing is hidden —
+            # but the headline pair is parcel-consistent, where the card used
+            # to put MUCAPE next to MLCIN and mix two of them.
+            "headline_parcel": parcel_lbl,
+            "headline_cape_jkg": parcel_cape,
+            "headline_cin_jkg": parcel_cin,
+            "elevated": parcel_elev or None,
             "mucape_jkg": _num(best.get("mucape_jkg")),
+            "sbcape_jkg": _num(best.get("sbcape_jkg")),
+            "mlcape_jkg": _num(best.get("mlcape_jkg")),
             "mlcin_jkg": cin,
             "effective_bulk_shear_kt": _num(best.get("effective_bulk_shear_kt")),
             "bulk_shear_0_6km_kt": _num(best.get("bulk_shear_0_6km_kt")),
@@ -549,11 +614,25 @@ def format_ingredients(assessment):
     mo = assessment.get("most_organized_hour") or {}
     hour = mo.get("valid_utc")
     bits = []
-    if mo.get("mucape_jkg") is not None:
-        bits.append("MUCAPE {:.0f} J/kg{}".format(
-            mo["mucape_jkg"], f" at {hour}" if hour else ""))
-    if mo.get("mlcin_jkg") is not None:
-        bits.append("MLCIN {:.0f} J/kg".format(mo["mlcin_jkg"]))
+    # Lead with the parcel this hour should be read with, not with MUCAPE
+    # regardless — and pair it with ITS OWN CIN.
+    cape_lbl = mo.get("headline_parcel") or "MUCAPE"
+    cape_val = mo.get("headline_cape_jkg")
+    if cape_val is None:
+        cape_val = mo.get("mucape_jkg")
+    if cape_val is not None:
+        bits.append("{} {:.0f} J/kg{}{}".format(
+            cape_lbl, cape_val, " (elevated)" if mo.get("elevated") else "",
+            f" at {hour}" if hour else ""))
+    cin_val = mo.get("headline_cin_jkg")
+    if cin_val is None:
+        cin_val = mo.get("mlcin_jkg")
+        cin_lbl = "MLCIN"
+    else:
+        cin_lbl = ("MLCIN" if cape_lbl == "MUCAPE"
+                   else cape_lbl.replace("CAPE", "CIN"))
+    if cin_val is not None:
+        bits.append("{} {:.0f} J/kg".format(cin_lbl, cin_val))
     if mo.get("effective_bulk_shear_kt") is not None:
         bits.append("effective bulk shear {:.0f} kt".format(
             mo["effective_bulk_shear_kt"]))
@@ -807,6 +886,16 @@ _SYS = (
     "inflow layer, effective SRH and effective bulk shear, Bunkers right- and "
     "left-mover motions, critical angle, and supercell composite both ways. Use "
     "these over every other instability or shear figure in the payload.\n"
+    "    WHICH CAPE. `most_organized_hour.headline_parcel` names the parcel "
+    "that hour should be read with, and `headline_cape_jkg`/`headline_cin_jkg` "
+    "are that parcel's own pair — SBCAPE in a mixed daytime boundary layer, "
+    "MLCAPE or an elevated MUCAPE once the surface stabilizes. It is chosen "
+    "from the profile, not the clock. Use THAT name when you refer to "
+    "instability; do not call it MUCAPE by habit, and never quote a CAPE from "
+    "one parcel next to a CIN from another. `elevated: true` means the "
+    "unstable air sits above a stable surface layer — say so, because it "
+    "changes what reaches the ground: elevated storms can hail and produce "
+    "vivid lightning while the surface wind threat stays low.\n"
     "    PREFER THE EFFECTIVE-LAYER VALUES. `supercell_composite_effective`, "
     "`effective_srh_m2s2` and `effective_bulk_shear_kt` are computed over the "
     "layer that can actually feed an updraft and against a storm-depth-scaled "
@@ -1213,8 +1302,20 @@ def ingredient_tiles(assessment):
         if v is not None:
             tiles.append((label, fmt.format(v).replace("-", "−"), unit))
 
-    add("mucape_jkg", "MUCAPE", "J/kg", "{:,.0f}")
-    add("mlcin_jkg", "MLCIN", "J/kg")
+    # Tile 1/2: the parcel-appropriate CAPE and ITS OWN CIN. SBCAPE in a mixed
+    # afternoon boundary layer, MLCAPE or an elevated MUCAPE once the surface
+    # stabilizes — the label changes with the air, so the reader is never left
+    # to guess which parcel a bare number came from.
+    _lbl = mo.get("headline_parcel") or "MUCAPE"
+    if mo.get("headline_cape_jkg") is not None:
+        tiles.append(("{}{}".format(_lbl, " (elev.)" if mo.get("elevated") else ""),
+                      "{:,.0f}".format(mo["headline_cape_jkg"]), "J/kg"))
+        # MU headlines carry MLCIN as their cap — see _parcel.
+        add("headline_cin_jkg",
+            "MLCIN" if _lbl == "MUCAPE" else _lbl.replace("CAPE", "CIN"), "J/kg")
+    else:
+        add("mucape_jkg", "MUCAPE", "J/kg", "{:,.0f}")
+        add("mlcin_jkg", "MLCIN", "J/kg")
     if mo.get("effective_bulk_shear_kt") is not None:
         add("effective_bulk_shear_kt", "Eff. bulk shear", "kt")
     else:
@@ -1223,7 +1324,9 @@ def ingredient_tiles(assessment):
     add("supercell_composite_effective", "Supercell comp.", None, "{:.1f}")
     add("significant_tornado_fixed_layer", "Sig. tornado", None, "{:.1f}")
     add("lcl_height_agl_m", "LCL height", "m AGL")
-    add("peak_instability_jkg", "Peak CAPE", "J/kg", "{:,.0f}", src=assessment)
+    # Labelled MU explicitly: this one scans MUCAPE across the whole window, so
+    # it is not necessarily the same parcel as the headline tile above.
+    add("peak_instability_jkg", "Peak MUCAPE", "J/kg", "{:,.0f}", src=assessment)
     return tiles[:8]
 
 
