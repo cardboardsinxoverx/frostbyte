@@ -75,6 +75,7 @@ from siphon.catalog import TDSCatalog
 
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
+import fb_prs_profile                 # CAM full-depth profiles (wrfprs/nest)
 from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
@@ -114,10 +115,14 @@ MODELS = {
         # the live NCSS descriptor 2026-07-28): 925 products get their height
         # field log-p interpolated from the 1000/850 bracket in _thredds_load.
         hgt_plevels=(100000, 85000, 70000, 50000),
-        # No isobaric RH and nothing above 500 hPa -> the parcel/profile
-        # products (CAPE-computed, effective shear, composites, MU LI, tropo)
-        # are physically impossible off this feed; _profile_ok gates them.
-        profile=False,
+        # The plotted isobaric charts above are all this feed can serve. The
+        # parcel/profile products (CAPE integrals, effective shear, the
+        # composites, MU LI, ducting) need RH through the whole troposphere,
+        # so they DON'T come from THREDDS at all: fb_prs_profile pulls a 26-level
+        # 1000-100 hPa stack straight out of NCEP's own wrfprs files by byte
+        # range. That path is what makes profile=True honest here.
+        profile=True,
+        prs_profile=True,
         # The THREDDS NOAAPort subset stops at F18 on EVERY cycle (verified:
         # even fully-posted synoptic runs end at run+18h). F19-F48 exist only
         # in the NOMADS wrfsfc files, and only for 00/06/12/18z cycles.
@@ -131,10 +136,10 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{ymd}/conus/',
         step_note='every hour out to hour 18 — that is as far as most HRRR '
                   'products go, on any run. Rain/snow totals, simulated '
-                  'satellite and smoke reach hour 48, but only on the 00Z, '
-                  '06Z, 12Z and 18Z runs. Upper-air charts are limited to '
-                  '1000, 925, 850, 700 and 500 mb (there is no 300 mb '
-                  'in this data)'),
+                  'satellite, smoke and the severe-weather parameters reach '
+                  'hour 48, but only on the 00Z, 06Z, 12Z and 18Z runs. '
+                  'Plotted upper-air charts are limited to 1000, 925, 850, '
+                  '700 and 500 mb (there is no 300 mb chart in this data)'),
     # Served through the NOMADS grib filter, not OPeNDAP -- the OPeNDAP
     # endpoint was retired (SCN 25-81).
     'nam3k': dict(
@@ -143,6 +148,12 @@ MODELS = {
         file_tpl='nam.t{hh:02d}z.conusnest.hiresf{fhr:02d}.tm00.grib2',
         dir_tpl='/nam.{ymd}',
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/nam/prod/nam.{ymd}/',
+        # The grib filter is fine for one level at a time (the plotted upper-
+        # air charts) but takes minutes to grind the whole isobaric ladder out
+        # of a 1 GB file. The parcel/profile products therefore byte-range the
+        # nest's own pressure-level file instead — 42 levels to 10 hPa, RH
+        # included — via fb_prs_profile.
+        prs_profile=True,
         step_note='every hour out to hour 60'),
     'ecmwf': dict(
         kind='ecmwf', label='ECMWF IFS 0.25\u00b0 (open data)', max_fhr=360, cycles=(0, 12),
@@ -160,6 +171,14 @@ VALID_DT = None    # RUN_DT + FHR
 RUN_PIN = None     # --run YYYYMMDDHH: pin a specific cycle instead of latest
 _PIN_CAT = None    # resolved per-run THREDDS catalog URL when RUN_PIN is set
 
+
+def _banner_run_stamp():
+    """Announce this chart's model INIT cycle for the broadcast banner's chip.
+    A forecast's sub-bar shows the VALID time, so the run is the official clock
+    that isn't on the chart yet — 'GFS INIT 12Z'."""
+    if RUN_DT is not None:
+        wm.set_banner_stamp(f"{MODEL.upper()} INIT {RUN_DT:%H}Z")
+
 _DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
 
 
@@ -174,8 +193,13 @@ def _active_catalog():
     'HRRR_CONUS_2p5km_20260715_2200.grib2' whose catalog holds exactly that
     run's dataset — so pinning is just swapping the catalog URL, and it flows
     through the engine's CAPE/shear/composite fetchers untouched (they all do
-    TDSCatalog(url).datasets[0])."""
-    return _PIN_CAT or _md()['cat']
+    TDSCatalog(url).datasets[0]).
+
+    None for models with no THREDDS collection at all (the NAM 3 km nest):
+    their profile products read the model's own pressure-level files, so the
+    catalog argument is carried through the engine signatures and never
+    opened."""
+    return _PIN_CAT or _md().get('cat')
 
 
 def _thredds_run_refs():
@@ -719,14 +743,21 @@ def _nomads_resolve_run():
                        "(grib filter).")
 
 
-def _nomads_grib(extra_params, fhr):
-    """Server-side-subset GRIB2 from the NOMADS filter CGI -> temp file path."""
+def _nomads_grib_blob(extra_params, fhr, box=None):
+    """Server-side-subset GRIB2 from the NOMADS filter CGI -> raw bytes.
+
+    The CGI crops geographically as well as subsetting variables/levels, which
+    is why the profile path prefers it over byte ranges for the NAM nest: a
+    regional sector's whole isobaric ladder comes down as 77 MB instead of
+    190. `box` overrides the standard CONUS window for callers that know the
+    map area up front — worth doing when the request is 26 levels deep."""
     md = _md()
+    box = box or BOX
     params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
               'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
               'subregion': '',
-              'leftlon': BOX['west'], 'rightlon': BOX['east'],
-              'toplat': BOX['north'], 'bottomlat': BOX['south']}
+              'leftlon': box['west'], 'rightlon': box['east'],
+              'toplat': box['north'], 'bottomlat': box['south']}
     params.update(extra_params)
 
     def go():
@@ -737,9 +768,13 @@ def _nomads_grib(extra_params, fhr):
             raise RuntimeError(f"NOMADS filter returned non-GRIB reply: {snippet}")
         return r.content
 
-    blob = _retry(go, 'NOMADS grib filter')
+    return _retry(go, 'NOMADS grib filter')
+
+
+def _nomads_grib(extra_params, fhr):
+    """Same request, spilled to a temp file for the pygrib/eccodes readers."""
     tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
-    tf.write(blob)
+    tf.write(_nomads_grib_blob(extra_params, fhr))
     tf.close()
     return tf.name
 
@@ -1296,6 +1331,9 @@ def run_mslp():
     wm.outline_legend(leg)
     attach_legend(ax, leg)
 
+    # Banner chip: the model INIT cycle. The sub-bar carries the VALID time, so
+    # the run behind the forecast is the official clock that isn't shown yet.
+    _banner_run_stamp()
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
              f"({md['label']})",
@@ -2552,6 +2590,7 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
                 bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
                           boxstyle='round,pad=0.35', alpha=0.85))
     valid = VALID_DT or datetime.now(timezone.utc)
+    _banner_run_stamp()
     wm.draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
                              x0=0.08, width=0.86, tray=tray,
                              badge_text="FROSTBYTE", ax=ax)
@@ -2662,7 +2701,8 @@ _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
 
 
 # Products computed off the full isobaric T/RH profile stack — gated by
-# _profile_ok (gfs/nam only; physically impossible on HRRR's NOAAPort feed).
+# _profile_ok (gfs/nam off THREDDS, hrrr off NCEP's wrfprs pressure files;
+# nam3k/ecmwf have no isobaric humidity path in this suite).
 _PROFILE_CMDS = {'ncape', 'dcape', 'cape3', 'tropo', 'eshear', 'shear6',
                  'shear8', 'muli', 'scp', 'scplm', 'sigtor', 'sigtorf',
                  'mueshear', 'mleshear', 'sbshear'}
@@ -2674,9 +2714,15 @@ def _unsupported_products():
     products on hrrr, CAM imagery on gfs, smoke off hrrr, ...)."""
     md = _md()
     skip = set()
-    if md['kind'] != 'thredds' or not md.get('profile', True):
+    # A model can reach the profile products two ways: a THREDDS feed that
+    # carries the troposphere (gfs/nam), or its own pressure-level files
+    # (hrrr/nam3k, via fb_prs_profile). Neither -> skip them.
+    if not (md.get('prs_profile')
+            or (md['kind'] == 'thredds' and md.get('profile', True))):
         skip |= _PROFILE_CMDS
-    if md['kind'] != 'thredds':
+    if md['kind'] != 'thredds' and not md.get('prs_profile'):
+        # No NCSS layer CAPE and no profile stack -> nothing to build the
+        # CAPE family or the shallow shear layers out of.
         skip |= {'sbcape', 'mlcape', 'mucape', 'shear1', 'shear3'}
     if MODEL not in ('hrrr', 'nam3k'):
         skip |= {'refc', 'simsat'}
@@ -3360,23 +3406,29 @@ def _level_ok(*levels):
 
 def _profile_ok(what):
     """Gate for products computed off the full isobaric T/RH profile stack
-    (parcel CAPE, effective shear, composites, MU LI, tropo ducting). Needs a
-    THREDDS model whose feed carries the troposphere: gfs/nam. HRRR's
-    NOAAPort feed has no isobaric RH and nothing above 500 hPa, so these are
-    physically impossible there — not just un-plumbed."""
+    (parcel CAPE, effective shear, composites, MU LI, tropo ducting).
+
+    GFS and NAM read that stack from their THREDDS feeds. The 3 km models
+    read it from their own pressure-level files instead (registry
+    `prs_profile`, fb_prs_profile): the HRRR's THREDDS feed is the NOAAPort
+    subset — five levels, no isobaric RH — and the NAM nest has no THREDDS
+    collection at all, but both models carry 40-plus levels past 100 hPa in
+    NCEP's own GRIB. What's left out is ECMWF open data, which has no
+    isobaric humidity path in this suite."""
     md = _md()
+    if md.get('prs_profile'):
+        return True
     if md['kind'] != 'thredds':
         logging.error(f"{what} is built from a full top-to-bottom "
                       f"temperature and humidity profile, which isn't "
                       f"available for the {md['label']} here. Switch the "
-                      f"model to GFS or NAM.")
+                      f"model to GFS, NAM, HRRR or NAM 3 km.")
         return False
     if not md.get('profile', True):
         logging.error(f"{what} needs temperature and humidity through the "
-                      f"whole depth of the atmosphere. The {md['label']} "
-                      f"data stops at 500 mb (about 18,000 ft) and has no "
-                      f"humidity on those levels, so this can't be worked "
-                      f"out from it. Switch the model to GFS or NAM.")
+                      f"whole depth of the atmosphere, which this "
+                      f"{md['label']} feed doesn't carry. Switch the model "
+                      f"to GFS, NAM, HRRR or NAM 3 km.")
         return False
     return True
 
@@ -3701,21 +3753,23 @@ def run_pwat():
 
 
 def _fcst_cape(kind, prod_title):
-    """CAPE-family forecast via wm.generate_cape_map on the active model's
-    THREDDS feed. SB/MU/ML ride the model's own layer fields (GFS ML =
-    90-0 mb; NAM/HRRR fall back to the computed 100-hPa parcel where the
-    layer is absent); NCAPE/DCAPE/CAPE3 need the isobaric profile stack —
-    GFS/NAM carry it, HRRR's NOAAPort feed does NOT (no isobaric RH, tops at
-    500 hPa), so those are gated by _profile_ok. nam3k/ecmwf lack a THREDDS
-    feed entirely."""
+    """CAPE-family forecast via wm.generate_cape_map.
+
+    SB/MU/ML ride the model's own layer fields wherever NCSS carries them
+    (GFS ML = 90-0 mb; NAM/HRRR fall back to the computed 100-hPa parcel
+    where the layer is absent). The NAM 3 km nest has no NCSS collection, so
+    all three come off the pressure-level profile stack there — a
+    reconstruction, and the chart's source line says so. NCAPE/DCAPE/CAPE3
+    always need that stack: GFS and NAM read it off THREDDS, the 3 km models
+    off NCEP's own pressure-level files. ECMWF open data has neither."""
     md = _md()
     if kind in ('ncape', 'dcape', 'cape3'):
         if not _profile_ok(kind):
             return
-    elif md['kind'] != 'thredds':
+    elif not (md['kind'] == 'thredds' or md.get('prs_profile')):
         logging.error(f"CAPE charts aren't available for the {md['label']} "
-                      f"in this suite — switch the model to GFS, NAM or "
-                      f"HRRR.")
+                      f"in this suite — switch the model to GFS, NAM, HRRR "
+                      f"or NAM 3 km.")
         return
     wm.generate_cape_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
                          title=_title(prod_title),
@@ -3733,9 +3787,9 @@ def run_cape3(): _fcst_cape('cape3', '0-3 km Mixed-Layer CAPE & CIN')
 
 def run_tropo():
     """Tropospheric ducting index. Needs the isobaric T/RH/Z stack, so
-    gfs/nam only (HRRR's coarse 4-level ladder can't resolve the sharp
-    shallow inversions ducts live on; nam3k/ecmwf lack a THREDDS isobaric
-    path entirely)."""
+    gfs/nam/hrrr/nam3k (ECMWF open data has no isobaric humidity). The 3 km
+    models' 25-hPa low-level ladder resolves the shallow inversions ducts
+    live on better than either global model does."""
     if not _profile_ok('tropo'):
         return
     wm.generate_tropo_map(catalog=_active_catalog(), valid_dt=VALID_DT,
@@ -3745,29 +3799,27 @@ def run_tropo():
 
 
 def _fcst_shear(kind, prod_title):
-    """Bulk-shear forecast via wm.generate_shear_map on the active model's
-    THREDDS feed. The shallow fixed layers (sfc-1/3 km) need only isobaric
-    u/v/Z + psfc, which gfs/nam/hrrr all carry; effective shear runs the
-    T/RH parcel scan and sfc-6/8 km need winds above 500 hPa, so those
-    three are gfs/nam only (HRRR's NOAAPort feed has no isobaric RH and
-    tops at 500 hPa ≈ 5.5-5.9 km MSL — an '8 km' chart there would
-    silently be sfc-to-500 shear). nam3k/ecmwf lack a THREDDS isobaric
-    path entirely."""
+    """Bulk-shear forecast via wm.generate_shear_map. All five depths come
+    off one isobaric u/v/Z + psfc stack; effective shear additionally runs
+    the T/RH parcel scan. gfs/nam read that stack from THREDDS, the HRRR
+    from NCEP's wrfprs files (1000-100 hPa, so sfc-6/8 km are real depths
+    there now rather than a relabeled sfc-to-500 layer). nam3k/ecmwf lack an
+    isobaric path entirely."""
     md = _md()
     if kind == 'eshear':
         if not _profile_ok('eshear'):
             return
-    elif kind in ('shear6', 'shear8') and not _md().get('profile', True):
+    elif kind in ('shear6', 'shear8') and not (
+            md.get('prs_profile') or md.get('profile', True)):
         logging.error(f"A surface-to-{kind[-1]} km shear chart needs winds "
                       f"well above 500 mb, and the {md['label']} data stops "
-                      f"there (about 18,000 ft). Switch the model to GFS or "
-                      f"NAM — the 1 km and 3 km shear charts do work on the "
-                      f"HRRR.")
+                      f"there (about 18,000 ft). Switch the model to GFS, "
+                      f"NAM, HRRR or NAM 3 km.")
         return
-    elif md['kind'] != 'thredds':
+    elif md['kind'] != 'thredds' and not md.get('prs_profile'):
         logging.error(f"Shear charts aren't available for the {md['label']} "
-                      f"in this suite — switch the model to GFS, NAM or "
-                      f"HRRR.")
+                      f"in this suite — switch the model to GFS, NAM, HRRR "
+                      f"or NAM 3 km.")
         return
     wm.generate_shear_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
                           title=_title(prod_title),
@@ -3784,7 +3836,7 @@ def run_shear8(): _fcst_shear('shear8', 'Sfc-8 km Bulk Shear')
 
 def run_muli():
     """MU Lifted Index + 850/500 mb winds. Needs the isobaric T/RH stack,
-    so gfs/nam only (nam3k/ecmwf lack a THREDDS isobaric path entirely)."""
+    so gfs/nam/hrrr/nam3k (ECMWF open data has no isobaric humidity)."""
     if not _profile_ok('muli'):
         return
     wm.generate_muli_map(catalog=_active_catalog(), valid_dt=VALID_DT,
@@ -3795,7 +3847,7 @@ def run_muli():
 
 def _fcst_comp(kind, prod_title):
     """Supercell/sig-tornado composites. Need the isobaric T/RH/wind stack,
-    so gfs/nam only (nam3k/ecmwf lack a THREDDS isobaric path entirely)."""
+    so gfs/nam/hrrr/nam3k (ECMWF open data has no isobaric humidity)."""
     if not _profile_ok(kind):
         return
     wm.generate_composite_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
@@ -3812,7 +3864,7 @@ def run_sigtorf(): _fcst_comp('sigtorf', 'Significant Tornado (Fixed Layer)')
 
 def _fcst_capeshear(kind, prod_title):
     """CAPE + effective-shear combo. Same feed needs as the composites:
-    isobaric T/RH/winds -> gfs/nam only."""
+    isobaric T/RH/winds -> gfs/nam/hrrr/nam3k."""
     if not _profile_ok(kind):
         return
     wm.generate_cape_shear_map(kind, catalog=_active_catalog(), valid_dt=VALID_DT,
@@ -3931,6 +3983,62 @@ def _finish_animation(frames_dir, frames, fps):
 # ====================================================================
 # 5. ENTRY POINT
 # ====================================================================
+def _prs_box(extent):
+    """Fetch window for a 26-level profile request: the MAP's extent plus a
+    cushion, not the suite-wide CONUS BOX. Every other fetcher can afford to
+    pull CONUS and crop at render time; at 26 levels x 5 variables that same
+    habit is a 430 MB download for a sector map."""
+    pad = 1.5
+    return dict(west=max(-180.0, extent[0] - pad),
+                east=min(180.0, extent[1] + pad),
+                south=max(-90.0, extent[2] - pad),
+                north=min(90.0, extent[3] + pad))
+
+
+def _prs_filter_fetch(box):
+    """One variable's whole isobaric ladder from the NOMADS grib filter, for
+    the models fb_prs_profile reaches that way (the NAM 3 km nest). Surface
+    pressure rides along with the first variable so it never costs a request
+    of its own."""
+    def fetch(grib_var, with_psfc, levels_hpa):
+        params = {f'lev_{int(lev)}_mb': 'on' for lev in levels_hpa}
+        params[f'var_{grib_var}'] = 'on'
+        if with_psfc:
+            params['var_PRES'] = 'on'
+            params['lev_surface'] = 'on'
+        return _nomads_grib_blob(params, FHR, box=box)
+    return fetch
+
+
+def _prs_cache_tag(box):
+    """The grib filter crops server-side, so its cached files belong to the
+    map area they were cut for — a Southeast crop must never be reused for a
+    CONUS render."""
+    return (f"{box['west']:.0f}_{box['east']:.0f}_"
+            f"{box['south']:.0f}_{box['north']:.0f}").replace('-', 'm')
+
+
+def fetch_prs_profile_stack(extent, catalog=None, valid_dt=None, stride=2,
+                            want_thermo=True, want_winds=False):
+    """weather_maps.fetch_profile_stack, served from the model's own
+    pressure-level files instead of a THREDDS feed.
+
+    The engines ask for the profile stack through one function, so aiming that
+    function somewhere else is all it takes to give the 3 km models the same
+    top-to-bottom temperature/moisture/wind ladder the GFS and NAM get. The
+    THREDDS arguments (catalog, valid_dt) are accepted and ignored -- the
+    cycle and forecast hour are already pinned in RUN_DT/FHR, and pinning is
+    what keeps every frame of an animation on one cycle."""
+    filt = _md()['kind'] == 'nomads_filter'
+    box = _prs_box(extent) if filt else None
+    return fb_prs_profile.fetch_profile(MODEL, RUN_DT, FHR, extent,
+                                        stride=stride,
+                                        want_thermo=want_thermo,
+                                        want_winds=want_winds,
+                                        fetcher=_prs_filter_fetch(box) if filt else None,
+                                        cache_tag=_prs_cache_tag(box) if filt else '')
+
+
 def _apply_model_patches():
     """Aim the wm engine's data source at the active forecast model.
     Everything else (CONUS extent, cities, interstates, styling) stays at
@@ -3940,6 +4048,20 @@ def _apply_model_patches():
         'nomads_filter': fetch_nomads_upper,
         'ecmwf': fetch_ecmwf_upper,
     }[_md()['kind']]
+    # Models with no usable isobaric feed -- the HRRR's THREDDS subset is
+    # five levels deep, the NAM nest has no THREDDS collection at all -- read
+    # their profile stack from the model's own pressure-level files instead.
+    # The registry flag is what turns it on, so a future model gets the same
+    # treatment by adding one key.
+    if _md().get('prs_profile') and fb_prs_profile.supports(MODEL):
+        wm.fetch_profile_stack = fetch_prs_profile_stack
+    if _md().get('cat') is None:
+        # No NCSS collection at all (the NAM 3 km nest): the layer-CAPE probe
+        # generate_cape_map opens with can only fail, and its failure reads in
+        # the log like a data outage rather than a by-design gap. Answer it
+        # with a clean 'nothing here' so SB/MU/ML fall through to the parcel
+        # engine on the pressure-level stack instead.
+        wm.fetch_cape_layers = lambda *a, **k: None
     wm._UA_BASE_TAG = _md()['label']    # log/source lines name the real model
     # Forecast charts are SINGLE-model by contract (the header says so).
     # Because fetch_upper_air_model is no longer the engine's native RAP
@@ -3982,6 +4104,18 @@ _HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol',
                      'slpprecip', 'ptotal', 'p6', 'p12', 'p24'}
 
 
+def _hrrr_off_thredds(command):
+    """True for HRRR products that never touch the F18-capped THREDDS feed,
+    so they inherit the CYCLE's real horizon (F48 on 00/06/12/18Z) instead.
+    Two families: the NOMADS wrfsfc products above, and everything reading
+    the profile stack out of the wrfprs files — which is every parcel/
+    composite product plus the shallow shear layers, since generate_shear_map
+    builds all five depths off that one stack."""
+    return (command in _HRRR_NOMADS_CMDS
+            or command in _PROFILE_CMDS
+            or command in ('shear1', 'shear3'))
+
+
 def _feed_step(h):
     """The model's POSTING cadence (hours between records) at hour h."""
     if MODEL == 'gfs':
@@ -4014,15 +4148,15 @@ def _preflight_hours(hours, command):
     hours = snapped
 
     if MODEL == 'hrrr':
-        horizon = (_cycle_max_fhr() if command in _HRRR_NOMADS_CMDS
+        horizon = (_cycle_max_fhr() if _hrrr_off_thredds(command)
                    else int(_md().get('thredds_max_fhr', _md()['max_fhr'])))
         dropped = [h for h in hours if h > horizon]
         if dropped:
-            if horizon == 18 and command not in _HRRR_NOMADS_CMDS:
+            if horizon == 18 and not _hrrr_off_thredds(command):
                 why = ("this HRRR product only goes out to hour 18, on every "
-                       "run. (Rain/snow totals, simulated satellite and smoke "
-                       "reach hour 48, but only on the 00Z, 06Z, 12Z and 18Z "
-                       "runs.)")
+                       "run. (Rain/snow totals, simulated satellite, smoke "
+                       "and the severe-weather parameters reach hour 48, but "
+                       "only on the 00Z, 06Z, 12Z and 18Z runs.)")
             else:
                 why = (f"the {RUN_DT:%HZ} run only goes out to hour "
                        f"{horizon} — the 00Z, 06Z, 12Z and 18Z runs are the "
@@ -4050,7 +4184,7 @@ def _reachable_max(command):
     serve — the same ceiling _preflight_hours() trims to. Used to tell the
     user what to ask for instead, rather than just that they asked wrong."""
     if MODEL == 'hrrr':
-        return (_cycle_max_fhr() if command in _HRRR_NOMADS_CMDS
+        return (_cycle_max_fhr() if _hrrr_off_thredds(command)
                 else int(_md().get('thredds_max_fhr', _md()['max_fhr'])))
     if MODEL == 'gfs' and command == 'p6':
         return 240
@@ -4173,23 +4307,23 @@ def main():
         ('sbcape', 'Surface-based CAPE & CIN'),
         ('mlcape', 'Mixed-layer CAPE & CIN'),
         ('mucape', 'Most-unstable CAPE & CIN'),
-        ('ncape', 'Normalized CAPE (gfs/nam only)'),
-        ('dcape', 'Downdraft CAPE (gfs/nam only)'),
-        ('cape3', '0-3 km ML CAPE / 3CAPE (gfs/nam only)'),
-        ('tropo', 'Tropospheric ducting — VHF/UHF radio propagation (gfs/nam only)'),
-        ('eshear', 'Effective bulk shear (gfs/nam only)'),
+        ('ncape', 'Normalized CAPE (gfs/nam/hrrr/nam3k)'),
+        ('dcape', 'Downdraft CAPE (gfs/nam/hrrr/nam3k)'),
+        ('cape3', '0-3 km ML CAPE / 3CAPE (gfs/nam/hrrr/nam3k)'),
+        ('tropo', 'Tropospheric ducting — VHF/UHF radio propagation (gfs/nam/hrrr/nam3k)'),
+        ('eshear', 'Effective bulk shear (gfs/nam/hrrr/nam3k)'),
         ('shear1', 'Sfc-1 km bulk shear'),
         ('shear3', 'Sfc-3 km bulk shear'),
-        ('shear6', 'Sfc-6 km bulk shear (gfs/nam only)'),
-        ('shear8', 'Sfc-8 km bulk shear (gfs/nam only)'),
-        ('muli', 'MU Lifted Index + 850/500 mb winds (gfs/nam only)'),
-        ('scp', 'Supercell Composite, right-mover (gfs/nam only)'),
-        ('scplm', 'Supercell Composite, left-mover (gfs/nam only)'),
-        ('sigtor', 'Significant Tornado, effective layer (gfs/nam only)'),
-        ('sigtorf', 'Significant Tornado, fixed layer (gfs/nam only)'),
-        ('mueshear', 'MUCAPE + effective bulk shear barbs (gfs/nam only)'),
-        ('mleshear', 'ML CAPE + effective bulk shear barbs (gfs/nam only)'),
-        ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (gfs/nam only)'),
+        ('shear6', 'Sfc-6 km bulk shear (gfs/nam/hrrr/nam3k)'),
+        ('shear8', 'Sfc-8 km bulk shear (gfs/nam/hrrr/nam3k)'),
+        ('muli', 'MU Lifted Index + 850/500 mb winds (gfs/nam/hrrr/nam3k)'),
+        ('scp', 'Supercell Composite, right-mover (gfs/nam/hrrr/nam3k)'),
+        ('scplm', 'Supercell Composite, left-mover (gfs/nam/hrrr/nam3k)'),
+        ('sigtor', 'Significant Tornado, effective layer (gfs/nam/hrrr/nam3k)'),
+        ('sigtorf', 'Significant Tornado, fixed layer (gfs/nam/hrrr/nam3k)'),
+        ('mueshear', 'MUCAPE + effective bulk shear barbs (gfs/nam/hrrr/nam3k)'),
+        ('mleshear', 'ML CAPE + effective bulk shear barbs (gfs/nam/hrrr/nam3k)'),
+        ('sbshear', 'SBCAPE + sfc-6 km bulk shear barbs (gfs/nam/hrrr/nam3k)'),
         ('all', 'Generate every product above'),
     ]:
         sub.add_parser(name, help=help_text, parents=[common])
@@ -4250,11 +4384,14 @@ def main():
     # Profile-stack products: say it ONCE up front, not once per frame.
     if args.command in _PROFILE_CMDS:
         if args.command in ('shear6', 'shear8'):
-            if not _md().get('profile', True) or _md()['kind'] != 'thredds':
+            if not (_md().get('prs_profile')
+                    or (_md()['kind'] == 'thredds'
+                        and _md().get('profile', True))):
                 logging.error(f"A surface-to-{args.command[-1]} km shear "
-                              f"chart needs winds well above 500 mb — only "
-                              f"the GFS and NAM reach that high in this "
-                              f"suite.")
+                              f"chart needs winds well above 500 mb, which "
+                              f"the {_md()['label']} data here doesn't reach. "
+                              f"Switch the model to GFS, NAM, HRRR or "
+                              f"NAM 3 km.")
                 sys.exit(1)
         elif not _profile_ok(args.command):
             sys.exit(1)
