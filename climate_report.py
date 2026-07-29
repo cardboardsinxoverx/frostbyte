@@ -68,6 +68,14 @@ try:
 except Exception:
     wm = None
 
+# The broadcast-banner primitives the header itself draws with. The panel
+# plates borrow them so a panel title bar wears the same gel as the header
+# instead of the older flat gel language.
+try:
+    import fb_banner
+except Exception:
+    fb_banner = None
+
 IEM_CLI_URL = "https://mesonet.agron.iastate.edu/geojson/cli.py"
 ACIS_URL = "https://data.rcc-acis.org/StnData"
 UA = {"User-Agent": "FrostByte METOC (climate_report.py)"}
@@ -81,22 +89,44 @@ BAND_COLS = ['#20303f', '#1565C0', '#9CCC65', '#EF8C00', '#C62828']
 ICON_DIR = os.path.join(fb_paths.ICONS_DIR, "new icons")
 LOGO_PATH = os.path.join(ICON_DIR, "frostbyte_metoc_icon.png")
 
-_OUTLINE = [pe.withStroke(linewidth=2.2, foreground='black')]
-_OUTLINE_THIN = [pe.withStroke(linewidth=1.4, foreground='black')]
+# White body text carries a CYAN halo (the suite's accent) rather than the usual
+# black one — it reads as backlit against the dark poster. Text that is already
+# colored keeps the black outline: a cyan rim around cyan/green digits is just
+# mush.
+_OUTLINE = [pe.withStroke(linewidth=3.0, foreground=ACCENT_CYAN)]
+_OUTLINE_THIN = [pe.withStroke(linewidth=2.0, foreground=ACCENT_CYAN)]
+_OUTLINE_DARK = [pe.withStroke(linewidth=1.4, foreground='black')]
+_OUTLINE_FINE = [pe.withStroke(linewidth=1.0, foreground='black')]  # 7-8 pt credits
+
+
+def _text_frac_w(fig, s, fs, weight='bold'):
+    """Width of `s` at `fs` points as a figure fraction (measured when fb_banner
+    is around, estimated otherwise)."""
+    if fb_banner is not None:
+        try:
+            return fb_banner.text_frac_w(fig, s, fs, weight=weight)
+        except Exception:
+            pass
+    return (len(s) * fs * 0.62) / (fig.get_size_inches()[0] * 72.0)
 
 
 def _glass_plate(fig, x, y, w, h, left_text, right_text=None,
-                 right_color='#BFEFFF'):
-    """Mini glass title bar for a panel: same gel language as the main header
-    (gradient + shine + cyan rim via weather_maps' _gel_bar when available),
-    title on the left, a stat readout riding the right end."""
-    gel = getattr(wm, '_gel_bar', None) if wm is not None else None
-    if gel is not None:
+                 right_color='white'):
+    """Panel title bar in the header's broadcast language: the same glossy cyan
+    gel bar (fb_banner's _bar) with an uppercase title on the left, and the stat
+    readout riding a BLACK gel chip at the right end — the banner's own two-tone
+    pairing inverted, so the readout reads off the cyan instead of tinting into
+    it. Falls back to the older flat gel plate if fb_banner is unavailable."""
+    fw, fh = fig.get_size_inches()
+    h_in = h * fh
+    bar = None
+    if fb_banner is not None:
         try:
-            gel(fig, x, y, w, h, '#11314d', ACCENT_CYAN, ACCENT_CYAN)
+            bar = fb_banner._bar(fig, x, y, w, h, ACCENT_CYAN,
+                                 shine_alpha=0.60, shine_y=0.97)
         except Exception:
-            gel = None
-    if gel is None:
+            bar = None
+    if bar is None:
         axb = fig.add_axes([x, y, w, h], zorder=30)
         axb.set_axis_off(); axb.set_xlim(0, 1); axb.set_ylim(0, 1)
         axb.add_patch(FancyBboxPatch(
@@ -106,14 +136,46 @@ def _glass_plate(fig, x, y, w, h, left_text, right_text=None,
             edgecolor=ACCENT_CYAN, linewidth=1.6))
         axb.plot([0.02, 0.98], [0.90, 0.90], color='white', alpha=0.4,
                  lw=1.0, transform=axb.transAxes)
-    fig.text(x + 0.010, y + h / 2, left_text, color='white', fontsize=13,
-             fontweight='bold', ha='left', va='center', zorder=33,
-             path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
+
+    # Type scales off the plate height, the way the banner's does off its own,
+    # so the plates stay in proportion if the poster is ever resized.
+    cy = y + h / 2
+    pad_x = (0.30 * h_in) / fw
+    ts = max(9, int(round(0.55 * h_in * 72)))
+    fig.text(x + pad_x, cy, (left_text or '').upper(), color='white',
+             fontsize=ts, fontweight='bold', ha='left', va='center', zorder=33,
+             path_effects=[pe.withStroke(linewidth=max(2, ts / 6.0),
+                                         foreground='black')])
     if right_text:
-        fig.text(x + w - 0.012, y + h / 2, right_text, color=right_color,
-                 fontsize=11, fontweight='bold', ha='right', va='center',
-                 zorder=33,
-                 path_effects=[pe.withStroke(linewidth=2, foreground='black')])
+        cs = max(8, int(round(0.44 * h_in * 72)))
+        bw = _text_frac_w(fig, right_text, cs) + 2 * pad_x
+        bh = h * 0.72
+        bx = x + w - bw - (0.22 * h_in) / fw
+        if fb_banner is not None:
+            try:
+                fb_banner._bar(fig, bx, cy - bh / 2, bw, bh, 'black',
+                               shine_alpha=0.30, shine_y=0.95, zorder=33)
+            except Exception:
+                pass
+        # The chip is black, so its readout joins the cyan-halo family; the
+        # title above stays black-outlined — a cyan rim on a cyan bar is
+        # invisible.
+        fig.text(bx + bw / 2, cy, right_text, color=right_color, fontsize=cs,
+                 fontweight='bold', ha='center', va='center', zorder=34,
+                 path_effects=[pe.withStroke(linewidth=max(2, cs / 6.0),
+                                             foreground=ACCENT_CYAN)])
+
+
+def _header_bottom(fig):
+    """Bottom edge (figure fraction) of whatever header actually drew, so the
+    panel plates can hang off it. The broadcast banner sizes itself from the
+    figure WIDTH, so it grew past the hardcoded y the plates used to sit at and
+    swallowed their top edges."""
+    if fb_banner is not None and getattr(wm, 'BANNER_THEME', False):
+        b = getattr(fb_banner, 'LAST_BOTTOM', None)
+        if b:
+            return float(b)
+    return 0.995 - 0.052 - 0.024      # classic gel bar + the byline under it
 
 
 def _dim(color, keep=0.24):
@@ -419,17 +481,18 @@ def _draw_gauge(ax, ob, ob_time, depart, center, sd, marks,
             line2.append(f"({sign}{depart:.0f}° vs nml)")
         if line2:
             ax.text(0, 0.075, "  ".join(line2), ha='center', va='center',
-                    fontsize=8.5, color=TXT_DIM)
+                    fontsize=8.5, color=TXT_DIM, path_effects=_OUTLINE_DARK)
     else:
         ax.text(0, 0.30, "Missing", ha='center', va='center', fontsize=16,
-                fontweight='bold', color=TXT_DIM)
+                fontweight='bold', color=TXT_DIM, path_effects=_OUTLINE_DARK)
 
     # Record annotations at the arc ends.
     def _rec_text(x, val, yrs, halign):
         s = "Record: Missing" if val is None else f"Record: {val:.0f}°F"
         y_s = _years_str(yrs) if val is not None else ""
         ax.text(x, -0.14, s + (f"\n{y_s}" if y_s else ""), ha=halign,
-                va='top', fontsize=8.5, color='#CFD8DC', linespacing=1.2)
+                va='top', fontsize=8.5, color='#CFD8DC', linespacing=1.2,
+                path_effects=_OUTLINE_DARK)
 
     _rec_text(-1.66, rec_left, rec_left_yrs, 'left')
     _rec_text(1.66, rec_right, rec_right_yrs, 'right')
@@ -468,10 +531,10 @@ def _draw_precip(ax, p):
 
     ax.axhline(100, color='#B0BEC5', lw=1.7, zorder=2)
     ax.text(-0.53, 100, "100%", ha='left', va='bottom', fontsize=9,
-            color='#B0BEC5', fontweight='bold')
+            color='#B0BEC5', fontweight='bold', path_effects=_OUTLINE_DARK)
     ax.axhline(50, color='#546E7A', lw=1.0, ls=(0, (4, 3)), zorder=2)
     ax.text(-0.53, 50, "50%", ha='left', va='bottom', fontsize=8,
-            color='#78909C')
+            color='#78909C', path_effects=_OUTLINE_FINE)
 
     for i, ((lab, ob, nml), pct) in enumerate(zip(cols, pcts)):
         if pct is not None:
@@ -488,19 +551,19 @@ def _draw_precip(ax, p):
                 yv += seg
             ax.text(i, h + ymax * 0.015, f"{pct:.0f}%", ha='center',
                     va='bottom', fontsize=11, fontweight='bold', color=col,
-                    path_effects=_OUTLINE_THIN,
+                    path_effects=_OUTLINE_DARK,
                     bbox=dict(boxstyle='round,pad=0.25', facecolor=FIG_BG,
                               edgecolor=col, linewidth=1.1))
         else:
             ax.text(i, 6, "n/a", ha='center', va='bottom', fontsize=9,
-                    color=TXT_DIM)
+                    color=TXT_DIM, path_effects=_OUTLINE_DARK)
         second = f"Ob {_fmt_in(ob)} | " + (
             f"Rec {_fmt_in(p.get('precip_record'))}" if lab == "Day"
             else f"Nml {_fmt_in(nml)}")
         ax.text(i, -ymax * 0.045, lab, ha='center', va='top', fontsize=11,
-                fontweight='bold', color='white')
+                fontweight='bold', color='white', path_effects=_OUTLINE_THIN)
         ax.text(i, -ymax * 0.115, second, ha='center', va='top', fontsize=8.5,
-                color=TXT_DIM)
+                color=TXT_DIM, path_effects=_OUTLINE_DARK)
 
 
 
@@ -559,7 +622,10 @@ def render_station(props, day):
         wm.draw_glass_map_header(fig, title, day.strftime('%a %d %b %Y'),
                                  x0=0.015, width=0.975, tray=None,
                                  badge_text="FROSTBYTE", ax=None)
-        fig.text(0.025, 0.936, sub, fontsize=9.5, color=TXT_DIM, va='top')
+        # Source/climatology line: it used to sit at 0.936, which the banner
+        # now covers — it rides the bottom credits instead.
+        fig.text(0.01, 0.030, sub, fontsize=8, color='#607D8B',
+                 ha='left', va='bottom', path_effects=_OUTLINE_FINE)
     else:
         try:
             logo = plt.imread(LOGO_PATH)
@@ -571,7 +637,8 @@ def render_station(props, day):
         fig.text(0.098, 0.962, title.upper(), fontsize=19, fontweight='bold',
                  color='white', va='center', path_effects=_OUTLINE_THIN)
         fig.text(0.098, 0.922, f"For {day.strftime('%A, %B %d %Y')}  ·  {sub}",
-                 fontsize=10.5, color=TXT_DIM, va='center')
+                 fontsize=10.5, color=TXT_DIM, va='center',
+                 path_effects=_OUTLINE_DARK)
 
     # Gauges (left column).
     ax_hi = fig.add_axes([0.015, 0.435, 0.47, 0.43])
@@ -586,7 +653,8 @@ def render_station(props, day):
         if center is None:
             ax.axis('off')
             ax.text(0.5, 0.5, "no data", transform=ax.transAxes,
-                    ha='center', va='center', color=TXT_DIM, fontsize=13)
+                    ha='center', va='center', color=TXT_DIM, fontsize=13,
+                    path_effects=_OUTLINE_DARK)
             return None
         marks = ({'median': st['median'], 'p10': st['p10'], 'p90': st['p90']}
                  if st else {})
@@ -615,48 +683,53 @@ def render_station(props, day):
                lo_nml, _num(props.get('low_record')),
                props.get('low_record_years') or [], 'mint', 'left')
 
-    # Panel glass plates: title left, headline climatology stat right (the
-    # avg/daily-record readouts moved off the panels and onto these bars).
-    _glass_plate(fig, 0.10, 0.833, 0.30, 0.038, "High Temperature",
-                 f"Avg: {hi_avg:.0f}°F" if hi_avg is not None else None,
-                 right_color=ACCENT_CYAN)
-    _glass_plate(fig, 0.10, 0.413, 0.30, 0.038, "Low Temperature",
-                 f"Avg: {lo_avg:.0f}°F" if lo_avg is not None else None,
-                 right_color=ACCENT_CYAN)
+    # Panel plates: title left, headline climatology stat right (the
+    # avg/daily-record readouts moved off the panels and onto these bars). The
+    # two top plates share one baseline, hung a fixed gap below the header so
+    # neither column can slide under the banner.
+    plate_h = 0.040
+    top_y = _header_bottom(fig) - 0.014 - plate_h
+    _glass_plate(fig, 0.10, top_y, 0.30, plate_h, "High Temperature",
+                 f"Avg: {hi_avg:.0f}°F" if hi_avg is not None else None)
+    _glass_plate(fig, 0.10, 0.413, 0.30, plate_h, "Low Temperature",
+                 f"Avg: {lo_avg:.0f}°F" if lo_avg is not None else None)
 
     # Precipitation (right column).
     rec, rec_y = props.get('precip_record'), props.get('precip_record_years')
     rec_s = ("Daily record: Missing" if rec in (None, 'M') else
              f"Daily record: {_fmt_in(rec)} ({_years_str(rec_y)})")
-    _glass_plate(fig, 0.56, 0.845, 0.41, 0.038, "Precipitation", rec_s,
-                 right_color='#4DD0E1')
+    _glass_plate(fig, 0.56, top_y, 0.41, plate_h, "Precipitation", rec_s)
     ax_p = fig.add_axes([0.56, 0.30, 0.41, 0.50])
     _draw_precip(ax_p, props)
 
     for i, line in enumerate(_misc_lines(props)):
         fig.text(0.765, 0.115 - 0.038 * i, line, fontsize=9.5, color='#CFD8DC',
-                 ha='center')
+                 ha='center', path_effects=_OUTLINE_DARK)
 
     # Legend + chrome.
     if clim is None:
-        fig.text(0.01, 0.030, "σ bands estimated — no ACIS climatology for "
+        fig.text(0.01, 0.048, "σ bands estimated — no ACIS climatology for "
                  "this site (bands centered on the NWS normal, σ≈5°F)",
-                 ha='left', va='bottom', fontsize=8, color='#FF8A65')
+                 ha='left', va='bottom', fontsize=8, color='#FF8A65',
+                 path_effects=_OUTLINE_FINE)
     fig.text(0.01, 0.008,
              "Gauge marks:  cyan = avg  ·  red = median  ·  white = 10th–"
              "90th %ile  ·  bands = ±1σ / ±2σ  ·  "
              "fill + yellow cursor = observed", ha='left', va='bottom',
-             fontsize=8, color=TXT_DIM)
+             fontsize=8, color=TXT_DIM, path_effects=_OUTLINE_FINE)
     fig.text(0.99, 0.056, f"Based on text: {props.get('product', '?')}",
-             ha='right', va='bottom', fontsize=7, color='#607D8B')
+             ha='right', va='bottom', fontsize=7, color='#607D8B',
+             path_effects=_OUTLINE_FINE)
     from datetime import timezone as _tz
     fig.text(0.99, 0.032, f"Generated {datetime.now(_tz.utc):%Y-%m-%d %H:%MZ}"
              "  ·  Data: NWS CLI via IEM  ·  Climatology: ACIS", ha='right',
-             va='bottom', fontsize=7, color='#607D8B')
+             va='bottom', fontsize=7, color='#607D8B',
+             path_effects=_OUTLINE_FINE)
     if wm is None:
         # Glass header carries the byline; only the fallback header needs one.
         fig.text(0.99, 0.008, "created by: Evan J. Lane", ha='right',
-                 va='bottom', fontsize=8, color=TXT_DIM)
+                 va='bottom', fontsize=8, color=TXT_DIM,
+                 path_effects=_OUTLINE_FINE)
 
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
