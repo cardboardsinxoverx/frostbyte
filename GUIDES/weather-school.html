@@ -418,6 +418,15 @@
         </div>
       </div>
       <div class="map-grid" id="radGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Aviation Weather Track</h2>
+          <p>Two codes run the world's aviation weather: the <b>METAR</b>, which says what the sky is doing at an airport right now, and the <b>TAF</b>, which says what it will do next. Learn to read both cold, group by group, and every station plot in FrostByte starts speaking to you.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="aviGrid"></div>
     </div>
   </section>
 
@@ -3327,6 +3336,240 @@
   </div>
 </div>
 
+<!-- ============ AVIATION A1: READING A METAR ============ -->
+<div class="view" id="view-ametar">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">AVIATION A1</span><span class="eyebrow">Track flagship</span></div>
+      <h1>Reading a METAR</h1>
+      <p class="sub">Every map in this app started life as text. Somewhere an airport packed the entire sky into one clipped line of code &#8212; and that line is the raw material behind station plots, surface analyses, and the number on your phone.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">A <b>METAR</b> is the routine surface observation taken at an airport, normally between 50 and 59 minutes past each hour. It is deliberately terse and internationally standardized, which means once you can read one you can read the sky at almost any airport on Earth &#8212; no map, no app, no translation. Aviation invented the format, but meteorology runs on it: these strings feed the station models, the surface analysis, the models' initial conditions, and the climate record.</p>
+
+      <div class="defn">
+        <span class="term">METAR and SPECI</span>
+        <p><b>METAR</b> is the scheduled hourly report. <b>SPECI</b> is an unscheduled one, taken the moment something crosses a threshold that matters &#8212; visibility or ceiling dropping through a category boundary, a thunderstorm beginning or ending, a wind shift, a sudden change in precipitation. Same format, different trigger. A burst of SPECIs is itself information: the airport is telling you conditions are moving faster than an hourly report can keep up with.</p>
+      </div>
+
+      <div class="defn">
+        <span class="term">The order never changes</span>
+        <p>That's the whole trick. Every report walks the same sequence: <b>type &#8594; station &#8594; date/time &#8594; modifier &#8594; wind &#8594; visibility &#8594; runway visual range &#8594; present weather &#8594; sky condition &#8594; temperature/dew point &#8594; altimeter &#8594; remarks</b>. Groups can be missing (no weather, no RVR), but they never trade places. Learn the sequence and you can decode a report you have never seen, in a country you have never visited.</p>
+      </div>
+    </div>
+
+    <!-- DECODER LAB -->
+    <div class="lab" id="lab-mt">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Decoder Bench</span>
+        <span class="s">Instrument A1&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-mt" aria-label="A coded METAR observation broken into selectable groups, with a plain-language explanation of the selected group and a cross-section showing the reported cloud layers, ceiling, visibility and wind."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Observation</label>
+            <div class="seg" id="mt-obs">
+              <button data-o="0" aria-pressed="true">Quiet VFR day</button>
+              <button data-o="1" aria-pressed="false">Dense fog</button>
+              <button data-o="2" aria-pressed="false">Thunderstorm</button>
+              <button data-o="3" aria-pressed="false">Snow &amp; blowing snow</button>
+              <button data-o="4" aria-pressed="false">Frontal rain</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Walk the groups <span class="v" id="mt-pos">1 / 1</span></label>
+            <div class="seg" id="mt-step">
+              <button data-s="prev">&#8592; Previous</button>
+              <button data-s="next">Next group &#8594;</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Ceiling</span><span class="val" id="mt-ceil">&#8212;</span></div>
+            <div class="ro"><span class="k">Visibility</span><span class="val" id="mt-vis">&#8212;</span></div>
+            <div class="ro"><span class="k">Wind</span><span class="val" id="mt-wind">&#8212;</span></div>
+            <div class="ro"><span class="k">Flight category</span><span class="val" id="mt-cat">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="mt-verdict"><b>Click any group</b>Tap a group in the coded line &#8212; or step through them in order &#8212; and the bench decodes it, then draws the sky it describes.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Every observation here is a realistic US report. Heights are feet above the airport, visibility is statute miles, temperatures Celsius.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>A few groups deserve a closer look, because they hide more than they show.</p>
+
+      <p><b>Wind</b> is <span class="mono">dddffKT</span> &#8212; direction in tens of degrees <em>true</em> (not magnetic), speed in knots, with <span class="mono">G</span> plus a number for gusts. <span class="mono">00000KT</span> is calm. <span class="mono">VRB</span> means the direction won't settle, and a trailing <span class="mono">180V240</span> tells you the direction is swinging across a 60-degree arc &#8212; the signature of a light, unstable, or frontal wind.</p>
+
+      <p><b>Visibility</b> in the US is statute miles, written as fractions when it's bad: <span class="mono">1/4SM</span>, <span class="mono">1/2SM</span>, <span class="mono">2SM</span>, and <span class="mono">10SM</span> for ten or more. Most of the world reports meters instead, where <span class="mono">9999</span> means ten kilometers or more and <span class="mono">0800</span> means 800 m of fog. <span class="mono">R15/2000FT</span> is <b>runway visual range</b>: a transmissometer looking down runway 15 measured 2000 feet &#8212; a machine's answer to a question a human eye can't answer precisely in fog.</p>
+
+      <p><b>Present weather</b> is built like a sentence, not memorized as a list. An <b>intensity</b> sign comes first (<span class="mono">&#8722;</span> light, nothing for moderate, <span class="mono">+</span> heavy, <span class="mono">VC</span> for &#8220;in the vicinity&#8221;), then an optional <b>descriptor</b> (<span class="mono">TS</span> thunderstorm, <span class="mono">SH</span> showers, <span class="mono">FZ</span> freezing, <span class="mono">BL</span> blowing, <span class="mono">DR</span> drifting, <span class="mono">MI</span> shallow), then the <b>phenomenon</b> (<span class="mono">RA</span> rain, <span class="mono">SN</span> snow, <span class="mono">PL</span> ice pellets, <span class="mono">GR</span> hail, <span class="mono">DZ</span> drizzle, <span class="mono">FG</span> fog, <span class="mono">BR</span> mist, <span class="mono">HZ</span> haze, <span class="mono">FU</span> smoke, <span class="mono">DU</span> dust). So <span class="mono">+TSRA</span> reads &#8220;heavy thunderstorm with rain,&#8221; and <span class="mono">FZRA</span> is the two letters that shut down a city &#8212; Module 07's warm nose, observed.</p>
+
+      <div class="defn">
+        <span class="term">Ceiling &#8212; and the four flight categories</span>
+        <p>Sky groups report coverage in eighths at a height in <b>hundreds of feet above the field</b>: <span class="mono">FEW</span> (1&#8211;2), <span class="mono">SCT</span> (3&#8211;4), <span class="mono">BKN</span> (5&#8211;7), <span class="mono">OVC</span> (8). The <b>ceiling</b> is the lowest <span class="mono">BKN</span> or <span class="mono">OVC</span> layer &#8212; scattered clouds are not a ceiling, no matter how low. If the sky is obscured entirely you get <span class="mono">VV002</span>: <b>vertical visibility</b> 200 feet, meaning you can't see a cloud base at all, only how far up you can see into the murk. Ceiling and visibility together set the <b>flight category</b>: <b>VFR</b> (ceiling above 3000 ft <em>and</em> visibility above 5 SM), <b>MVFR</b> (1000&#8211;3000 ft or 3&#8211;5 SM), <b>IFR</b> (500&#8211;999 ft or 1&#8211;3 SM), <b>LIFR</b> (below 500 ft or below 1 SM). Whichever of the two is worse wins.</p>
+      </div>
+
+      <p>Then <b>temperature and dew point</b> in whole Celsius degrees, with <span class="mono">M</span> for minus: <span class="mono">M07/M09</span> is &#8722;7&#176;C with a &#8722;9&#176;C dew point. When those two numbers converge, Module 03 told you what happens next. Finally the <b>altimeter</b>: <span class="mono">A3001</span> is 30.01 inches of mercury in the US; the rest of the world writes <span class="mono">Q1013</span> in hectopascals. That's Module 04's altimeter setting &#8212; the number that makes every aircraft in the area agree on what &#8220;sea level&#8221; means.</p>
+    </div>
+
+    <!-- STATION MODEL LAB -->
+    <div class="lab" id="lab-sm">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">Code to Station Model</span>
+        <span class="s">Instrument A1&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-sm" aria-label="The same observation drawn as a plotted station model, with labeled callouts for sky cover, wind barb, temperature, dew point, pressure code, present weather symbol and visibility."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Observation</label>
+            <div class="seg" id="sm-obs">
+              <button data-o="0" aria-pressed="true">Quiet VFR day</button>
+              <button data-o="1" aria-pressed="false">Dense fog</button>
+              <button data-o="2" aria-pressed="false">Thunderstorm</button>
+              <button data-o="3" aria-pressed="false">Snow &amp; blowing snow</button>
+              <button data-o="4" aria-pressed="false">Frontal rain</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Sky cover plotted</span><span class="val" id="sm-cov" style="font-size:12px">&#8212;</span></div>
+            <div class="ro"><span class="k">Barb reading</span><span class="val" id="sm-barb" style="font-size:12px">&#8212;</span></div>
+            <div class="ro"><span class="k">Pressure code</span><span class="val" id="sm-pres">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="sm-verdict"><b>One observation, two languages</b>The plot on a surface chart is the same string you just decoded &#8212; drawn instead of spelled.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">US surface plots show temperature and dew point in &#176;F even though the METAR codes them in &#176;C. The three-digit pressure is sea-level pressure with the leading 9 or 10 and the decimal point dropped.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>That circle is the oldest trick in operational meteorology: one glyph carrying eight variables, packed tightly enough that a hundred of them fit on a map without overlapping. The <b>pressure code</b> is the one that trips everyone up &#8212; <span class="mono">158</span> means 1015.8 hPa and <span class="mono">985</span> means 998.5 hPa. The rule is to prefix whichever of 9 or 10 lands you closest to 1000, because sea-level pressure essentially never strays far enough for the choice to be ambiguous.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The <b>remarks</b> section is where experienced eyes go first. <span class="mono">AO2</span> says the station has a precipitation discriminator; <span class="mono">SLP158</span> gives sea-level pressure to a tenth; <span class="mono">T03110189</span> repeats temperature and dew point to a tenth of a degree (31.1/18.9&#176;C) instead of rounded whole numbers; <span class="mono">P0043</span> is 0.43 inches of rain in the last hour; <span class="mono">PK WND 29041/2046</span> logs a 41-knot peak gust at 20:46Z; <span class="mono">LTG DSNT ALQDS</span> means lightning distant in all quadrants; <span class="mono">PRESRR</span> means pressure rising rapidly &#8212; a front just went through. The body of the report tells you what the sky looks like. The remarks tell you what it's <em>doing</em>.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">METAR station models</span><span class="pd">Real observations plotted exactly as in Instrument A1&#183;B, across any region &#8212; the map version of what you just decoded.</span></div>
+        <div class="prod"><span class="pn">Surface analysis</span><span class="pd">METARs and buoy reports assimilated into the isobar and frontal analysis &#8212; watch the wind shift line up with the front.</span></div>
+        <div class="prod"><span class="pn">Daily climate report</span><span class="pd">The hourly observations, accumulated: highs, lows, precipitation, and how the day compares to the record.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="ataf">Next: Reading a TAF &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ AVIATION A2: READING A TAF ============ -->
+<div class="view" id="view-ataf">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">AVIATION A2</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Reading a TAF</h1>
+      <p class="sub">A METAR tells you what <em>is</em>. A TAF tells you what <em>will be</em> &#8212; for one airport, for the next day, written by a human forecaster in the same clipped code.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">A <b>Terminal Aerodrome Forecast</b> is the most local forecast in operational meteorology: it covers a circle roughly five statute miles around the airport reference point, and nothing else. It is issued four times a day &#8212; 0000, 0600, 1200 and 1800Z &#8212; valid for 24 hours at most sites and 30 at the big ones, and amended (<span class="mono">TAF AMD</span>) the moment reality departs from it. That narrow scope is a feature. A forecaster writing a TAF is not describing a region; they are committing to a ceiling and a visibility at a single point, hour by hour, in a form that can be verified against the METARs that follow.</p>
+
+      <div class="defn">
+        <span class="term">The header</span>
+        <p><span class="mono">TAF KMOB 281130Z 2812/2912</span> reads: a terminal forecast for Mobile, issued at 11:30Z on the 28th, <b>valid from 12Z on the 28th to 12Z on the 29th</b>. Those two four-digit stamps are day-and-hour pairs, and they are the frame everything else hangs on. Then comes the first line of actual forecast &#8212; wind, visibility, weather, sky &#8212; in exactly the METAR order you already know.</p>
+      </div>
+
+      <div class="defn">
+        <span class="term">The change groups &#8212; two behave completely differently</span>
+        <p><b>FM</b> (from) is a <b>hard replacement</b>: <span class="mono">FM281700</span> means that at 17Z everything before it is thrown away and the new line is the forecast until the next change. <b>BECMG</b> is a gradual transition across a stated window, usually a couple of hours &#8212; it also replaces. But <b>TEMPO</b> and <b>PROB30/PROB40</b> are <b>overlays</b>, not replacements: the prevailing forecast still stands, and the group describes something expected to interrupt it for <em>less than half</em> the window, in bursts under an hour each. That distinction is the entire skill. A TEMPO group does not mean the airport is going to sit at those conditions; it means expect them to come and go.</p>
+      </div>
+    </div>
+
+    <!-- TAF TIMELINE LAB -->
+    <div class="lab" id="lab-tf">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The TAF Timeline</span>
+        <span class="s">Instrument A2&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-tf" aria-label="A coded terminal forecast drawn as a 24-hour timeline: prevailing periods colored by flight category, temporary and probability groups shown as overlay bands, a stepped ceiling trace, and a movable time cursor."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Forecast</label>
+            <div class="seg" id="tf-taf">
+              <button data-t="0" aria-pressed="true">Fog, then burn-off</button>
+              <button data-t="1" aria-pressed="false">Convective afternoon</button>
+              <button data-t="2" aria-pressed="false">Winter storm</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Your time <span class="v" id="tf-t-v">1200Z</span></label>
+            <input type="range" id="tf-t" min="0" max="24" step="1" value="6">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Prevailing</span><span class="val" id="tf-prev" style="font-size:12px">&#8212;</span></div>
+            <div class="ro"><span class="k">Ceiling / visibility</span><span class="val" id="tf-cv" style="font-size:12px">&#8212;</span></div>
+            <div class="ro"><span class="k">Category</span><span class="val" id="tf-cat">&#8212;</span></div>
+            <div class="ro"><span class="k">Also possible</span><span class="val" id="tf-temp" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="tf-verdict"><b>Slide to a time</b>Pick an hour and the timeline answers the only question that matters: what does this forecast say <em>right then</em>, and what else could happen?</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Solid blocks are the prevailing forecast; hatched bands above are TEMPO and PROB overlays. The stepped line underneath is forecast ceiling.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>The workflow the instrument is teaching is one a briefer does in about four seconds. <b>Find the last FM or BECMG at or before your time</b> &#8212; that's the prevailing forecast, and it's your answer. <b>Then check whether any TEMPO or PROB window covers your time</b> &#8212; that's your &#8220;also possible.&#8221; Two lines, and you've read the TAF: <em>&#8220;prevailing 3 miles in mist, overcast at 600; temporarily 2 miles in thunderstorms with a broken deck at 1500.&#8221;</em></p>
+
+      <p>Notice how much the forecaster is telling you between the lines. A TAF that steps <b>LIFR &#8594; IFR &#8594; VFR</b> in two hours is a fog forecast, and the FM time is the forecaster's bet on when the sun wins &#8212; the exact judgment Module 03 taught you to make from a dew point. A TAF with a fat <b>TEMPO</b> in the afternoon and nothing else is a convective forecast: confident about the airmass, honest about the fact that nobody can say which hour the storm crosses the field. And a <b>PROB30</b> is a forecaster explicitly declining to commit &#8212; used mainly for convection and only when the odds are genuinely marginal.</p>
+
+      <div class="defn">
+        <span class="term">What a TAF is not</span>
+        <p>It is <b>not a regional forecast</b>. Five miles from the airport, it says nothing at all &#8212; that's what the model fields and area forecasts are for. It is <b>not a guarantee</b>: when conditions sit right on a category boundary, amendments are frequent, and a stale TAF is a genuinely dangerous thing to read. And it is <b>not a full-sky forecast</b> &#8212; it forecasts the elements that close runways: wind, visibility, weather, ceiling, and wind shear. Temperature barely appears at all.</p>
+      </div>
+
+      <p>One more group worth knowing on sight: <span class="mono">WS020/25045KT</span> is <b>non-convective low-level wind shear</b> &#8212; 45 knots from 250&#176; at 2000 feet, with something much lighter at the surface. That's the nocturnal low-level jet or a strong inversion (Modules 05 and 06) written into an aviation code, and it's the reason a calm-looking night TAF can still carry a warning.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>TAFs are among the most rigorously verified forecasts anyone produces &#8212; every one is scored against the METARs that follow it, hour by hour, for ceiling and visibility. That feedback loop is why aviation forecasting is such good training: you find out exactly how wrong you were, every single day, in public. If you want to sharpen your own eye, write a TAF for your local field before bed and check it against the morning observations.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">City discussion</span><span class="pd">The plain-language cousin of a TAF &#8212; timing, hazards, and confidence written out card by card for a city.</span></div>
+        <div class="prod"><span class="pn">Forecast soundings</span><span class="pd">BUFKIT-style profiles at ~1350 sites: the inversion, cloud base, and warm nose a TAF's ceiling and precip-type calls come from.</span></div>
+        <div class="prod"><span class="pn">Forecast maps</span><span class="pd">Clouds, visibility-relevant fields, and precipitation type by hour &#8212; the gridded view behind the point forecast.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Aviation track complete &#8212; back to the map</button></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -3401,10 +3644,15 @@
     {n:"D4", id:"dtropo", title:"Tropospheric Ducting", obj:"Down at VHF and above, an ordinary temperature inversion becomes a waveguide hundreds of miles long.", tags:["Ducting","Inversions","VHF"], ready:true}
   ];
   renderCards(REMOTE, document.getElementById("remGrid"), "REMOTE");
+  var AVIATION = [
+    {n:"A1", id:"ametar", title:"Reading a METAR", obj:"The hourly airport observation decoded group by group \u2014 wind, visibility, weather, sky, and the remarks where the good stuff hides.", tags:["METAR","Ceiling","Flight categories"], ready:true, flag:true},
+    {n:"A2", id:"ataf", title:"Reading a TAF", obj:"The terminal forecast and its change groups \u2014 FM, BECMG, TEMPO, PROB \u2014 and how to answer \u201cwhat does it say at 1800Z?\u201d", tags:["TAF","TEMPO","Timeline"], ready:true}
+  ];
   renderCards(RADIO, document.getElementById("radGrid"), "RADIO");
+  renderCards(AVIATION, document.getElementById("aviGrid"), "AVIATION");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -7557,6 +7805,747 @@
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
 
+  /* =====================================================================
+     AVIATION -- shared observation data + category logic
+     ===================================================================== */
+  var CATC = {VFR:"#34d399", MVFR:"#4a90ff", IFR:"#ff6a45", LIFR:"#d86beb"};
+  function catVC(vis, ceil){
+    if((ceil!==null && ceil<500) || vis<1) return "LIFR";
+    if((ceil!==null && ceil<1000) || vis<3) return "IFR";
+    if((ceil!==null && ceil<=3000) || vis<=5) return "MVFR";
+    return "VFR";
+  }
+  function ceilOf(sky){
+    for(var i=0;i<sky.length;i++){
+      var c=sky[i].c;
+      if(c==="BKN"||c==="OVC"||c==="VV") return sky[i].ft;
+    }
+    return null;
+  }
+  function visStr(v){
+    if(v>=10) return "10+ SM";
+    if(v===0.25) return "1/4 SM";
+    if(v===0.5) return "1/2 SM";
+    if(v===0.75) return "3/4 SM";
+    return v+" SM";
+  }
+
+  var OBS = [
+    { st:"KATL", slp:1015.8, vis:10, wind:{d:250,s:12,g:20}, T:31, Td:19, alt:"30.01 inHg",
+      sky:[{c:"FEW",ft:4500},{c:"SCT",ft:25000}], cover:"SCT", pw:"",
+      note:"An unremarkable summer afternoon in Atlanta \u2014 the kind of report that fills the map on a quiet day.",
+      toks:[
+        ["METAR","type","Report type","A routine hourly observation. SPECI would mean an unscheduled report, taken because something crossed a threshold that matters."],
+        ["KATL","stn","Station identifier","Atlanta Hartsfield-Jackson. Four ICAO letters: K for the contiguous United States, then the station's own three."],
+        ["281753Z","time","Day and time","The 28th of the month at 17:53 UTC. The Z is Zulu \u2014 aviation weather is never local time, anywhere on Earth."],
+        ["25012G20KT","wind","Wind","From 250 degrees TRUE at 12 knots, gusting to 20. Direction is where the wind is coming FROM, and it is true north, not magnetic."],
+        ["10SM","vis","Prevailing visibility","Ten statute miles. In the US 10SM is the maximum reported value, so it really means 'ten or more'."],
+        ["FEW045","sky","Sky condition","Few clouds \u2014 1 to 2 eighths of the sky \u2014 with bases 4500 feet above the FIELD, not above sea level. Few is never a ceiling."],
+        ["SCT250","sky","Sky condition","Scattered cirrus at 25,000 feet: 3 to 4 eighths covered. High, thin, and irrelevant to the flight category."],
+        ["31/19","temp","Temperature / dew point","31\u00b0C air with a 19\u00b0C dew point. A 12-degree spread means high cloud bases and no chance of fog \u2014 Module 03's arithmetic."],
+        ["A3001","pres","Altimeter setting","30.01 inches of mercury. Most of the world writes this as Q1016 in hectopascals instead."],
+        ["RMK","rmk","Start of remarks","Everything after RMK is supplementary \u2014 and frequently the most useful part of the whole report."],
+        ["AO2","rmk","Station type","An automated station equipped to tell rain from snow. AO1 stations cannot."],
+        ["SLP158","rmk","Sea-level pressure","1015.8 hPa. Prefix a 9 or a 10 \u2014 whichever lands you nearest 1000 \u2014 and put the decimal before the last digit."],
+        ["T03110189","rmk","Precise temperature","31.1\u00b0C and 18.9\u00b0C, to a tenth of a degree. The leading 0 in each half means positive; a 1 would mean below zero."]
+      ]
+    },
+    { st:"KMOB", slp:1019.2, vis:0.25, wind:{d:0,s:0,g:0}, T:18, Td:18, alt:"30.10 inHg",
+      sky:[{c:"VV",ft:200}], cover:"OBSC", pw:"FG",
+      note:"Calm, saturated, and radiating heat away all night \u2014 the textbook radiation-fog observation.",
+      toks:[
+        ["METAR","type","Report type","Routine hourly. On a morning like this one you would also see a stream of SPECIs as the visibility bounces across category boundaries."],
+        ["KMOB","stn","Station identifier","Mobile Regional, on the Gulf coast \u2014 one of the foggiest airports in the country."],
+        ["281156Z","time","Day and time","11:56 UTC on the 28th: just before dawn locally, the coldest hour and the deepest fog."],
+        ["00000KT","wind","Wind","Calm. Five zeros, and it is the single most important group here \u2014 wind would mix the fog out. Module 02's radiation night needs still air."],
+        ["1/4SM","vis","Prevailing visibility","A quarter of a statute mile. Bad visibility is reported in fractions; this is about four hundred meters."],
+        ["R15/2000FT","vis","Runway visual range","A transmissometer looking down runway 15 measured 2000 feet of visibility. A machine's answer where the human eye can only guess."],
+        ["FG","wx","Present weather","Fog: visibility below 5/8 SM with the obscuration touching the ground. Above 5/8 SM the same stuff is coded BR, mist."],
+        ["VV002","sky","Vertical visibility","The sky is totally obscured \u2014 there is no cloud base to report, only how far up you can see into it: 200 feet. VV counts as a ceiling."],
+        ["18/18","temp","Temperature / dew point","18\u00b0C over 18\u00b0C. Temperature and dew point equal means saturated air, which is exactly what fog is."],
+        ["A3010","pres","Altimeter setting","30.10 inches of mercury \u2014 a fair-weather high, which is precisely the calm, clear setup that grows fog."],
+        ["RMK","rmk","Start of remarks","Supplementary data follows."],
+        ["AO2","rmk","Station type","Automated with a precipitation discriminator."],
+        ["SLP192","rmk","Sea-level pressure","1019.2 hPa \u2014 the sprawling high confirmed in a single group."],
+        ["T01780178","rmk","Precise temperature","17.8\u00b0C and 17.8\u00b0C. To the tenth of a degree, the air is at its dew point."]
+      ]
+    },
+    { st:"KBHM", slp:1011.0, vis:2, wind:{d:290,s:25,g:41}, T:22, Td:21, alt:"29.85 inHg",
+      sky:[{c:"BKN",ft:800},{c:"OVC",ft:2000}], cover:"OVC", pw:"TSRA",
+      note:"A severe thunderstorm over the field: outflow wind, a collapsing ceiling, and rain falling faster than the gauge likes.",
+      toks:[
+        ["METAR","type","Report type","This one would have been preceded by SPECIs \u2014 thunderstorm onset is one of the automatic triggers."],
+        ["KBHM","stn","Station identifier","Birmingham-Shuttlesworth, Alabama."],
+        ["282052Z","time","Day and time","20:52 UTC on the 28th \u2014 mid-afternoon local, peak heating, exactly when Module 09 said to expect this."],
+        ["29025G41KT","wind","Wind","From 290 at 25 knots, gusting 41. That is thunderstorm outflow: a cold downdraft hitting the ground and spreading out."],
+        ["260V330","wind","Variable wind direction","The direction swung across a 70-degree arc during the observation \u2014 the gust front sweeping past the sensor."],
+        ["2SM","vis","Prevailing visibility","Two statute miles, cut down by heavy rain rather than by any obscuration."],
+        ["+TSRA","wx","Present weather","Built as a sentence: + for heavy, TS for thunderstorm, RA for rain. Heavy thunderstorm with rain."],
+        ["BKN008","sky","Sky condition","Broken \u2014 5 to 7 eighths \u2014 at 800 feet. The lowest broken or overcast layer IS the ceiling, so this is it."],
+        ["OVC020CB","sky","Sky condition","Overcast at 2000 feet, and the CB tag says cumulonimbus: the observer is naming the storm cloud itself."],
+        ["22/21","temp","Temperature / dew point","22\u00b0C over 21\u00b0C \u2014 rain-cooled, nearly saturated air right under the storm."],
+        ["A2985","pres","Altimeter setting","29.85 inches. The mesoscale low around a storm shows up as a small, fast pressure fall and then a rise."],
+        ["RMK","rmk","Start of remarks","And in a storm report, the remarks are the good part."],
+        ["AO2","rmk","Station type","Automated with a precipitation discriminator."],
+        ["PK WND 29041/2046","rmk","Peak wind","The strongest gust of the hour: 41 knots from 290 degrees at 20:46Z. The body of the report only carries the gust during the observation."],
+        ["LTG DSNT ALQDS","rmk","Lightning","Lightning distant in all quadrants \u2014 more cells surround the field, not just the one overhead."],
+        ["SLP110","rmk","Sea-level pressure","1011.0 hPa."],
+        ["P0043","rmk","Hourly precipitation","0.43 inches of rain in the past hour. This is the group flash-flood forecasters watch tick upward."]
+      ]
+    },
+    { st:"KORD", slp:1006.5, vis:0.5, wind:{d:30,s:18,g:28}, T:-7, Td:-9, alt:"29.71 inHg",
+      sky:[{c:"VV",ft:800}], cover:"OBSC", pw:"SNBL",
+      note:"Snow falling and snow already down, both in the air at once \u2014 the observation that closes an airport.",
+      toks:[
+        ["METAR","type","Report type","Routine hourly, in the middle of a day nobody at O'Hare enjoyed."],
+        ["KORD","stn","Station identifier","Chicago O'Hare."],
+        ["281453Z","time","Day and time","14:53 UTC on the 28th."],
+        ["03018G28KT","wind","Wind","From 030 at 18 knots gusting 28 \u2014 a strong northeast flow, which over Lake Michigan is the fetch that matters."],
+        ["1/2SM","vis","Prevailing visibility","Half a statute mile. With snow, visibility is the number that closes runways long before the amount on the ground does."],
+        ["-SN","wx","Present weather","Light snow. The minus is intensity; SN is the phenomenon. No descriptor, so it is falling steadily, not in showers."],
+        ["BLSN","wx","Present weather","Blowing snow: snow lifted off the ground by wind, above eye level. Two separate entries because two separate things are happening."],
+        ["VV008","sky","Vertical visibility","Sky obscured, vertical visibility 800 feet. In heavy snow the observer often cannot see a cloud base at all."],
+        ["M07/M09","temp","Temperature / dew point","M means minus: \u22127\u00b0C air, \u22129\u00b0C dew point. Cold and nearly saturated \u2014 the moisture is all going into snow."],
+        ["A2971","pres","Altimeter setting","29.71 inches of mercury \u2014 the storm's low pressure, on the way past."],
+        ["RMK","rmk","Start of remarks","Supplementary data follows."],
+        ["AO2","rmk","Station type","Automated with a precipitation discriminator."],
+        ["SNINCR 1/4","rmk","Snow increasing rapidly","The snow depth went up a quarter-inch in the past hour. A dedicated remark for exactly this situation."],
+        ["SLP065","rmk","Sea-level pressure","1006.5 hPa."],
+        ["P0002","rmk","Hourly precipitation","0.02 inches of liquid equivalent \u2014 which as dry snow can be well over an inch of accumulation."]
+      ]
+    },
+    { st:"KRDU", slp:1011.9, vis:6, wind:{d:320,s:14,g:0}, T:9, Td:7, alt:"29.88 inHg",
+      sky:[{c:"SCT",ft:1200},{c:"BKN",ft:2500},{c:"OVC",ft:4000}], cover:"OVC", pw:"RA",
+      note:"Light rain, a lowering deck, and a wind that just backed around: a cold front finishing its business.",
+      toks:[
+        ["METAR","type","Report type","Routine hourly observation."],
+        ["KRDU","stn","Station identifier","Raleigh-Durham, North Carolina."],
+        ["281353Z","time","Day and time","13:53 UTC on the 28th."],
+        ["32014KT","wind","Wind","From 320 at 14 knots, no gusts reported. Northwest behind a front \u2014 Module 08's wind shift, in code."],
+        ["6SM","vis","Prevailing visibility","Six statute miles, held down by rain and mist rather than anything dramatic."],
+        ["-RA","wx","Present weather","Light rain."],
+        ["BR","wx","Present weather","Mist \u2014 the same water that would be called FG if visibility dropped below 5/8 SM. Reported alongside the rain, not instead of it."],
+        ["SCT012","sky","Sky condition","Scattered at 1200 feet. Low, ragged scud under the main deck; scattered still is not a ceiling."],
+        ["BKN025","sky","Sky condition","Broken at 2500 feet \u2014 the lowest broken layer, so THIS is the ceiling, and it puts the field in MVFR."],
+        ["OVC040","sky","Sky condition","Overcast at 4000 feet: the main frontal deck above the scud."],
+        ["09/07","temp","Temperature / dew point","9\u00b0C over 7\u00b0C. A 2-degree spread \u2014 cool, damp, and close to saturated, which is why the bases are so low."],
+        ["A2988","pres","Altimeter setting","29.88 inches of mercury."],
+        ["RMK","rmk","Start of remarks","Supplementary data follows."],
+        ["AO2","rmk","Station type","Automated with a precipitation discriminator."],
+        ["PRESRR","rmk","Pressure rising rapidly","The barometer is climbing fast. Combined with the wind shift, this is a frontal passage confirmed by two independent instruments."],
+        ["SLP119","rmk","Sea-level pressure","1011.9 hPa, and rising."]
+      ]
+    }
+  ];
+
+  /* =====================================================================
+     AVIATION A1.A -- THE DECODER BENCH
+     ===================================================================== */
+  var Decoder = (function(){
+    var cv = document.getElementById("cv-mt");
+    var st = {o:0, t:0};
+    var rects = [];
+    var KINDC = {type:"#9db3c9", stn:"#5fd3ff", time:"#9db3c9", wind:"#34d399",
+                 vis:"#ffb020", wx:"#ff6a45", sky:"#4a90ff", temp:"#ff6a45",
+                 pres:"#5fd3ff", rmk:"#63798f"};
+    function hexa(h,a){
+      var r=parseInt(h.substr(1,2),16), g=parseInt(h.substr(3,2),16), b=parseInt(h.substr(5,2),16);
+      return "rgba("+r+","+g+","+b+","+a+")";
+    }
+    function wrap(ctx, text, x, y, maxw, lh, measureOnly){
+      var words=text.split(" "), line="", n=0;
+      for(var i=0;i<words.length;i++){
+        var test = line ? line+" "+words[i] : words[i];
+        if(ctx.measureText(test).width>maxw && line){
+          if(!measureOnly) ctx.fillText(line,x,y+n*lh);
+          n++; line=words[i];
+        } else line=test;
+      }
+      if(line){ if(!measureOnly) ctx.fillText(line,x,y+n*lh); n++; }
+      return n;
+    }
+    function draw(){
+      var f=fit(cv,0.92), ctx=f.ctx, W=f.w, H=f.h;
+      var o=OBS[st.o];
+      if(st.t>=o.toks.length) st.t=0;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+
+      /* ---- coded line, token by token ---- */
+      var fs = clamp(W/44, 9.5, 13);
+      ctx.font = fs+"px ui-monospace, monospace";
+      ctx.textBaseline="middle"; ctx.textAlign="left";
+      var x=10, y=14+fs, lh=fs*2.05, th=fs*1.75;
+      rects=[];
+      for(var i=0;i<o.toks.length;i++){
+        var t=o.toks[i], tw=ctx.measureText(t[0]).width+10;
+        if(x+tw>W-10){ x=10; y+=lh; }
+        var col=KINDC[t[1]]||"#9db3c9", sel=(i===st.t);
+        ctx.fillStyle = sel ? hexa(col,0.28) : hexa(col,0.08);
+        ctx.fillRect(x, y-th/2, tw, th);
+        ctx.strokeStyle = sel ? col : hexa(col,0.28);
+        ctx.lineWidth = sel ? 1.6 : 1;
+        ctx.strokeRect(x+0.5, y-th/2+0.5, tw-1, th-1);
+        ctx.fillStyle = sel ? "#e4eef8" : hexa(col,0.92);
+        ctx.fillText(t[0], x+5, y+0.5);
+        rects.push({x:x, y:y-th/2, w:tw, h:th, i:i});
+        x += tw+5;
+      }
+
+      /* ---- decode card ---- */
+      var cardY = y+th/2+12, tok=o.toks[st.t], kc=KINDC[tok[1]]||"#9db3c9";
+      ctx.textBaseline="top";
+      ctx.font=Math.max(11, fs*0.92)+"px system-ui, sans-serif";
+      var lines = wrap(ctx, tok[3], 12, cardY+26, W-24, 16, true);
+      var cardH = 26+lines*16+10;
+      ctx.strokeStyle=hexa(kc,0.35); ctx.lineWidth=1;
+      ctx.strokeRect(4.5, cardY+0.5, W-9, cardH);
+      ctx.fillStyle=hexa(kc,0.05); ctx.fillRect(5, cardY+1, W-10, cardH-1);
+      ctx.fillStyle=hexa(kc,0.95);
+      ctx.font="10px ui-monospace, monospace"; ctx.textBaseline="top";
+      ctx.fillText(tok[2].toUpperCase(), 12, cardY+9);
+      ctx.font=Math.max(11, fs*0.92)+"px system-ui, sans-serif";
+      ctx.fillStyle="rgba(228,238,248,0.92)";
+      wrap(ctx, tok[3], 12, cardY+26, W-24, 16);
+
+      /* ---- the sky it describes ---- */
+      var sy = cardY+cardH+12, sh = H-sy-8;
+      if(sh>90) scene(ctx, W, sy, sh, o);
+      pushOut(o);
+    }
+
+    function scene(ctx, W, y0, h, o){
+      var px=10, pw=W*0.64, gy=y0+h-26, top=y0+14;
+      ctx.fillStyle="rgba(10,24,38,0.5)"; ctx.fillRect(4, y0, W-8, h);
+      ctx.strokeStyle="rgba(120,170,210,0.16)"; ctx.strokeRect(4.5, y0+0.5, W-9, h-1);
+      function Y(ft){
+        // square-root scale below 6000 ft so low ceilings do not pile onto the ground
+        var span=gy-top, lo=span*0.66;
+        if(ft<=6000) return gy - Math.sqrt(ft/6000)*lo;
+        return Math.max(top, gy - lo - ((ft-6000)/24000)*(span-lo));
+      }
+      // sky layers
+      var ceil = ceilOf(o.sky);
+      for(var i=0;i<o.sky.length;i++){
+        var L=o.sky[i], ly=Y(L.ft), solid=(L.c==="BKN"||L.c==="OVC"), vv=(L.c==="VV");
+        var col = vv ? "255,176,32" : (solid ? "150,190,225" : "120,160,200");
+        var frac = L.c==="FEW"?0.28 : L.c==="SCT"?0.5 : L.c==="BKN"?0.8 : 1;
+        if(vv){
+          var g=ctx.createLinearGradient(0,ly,0,gy);
+          g.addColorStop(0,"rgba(255,176,32,0.20)"); g.addColorStop(1,"rgba(255,176,32,0.06)");
+          ctx.fillStyle=g; ctx.fillRect(px, ly, pw-px, gy-ly);
+        } else {
+          var n=Math.round((pw-px)/26);
+          for(var k=0;k<n;k++){
+            if(((k*7)%10)/10 > frac) continue;
+            var cx0=px+8+k*26;
+            ctx.fillStyle="rgba("+col+","+(solid?0.42:0.26)+")";
+            ctx.beginPath(); ctx.ellipse(cx0, ly, 13, 4.5, 0, 0, Math.PI*2); ctx.fill();
+          }
+        }
+        ctx.font="9px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+        ctx.fillStyle="rgba("+col+",0.95)";
+        ctx.fillText(L.c+" "+L.ft.toLocaleString()+" ft", pw-6, ly-9);
+      }
+      // ceiling line
+      if(ceil!==null){
+        var cy=Y(ceil);
+        ctx.strokeStyle="rgba(255,106,69,0.85)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.moveTo(px,cy); ctx.lineTo(pw,cy); ctx.stroke(); ctx.setLineDash([]);
+        ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="bottom";
+        ctx.fillStyle="rgba(255,106,69,0.95)";
+        ctx.fillText("CEILING \u00b7 "+ceil+" ft", px+2, cy-3);
+      }
+      // ground + visibility ruler
+      ctx.strokeStyle="rgba(228,238,248,0.55)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(px,gy); ctx.lineTo(pw,gy); ctx.stroke();
+      var cat=catVC(o.vis, ceil);
+      var vw=(pw-px-10)*Math.min(1, Math.sqrt(o.vis/10));
+      ctx.fillStyle=hexa(CATC[cat],0.5);
+      ctx.fillRect(px+4, gy+7, Math.max(4,vw), 7);
+      ctx.strokeStyle="rgba(120,170,210,0.30)"; ctx.lineWidth=1;
+      ctx.strokeRect(px+4.5, gy+7.5, pw-px-10, 6);
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(157,179,201,0.9)";
+      ctx.fillText("VISIBILITY  "+visStr(o.vis), px+4, gy+18);
+      // right column
+      var rx=pw+14, ry=y0+16;
+      ctx.textAlign="left"; ctx.textBaseline="middle";
+      ctx.fillStyle=hexa(CATC[cat],0.22);
+      ctx.fillRect(rx, ry, W-rx-12, 30);
+      ctx.strokeStyle=CATC[cat]; ctx.lineWidth=1.4;
+      ctx.strokeRect(rx+0.5, ry+0.5, W-rx-13, 29);
+      ctx.fillStyle=CATC[cat]; ctx.font="bold 15px ui-monospace, monospace";
+      ctx.fillText(cat, rx+10, ry+16);
+      var rows=[
+        ["WIND", o.wind.s===0 ? "calm" : (o.wind.d+"\u00b0 "+o.wind.s+(o.wind.g?"G"+o.wind.g:"")+" kt")],
+        ["TEMP", o.T+"\u00b0C"],
+        ["DEW PT", o.Td+"\u00b0C"],
+        ["SPREAD", (o.T-o.Td)+"\u00b0C"],
+        ["ALTIM", o.alt],
+        ["CEILING", ceil===null ? "none" : ceil+" ft"]
+      ];
+      ctx.font="9.5px ui-monospace, monospace";
+      for(var r=0;r<rows.length;r++){
+        var yy=ry+48+r*17;
+        if(yy>y0+h-8) break;
+        ctx.fillStyle="rgba(99,121,143,0.95)"; ctx.fillText(rows[r][0], rx, yy);
+        ctx.fillStyle="rgba(228,238,248,0.92)"; ctx.textAlign="right";
+        ctx.fillText(rows[r][1], W-12, yy); ctx.textAlign="left";
+      }
+    }
+
+    function pushOut(o){
+      var ceil=ceilOf(o.sky), cat=catVC(o.vis, ceil);
+      document.getElementById("mt-pos").textContent=(st.t+1)+" / "+o.toks.length;
+      document.getElementById("mt-ceil").textContent = ceil===null ? "none" : ceil+" ft";
+      document.getElementById("mt-vis").textContent = visStr(o.vis);
+      document.getElementById("mt-wind").textContent = o.wind.s===0 ? "calm" :
+        (o.wind.d+"\u00b0 / "+o.wind.s+(o.wind.g?"G"+o.wind.g:"")+" kt");
+      var ce=document.getElementById("mt-cat");
+      ce.textContent=cat; ce.style.color=CATC[cat];
+      var why;
+      if(ceil===null) why="No broken or overcast layer at all, so there is no ceiling \u2014 visibility alone sets the category.";
+      else {
+        var byCeil = catVC(99, ceil), byVis = catVC(o.vis, null);
+        why = (byCeil===cat && byVis!==cat)
+          ? "The ceiling is the limiting factor here: "+ceil+" ft under a "+(o.sky[0].c==="VV"?"total obscuration":"broken or overcast deck")+". Visibility alone would only be "+byVis+"."
+          : (byVis===cat && byCeil!==cat)
+          ? "Visibility is the limiting factor: "+visStr(o.vis)+". The ceiling alone would only be "+byCeil+"."
+          : "Ceiling "+ceil+" ft and visibility "+visStr(o.vis)+" both land in this category \u2014 whichever is worse wins, and here they agree.";
+      }
+      document.getElementById("mt-verdict").innerHTML =
+        "<b>"+cat+" \u00b7 "+o.st+"</b>"+why+" "+o.note;
+    }
+
+    var bound=false;
+    function bind(){
+      document.getElementById("mt-obs").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.o=+b.getAttribute("data-o"); st.t=0;
+        var bs=this.querySelectorAll("button");
+        for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      document.getElementById("mt-step").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        var n=OBS[st.o].toks.length;
+        st.t = b.getAttribute("data-s")==="next" ? (st.t+1)%n : (st.t-1+n)%n;
+        draw();
+      });
+      cv.addEventListener("click", function(e){
+        var r=cv.getBoundingClientRect(), mx=e.clientX-r.left, my=e.clientY-r.top;
+        for(var i=0;i<rects.length;i++){
+          var q=rects[i];
+          if(mx>=q.x && mx<=q.x+q.w && my>=q.y && my<=q.y+q.h){ st.t=q.i; draw(); return; }
+        }
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     AVIATION A1.B -- CODE TO STATION MODEL
+     ===================================================================== */
+  var StnModel = (function(){
+    var cv = document.getElementById("cv-sm");
+    var st = {o:0};
+    function cToF(c){ return Math.round(c*9/5+32); }
+    function presCode(slp){
+      var v=Math.round(slp*10)%1000;
+      return ("00"+v).slice(-3);
+    }
+    function coverPie(ctx, cx, cy, r, cover){
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=1.8;
+      ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.stroke();
+      if(cover==="OBSC"){
+        ctx.beginPath();
+        ctx.moveTo(cx-r*0.7,cy-r*0.7); ctx.lineTo(cx+r*0.7,cy+r*0.7);
+        ctx.moveTo(cx+r*0.7,cy-r*0.7); ctx.lineTo(cx-r*0.7,cy+r*0.7);
+        ctx.stroke(); return;
+      }
+      var frac = cover==="FEW"?0.25 : cover==="SCT"?0.5 : cover==="BKN"?0.75 : cover==="OVC"?1 : 0;
+      if(frac<=0) return;
+      ctx.fillStyle="#e4eef8";
+      ctx.beginPath(); ctx.moveTo(cx,cy);
+      ctx.arc(cx,cy,r,-Math.PI/2,-Math.PI/2+frac*Math.PI*2);
+      ctx.closePath(); ctx.fill();
+    }
+    function barb(ctx, cx, cy, r, wd, ws){
+      if(ws===0){
+        ctx.strokeStyle="#e4eef8"; ctx.lineWidth=1.4;
+        ctx.beginPath(); ctx.arc(cx,cy,r+5,0,Math.PI*2); ctx.stroke();
+        return "calm \u2014 a second ring, no shaft";
+      }
+      var th=wd*Math.PI/180, ux=Math.sin(th), uy=-Math.cos(th), L=48;
+      var sx=cx+ux*r, sy=cy+uy*r, ex=cx+ux*(r+L), ey=cy+uy*(r+L);
+      ctx.strokeStyle="#e4eef8"; ctx.lineWidth=1.8;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(ex,ey); ctx.stroke();
+      // perpendicular direction for barb flags
+      var pxu=-uy, pyu=ux;
+      var spd=Math.round(ws/5)*5, pos=0, desc=[];
+      var step=8, half=8, full=13;
+      function flag(len, at){
+        var bx=ex-ux*at, by=ey-uy*at;
+        ctx.beginPath(); ctx.moveTo(bx,by);
+        ctx.lineTo(bx+pxu*len*0.86-ux*len*0.5, by+pyu*len*0.86-uy*len*0.5);
+        ctx.stroke();
+      }
+      var s=spd, nP=Math.floor(s/50); s-=nP*50;
+      var nF=Math.floor(s/10); s-=nF*10;
+      var nH=Math.floor(s/5);
+      ctx.lineWidth=1.6;
+      for(var i=0;i<nP;i++){
+        var bx=ex-ux*pos, by=ey-uy*pos;
+        ctx.fillStyle="#e4eef8";
+        ctx.beginPath(); ctx.moveTo(bx,by);
+        ctx.lineTo(bx+pxu*full-ux*full*0.5, by+pyu*full-uy*full*0.5);
+        ctx.lineTo(bx-ux*step, by-uy*step); ctx.closePath(); ctx.fill();
+        pos+=step+2;
+      }
+      for(var j=0;j<nF;j++){ flag(full, pos); pos+=step; }
+      if(nH){ if(pos===0) pos=step; flag(half*0.55, pos); }
+      if(nP) desc.push(nP+" pennant"+(nP>1?"s":"")+" (50 kt each)");
+      if(nF) desc.push(nF+" full barb"+(nF>1?"s (10 kt each)":" (10 kt)"));
+      if(nH) desc.push("1 half barb (5 kt)");
+      return desc.join(" + ")+" = "+spd+" kt from "+wd+"\u00b0";
+    }
+    function wxGlyph(ctx, cx, cy, kind){
+      ctx.strokeStyle="#5fd3ff"; ctx.fillStyle="#5fd3ff"; ctx.lineWidth=1.6;
+      function dot(dx,dy){ ctx.beginPath(); ctx.arc(cx+dx,cy+dy,2.2,0,Math.PI*2); ctx.fill(); }
+      function star(dx,dy,s){
+        for(var a=0;a<3;a++){
+          var th=a*Math.PI/3;
+          ctx.beginPath();
+          ctx.moveTo(cx+dx-Math.cos(th)*s, cy+dy-Math.sin(th)*s);
+          ctx.lineTo(cx+dx+Math.cos(th)*s, cy+dy+Math.sin(th)*s);
+          ctx.stroke();
+        }
+      }
+      if(kind==="RA"){ dot(-4,-4); dot(4,-4); dot(0,4); return "two dots \u2014 rain"; }
+      if(kind==="FG"){
+        for(var i=-1;i<=1;i++){
+          ctx.beginPath(); ctx.moveTo(cx-9, cy+i*5); ctx.lineTo(cx+9, cy+i*5); ctx.stroke();
+        }
+        return "three horizontal bars \u2014 fog";
+      }
+      if(kind==="SNBL"){ star(-4,0,6); star(6,2,4);
+        ctx.beginPath(); ctx.moveTo(cx-10,cy+9); ctx.lineTo(cx+10,cy+9);
+        ctx.lineTo(cx+5,cy+6); ctx.stroke();
+        return "snow stars + wind arrow \u2014 snow and blowing snow";
+      }
+      if(kind==="TSRA"){
+        ctx.beginPath();
+        ctx.moveTo(cx-2,cy-9); ctx.lineTo(cx-7,cy+1); ctx.lineTo(cx-1,cy+1);
+        ctx.lineTo(cx-5,cy+10); ctx.lineTo(cx+7,cy-3); ctx.lineTo(cx+1,cy-3);
+        ctx.lineTo(cx+5,cy-9); ctx.closePath(); ctx.stroke();
+        return "a lightning bolt \u2014 thunderstorm with rain";
+      }
+      return "";
+    }
+    function draw(){
+      var f=fit(cv,0.56), ctx=f.ctx, W=f.w, H=f.h;
+      var o=OBS[st.o];
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+      var cx=W*0.31, cy=H*0.5, r=18;
+      var TF=cToF(o.T), DF=cToF(o.Td), pc=presCode(o.slp);
+      var barbTxt = barb(ctx, cx, cy, r, o.wind.d, o.wind.s);
+      coverPie(ctx, cx, cy, r, o.cover);
+      ctx.font="15px ui-monospace, monospace"; ctx.textBaseline="middle";
+      ctx.textAlign="right";
+      ctx.fillStyle="#ff6a45"; ctx.fillText(String(TF), cx-26, cy-17);
+      ctx.fillStyle="#34d399"; ctx.fillText(String(DF), cx-26, cy+17);
+      ctx.textAlign="left";
+      ctx.fillStyle="#e4eef8"; ctx.fillText(pc, cx+26, cy-17);
+      var wxTxt = o.pw ? wxGlyph(ctx, cx-54, cy, o.pw) : "";
+      var visTxt="";
+      ctx.font="14px ui-monospace, monospace"; ctx.textAlign="right";
+      if(o.vis<7){
+        ctx.fillStyle="#ffb020";
+        var vs = o.vis===0.25?"1/4" : o.vis===0.5?"1/2" : o.vis===0.75?"3/4" : String(o.vis);
+        ctx.fillText(vs, cx-78, cy);
+        visTxt=vs+" \u2014 plotted only when restricted";
+      } else {
+        visTxt="omitted \u2014 nothing restricting the view";
+      }
+      // callouts
+      var lh=Math.min(34, (H-30)/7), lx=W*0.56, ly=(H-7*lh)/2;
+      var items=[
+        ["Sky cover", o.cover==="OBSC" ? "sky obscured (crossed circle)" : o.cover+" \u2014 filled in eighths", cx, cy],
+        ["Wind barb", barbTxt, cx+Math.sin(o.wind.d*Math.PI/180)*(r+40), cy-Math.cos(o.wind.d*Math.PI/180)*(r+40)],
+        ["Temperature", TF+"\u00b0F (coded "+o.T+"\u00b0C)", cx-34, cy-17],
+        ["Dew point", DF+"\u00b0F (coded "+o.Td+"\u00b0C)", cx+2, cy+17],
+        ["Pressure code", pc+" = "+o.slp.toFixed(1)+" hPa", cx+40, cy-17],
+        ["Present weather", wxTxt || "no symbol \u2014 nothing to report", cx-54, cy+6],
+        ["Visibility", visTxt, cx-78, cy+2]
+      ];
+      ctx.textBaseline="middle";
+      for(var i=0;i<items.length;i++){
+        var it=items[i], yy=ly+i*lh+lh/2;
+        ctx.strokeStyle="rgba(120,170,210,0.34)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(lx-6, yy); ctx.lineTo(it[2], it[3]); ctx.stroke();
+        ctx.fillStyle="rgba(0,191,255,0.9)";
+        ctx.beginPath(); ctx.arc(lx-6, yy, 2.4, 0, Math.PI*2); ctx.fill();
+        ctx.textAlign="left";
+        ctx.font="9.5px ui-monospace, monospace"; ctx.fillStyle="rgba(0,191,255,0.95)";
+        ctx.fillText(it[0].toUpperCase(), lx, yy-6);
+        ctx.font="10.5px system-ui, sans-serif"; ctx.fillStyle="rgba(228,238,248,0.86)";
+        var s=it[1];
+        while(ctx.measureText(s).width > W-lx-10 && s.length>6){ s=s.slice(0,-4)+"\u2026"; }
+        ctx.fillText(s, lx, yy+7);
+      }
+      document.getElementById("sm-cov").textContent = o.cover==="OBSC" ? "sky obscured" : o.cover;
+      document.getElementById("sm-barb").textContent = barbTxt;
+      document.getElementById("sm-pres").textContent = pc+" = "+o.slp.toFixed(1)+" hPa";
+      document.getElementById("sm-verdict").innerHTML =
+        "<b>"+o.st+" plotted</b>Same observation, drawn instead of spelled: "+
+        (o.cover==="OBSC" ? "a crossed circle for a sky nobody can see through" : "a circle filled to "+o.cover)+
+        ", the barb reading "+barbTxt+", and "+TF+"\u00b0F over "+DF+"\u00b0F on the left. On a real chart a hundred of these fit on one map \u2014 that is the whole point of the glyph.";
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sm-obs").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.o=+b.getAttribute("data-o");
+        var bs=this.querySelectorAll("button");
+        for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     AVIATION A2.A -- THE TAF TIMELINE
+     ===================================================================== */
+  var TafTime = (function(){
+    var cv = document.getElementById("cv-tf");
+    var st = {t:0, h:6};
+    var TAFS = [
+      { head:"TAF KMOB 281130Z 2812/2912", z0:12, stn:"KMOB",
+        pre:[
+          {s:0,e:3,  txt:"2812/2912 00000KT 1/2SM FG VV002",   vis:0.5, ceil:200,  lab:"1/2SM FG VV002"},
+          {s:3,e:5,  txt:"FM281500 09004KT 3SM BR OVC006",     vis:3,   ceil:600,  lab:"3SM BR OVC006"},
+          {s:5,e:15, txt:"FM281700 12008KT P6SM SCT030",       vis:7,   ceil:null, lab:"P6SM SCT030"},
+          {s:15,e:24,txt:"FM290300 00000KT 2SM BR BKN004",     vis:2,   ceil:400,  lab:"2SM BR BKN004"}
+        ],
+        ov:[ {s:6,e:9, kind:"TEMPO", txt:"TEMPO 2818/2821 5SM HZ", vis:5, ceil:null, lab:"5SM HZ"} ],
+        note:"A fog forecast. The FM times are the forecaster's bet on when the sun wins \u2014 and on when it loses again after midnight."
+      },
+      { head:"TAF KBHM 281130Z 2812/2912", z0:12, stn:"KBHM",
+        pre:[
+          {s:0,e:6,  txt:"2812/2912 22008KT P6SM SCT040",         vis:7, ceil:null, lab:"P6SM SCT040"},
+          {s:6,e:13, txt:"FM281800 24012G22KT P6SM BKN045",       vis:7, ceil:4500, lab:"P6SM BKN045"},
+          {s:13,e:24,txt:"FM290100 31006KT P6SM SKC",             vis:7, ceil:null, lab:"P6SM SKC"}
+        ],
+        ov:[
+          {s:8,e:11, kind:"TEMPO",  txt:"TEMPO 2820/2823 2SM +TSRA BKN015CB",      vis:2,    ceil:1500, lab:"2SM +TSRA BKN015CB"},
+          {s:9,e:11, kind:"PROB30", txt:"PROB30 2821/2823 3/4SM +TSRA GR BKN008CB",vis:0.75, ceil:800,  lab:"3/4SM +TSRA GR"}
+        ],
+        note:"A convective forecast: confident about the airmass, honest that nobody can say which hour the storm crosses the field."
+      },
+      { head:"TAF KORD 281130Z 2812/2912", z0:12, stn:"KORD",
+        pre:[
+          {s:0,e:4,  txt:"2812/2912 09012KT P6SM BKN035",             vis:7, ceil:3500, lab:"P6SM BKN035"},
+          {s:4,e:7,  txt:"BECMG 2816/2818 12010KT 5SM -SN BKN015",    vis:5, ceil:1500, lab:"5SM -SN BKN015"},
+          {s:7,e:13, txt:"FM281900 03018G28KT 1SM -SN BLSN OVC008",   vis:1, ceil:800,  lab:"1SM -SN BLSN OVC008"},
+          {s:13,e:24,txt:"FM290100 33015G25KT 3SM -SN BKN020",        vis:3, ceil:2000, lab:"3SM -SN BKN020"}
+        ],
+        ov:[ {s:9,e:13, kind:"TEMPO", txt:"TEMPO 2821/2901 1/2SM +SN BLSN VV006", vis:0.5, ceil:600, lab:"1/2SM +SN BLSN VV006"} ],
+        note:"A winter storm, degrading in stages. The BECMG is the gradual onset; the TEMPO is where the snow band actually hurts."
+      }
+    ];
+    function hexa(h,a){
+      var r=parseInt(h.substr(1,2),16), g=parseInt(h.substr(3,2),16), b=parseInt(h.substr(5,2),16);
+      return "rgba("+r+","+g+","+b+","+a+")";
+    }
+    function zLabel(taf, h){
+      var z=(taf.z0+h)%24;
+      return ("0"+z).slice(-2)+"00Z";
+    }
+    function prevAt(taf,h){
+      for(var i=taf.pre.length-1;i>=0;i--){ if(h>=taf.pre[i].s) return taf.pre[i]; }
+      return taf.pre[0];
+    }
+    function ovAt(taf,h){
+      var out=[];
+      for(var i=0;i<taf.ov.length;i++){ if(h>=taf.ov[i].s && h<taf.ov[i].e) out.push(taf.ov[i]); }
+      return out;
+    }
+    function lines(taf){
+      var all=taf.pre.map(function(g){return {s:g.s, g:g, ov:false};})
+             .concat(taf.ov.map(function(g){return {s:g.s, g:g, ov:true};}));
+      all.sort(function(a,b){ return a.s===b.s ? (a.ov?1:-1) : a.s-b.s; });
+      return all;
+    }
+    function draw(){
+      var f=fit(cv,0.80), ctx=f.ctx, W=f.w, H=f.h;
+      var taf=TAFS[st.t], h=st.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+
+      /* coded text */
+      var fs=clamp(W/50, 9, 12);
+      ctx.font=fs+"px ui-monospace, monospace"; ctx.textBaseline="top"; ctx.textAlign="left";
+      ctx.fillStyle="rgba(0,191,255,0.95)";
+      ctx.fillText(taf.head, 10, 10);
+      var L=lines(taf), pv=prevAt(taf,h), ovs=ovAt(taf,h), ty=10+fs*1.7;
+      for(var i=0;i<L.length;i++){
+        var it=L[i], active = it.ov ? (ovs.indexOf(it.g)>=0) : (it.g===pv);
+        ctx.fillStyle = active ? (it.ov ? "#ffb020" : "#e4eef8") : "rgba(157,179,201,0.45)";
+        if(active){
+          ctx.fillStyle = it.ov ? "rgba(255,176,32,0.14)" : "rgba(0,191,255,0.13)";
+          ctx.fillRect(8, ty-2, W-16, fs*1.45);
+          ctx.fillStyle = it.ov ? "#ffb020" : "#e4eef8";
+        }
+        ctx.fillText((it.ov?"  ":"  ")+it.g.txt, 10, ty);
+        ty += fs*1.55;
+      }
+
+      /* timeline */
+      var padL=40, padR=12, x0=padL, x1=W-padR;
+      function X(hr){ return x0+(hr/24)*(x1-x0); }
+      var ovH=16, nOv=taf.ov.length;
+      var ovTop=ty+14, barTop=ovTop+nOv*(ovH+3)+6, barH=26;
+      var axisY=barTop+barH+3;
+      var plotTop=axisY+18, plotBot=H-14;
+
+      // overlay bands
+      for(var k=0;k<nOv;k++){
+        var g=taf.ov[k], gy=ovTop+k*(ovH+3), c=CATC[catVC(g.vis,g.ceil)];
+        var gx=X(g.s), gw=X(g.e)-X(g.s);
+        ctx.save();
+        ctx.beginPath(); ctx.rect(gx,gy,gw,ovH); ctx.clip();
+        ctx.fillStyle=hexa(c,0.10); ctx.fillRect(gx,gy,gw,ovH);
+        ctx.strokeStyle=hexa(c,0.55); ctx.lineWidth=1;
+        for(var d=-ovH; d<gw+ovH; d+=6){
+          ctx.beginPath(); ctx.moveTo(gx+d, gy+ovH); ctx.lineTo(gx+d+ovH, gy); ctx.stroke();
+        }
+        ctx.restore();
+        ctx.strokeStyle=hexa(c,0.8); ctx.setLineDash([4,3]); ctx.lineWidth=1.2;
+        ctx.strokeRect(gx+0.5, gy+0.5, gw-1, ovH-1); ctx.setLineDash([]);
+        ctx.font="9px ui-monospace, monospace"; ctx.textBaseline="middle"; ctx.textAlign="left";
+        ctx.fillStyle=hexa(c,0.98);
+        var glab=g.kind+" \u00b7 "+g.lab, glw=ctx.measureText(glab).width;
+        if(glw < gw-9){
+          ctx.fillText(glab, gx+5, gy+ovH/2+0.5);
+        } else if(gx+gw+6+glw < W-6){
+          ctx.fillText(glab, gx+gw+6, gy+ovH/2+0.5);   // narrow band: label beside it
+        } else {
+          ctx.save(); ctx.beginPath(); ctx.rect(gx,gy,gw,ovH); ctx.clip();
+          ctx.fillText(glab, gx+4, gy+ovH/2+0.5); ctx.restore();
+        }
+      }
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+      ctx.fillStyle="rgba(99,121,143,0.95)";
+      if(nOv) ctx.fillText("OVERLAY", padL-6, ovTop+ (nOv*(ovH+3))/2);
+      ctx.fillText("PREVAIL", padL-6, barTop+barH/2);
+
+      // prevailing band
+      for(var p=0;p<taf.pre.length;p++){
+        var g2=taf.pre[p], c2=CATC[catVC(g2.vis,g2.ceil)];
+        var bx=X(g2.s), bw=X(g2.e)-X(g2.s);
+        ctx.fillStyle=hexa(c2,0.50); ctx.fillRect(bx,barTop,bw,barH);
+        ctx.strokeStyle=hexa(c2,0.95); ctx.lineWidth=1;
+        ctx.strokeRect(bx+0.5,barTop+0.5,bw-1,barH-1);
+        ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
+        ctx.fillStyle="rgba(8,19,31,0.95)";
+        var lbl=catVC(g2.vis,g2.ceil)+" \u00b7 "+g2.lab;
+        while(ctx.measureText(lbl).width>bw-8 && lbl.length>4) lbl=lbl.slice(0,-2);
+        if(bw>28) ctx.fillText(lbl, bx+4, barTop+barH/2+0.5);
+      }
+
+      // hour axis
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      for(var hr=0; hr<=24; hr+=3){
+        var ax=X(hr);
+        ctx.strokeStyle="rgba(120,170,210,0.20)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(ax, barTop+barH); ctx.lineTo(ax, plotBot); ctx.stroke();
+        ctx.fillStyle="rgba(99,121,143,0.95)";
+        ctx.fillText(zLabel(taf,hr).slice(0,2)+"Z", ax, axisY);
+      }
+
+      // ceiling trace
+      var CMAX=5000;
+      function CY(ft){ return plotBot - (Math.min(ft,CMAX)/CMAX)*(plotBot-plotTop); }
+      ctx.strokeStyle="rgba(120,170,210,0.25)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(x0,plotBot); ctx.lineTo(x1,plotBot); ctx.stroke();
+      ctx.textAlign="right"; ctx.textBaseline="middle"; ctx.font="8.5px ui-monospace, monospace";
+      [0,1000,3000,5000].forEach(function(ft){
+        var yy=CY(ft);
+        ctx.strokeStyle="rgba(120,170,210,0.10)";
+        ctx.beginPath(); ctx.moveTo(x0,yy); ctx.lineTo(x1,yy); ctx.stroke();
+        ctx.fillStyle="rgba(99,121,143,0.9)";
+        ctx.fillText(ft===5000?"5k+":(ft/1000)+"k", padL-6, yy);
+      });
+      ctx.lineWidth=2; ctx.strokeStyle="rgba(0,191,255,0.9)";
+      ctx.beginPath();
+      var started=false;
+      for(var q=0;q<taf.pre.length;q++){
+        var g3=taf.pre[q], yv = g3.ceil===null ? CY(CMAX) : CY(g3.ceil);
+        var xa=X(g3.s), xb=X(g3.e);
+        if(!started){ ctx.moveTo(xa,yv); started=true; } else { ctx.lineTo(xa,yv); }
+        ctx.lineTo(xb,yv);
+      }
+      ctx.stroke();
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      var cap="FORECAST CEILING \u00b7 ft  (top = no ceiling)", cw=ctx.measureText(cap).width;
+      ctx.fillStyle="rgba(8,19,31,0.85)"; ctx.fillRect(x0+2, plotTop+2, cw+8, 13);
+      ctx.fillStyle="rgba(0,191,255,0.85)";
+      ctx.fillText(cap, x0+6, plotTop+4.5);
+
+      // cursor
+      var cxp=X(h);
+      ctx.strokeStyle="rgba(255,255,255,0.85)"; ctx.lineWidth=1.4; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(cxp, ovTop-6); ctx.lineTo(cxp, plotBot); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle="rgba(255,255,255,0.95)"; ctx.font="9px ui-monospace, monospace";
+      ctx.textAlign = cxp>W*0.8 ? "right" : "left"; ctx.textBaseline="bottom";
+      ctx.fillText(zLabel(taf,h), cxp + (cxp>W*0.8?-4:4), ovTop-8);
+
+      /* readouts */
+      var cat=catVC(pv.vis,pv.ceil);
+      document.getElementById("tf-prev").textContent=pv.lab;
+      document.getElementById("tf-cv").textContent=
+        (pv.ceil===null?"no ceiling":pv.ceil+" ft")+" / "+(pv.vis>=7?"6+ SM":visStr(pv.vis));
+      var ce=document.getElementById("tf-cat");
+      ce.textContent=cat; ce.style.color=CATC[cat];
+      document.getElementById("tf-temp").textContent =
+        ovs.length ? ovs.map(function(g){return g.kind+" "+g.lab;}).join(" / ") : "nothing \u2014 no overlay here";
+      var msg;
+      if(ovs.length){
+        var worst=ovs[0], wc=catVC(worst.vis,worst.ceil);
+        msg="Prevailing is "+cat+": "+pv.lab+". But a "+worst.kind+" group covers this hour, so "+wc+
+            " conditions ("+worst.lab+") can come and go \u2014 expected less than half the time, in bursts under an hour. "+
+            "The overlay does NOT replace the prevailing line; both are true at once.";
+      } else {
+        msg="Prevailing is "+cat+": "+pv.lab+", and no TEMPO or PROB group covers "+zLabel(taf,h)+
+            ". This is the forecaster committing \u2014 one answer, no hedge. "+taf.note;
+      }
+      document.getElementById("tf-verdict").innerHTML="<b>"+taf.stn+" at "+zLabel(taf,h)+" \u00b7 "+cat+"</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("tf-taf").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.t=+b.getAttribute("data-t");
+        var bs=this.querySelectorAll("button");
+        for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      document.getElementById("tf-t").addEventListener("input", function(){
+        st.h=+this.value;
+        document.getElementById("tf-t-v").textContent=zLabel(TAFS[st.t], st.h);
+        draw();
+      });
+    }
+    return function(){
+      if(!bound){bind(); bound=true;}
+      document.getElementById("tf-t-v").textContent=zLabel(TAFS[st.t], st.h);
+      draw();
+    };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -7589,7 +8578,9 @@
     dspace:    function(){ SpaceWx(); },
     dionos:    function(){ SkyMir(); },
     dblack:    function(){ AbsMap(); },
-    dtropo:    function(){ Duct(); }
+    dtropo:    function(){ Duct(); },
+    ametar:    function(){ Decoder(); StnModel(); },
+    ataf:      function(){ TafTime(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
