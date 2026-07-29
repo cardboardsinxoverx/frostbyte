@@ -3467,6 +3467,40 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     fs = s3fs.S3FileSystem(anon=True)
     H = 35785831.0                       # perspective_point_height (m); rad*H -> metres
 
+    # Tile-level progress. 88 tiles x 2 channels per frame used to run silent for
+    # minutes, which on a slow link is indistinguishable from a hang. Throttled to
+    # roughly one line per 15s per channel so 12 workers don't flood the terminal,
+    # and cache hits are counted separately -- a warm re-run should look obviously
+    # different from a cold one. Never allowed to raise: progress must not be able
+    # to break a render.
+    import re as _re
+    import threading as _threading
+    _m = _re.search(r'(M1C\d+)', urls[0]) if urls else None
+    _lbl = _m.group(1) if _m else 'ISatSS'
+    _tot = len(urls)
+    _prog = {'hit': 0, 'net': 0, 'mb': 0.0, 't0': time.monotonic(), 'last': 0.0}
+    _plock = _threading.Lock()
+
+    def _note(payload, was_cached):
+        try:
+            with _plock:
+                _prog['hit' if was_cached else 'net'] += 1
+                try:
+                    _prog['mb'] += (os.path.getsize(payload) if isinstance(payload, str)
+                                    else len(payload)) / 1048576.0
+                except OSError:
+                    pass
+                n = _prog['hit'] + _prog['net']
+                now = time.monotonic()
+                if n >= _tot or now - _prog['last'] >= 15.0:
+                    _prog['last'] = now
+                    logging.info(
+                        f"ISatSS {_lbl}: {n}/{_tot} tiles ({_prog['hit']} cached, "
+                        f"{_prog['net']} fetched, {_prog['mb']:.0f} MB, "
+                        f"{now - _prog['t0']:.0f}s)")
+        except Exception:
+            pass
+
     def _fetch(u):
         """Cached local path when fb_goes_cache can supply one, else raw bytes off
         S3. That module keys on the S3 object path and is satellite-agnostic, so
@@ -3476,12 +3510,16 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
         miss or failure, so a broken cache costs speed and never a render."""
         if _goes_cache is not None:
             try:
+                was_cached = _goes_cache.lookup(u) is not None
                 p = _goes_cache.store(u, fs=fs, min_bytes=1024)
                 if p:
+                    _note(p, was_cached)
                     return p
             except Exception:
                 pass
-        return fs.cat_file(u)
+        b = fs.cat_file(u)
+        _note(b, False)
+        return b
 
     s = max(1, int(tile_stride))
     tiles = []
