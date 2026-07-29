@@ -45,7 +45,18 @@ try:
     from fb_watermark import draw_map_watermark
 except Exception:
     draw_map_watermark = None
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
+# Shared meteogram furniture (caption legends, night shading, adaptive time
+# axis, gap handling, twin-axis overlays) -- see fb_meteogram.py.
+try:
+    import fb_meteogram as fbm
+except Exception:                                        # noqa: BLE001
+    fbm = None
 from matplotlib.patches import Patch, FancyBboxPatch
+from matplotlib.lines import Line2D
 from matplotlib.ticker import FormatStrFormatter
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 import matplotlib.colors as mcolors
@@ -71,6 +82,7 @@ TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 # ====================================================================
 GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
 GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
+WIND_DIR_COLOR = '#4DD2FF'  # direction dots -- one tone; speed is the trace
 
 plt.rcParams.update({
     'text.color': 'white',
@@ -690,12 +702,28 @@ def generate_meteogram(icao, hoursback):
                 ribbon_conditions.append(fb_wxicons.condition_from_metar(
                     row.get('wx_groups') or [], row.get('cloud_layers') or [], day))
 
+        # Station time zone drives the local-time axis and the night shading;
+        # both fall back to UTC when the API gave us no position.
+        tz = fbm.local_tz(stn_lat, stn_lon) if (fbm and stn_lat is not None) else timezone.utc
+
+        # Outages get an explicit break rather than a straight line drawn across
+        # hours the station never reported. Only the traced series need it --
+        # the scatter/bar/symbol panels read non-numeric columns per row and
+        # must keep the untouched frame.
+        gaps = fbm.find_gaps(df['time']) if fbm else []
+        _line_cols = ['time', 'tempF', 'dewF', 'wet_bulb', 'heat_index',
+                      'wind_chill', 'pressure', 'relative_humidity']
+        line_df = fbm.break_gaps(df[_line_cols]) if fbm else df
+
         fig = plt.figure(figsize=(20, 20))
         fig.set_facecolor(FIG_BG_COLOR)
 
-        # Row 0 is the slim Sky & Weather ribbon; the six data panels follow.
-        gs = fig.add_gridspec(7, 2, width_ratios=[1, 0.03],
-                              height_ratios=[0.40] + [1] * 6, wspace=0.05)
+        # Row 0 is the slim Sky & Weather ribbon, the six data panels follow,
+        # and the last row belongs to the summary block (its own row so a longer
+        # summary can't walk into the tick labels). Single column since the wind
+        # colorbar was retired -- the panels get that width back.
+        gs = fig.add_gridspec(8, 1,
+                              height_ratios=[0.40] + [1] * 6 + [0.55])
         axs = []
         for i in range(6):
             ax = fig.add_subplot(gs[i + 1, 0])
@@ -704,19 +732,27 @@ def generate_meteogram(icao, hoursback):
             axs.append(ax)
         ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
         ribbon_ax.set_facecolor(AXES_BG_COLOR)
-        cax = fig.add_subplot(gs[2, 1])
+        summary_ax = fig.add_subplot(gs[7, 0])
 
         # 0. Temperature Plots
         if not df[['tempF', 'dewF']].isnull().all().any():
             plt.sca(axs[0])
-            plt.plot(df['time'], df['tempF'], label='Temperature (°F)', linewidth=3, color='#FF6B6B')
-            plt.plot(df['time'], df['dewF'], label='Dewpoint (°F)', linewidth=3, color='#6BCB77')
-            plt.plot(df['time'], df['wet_bulb'], label='Wet Bulb (°F)', linewidth=3, linestyle='dotted', color='#4D96FF')
-            plt.plot(df['time'], df['heat_index'], label='Heat Index (°F)', linestyle='--', color='#C780FA')
-            plt.plot(df['time'], df['wind_chill'], label='Wind Chill (°F)', linestyle='--', color='cyan')
+            plt.plot(line_df['time'], line_df['tempF'], label='Temperature', linewidth=3, color='#FF6B6B')
+            plt.plot(line_df['time'], line_df['dewF'], label='Dewpoint', linewidth=3, color='#6BCB77')
+            plt.plot(line_df['time'], line_df['wet_bulb'], label='Wet Bulb', linewidth=3, linestyle='dotted', color='#4D96FF')
+            plt.plot(line_df['time'], line_df['heat_index'], label='Heat Index', linestyle='--', color='#C780FA')
+            plt.plot(line_df['time'], line_df['wind_chill'], label='Wind Chill', linestyle='--', color='cyan')
             axs[0].set_ylabel('Temperature (°F)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
-            legend0 = axs[0].legend(loc='upper left', fontsize=10, frameon=True, title='Temperature / Dewpoint')
-            style_legend(legend0)
+            if fbm:
+                fbm.annotate_extremes(axs[0], df['time'], df['tempF'],
+                                      color='#FF6B6B', fmt='{:.0f}°F',
+                                      text_outline=TEXT_OUTLINE)
+                # Only worth the ink when the period actually goes near freezing.
+                if np.nanmin(df['tempF'].values) <= 45 and np.nanmax(df['tempF'].values) >= 20:
+                    fbm.freezing_line(axs[0], text_outline=TEXT_OUTLINE)
+                fbm.caption_legend(axs[0], text_outline=TEXT_OUTLINE)
+            else:
+                style_legend(axs[0].legend(loc='upper left', fontsize=10, frameon=True))
         else:
             axs[0].axhline(0, color='white')
             axs[0].set_ylabel('Temperature (°F)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
@@ -726,66 +762,51 @@ def generate_meteogram(icao, hoursback):
         plot_wind = valid_wind_data[valid_wind_data['wind_speed'] >= 1]
 
         if not plot_wind.empty:
-            # Filter for significant gusts
-            gust_data = plot_wind.dropna(subset=['wind_gusts'])
-            gust_data = gust_data[(gust_data['wind_gusts'] >= 10) & (gust_data['wind_gusts'] >= (gust_data['wind_speed'] + 5))]
-
-            # Calculate max color scale across BOTH sustained and gusts so colors are accurate
-            vmin = plot_wind['wind_speed'].min()
-            vmax_sustained = plot_wind['wind_speed'].max()
-            vmax_gusts = gust_data['wind_gusts'].max() if not gust_data.empty else vmax_sustained
-            vmax = max(vmax_sustained, vmax_gusts)
-
-            # Plot Sustained
-            scatter = axs[1].scatter(plot_wind['time'], plot_wind['wind_direction'],
-                                     c=plot_wind['wind_speed'], cmap='turbo', label='Wind Speed (knots)',
-                                     s=150, zorder=2,
-                                     vmin=vmin if vmin <= vmax else 0, vmax=vmax if vmin <= vmax else 10)
-
-            # Plot Gusts
-            if not gust_data.empty:
-                # Color map the X to match the actual gust speed
-                axs[1].scatter(gust_data['time'], gust_data['wind_direction'],
-                               c=gust_data['wind_gusts'], cmap='turbo', marker='x', s=100, linewidth=2.5,
-                               zorder=3,
-                               vmin=vmin if vmin <= vmax else 0, vmax=vmax if vmin <= vmax else 10,
-                               label='Wind Gusts (knots)')
-
-                # Add text annotation for the actual speed right next to the X
-                for _, row in gust_data.iterrows():
-                    y_pos = row['wind_direction']
-                    # Shift text down if it's near the very top of the chart to prevent clipping
-                    y_offset = -20 if y_pos > 330 else 18
-                    axs[1].text(row['time'], y_pos + y_offset, f"{int(row['wind_gusts'])}",
-                                color='white', fontsize=10, ha='center', va='center',
-                                weight='bold', path_effects=TEXT_OUTLINE)
-
-            cbar = fig.colorbar(scatter, cax=cax)
-            cbar.set_label('Wind Speed (knots)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
-            cbar.ax.tick_params(colors='white')
-            cbar.outline.set_edgecolor(GLASS_ACCENT)
-            cbar.outline.set_linewidth(2.0)
-            for label in cbar.ax.get_yticklabels():
-                label.set_path_effects(TEXT_OUTLINE)
-                label.set_fontweight('bold')
+            # Dots carry DIRECTION and nothing else. Speed used to be a turbo
+            # ramp on these markers, keyed by a colorbar in its own figure
+            # column -- but the sustained trace below states the same number
+            # outright, so the ramp was one encoding too many and the colorbar
+            # was a whole column spent on a key for it. The gust X's went for
+            # the same reason: they only repeated the direction of the dot
+            # underneath them.
+            axs[1].scatter(plot_wind['time'], plot_wind['wind_direction'],
+                           color=WIND_DIR_COLOR, edgecolor='#0B1622', linewidth=0.8,
+                           label='Direction', s=150, zorder=2)
 
             axs[1].set_yticks([0, 90, 180, 270, 360])
             axs[1].set_yticklabels(['N', 'E', 'S', 'W', 'N'])
             axs[1].set_ylim(0, 360)
             axs[1].set_ylabel('Wind Direction (°)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
-            legend1 = axs[1].legend(loc='upper left', fontsize=10, frameon=True, title='Wind')
-            style_legend(legend1)
+            if fbm:
+                # Speed in knots on a twin axis: the turbo dots give the shape
+                # at a glance, the trace gives the actual number.
+                speed_src = fbm.break_gaps(
+                    df[['time', 'wind_speed', 'wind_gusts']])
+                twin1 = fbm.speed_axis(axs[1], speed_src['time'],
+                                       speed_src['wind_speed'],
+                                       speed_src['wind_gusts'],
+                                       accent=GLASS_ACCENT,
+                                       text_outline=TEXT_OUTLINE)
+                h, l = axs[1].get_legend_handles_labels()
+                if twin1 is not None:
+                    th, tl = twin1.get_legend_handles_labels()
+                    h, l = h + th, l + tl
+                fbm.caption_legend(axs[1], h, l, text_outline=TEXT_OUTLINE)
+            else:
+                style_legend(axs[1].legend(loc='upper left', fontsize=10, frameon=True))
         else:
             axs[1].axhline(0, color='white')
             axs[1].set_ylabel('Wind Direction (°)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
         # 2. Pressure Plot
+        # Single-series panels carry no legend: the y label already names the
+        # trace, so the box was pure furniture sitting on the data.
         if not df['pressure'].isnull().all():
-            axs[2].plot(df['time'], df['pressure'], label='Pressure (hPa)', linewidth=3, color='#E066FF')
+            axs[2].plot(line_df['time'], line_df['pressure'], label='Pressure (hPa)', linewidth=3, color='#E066FF')
             axs[2].set_ylabel('Pressure (hPa)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
             axs[2].yaxis.set_major_formatter(FormatStrFormatter('%.2f'))
-            legend2 = axs[2].legend(loc='upper left', fontsize=10, frameon=True, title='Pressure')
-            style_legend(legend2)
+            if not fbm:
+                style_legend(axs[2].legend(loc='upper left', fontsize=10, frameon=True))
         else:
             axs[2].axhline(0, color='white')
             axs[2].set_ylabel('Pressure (hPa)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
@@ -795,9 +816,11 @@ def generate_meteogram(icao, hoursback):
         axs[3].scatter(df['time'], df['mid_clouds'], color='#4D96FF', label='Mid Clouds', marker='o')
         axs[3].scatter(df['time'], df['high_clouds'], color='#FF6B6B', label='High Clouds', marker='^')
         axs[3].scatter(df['time'], df['vertical_visibility'], color='#C780FA', label='Vertical Visibility', marker='v')
-        axs[3].set_ylabel('Cloud Cover (ft)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
-        legend3 = axs[3].legend(loc='upper left', fontsize=10, frameon=True, title='Cloud Cover')
-        style_legend(legend3)
+        axs[3].set_ylabel('Cloud Base (ft)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
+        if fbm:
+            fbm.caption_legend(axs[3], text_outline=TEXT_OUTLINE)
+        else:
+            style_legend(axs[3].legend(loc='upper left', fontsize=10, frameon=True))
         axs[3].set_ylim(0)
 
         # 4. Precipitation Plot
@@ -822,8 +845,22 @@ def generate_meteogram(icao, hoursback):
                 Patch(facecolor='#C780FA', edgecolor='white', label='Freezing Rain'),
                 Patch(facecolor='#FF6B6B', edgecolor='white', label='Sleet')
             ]
-            legend4 = axs[4].legend(handles=legend_elements, loc='upper left', fontsize=10, frameon=True, title='Precipitation Types')
-            style_legend(legend4)
+            if fbm:
+                # Hourly bars answer "how hard"; the running total answers
+                # "how much has fallen", which is what a storm total is.
+                twin4, _acc = fbm.accumulation_axis(
+                    axs[4], precip_data['time'], precip_data['hourly_precipitation_in'],
+                    accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
+                handles = list(legend_elements)
+                if twin4 is not None:
+                    handles.append(Line2D([], [], color='#FFFFFF', linewidth=2.2,
+                                          drawstyle='steps-post', label='Accumulated'))
+                fbm.caption_legend(axs[4], handles,
+                                   [h.get_label() for h in handles],
+                                   text_outline=TEXT_OUTLINE)
+            else:
+                style_legend(axs[4].legend(handles=legend_elements, loc='upper left',
+                                           fontsize=10, frameon=True))
         else:
             axs[4].axhline(0, color='white')
             axs[4].set_ylabel('Precipitation (in)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
@@ -868,15 +905,15 @@ def generate_meteogram(icao, hoursback):
 
         # 5. Relative Humidity
         if not df['relative_humidity'].isnull().all():
-            rh_array = df['relative_humidity'].values
+            rh_array = line_df['relative_humidity'].values
             rh_band = 5
             rh_lower = np.maximum(0, rh_array - rh_band)
             rh_upper = np.minimum(100, rh_array + rh_band)
-            axs[5].fill_between(df['time'], rh_lower, rh_upper, color='#4D96FF', alpha=0.3, label='RH Range')
-            axs[5].plot(df['time'], rh_array, color='#4D96FF', label='Relative Humidity (%)', linewidth=2)
+            axs[5].fill_between(line_df['time'], rh_lower, rh_upper, color='#4D96FF', alpha=0.3, label='RH Range')
+            axs[5].plot(line_df['time'], rh_array, color='#4D96FF', label='Relative Humidity (%)', linewidth=2)
             axs[5].set_ylabel('Relative Humidity (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
-            legend5 = axs[5].legend(loc='upper left', fontsize=10, frameon=True, title='Relative Humidity')
-            style_legend(legend5)
+            if not fbm:
+                style_legend(axs[5].legend(loc='upper left', fontsize=10, frameon=True))
             axs[5].set_ylim(0, 100)
         else:
             axs[5].axhline(0, color='white')
@@ -909,23 +946,34 @@ def generate_meteogram(icao, hoursback):
                 precip_text += f"  |  Max Gust: {max_gust:.1f} knots"
 
             precip_text += f"\nAverage RH:  {avg_rh:.1f}%\n"
+            if gaps:
+                precip_text += (f"Observation gaps:  {len(gaps)} "
+                                f"(hatched on the panels)\n")
 
-            # Moved Y coordinate down from -0.35 to -0.45 to fully clear the date tick labels
-            axs[5].text(
-                0.5, -0.45, precip_text, transform=axs[5].transAxes,
-                fontsize=11, verticalalignment='top', horizontalalignment='center', color='white', weight='bold',
-                bbox=dict(boxstyle='round,pad=0.6', facecolor=GLASS_FILL, alpha=0.85, edgecolor=GLASS_ACCENT, linewidth=2.0),
-                path_effects=TEXT_OUTLINE
-            )
+            if fbm:
+                fbm.summary_panel(summary_ax, precip_text, accent=GLASS_ACCENT,
+                                  fill=GLASS_FILL, text_outline=TEXT_OUTLINE)
+            else:
+                summary_ax.axis('off')
+                summary_ax.text(
+                    0.5, 0.98, precip_text, transform=summary_ax.transAxes,
+                    fontsize=11, verticalalignment='top', horizontalalignment='center', color='white', weight='bold',
+                    bbox=dict(boxstyle='round,pad=0.6', facecolor=GLASS_FILL, alpha=0.85, edgecolor=GLASS_ACCENT, linewidth=2.0),
+                    path_effects=TEXT_OUTLINE
+                )
+        else:
+            summary_ax.axis('off')
+
+        # Night / civil-twilight shading and the outage hatching go on before
+        # the axis chrome so the panel rims and grid stay on top of them.
+        if fbm and not df.empty:
+            fbm.shade_night([ribbon_ax] + axs, df['time'].min(), df['time'].max(),
+                            stn_lat, stn_lon)
+            fbm.mark_gaps(axs, gaps, label_ax=axs[0], text_outline=TEXT_OUTLINE)
 
         # Final Formatting
         for ax in axs:
-            ax.xaxis.set_major_locator(mdates.HourLocator(interval=12))
-            ax.xaxis.set_minor_locator(mdates.HourLocator(interval=3))
-            ax.xaxis.set_major_formatter(mdates.DateFormatter('%d %H:%M'))
-            ax.tick_params(axis='x', labelbottom=True, colors='white')
             ax.tick_params(axis='y', colors='white')
-            plt.setp(ax.get_xticklabels(), path_effects=TEXT_OUTLINE, rotation=60, fontsize=9, ha='right', weight='bold')
             plt.setp(ax.get_yticklabels(), path_effects=TEXT_OUTLINE, weight='bold')
 
             # Cyan GLASS_ACCENT panel outlines (tropical_wpac style)
@@ -942,8 +990,20 @@ def generate_meteogram(icao, hoursback):
                         if i % 2 == 0:
                             ax.axhspan(y_ticks_filtered[i], y_ticks_filtered[i+1], color='#383838', alpha=0.4, zorder=0)
 
-        for spine in cax.spines.values():
-            spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+        # Time axis last: it needs every panel already populated so the tick
+        # density can be picked from the real span.
+        if fbm and not df.empty:
+            fbm.time_axis(axs, df['time'].min(), df['time'].max(), tz=tz,
+                          accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE,
+                          utc_row_ax=axs[-1], xlabel_ax=axs[-1])
+        else:
+            for ax in axs:
+                ax.xaxis.set_major_locator(mdates.HourLocator(interval=12))
+                ax.xaxis.set_minor_locator(mdates.HourLocator(interval=3))
+                ax.xaxis.set_major_formatter(mdates.DateFormatter('%d %H:%M'))
+                ax.tick_params(axis='x', labelbottom=True, colors='white')
+                plt.setp(ax.get_xticklabels(), path_effects=TEXT_OUTLINE,
+                         rotation=60, fontsize=9, ha='right', weight='bold')
 
         # Ribbon panel chrome: no y ticks, no date labels (the panels below
         # carry those), same cyan rim as the rest of the stack.
@@ -955,7 +1015,9 @@ def generate_meteogram(icao, hoursback):
         for spine in ribbon_ax.spines.values():
             spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
-        gs.update(hspace=0.5, left=0.05, right=0.95, top=0.95, bottom=0.15)
+        # Roomier gutters than the old layout: they now carry both the caption
+        # legends above each panel and that panel's own time labels.
+        gs.update(hspace=0.62, left=0.05, right=0.95, top=0.95, bottom=0.045)
 
         # Condition symbols go on AFTER gs.update: the ribbon's final width and
         # height decide the icon zoom and how many runs fit without colliding.
@@ -980,6 +1042,10 @@ def generate_meteogram(icao, hoursback):
         filename = f'meteogram_{icao}_{utc_time.strftime("%Y%m%d_%H%M")}.png'
         out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
 
+        # Anti-tamper texture, same as the forecast meteogram (this chart was
+        # the odd one out in the family).
+        if draw_dynamic_background:
+            draw_dynamic_background(fig, panels=[ribbon_ax] + axs)
         # FrostByte watermark, bottom-left of the panel stack's lowest panel.
         if draw_map_watermark:
             draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)

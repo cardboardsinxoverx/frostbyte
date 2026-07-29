@@ -67,12 +67,27 @@ def test_co_location():
     check("SRH comes from that hour", mo["effective_srh_m2s2"] == 154.7)
     check("CIN comes from that hour", mo["mlcin_jkg"] == -28.1)
 
-    # Every headline value must be findable in ONE source row.
+    # Every headline value must be findable in ONE source row. The `headline_*`
+    # fields are the exception BY CONSTRUCTION — they are chosen from the row's
+    # parcels rather than copied from a key — so they are checked against
+    # _parcel() on that same row instead of against the raw dict.
     src = [r for r in rows if r["valid_utc"] == mo["valid_utc"]][0]
+    _derived = ("headline_parcel", "headline_cape_jkg", "headline_cin_jkg",
+                "elevated")
     mismatched = [k for k, v in mo.items()
-                  if k != "valid_utc" and src.get(k) != v]
+                  if k != "valid_utc" and k not in _derived and src.get(k) != v]
     check("no value is stitched from another hour", not mismatched,
           f"mismatched: {mismatched}" if mismatched else "all from 02:00Z")
+
+    lbl, cape, cin, elev = cd._parcel(src)
+    check("the headline parcel is that hour's own parcel",
+          (mo.get("headline_parcel"), mo.get("headline_cape_jkg"),
+           mo.get("headline_cin_jkg"), mo.get("elevated")) == (lbl, cape, cin, elev),
+          f"{mo.get('headline_parcel')} {mo.get('headline_cape_jkg')} / "
+          f"CIN {mo.get('headline_cin_jkg')}")
+    check("the headline CAPE and CIN are one parcel's own pair",
+          mo.get("headline_cape_jkg") == 2208 and mo.get("headline_cin_jkg") == -28.1,
+          "never a CAPE from one parcel beside a CIN from another")
 
     check("peak instability reported separately", s["peak_instability_jkg"] == 2662)
     check("peak instability keeps its own time",
@@ -194,6 +209,233 @@ def test_ingredients_are_not_model_written():
           "a header with no numbers under it is worse than no block")
 
 
+def _day(i, label, dtext, dpop, ntext, npop):
+    return {"day_index": i, "label": label,
+            "day": {"forecast": dtext, "precip_chance_pct": dpop},
+            "night": {"forecast": ntext, "precip_chance_pct": npop}}
+
+
+# The Rome 7-day that produced a convective near-term paragraph under a sunny
+# icon: dry through Friday, then a stalled front from Saturday on.
+_ROME = [
+    _day(0, "TODAY", "SUNNY", 3, "CLEAR", 0),
+    _day(1, "THU", "SUNNY", 0, "CLEAR", 0),
+    _day(2, "FRI", "M. SUNNY", 0, "P. CLOUDY", 14),
+    _day(3, "SAT", "NUM. STORMS", 66, "NUM. STORMS", 72),
+    _day(4, "SUN", "NUM. STORMS", 68, "NUM. STORMS", 68),
+    _day(5, "MON", "SCT. STORMS", 54, "SCT. STORMS", 54),
+    _day(6, "TUE", "SCT. STORMS", 55, "SCT. STORMS", 55),
+]
+
+
+def test_convective_gate():
+    """A dry period must not be allowed to carry convective language.
+
+    The sounding blocks are point diagnostics — they describe the air whether or
+    not anything fires in it — so on a 3-percent day the writer will happily
+    spend the near term on CAPE, capping and storm mode. The gate is computed
+    from the forecast the poster prints, not left to the model's judgment.
+    """
+    print("\nconvective gate (dry periods must not carry convection)")
+    g = cd.convective_gate(_ROME, {"day3": "General Thunderstorms"})
+    for p in ("today", "tonight", "Thursday", "Thursday night", "Friday"):
+        check(f"'{p}' forbidden", p in g["forbidden"])
+    check("Friday night forbidden at 14 percent", "Friday night" in g["forbidden"],
+          f"floor is {cd.CONVECTIVE_POP_FLOOR} percent")
+    for p in ("Saturday", "Saturday night", "Sunday", "Monday", "Tuesday"):
+        check(f"'{p}' allowed", p in g["allowed"])
+    check("general thunder is not a risk area",
+          not any(x["spc_risk_area_this_day"] for x in g["periods"]),
+          "TSTM is the absence of a risk area, and the usual way a dry day "
+          "acquires a storm sentence")
+    check("mixed week is not all-dry", g["all_periods_forbidden"] is False)
+
+    # A risk area overrides a dry-looking forecast: SPC Day 2 is day_index 1.
+    g2 = cd.convective_gate(_ROME, {"day2": "Marginal (1/5)"})
+    check("SPC risk area opens both of that day's periods",
+          "Thursday" in g2["allowed"] and "Thursday night" in g2["allowed"])
+    check("a risk area does not open the neighbouring day",
+          "today" in g2["forbidden"] and "Friday" in g2["forbidden"])
+
+    # Storm wording wins over a low chance: the poster labels these itself.
+    g3 = cd.convective_gate([_day(0, "TODAY", "ISO. STORMS", 15, "CLEAR", 0)])
+    check("storm wording beats a below-floor chance", "today" in g3["allowed"])
+    check("the clear night beside it stays forbidden", "tonight" in g3["forbidden"])
+
+    g4 = cd.convective_gate(_ROME[:3])
+    check("an entirely dry week is flagged", g4["all_periods_forbidden"] is True,
+          "the discussion should then contain no convective sentence at all")
+
+    print("\ngate leak detection")
+    leak = ("HRRR point instability peaks near 2,980 J/kg by 8 PM but effective "
+            "bulk shear of just 27.3 kt is enough to build storms, not organize "
+            "them, and the low-level cap is the strongest of the period.")
+    found = cd._gate_leak(leak, g, {0})
+    check("the real leaked paragraph is caught", bool(found), ", ".join(found))
+    check("clean dry prose is not flagged", not cd._gate_leak(
+        "Today is the warmest day of the week at 92 under mostly sunny skies, "
+        "with light north winds and dewpoints backing into the 60s.", g, {0}))
+    _spans = dict(cd.SECTION_SPANS)
+    check("the two sections partition all seven days",
+          _spans["near_term"] | _spans["extended"] == set(range(7))
+          and not (_spans["near_term"] & _spans["extended"]),
+          f"{sorted(_spans['near_term'])} + {sorted(_spans['extended'])} — "
+          "day 2 used to belong to neither")
+    check("the same words in the extended span are not flagged",
+          not cd._gate_leak(leak, g, _spans["extended"]),
+          "Saturday onward is allowed, so convection there is correct")
+    check("apply_gate reports the near-term leak",
+          [k for k, _t in cd.apply_gate({"convective_gate": g},
+                                        {"near_term": leak, "extended": ""})]
+          == ["near_term"])
+    check("no gate in the payload disables enforcement",
+          cd.apply_gate({}, {"near_term": leak}) == [])
+
+    print("\ngate enforcement (whole sentences, or nothing)")
+    # What Qwen3-8B actually wrote for Rome on 2026-07-29 with the gate block in
+    # the prompt: no parameter values any more, but still a storm sentence on a
+    # 6-percent day. The last sentence is the leak and must not survive.
+    real = ("Today and tonight will be dry with mostly sunny skies and "
+            "comfortable temperatures. Highs will reach 92F today, dropping to "
+            "69F by night. Winds stay light out of the north through the "
+            "evening. Thunderstorms are possible later this afternoon, mainly "
+            "south of the CWA, with the best chance for severe weather in that "
+            "region.")
+    disc = {"near_term": real, "extended": ""}
+    hits = cd.apply_gate({"convective_gate": g}, disc)
+    check("the storm sentence is removed", "Thunderstorm" not in disc["near_term"])
+    check("the dry prose around it survives",
+          "mostly sunny skies" in disc["near_term"]
+          and "92F today" in disc["near_term"]
+          and "Winds stay light" in disc["near_term"])
+    check("what was dropped is reported back", len(hits) == 1 and len(hits[0][1]) == 1)
+    check("re-running is a no-op", cd.apply_gate({"convective_gate": g}, disc) == [])
+
+    # The conservative cases: enforcement must decline rather than mangle.
+    only = {"near_term": "Isolated storms are possible this afternoon."}
+    cd.apply_gate({"convective_gate": g}, only)
+    check("a one-sentence section is left alone",
+          only["near_term"] == "Isolated storms are possible this afternoon.",
+          "a section emptied to nothing is worse than a wrong sentence")
+    every = {"near_term": ("Storms are possible today. More storms follow "
+                           "tonight. Thunder is likely again after dark.")}
+    cd.apply_gate({"convective_gate": g}, every)
+    check("a section that is nothing BUT leak is left alone",
+          "Storms are possible today." in every["near_term"])
+    # A bold phrase straddling the cut: dropping the second sentence would leave
+    # one marker behind, which the card renders as literal asterisks.
+    bold = {"near_term": ("Today is **sunny and warm at 92 degrees. Storms are "
+                          "possible** later on. Winds stay light from the north "
+                          "all day, and it stays comfortable outside with "
+                          "dewpoints down in the 60s through the evening.")}
+    before = bold["near_term"]
+    cd.apply_gate({"convective_gate": g}, bold)
+    check("a cut that would unbalance bold markers is declined",
+          bold["near_term"] == before,
+          "broken markup renders as literal asterisks on the card")
+
+    # Degenerate inputs: a missing period must not crash or silently open.
+    check("empty day list is inert", cd.convective_gate([])["periods"] == [])
+    pending = cd.convective_gate(
+        [_day(0, "TODAY", "FCST PENDING", None, "FCST PENDING", None)])
+    check("a pending period is forbidden, not allowed",
+          pending["forbidden"] == ["today", "tonight"],
+          "no data is not evidence of storms")
+
+
+def test_dry_day_panel():
+    """On a fully dry day the rail must not print a convective grid.
+
+    The prose gate stopped the writer asserting storms under a sunny icon; the
+    app was still doing it itself, from exact numbers, which reads as the
+    authoritative part of the page.
+    """
+    print("\ndry-day conditions panel")
+    payload = {
+        "seven_day": [{"day_index": 0, "label": "TODAY",
+                       "astro": "6:49 AM ↑ 8:44 PM ↓",
+                       "day": {"high_f": 92, "forecast": "SUNNY",
+                               "precip_chance_pct": 3, "wind": "N 0 to 5 mph"},
+                       "night": {"low_f": 69, "forecast": "CLEAR",
+                                 "precip_chance_pct": 0, "wind": "N 0 mph"}}],
+        "hourly_by_day": [{"date": "2026-07-29", "temp_range_f": [77, 91],
+                           "dewpoint_range_f": [70, 75],
+                           "peak_heat_index_f": 99}],
+        "air_quality_pollen": {"aqi": 61, "uv": 2, "pollen": "Low Pollen"},
+    }
+    payload["convective_gate"] = cd.convective_gate(payload["seven_day"])
+    check("today is gated off", cd._gated_off(payload["convective_gate"], {0}))
+
+    tiles = dict((t[0], (t[1], t[2])) for t in cd.conditions_tiles(payload))
+    for label in ("High", "Tonight's low", "Heat index", "Dewpoint", "Wind",
+                  "Rain chance", "Air quality", "UV index"):
+        check(f"tile present: {label}", label in tiles, str(tiles.get(label)))
+    check("the high is the period high, not the hourly max",
+          tiles.get("High") == ("92", "°F"), "hourly tops out at 91")
+    check("dewpoint is a range", tiles.get("Dewpoint") == ("70–75", "°F"))
+    check("wind is compacted", tiles.get("Wind") == ("N 0–5", "mph"))
+    check("AQI carries its category", tiles.get("Air quality") == ("61", "moderate"))
+    check("UV is marked as a current reading",
+          tiles.get("UV index") == ("2", "now"),
+          "open-meteo gives `current=uv_index`, not the day's peak")
+    check("sun times are relabelled, not passed through",
+          cd._sun_note(payload) == "SUNRISE 6:49 AM  ·  SUNSET 8:44 PM",
+          "the poster's arrow glyphs are not in every card font")
+
+    # Heat index: co-located, and absent when it says nothing.
+    check("heat index off a real pair", cd.heat_index_f(91, 72) == 99,
+          str(cd.heat_index_f(91, 72)))
+    check("no heat index below 80F", cd.heat_index_f(72, 68) is None)
+    check("no heat index without a dewpoint", cd.heat_index_f(95, None) is None)
+    flat = dict(payload, hourly_by_day=[{"peak_heat_index_f": 92}])
+    check("a heat index equal to the high gets no tile",
+          "Heat index" not in [t[0] for t in cd.conditions_tiles(flat)],
+          "a tile that repeats the high says nothing")
+
+    # A stormy day must still get the ingredients grid.
+    wet = {"seven_day": [{"day_index": 0, "label": "TODAY",
+                          "day": {"forecast": "NUM. STORMS",
+                                  "precip_chance_pct": 70},
+                          "night": {"forecast": "NUM. STORMS",
+                                    "precip_chance_pct": 70}}]}
+    wet["convective_gate"] = cd.convective_gate(wet["seven_day"])
+    check("a stormy day is NOT gated off",
+          not cd._gated_off(wet["convective_gate"], {0}),
+          "the storm-ingredients grid stays where it belongs")
+    check("an empty payload yields no tiles", cd.conditions_tiles({}) == [])
+
+
+def test_prose_hygiene():
+    """Parameter values and forecaster shorthand must not reach the card."""
+    print("\nprose hygiene (advisory checks)")
+    bad = {"near_term": ("Effective bulk shear of just 27.3 kt against "
+                         "1925.9 J/kg and effective SRH near 34 m2/s2."),
+           "extended": "", "synopsis": "", "headline": "", "alert_detail": ""}
+    hits = dict(cd.check_parameter_prose(bad))
+    check("units in prose are caught", "near_term" in hits,
+          ", ".join(hits.get("near_term", [])))
+    check("all three parameter units are found",
+          len(hits.get("near_term", [])) == 3)
+    ok = {"near_term": ("Today is the warmest day of the week at 92 degrees "
+                        "with north winds of 5 to 10 mph and a 3 percent rain "
+                        "chance, dropping to 69 tonight."),
+          "extended": "", "synopsis": "", "headline": "", "alert_detail": ""}
+    check("temperatures, wind and rain chances are not parameters",
+          cd.check_parameter_prose(ok) == [],
+          "those are exactly what the prose is for")
+
+    jarg = {"near_term": "A heat advisory covers the southern portions of the CWA.",
+            "extended": "", "synopsis": "", "headline": "", "alert_detail": "",
+            "hazards": [{"title": "Storms", "detail": "QPF near an inch",
+                         "when": "Saturday"}]}
+    found = dict(cd.check_jargon(jarg))
+    check("jargon in prose is caught", "CWA" in found.get("near_term", []),
+          "the 8B published this phrase verbatim off the AFD")
+    check("jargon in a hazard row is caught too",
+          "QPF" in found.get("hazards[0]", []))
+    check("plain English passes", cd.check_jargon(ok) == [])
+
+
 def main():
     print("=" * 70)
     print("city_discussion — derived convective layer")
@@ -202,6 +444,9 @@ def main():
     test_regimes()
     test_degradation()
     test_ingredients_are_not_model_written()
+    test_convective_gate()
+    test_dry_day_panel()
+    test_prose_hygiene()
     n, tot = sum(_RESULTS), len(_RESULTS)
     print("\n" + "=" * 70)
     print(f"{n}/{tot} passed")

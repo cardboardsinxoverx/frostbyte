@@ -1016,7 +1016,7 @@ def run_wind300():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 30000, 'wind_speed', 'cool',
         _fx_title('GFS Analysis — Atlantic: 300-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 201, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 200), temp_500=temp_500)
     if buf:
         fn = f"atl_wind_speed{_fhr_tag()}_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
         wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))
@@ -1035,7 +1035,7 @@ def run_wind200():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 20000, 'wind_speed', 'cool',
         _fx_title('GFS Analysis — Atlantic: 200-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 231, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 230), temp_500=temp_500)
     if buf:
         fn = f"atl_wind_speed{_fhr_tag()}_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
         wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))

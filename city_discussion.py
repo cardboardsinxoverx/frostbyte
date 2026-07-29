@@ -94,7 +94,7 @@ SECTIONS = [
     ("headline", "Headline"),
     ("synopsis", "Pattern Synopsis"),
     ("near_term", "Today and Tonight"),
-    ("extended", "Days 3-7"),
+    ("extended", "Days 2-7"),
     ("key_points", "Key Points"),
     ("hazards", "Hazards and Impacts"),
     ("confidence", "Forecast Confidence"),
@@ -104,6 +104,14 @@ SECTIONS = [
 # Sections that are genuinely paragraphs. Everything else in SECTIONS is
 # structured and gets its own renderer.
 PROSE_SECTIONS = ("headline", "synopsis", "near_term", "extended", "alert_detail")
+
+# Which forecast days each period-by-period section OWNS, as `seven_day`
+# indices. The two must partition all seven days: `extended` used to start at
+# day 3 while `near_term` covered only today and tonight, which left day 2 —
+# tomorrow — belonging to neither, and the writer put it in whichever paragraph
+# it felt like. The convective gate is applied over these same spans, so a
+# change here moves the gate with it.
+SECTION_SPANS = (("near_term", {0}), ("extended", set(range(1, 7))))
 
 # NOTE — "Storm Ingredients" is NOT in SECTIONS, and that is deliberate. It is
 # rendered by `format_ingredients()` / `ingredient_tiles()` straight from the
@@ -696,6 +704,180 @@ def fetch_context(lat, lon):
 
 
 # ===========================================================================
+# CONVECTIVE GATE
+# ===========================================================================
+# Below this rain chance, with nothing in the period's own forecast naming
+# storms and no SPC risk area over the point, a period is treated as dry.
+CONVECTIVE_POP_FLOOR = 20
+
+# The poster's period text is an abbreviated label ("SCT. STORMS", "M. SUNNY"),
+# not the raw shortForecast, so "storm" is the word that survives get_icon_by_text.
+_STORM_WORDS = ("storm", "thunder", "tstm")
+
+_DAY_NAMES = {"MON": "Monday", "TUE": "Tuesday", "WED": "Wednesday",
+              "THU": "Thursday", "FRI": "Friday", "SAT": "Saturday",
+              "SUN": "Sunday"}
+
+# Words that only belong in a period where convection is on the table. Used
+# after the fact to log a gate leak, never to edit the prose.
+_CONVECTIVE_TERMS = ("thunder", "storm", "cape", "cin ", "capping", "capped",
+                     "shear", "helicity", "srh", "supercell", "instability",
+                     "lcl", "hodograph", "lifted index", "updraft", "convect",
+                     "j/kg", "tornado", "hail")
+
+
+def convective_gate(days, spc=None):
+    """Which forecast periods may carry convective language — decided in Python.
+
+    The sounding blocks are point diagnostics: they describe the air over the
+    city whether or not anything is going to fire in it. On a 3-percent day that
+    produces a specific failure mode, seen on Rome for 2026-07-29 — handed a
+    peak MUCAPE, a capping figure and a storm mode, the writer spent half the
+    near-term paragraph on convection the forecast said would not happen, and a
+    reader who sees CAPE and shear quoted under a sunny icon reads that as a
+    storm forecast.
+
+    Asking for judgment here does not work: every one of those numbers is in the
+    payload, and the prompt spends a page insisting they are the authoritative
+    ones. So the decision is made from the forecast the poster is actually
+    printing, per period, and the prompt keys off the answer instead of
+    re-deriving it.
+
+    A period is `allowed` when its own text names storms, when its rain chance
+    reaches CONVECTIVE_POP_FLOOR, or when SPC has a categorical risk area above
+    general thunder over the point that day (SPC Day 1 covers both of today's
+    periods, Day 2 tomorrow's, Day 3 the day after). Everything else is
+    `forbidden`.
+    """
+    risk_days = set()
+    for key, idx in (("day1", 0), ("day2", 1), ("day3", 2)):
+        cat = (spc or {}).get(key)
+        # General thunder is not a risk area — it is the absence of one, and it
+        # is the single most common way a dry day acquires a storm sentence.
+        if cat and "general" not in str(cat).lower():
+            risk_days.add(idx)
+
+    periods = []
+    for d in (days or []):
+        i = d.get("day_index", 0)
+        label = (d.get("label") or "").strip().upper()
+        name = _DAY_NAMES.get(label[:3], label.title() or f"Day {i + 1}")
+        for half, night in (("day", False), ("night", True)):
+            blk = d.get(half) or {}
+            if i == 0:
+                period = "tonight" if night else "today"
+            else:
+                period = f"{name} night" if night else name
+            text = str(blk.get("forecast") or "")
+            pop = blk.get("precip_chance_pct")
+            try:
+                pop = int(pop)
+            except (TypeError, ValueError):
+                pop = None
+            storms = any(w in text.lower() for w in _STORM_WORDS)
+            allowed = bool(storms or i in risk_days
+                           or (pop is not None and pop >= CONVECTIVE_POP_FLOOR))
+            periods.append({
+                "period": period, "day_index": i,
+                "precip_chance_pct": pop, "forecast": text,
+                "storms_in_forecast": storms,
+                "spc_risk_area_this_day": i in risk_days,
+                "convective_language": "allowed" if allowed else "forbidden"})
+
+    return {
+        "pop_floor_pct": CONVECTIVE_POP_FLOOR,
+        "periods": periods,
+        "allowed": [p["period"] for p in periods
+                    if p["convective_language"] == "allowed"],
+        "forbidden": [p["period"] for p in periods
+                      if p["convective_language"] == "forbidden"],
+        "all_periods_forbidden": bool(periods) and not any(
+            p["convective_language"] == "allowed" for p in periods),
+    }
+
+
+def _rh_pct(temp_f, dew_f):
+    """Relative humidity from a co-located temperature/dewpoint pair, Magnus."""
+    import math
+    t, d = (temp_f - 32) / 1.8, (dew_f - 32) / 1.8
+    es = lambda x: 6.112 * math.exp(17.67 * x / (x + 243.5))   # noqa: E731
+    return max(0.0, min(100.0, 100.0 * es(d) / es(t)))
+
+
+def heat_index_f(temp_f, dew_f):
+    """NWS apparent temperature, or None when the air is too cool to have one.
+
+    Rothfusz with both official adjustments, entered through the simple formula
+    the way the NWS procedure specifies. Returns None below 80 F, where heat
+    index is not defined and equals the air temperature anyway.
+
+    Computed here from ONE HOUR's temperature and dewpoint. The poster's own
+    "Feels:" figure is not this — `app_temp` in 7dayrome's hourly map is filled
+    with the plain air temperature, so that label currently shows the high.
+    """
+    import math
+    if temp_f is None or dew_f is None or temp_f < 80:
+        return None
+    rh = _rh_pct(temp_f, dew_f)
+    t = float(temp_f)
+    simple = 0.5 * (t + 61.0 + (t - 68.0) * 1.2 + rh * 0.094)
+    if (simple + t) / 2.0 < 80.0:
+        return round(simple)
+    hi = (-42.379 + 2.04901523 * t + 10.14333127 * rh
+          - 0.22475541 * t * rh - 0.00683783 * t * t
+          - 0.05481717 * rh * rh + 0.00122874 * t * t * rh
+          + 0.00085282 * t * rh * rh - 0.00000199 * t * t * rh * rh)
+    if rh < 13 and 80 <= t <= 112:
+        hi -= ((13 - rh) / 4.0) * math.sqrt((17 - abs(t - 95.0)) / 17.0)
+    elif rh > 85 and 80 <= t <= 87:
+        hi += ((rh - 85) / 10.0) * ((87 - t) / 5.0)
+    return round(hi)
+
+
+def _gated_off(gate, day_indices):
+    """True when NO period in this span may carry convective language.
+
+    Enforcement only ever applies to a fully dry span; a section that covers
+    even one stormy period is left alone, because a legitimate sentence about
+    that period is indistinguishable from a leak by keyword.
+    """
+    span = [p for p in (gate or {}).get("periods", [])
+            if p["day_index"] in day_indices]
+    return bool(span) and not any(p["convective_language"] == "allowed"
+                                 for p in span)
+
+
+def _gate_leak(text, gate, day_indices):
+    """Convective terms found in prose whose periods are all gated off."""
+    if not text or not _gated_off(gate, day_indices):
+        return []
+    low = text.lower()
+    return [t for t in _CONVECTIVE_TERMS if t in low]
+
+
+def _drop_convective_sentences(text):
+    """(kept_text, dropped_sentences) — whole sentences only, or nothing.
+
+    Returns the text unchanged with an empty list whenever removal would leave
+    something worse than the leak: no surviving sentence, a stub too short to be
+    a paragraph, or unbalanced bold markers from a phrase that straddled the cut.
+    """
+    parts = [s for s in re.split(r'(?<=[.!?])\s+', text.strip()) if s]
+    if len(parts) < 2:
+        return text, []
+    keep, drop = [], []
+    for s in parts:
+        low = s.lower()
+        (drop if any(t in low for t in _CONVECTIVE_TERMS) else keep).append(s)
+    if not drop:
+        return text, []
+    out = " ".join(keep)
+    if len(keep) < 1 or len(out) < 120 or out.count("**") % 2:
+        return text, []
+    return out, drop
+
+
+# ===========================================================================
 # PAYLOAD
 # ===========================================================================
 def build_payload(city, ordered_days, hourly=None, alerts=None, metar=None,
@@ -734,6 +916,21 @@ def build_payload(city, ordered_days, hourly=None, alerts=None, metar=None,
         entry = {"date": str(key), "temp_range_f": [min(temps), max(temps)]}
         if dews:
             entry["dewpoint_range_f"] = [min(dews), max(dews)]
+        # Heat index off the hourly PAIRS, never off the two ranges above — the
+        # day's hottest hour and its most humid hour are usually not the same
+        # one, and combining them invents an hour that did not occur. Same rule
+        # as the sounding's most-organized hour.
+        hrs = h.get("hours") or []
+        hi = [(heat_index_f(t, d), hrs[i] if i < len(hrs) else None)
+              for i, (t, d) in enumerate(zip(h.get("temps") or [],
+                                             h.get("dew") or []))
+              if t is not None and d is not None]
+        hi = [x for x in hi if x[0] is not None]
+        if hi:
+            peak_hi = max(hi, key=lambda x: x[0])
+            entry["peak_heat_index_f"] = peak_hi[0]
+            if peak_hi[1] is not None:
+                entry["peak_heat_index_hour_local"] = peak_hi[1]
         if pops:
             entry["peak_precip_chance_pct"] = max(pops)
             # When the highest chance lands tells the timing story.
@@ -770,6 +967,8 @@ def build_payload(city, ordered_days, hourly=None, alerts=None, metar=None,
             out.update(fetch_context(city.get("lat"), city.get("lon")))
         except Exception as e:                        # noqa: BLE001
             log.info("context unavailable (%s: %s)", type(e).__name__, e)
+    # Last, because it reads the SPC outlook the context fetch just supplied.
+    out["convective_gate"] = convective_gate(days, out.get("spc_convective_outlook"))
     return out
 
 
@@ -840,19 +1039,50 @@ _SYS = (
     "Use ONLY the supplied data. Every temperature, wind and precipitation "
     "chance you state must come from it, and you must not invent a rainfall "
     "total, a wind gust or a hazard that nothing in it supports.\n\n"
+    "THE CONVECTIVE GATE — READ THIS BEFORE THE MECHANISM BLOCKS, BECAUSE IT "
+    "OVERRIDES ALL OF THEM. `convective_gate.periods` marks every day and night "
+    "period `allowed` or `forbidden`. This is computed by the app from the "
+    "forecast it is printing — the period's own wording, its rain chance against "
+    "`pop_floor_pct`, and whether SPC has a risk area that day — so it is not a "
+    "judgment for you to revisit, and a `forbidden` period stays forbidden no "
+    "matter what the sounding says.\n"
+    "  A `forbidden` period is a dry one: sunny or clear, no storms in its "
+    "forecast. The sounding and HRRR blocks still carry numbers for it, because "
+    "they describe the air over the city whether or not anything fires in it. In "
+    "`near_term` and `extended`, for a period marked `forbidden`, write NOTHING "
+    "about thunderstorms, storm or rain chances, storm mode or regime, "
+    "instability or CAPE, CIN or capping, shear, helicity, LCL height, composite "
+    "indices, updrafts, hail, wind or tornadoes — not the values, and not the "
+    "concepts in words. Do not say the fuel is there but unused, do not name the "
+    "limiting ingredient, do not report where instability peaks, and do not "
+    "quote a figure 'for context'. Under a sunny icon a reader takes any of it "
+    "as a storm forecast, which is the one thing this product must not do.\n"
+    "  Write a dry period as a dry period: the temperature and how it ranks in "
+    "the week, sky, wind, humidity and how the air feels, the overnight low, and "
+    "the synoptic reason it is dry — the boundary sitting elsewhere, subsidence, "
+    "dry air aloft — taken from the AFD. That is a full paragraph's worth "
+    "without one convective word. Spend the sounding reasoning on the `allowed` "
+    "periods instead, and when `all_periods_forbidden` is true the discussion "
+    "contains no convective sentence anywhere.\n"
+    "  Where a section spans both kinds — today dry, tonight or the weekend "
+    "stormy — cover each period on its own terms and let the storms enter with "
+    "the period that has them. Naming the front that will arrive is fine; "
+    "attaching ingredients to the dry day it has not reached yet is not.\n\n"
     "THE MECHANISM SOURCES — use them, this is what makes it a discussion "
     "rather than a summary. The NWS day/night periods describe conditions, not "
     "causes; the blocks below tell you WHY, and when they are present you are "
     "expected to reason from them:\n"
-    "  convective_assessment — START HERE when it is present. FrostByte has "
+    "  convective_assessment — START HERE when it is present AND the gate allows "
+    "convection somewhere in the week. FrostByte has "
     "already reduced the hourly sounding table to the numbers that decide the "
     "convective story: the regime, the peak MUCAPE and effective bulk shear "
     "with their times, the composites, the strongest cap, and which ingredient "
     "is holding the threat down. These figures are computed, not estimated — "
     "quote them directly.\n"
-    "    NAME THE LIMITING INGREDIENT. When `limiting_ingredient` is present it "
-    "is the single most useful sentence you can write, because it says why the "
-    "day is what it is: say it in plain language with its numbers ('roughly "
+    "    NAME THE LIMITING INGREDIENT — but only in a period the gate allows. "
+    "There, it is the single most useful sentence you can write, because it says "
+    "why the day is what it is: say it in plain language with its numbers "
+    "('roughly "
     "2660 J/kg of instability, but only about 23 kt of effective shear — enough "
     "to build storms, not enough to organize them'). `regime` and "
     "`what_that_means` give you the storm mode; do not contradict them, and do "
@@ -863,6 +1093,23 @@ _SYS = (
     "use its reasoning, attribute it ('the local forecast office is watching "
     "for...'). Use it as evidence, not as text to paraphrase wholesale — the "
     "day-by-day numbers still come from the gridded periods.\n"
+    "    IT IS WRITTEN FOR A WHOLE FORECAST AREA, THIS CARD IS FOR ONE CITY. An "
+    "AFD covers dozens of counties and spends much of its length on conditions "
+    "somewhere other than here. Before you carry anything across, ask whether it "
+    "applies to THIS location: an advisory for the southern half of the area, a "
+    "heat headline for the counties downstate, a severe threat along a boundary "
+    "150 miles away are all reasons the day here is what it is, and NONE of them "
+    "is a hazard for this city. Say it as context if it explains our weather "
+    "('the heat headlines are south of us, and the boundary responsible is "
+    "parked over central Georgia'), never as a hazard entry or an impact. A "
+    "hazard row goes in the panel ONLY when the thing happens here.\n"
+    "    AND IT IS WRITTEN FOR FORECASTERS. This card is read by the public, so "
+    "translate: no CWA, no AFD, no FROPA, no H5/H7, no PoP, no QPF, no CAA/WAA, "
+    "no shortwave/vort max, no 'the models', no office initials. Say 'the "
+    "forecast area', 'the front moves through', 'upper-level winds', 'rain "
+    "chances', 'rainfall amounts', 'colder air moving in'. If a term would need "
+    "explaining to someone checking tomorrow's weather, it does not go on the "
+    "card.\n"
     "  NAMING A HAZARD. Say 'tornado', 'hail' or 'damaging wind' ONLY when "
     "the SPC outlook or the local AFD in this payload names it. A storm-mode "
     "label or a set of ingredients is never sufficient on its own — an "
@@ -902,16 +1149,23 @@ _SYS = (
     "shear, which is what SPC plots; the `_fixed_layer` versions are a "
     "stand-in and run higher on a capped or elevated profile. When the two "
     "disagree, quote the effective one and say so.\n"
-    "    DO NOT WRITE OUT THE PARAMETER VALUES. The card already prints an exact "
-    "'Storm Ingredients' grid, formatted by the app from these same numbers, so "
-    "you do not need to reproduce them and must not restate them from memory — "
-    "a figure you retype is a figure you can get wrong. Reason FROM them and "
-    "describe what they support in words ('enough instability to build storms "
-    "but not the deep-layer shear to organize them'). If a specific figure is "
-    "genuinely essential to a sentence, copy it character-for-character from "
-    "`most_organized_hour` and give the hour with it; never round it, never "
-    "estimate it, and never pair a shear figure from one hour with instability "
-    "from another.\n"
+    "    NEVER WRITE OUT A PARAMETER VALUE. Not once, not rounded, not "
+    "'approximately', not even copied exactly. The card prints an exact 'Storm "
+    "Ingredients' grid from these same numbers — the grid OWNS them, and your "
+    "prose sits on the same page. Every figure you type is either a duplicate of "
+    "a tile a few inches away or a contradiction of it: asked for one 'genuinely "
+    "essential' figure, the last draft wrote '27.3 kt against 1925.9 J/kg' beside "
+    "tiles reading 27 kt and 1,926 J/kg, which reads as four numbers where there "
+    "were two. So this list is off limits in prose entirely — CAPE, CIN, shear, "
+    "SRH, LCL height, supercell composite, significant tornado, lifted index, "
+    "critical angle, any J/kg, any m2/s2, any kt of shear.\n"
+    "    Reason FROM them and describe what they support in WORDS: 'enough "
+    "instability to build storms but not the deep-layer shear to organize them', "
+    "'a cap strong enough that nothing may fire at all', 'shear oriented for "
+    "rotation'. That is the sentence the numbers exist to let you write, and the "
+    "reader can check it against the grid themselves. Temperatures, wind speeds "
+    "and rain chances from the NWS periods are NOT parameters and are exactly "
+    "what the prose is for — quote those freely.\n"
     "    Read the EVOLUTION across forecast hours, not just the peak — when a "
     "threat arrives matters as much as whether it exists. Rough anchors: "
     "effective bulk shear near or above 30-35 kt supports organized, "
@@ -942,8 +1196,16 @@ _SYS = (
     "character-for-character out of `headline` (a phrase, not the whole "
     "sentence). The card prints it in colour, so it must appear verbatim.\n"
     "  synopsis — the shape of the week and what drives it. near_term — today "
-    "and tonight in detail. extended — days 3 through 7, focused on trends and "
-    "the days that stand out. In these three you may mark AT MOST two short "
+    "and tonight in detail, and ONLY those two periods. extended — TOMORROW "
+    "THROUGH DAY 7, every remaining day, focused on trends and the days that "
+    "stand out. Between them the two sections must account for all seven days: "
+    "tomorrow belongs to `extended`, so do not let it fall down the gap by "
+    "treating the near term as 'the next couple of days'. near_term and extended "
+    "are period-by-period, so "
+    "THE CONVECTIVE GATE APPLIES TO THEM PERIOD BY PERIOD: check each period you "
+    "are about to write against `convective_gate.periods` and drop every "
+    "convective word from the ones marked `forbidden`. In these three you may "
+    "mark AT MOST two short "
     "phrases per section by wrapping them in double asterisks (**like this**); "
     "the card sets those in bold. Never bold a whole sentence.\n"
     "  alert_detail — ONE sentence for the active-alert banner: what it means "
@@ -1109,8 +1371,106 @@ def llm_discussion(payload, model_id=None, backend=None):
                if k != "alert_detail" and not out.get(k)]
     if missing:
         log.warning("empty section(s): %s", ", ".join(missing))
+    apply_gate(payload, out)
+    check_parameter_prose(out)
+    check_jargon(out)
     out['engine'] = res["engine"]
     return out
+
+
+# A parameter value in prose, by its unit. The grid owns these numbers, and a
+# prose copy is either a duplicate of a tile or — as measured — a contradiction
+# of it at different precision. Deliberately unit-based: it cannot mistake a
+# temperature, a wind speed or a rain chance for a sounding parameter.
+_PARAM_IN_PROSE_RE = re.compile(
+    r"\d[\d,.]*\s*(?:J\s*/\s*kg|m2\s*/\s*s2|m²\s*/\s*s²|kt\b)", re.I)
+
+
+def check_parameter_prose(disc):
+    """Log any sounding parameter the writer typed into a paragraph.
+
+    Advisory, unlike the convective gate: a duplicated figure is a presentation
+    problem, not a false forecast, and the sentence around it is usually worth
+    keeping. But the prompt rule that forbids it is invisible when it fails, and
+    it HAS failed — hence a line in the log naming the number.
+    """
+    found = []
+    for key in PROSE_SECTIONS:
+        hits = _PARAM_IN_PROSE_RE.findall(disc.get(key) or "")
+        if hits:
+            found.append((key, hits))
+            log.warning("parameter value written into %s (the grid owns these): "
+                        "%s", key, ", ".join(hits))
+    return found
+
+
+# Forecaster shorthand that must not reach a public card. Lifted straight out of
+# the AFD when the writer paraphrases too closely — the 8B published "the far
+# southern portions of the CWA" verbatim.
+_JARGON_RE = re.compile(
+    r"\b(?:CWA|AFD|FROPA|QPF|PoP|POPs?|CAA|WAA|H5|H7|H85|MOS|NBM|vort max|"
+    r"dprog/dpog|dprog/dt)\b", re.I)
+
+
+def check_jargon(disc):
+    """Log NWS shorthand found anywhere a reader will see it."""
+    found = []
+    for key in PROSE_SECTIONS:
+        hits = _JARGON_RE.findall(disc.get(key) or "")
+        if hits:
+            found.append((key, hits))
+    for key in ("hazards", "key_points"):
+        for i, item in enumerate(disc.get(key) or []):
+            if not isinstance(item, dict):
+                continue
+            hits = _JARGON_RE.findall(" ".join(
+                str(item.get(f) or "") for f in ("title", "detail", "text", "note")))
+            if hits:
+                found.append((f"{key}[{i}]", hits))
+    for where, hits in found:
+        log.warning("forecaster jargon in %s (this card is read by the public): "
+                    "%s", where, ", ".join(sorted(set(hits))))
+    return found
+
+
+def apply_gate(payload, disc):
+    """Enforce the convective gate on the two period-by-period sections.
+
+    The gate is stated in the prompt first, because the right fix is a paragraph
+    written differently rather than a sentence removed. But a prompt rule is not
+    a guarantee. Measured on Qwen3-8B against live Rome data for 2026-07-29, the
+    gate block stopped it quoting a single parameter value — a real improvement
+    over the CAPE-and-shear paragraph it used to write — and it still put
+    "thunderstorms are possible later this afternoon" into a 6-percent day.
+
+    So a leaked sentence in a span where NOTHING may storm is dropped, logged,
+    and reported. Everything conservative about that lives in
+    `_drop_convective_sentences`: whole sentences only, never the last one, and
+    any doubt leaves the prose exactly as written. Returns
+    [(section, dropped_sentences_or_terms_found)] for the caller and the log.
+    """
+    gate = (payload or {}).get("convective_gate")
+    if not gate:
+        return []
+    hits = []
+    for key, idx in SECTION_SPANS:
+        terms = _gate_leak(disc.get(key), gate, idx)
+        if not terms:
+            continue
+        kept, dropped = _drop_convective_sentences(disc[key])
+        if dropped:
+            disc[key] = kept
+            log.warning("convective gate: dropped %d sentence(s) from %s "
+                        "(every period in it is dry): %s",
+                        len(dropped), key, " / ".join(dropped))
+            hits.append((key, dropped))
+        else:
+            # Left alone deliberately — say so, because this is the case a
+            # human needs to look at.
+            log.warning("convective gate leak in %s, NOT auto-removed (%s): %s",
+                        key, ", ".join(terms), disc[key])
+            hits.append((key, terms))
+    return hits
 
 
 def revise(payload, current, note, model_id=None):
@@ -1125,8 +1485,15 @@ def revise(payload, current, note, model_id=None):
                        model_id=model_id, max_tokens=24000,
                        data_label="forecast data")
     # Revised drafts go through the same repair as first drafts — a review round
-    # is another chance to come back with four key points or a stray level.
-    return normalize(out) if isinstance(out, dict) else out
+    # is another chance to come back with four key points or a stray level, or
+    # to reintroduce convection into a dry day while fixing something else.
+    if not isinstance(out, dict):
+        return out
+    out = normalize(out)
+    apply_gate(payload, out)
+    check_parameter_prose(out)
+    check_jargon(out)
+    return out
 
 
 # ===========================================================================
@@ -1328,6 +1695,152 @@ def ingredient_tiles(assessment):
     # it is not necessarily the same parcel as the headline tile above.
     add("peak_instability_jkg", "Peak MUCAPE", "J/kg", "{:,.0f}", src=assessment)
     return tiles[:8]
+
+
+_AQI_BANDS = ((50, "good"), (100, "moderate"), (150, "unhealthy for some"),
+              (200, "unhealthy"), (300, "very unhealthy"))
+
+
+def conditions_tiles(payload):
+    """[(label, value, unit)] for today on a day with no convection to report.
+
+    The counterpart to `ingredient_tiles` and under the same contract: every
+    figure is formatted here from the payload's own numbers, and the model has no
+    field for any of them. What a reader wants on a dry summer day is the heat,
+    the humidity behind it and the air quality — not a supercell composite.
+    """
+    day0 = ((payload.get('seven_day') or [{}])[0] or {})
+    today = ((payload.get('hourly_by_day') or [{}])[0] or {})
+    extras = payload.get('air_quality_pollen') or {}
+    tiles = []
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    hi_f = num(day0.get('day', {}).get('high_f'))
+    lo_f = num(day0.get('night', {}).get('low_f'))
+    if hi_f is not None:
+        tiles.append(("High", "{:.0f}".format(hi_f), "°F"))
+    if lo_f is not None:
+        tiles.append(("Tonight's low", "{:.0f}".format(lo_f), "°F"))
+
+    # Only worth a tile when it actually exceeds the air temperature; a heat
+    # index equal to the high is a tile that says nothing.
+    hix = num(today.get('peak_heat_index_f'))
+    if hix is not None and (hi_f is None or hix >= hi_f + 2):
+        tiles.append(("Heat index", "{:.0f}".format(hix), "°F"))
+
+    dew = today.get('dewpoint_range_f')
+    if isinstance(dew, list) and len(dew) == 2:
+        lo, hi2 = num(dew[0]), num(dew[1])
+        if lo is not None and hi2 is not None:
+            tiles.append(("Dewpoint", "{:.0f}".format(lo) if lo == hi2
+                          else "{:.0f}–{:.0f}".format(lo, hi2), "°F"))
+
+    wind = (day0.get('day', {}).get('wind') or "").strip()
+    if wind:
+        # "N 0 to 5 mph" -> "N 0-5" / "mph"; the tile has its own unit slot.
+        m = re.match(r"^(\S+)\s+(\d+)(?:\s*to\s*(\d+))?\s*(\S+)?$", wind)
+        if m:
+            spd = m.group(2) if not m.group(3) else f"{m.group(2)}–{m.group(3)}"
+            tiles.append(("Wind", f"{m.group(1)} {spd}", m.group(4) or "mph"))
+        else:
+            tiles.append(("Wind", wind, None))
+
+    pop = num(day0.get('day', {}).get('precip_chance_pct'))
+    if pop is not None:
+        tiles.append(("Rain chance", "{:.0f}".format(pop), "%"))
+
+    aqi = num(extras.get('aqi'))
+    if aqi is not None:
+        band = next((n for lim, n in _AQI_BANDS if aqi <= lim), "hazardous")
+        tiles.append(("Air quality", "{:.0f}".format(aqi), band))
+    uv = num(extras.get('uv'))
+    if uv is not None:
+        # open-meteo gives `current=uv_index`, so this is a reading at the issue
+        # time, not the day's peak — an unqualified "UV index 2" on a sunny
+        # 92-degree day is read as the afternoon value and is wrong by half.
+        tiles.append(("UV index", "{:.0f}".format(uv), "now"))
+    return tiles[:8]
+
+
+def _sun_note(payload):
+    """'SUNRISE 6:41 AM  ·  SUNSET 8:38 PM' from the poster's astro string.
+
+    That string carries arrow glyphs the card's fonts do not all have, so the
+    times are pulled out and relabelled rather than printed as supplied.
+    """
+    astro = ((payload.get('seven_day') or [{}])[0] or {}).get('astro') or ""
+    times = re.findall(r"\d{1,2}:\d{2}\s*[AP]M", astro, re.I)
+    if len(times) < 2:
+        return ""
+    return "SUNRISE {}  ·  SUNSET {}".format(times[0].upper(), times[1].upper())
+
+
+def _conditions_panel(c, payload, x, y, w):
+    """Today's numbers for a day with no storm story — same slot, same styling."""
+    tiles = conditions_tiles(payload)
+    if not tiles:
+        return 0
+    pad, gap, th = 22, 12, 66
+    cw = (w - 2 * pad - gap) / 2.0
+    rows = (len(tiles) + 1) // 2
+
+    notes = [n for n in (_sun_note(payload),) if n]
+    pollen = ((payload.get('air_quality_pollen') or {}).get('pollen') or "").strip()
+    words, note_h = None, 0
+    if pollen:
+        words = (G.styled("Pollen: ", G.MUTED)
+                 + G.styled("**{}**".format(pollen), G.MUTED,
+                            bold_color=G.CYAN_BRIGHT))
+        note_h = 18 + G.line_count(words, w - 2 * pad - 28, 15.5) * 23 + 18
+
+    h = (pad + 24 + rows * th + (rows - 1) * gap
+         + (len(notes) * 20 + 12 if notes else 0)
+         + (note_h + 16 if note_h else 0) + pad)
+    c.panel(x, y, w, h, radius=16, fill=G.SURFACE, fill2=G.SURFACE_2)
+    c.text(x + pad, y + pad, "TODAY'S CONDITIONS", size=13, kind="title",
+           weight="bold", color=G.CYAN, spacing=0.32)
+
+    ty = y + pad + 32
+    for i, (label, value, unit) in enumerate(tiles):
+        r, col = divmod(i, 2)
+        c.stat_tile(x + pad + col * (cw + gap), ty + r * (th + gap), cw, th,
+                    label, value, unit)
+    ny = ty + rows * th + (rows - 1) * gap + 12
+    for note in notes:
+        c.text(x + pad, ny, note, kind="mono", weight="bold", color=G.FAINT,
+               spacing=0.17,
+               size=G.fit_size(note, w - 2 * pad, "mono", 11.5, "bold", spacing=0.17))
+        ny += 20
+    if note_h:
+        ry = ny + (4 if notes else 12)
+        c.panel(x + pad, ry, w - 2 * pad, note_h, radius=10,
+                fill=G.mix(G.INSET, G.CYAN, 0.07), border=G.alpha(G.CYAN, 0.30),
+                highlight=0, z=3)
+        c.rich(x + pad + 14, ry + 16, w - 2 * pad - 28, words, size=15.5,
+               line_h=23, z=5)
+    return h
+
+
+def _stats_panel(c, payload, x, y, w):
+    """The rail's numbers slot: storm ingredients, or today's conditions.
+
+    The sounding grid is a CONVECTIVE panel. Printing SBCAPE, a supercell
+    composite and a storm-mode box beside a forecast that says today is dry is
+    the same error the prose gate exists to prevent — and worse coming from the
+    app, because these figures are exact by construction and therefore read as
+    the authoritative part of the page. When the gate says today and tonight are
+    both dry, the slot shows what a reader on a dry day actually needs. The
+    sounding is only fetched for the near-term hours, so there is no honest way
+    to relabel it as a later day's; it comes out.
+    """
+    if _gated_off(payload.get('convective_gate'), {0}):
+        return _conditions_panel(c, payload, x, y, w)
+    return _ingredients_panel(c, payload, x, y, w)
 
 
 def _engine_chip(engine):
@@ -1549,11 +2062,11 @@ def _layout_short(c, payload, disc):
 
 # --- full card -------------------------------------------------------------
 def _prose_column(c, payload, disc, x, y, w):
-    """Pattern Synopsis / Today & Tonight / Days 3-7."""
+    """Pattern Synopsis / Today & Tonight / Days 2-7."""
     y0 = y
     for key, label in (("synopsis", "Pattern Synopsis"),
                        ("near_term", "Today & Tonight"),
-                       ("extended", "Days 3-7")):
+                       ("extended", "Days 2-7")):
         body = disc.get(key) or ""
         if not body:
             continue
@@ -1743,7 +2256,7 @@ def _layout_full(c, payload, disc):
     ay = top
     ah = _alert_banner(c, rail_x, ay, col_w, payload, disc)
     ay += ah + (22 if ah else 0)
-    ih = _ingredients_panel(c, payload, rail_x, ay, col_w)
+    ih = _stats_panel(c, payload, rail_x, ay, col_w)
     ay += ih
 
     # Rail column B: what it means, and how sure we are.
@@ -1907,25 +2420,34 @@ def main(argv=None):
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
+    # --json's whole job is to be piped into something. The GUI scrapes stdout
+    # for "PROGRESS: n", so the lines cannot simply move to stderr — but under
+    # --json stdout belongs to the payload alone, and a PROGRESS line ahead of it
+    # is what made `--json | jq` fail.
+    def progress(msg):
+        if not args.json:
+            print(msg, flush=True)
+
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:
             bundle = json.load(f)
-        print("PROGRESS: 60 Rendering the approved draft", flush=True)
+        progress("PROGRESS: 60 Rendering the approved draft")
         result = run(bundle["payload"], out_dir=args.outdir, card=args.card,
                      discussion=bundle["discussion"])
-        print("PROGRESS: 100 Done", flush=True)
+        progress("PROGRESS: 100 Done")
         return 0 if result else 4
 
-    print(f"PROGRESS: 10 Fetching the {args.city} forecast", flush=True)
+    progress(f"PROGRESS: 10 Fetching the {args.city} forecast")
     payload = gather_standalone(args.city.lower())
     if args.json:
-        print(json.dumps(payload, indent=1, default=str))
+        json.dump(payload, sys.stdout, indent=1, default=str)
+        sys.stdout.write("\n")
         return 0
-    print("PROGRESS: 45 Writing the discussion", flush=True)
+    progress("PROGRESS: 45 Writing the discussion")
     result = run(payload, out_dir=args.outdir, model_id=args.model,
                  backend=(None if args.engine in (None, "auto") else args.engine),
                  card=args.card)
-    print("PROGRESS: 100 Done", flush=True)
+    progress("PROGRESS: 100 Done")
     return 0 if result else 4
 
 

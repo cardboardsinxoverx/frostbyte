@@ -3476,7 +3476,7 @@ def run_wind300():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 30000, 'wind_speed', 'cool',
         _title('300-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 201, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 200), temp_500=temp_500)
     if buf:
         os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
         fn = wm.sector_filename(
@@ -3507,7 +3507,7 @@ def run_wind200():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 20000, 'wind_speed', 'cool',
         _title('200-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 231, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 230), temp_500=temp_500)
     if buf:
         os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
         fn = wm.sector_filename(

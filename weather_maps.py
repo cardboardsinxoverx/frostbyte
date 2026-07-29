@@ -2012,6 +2012,173 @@ AJ_LAT_MIN_DEG = 50.0
 STJ_CYC_DEMOTE_RADIUS_M = 2750e3
 AJ_ANT_DEMOTE_RADIUS_M = 3000e3
 
+# Turning-radius vortex test: >=45 kt flow curving CYCLONICALLY tighter than
+# this is a vortex ring, not a jet.
+#
+# 2026-07-29: WAS 800e3, and that number was eating the jet it was meant to
+# protect. The premise ("even a hard trough-base jet streak stays >~1000 km")
+# is measurably false around a cutoff low — on the CONUS 300-hPa chart that
+# day the jet's OWN cyclonic turning radius ran 368 km at the 1st percentile
+# and 834 km at the 25th, so the 800-km bar flagged 22% of the >=55 kt jet as
+# "TC". Those flags punched NaN speckle straight through the jet band, and
+# since streamplot terminates a trajectory at the first NaN interpolation
+# stencil, the axis died after 6 deg of a 50-deg jet.
+#
+# 400e3 keeps the whole point of the test: a TC eyewall/CDO turns at
+# O(100-300 km), and a synthetic 100-kt Rankine vortex (RMW 50 km) still has
+# 100% of its 40-300 km ring flagged at 400 km — identical to 800 km. The
+# jet, meanwhile, goes from 6 deg of drawn axis to 11.2 deg. Nothing about TC
+# rejection is traded away; only the false positives on sharply-curved jets.
+TC_CURV_RADIUS_M = 400e3
+
+# A merged cluster keeps a STAR for any member this far from every seeded
+# core. The merge exists to stop duplicate AXES stacking on one jet, not to
+# hide real wind maxima: a 12-deg jet routinely carries an upstream and a
+# downstream streak, and collapsing both into one star under-reports the
+# pattern. 4 deg is wide enough that two stars never crowd each other.
+JET_STAR_MIN_SEP_DEG = 4.0
+
+
+# --- REGIME TRIMMING -------------------------------------------------
+# Everything above is absolute knots, tuned on a winter/polar jet. That is
+# correct physics and stays, but a chart also has to READ in a regime the
+# thresholds were not tuned for. Both helpers below trim presentation to the
+# observed field WITHOUT touching a single classification threshold — they
+# are deliberately shared by the regional charts and the polar discs so one
+# jet cannot get two different ladders where the two domains overlap.
+def jet_streak_levels(level, cid, vmax, min_rungs=2):
+    """Isotach ladder for ONE jet class's streak contours, trimmed to the regime.
+
+    The ladders in JET_CLASS_PARAMS start at each class's CORE floor. That is
+    the right spacing for a winter or polar jet and draws NOTHING in a weak
+    one: on the 2026-07-29 CONUS 300-hPa chart the field topped out at 70 kt
+    while the PFJ ladder started at 80, so every class tripped the "nothing
+    reaches the first rung" guard and a chart titled "Jet Stream, Streaks &
+    Axes" carried zero streak contours.
+
+    Two rules:
+      - the class MEMBERSHIP floor becomes the bottom rung. That is the number
+        the legend already advertises ("PFJ >=60 kt"), so the outermost ring
+        now agrees with the legend instead of starting a rung above it.
+      - rungs above the observed maximum are dropped, and if that leaves fewer
+        than `min_rungs`, the gap above the top surviving rung is halved (never
+        finer than 5 kt) so a weak jet still shows a gradient instead of one
+        lonely ring.
+
+    Returns [] when the field never reaches the class floor — that is a real
+    "no jet of this class here", not a regime artifact, and the caller should
+    draw nothing."""
+    params = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
+    if not np.isfinite(vmax):
+        return []
+    base = sorted({float(params['mask'][cid])} |
+                  {float(x) for x in params['streaks'][cid]})
+    keep = [r for r in base if r <= float(vmax)]
+    if not keep:
+        return []
+    while len(keep) < min_rungs:
+        top = keep[-1]
+        nxt = next((r for r in base if r > top), None)
+        if nxt is None:
+            break
+        gap, added = nxt - top, False
+        while gap >= 10.0:
+            gap /= 2.0
+            if top + gap <= float(vmax):
+                keep.append(top + gap)
+                added = True
+                break
+        if not added:
+            break
+    return keep
+
+
+def jet_fill_levels(wind_kts, design_max, floor=20.0, step=10.0,
+                    min_ceiling=80.0):
+    """Wind-speed fill ladder for the jet charts, trimmed to the regime.
+
+    A fixed floor..design_max ramp is right for January and useless in July:
+    with the 2026-07-29 CONUS 300-hPa field topping out near 70 kt, the entire
+    chart rendered inside the first quarter of a 20-200 kt colormap — one flat
+    cyan wash with no readable structure anywhere on it. Trimming the ceiling
+    to the next step above the observed maximum spends the whole colormap on
+    the flow that is actually present. A strong regime is untouched (a 180-kt
+    field still asks for the full ramp) and `min_ceiling` stops a genuinely
+    calm chart collapsing onto a two-colour ramp."""
+    arr = np.asarray(wind_kts, dtype=float)
+    vmax = float(np.nanmax(arr)) if np.isfinite(arr).any() else float(design_max)
+    ceiling = float(np.ceil((vmax + step) / step) * step)
+    ceiling = float(min(max(ceiling, min_ceiling), float(design_max)))
+    return np.arange(floor, ceiling + step, step)
+
+
+def clip_jet_axis(ax, strm, grid_x, grid_y, keep):
+    """Trim a traced jet axis to the cells where the flow is jet-grade.
+
+    THE POINT: the axis must be integrated on the FLOW, with only the vortex
+    firewall punched out of it — never on a speed-thresholded field. A
+    streamline follows the wind, and the wind is not parallel to its own
+    isotachs, so a trajectory crosses the membership isotach within a few
+    degrees of the core. With the threshold applied as NaN, the integrator
+    hits a NaN interpolation stencil there and the ENTIRE trajectory ends —
+    matplotlib's `interpgrid` returns NaN if any of the four surrounding
+    cells is NaN, and the step then leaves the grid. Measured on the
+    2026-07-29 CONUS chart: the axis drew 6 deg of a 50-deg jet, and it made
+    no difference whether the field was regridded at cartopy's default 60x60
+    or at native 0.1 deg — the mask, not the resolution, was the truncator.
+
+    Trimming the drawn polyline instead puts the ends exactly where the jet
+    ends and costs nothing in the middle. It works cleanly because streamplot
+    with an ARRAY color/linewidth emits one tiny two-point segment per vertex
+    pair, with the colour and width arrays aligned 1:1 to it — so dropping
+    segments is per-vertex trimming, and the arrays stay consistent.
+
+    `keep` is a boolean grid (True = jet-grade). Returns the number of
+    segments kept. No-ops safely if the colour array is not per-segment (a
+    scalar-colour streamplot emits whole trajectories, where trimming would
+    be all-or-nothing and therefore worse than leaving it alone)."""
+    segs = strm.lines.get_segments()
+    if not segs:
+        return 0
+    arr = strm.lines.get_array()
+    lws = np.atleast_1d(strm.lines.get_linewidths())
+    if arr is None or len(arr) != len(segs):
+        return len(segs)
+
+    lon0, lat0 = float(grid_x[0, 0]), float(grid_y[0, 0])
+    dlon = float(grid_x[0, 1] - grid_x[0, 0])
+    dlat = float(grid_y[1, 0] - grid_y[0, 0])
+    ny, nx = keep.shape
+
+    mid = np.array([[s[:, 0].mean(), s[:, 1].mean()] for s in segs])
+    jj = np.rint((mid[:, 0] - lon0) / dlon).astype(int)
+    ii = np.rint((mid[:, 1] - lat0) / dlat).astype(int)
+    ok = (ii >= 0) & (ii < ny) & (jj >= 0) & (jj < nx)
+    ok[ok] &= keep[ii[ok], jj[ok]]
+    if not ok.any():
+        strm.lines.set_segments([])
+        return 0
+
+    idx = np.where(ok)[0]
+    strm.lines.set_segments([segs[i] for i in idx])
+    strm.lines.set_array(np.asarray(arr)[idx])
+    if len(lws) == len(segs):
+        strm.lines.set_linewidth(lws[idx])
+
+    # Drop direction arrows that were parked on the trimmed-away tails.
+    kept_xy = np.vstack([segs[i] for i in idx])
+    for p in list(ax.patches):
+        if not isinstance(p, matplotlib.patches.FancyArrowPatch):
+            continue
+        try:
+            px, py = p._posA_posB[0]
+        except Exception:
+            continue
+        if float(np.min(np.hypot(kept_xy[:, 0] - px,
+                                 kept_xy[:, 1] - py))) > 2.0 * abs(dlon):
+            p.remove()
+    return len(idx)
+
 
 def classify_jet_airmass(t500_c, cyc_curv, lat, hgt, level, wind_kts=None):
     """Three-way jet class grid (JET_AJ / JET_PFJ / JET_STJ) from 500-hPa
@@ -2091,7 +2258,7 @@ def gradient_wind_speed_factor(hgt, grid_x, grid_y, cyc_curv, wind_kts):
 
 def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                      core_thr_eff, vortex_cell, tc_centres, t500_c, level,
-                     extent=None, gw_factor=None):
+                     extent=None, gw_factor=None, mask_thr_eff=None):
     """Find, gate, and CLASS-AWARE-merge jet wind maxima. Returns a list of
     dicts {lon, lat, kt, cls, superposed}, one per axis seed.
 
@@ -2142,6 +2309,23 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     westerly_ok = u_smooth > -0.3 * np.hypot(u_smooth, v_smooth)
     core_ok = (local_max & (wind_kts >= core_thr_eff) &
                westerly_ok & (~vortex_cell))
+
+    # Regime fallback. The class core floors are absolute knots tuned on a
+    # winter jet, so a summer chart can carry an obvious, well-organised jet
+    # and still label NO jet max at all (2026-07-29 CONUS: a coherent 70-kt
+    # PFJ across five states against an 80-kt floor). When nothing anywhere
+    # clears its core floor, fall back to the class MEMBERSHIP floor — the
+    # same bar the legend advertises and the axis tracer already uses. This
+    # can only ever weaken the gate to "jet-grade flow", never below it: a
+    # chart with no jet-grade flow on it still yields no cores, which is the
+    # honest answer rather than a star on the strongest 30-kt breeze.
+    if not core_ok.any() and mask_thr_eff is not None:
+        relaxed = (local_max & (wind_kts >= mask_thr_eff) &
+                   westerly_ok & (~vortex_cell))
+        if relaxed.any():
+            print("  ⚖ No core cleared its class core floor — weak-regime "
+                  "fallback: seeding on the class membership floor instead.")
+            core_ok = relaxed
 
     # Diagnostic: log candidates that were locally strong but failed a gate.
     min_core = 0.75 * min(params['core'].values())
@@ -2262,12 +2446,39 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                 print(f"  ⚡ SUPERPOSED STJ/PFJ jet confirmed: {cm['kt']:.0f} kt "
                       f"at ({cm['lat']:.1f}, {cm['lon']:.1f}) — shared-energy segment")
             cores.append({'lon': cm['lon'], 'lat': cm['lat'], 'kt': cm['kt'],
-                          'cls': cm['cls'], 'superposed': superposed})
+                          'cls': cm['cls'], 'superposed': superposed,
+                          'seed': True})
 
+        # Members the merge folded away are still real wind maxima. The merge
+        # exists to stop duplicate AXES stacking along one jet — not to hide
+        # the jet's other streaks. Any folded member far enough from every
+        # seeded core keeps its STAR (seed=False, so it never re-traces an
+        # axis): a long jet genuinely carries an upstream and a downstream
+        # max, and showing one of them under-reports the pattern.
+        for m in members:
+            if m in accepted:
+                continue
+            cm = raw[m]
+            if all(float(np.hypot(
+                    (cm['lon'] - c['lon']) * np.cos(np.deg2rad(
+                        0.5 * (cm['lat'] + c['lat']))),
+                    cm['lat'] - c['lat'])) >= JET_STAR_MIN_SEP_DEG
+                   for c in cores):
+                print(f"  ★ Secondary {JET_CLASS_NAMES[cm['cls']]} max kept "
+                      f"(star only, no duplicate axis): {cm['kt']:.0f} kt at "
+                      f"({cm['lat']:.1f}, {cm['lon']:.1f})")
+                cores.append({'lon': cm['lon'], 'lat': cm['lat'],
+                              'kt': cm['kt'], 'cls': cm['cls'],
+                              'superposed': False, 'seed': False})
+
+    seeds = sum(1 for c in cores if c.get('seed', True))
+    stars = len(cores) - seeds
     merged = len(raw) - len(cores)
     if cores:
         print(f"• Merged {merged} duplicate core(s) on shared jets -> "
-              f"seeding {len(cores)} streamline(s) through distinct jet cores...")
+              f"seeding {seeds} streamline(s) through distinct jet cores"
+              + (f" (+{stars} secondary max{'es' if stars > 1 else ''} "
+                 f"starred without an axis)" if stars else "") + "...")
     else:
         print("  --> No significant jet cores found inside map extent.")
     return cores
@@ -12684,7 +12895,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         #       pure u > 0 filter.
         tc_zone_300, cyc_curv_300, vortex_cell_300 = None, None, None
         gw_factor_300, cls_grid_300, t500_c, _tc_centres = None, None, None, []
-        TC_CURV_RADIUS = 800e3        # metres; cyclonic turns tighter than this = vortex
+        TC_CURV_RADIUS = TC_CURV_RADIUS_M   # see the constant for the retune
         # 20000 Pa joins the gate for the Mideast adapter's 200-hPa STJ chart,
         # with its own threshold column in JET_CLASS_PARAMS (the STJ cores AT
         # 200 hPa and runs 20-40 kt hotter there; the PFJ/AJ sit above theirs).
@@ -12731,9 +12942,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 streak_base = np.where(vortex_cell_300 | _easterly,
                                        np.nan, wind_kts)
                 for _cid in (JET_AJ, JET_PFJ, JET_STJ):
-                    _lv = jp['streaks'][_cid]
                     _fld = np.where(cls_grid_300 == _cid, streak_base, np.nan)
-                    if not np.any(np.isfinite(_fld) & (_fld >= _lv[0])):
+                    # Ladder trimmed to what this class actually reaches. The
+                    # old fixed ladder started at the CORE floor, so a summer
+                    # field topping out below it drew nothing at all.
+                    _lv = (jet_streak_levels(level, _cid, np.nanmax(_fld))
+                           if np.isfinite(_fld).any() else [])
+                    if not _lv:
                         continue
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
                                            colors=[JET_CLASS_COLORS[_cid]] * len(_lv),
@@ -12792,8 +13007,17 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             core_thr = np.select(_sel, [float(jp['core'][JET_AJ]),
                                         float(jp['core'][JET_PFJ]),
                                         float(jp['core'][JET_STJ])])
-            mask_eff = mask_thr * gw_factor_300
-            core_eff = core_thr * gw_factor_300
+            # The gradient-wind factor is clamped at 1.0 wherever it sets a
+            # DETECTION floor — the same call the trace floor below already
+            # makes, for the same reason. The subgeostrophic half (trough
+            # relief, <1) is the half that earns its keep: it finds trough-base
+            # streaks a flat gate misses. The supergeostrophic half only ever
+            # RAISES the bar over ridges, and in a weak regime that is the
+            # difference between "59 kt rejected against a 92-kt effective
+            # floor" and a chart with a jet on it.
+            _gw_gate = np.minimum(gw_factor_300, 1.0)
+            mask_eff = mask_thr * _gw_gate
+            core_eff = core_thr * _gw_gate
 
             jet_mask = wind_kts >= mask_eff
             _n_jet = int(jet_mask.sum())
@@ -12803,27 +13027,39 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     print(f"  {JET_CLASS_NAMES[_cid]:>3}: {100.0 * _n / _n_jet:3.0f}% of "
                           f"jet-grade cells (floor {jp['mask'][_cid]} kt · "
                           f"jet-max core {jp['core'][_cid]} kt)")
+            # Regime line: every "why is this chart empty?" starts here — the
+            # class floors are absolute knots, so the peak tells you at a
+            # glance whether the field can reach them at all.
+            print(f"• Peak wind on the frame: {float(np.nanmax(wind_kts)):.0f} kt "
+                  f"(class core floors "
+                  f"{'/'.join(str(jp['core'][c]) for c in (JET_AJ, JET_PFJ, JET_STJ))} kt "
+                  f"for AJ/PFJ/STJ)")
             print(f"• Gradient-wind gate scaling: x{float(np.nanmin(gw_factor_300)):.2f} "
                   f"(subgeostrophic trough relief) to x{float(np.nanmax(gw_factor_300)):.2f} "
                   f"(supergeostrophic ridge penalty)")
 
             # --- TC firewall + trace mask ---------------------------------
-            # NaN-ing the flow field INSIDE the vortex matters as much as the
-            # seed gate: streamplot integrates 'both' directions, so a legit
+            # The ONLY thing NaN-ed out of the integration field is the vortex
+            # firewall: streamplot integrates 'both' directions, so a legit
             # jet streamline that brushes a TC would otherwise get captured
-            # and loop the closed circulation. The trace floor is the
-            # per-class membership floor RELAXED 15%: streamplot terminates a
-            # trajectory one cell before NaN, so hard per-class floors would
-            # truncate an axis exactly at STJ/PFJ hand-off boundaries — the
-            # phasing zones the axes exist to show. The gradient-wind factor
-            # entering the TRACE floor is clamped at 1.0: the 1.15 ridge
-            # penalty would cancel the relax exactly where jets naturally
-            # sag (ridge apexes between streaks) and snap every STJ axis —
-            # detection stays supergeostrophic-aware, continuity doesn't pay.
-            trace_ok = (wind_kts >= mask_thr * np.minimum(gw_factor_300, 1.0)
-                        * 0.85) & (~vortex_cell_300)
-            u_jet = np.where(trace_ok, u_smooth, np.nan)
-            v_jet = np.where(trace_ok, v_smooth, np.nan)
+            # and loop the closed circulation. That firewall is a real
+            # topological hazard and has to be a hard hole in the field.
+            #
+            # The SPEED floor deliberately is NOT applied here — it is applied
+            # to the drawn polyline afterwards by clip_jet_axis(). Putting it
+            # in the field was the bug behind "the jet axis is cut off": a
+            # streamline follows the wind, the wind is not parallel to its own
+            # isotachs, so the trajectory crosses the membership isotach a few
+            # degrees from the core and dies on the NaN there. Measured on the
+            # 2026-07-29 CONUS chart, that cost 6 deg of drawn axis out of a
+            # 50-deg jet, and it was NOT a resolution artifact — the native
+            # 0.1-deg grid truncated at exactly the same place as cartopy's
+            # 60x60 regrid. Trace on the flow, trim the line: same end points,
+            # no severed middle.
+            trace_floor = (mask_thr * np.minimum(gw_factor_300, 1.0) * 0.85)
+            jet_grade = (wind_kts >= trace_floor) & (~vortex_cell_300)
+            u_jet = np.where(~vortex_cell_300, u_smooth, np.nan)
+            v_jet = np.where(~vortex_cell_300, v_smooth, np.nan)
 
             # --- color field from class sentinels --------------------------
             # classify_jet_airmass already applied the thermal boundaries
@@ -12839,7 +13075,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
                                      cls_grid_300, core_eff, vortex_cell_300,
                                      _tc_centres, t500_c, level,
-                                     gw_factor=gw_factor_300)
+                                     gw_factor=gw_factor_300,
+                                     mask_thr_eff=mask_eff)
 
             for c in cores:
                 if c['superposed']:
@@ -12874,6 +13111,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             drawn_paths = {cid: np.empty((0, 2)) for cid in
                            (JET_AJ, JET_PFJ, JET_STJ)}
             for c in sorted(cores, key=lambda k: -k['kt']):
+                # seed=False members are secondary maxima on an already-traced
+                # jet: they keep their star, they never re-trace an axis.
+                if not c.get('seed', True):
+                    continue
                 prev = drawn_paths[c['cls']]
                 if prev.size:
                     _dlon_p = (prev[:, 0] - c['lon']) * np.cos(np.deg2rad(c['lat']))
@@ -12899,6 +13140,11 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
                                      zorder=4.5, transform=ccrs.PlateCarree())
+                strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                # Trim the traced line back to jet-grade flow (see
+                # clip_jet_axis: the speed floor is a POST filter, never a
+                # NaN in the integration field).
+                clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
                 strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
                 _segs = strm.lines.get_segments()
                 if _segs:
@@ -13104,8 +13350,9 @@ def run_wind300():
         run_date = analysis_stamp()
         buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, 
                                      30000, 'wind_speed', 'cool', 
-                                     'RAP Analysis: 300-hPa Jet Stream, Streaks & Axes', 
-                                     'Wind Speed (knots)', np.arange(20, 201, 10),
+                                     'RAP Analysis: 300-hPa Jet Stream, Streaks & Axes',
+                                     'Wind Speed (knots)',
+                                     jet_fill_levels(compute_wind_speed(u, v), 200),
                                      temp_500=temp_500)
         if buf:
             filename = sector_filename(f"wind_speed_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
@@ -13125,7 +13372,8 @@ def run_wind200():
         buf = generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date,
                                      20000, 'wind_speed', 'cool',
                                      'RAP Analysis: 200-hPa Jet Stream, Streaks & Axes',
-                                     'Wind Speed (knots)', np.arange(20, 231, 10),
+                                     'Wind Speed (knots)',
+                                     jet_fill_levels(compute_wind_speed(u, v), 230),
                                      temp_500=temp_500)
         if buf:
             filename = sector_filename(f"wind_speed_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png")

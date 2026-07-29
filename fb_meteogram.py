@@ -1,0 +1,591 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Shared furniture for the FrostByte meteogram family.
+
+obs_meteogram.py (METAR history) and forecast_meteogram.py (NWS gridded point
+forecast) draw the same six-panel stack from different data, so everything that
+is about the *chart* rather than the *data* lives here and is called identically
+from both:
+
+  * caption legends that sit in the gutter ABOVE a panel instead of on the data
+  * night / civil-twilight shading driven by the point's own solar elevation
+  * a time axis whose tick density follows the span, labelled in local time
+    with a UTC row underneath and the date folded into the midnight tick
+  * observation-gap detection, line breaking, and gap marking
+  * twin-axis overlays (wind speed in knots, running precipitation total)
+  * freezing reference line and max/min callouts
+
+Everything is guarded: chrome must never be what takes a product down.
+"""
+
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib.dates as mdates
+from matplotlib.ticker import FuncFormatter
+
+# Solar elevation for the night shading comes from the shared icon module (the
+# same NOAA low-precision solution that picks day vs night artwork), so the
+# shading and the symbols can never disagree about when the sun set.
+try:
+    import fb_wxicons
+except Exception:                                        # noqa: BLE001
+    fb_wxicons = None
+
+GLASS_ACCENT = '#00BFFF'
+GLASS_FILL = '#222A35'
+
+# Night is dark navy rather than black: the panels are already near-black, so a
+# black overlay would read as a rendering fault instead of as nighttime.
+NIGHT_COLOR = '#050914'
+TWILIGHT_COLOR = '#0F1830'
+
+
+# ====================================================================
+# TIME ZONE
+# ====================================================================
+def local_tz(lat, lon):
+    """tzinfo for a point. Falls back to UTC when timezonefinder isn't
+    installed or the point is over open ocean (no zone polygon)."""
+    try:
+        from timezonefinder import TimezoneFinder
+        from zoneinfo import ZoneInfo
+        name = TimezoneFinder().timezone_at(lat=float(lat), lng=float(lon))
+        if name:
+            return ZoneInfo(name)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return timezone.utc
+
+
+def tz_label(tz, when=None):
+    """Short zone name for an axis label ('EDT', 'UTC')."""
+    try:
+        when = when or datetime.now(timezone.utc)
+        return when.astimezone(tz).strftime('%Z') or 'UTC'
+    except Exception:                                    # noqa: BLE001
+        return 'UTC'
+
+
+def _as_utc(t):
+    """Anything datetime-ish -> tz-aware UTC datetime."""
+    if isinstance(t, pd.Timestamp):
+        t = t.to_pydatetime()
+    if t.tzinfo is None:
+        return t.replace(tzinfo=timezone.utc)
+    return t.astimezone(timezone.utc)
+
+
+# ====================================================================
+# CAPTION LEGENDS
+# ====================================================================
+def caption_legend(ax, handles=None, labels=None, *, ncol=None, fontsize=9,
+                   accent=GLASS_ACCENT, fill=GLASS_FILL, text_outline=None,
+                   y=1.02, loc='lower left', x=0.0):
+    """A single-row frosted legend parked in the gutter above `ax`.
+
+    The panels are stacked tight and every series in this family starts at the
+    left edge, so an in-axes legend -- at any corner -- lands on data. Anchoring
+    the box just outside the top of the axes puts it in space that was empty
+    anyway and costs no plot width.
+
+    Panels with one series should skip this entirely: the y label already names
+    the trace, and a one-entry legend is pure furniture.
+    """
+    try:
+        if handles is None:
+            handles, labels = ax.get_legend_handles_labels()
+        if not handles:
+            return None
+        leg = ax.legend(handles, labels, loc=loc, bbox_to_anchor=(x, y),
+                        ncol=ncol or len(handles), fontsize=fontsize,
+                        frameon=True, borderaxespad=0.0, borderpad=0.35,
+                        handlelength=1.7, handletextpad=0.5,
+                        columnspacing=1.5, labelspacing=0.3)
+        fr = leg.get_frame()
+        fr.set_facecolor(fill)
+        fr.set_edgecolor(accent)
+        fr.set_alpha(0.88)
+        fr.set_linewidth(1.6)
+        try:
+            fr.set_boxstyle("round,pad=0.3,rounding_size=0.05")
+        except Exception:                                # noqa: BLE001
+            pass
+        for text in leg.get_texts():
+            text.set_color('white')
+            text.set_fontweight('bold')
+            if text_outline:
+                text.set_path_effects(text_outline)
+        return leg
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+# ====================================================================
+# NIGHT SHADING
+# ====================================================================
+def _runs(values, mask):
+    """[(start, end), ...] for each contiguous True run in `mask`."""
+    out = []
+    start = None
+    for i, flag in enumerate(mask):
+        if flag and start is None:
+            start = values[i]
+        elif not flag and start is not None:
+            out.append((start, values[i]))
+            start = None
+    if start is not None:
+        out.append((start, values[-1]))
+    return out
+
+
+def shade_night(axes, t0, t1, lat, lon, *, step_min=10, zorder=0.1,
+                night_alpha=0.55, twilight_alpha=0.32):
+    """Shade night and civil twilight across every panel.
+
+    Sampled from the point's own solar elevation rather than from clock hours,
+    so the bands are right at any latitude and season -- including polar days
+    and nights, where the loop simply produces one span or none.
+
+    Returns the number of shaded spans (0 if the solar module is unavailable).
+    """
+    if fb_wxicons is None or lat is None or lon is None:
+        return 0
+    try:
+        t0, t1 = _as_utc(t0), _as_utc(t1)
+        minutes = (t1 - t0).total_seconds() / 60.0
+        if minutes <= 0:
+            return 0
+        n = int(minutes // step_min) + 2
+        times = [t0 + timedelta(minutes=step_min * i) for i in range(n)]
+        nums = [mdates.date2num(t) for t in times]
+        elev = np.array([fb_wxicons.solar_elevation(lat, lon, t) for t in times])
+
+        drawn = 0
+        # Twilight first, night painted over it: the overlap then reads as one
+        # graded band from dusk to full dark instead of two competing tints.
+        for threshold, color, alpha in ((-0.833, TWILIGHT_COLOR, twilight_alpha),
+                                        (-6.0, NIGHT_COLOR, night_alpha)):
+            for a, b in _runs(nums, elev < threshold):
+                for ax in axes:
+                    ax.axvspan(a, b, color=color, alpha=alpha, lw=0,
+                               zorder=zorder)
+                drawn += 1
+        return drawn
+    except Exception:                                    # noqa: BLE001
+        return 0
+
+
+# ====================================================================
+# TIME AXIS
+# ====================================================================
+# (span in hours, major interval h, minor interval min). First row whose span
+# covers the chart wins; the last row catches everything longer.
+_TICK_STEPS = [
+    (8, 1, 15),
+    (18, 2, 30),
+    (36, 3, 60),
+    (72, 6, 120),
+    (120, 12, 180),
+    (216, 12, 360),
+    (None, 24, 360),
+]
+
+
+def _pick_steps(span_h):
+    for limit, major, minor in _TICK_STEPS:
+        if limit is None or span_h <= limit:
+            return major, minor
+    return 24, 360
+
+
+def _hour_label(d, use_utc):
+    if use_utc:
+        return f"{d.hour:02d}Z"
+    hour = d.hour % 12 or 12
+    return f"{hour}{'am' if d.hour < 12 else 'pm'}"
+
+
+def time_axis(axes, t0, t1, *, tz=None, accent=GLASS_ACCENT, text_outline=None,
+              fontsize=8.5, utc_row_ax=None, utc_row_offset=-0.46,
+              day_line_color='#7FD8FF', xlabel_ax=None):
+    """Adaptive, date-aware time axis for the whole panel stack.
+
+    A fixed 12-hourly tick was unreadable at six hours back and a solid wall of
+    labels at seven days, so the interval follows the span. Labels are local
+    time (that's how a reader thinks about a point forecast) with the date
+    folded into the midnight tick, and the UTC row under the bottom panel keeps
+    the chart usable for operational work.
+
+    Returns the (major, minor) hour intervals actually used.
+    """
+    tz = tz or timezone.utc
+    use_utc = tz is timezone.utc or tz_label(tz) == 'UTC'
+    try:
+        t0, t1 = _as_utc(t0), _as_utc(t1)
+        span_h = max(1.0, (t1 - t0).total_seconds() / 3600.0)
+    except Exception:                                    # noqa: BLE001
+        return 12, 180
+    major, minor = _pick_steps(span_h)
+
+    def _fmt(x, pos=None):
+        d = mdates.num2date(x, tz=tz)
+        if d.hour == 0 and d.minute == 0:
+            # The one tick a day that can carry the date for free.
+            return f"{_hour_label(d, use_utc)}\n{d.strftime('%a')} {d.day}"
+        return _hour_label(d, use_utc)
+
+    for ax in axes:
+        ax.xaxis.set_major_locator(
+            mdates.HourLocator(byhour=range(0, 24, major), tz=tz))
+        if minor >= 60:
+            ax.xaxis.set_minor_locator(
+                mdates.HourLocator(byhour=range(0, 24, max(1, minor // 60)), tz=tz))
+        else:
+            ax.xaxis.set_minor_locator(
+                mdates.MinuteLocator(byminute=range(0, 60, minor), tz=tz))
+        ax.xaxis.set_major_formatter(FuncFormatter(_fmt))
+        ax.tick_params(axis='x', labelbottom=True, colors='white')
+        for label in ax.get_xticklabels():
+            label.set_rotation(0)
+            label.set_ha('center')
+            label.set_fontsize(fontsize)
+            label.set_fontweight('bold')
+            if text_outline:
+                label.set_path_effects(text_outline)
+
+    # Day boundaries, so a reader can count days without reading a tick.
+    for boundary in _day_boundaries(t0, t1, tz):
+        for ax in axes:
+            ax.axvline(boundary, color=day_line_color, alpha=0.35,
+                       linewidth=1.2, zorder=1.4)
+
+    if utc_row_ax is not None and not use_utc:
+        _utc_row(utc_row_ax, major, offset=utc_row_offset, accent=accent,
+                 text_outline=text_outline, fontsize=fontsize)
+
+    if xlabel_ax is not None:
+        # No position, no zone: the axis is already UTC and there is no second
+        # row, so don't call it "local".
+        xlabel_ax.set_xlabel('Time (UTC)' if use_utc
+                             else f"Local time ({tz_label(tz)})",
+                             color=accent, weight='bold', fontsize=10,
+                             path_effects=text_outline, labelpad=6)
+    return major, minor
+
+
+def _day_boundaries(t0, t1, tz):
+    """date2num of every local midnight strictly inside the window."""
+    out = []
+    try:
+        cur = t0.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        cur += timedelta(days=1)
+        while cur < t1.astimezone(tz):
+            out.append(mdates.date2num(cur))
+            cur += timedelta(days=1)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return out
+
+
+def _utc_row(ax, major, *, offset, accent, text_outline, fontsize):
+    """A second, UTC-labelled time row hung below the bottom panel."""
+    try:
+        sec = ax.secondary_xaxis(offset)
+        sec.xaxis.set_major_locator(
+            mdates.HourLocator(byhour=range(0, 24, major), tz=timezone.utc))
+        sec.xaxis.set_major_formatter(FuncFormatter(
+            lambda x, pos=None: mdates.num2date(x, tz=timezone.utc).strftime('%d/%HZ')))
+        # No axis label: the Z suffix already says UTC, and a label here would
+        # be pushed down into the summary row.
+        sec.tick_params(axis='x', colors='white', labelsize=fontsize)
+        for label in sec.get_xticklabels():
+            label.set_fontweight('bold')
+            if text_outline:
+                label.set_path_effects(text_outline)
+        for spine in sec.spines.values():
+            spine.set_color(accent)
+            spine.set_linewidth(1.4)
+        return sec
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+# ====================================================================
+# DATA GAPS
+# ====================================================================
+def find_gaps(times, *, floor_h=1.5, factor=3.0):
+    """[(start, end), ...] for every hole in a time series.
+
+    A station that goes down for six hours used to be drawn as a straight line
+    between the observations either side of the outage -- data the station never
+    reported. Threshold is whichever is larger: `floor_h`, or `factor` times the
+    series' own median spacing (so a 20-minute special-report station isn't
+    accused of a gap every hour).
+    """
+    try:
+        t = pd.to_datetime(pd.Series(list(times))).sort_values()
+        if len(t) < 3:
+            return []
+        dt = t.diff().dt.total_seconds() / 3600.0
+        median = float(dt.median())
+        if not np.isfinite(median) or median <= 0:
+            return []
+        threshold = max(floor_h, factor * median)
+        out = []
+        prev = None
+        for stamp, step in zip(t, dt):
+            if prev is not None and np.isfinite(step) and step > threshold:
+                out.append((prev, stamp))
+            prev = stamp
+        return out
+    except Exception:                                    # noqa: BLE001
+        return []
+
+
+def break_gaps(df, time_col='time', *, floor_h=1.5, factor=3.0):
+    """Copy of `df` with an all-NaN row dropped into each gap.
+
+    Feed this to the *line* panels only. The scatter, bar and symbol panels want
+    the untouched frame -- a NaN row would confuse the per-row weather-code and
+    icon logic, which reads non-numeric columns.
+    """
+    try:
+        gaps = find_gaps(df[time_col], floor_h=floor_h, factor=factor)
+        if not gaps:
+            return df
+        rows = []
+        for a, b in gaps:
+            row = {c: np.nan for c in df.columns}
+            row[time_col] = a + (b - a) / 2
+            rows.append(row)
+        out = pd.concat([df, pd.DataFrame(rows)], ignore_index=True)
+        return out.sort_values(time_col).reset_index(drop=True)
+    except Exception:                                    # noqa: BLE001
+        return df
+
+
+def mark_gaps(axes, gaps, *, label_ax=None, color='#8899AA', alpha=0.22,
+              text_outline=None, zorder=0.9):
+    """Hatch the outage windows so the break in the trace reads as missing data
+    rather than as a plotting bug."""
+    try:
+        for a, b in gaps or []:
+            a_num, b_num = mdates.date2num(a), mdates.date2num(b)
+            for ax in axes:
+                ax.axvspan(a_num, b_num, color=color, alpha=alpha, lw=0,
+                           hatch='///', zorder=zorder)
+            if label_ax is not None:
+                label_ax.text((a_num + b_num) / 2, 0.5, 'no obs',
+                              transform=label_ax.get_xaxis_transform(),
+                              rotation=90, ha='center', va='center',
+                              color='white', fontsize=8, weight='bold',
+                              path_effects=text_outline, zorder=zorder + 0.1)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+# ====================================================================
+# PANEL OVERLAYS
+# ====================================================================
+def _style_twin(ax, accent, text_outline, label, color):
+    ax.set_ylabel(label, color=color, weight='bold', fontsize=10,
+                  path_effects=text_outline)
+    ax.tick_params(axis='y', colors='white', labelsize=9)
+    for label_obj in ax.get_yticklabels():
+        label_obj.set_fontweight('bold')
+        if text_outline:
+            label_obj.set_path_effects(text_outline)
+    ax.grid(False)
+    for spine in ax.spines.values():
+        spine.set_color(accent)
+        spine.set_linewidth(2.0)
+
+
+def _peak_callout(twin, times, values, idx, text, color, text_outline, dy):
+    """Dot + label the peak of a wind trace.
+
+    Call this only once the twin's ylim is final: a peak sitting near the top of
+    the panel gets its label flipped underneath, or it would be thrown into the
+    caption legend above the axes.
+    """
+    try:
+        t, v = list(times)[idx], values[idx]
+        lo, hi = twin.get_ylim()
+        if hi > lo and (v - lo) / (hi - lo) > 0.82:
+            dy = -abs(dy)
+        twin.scatter([t], [v], s=48, facecolor=color,
+                     edgecolor='black', linewidth=1.0, zorder=6)
+        twin.annotate(text, xy=(t, v), xytext=(0, dy),
+                      textcoords='offset points', ha='center',
+                      va='bottom' if dy > 0 else 'top', color=color,
+                      fontsize=10, weight='bold', path_effects=text_outline,
+                      zorder=7)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+def speed_axis(ax, times, sustained, gusts=None, *, accent=GLASS_ACCENT,
+               text_outline=None, speed_color='#FFFFFF', gust_color='#FFC44D',
+               label='Speed (kt)', annotate_peaks=True):
+    """Sustained-wind (and gust) trace on a twin axis over the direction panel.
+
+    The direction dots are colour-coded by speed, which is a fast read but not a
+    quantitative one -- you cannot recover 23 kt from a turbo hue. The twin axis
+    puts the number back without giving up the direction encoding.
+
+    The two peaks get a number on the trace ("30" sustained, "G48" gust). The
+    highest wind of the period is the one figure a reader always goes looking
+    for, and reading it off an axis on the far side of the panel is exactly the
+    kind of thing a chart should do for them.
+    """
+    try:
+        twin = ax.twinx()
+        # Above the parent, or the direction dots bury the traces and their peak
+        # callouts. The twin's own patch is invisible, so nothing is hidden --
+        # the thin lines and labels simply ride over the dots.
+        twin.set_zorder(ax.get_zorder() + 1)
+        twin.patch.set_visible(False)
+        twin.plot(times, sustained, color=speed_color, linewidth=2.0,
+                  zorder=4, label='Sustained (kt)')
+        s = np.asarray(pd.to_numeric(pd.Series(sustained), errors='coerce'),
+                       dtype=float)
+        g = None
+        if gusts is not None:
+            g = np.asarray(pd.to_numeric(pd.Series(gusts), errors='coerce'),
+                           dtype=float)
+            # A gust at or below the sustained wind isn't a gust -- the NWS grid
+            # zero-fills the field, and drawing that as a line to the floor
+            # would read as the wind dying.
+            g = np.where(np.isfinite(g) & (g > s), g, np.nan)
+            if np.isfinite(g).any():
+                twin.plot(times, g, color=gust_color, linewidth=1.8,
+                          linestyle='--', zorder=4, label='Gust (kt)')
+                twin.fill_between(times, s, g, where=np.isfinite(g),
+                                  color=gust_color, alpha=0.14, lw=0, zorder=3)
+            else:
+                g = None
+
+        top = np.nanmax(np.concatenate(
+            [s, g if g is not None else s])) if np.isfinite(s).any() else np.nan
+        if np.isfinite(top):
+            # Only just enough headroom: the legend is outside the axes now, and
+            # a lone convective gust shouldn't squash the sustained trace flat
+            # against the floor for the rest of the chart.
+            twin.set_ylim(0, max(10.0, float(top) * 1.12))
+
+        # Peaks last -- the callouts need the final ylim to decide whether a
+        # label fits above its point or has to hang below it.
+        if annotate_peaks:
+            if g is not None:
+                i = int(np.nanargmax(g))
+                _peak_callout(twin, times, g, i, f"G{g[i]:.0f}",
+                              gust_color, text_outline, 11)
+            if np.isfinite(s).any():
+                i = int(np.nanargmax(s))
+                # Below the point: the gust callout sits above, and on a squall
+                # the two peaks land on the same observation.
+                _peak_callout(twin, times, s, i, f"{s[i]:.0f}",
+                              speed_color, text_outline, -12)
+        _style_twin(twin, accent, text_outline, label, speed_color)
+        return twin
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def accumulation_axis(ax, times, amounts, *, accent=GLASS_ACCENT,
+                      text_outline=None, color='#FFFFFF',
+                      label='Accum (in)', annotate=True):
+    """Running precipitation total as a step line on a twin axis.
+
+    Hourly bars answer 'how hard'; only the accumulation answers 'how much so
+    far', which is the question a storm total is actually about.
+    """
+    try:
+        vals = np.asarray(pd.to_numeric(pd.Series(amounts), errors='coerce'),
+                          dtype=float)
+        vals = np.nan_to_num(vals, nan=0.0)
+        if vals.size == 0 or not np.isfinite(vals).any() or vals.sum() <= 0:
+            return None, 0.0
+        total = float(vals.sum())
+        cumulative = np.cumsum(vals)
+        twin = ax.twinx()
+        twin.plot(times, cumulative, color=color, linewidth=2.2,
+                  drawstyle='steps-post', zorder=4)
+        twin.set_ylim(0, max(0.05, total * 1.35))
+        _style_twin(twin, accent, text_outline, label, color)
+        if annotate:
+            t_last = list(times)[-1]
+            twin.annotate(f"{total:.2f}\"",
+                          xy=(mdates.date2num(pd.Timestamp(t_last).to_pydatetime()
+                                              if not isinstance(t_last, float)
+                                              else t_last), total),
+                          xytext=(-6, 8), textcoords='offset points',
+                          ha='right', va='bottom', color=color, fontsize=10,
+                          weight='bold', path_effects=text_outline, zorder=6)
+        return twin, total
+    except Exception:                                    # noqa: BLE001
+        return None, 0.0
+
+
+def freezing_line(ax, *, value=32.0, color='#9FE8FF', text_outline=None,
+                  label='32 °F'):
+    """Freezing reference on a temperature panel -- the single most consequential
+    threshold on the chart, and previously something you had to read off the
+    y ticks."""
+    try:
+        ax.axhline(value, color=color, linewidth=1.5, linestyle=(0, (6, 4)),
+                   alpha=0.85, zorder=1.6)
+        ax.annotate(label, xy=(1.0, value), xycoords=ax.get_yaxis_transform(),
+                    xytext=(-4, 3), textcoords='offset points',
+                    ha='right', va='bottom', color=color, fontsize=9,
+                    weight='bold', path_effects=text_outline, zorder=6)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+def annotate_extremes(ax, times, values, *, color='#FF6B6B', fmt='{:.0f}°',
+                      text_outline=None, marker_size=55):
+    """Dot and label the high and low of a trace, so the two numbers a reader
+    always looks for don't have to be eyeballed off the grid."""
+    try:
+        t = pd.Series(list(times))
+        v = pd.to_numeric(pd.Series(list(values)), errors='coerce')
+        keep = v.notna()
+        if keep.sum() < 2:
+            return
+        t, v = t[keep].reset_index(drop=True), v[keep].reset_index(drop=True)
+        for idx, dy, va in ((int(v.idxmax()), 11, 'bottom'),
+                            (int(v.idxmin()), -11, 'top')):
+            ax.scatter([t[idx]], [v[idx]], s=marker_size, facecolor=color,
+                       edgecolor='white', linewidth=1.2, zorder=6)
+            ax.annotate(fmt.format(v[idx]), xy=(t[idx], v[idx]),
+                        xytext=(0, dy), textcoords='offset points',
+                        ha='center', va=va, color='white', fontsize=10,
+                        weight='bold', path_effects=text_outline, zorder=7)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
+                  text_outline=None, fontsize=11):
+    """Render the run summary into its own gridspec row.
+
+    It used to hang off the bottom panel at a hard-coded ``transAxes`` offset,
+    which collided with the tick labels whenever the block grew a heat-index or
+    wind-chill line. Its own row can't collide with anything.
+    """
+    try:
+        ax.set_facecolor('none')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.text(0.5, 0.66, text, transform=ax.transAxes, fontsize=fontsize,
+                ha='center', va='top', color='white', weight='bold',
+                bbox=dict(boxstyle='round,pad=0.6', facecolor=fill, alpha=0.88,
+                          edgecolor=accent, linewidth=2.0),
+                path_effects=text_outline, zorder=5)
+    except Exception:                                    # noqa: BLE001
+        pass

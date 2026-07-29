@@ -469,8 +469,21 @@ def make_room_on_top(fig, h_in):
     new_h = h0 + h_in
     f = h0 / new_h                       # old fraction -> new fraction (about y=0)
 
+    # One scale per TWIN GROUP, not per axes. Matplotlib's Axes._set_position
+    # writes through to every sibling in the twinned group, so an axes with a
+    # twinx()/twiny() partner would otherwise be scaled once for itself and
+    # again for its twin -- landing at f**2 while its untwinned neighbours (and
+    # any colorbar beside it) sit at f. That reads as one panel mysteriously
+    # shrinking and drifting out of alignment with the rest of the stack.
+    seen = set()
     for ax in list(fig.axes):
         try:
+            twinned = getattr(ax, '_twinned_axes', None)
+            group = tuple(twinned.get_siblings(ax)) if twinned is not None else (ax,)
+            key = min(id(a) for a in group)
+            if key in seen:
+                continue
+            seen.add(key)
             pos = ax.get_position(original=ax.get_axes_locator() is not None)
             ax.set_position([pos.x0, pos.y0 * f, pos.width, pos.height * f])
         except Exception:
