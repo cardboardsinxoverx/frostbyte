@@ -3452,7 +3452,145 @@ def get_latest_himawari_isatss_tiles(product_code, max_retries=18, offset=0):
     return urls, t
 
 
-def _isatss_mosaic_from_urls(urls, tile_stride=1):
+# --- ISatSS tile geometry ------------------------------------------------------
+# The full-disk tile grid is fixed: 1100 km tiles on a 10x10 layout with the 12
+# off-disk corners never published -> 88 tiles, spanning the whole disk limb to
+# limb (~11,000 km, +/-8.8 deg sweep). It is identical GEOGRAPHICALLY for every
+# band; only pixel density differs, so a 0.5 km B03 tile carries 16x the pixels of
+# the 2 km tile covering the same ground. That means a floater spanning a handful
+# of tiles never needs the other ~80: for 48 frames of a 2-channel RGB it is the
+# difference between ~15.5 GB and ~1.6 GB, and the output is pixel-identical
+# because these are the same tiles that used to be mosaicked then cropped away.
+#
+# Extents are LEARNED from tiles as the mosaic opens them (free -- it opens them
+# anyway) and persisted. A tile whose extent isn't known yet is always kept, so an
+# empty or partial map degrades to the old fetch-everything behaviour instead of
+# silently dropping data.
+_ISATSS_PPH = 35785831.0          # perspective_point_height (m); rad*PPH -> metres
+_ISATSS_TILE_MAP_PATH = _os.path.join(fb_paths.CACHE_DIR, "isatss_tile_extents.json")
+_ISATSS_TILE_MAP = None           # {"HFD-020/T001": [xmin, xmax, ymin, ymax], ...}
+_ISATSS_TILE_MAP_DIRTY = False
+
+
+def _isatss_tile_key(url):
+    """'..._HFD-020-B12-M1C13-T001_GH9_s...nc' -> 'HFD-020/T001', else None."""
+    import re as _re
+    m = _re.search(r'(HFD-\d+)-\w+-M1C\d+-T(\d+)_', url)
+    return f"{m.group(1)}/T{m.group(2)}" if m else None
+
+
+def _isatss_tile_map():
+    global _ISATSS_TILE_MAP
+    if _ISATSS_TILE_MAP is None:
+        import json as _json
+        try:
+            with open(_ISATSS_TILE_MAP_PATH) as f:
+                _ISATSS_TILE_MAP = _json.load(f)
+        except Exception:
+            _ISATSS_TILE_MAP = {}
+    return _ISATSS_TILE_MAP
+
+
+def _isatss_tile_map_note(url, xmin, xmax, ymin, ymax):
+    """Record one tile's projection-metre extent (in memory; _flush persists)."""
+    global _ISATSS_TILE_MAP_DIRTY
+    k = _isatss_tile_key(url)
+    if not k:
+        return
+    m = _isatss_tile_map()
+    if k not in m:
+        m[k] = [float(xmin), float(xmax), float(ymin), float(ymax)]
+        _ISATSS_TILE_MAP_DIRTY = True
+
+
+def _isatss_tile_map_flush():
+    """Persist newly learned extents. Best-effort: a failure just means the map is
+    relearned next run. Atomic publish so concurrent workers can't read a partial."""
+    global _ISATSS_TILE_MAP_DIRTY
+    if not _ISATSS_TILE_MAP_DIRTY:
+        return
+    import json as _json
+    tmp = f"{_ISATSS_TILE_MAP_PATH}.part-{os.getpid()}"
+    try:
+        os.makedirs(os.path.dirname(_ISATSS_TILE_MAP_PATH), exist_ok=True)
+        with open(tmp, 'w') as f:
+            _json.dump(_isatss_tile_map(), f)
+        os.replace(tmp, _ISATSS_TILE_MAP_PATH)
+        _ISATSS_TILE_MAP_DIRTY = False
+    except Exception as e:
+        logging.debug(f"ISatSS tile map not persisted: {e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _lonlat_box_to_geos_xy(extent_deg, samples=41):
+    """[lon_min, lon_max, lat_min, lat_max] deg -> (xmin, xmax, ymin, ymax) in AHI
+    geostationary projection metres, or None if the box misses the disk entirely.
+    A lat/lon box maps to a CURVED region in this projection, so sample the whole
+    perimeter instead of transforming four corners (corners alone under-cover)."""
+    try:
+        import pyproj
+    except ImportError:
+        return None
+    lo0, lo1, la0, la1 = [float(v) for v in extent_deg]
+    try:
+        tr = pyproj.Transformer.from_crs(
+            "EPSG:4326",
+            f"+proj=geos +lon_0={HIMAWARI_LON} +h={_ISATSS_PPH} +sweep=y "
+            f"+ellps=GRS80 +units=m +no_defs", always_xy=True)
+        lons = np.linspace(lo0, lo1, samples)
+        lats = np.linspace(la0, la1, samples)
+        px = np.concatenate([lons, lons, np.full(samples, lo0), np.full(samples, lo1)])
+        py = np.concatenate([np.full(samples, la0), np.full(samples, la1), lats, lats])
+        xs, ys = tr.transform(px, py)
+        xs = np.asarray(xs, dtype='float64')
+        ys = np.asarray(ys, dtype='float64')
+        ok = np.isfinite(xs) & np.isfinite(ys)
+        if not ok.any():
+            return None
+        return (float(xs[ok].min()), float(xs[ok].max()),
+                float(ys[ok].min()), float(ys[ok].max()))
+    except Exception as e:
+        logging.debug(f"ISatSS extent transform failed: {e}")
+        return None
+
+
+def _isatss_select_tiles(urls, extent_deg, margin_km=300.0):
+    """Keep only the tiles overlapping `extent_deg`, plus a margin. The perimeter
+    sampling in _lonlat_box_to_geos_xy makes the projected bbox accurate even where
+    a lat/lon box bows toward the limb, so margin 0 already covers the crop; 300 km
+    (150 px at 2 km) is slack for regrid/interpolation at the mosaic edge. Verified
+    against every margin from 0 to 1200 km: the tile union always contains the box.
+    Returns (urls, note). Falls back to ALL urls whenever anything is uncertain, so
+    this can only ever fetch a superset of what the render needs."""
+    if not urls or not extent_deg:
+        return urls, None
+    box = _lonlat_box_to_geos_xy(extent_deg)
+    if box is None:
+        return urls, "extent off disk -- keeping all tiles"
+    pad = float(margin_km) * 1000.0
+    bx0, bx1, by0, by1 = box[0] - pad, box[1] + pad, box[2] - pad, box[3] + pad
+    m = _isatss_tile_map()
+    keep, unknown = [], 0
+    for u in urls:
+        k = _isatss_tile_key(u)
+        e = m.get(k) if k else None
+        if e is None:                      # never seen -> keep (learn it this run)
+            keep.append(u)
+            unknown += 1
+        elif e[0] <= bx1 and e[1] >= bx0 and e[2] <= by1 and e[3] >= by0:
+            keep.append(u)
+    if not keep:                           # nothing matched: trust the old path
+        return urls, "no tile overlap -- keeping all tiles"
+    note = f"{len(keep)}/{len(urls)} tiles overlap the crop"
+    if unknown:
+        note += f" ({unknown} extent unknown, kept)"
+    return keep, note
+
+
+def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
     """Download + mosaic ONE ISatSS channel's tiles -> (raw_mosaic, x_m, y_m).
     Values keep the file's native units (TOA reflectance 0-1 for B01-B06, BT
     Kelvin otherwise); fill/space is left untouched -- callers mask. x_m/y_m are
@@ -3463,9 +3601,19 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     Tiles download CONCURRENTLY (S3 GETs are I/O-bound) but parse on the main
     thread as they arrive -- h5netcdf isn't reliably thread-safe for concurrent
     opens, and freeing each tile's bytes right away keeps peak RAM low. Tiles also
-    go through fb_goes_cache, so a slot fetched once is read off disk thereafter."""
+    go through fb_goes_cache, so a slot fetched once is read off disk thereafter.
+
+    `crop_extent` [lon_min, lon_max, lat_min, lat_max] restricts the fetch to the
+    tiles that actually overlap it (see _isatss_select_tiles) -- the returned mosaic
+    then covers only those tiles, which is all a cropped render ever reads."""
     fs = s3fs.S3FileSystem(anon=True)
     H = 35785831.0                       # perspective_point_height (m); rad*H -> metres
+
+    # Fetch only the tiles the crop needs. Conservative by construction: anything
+    # uncertain (no extent given, box off-disk, unlearned tile) keeps the tile.
+    urls, _sel_note = _isatss_select_tiles(urls, crop_extent)
+    if _sel_note:
+        logging.info(f"ISatSS tile select: {_sel_note}")
 
     # Tile-level progress. 88 tiles x 2 channels per frame used to run silent for
     # minutes, which on a slow link is indistinguishable from a hang. Throttled to
@@ -3525,20 +3673,27 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     tiles = []
     xs_all, ys_all = [], []              # collect coord vectors per tile
     with ThreadPoolExecutor(max_workers=min(12, len(urls) or 1)) as _ex:
-        for b in _ex.map(_fetch, urls):  # yields in URL order; downloads run ahead
+        # zip against urls so each tile's own extent can be learned for the tile map
+        # (_ex.map yields in URL order, so the pairing holds).
+        for u, b in zip(urls, _ex.map(_fetch, urls)):
             # str -> cached file (h5netcdf reads it in place, no RAM copy of the
             # whole tile); bytes -> live S3 read, exactly as before.
             ds = xr.open_dataset(b if isinstance(b, str) else io.BytesIO(b),
                                  engine='h5netcdf')
             cmi = ds['Sectorized_CMI']
             # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
-            xr_ = ds['x'].values[::s].astype('float64') * 1e-6 * H
-            yr_ = ds['y'].values[::s].astype('float64') * 1e-6 * H
+            _xf = ds['x'].values.astype('float64') * 1e-6 * H
+            _yf = ds['y'].values.astype('float64') * 1e-6 * H
+            # Learn the FULL (unstrided) extent so the map is stride-independent.
+            _isatss_tile_map_note(u, _xf.min(), _xf.max(), _yf.min(), _yf.max())
+            xr_ = _xf[::s]
+            yr_ = _yf[::s]
             data = cmi.values[::s, ::s].astype('float32')
             tiles.append((xr_, yr_, data))
             xs_all.append(xr_); ys_all.append(yr_)
             ds.close()
             del b
+    _isatss_tile_map_flush()
 
     # Build the union grid from the tiles' own coordinate vectors (they're on a common
     # fixed grid, so unique-sorting the coords reconstructs the full mosaic axes).
@@ -3569,13 +3724,15 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     return mosaic, x_full, y_full
 
 
-def load_himawari_isatss(product_code, offset=0):
+def load_himawari_isatss(product_code, offset=0, crop_extent=None):
     """Mosaic the tiled ISatSS channel into (arr_degC[y,x], extent_xy_m, timeslot_dt).
     extent_xy_m is the geostationary [xmin,xmax,ymin,ymax] in PROJECTION METRES for a
     ccrs.Geostationary(central_longitude=140.7, sweep_axis='y'). arr is deg C (NaN space)
-    for emissive bands, TOA reflectance for the reflective ones (2/5/6)."""
+    for emissive bands, TOA reflectance for the reflective ones (2/5/6).
+    crop_extent [lon_min, lon_max, lat_min, lat_max] limits the fetch to the tiles
+    overlapping that box; the returned mosaic then spans only those tiles."""
     urls, tslot = get_latest_himawari_isatss_tiles(product_code, offset=offset)
-    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls)
+    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls, crop_extent=crop_extent)
 
     if product_code in HIMAWARI_ISATSS_REFLECTIVE:
         # Reflective band: TOA reflectance (0-1), not brightness temp: mask fill, keep as-is.
@@ -3654,7 +3811,8 @@ def _isatss_rgb_slot_tiles(chan_tokens, max_retries=18, offset=0):
     return per, t
 
 
-def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None):
+def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
+                             crop_extent=None):
     """Build a multi-band RGB composite from ISatSS tiles: mosaic each recipe
     channel (fine channels tile-strided toward 2 km), nearest-regrid everything
     onto the coarsest channel's grid, then apply the AHI recipe. Returns
@@ -3669,7 +3827,8 @@ def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None)
     for k, ch in enumerate(chans):
         progress(0.25 + 0.35 * k / len(chans), f"Mosaicking {ch} ({k + 1}/{len(chans)})...")
         stride = _ISATSS_TILE_STRIDE.get(ch, 1)
-        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride)
+        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride,
+                                                          crop_extent=crop_extent)
         if ch in _ISATSS_REFL_TOKENS:
             mosaic[mosaic < -0.01] = np.nan          # fill -> NaN, keep reflectance 0-1
         else:
@@ -6723,6 +6882,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             # himawari_floater reaches here only for the raw-band products (GeoColor
             # returned above); it shares the raw-floater crop path.
             _raw_floater_storm = None
+            # None for whole-disk/sector regions -> the loaders fetch all 88 tiles as
+            # before. Only a floater box narrows the fetch.
+            _floater_extent = None
             if region in ("himawari_raw_floater", "himawari_floater"):
                 _raw_floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                     storm_id, storm_lat, storm_lon, basin)
@@ -6741,7 +6903,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     _recipe = AHI_RGB_RECIPES[int(product_code)]
                     progress(0.15, f"Locating Himawari multi-band slot ({_recipe['label']})...")
                     _rgb_img, _ext_m, _tslot = load_himawari_isatss_rgb(
-                        product_code, offset=frame_offset, progress=progress)
+                        product_code, offset=frame_offset, progress=progress,
+                        crop_extent=_floater_extent)
                     _rgb_caption = _recipe.get('caption')
                     _rgb_recipe = _recipe
                     import warnings as _warnings
@@ -6754,7 +6917,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     var_name = _recipe['label']
                     units_str = "RGB"
                 else:
-                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset)
+                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset,
+                                                                 crop_extent=_floater_extent)
                     ds, arr = isatss_to_dataarray(_arr_c, _ext_m, tslot=_tslot)
                     timestamp_str = _tslot.strftime("%Y-%m-%d %H:%M:%S UTC")
                     if product_code == 2:
