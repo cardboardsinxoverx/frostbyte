@@ -18,6 +18,14 @@ import fb_paths
 # --- end FrostByte paths ---
 import sys
 import logging
+import socket
+# tropycal calls urllib.request.urlopen() with no timeout, so a stalled mirror
+# blocks forever and the jtwc -> ucar fallback below never gets its turn (seen
+# 2026-07-29: yankton.rap.ucar.edu accepted the connection and sent nothing, an
+# 8-minute hang on 3s of CPU). This is a per-read deadline, not a whole-transfer
+# one — frame downloads are unaffected, since any healthy transfer sends data far
+# more often than this.
+socket.setdefaulttimeout(45)
 from datetime import datetime as dt, timedelta, timezone
 import shutil
 import subprocess

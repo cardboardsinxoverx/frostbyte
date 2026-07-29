@@ -15,6 +15,12 @@ import re
 import textwrap
 import aiohttp
 import asyncio
+import socket
+# Same guard as sat.py: tropycal's urlopen() calls pass no timeout, so a stalled
+# ucar mirror hangs the worker thread and the asyncio timeout in _load_tropycal
+# abandons that thread rather than cancelling it (a blocking recv can't be
+# cancelled). Affects blocking sockets only — aiohttp is non-blocking and unaffected.
+socket.setdefaulttimeout(45)
 import gzip
 from io import BytesIO, StringIO
 import pandas as pd
