@@ -292,7 +292,7 @@ def fetch_gfs_upper(level):
         west = max(0.0, WPAC_EXTENT[0] - buf)
         east = min(180.0, WPAC_EXTENT[1] + buf)   # box tops at 180 -> no dateline wrap
 
-        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        ds = wm.latest_dataset(GFS_CATALOG).subset()
         query = ds.query()
         query.lonlat_box(north=north, south=south, east=east, west=west)
         query.accept('netcdf4')
@@ -350,7 +350,7 @@ def fetch_gfs_surface(extent):
         west = max(0.0, extent[0] - buf)
         east = min(180.0, extent[1] + buf)
 
-        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        ds = wm.latest_dataset(GFS_CATALOG).subset()
         avail = set(ds.variables)
 
         t_var = _find_var(avail, ['Temperature_height_above_ground'])
