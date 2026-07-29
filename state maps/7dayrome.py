@@ -47,6 +47,15 @@ if _fb_root not in _sys.path:
 import fb_paths
 # --- end FrostByte paths ---
 
+# House banner primitives (the gel bar + the measured text width). The poster
+# does not wear draw_banner — it builds its OWN header out of the same parts.
+# Guarded, and every helper below degrades to a local twin that draws the same
+# thing rather than a different header.
+try:
+    import fb_banner
+except Exception:                                        # noqa: BLE001
+    fb_banner = None
+
 # FrostByte anti-tamper background. Guarded so a missing module never takes
 # a poster render down. (No in-panel ghost emblem here — the header carries
 # the opaque FrostByte icon instead.)
@@ -138,21 +147,374 @@ def get_font(size):
             continue
     return ImageFont.load_default()
 
-def create_ice_gloss_header():
-    # FrostByte ice-glass gloss: deep navy edges, frosted cyan highlight band
-    # (kept below full white so the QR + white text stay readable on it).
-    height, width = 256, 1
-    stops = [(0.0, (0.04,0.07,0.13)), (0.3, (0.10,0.19,0.32)), (0.5, (0.42,0.66,0.86)), (0.7, (0.10,0.19,0.32)), (1.0, (0.04,0.07,0.13))]
-    gradient = np.zeros((height, width, 3))
-    y_points = np.linspace(0, 1, height)
-    for i in range(len(stops) - 1):
-        pos1, c1 = stops[i]
-        pos2, c2 = stops[i+1]
-        mask = (y_points >= pos1) & (y_points <= pos2)
-        local_t = (y_points[mask] - pos1) / (pos2 - pos1)
-        for ch in range(3):
-            gradient[mask, 0, ch] = c1[ch] * (1 - local_t) + c2[ch] * local_t
-    return np.transpose(gradient, (1, 0, 2))
+# ======================= HEADER: MARQUEE & RAIL ============================
+# The poster's own header, built from the house banner's parts rather than
+# wearing the banner itself: two full-bleed gel tiers in the banner's 62/38
+# split, bookended by two black cyan-rimmed bezels (emblem left, QR right),
+# with the live obs recessed into the cyan tier as a lit window and the rest
+# of the obs running along the black rail as a justified ticker.
+#
+# The old create_ice_gloss_header field is GONE — its pale cyan highlight band
+# now arrives as the marquee's own gel, i.e. as a lit surface instead of a
+# backdrop. Same optical event, load-bearing this time.
+GEL_CYAN, RIM_CYAN = '#00AEEF', ACCENT_BLUE      # surfaces / hardware
+TILE_ICE, LABEL_GREY, VALUE_ICE = '#DCEEF9', '#9AA0A6', '#E8F6FF'
+
+# The live window's floor. It is the only surface in the header that is not
+# raised, so it is the only gradient that runs the other way: darkest at the
+# TOP (the slab overhangs the cut), light pooling on the floor.
+WELL_STOPS = ((0.031, 0.067, 0.110),   # #08111C
+              (0.051, 0.102, 0.180),   # #0D1A2E
+              (0.039, 0.094, 0.188),   # #0A1830  gel horizon
+              (0.200, 0.361, 0.522))   # #335C85
+
+# fb_banner's presets, verbatim, for the no-fb_banner path. GEL_CYAN is the
+# state maps' #00AEEF on purpose: _banner_gloss special-cases THAT hex to the
+# hand-tuned hard-gel stops whose top is a pale icy white-cyan. The house
+# #00BFFF falls to the generic HSV ramp, which stays saturated to the top edge
+# and loses exactly the highlight this poster is built around.
+_GEL_STOPS = {
+    GEL_CYAN: ((.82, .97, 1.0), (0., .68, .94), (0., .39, .62), (.13, .63, .88)),
+    'black':  ((.40, .40, .40), (.10, .10, .10), (0., 0., 0.), (.15, .15, .15)),
+}
+
+# The PANELS loop builds this locally; the header's moon fallback needs it too,
+# and needs it at module scope so it can never NameError.
+PHASE_MAP = {
+    "New Moon": "new", "Waxing Crescent": "waxing_crescent",
+    "First Quarter": "first_quarter", "Waxing Gibbous": "waxing_gibbous",
+    "Full Moon": "full", "Waning Gibbous": "waning_gibbous",
+    "Last Quarter": "third_quarter", "Waning Crescent": "waning_crescent",
+}
+
+
+def _gloss(stops, n=256):
+    """The banner's four-stop 'hard gel' ramp as an (n,1,3) image."""
+    ct, cu, cl, cb = stops
+    half = n // 2
+    return np.stack([np.concatenate([np.linspace(ct[i], cu[i], half),
+                                     np.linspace(cl[i], cb[i], half)])
+                     for i in range(3)], axis=-1).reshape(2 * half, 1, 3)
+
+
+def _gel(fig, x, y, w, h, color, shine_alpha=0.60, shine_y=0.97, zorder=30):
+    """One glossy banner bar — fb_banner._bar when it is around, an identical
+    local build when it is not."""
+    if fb_banner is not None:
+        try:
+            return fb_banner._bar(fig, x, y, w, h, color,
+                                  shine_alpha=shine_alpha, shine_y=shine_y,
+                                  zorder=zorder)
+        except Exception:                                # noqa: BLE001
+            pass
+    ax = fig.add_axes([x, y, w, h], zorder=zorder)
+    ax.set_axis_off()
+    ax.imshow(_gloss(_GEL_STOPS.get(color, _GEL_STOPS[GEL_CYAN])),
+              aspect='auto', extent=[0, 1, 0, 1], zorder=1)
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ax.plot([0, 1], [shine_y, shine_y], color='white', alpha=shine_alpha,
+            lw=1.0, transform=ax.transAxes, zorder=3)
+    return ax
+
+
+def _tw(fig, s, fs, weight='bold'):
+    """Text width as a figure fraction, MEASURED. Keep measuring even without
+    fb_banner: the 0.72-em per-character estimate runs ~12% short on all-caps,
+    which would undersize the date chip and let the ticker overrun its lane."""
+    if fb_banner is not None:
+        try:
+            return fb_banner.text_frac_w(fig, s, fs, weight=weight)
+        except Exception:                                # noqa: BLE001
+            pass
+    t = fig.text(0.0, -1.0, s, fontsize=fs, fontweight=weight)
+    try:
+        return (t.get_window_extent(renderer=fig.canvas.get_renderer()).width
+                / (fig.get_size_inches()[0] * fig.dpi))
+    except Exception:                                    # noqa: BLE001
+        return (len(s) * fs * 0.72) / (fig.get_size_inches()[0] * 72.0)
+    finally:
+        t.remove()
+
+
+def _zoom_px(fig, img, px_h):
+    """OffsetImage zoom that renders `img` px_h REAL pixels tall.
+
+    zoom is in POINTS: matplotlib multiplies it by dpi/72, so the
+    `target / img.shape[0]` idiom used elsewhere in this file draws 1.81x the
+    number written down at dpi 130."""
+    return 0.1 if img is None else px_h / (img.shape[0] * fig.dpi / 72.0)
+
+
+def _ink(img, thr=0.35):
+    """(x0, x1, y0, y1) of the opaque ink in a gradient-text raster — the glyph
+    plus its baked black stroke, i.e. the visual edge. The blurred drop shadow
+    is offset (+10,+10) and falls under the threshold."""
+    a = img[..., 3] > thr
+    ys, xs = np.where(a)
+    if not len(xs):
+        return 0, img.shape[1], 0, img.shape[0]
+    return xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+
+
+def _ice(fig, img, x, y, z_nom, max_w, zorder=36, ax=None, span=1.0):
+    """Place a create_gradient_text_image raster with its INK left edge on `x`
+    and its INK centre on `y`, shrinking only if the ink would outrun `max_w`.
+
+    Anchoring on ink rather than on the raster box is not a nicety: the raster
+    carries 30 px of transparent pad plus an 8 px stroke (41 px on 'ROME, GA',
+    30 px on 'JACKSONVILLE, FL' — it is NOT a constant), and its ink is not
+    vertically centred in its own box.
+
+    ax=None -> figure artist, required whenever the raster sits ON a gel bar.
+    Otherwise a child in that axes' 0..1 data coords, `span` being the axes'
+    width as a figure fraction."""
+    if img is None:
+        return 0.0
+    k = fig.dpi / 72.0
+    Wpx = fig.get_size_inches()[0] * fig.dpi * span
+    x0, x1, y0, y1 = _ink(img)
+    z = min(z_nom, (max_w * Wpx) / ((x1 - x0) * k))
+    dx = img.shape[1] / 2.0 - x0                 # box centre -> ink left, px
+    dy = img.shape[0] / 2.0 - (y0 + y1) / 2.0    # box centre -> ink centre, px
+    kw = dict(frameon=False, zorder=zorder, box_alignment=(0.5, 0.5))
+    if ax is None:
+        kw['xycoords'] = 'figure fraction'       # or it lands in display px
+        host, Hpx = fig, fig.get_size_inches()[1] * fig.dpi
+    else:
+        host = ax
+        Hpx = ax.get_position().height * fig.get_size_inches()[1] * fig.dpi
+    host.add_artist(AnnotationBbox(
+        OffsetImage(img, zoom=z),
+        (x + (dx * z * k) / Wpx, y - (dy * z * k) / Hpx), **kw))
+    return (x1 - x0) * z * k / Wpx
+
+
+def draw_marquee_header(fig, live_now, extras, head_icon, moon, moon_phase):
+    """The poster's broadcast marquee. `moon` is moon_discs[0] — the
+    (rgba, is_eclipse) tuple draw_full_graphic already computed; `moon_phase`
+    is moon_phases[0], for the no-astro fallback. Returns the bottom edge."""
+    fw, fh = fig.get_size_inches()
+
+    # fb_banner.default_h_in(fig)/fh is 0.150123 here — the poster's header band
+    # already IS the house banner's height. Snapped to 0.150 so Y0 lands exactly
+    # on the alert band's top edge (0.829 + 0.021) and the base rule is flush
+    # instead of 0.14 px inside it.
+    Y0, H = 0.8500, 0.1500
+    h_in = H * fh                                        # 1.350 in
+    RAIL_H = H * 0.38                                    # the house 62/38
+    MARQ_Y, MARQ_H = Y0 + RAIL_H, H - RAIL_H
+    GAP = (0.12 * h_in) / fw                             # the banner's own pad
+    BEZ, BLEED = h_in / fw, 0.006                        # square in INCHES
+    LX, RX = BEZ + GAP, 1.0 - BEZ - GAP                  # the two vertical rules
+    ROUND = f"round,pad=0,rounding_size={(0.12 * h_in) / fw:.6f}"
+
+    # --- the two gel tiers, full bleed ------------------------------------
+    axm = _gel(fig, 0.0, MARQ_Y, 1.0, MARQ_H, GEL_CYAN, 0.60, 0.965, 30)
+    axm.plot([0, 1], [0.985, 0.985], color='white', alpha=0.85, lw=1.6,
+             transform=axm.transAxes, zorder=4)          # second shine
+    _gel(fig, 0.0, Y0, 1.0, RAIL_H, 'black', 0.30, 0.94, 30)
+    fig.add_artist(plt.Line2D([0, 1], [MARQ_Y, MARQ_Y], color='#05243a',
+                              lw=1.2, transform=fig.transFigure, zorder=31))
+
+    # --- LIVE WINDOW: a navy gel bay cut into the cyan tier ----------------
+    BX0 = 0.6050
+    BW, BY, BH = RX - BX0, MARQ_Y + 0.0045, MARQ_H - 0.0090
+    axb = fig.add_axes([BX0, BY, BW, BH], zorder=32)
+    axb.set_axis_off()
+    axb.imshow(_gloss(WELL_STOPS), aspect='auto', extent=[0, 1, 0, 1], zorder=0)
+    axb.imshow(create_glass_panel(), aspect='auto', extent=[0, 1, 0, 1], zorder=0.5)
+    axb.set_xlim(0, 1); axb.set_ylim(0, 1)   # imshow inverts y; particles use data coords
+    if live_now.get('condition'):
+        add_particles(axb, live_now['condition'], count=22)
+    if live_now.get('temp') is not None and live_now['temp'] <= 32:
+        axb.imshow(create_frosted_overlay(), aspect='auto',
+                   extent=[0, 1, 0, 1], zorder=2.5)
+    shade = np.zeros((64, 1, 4))                          # the cut's inner shadow
+    shade[:, 0, 3] = np.linspace(0.55, 0.0, 64)
+    axb.imshow(shade, aspect='auto', extent=[0, 1, 0.86, 1.0], zorder=3)
+    axb.plot([0.006, 0.994], [0.018, 0.018], color='#8FE9FF', alpha=0.45,
+             lw=1.2, zorder=4)                            # light off the floor
+    axb.set_xlim(0, 1); axb.set_ylim(0, 1)
+
+    t = live_now.get('temp')                              # 0 degF IS a reading
+    _ice(fig, create_gradient_text_image(
+             f"{t}°F" if t is not None else "--°F", 26, 'ice'),
+         0.035, 0.635, 0.353, 0.44, zorder=6, ax=axb, span=BW)
+
+    # A blank textDescription is a real thing some stations send (JAX does it),
+    # and get_icon_by_text answers it with the "?" glyph. That is the intended
+    # handling, not a failure — but the caption should say so rather than
+    # leaving the "?" captionless.
+    cond = (live_now.get('condition') or '').strip().upper() or "NO REPORT"
+    cfs = 11.0
+    while cfs > 9.0 and _tw(fig, cond, cfs) > 0.44 * BW:
+        cfs -= 0.5
+    while len(cond) > 6 and _tw(fig, cond, cfs) > 0.44 * BW:
+        cond = cond[:-2].rstrip() + '…'
+    axb.text(0.035, 0.19, cond, color='white', fontsize=cfs, fontweight='bold',
+             ha='left', va='center', zorder=6,
+             path_effects=[pe.withStroke(linewidth=2.4, foreground='black')])
+
+    if head_icon is not None:
+        axb.add_artist(AnnotationBbox(
+            OffsetImage(head_icon, zoom=_zoom_px(fig, head_icon, 82)),
+            (0.610, 0.52), frameon=False, zorder=6))
+    # The bay carries TWO discs on a clear night and that is on purpose: the
+    # left one is the current-weather icon, this right one is tonight's phase.
+    # It gets a label so the pair never reads as a duplicate.
+    m_disc, m_ecl = moon if moon else (None, False)
+    moon_drawn = False
+    if m_disc is not None:
+        # astro's core spans ~46% of its canvas, so an 80 px canvas is a ~37 px
+        # visible disc. The label and caption pay for it in type size rather
+        # than the glyph paying for them — below ~30 px the lunar texture mushes.
+        axb.add_artist(AnnotationBbox(
+            OffsetImage(m_disc, zoom=_zoom_px(fig, m_disc, 80)),
+            (0.855, 0.49), frameon=False, zorder=6))
+        moon_drawn = True
+    else:
+        m_icon = create_moon_icon(PHASE_MAP.get(moon_phase, "new"))
+        if m_icon is not None:
+            axb.add_artist(AnnotationBbox(
+                OffsetImage(m_icon, zoom=_zoom_px(fig, m_icon, 40)),
+                (0.855, 0.49), frameon=False, zorder=6))
+            moon_drawn = True
+    if moon_drawn:
+        # Label ABOVE, caption BELOW — the ticker's label-over-value idiom, with
+        # the glyph as the value. 6.5/7 pt: a 98 px bay will not take four rows,
+        # so waxing/waning and illumination share the caption line.
+        illum, waning = moon_illum_state(datetime.now())
+        axb.text(0.855, 0.885, "MOON PHASE", color=LABEL_GREY, fontsize=6,
+                 fontweight='bold', ha='center', va='center', zorder=7,
+                 path_effects=[pe.withStroke(linewidth=1.6, foreground='black')])
+        axb.text(0.855, 0.100,
+                 f"{'WANING' if waning else 'WAXING'} · {illum:.0f}% LIT",
+                 color='#FF6A4D' if m_ecl else VALUE_ICE, fontsize=6.5,
+                 fontweight='bold', ha='center', va='center', zorder=7,
+                 path_effects=[pe.withStroke(linewidth=1.6, foreground='black')])
+        if m_ecl:
+            axb.text(0.855, 0.30, "ECLIPSE", fontsize=6, color='#FF6A4D',
+                     fontweight='bold', ha='center', va='center', zorder=7,
+                     path_effects=[pe.withStroke(linewidth=1.5, foreground='black')])
+
+    # The rim has to beat ax_bay (z32); a child of ax_marquee never could.
+    fig.add_artist(mpatches.FancyBboxPatch(
+        (BX0, BY), BW, BH, boxstyle=ROUND, facecolor='none',
+        edgecolor=RIM_CYAN, linewidth=2.4, transform=fig.transFigure,
+        zorder=34, mutation_aspect=1.0, clip_on=False))
+
+    # --- marquee type: the city (ice gradient, figure-level) ---------------
+    _ice(fig, create_gradient_text_image(CITY_TITLE, 40, 'ice'),
+         LX, MARQ_Y + MARQ_H * 0.5, 0.357, (BX0 - GAP) - LX, zorder=36)
+
+    # --- the rail: sub-title, date chip, ticker ----------------------------
+    rcy = Y0 + RAIL_H / 2
+    fig.text(LX, rcy, "7-DAY FORECAST", color='white', fontsize=15,
+             fontweight='bold', ha='left', va='center', zorder=36,
+             path_effects=[pe.withStroke(linewidth=2.8, foreground='black')])
+    sub_w = _tw(fig, "7-DAY FORECAST", 15)
+
+    chip = datetime.now().strftime('%a %d %b %Y').upper()
+    cbw = _tw(fig, chip, 12) + (0.16 * h_in) / fw
+    cbh = RAIL_H * 0.66
+    cbx = RX - cbw                                        # pinned to the rule
+    _gel(fig, cbx, rcy - cbh / 2, cbw, cbh, GEL_CYAN, 0.55, 0.95, 34)
+    fig.text(cbx + cbw / 2, rcy, chip, color='white', fontsize=12,
+             fontweight='bold', ha='center', va='center', zorder=36,
+             path_effects=[pe.withStroke(linewidth=2.4, foreground='black')])
+
+    # The five stats the glass panel used to carry at 7 pt, plus the three it
+    # had no room for, as label-over-value cells justified across the rail.
+    cells = []
+    if live_now.get('wind_spd') is not None:
+        d = round(live_now.get('wind_dir') or 0)
+        wd = list(WIND_DIRS)[int((d + 11.25) % 360 // 22.5)]
+        cells.append(("WIND", f"{wd} {live_now['wind_spd']} KT", VALUE_ICE))
+    if live_now.get('wind_chill') is not None:
+        cells.append(("WIND CHILL", f"{live_now['wind_chill']}°F", '#8FD8FF'))
+    if live_now.get('barometer') is not None:
+        cells.append(("BAROMETER", f"{live_now['barometer']} IN", VALUE_ICE))
+    if live_now.get('humidity') is not None:
+        cells.append(("HUMIDITY", f"{int(round(live_now['humidity']))}%", VALUE_ICE))
+    if extras.get('aqi') is not None:
+        a = extras['aqi']
+        cells.append(("AIR QUALITY", f"{a}",
+                      '#FF7E00' if a > 100 else ('#FFFF00' if a > 50 else VALUE_ICE)))
+    if extras.get('pollen'):
+        p = extras['pollen'].split(':')[-1].strip().upper()
+        cells.append(("POLLEN", p,
+                      '#FF7E00' if ('HIGH' in p or 'EXTREME' in p) else VALUE_ICE))
+    if live_now.get('elevation') is not None:
+        cells.append(("ELEVATION", f"{live_now['elevation']} FT", VALUE_ICE))
+    cells.append(("SUN", get_sun_times(LAT, LON, datetime.now())
+                  .replace(' AM', 'A').replace(' PM', 'P'), VALUE_ICE))
+    cells.append(("UPDATED", datetime.now().strftime('%I:%M %p').lstrip('0'),
+                  VALUE_ICE))
+
+    x0, x1 = LX + sub_w + 0.020, cbx - GAP
+    widths = [max(_tw(fig, l, 7.5), _tw(fig, v, 11)) for l, v, _ in cells]
+    while len(cells) > 1 and sum(widths) + 0.012 * (len(cells) - 1) > x1 - x0:
+        cells.pop(); widths.pop()                         # drop from the tail
+    gapt = min(0.030, max(0.012,
+               ((x1 - x0) - sum(widths)) / max(len(cells) - 1, 1)))
+    x = x0
+    for i, ((lbl, val, col), cw) in enumerate(zip(cells, widths)):
+        if i:
+            fig.add_artist(plt.Line2D([x - gapt / 2] * 2,
+                                      [Y0 + 0.0125, Y0 + 0.0445],
+                                      color=RIM_CYAN, alpha=0.30, lw=0.8,
+                                      transform=fig.transFigure, zorder=35))
+        fig.text(x, Y0 + RAIL_H * 0.705, lbl, color=LABEL_GREY, fontsize=7.5,
+                 fontweight='bold', ha='left', va='center', zorder=36)
+        fig.text(x, Y0 + RAIL_H * 0.335, val, color=col, fontsize=11,
+                 fontweight='bold', ha='left', va='center', zorder=36,
+                 path_effects=[pe.withStroke(linewidth=1.6, foreground='black')])
+        x += cw + gapt
+
+    # --- the bookends, drawn late so their rims cap the bars' ends ---------
+    for bx in (-BLEED, 1.0 - BEZ):
+        fig.add_artist(mpatches.FancyBboxPatch(
+            (bx, Y0), BEZ + BLEED, H + BLEED, boxstyle=ROUND,
+            facecolor='black', edgecolor=RIM_CYAN, linewidth=3.2,
+            transform=fig.transFigure, zorder=38, mutation_aspect=1.0,
+            clip_on=False))
+
+    px, py = (0.092 * h_in) / fw, (0.092 * h_in) / fh     # fb_banner's inset
+    logo = process_logo(LOGO_PATH) if os.path.exists(LOGO_PATH) else None
+    if logo is None and fb_banner is not None:
+        try:
+            logo = fb_banner.load_emblem()
+        except Exception:                                 # noqa: BLE001
+            logo = None
+    if logo is not None:
+        axl = fig.add_axes([px, Y0 + py, BEZ - 2 * px, H - 2 * py], zorder=39)
+        axl.axis('off')
+        axl.imshow(logo, interpolation='antialiased')
+    else:
+        fig.text(BEZ / 2, Y0 + H / 2, "FROST\nBYTE", color='white', fontsize=15,
+                 fontweight='bold', ha='center', va='center', zorder=39)
+
+    # Dark modules on a pale ice tile: the old white-on-transparent code was
+    # INVERTED polarity, which strict scanners refuse. The axes is sized from
+    # the code's OWN native pixel count so it lands 1:1 under nearest-neighbour
+    # instead of being downscaled into module-row dropout.
+    qr = qrcode.QRCode(box_size=4, border=1)
+    qr.add_data(f"https://forecast.weather.gov/MapClick.php?lat={LAT}&lon={LON}")
+    qr.make(fit=True)
+    qarr = np.array(qr.make_image(fill_color="#0A1A24",
+                                  back_color=TILE_ICE).convert("RGB")) / 255.0
+    qw = min(qarr.shape[0] / (fw * fig.dpi), BEZ - 2 * (6.0 / (fw * fig.dpi)))
+    qh = qw * fw / fh                                     # square in inches
+    axq = fig.add_axes([1.0 - BEZ + (BEZ - qw) / 2, Y0 + (H - qh) / 2, qw, qh],
+                       zorder=39)
+    axq.set_axis_off()
+    axq.imshow(qarr, interpolation='nearest')
+
+    # --- the header ends HERE, alert band or no alert band -----------------
+    fig.add_artist(plt.Line2D([0, 1], [Y0, Y0], color=RIM_CYAN, lw=2.2,
+                              transform=fig.transFigure, zorder=40))
+    return Y0
+# ========================= END HEADER ======================================
 
 def create_glass_panel():
     h, w = 150, 400
@@ -560,6 +922,25 @@ def _lunar_eclipse_tonight(date_obj):
         return None
 
 
+def moon_illum_state(date_obj):
+    """(illuminated percent, is_waning) for the header's moon-phase cell.
+
+    get_moon_disc computes both of these to draw the disc and returns neither,
+    and the phase NAME only carries the direction — so this recomputes them.
+    ephem when it is available; otherwise the same synodic-day arithmetic
+    get_accurate_moon_phase uses, so the cell still fills in."""
+    if _ephem is not None:
+        try:
+            d = _ephem.Date(date_obj.strftime('%Y/%m/%d 12:00'))
+            m = _ephem.Moon(); m.compute(d)
+            return float(m.phase), bool(_ephem.next_new_moon(d)
+                                        < _ephem.next_full_moon(d))
+        except Exception:                                # noqa: BLE001
+            pass
+    ph = ((date_obj - datetime(2025, 1, 29)).total_seconds() / 86400) % 29.53059
+    return (1 - math.cos(2 * math.pi * ph / 29.53059)) / 2 * 100, ph > 29.53059 / 2
+
+
 def get_moon_disc(date_obj):
     """Moon-phase icon for a calendar day via astro.py's photoreal renderer
     (textured disc, correct terminator, bloom; blood-tinted when that night
@@ -592,18 +973,53 @@ def get_sun_times(lat_str, lon_str, date_obj):
         return f"{s['sunrise'].strftime('%I:%M %p').lstrip('0')} ↑ {s['sunset'].strftime('%I:%M %p').lstrip('0')} ↓"
     except: return "Sun Data N/A"
 
+def _api_kt(q):
+    """An NWS API speed quantity -> KNOTS, honouring its own unitCode.
+
+    The API reports wind in km/h ('wmoUnit:km_h-1'); this file was multiplying
+    that by 1.94384, which is the m/s->kt factor, so every reading came out
+    3.6x high (KJAX at 12.96 km/h — 7 kt, i.e. the 24008KT in its METAR — was
+    printing as 25 KT). forecast_meteogram.py already divides the same field by
+    1.852. Read the unit rather than assuming one, so an upstream switch back
+    to m/s cannot resurrect this."""
+    if not q or q.get('value') is None:
+        return None
+    v, u = q['value'], (q.get('unitCode') or '').lower()
+    if 'km_h' in u:
+        return v / 1.852
+    if 'm_s' in u:
+        return v * 1.94384
+    if 'kt' in u or 'knot' in u:
+        return v
+    return v / 1.852                      # the API's documented unit today
+
+
 def get_current_metar():
     try:
-        r = requests.get(f"https://api.weather.gov/stations/{STATION_ID}/observations/latest", headers={"User-Agent": f"({CITY_KEY}_fcst)"}, timeout=12)
-        if r.status_code != 200: return {"temp": None, "condition": "N/A"} 
-        d = r.json()["properties"]
-        t_c, d_c, w_ms, w_gust_ms = d["temperature"]["value"], d["dewpoint"]["value"], d["windSpeed"]["value"], d.get("windGust", {}).get("value")
+        # A LIST, not /observations/latest. Many ASOS sites post an observation
+        # every 5 minutes but only DECODE a sky on the hourly METAR: the interim
+        # records carry temperature/wind/pressure with textDescription,
+        # cloudLayers and rawMessage all empty. KJAX posts eleven such blanks an
+        # hour, so /latest handed back a skyless ob ~55 minutes out of 60 and the
+        # poster drew the "?" glyph for it. Numbers come from the newest record;
+        # the sky comes from the newest record that actually has one.
+        r = requests.get(f"https://api.weather.gov/stations/{STATION_ID}/observations?limit=12", headers={"User-Agent": f"({CITY_KEY}_fcst)"}, timeout=12)
+        if r.status_code != 200: return {"temp": None, "condition": "N/A"}
+        feats = r.json().get("features") or []
+        if not feats: return {"temp": None, "condition": "N/A"}
+        d = feats[0]["properties"]
+        t_c, d_c = d["temperature"]["value"], d["dewpoint"]["value"]
+        w_kt, w_gust_kt = _api_kt(d.get("windSpeed")), _api_kt(d.get("windGust"))
         p_pa, v_m, chill_c = d.get("barometricPressure", {}).get("value"), d.get("visibility", {}).get("value"), d.get("windChill", {}).get("value")
-        raw_cond = d["textDescription"]
+        # Station elevation rides the observation itself (metres) — no second
+        # request to the /stations endpoint for it.
+        elev_m = (d.get("elevation") or {}).get("value")
+        raw_cond = next((t for t in ((f["properties"].get("textDescription") or '').strip()
+                                     for f in feats) if t), None)
         if raw_cond is None: final_cond = "N/A"
         elif raw_cond == "Unknown Precipitation": final_cond = "Unknown Precip"
         else: final_cond = raw_cond
-        return {"temp": round(t_c*1.8+32) if t_c is not None else None, "dew": round(d_c*1.8+32) if d_c is not None else None, "wind_dir": d["windDirection"]["value"], "wind_spd": round(w_ms*1.94384) if w_ms else 0, "wind_gust": round(w_gust_ms*1.94384) if w_gust_ms else None, "condition": final_cond, "humidity": d.get("relativeHumidity", {}).get("value"), "barometer": round(p_pa/3386.39, 2) if p_pa else None, "visibility": round(v_m/1609.34, 1) if v_m else None, "wind_chill": round(chill_c*1.8+32) if chill_c is not None else None}
+        return {"temp": round(t_c*1.8+32) if t_c is not None else None, "dew": round(d_c*1.8+32) if d_c is not None else None, "wind_dir": d["windDirection"]["value"], "wind_spd": round(w_kt) if w_kt is not None else 0, "wind_gust": round(w_gust_kt) if w_gust_kt else None, "condition": final_cond, "humidity": d.get("relativeHumidity", {}).get("value"), "barometer": round(p_pa/3386.39, 2) if p_pa else None, "visibility": round(v_m/1609.34, 1) if v_m else None, "wind_chill": round(chill_c*1.8+32) if chill_c is not None else None, "elevation": round(elev_m*3.28084) if elev_m is not None else None}
     except: return {"temp": None, "condition": "Data Unavailable"}
 
 def get_extra_open_meteo_data():
@@ -997,20 +1413,21 @@ def draw_full_graphic():
     fig = plt.figure(figsize=(16, 9), facecolor=FIG_BG_COLOR, dpi=130)
     
     # --- HEADER ---
-    ax_header = fig.add_axes([0.0, 0.85, 1.0, 0.15]); ax_header.axis('off'); ax_header.imshow(create_ice_gloss_header(), aspect='auto', extent=[0, 1, 0, 1])
-    if os.path.exists(LOGO_PATH):
-        # SHRINK LOGO
-        ax_logo = fig.add_axes([0.015, 0.86, 0.08, 0.12], zorder=10); ax_logo.axis('off')
-        logo_data = process_logo(LOGO_PATH); 
-        if logo_data is not None: ax_logo.imshow(logo_data)
-        
-    center_x = 0.28; title_img = create_gradient_text_image(CITY_TITLE, 26, 'ice'); ax_header.add_artist(AnnotationBbox(OffsetImage(title_img, zoom=0.5), (center_x, 0.65), frameon=False))
-    sub_img = create_gradient_text_image("7-DAY FORECAST", 18, 'ice'); ax_header.add_artist(AnnotationBbox(OffsetImage(sub_img, zoom=0.45), (center_x, 0.30), frameon=False))
-    qr = qrcode.QRCode(box_size=4, border=1); qr.add_data(f"https://forecast.weather.gov/MapClick.php?lat={LAT}&lon={LON}"); qr.make(fit=True)
-    # back_color must be the literal string "transparent" — qrcode's PIL
-    # backend special-cases it into RGBA; "#00000000" comes out opaque black.
-    ax_qr = fig.add_axes([0.56, 0.86, 0.08, 0.13], zorder=10); ax_qr.axis('off'); ax_qr.imshow(np.array(qr.make_image(fill_color="white", back_color="transparent").convert("RGBA")) / 255.0)
-    
+    # The day/night decision moves up here: the marquee's live window needs the
+    # header icon, and it used to be computed below the alert band.
+    now = datetime.now()
+    try:
+        loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON))
+        s = sun(loc.observer, date=now.date(), tzinfo=loc.timezone)
+        # Compare tz-aware so cities outside the machine's zone (Biloxi is
+        # US/Central) pick the right day/night header icon.
+        is_day_now = s['sunrise'] < datetime.now(s['sunrise'].tzinfo) < s['sunset']
+    except Exception:
+        is_day_now = 6 <= now.hour < 20
+    head_icon, _ = get_icon_by_text(live_now['condition'], is_day=is_day_now)
+    draw_marquee_header(fig, live_now, extras, head_icon,
+                        moon_discs[0], moon_phases[0])
+
     # --- ACTIVE ALERT TIMELINE BAND ---
     # Each alert draws ONLY over the horizontal span of the 7-day timeline its
     # onset..ends window covers (sub-day precision: a Saturday-afternoon
@@ -1059,76 +1476,6 @@ def draw_full_graphic():
             ax_band.text(0.998, 0.5, f"+{overflow}", ha='right', va='center',
                          fontsize=7, fontweight='bold', color='white',
                          path_effects=[pe.withStroke(linewidth=1.8, foreground='black')])
-
-    # --- GLASS PANEL ---
-    ax_glass = fig.add_axes([0.66, 0.86, 0.33, 0.13], zorder=10); ax_glass.axis('off'); ax_glass.imshow(create_glass_panel(), aspect='auto', extent=[0, 1, 0, 1])
-    
-    # Frosted Overlay
-    if live_now['temp'] and live_now['temp'] <= 32: ax_glass.imshow(create_frosted_overlay(), aspect='auto', extent=[0, 1, 0, 1], zorder=11)
-    
-    # Particles (Rain/Snow in Header)
-    if live_now['condition']: add_particles(ax_glass, live_now['condition'], count=25)
-
-    # --- HEAD WEATHER ICON (UPDATED FOR SPLIT LOGIC) ---
-    now = datetime.now()
-    try:
-        loc = LocationInfo(LOC_NAME, REGION_NAME, TZ_NAME, float(LAT), float(LON))
-        s = sun(loc.observer, date=now.date(), tzinfo=loc.timezone)
-        # Compare tz-aware so cities outside the machine's zone (Biloxi is
-        # US/Central) pick the right day/night header icon.
-        now_loc = datetime.now(s['sunrise'].tzinfo)
-        is_day_now = s['sunrise'] < now_loc < s['sunset']
-    except:
-        is_day_now = 6 <= now.hour < 20
-        
-    # Use the smart split-logic function instead of the single icon function
-    head_icon, _ = get_icon_by_text(live_now['condition'], is_day=is_day_now)
-    
-    if head_icon is not None:
-        # Dynamic zoom to keep it looking sharp in the glass panel
-        target_height = 85 # Slightly larger for the header
-        zoom_val = target_height / head_icon.shape[0]
-        ax_glass.add_artist(AnnotationBbox(OffsetImage(head_icon, zoom=zoom_val), (0.48, 0.5), frameon=False, zorder=12))
-
-    # TEMP & SKY (LEFT ALIGNED)
-    t_str = f"{live_now['temp']}°F" if live_now['temp'] else "--°F"; t_img = create_gradient_text_image(t_str, 18, 'ice'); ax_glass.add_artist(AnnotationBbox(OffsetImage(t_img, zoom=0.45), (0.15, 0.65), frameon=False, zorder=12))
-    c_img = create_gradient_text_image(live_now['condition'][:20], 14, 'white'); ax_glass.add_artist(AnnotationBbox(OffsetImage(c_img, zoom=0.35), (0.15, 0.30), frameon=False, zorder=12))
-    
-    # TWO-COLUMN STATS LAYOUT (FAR RIGHT)
-    # Left Col X = 0.65, Right Col X = 0.82
-    
-    col1 = []
-    # Removing Sky from here since it's under the temp
-    if live_now.get('wind_spd') is not None:
-        d = round(live_now['wind_dir'] or 0); wdir = list(WIND_DIRS.keys())[int((d + 11.25) % 360 // 22.5)]
-        col1.append(f"Wind: {wdir} {live_now['wind_spd']}")
-    if live_now.get('wind_chill'): col1.append(f"Chill: {live_now['wind_chill']}°F")
-    if live_now.get('barometer'): col1.append(f"Baro: {live_now['barometer']}")
-
-    col2 = []
-    if live_now.get('humidity'): col2.append(f"Hum: {int(round(live_now['humidity']))}%")
-    if extras.get('aqi'): col2.append(f"AQI: {extras['aqi']}")
-    if extras.get('pollen'): col2.append(f"Pol: {extras['pollen'].split(':')[-1].strip()}") # Shorten
-    col2.append(f"Upd: {datetime.now().strftime('%I:%M %p')}")
-
-    stat_effects = [pe.withStroke(linewidth=2, foreground='black'), pe.SimpleLineShadow(offset=(1.0, -1.0), shadow_color='black', alpha=0.5), pe.Normal()]
-    
-    y = 0.80
-    for txt in col1:
-        ax_glass.text(0.65, y, txt, color=ACCENT_CYAN, fontsize=7, fontweight='bold', path_effects=stat_effects, zorder=12, ha='left')
-        y -= 0.18
-
-    y = 0.80
-    for txt in col2:
-        c = ACCENT_CYAN
-        if "AQI" in txt:
-            val = extras.get('aqi', 0)
-            if val > 50: c = '#FFFF00'
-            if val > 100: c = '#FF7E00'
-        if "Pol" in txt: c = '#FF7E00'
-        
-        ax_glass.text(0.82, y, txt, color=c, fontsize=7, fontweight='bold', path_effects=stat_effects, zorder=12, ha='left')
-        y -= 0.18
 
     # --- PANELS ---
     w = 1.0 / 7
