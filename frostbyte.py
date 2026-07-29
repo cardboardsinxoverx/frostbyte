@@ -60,6 +60,7 @@ import matplotlib.colors as mcolors
 import colorsys
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import pandas as pd
 import pytz
 from timezonefinder import TimezoneFinder
@@ -229,6 +230,11 @@ def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
 def draw_glass_meteogram_header(fig, title, badge_text="FROSTBYTE", accent=GLASS_ACCENT,
                                 x0=0.05, width=0.90, by=0.958, bh=0.030):
     """TV-style glossy header bar (title left, gel badge right) for the meteogram."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     badge_w = 0.10
     gap = 0.010
     bar_w = max(width - badge_w - gap, 0.2)

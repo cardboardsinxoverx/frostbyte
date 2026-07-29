@@ -35,6 +35,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import re
 import sys
@@ -116,6 +117,13 @@ def frost_header(fig, title, x0=0.07, x1=0.93, band_bottom=0.940,
     kept square in inches and vertically centered on the plate), and the byline
     tucked just UNDER the title bar. Falls back to plain text if theme helpers
     or the emblem are unavailable."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # The legacy plate/emblem geometry args no longer apply — the
+        # banner spans the image and sizes itself off the figure.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     fig_w, fig_h = fig.get_size_inches()
     badge_h = plate_h * badge_ratio
     badge_w = badge_h * fig_h / fig_w                    # square in inches

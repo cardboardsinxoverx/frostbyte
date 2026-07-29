@@ -342,6 +342,9 @@ def render_calendar(hazard, data, overlays_by_day):
         pass
 
     # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
+    # The banner's chip carries the GEFS cycle these probabilities came from —
+    # the only official clock here, since the sub-bar shows the render time.
+    wm.set_banner_stamp(f"GEFS RUN {data['cycle']:%H}Z")
     title = f"14-Day Severe Outlook — {style['title']}"
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(
@@ -414,6 +417,7 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
                       boxstyle="round,pad=0.35", alpha=0.85))
 
     # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
+    wm.set_banner_stamp(f"GEFS RUN {data['cycle']:%H}Z")
     title = (f"Severe Outlook Day {day + 1} — {style['title']}")
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(

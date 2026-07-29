@@ -40,6 +40,7 @@ import fb_paths
 # --- end FrostByte paths ---
 import logging
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import matplotlib
 matplotlib.use('Agg')  # headless
 import matplotlib.pyplot as plt
@@ -447,6 +448,7 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
     plate_h = plate_top - plate_bot
     title_y = 0.5 * (plate_top + plate_bot)
     plate_x, plate_w = ax_x0 - 0.006, 0.60
+    _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
     fig.add_artist(FancyBboxPatch((plate_x, plate_bot), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -477,6 +479,9 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
         bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                 color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+    fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                    marker=_hdr_mark, byline=None)
+
     # --- LEGEND (storm symbology; shear favorability lives on the colorbar) ---
     legend_outline = [patheffects.Stroke(linewidth=1.2, foreground='black'), patheffects.Normal()]
     td_h = plt.Line2D([0], [0], marker='none', linestyle='none',
@@ -503,9 +508,9 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
     # corner sits at the plate top, so the whole header band tops out on one line.
     leg = ax.legend(handles=legend_elements,
                     labels=[legend_labels.get(h, h.get_label()) for h in legend_elements],
-                    handler_map=handler_map, loc='upper right',
-                    bbox_to_anchor=(badge_left - 0.012, plate_top),
-                    bbox_transform=fig.transFigure, fontsize=7.5, facecolor=GLASS_FILL,
+                    handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, plate_top)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure), fontsize=7.5, facecolor=GLASS_FILL,
                     framealpha=0.82, edgecolor=GLASS_ACCENT, fancybox=True,
                     labelspacing=0.25, borderpad=0.6, handletextpad=0.4, handlelength=1.0)
     leg.get_frame().set_linewidth(1.6)

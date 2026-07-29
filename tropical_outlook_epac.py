@@ -54,6 +54,7 @@ from PIL import Image as PILImage
 import math
 from matplotlib import patheffects
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 from matplotlib.legend_handler import HandlerBase
 
 # Import Tropycal for active storm fetching
@@ -835,6 +836,7 @@ async def seven_day_outlook_EPAC(output_path):
             plate_x = ax_x0 - 0.006
             plate_w = 0.40
             plate_h = 0.115
+            _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
             fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
                            boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                            facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -866,6 +868,9 @@ async def seven_day_outlook_EPAC(output_path):
                 bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                         color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+            fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                            marker=_hdr_mark, byline=None)
+
             td_icon_path = os.path.join(icon_dir, 'tropical_depression.png')
             ts_icon_path = os.path.join(icon_dir, 'tropical_storm.png')
             hu_icon_path = os.path.join(icon_dir, 'hurricane.png')
@@ -894,8 +899,8 @@ async def seven_day_outlook_EPAC(output_path):
             leg = ax.legend(handles=legend_elements,
                       labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                               for h in legend_elements],
-                      handler_map=handler_map, loc='lower right',
-                      bbox_to_anchor=(badge_left - 0.012, band_bottom), bbox_transform=fig.transFigure,
+                      handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
+                      bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                       fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                       fancybox=True, labelspacing=0.25, borderpad=0.6, handletextpad=0.4,
                       handlelength=1.0)

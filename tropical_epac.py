@@ -36,6 +36,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import logging
 import re
@@ -1086,6 +1087,13 @@ def draw_frostbyte_icon(fig, x_right, y_bottom, size_frac, icon=None):
     bottom at y_bottom (figure fractions), kept square in inches and sized to
     `size_frac` of the figure height. Returns the badge's left x for layout, or
     None if the icon couldn't be loaded."""
+    if fb_banner.banner_enabled():
+        # The banner carries the emblem in its bezel; draw nothing here, but
+        # return the x the caller's layout math expects so the title plate's
+        # width cap (and the legacy-fallback branch) behave unchanged.
+        fig_w_in, fig_h_in = fig.get_size_inches()
+        return x_right - (size_frac * fig_h_in) / fig_w_in
+
     if icon is None:
         icon = load_badge_icon()
     if icon is None:
@@ -1136,6 +1144,16 @@ def draw_title_plate(fig, x0, y0, h, main_text, accent_text=None,
     text in white, with an optional cyan accent line pinned to the bottom. The
     box's bottom edge sits at y0 and its width auto-fits the text (capped at
     max_w if given) so the wrap always contains the title."""
+    if fb_banner.banner_enabled():
+        # House header: the two-tier banner replaces the plate. main_text's last
+        # line and `accent_text` are the qualifier/valid-time rows the plate used
+        # to stack, so they become the banner's sub-bar.
+        _lines = [l for l in str(main_text).split('\n') if l.strip()]
+        _title = _lines[0] if _lines else str(main_text)
+        _sub = '  ·  '.join([l for l in _lines[1:]] + ([accent_text] if accent_text else []))
+        fb_banner.draw_top_banner(fig, _title, _sub or None, split=not _sub)
+        return
+
     renderer = fig.canvas.get_renderer()
     inv = fig.transFigure.inverted()
     texts = []

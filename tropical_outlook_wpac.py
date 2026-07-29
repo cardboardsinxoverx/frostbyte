@@ -41,6 +41,7 @@ import matplotlib.image as mpimg
 import math
 from matplotlib import patheffects
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 from matplotlib.legend_handler import HandlerBase
 import matplotlib.ticker as mticker
 from PIL import Image as PILImage
@@ -833,6 +834,7 @@ async def tropical_outlook_WPAC(output_path):
 
             # FROSTBYTE emblem badge (right edge flush with the map). Falls back to
             # the drawn gradient banner if the emblem can't be rasterized.
+            _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
             badge_left = draw_frostbyte_icon(fig, right_edge, band_bottom, BADGE_SIZE)
             if badge_left is None:
                 banner_w, banner_h = 0.115, 0.052
@@ -858,10 +860,14 @@ async def tropical_outlook_WPAC(output_path):
                            boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                            facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
                            zorder=8, mutation_aspect=0.5))
+
             fig.text(ax_x0 + 0.005, plate_cy + 0.026, title_main, fontsize=14, fontweight='bold',
                      color='white', va='center', ha='left', path_effects=text_outline, zorder=9)
             fig.text(ax_x0 + 0.005, plate_cy - 0.034, valid_str, fontsize=11.5, fontweight='bold',
                      color=GLASS_ACCENT, va='center', ha='left', path_effects=text_outline, zorder=9)
+
+            fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                            marker=_hdr_mark, byline=None)
 
             # --- LEGEND (mid-right), TOP-aligned with the title plate / badge ---
             # It used to hang off the band's bottom baseline and grow upward, which
@@ -895,8 +901,8 @@ async def tropical_outlook_WPAC(output_path):
 
             def _build_legend(fontsize):
                 l = ax.legend(handles=legend_elements, labels=legend_labels_final,
-                              handler_map=handler_map, loc='upper right',
-                              bbox_to_anchor=(badge_left - 0.015, band_top), bbox_transform=fig.transFigure,
+                              handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
+                              bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.015, band_top)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                               fontsize=fontsize, facecolor=GLASS_FILL, framealpha=0.82,
                               edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.6,
                               borderpad=0.8, handletextpad=0.5, handlelength=1.4,

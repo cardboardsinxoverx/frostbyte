@@ -346,7 +346,77 @@ def _dedupe_gridliner_labels(gl):
     return gl
 
 
-def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE"):
+import fb_banner                       # broadcast banner (shared with the maps)
+
+# Margins, in inches, between the map axes and the edges of the SAVED image.
+# The banner and every save site read the same numbers, so the banner always
+# lands flush with the finished product's top and side edges instead of
+# floating inside them.
+FROST_PAD_L_IN = 0.6
+FROST_PAD_R_IN = 0.3
+FROST_BANNER_GAP_IN = 0.14      # clear air between the banner and the map
+
+
+def frost_header_top_in(fig):
+    """Height (inches) of the band above the map that the header occupies. The
+    save sites crop here, so this is what makes the banner flush with the top of
+    the image. Scales with the figure like every other banner."""
+    if not fb_banner.banner_enabled():
+        return 1.15                 # the legacy glass header's hand-tuned band
+    return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
+
+
+def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
+    """Broadcast banner for the sat/radar family — same header the map family
+    carries, framed to THIS product's image box.
+
+    `box` is (left, right) in figure fractions for products whose save crops to
+    a custom bbox (sat.py's engines); the radar/microwave products save the whole
+    figure, so they leave it None and the banner bleeds 0..1. Either way the
+    banner hangs from the top of the image and keeps FROST_BANNER_GAP_IN of clear
+    air above the map — growing the FIGURE when the top margin is too thin,
+    because these layouts place their colorbars off the map's box and can't have
+    it shrink underneath them."""
+    fig = ax.figure
+    fw, fh = fig.get_size_inches()
+    h_in = fb_banner.default_h_in(fig)
+    top_in = h_in + FROST_BANNER_GAP_IN
+
+    pos = ax.get_position()
+    room_in = (1.0 - pos.y1) * fh
+    if room_in < top_in:
+        try:
+            fb_banner.make_room_on_top(fig, top_in - room_in)
+            fw, fh = fig.get_size_inches()
+            pos = ax.get_position()
+        except Exception as e:
+            logging.warning(f"Banner clearance grow failed: {e}")
+            h_in = max((1.0 - pos.y1) * fh - FROST_BANNER_GAP_IN, 0.55)
+            top_in = h_in + FROST_BANNER_GAP_IN
+
+    if box is None:
+        left, right = 0.0, 1.0
+    else:
+        left, right = box
+    top = min(1.0, (pos.y1 * fh + top_in) / fh)
+    fb_banner.draw_banner(fig, title_top, title_bottom or '', left, right,
+                          top=top, stamp=stamp, icon=load_badge_icon(),
+                          h_in=h_in, min_in=min(0.55, h_in))
+
+
+def frost_image_box(ax):
+    """(left, right) figure fractions of a sat.py engine's saved image — the map
+    plus FROST_PAD_L_IN / FROST_PAD_R_IN. Passed to the header so the banner
+    spans exactly the image the custom save bbox will crop."""
+    fig = ax.figure
+    fw, _ = fig.get_size_inches()
+    pos = ax.get_position()
+    return ((pos.x0 * fw - FROST_PAD_L_IN) / fw,
+            (pos.x1 * fw + FROST_PAD_R_IN) / fw)
+
+
+def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
+                        stamp=None, box=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
@@ -369,6 +439,12 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE"):
         draw_map_watermark(ax)
     except Exception:
         pass
+
+    if fb_banner.banner_enabled():
+        # House header for the whole family (FB_BANNER_THEME=0 opts back out).
+        _frost_banner_header(ax, title_top, title_bottom, stamp=stamp, box=box)
+        return
+
     fw, fh = fig.get_size_inches()
     map_left, map_right, map_top = pos.x0, pos.x1, pos.y1
 
@@ -2879,7 +2955,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     title_bottom = timestamp_str if timestamp_str else ""
     
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
     
     fig.canvas.draw()
     pos = ax.get_position()
@@ -2910,10 +2986,10 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     from matplotlib.transforms import Bbox
     fw, fh = fig.get_size_inches()
     custom_bbox = Bbox.from_extents(
-        (pos.x0 * fw) - 0.6,
+        (pos.x0 * fw) - FROST_PAD_L_IN,
         ((pos.y0 - 0.06 - _rgb_extra * 0.025) * fh) - 0.5,
-        (pos.x1 * fw) + 0.3,
-        (pos.y1 * fh) + 1.15
+        (pos.x1 * fw) + FROST_PAD_R_IN,
+        (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
     logging.info(f"Saving preview image to: {output_path_preview}")
@@ -4194,7 +4270,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         title_bottom = f"{title_bottom} | {_rtag}" if title_bottom else _rtag
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -4257,10 +4333,10 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     fw, fh = fig.get_size_inches()
     _cbar_y = pos.y0 - (0.145 if _radar_stacked else 0.06) - _rgb_extra * 0.025
     custom_bbox = Bbox.from_extents(
-        (pos.x0 * fw) - 0.6,
+        (pos.x0 * fw) - FROST_PAD_L_IN,
         (_cbar_y * fh) - 0.5,
-        (pos.x1 * fw) + 0.3,
-        (pos.y1 * fh) + 1.15
+        (pos.x1 * fw) + FROST_PAD_R_IN,
+        (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
     progress(0.90, "Saving image...")
@@ -5495,7 +5571,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         title_bottom += f"  |  {_gtag}"
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -5536,9 +5612,10 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
 
     from matplotlib.transforms import Bbox
     fw, fh = fig.get_size_inches()
-    custom_bbox = Bbox.from_extents((pos.x0 * fw) - 0.6,
+    custom_bbox = Bbox.from_extents((pos.x0 * fw) - FROST_PAD_L_IN,
                                     ((pos.y0 - 0.06 - _rgb_extra * 0.025) * fh) - 0.5,
-                                    (pos.x1 * fw) + 0.3, (pos.y1 * fh) + 1.15)
+                                    (pos.x1 * fw) + FROST_PAD_R_IN,
+                                    (pos.y1 * fh) + frost_header_top_in(fig))
     progress(0.90, "Saving image...")
     logging.info(f"Saving composite preview to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
@@ -5955,7 +6032,7 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         if _gtag:
             title_bottom = f"{title_bottom} | {_gtag}" if title_bottom else _gtag
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     from matplotlib.transforms import Bbox
     fig.canvas.draw()
@@ -5973,8 +6050,9 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
 
     pos = ax.get_position()
     fw, fh = fig.get_size_inches()
-    custom_bbox = Bbox.from_extents((pos.x0 * fw) - 0.5, (pos.y0 * fh) - 0.4,
-                                    (pos.x1 * fw) + 0.3, (pos.y1 * fh) + 1.15)
+    custom_bbox = Bbox.from_extents((pos.x0 * fw) - FROST_PAD_L_IN, (pos.y0 * fh) - 0.4,
+                                    (pos.x1 * fw) + FROST_PAD_R_IN,
+                                    (pos.y1 * fh) + frost_header_top_in(fig))
 
     logging.info(f"Saving preview image to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)

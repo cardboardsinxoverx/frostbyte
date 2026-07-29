@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import matplotlib.patheffects as pe 
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import pytz
 import sys
 from timezonefinder import TimezoneFinder
@@ -341,6 +342,13 @@ def _frost_legend(leg, alpha=0.78):
 def draw_glass_astro_header(fig, title, subtitle, badge_text="FROSTBYTE", accent=GLASS_ACCENT,
                             x0=0.125, width=0.775, by=0.905, bh=0.034, badge_fontsize=18):
     """TV-style glossy header bar (two-line title left, gel badge right)."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # The legacy plate/emblem geometry args no longer apply — the
+        # banner spans the image and sizes itself off the figure.
+        fb_banner.draw_top_banner(fig, title, subtitle)
+        return
+
     badge_w = 0.085
     gap = 0.012
     bar_w = max(width - badge_w - gap, 0.2)
@@ -4034,10 +4042,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         static_filename = "astro_plot.png"
         
         # Save exact timestamped file
-        plt.savefig(dynamic_filename, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
+        plt.savefig(dynamic_filename, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
         
         # Overwrite generic static file for GUI compatibility
-        plt.savefig(static_filename, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
+        plt.savefig(static_filename, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
 
         # --- Standalone full-size polar dome (just the dome, no other panels) -
         # Done BEFORE the interactive window: that window builds and tears down

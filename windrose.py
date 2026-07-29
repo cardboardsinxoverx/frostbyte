@@ -37,6 +37,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 
 try:
@@ -109,6 +110,12 @@ def _glass_panel_axes(fig, x, y, w, h, radius=0.05, rim=GLASS_ACCENT, rim_lw=2.0
     return pax
 
 def draw_glass_windrose_header(fig, title, subtitle, badge="FROSTBYTE"):
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product. The
+        # emblem rides the banner's bezel here, so draw_emblem_above_legend
+        # stands down (see its own guard) rather than drawing a second one.
+        fb_banner.draw_top_banner(fig, title, subtitle)
+        return
     pax = _glass_panel_axes(fig, 0.085, 0.905, 0.83, 0.072, radius=0.05)
     ts = 16 if len(title) <= 46 else (14 if len(title) <= 58 else 12)
     pax.text(0.022, 0.66, title, transform=pax.transAxes, ha='left', va='center',
@@ -139,7 +146,12 @@ def draw_emblem_above_legend(fig, legend, size=0.062, gap=0.008):
     """FrostByte emblem right-aligned over the wind-speed legend box (its home
     since it moved out of the title bar). Anchored to the legend's DRAWN
     extent, so it tracks the box wherever the bin count puts it. Guarded: a
-    missing emblem never kills the rose."""
+    missing emblem never kills the rose.
+
+    Stands down under the broadcast banner, which carries the emblem in its own
+    bezel — otherwise the rose wears two."""
+    if fb_banner.banner_enabled():
+        return
     try:
         from obs_meteogram import resolve_badge_icon
         _icon = resolve_badge_icon()
@@ -297,8 +309,8 @@ def render_windrose(speeds, dirs, *, icao, full_name, clean_start, clean_end,
     gen_time = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_name = f'windrose_{icao}_{clean_start}_{clean_end}{file_suffix}_{gen_time}.png'
     out_path = os.path.join(output_dir, out_name)
-    plt.savefig(out_path, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
-    plt.savefig("windrose.png", dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=150, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), facecolor=fig.get_facecolor())
+    plt.savefig("windrose.png", dpi=150, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), facecolor=fig.get_facecolor())
     print(f"✅ Generated {out_path}")
     plt.close(fig)
     return out_path

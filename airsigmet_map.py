@@ -35,6 +35,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import tempfile
 import traceback
@@ -298,6 +299,13 @@ def _frost_title_header(ax, title_top, title_bottom=None, badge="FROSTBYTE"):
     top. Placed in figure coordinates from ax.get_position() so it lines up
     regardless of cartopy's aspect adjustment."""
     fig = ax.figure
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # The legacy plate/emblem geometry args no longer apply — the
+        # banner spans the image and sizes itself off the figure.
+        fb_banner.draw_top_banner(fig, title_top, title_bottom)
+        return
+
     try:
         fig.canvas.draw()
     except Exception:

@@ -45,6 +45,7 @@ import zipfile
 from io import BytesIO
 
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import requests
 import matplotlib
 matplotlib.use('Agg')  # headless
@@ -392,6 +393,7 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
     plate_h = plate_top - plate_bot
     title_y = 0.5 * (plate_top + plate_bot)
     plate_x, plate_w = ax_x0 - 0.006, 0.60
+    _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
     fig.add_artist(FancyBboxPatch((plate_x, plate_bot), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -423,6 +425,9 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
         bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                 color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+    fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                    marker=_hdr_mark, byline=None)
+
     # --- LEGEND (storm symbology; the surge scale lives on the colorbar) ---
     legend_elements = [
         plt.Line2D([0], [0], marker='s', color='none', markerfacecolor='#33FF33',
@@ -434,9 +439,9 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
     if obs_lons is not None and obs_lats is not None and len(obs_lons) > 1:
         legend_elements.append(
             plt.Line2D([0], [0], color='#D0D0D0', lw=1.4, ls=(0, (1, 1.5)), label='Past track'))
-    leg = ax.legend(handles=legend_elements, loc='upper right',
-                    bbox_to_anchor=(badge_left - 0.012, plate_top),
-                    bbox_transform=fig.transFigure, fontsize=8.0, facecolor=GLASS_FILL,
+    leg = ax.legend(handles=legend_elements, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, plate_top)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure), fontsize=8.0, facecolor=GLASS_FILL,
                     framealpha=0.82, edgecolor=GLASS_ACCENT, fancybox=True,
                     labelspacing=0.3, borderpad=0.6, handletextpad=0.5, handlelength=1.4)
     leg.get_frame().set_linewidth(1.6)

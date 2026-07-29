@@ -29,6 +29,7 @@ import time
 import logging
 import fb_paths
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import xarray as xr
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
@@ -284,6 +285,7 @@ def sst_currents_EPAC(output_path):
     plate_bottom = (ax_y0 + ax_h) + _band_gap
     _main_y = plate_bottom + 0.70 * plate_h
     _valid_y = plate_bottom + 0.24 * plate_h
+    _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
     t_main = fig.text(ax_x0 + 0.005, _main_y, title_main, fontsize=14, fontweight='bold',
                       color='white', va='center', ha='left', path_effects=text_outline, zorder=9)
     t_valid = fig.text(ax_x0 + 0.005, _valid_y, valid_str, fontsize=11, fontweight='bold',
@@ -332,6 +334,8 @@ def sst_currents_EPAC(output_path):
     # the same quiet byline tropical_wpac.py stamps on every chart.
     fig.text(badge_left - 0.006, credit_cy, "created by: Evan J. Lane",
              ha='right', va='center', fontsize=7, color='#9AA0A6', zorder=13)
+
+    fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]), marker=_hdr_mark)
 
     # --- SAVE (timestamped like the outlooks) ---
     out_dir2, out_file = os.path.split(output_path)

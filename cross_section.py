@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 import matplotlib.ticker as ticker
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import xarray as xr
 import metpy.calc as mpcalc
 from metpy.interpolate import cross_section
@@ -785,7 +786,7 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
 
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)   # filled cross-section → margins only
-    plt.savefig(final_output_path, bbox_inches='tight', dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(final_output_path, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
     logger.info(f"✅ Cross-section plot saved to: {final_output_path}")
     print(f"✅ Generated {final_output_path}", flush=True)
     plt.close(fig)

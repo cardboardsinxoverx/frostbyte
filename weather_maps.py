@@ -100,8 +100,18 @@ def apply_sector(key):
     logging.info(f"Sector '{key}' ({label}): extent {EXTENT}")
 
 def sector_title(title):
+    """Swap the title's DOMAIN word for the active sector's name.
+
+    'CONUS' can also be part of a model's name -- 'NAM 3 km CONUS Nest' --
+    and renaming that turned every sector chart into a 'NAM 3 km Southeast
+    Nest', a model that does not exist. When the title carries the suite's
+    explicit domain marker (' - CONUS: product'), only that occurrence is
+    renamed; titles without it keep the old whole-string behavior."""
     if not SECTOR_LABEL:
         return title
+    marker = '— CONUS:'
+    if marker in title:
+        return title.replace(marker, f'— {SECTOR_LABEL}:', 1)
     return title.replace('CONUS', SECTOR_LABEL) if 'CONUS' in title else f"{SECTOR_LABEL} {title}"
 
 def sector_filename(name):
@@ -199,14 +209,43 @@ def _tds_subset(latest_xml_url):
     when a past hour is requested. Falls back to the newest run if a
     collection has no Best dataset (shouldn't happen on UCAR grib feeds)."""
     if ANALYSIS_DT is None:
-        return TDSCatalog(latest_xml_url).datasets[0].subset()
+        ds = TDSCatalog(latest_xml_url).datasets[0]
+        # Note the model run for the broadcast banner's official-time chip. The
+        # dataset name carries the cycle (RAP_CONUS_13km_20260728_2100.grib2);
+        # first fetch wins, so a tiered blend stamps its primary tier.
+        try:
+            import fb_banner
+            fb_banner.note_model_dataset(latest_xml_url, ds_name=str(ds))
+        except Exception:
+            pass
+        return ds.subset()
     cat = TDSCatalog(latest_xml_url.replace('latest.xml', 'catalog.xml'))
     for name in cat.datasets:
         if str(name).startswith('Best'):
+            try:
+                import fb_banner
+                fb_banner.note_model_dataset(latest_xml_url, cycle=ANALYSIS_DT)
+            except Exception:
+                pass
             return cat.datasets[name].subset()
     logging.warning(f"No 'Best' time series under {latest_xml_url}; archive "
                     f"hour will ride the newest run instead.")
     return TDSCatalog(latest_xml_url).datasets[0].subset()
+
+
+def latest_dataset(catalog_url):
+    """datasets[0] of a THREDDS latest.xml, noting the model + cycle for the
+    broadcast banner's chip on the way past. Use this instead of a bare
+    TDSCatalog(url).datasets[0] so a chart's chip gets its run for free — the
+    fetchers that reach THREDDS directly (CAPE layers, the profile stack, the
+    regional adapters' GFS pulls) bypass _tds_subset and would otherwise render
+    with no official time at all."""
+    ds = TDSCatalog(catalog_url).datasets[0]
+    try:
+        fb_banner.note_model_dataset(catalog_url, ds_name=str(ds))
+    except Exception:
+        pass
+    return ds
 
 
 def _apply_analysis_time(query):
@@ -316,6 +355,18 @@ def _crop_sides(path, tol=12, pad_px=10, flush=True):
     output resolution (a raw pixel pad would tighten as dpi rises and change
     the aspect ratio of every cropped product)."""
     global _PENDING_GEO
+    if BANNER_THEME:
+        # Banner mode: the product IS the figure. The banner bleeds to both
+        # edges and anchors its emblem and chip to them, so trimming the sides
+        # would either cut those off or (measuring below the banner) leave them
+        # floating inside a narrower image. A sector domain keeps symmetric
+        # background margins beside its map instead — the state maps' framing,
+        # which is what this header came from.
+        if flush:
+            _flush_geo_sidecar(path)
+        else:
+            _PENDING_GEO = None
+        return
     pad_px = max(1, int(round(pad_px * FIG_DPI / 100.0)))
     try:
         from PIL import Image
@@ -1043,6 +1094,22 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
     return _wrap(size_ladder[-1]), size_ladder[-1]
 
 
+# ---------------------------------------------------------------------------
+# BROADCAST BANNER THEME (the state maps' header, shared via fb_banner.py).
+# The house header for the whole map family: every product that routes through
+# draw_glass_map_header (CONUS + sectors, the outlook and severe families, the
+# OCONUS regional adapters, forecast_maps, cross_section, ...) renders the
+# TV-style two-tier banner. On by default -- FB_BANNER_THEME=0 restores the old
+# flat gel bar.
+# ---------------------------------------------------------------------------
+import fb_banner
+BANNER_THEME = fb_banner.banner_enabled()
+BANNER_ACCENT = fb_banner.BANNER_ACCENT
+set_banner_stamp = fb_banner.set_stamp     # products announce an official time
+BANNER_MIN_IN = 0.80    # floor before the MAP gives up height instead
+BANNER_GAP_IN = 0.14    # clear air between the banner and the map's top edge
+
+
 def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text="FROSTBYTE", accent=GLASS_ACCENT, ax=None):
     title = sector_title(title)   # --sector localizes every map's title in one place
     # Relabel an OCONUS surface chart's trailing "(GFS)" when the ICON surface
@@ -1084,6 +1151,67 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     fw, fh = fig.get_size_inches()
     frame_left = x0
     frame_right = x0 + width
+
+    if BANNER_THEME:
+        # State-maps banner (FB_BANNER_THEME=0 opts back out). The right-hand
+        # chip carries whatever OFFICIAL time this product announced (SPC/WPC
+        # issuance, the model run auto-captured at the THREDDS chokepoint) —
+        # never the render time, which the sub-bar already shows.
+        #
+        # FULL BLEED: the banner spans the whole figure, not the map's frame, so
+        # it ends up exactly as wide as the finished image (the side-crop trims
+        # it along with everything else — see _crop_sides, which measures its
+        # content BELOW the banner so a sector map still crops to its frame).
+        #
+        # CLEARANCE: nothing on the figure may end up under the banner. The top
+        # of the content is the map's drawn edge when we were handed one, else
+        # the highest axes on the figure (severe_outlook's day-panel strip and
+        # the other multi-panel products call this WITHOUT an ax). Whichever it
+        # is, the banner keeps BANNER_GAP_IN of clear air below itself:
+        #   * a map can give up a little height to make room;
+        #   * a panel layout can't be shrunk safely, so the FIGURE grows instead
+        #     and everything slides down under a full-size banner.
+        # Height scales with the figure's WIDTH (fb_banner.default_h_in) so every
+        # product carries the same-looking banner; 0.22 * height keeps a short,
+        # wide chart (severe14 at a small --days) from wearing half the image.
+        h_want = min(fb_banner.default_h_in(fig), 0.22 * fh)
+        try:
+            content_top = map_top if map_top is not None else max(
+                (a.get_position().y1 for a in fig.axes), default=0.0)
+        except Exception:
+            content_top = map_top or 0.0
+        room_in = (1.0 - content_top) * fh - BANNER_GAP_IN
+        if room_in < h_want:
+            if ax is not None:
+                h_want = max(min(BANNER_MIN_IN, h_want), room_in)
+                if room_in < h_want:          # buy the difference from the map
+                    try:
+                        pos = ax.get_position()
+                        new_y1 = 1.0 - (BANNER_GAP_IN + h_want) / fh
+                        ax.set_position([pos.x0, pos.y0, pos.width, new_y1 - pos.y0])
+                        ax.apply_aspect()
+                        content_top = ax.get_position().y1
+                    except Exception as e:
+                        logging.warning(f"Banner clearance shrink failed: {e}")
+            else:
+                try:
+                    fb_banner.make_room_on_top(fig, h_want - room_in)
+                    fw, fh = fig.get_size_inches()
+                    content_top = max((a.get_position().y1 for a in fig.axes),
+                                      default=0.0)
+                except Exception as e:
+                    logging.warning(f"Banner clearance grow failed: {e}")
+        map_top = content_top + BANNER_GAP_IN / fh   # draw_banner's backstop
+        # Everything anchors to the IMAGE edges: bars bleed left and right, the
+        # emblem bezel sits flush in the corner, the chip against the right
+        # edge. _crop_sides is inert in banner mode, so these edges are the
+        # finished product's edges.
+        fb_banner.draw_banner(fig, title, date_str, 0.0, 1.0, top=1.0,
+                              stamp=fb_banner.take_stamp(), icon=load_badge_icon(),
+                              map_top=map_top, h_in=h_want,
+                              min_in=min(BANNER_MIN_IN, h_want))
+        _stash_geo(fig, ax)
+        return
 
     bh = 0.052
     icon_top = 0.995                       # top edge shared by the emblem and the bar
@@ -6186,7 +6314,7 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
             ncss = _tds_subset(gfs_cat)
             ds_name = ''
         else:
-            ds0 = TDSCatalog(gfs_cat).datasets[0]
+            ds0 = latest_dataset(gfs_cat)
             ncss = ds0.subset()
             ds_name = ds0.name
 
@@ -9380,6 +9508,11 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
 
     p_lev (nlev,) Pa; T/RH/Z (nlev, ny, nx), RH in %; psfc (ny, nx) Pa.
     Returns dict of (ny, nx) grids:
+      sbcape / sbcin : lowest above-ground level lifted as-is — the closest
+                       an isobaric stack gets to a surface parcel. Used only
+                       when the feed carries no native SBCAPE field of its
+                       own (the model's is computed on its native levels and
+                       is always the better number when it exists).
       mlcape / mlcin : 100-hPa mixed-layer parcel (mean theta & r)
       cape3          : 0-3 km AGL CAPE ("3CAPE") — same ML parcel, positive
                        area truncated at 3 km above ground (low-level buoyancy)
@@ -9418,6 +9551,17 @@ def compute_parcel_fields(p_lev, T_in, RH_in, Z_in, psfc):
         return _ascent_profile(T0, r0, p0, z0, P, T, Tv_env, Zm)
 
     out = {}
+
+    # --- SB parcel: the lowest above-ground level, lifted as it stands ----
+    # NOT extrapolated down to psfc along a dry adiabat: at 25-hPa spacing
+    # that level is within ~200 m of the ground, and under a nocturnal
+    # inversion the extrapolation would invent a surface parcel several
+    # degrees warmer than the model's own and hand back SBCAPE that isn't
+    # there. The source line on the chart says which parcel this is.
+    sbcape, sbcin, _n, _l, _e2 = _ascent(T[k_low, cols], r[k_low, cols],
+                                         P[k_low, cols], z_low)
+    out['sbcape'] = sbcape.reshape(ny, nx)
+    out['sbcin'] = sbcin.reshape(ny, nx)
 
     # --- ML parcel: mean theta & r of the lowest 100 hPa -----------------
     in_ml = above & (P >= ps[None, :] - 10000.0)
@@ -9911,7 +10055,7 @@ def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
             ncss = _tds_subset(catalog)
             ds_name = ''
         else:
-            ds0 = TDSCatalog(catalog).datasets[0]
+            ds0 = latest_dataset(catalog)
             ncss = ds0.subset()
             ds_name = ds0.name
         q = ncss.query()
@@ -10008,7 +10152,7 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
             ncss = _tds_subset(catalog)
             ds_name = ''
         else:
-            ds0 = TDSCatalog(catalog).datasets[0]
+            ds0 = latest_dataset(catalog)
             ncss = ds0.subset()
             ds_name = ds0.name
         q = ncss.query()
@@ -10348,35 +10492,38 @@ def _closest_layer(layers, depth_pa):
 def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
                       file_tag=None, model_label='RAP Analysis'):
     """One entry point for all five CAPE products, reused verbatim by the
-    GFS adapters (catalog/valid_dt/model_label swapped). SB/MU ride the
-    model's own fields; ML/NCAPE/DCAPE come from compute_parcel_fields."""
+    GFS adapters (catalog/valid_dt/model_label swapped).
+
+    SB/MU/ML prefer the model's OWN layer fields — those are computed on the
+    model's native levels at full vertical resolution, which no isobaric
+    reconstruction can match. When the feed carries no suitable layer (RAP's
+    NOAAPort feed has only 255-0 mb, so its 'mixed layer' is 255 hPa deep;
+    the NAM 3 km nest has no NCSS collection at all), they fall through to
+    compute_parcel_fields off the isobaric stack rather than refusing. The
+    chart's source line always names which of the two produced it."""
     valid = valid_dt or analysis_stamp()
     if kind in ('sbcape', 'mucape', 'mlcape'):
         data = fetch_cape_layers(EXTENT, catalog=catalog, valid_dt=valid_dt)
-        if kind in ('sbcape', 'mucape') and not data:
-            return None
-        if kind == 'sbcape':
+        layers = (data or {}).get('layers') or {}
+        fld = cin = src = None
+        if kind == 'sbcape' and data:
             fld, cin = data['sbcape'], data['sbcin']
             src = f"{model_label.split(' ')[0]} surface-based parcel"
         elif kind == 'mucape':
-            d, pair = _closest_layer(data['layers'], 25500.0)
-            if pair is None:
-                logging.error("No layer CAPE on this feed for MUCAPE.")
-                return None
-            fld, cin = pair
-            src = (f"{model_label.split(' ')[0]} {int(d/100)}-0 mb layer "
-                   f"(most-unstable parcel)")
-        else:
-            # MLCAPE: use the model's own shallow mixed-layer field when the
-            # feed carries one (GFS: 90-0 mb); RAP's NOAAPort feed has only
-            # 255-0, so fall through to the computed 100-hPa ML parcel.
-            d, pair = _closest_layer(data['layers'] if data else {}, 9000.0)
+            d, pair = _closest_layer(layers, 25500.0)
+            if pair is not None:
+                fld, cin = pair
+                src = (f"{model_label.split(' ')[0]} {int(d/100)}-0 mb layer "
+                       f"(most-unstable parcel)")
+        elif kind == 'mlcape':
+            # Only a genuinely shallow layer counts as "mixed layer" (GFS:
+            # 90-0 mb). A 255-0 mb layer is a different parcel wearing the
+            # same name, so that falls through to the computed 100-hPa ML.
+            d, pair = _closest_layer(layers, 9000.0)
             if pair is not None and d <= 12000:
                 fld, cin = pair
                 src = f"{model_label.split(' ')[0]} {int(d/100)}-0 mb mixed layer"
-            else:
-                data = None     # -> computed path below
-        if data is not None:
+        if fld is not None:
             # NOTE: draw_glass_map_header applies sector_title() itself.
             return render_cape_chart(data['lon'], data['lat'], fld, kind, valid,
                                      title, file_tag, cin=cin, src_line=src)
@@ -10388,7 +10535,9 @@ def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
         return None
     out = compute_parcel_fields(prof['p'], prof['T'], prof['RH'],
                                 prof['Z'], prof['psfc'])
-    src = {'mlcape': 'Computed: 100-hPa mixed-layer parcel · virtual-T corrected',
+    src = {'sbcape': 'Computed: lowest above-ground level parcel · virtual-T corrected',
+           'mucape': 'Computed: max-θe parcel, lowest 300 hPa · virtual-T corrected',
+           'mlcape': 'Computed: 100-hPa mixed-layer parcel · virtual-T corrected',
            'ncape': 'Computed: MU CAPE / (EL−LFC depth)',
            'dcape': 'Computed: min θe 700-500 hPa · pseudoadiabatic descent',
            'cape3': 'Computed: 100-hPa ML parcel · positive area 0-3 km AGL'}[kind]
@@ -10397,9 +10546,13 @@ def generate_cape_map(kind, catalog=RAP_CATALOG, valid_dt=None, title=None,
     # the MU parcel for ncape (which is normalized off its own LFC→EL depth).
     # dcape is deliberately absent — a descending parcel has no ascent to
     # inhibit, so CIN carries no meaning there.
-    cin = out.get({'mlcape': 'mlcin', 'cape3': 'mlcin',
-                   'ncape': 'mucin'}.get(kind))
-    return render_cape_chart(prof['lon'], prof['lat'], out[kind], kind, valid,
+    cin = out.get({'sbcape': 'sbcin', 'mucape': 'mucin', 'mlcape': 'mlcin',
+                   'cape3': 'mlcin', 'ncape': 'mucin'}.get(kind))
+    # compute_parcel_fields names the computed MU field 'mucape_calc' —
+    # the charts normally plot the model's own, so the computed one is
+    # deliberately not allowed to shadow it.
+    fld = out['mucape_calc'] if kind == 'mucape' else out[kind]
+    return render_cape_chart(prof['lon'], prof['lat'], fld, kind, valid,
                              title, file_tag, cin=cin, src_line=src)
 
 
@@ -11289,6 +11442,23 @@ def _fmt_spc_time(s):
         return str(s)
 
 
+def _official_stamp(meta):
+    """Pull the issuing center's own time out of an outlook's meta line for the
+    broadcast banner's chip: 'Issued 19Z 28 Jul · Valid ...' -> 'ISSUED 19Z'.
+    Falls back to the VALID window's start for the centers that don't publish an
+    issue time (SPC fire), and to None when the line has neither."""
+    if not meta:
+        return None
+    for key in ('Issued', 'Valid'):
+        m = re.search(rf'{key}\s+([^·–]+)', str(meta))
+        if not m:
+            continue
+        val = m.group(1).strip()
+        t = re.match(r'(\d{2,4}Z)', val)
+        return f"{key.upper()} {t.group(1) if t else val}".strip()
+    return None
+
+
 def fetch_spc_convective_outlook(day):
     """SPC Day-N categorical outlook -> (by_key, cat_table, meta_line,
     raw VALID stamp — the sig-overlay staleness gate keys off it). The
@@ -11731,6 +11901,11 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
 
     if not _OUTLOOK_HATCH:
         dryt = []
+
+    # Broadcast banner chip: these charts are stamped with the render time
+    # (run_date below is 'now'), so the chip carries the ISSUING CENTER's own
+    # time instead — the only official clock on an outlook.
+    set_banner_stamp(_official_stamp(meta))
 
     # SPC-style impacted-cities table under the map (the SPC-issued families
     # only — categorical, prob hazards, fire). Measured BEFORE the figure

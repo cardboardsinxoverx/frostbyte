@@ -38,6 +38,7 @@ import logging
 import asyncio
 import aiohttp
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 import matplotlib.pyplot as plt
@@ -302,6 +303,7 @@ async def shear_map_WPAC(output_path):
     plate_x = ax_x0 - 0.006
     plate_w = 0.465
     plate_h = 0.115
+    _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
     fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -330,6 +332,9 @@ async def shear_map_WPAC(output_path):
                      facecolor='none', edgecolor='white', lw=1.8))
         bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                 color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
+
+    fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                    marker=_hdr_mark, byline=None)
 
     # --- LEGEND (JTWC symbology; shear favorability lives on the colorbar) ---
     td_handle = plt.Line2D([0], [0], marker='none', linestyle='none',
@@ -361,9 +366,9 @@ async def shear_map_WPAC(output_path):
     leg = ax.legend(handles=legend_elements,
                     labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                             for h in legend_elements],
-                    handler_map=handler_map, loc='lower right',
-                    bbox_to_anchor=(badge_left - 0.012, band_bottom),
-                    bbox_transform=fig.transFigure,
+                    handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                     fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82,
                     edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.25,
                     borderpad=0.6, handletextpad=0.4, handlelength=1.0)

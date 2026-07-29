@@ -652,6 +652,12 @@ def render(product, storm_query, basin="wpac", output_path="sat_preview.jpg",
         archive_path = os.path.join(archive_dir, f"tcweb_{storm['id']}_{safe_prod}_{stamp}.jpg")
 
     _p(0.80, "Rendering FrostByte frame...")
+    if frost_header is None:
+        # Standalone CLI runs used to fall through to the plain fallback header
+        # (only sat.py's delegation and the cron grabber passed one), so a
+        # microwave frame rendered from the command line didn't match the rest
+        # of the family. Resolve it here the same way grab_new does.
+        frost_header = _get_frost_header()
     plot_tcweb_product(img, rec, storm, output_path, output_path_archive=archive_path,
                        frost_header=frost_header, fig_bg=fig_bg, axes_bg=axes_bg,
                        accent=accent, crop_title=crop_title)
