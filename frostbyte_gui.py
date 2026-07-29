@@ -2236,6 +2236,28 @@ def _section_header(text, hint=None):
     return w
 
 
+# Engines offered for the city 7-day AI discussion: (label, backend, model id).
+# "Automatic" is fb_llm's own resolution — local first when it is installed,
+# Claude otherwise. Naming an engine PINS it: fb_llm treats an explicit backend
+# as an instruction and does not fall through, which is what makes running the
+# same forecast through two of these a real comparison rather than a coin toss.
+CITY7_ENGINES = (
+    ("Automatic", None, None),
+    ("Local model (offline)", "local", None),
+    ("Claude Opus 5", "claude", "claude-opus-5"),
+    ("Claude Sonnet 5", "claude", "claude-sonnet-5"),
+    ("Claude Haiku 4.5", "claude", "claude-haiku-4-5-20251001"),
+)
+
+
+def _engine_choice(label):
+    """(backend, model_id) for a CITY7_ENGINES label; (None, None) if unknown."""
+    for lbl, be, mid in CITY7_ENGINES:
+        if lbl == label:
+            return be, mid
+    return None, None
+
+
 def _combo(values=None, default=None, width=None, editable=False, on_change=None):
     cb = QComboBox()
     cb.setEditable(editable)
@@ -5315,6 +5337,19 @@ class WeatherLauncherApp(QMainWindow):
             "anything is written. Claude applies what the forecast supports and "
             "pushes back on what it doesn't. The poster is made either way.")
         c3.addWidget(self.city7_review)
+        # Which engine writes it. "Automatic" is the old behaviour — the local
+        # model when it is installed, Claude otherwise. Naming one FORCES it:
+        # fb_llm treats an explicit choice as an instruction and will not fall
+        # through to the other, which is what makes an A/B on the same forecast
+        # mean anything. Entries whose engine is not installed are disabled
+        # rather than hidden, so the reason is visible.
+        self.combo_city7day_engine = _combo(
+            [lbl for lbl, _be, _mid in CITY7_ENGINES], default="Automatic")
+        self.combo_city7day_engine.setToolTip(
+            "Which AI writes the discussion. Automatic prefers the bundled "
+            "local model and falls back to Claude; picking one pins it.")
+        self._mark_engine_availability(self.combo_city7day_engine)
+        c3.addWidget(self.combo_city7day_engine)
         c3.addWidget(_btn("Generate Poster", self.on_generate_city7day))
         g.addWidget(col3, 0, 3)
         self._state_cards["city7"] = col3
@@ -5437,6 +5472,35 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._error(f"No excessive-rainfall map is configured for {code.upper()} yet.")
 
+    def _mark_engine_availability(self, cb):
+        """Grey out engines this install cannot actually run, with the reason in
+        the tooltip. Disabled beats hidden: a user who expects Claude in the list
+        should see it there and be told it needs a key, not wonder where it went.
+        """
+        if fb_llm is None:
+            return
+        try:
+            have = {"local": fb_llm.have_local(), "claude": fb_llm.have_claude()}
+        except Exception:                                  # noqa: BLE001
+            return
+        why = {"local": "The local model is not installed — see Settings.",
+               "claude": "No Anthropic API key is configured — see Settings."}
+        model = cb.model()
+        for row, (lbl, be, _mid) in enumerate(CITY7_ENGINES):
+            item = model.item(row)
+            if item is None:
+                continue
+            ok = be is None or bool(have.get(be))
+            # Set BOTH ways: this runs again whenever the engine situation
+            # changes, so adding a key has to re-enable what it enables.
+            item.setEnabled(ok)
+            item.setToolTip("" if ok else why[be])
+        # A pinned engine that just became unavailable would otherwise sit there
+        # selected and fail at launch.
+        cur_be, _ = _engine_choice(cb.currentText())
+        if cur_be is not None and not have.get(cur_be):
+            cb.setCurrentIndex(0)                          # back to Automatic
+
     # City 7-day poster card: combo label -> SCRIPT_FILES key.
     def _city7day_state_code(self):
         return self.combo_city7day_state.currentText().split()[-1].strip("()")
@@ -5468,6 +5532,11 @@ class WeatherLauncherApp(QMainWindow):
                         "AI features are unavailable in this install.",
                         title="AI features are off")
             return
+        # Which engine writes it. backend None == Automatic (fb_llm resolves);
+        # anything else pins that engine for BOTH paths below, so a reviewed
+        # draft and an unreviewed one come from the same model.
+        engine, model_id = _engine_choice(
+            self.combo_city7day_engine.currentText())
 
         # The poster always renders, review or not. With review on it is spawned
         # WITHOUT --discussion and the discussion runs as its own draft/approve
@@ -5476,6 +5545,10 @@ class WeatherLauncherApp(QMainWindow):
         args = ["--city", city]
         if want_disc and not review:
             args.append("--discussion")
+            if engine:
+                args += ["--engine", engine]
+            if model_id:
+                args += ["--model", model_id]
         self.run_simple_script(key, "DYNAMIC_CONUS", extra_args=args)
         if not review:
             return
@@ -5484,7 +5557,10 @@ class WeatherLauncherApp(QMainWindow):
         self._review_discussion(
             f"Forecast Discussion — {self.combo_city7day.currentText()}",
             CD.SECTIONS,
-            lambda: CD.gather_standalone(city), CD.llm_discussion, CD.revise,
+            lambda: CD.gather_standalone(city),
+            lambda payload: CD.llm_discussion(payload, model_id=model_id,
+                                              backend=engine),
+            CD.revise,
             lambda payload, draft: self._spawn_from_draft(
                 "city_discussion", payload, draft, ["--card", "both"]))
 
@@ -9106,6 +9182,10 @@ class WeatherLauncherApp(QMainWindow):
             on = fb_ai is not None and fb_ai.available()
             self.city7_discussion.setEnabled(on)
             self.city7_review.setEnabled(on)
+            cb = getattr(self, "combo_city7day_engine", None)
+            if cb is not None:
+                # Adding a key mid-session enables the Claude entries here.
+                self._mark_engine_availability(cb)
             if not on:
                 self.city7_discussion.setChecked(False)
                 self.city7_review.setChecked(False)

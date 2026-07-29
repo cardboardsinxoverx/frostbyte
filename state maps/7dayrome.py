@@ -126,6 +126,8 @@ _apply_city("rome")
 # draw_full_graphic.
 want_discussion = False
 discussion_card = "both"
+discussion_engine = None      # None/"auto" = let fb_llm resolve; else local|claude
+discussion_model = None       # explicit Claude model id, when one is picked
 
 WIND_DIRS = {
     "N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5,
@@ -1636,7 +1638,9 @@ def draw_full_graphic():
             payload = city_discussion.build_payload(
                 CITIES[CITY_KEY], data, hourly=hourly_data, alerts=alerts,
                 metar=live_now, extras=extras)
-            city_discussion.run(payload, card=discussion_card)
+            city_discussion.run(payload, card=discussion_card,
+                                backend=discussion_engine,
+                                model_id=discussion_model)
         except Exception as e:
             print(f"Forecast discussion skipped ({type(e).__name__}: {e})")
 
@@ -1650,5 +1654,12 @@ if __name__ == "__main__":
     discussion_card = "both"
     if "--card" in _sys.argv:
         discussion_card = _sys.argv[_sys.argv.index("--card") + 1].lower()
+    # Which engine writes the discussion, forwarded to city_discussion.run.
+    # "auto" is the same as not asking, so it collapses to None.
+    if "--engine" in _sys.argv:
+        _eng = _sys.argv[_sys.argv.index("--engine") + 1].lower()
+        discussion_engine = None if _eng == "auto" else _eng
+    if "--model" in _sys.argv:
+        discussion_model = _sys.argv[_sys.argv.index("--model") + 1]
     print(f"FrostByte City 7-Day: {CITY_TITLE}")
     draw_full_graphic()
