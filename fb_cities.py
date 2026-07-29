@@ -79,6 +79,12 @@ CITIES = {
     "biloxi": {"title": "BILOXI, MS", "station": "KBIX",
                "lat": "30.3960", "lon": "-88.8853",
                "loc": "Biloxi", "state": "MS", "tz": "US/Central"},
+    # Anchored on KTRI rather than on any one downtown: "Tri-Cities" is
+    # Bristol/Johnson City/Kingsport, and the airport sits between the three,
+    # so the forecast point belongs to the region instead of to one of them.
+    "tricities": {"title": "TRI-CITIES, TN", "station": "KTRI",
+                  "lat": "36.4797", "lon": "-82.3989",
+                  "loc": "Tri-Cities", "state": "TN", "tz": "US/Eastern"},
 }
 
 STATE_NAMES = {
