@@ -19,6 +19,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import re
 import logging
@@ -94,6 +95,13 @@ FROSTBYTE_ICON = os.path.join(EMBLEM_DIR, 'frostbyte_metoc_icon.svg')
 # Local fallback next to the script (e.g. if run on another machine).
 _ICON_FALLBACKS = [os.path.join('./icons', 'frostbyte_metoc_icon.svg')]
 _ICON_CACHE = {}
+
+# Shared state-map condition artwork (the "new icons" sprite set) -- powers the
+# Sky & Weather ribbon above the panels. Guarded: no module, no ribbon.
+try:
+    import fb_wxicons
+except Exception:                                        # noqa: BLE001
+    fb_wxicons = None
 
 
 def _icon_looks_valid(arr):
@@ -278,6 +286,13 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
     `main_fontsize` overrides the auto title point-size (used by cards that scale
     the whole header to the product size); None keeps the length-based default.
     Falls back to the legacy drawn gradient banner if the emblem is missing."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # x0/x1/plate_h/badge_* describe the legacy plate + emblem band and
+        # no longer apply — the banner spans the image and sizes itself.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     badge_bottom = band_bottom
     if badge_align == 'center':
         badge_bottom = band_bottom + plate_h / 2.0 - badge_size / 2.0
@@ -376,6 +391,31 @@ def get_var_df(grid_props, var_name):
         df = df.groupby('time').mean().reset_index()
     return df
 
+def get_weather_df(grid_props):
+    """The gridpoint ``weather`` variable, expanded to one row per hour.
+
+    Kept out of get_var_df because its values are lists of
+    ``{coverage, weather, intensity}`` dicts, not numbers -- there is nothing
+    to average, so the block value is simply repeated across its own hours.
+    """
+    records = []
+    for item in grid_props.get('weather', {}).get('values', []):
+        try:
+            start_str, dur_str = item['validTime'].split('/')
+            start_time = datetime.fromisoformat(start_str).astimezone(timezone.utc)
+            hours = parse_iso_duration(dur_str)
+            value = [v for v in (item.get('value') or [])
+                     if isinstance(v, dict) and v.get('weather')]
+            for i in range(hours):
+                records.append({'time': start_time + timedelta(hours=i), 'weather': value})
+        except Exception:
+            continue
+    df = pd.DataFrame(records)
+    if not df.empty:
+        df = df.drop_duplicates(subset='time', keep='first').reset_index(drop=True)
+    return df
+
+
 def fetch_nws_forecast(lat, lon, hours_forward):
     headers = {'User-Agent': 'FrostbyteForecastTool/1.0'}
     
@@ -411,6 +451,13 @@ def fetch_nws_forecast(lat, lon, hours_forward):
         else:
             master_df[var] = np.nan
             
+    # Present-weather blocks (rain/snow/thunder/fog...) for the condition symbols.
+    wx_df = get_weather_df(grid_props)
+    if not wx_df.empty:
+        master_df = pd.merge(master_df, wx_df, on='time', how='left')
+    else:
+        master_df['weather'] = None
+
     if 'windGust' in master_df.columns:
         master_df['windGust'] = master_df['windGust'].fillna(0)
     if 'quantitativePrecipitation' in master_df.columns:
@@ -476,17 +523,36 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     else:
         avg_wind_dir = np.nan
 
+    # --- CONDITION SYMBOLS (state-map artwork) ---
+    # One symbol per forecast hour, from the gridded present weather plus sky
+    # cover, with the night art picked from the solar elevation at that valid
+    # hour for this point.
+    ribbon_conditions, ribbon_nights = [], []
+    if fb_wxicons is not None:
+        for _, row in df.iterrows():
+            when = row['time']
+            when = when.to_pydatetime() if hasattr(when, 'to_pydatetime') else when
+            day = fb_wxicons.is_daytime(lat, lon, when)
+            ribbon_nights.append(not day)
+            wx = row.get('weather')
+            ribbon_conditions.append(fb_wxicons.condition_from_nws(
+                wx if isinstance(wx, list) else [], row.get('skyCover'), day))
+
     fig = plt.figure(figsize=(20, 20))
     fig.set_facecolor(FIG_BG_COLOR)
-    
-    gs = fig.add_gridspec(6, 2, width_ratios=[1, 0.03], wspace=0.05)
+
+    # Row 0 is the slim Sky & Weather ribbon; the six data panels follow.
+    gs = fig.add_gridspec(7, 2, width_ratios=[1, 0.03],
+                          height_ratios=[0.40] + [1] * 6, wspace=0.05)
     axs = []
     for i in range(6):
-        ax = fig.add_subplot(gs[i, 0])
+        ax = fig.add_subplot(gs[i + 1, 0])
         if i > 0: ax.sharex(axs[0])
         ax.set_facecolor(AXES_BG_COLOR)
         axs.append(ax)
-    cax = fig.add_subplot(gs[1, 1])
+    ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
+    ribbon_ax.set_facecolor(AXES_BG_COLOR)
+    cax = fig.add_subplot(gs[2, 1])
 
     # 0. Temperature Plots
     axs[0].plot(df['time'], df['tempF'], label='Temperature (°F)', linewidth=3, color='#FF6B6B')
@@ -582,6 +648,37 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
         legend4 = axs[4].legend(loc='upper left', fontsize=10, frameon=True, title='Forecast Precipitation Amount')
         style_legend(legend4)
 
+        # Precip-type symbols ride the bars: the same state-map artwork over
+        # each hour the grid actually forecasts measurable QPF.
+        if fb_wxicons is not None and ribbon_conditions:
+            from matplotlib.offsetbox import OffsetImage as _OI, AnnotationBbox as _AB
+            # Headroom first, so a symbol sitting on the tallest bar still has
+            # somewhere to go.
+            y_top = (axs[4].get_ylim()[1] or 1.0) * 1.28
+            axs[4].set_ylim(top=y_top)
+            span_h = max(1.0, len(df) - 1)
+            min_gap_h = span_h / 45.0
+            last_t = None
+            for (idx, row), cond in zip(df.iterrows(), ribbon_conditions):
+                amount = row['precip_in']
+                if not (amount and amount > 0.001) or pd.isna(row['time']):
+                    continue
+                if last_t is not None and (row['time'] - last_t).total_seconds() / 3600.0 < min_gap_h:
+                    continue
+                # The gridded weather blocks are coarser than QPF, so some wet
+                # hours carry no weather type -- don't stamp a sun on a bar.
+                if not fb_wxicons.is_precip_icon(cond[1]):
+                    continue
+                arr = fb_wxicons.load_icon(cond[1], glow=True)
+                if arr is None:
+                    continue
+                y = min(amount + 0.05 * y_top, 0.80 * y_top)
+                axs[4].add_artist(_AB(_OI(arr, zoom=0.22),
+                                      (mdates.date2num(row['time']), y),
+                                      xycoords='data', frameon=False,
+                                      box_alignment=(0.5, 0.0), zorder=5))
+                last_t = row['time']
+
     # 5. Relative Humidity
     if not df['relativeHumidity'].isnull().all():
         rh_array = df['relativeHumidity'].values
@@ -656,7 +753,26 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     for spine in cax.spines.values():
         spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
+    # Ribbon panel chrome: no y ticks, no date labels (the panels below carry
+    # those), same cyan rim as the rest of the stack.
+    ribbon_ax.set_ylabel('Sky &\nWeather', color=GLASS_ACCENT, weight='bold',
+                         fontsize=10, path_effects=TEXT_OUTLINE)
+    ribbon_ax.tick_params(axis='x', labelbottom=False, length=0)
+    ribbon_ax.tick_params(axis='y', length=0)
+    ribbon_ax.set_yticks([])
+    for spine in ribbon_ax.spines.values():
+        spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+
     gs.update(hspace=0.5, left=0.05, right=0.95, top=0.95, bottom=0.15)
+
+    # Condition symbols go on AFTER gs.update: the ribbon's final width and
+    # height decide the icon zoom and how many runs fit without colliding.
+    if fb_wxicons is not None and ribbon_conditions:
+        drawn = fb_wxicons.draw_icon_ribbon(
+            ribbon_ax, df['time'], ribbon_conditions,
+            night_flags=ribbon_nights, accent=GLASS_ACCENT,
+            text_outline=TEXT_OUTLINE)
+        logging.info(f"Sky & Weather ribbon: {drawn} condition symbols.")
 
     # Tropical_wpac-style header: title plate (left) + emblem badge (right).
     # Drawn AFTER gs.update so the emblem's right edge can be pinned to the panels'
@@ -673,7 +789,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
     
     if draw_dynamic_background:
-        draw_dynamic_background(fig, panels=axs)    # graph → texture panels
+        draw_dynamic_background(fig, panels=[ribbon_ax] + axs)  # graph → texture panels
     # FrostByte watermark, bottom-left of the panel stack's lowest panel.
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)

@@ -25,6 +25,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import re
 import tempfile
@@ -99,6 +100,13 @@ _ICON_CACHE = {}
 
 # Weather-symbol icons drawn along the precip panel (unchanged behavior).
 ICON_DIR = './icons'
+
+# Shared state-map condition artwork (the "new icons" sprite set) -- powers the
+# Sky & Weather ribbon above the panels. Guarded: no module, no ribbon.
+try:
+    import fb_wxicons
+except Exception:                                        # noqa: BLE001
+    fb_wxicons = None
 
 
 def _icon_looks_valid(arr):
@@ -277,6 +285,13 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
     """Tropical_wpac-style header band: blue-glass title plate (left, bottom-
     aligned with the emblem) + FrostByte emblem badge with byline (right).
     Falls back to the legacy drawn gradient banner if the emblem is missing."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # x0/x1/plate_h/badge_* describe the legacy plate + emblem band and
+        # no longer apply — the banner spans the image and sizes itself.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     icon_left = draw_frostbyte_icon(fig, x1, band_bottom, badge_size)
     if icon_left is None:  # emblem unavailable -> legacy gradient banner
         banner_w = 0.105
@@ -314,7 +329,10 @@ def style_legend(legend):
 
 
 # --- METAR FETCH & PROCESSING ---
-def get_metar(icao, hoursback=0, format='json'):
+def get_metar_records(icao, hoursback=0, format='json'):
+    """Raw API records for a station (kept separate from get_metar so callers
+    that need the station's lat/lon -- e.g. day/night icon selection -- can get
+    it without a second request)."""
     try:
         metar_url = f'https://aviationweather.gov/api/data/metar?ids={icao}&format={format}&hours={hoursback}'
         response = requests.get(metar_url, timeout=15)
@@ -324,13 +342,28 @@ def get_metar(icao, hoursback=0, format='json'):
         if not json_data:
             raise ValueError(f"No METAR data found for {icao}.")
 
-        raw_metars = [entry['rawOb'] for entry in json_data]
-        return raw_metars
+        return json_data
 
     except requests.exceptions.RequestException as e:
         raise Exception(f"Network error fetching METAR data for {icao} (Server may be down): {e}")
     except (KeyError, ValueError) as e:
         raise Exception(f"Error parsing METAR data for {icao}: {e}")
+
+
+def get_metar(icao, hoursback=0, format='json'):
+    return [entry['rawOb'] for entry in get_metar_records(icao, hoursback, format)]
+
+
+def station_latlon(records):
+    """First usable (lat, lon) out of the API records; (None, None) if absent."""
+    for entry in records or []:
+        try:
+            lat, lon = float(entry['lat']), float(entry['lon'])
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return lat, lon
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None, None
 
 
 def extract_cloud_info(metar):
@@ -378,14 +411,49 @@ PRECIP_CODES = [
 ]
 PRECIP_REGEX = r'(?<!VC)([+-]?(?:' + '|'.join(PRECIP_CODES) + r'))'
 
+# Full present-weather groups (descriptor + phenomenon), including the
+# obscurations the precip-only list above deliberately skips. Used for the
+# condition symbols, which need FG/BR/HZ/FU/BLSN as much as they need RA/SN.
+_WX_DESCRIPTORS = ('MI', 'PR', 'BC', 'DR', 'BL', 'SH', 'TS', 'FZ')
+_WX_PHENOMENA = ('DZ', 'RA', 'SN', 'SG', 'IC', 'PL', 'GR', 'GS', 'UP',
+                 'BR', 'FG', 'FU', 'VA', 'DU', 'SA', 'HZ', 'PY',
+                 'PO', 'SQ', 'FC', 'SS', 'DS')
+_WX_PAIRS = set(_WX_DESCRIPTORS) | set(_WX_PHENOMENA)
+
+
+def extract_present_weather(metar):
+    """Every present-weather group in the report ('-SHRA', 'BR', 'VCTS', ...).
+
+    Token-based rather than a loose regex so two-letter fragments inside other
+    fields (remarks, station identifiers) can't masquerade as weather.
+    """
+    groups = []
+    for token in metar.split():
+        if token == 'RMK':
+            break                                     # remarks aren't weather
+        body = token
+        if body.startswith(('+', '-')):
+            body = body[1:]
+        if body.startswith('VC'):
+            body = body[2:]
+        if not body or len(body) % 2 or len(body) > 8:
+            continue
+        pairs = [body[i:i + 2] for i in range(0, len(body), 2)]
+        if pairs and all(p in _WX_PAIRS for p in pairs):
+            if any(p in _WX_PHENOMENA for p in pairs):
+                groups.append(token)
+    return groups
+
 
 def process_metar_data(metar_list):
     data = {
         "time": [], "temperature": [], "dewpoint": [], "wind_direction": [],
         "wind_speed": [], "wind_gusts": [], "pressure": [], "low_clouds": [],
         "mid_clouds": [], "high_clouds": [], "vertical_visibility": [],
-        "present_weather_codes": [], "hourly_precipitation_in": []
+        "present_weather_codes": [], "hourly_precipitation_in": [],
+        "cloud_layers": [], "wx_groups": []
     }
+    _list_cols = ("present_weather_codes", "cloud_layers", "wx_groups")
     now_utc = datetime.now(timezone.utc)
 
     for metar in metar_list:
@@ -412,7 +480,7 @@ def process_metar_data(metar_list):
 
         except (IndexError, ValueError, AttributeError):
             for key in data.keys():
-                if key == "present_weather_codes": data[key].append([])
+                if key in _list_cols: data[key].append([])
                 else: data[key].append(np.nan)
             continue
 
@@ -448,6 +516,10 @@ def process_metar_data(metar_list):
         data["pressure"].append(pressure_hpa)
 
         cloud_info = extract_cloud_info(metar)
+        # Keep the cover codes themselves (FEW/SCT/BKN/OVC), not just the bases:
+        # the sky symbol is picked from cover, the panel plots the heights.
+        data["cloud_layers"].append(
+            cloud_info["low"] + cloud_info["mid"] + cloud_info["high"])
         data["low_clouds"].append(cloud_info["low"][0][1] if cloud_info["low"] else np.nan)
         data["mid_clouds"].append(cloud_info["mid"][0][1] if cloud_info["mid"] else np.nan)
         data["high_clouds"].append(cloud_info["high"][0][1] if cloud_info["high"] else np.nan)
@@ -456,6 +528,7 @@ def process_metar_data(metar_list):
         present_weather_matches = re.findall(PRECIP_REGEX, metar)
         valid_present_weather = [pw for pw in present_weather_matches if pw and any(code in pw for code in PRECIP_CODES)]
         data["present_weather_codes"].append(valid_present_weather)
+        data["wx_groups"].append(extract_present_weather(metar))
 
         # Ensure 'P' is preceded by a space (or start of string)
         # and the digits are followed by a space (or end of string).
@@ -544,7 +617,9 @@ def generate_meteogram(icao, hoursback):
     """Generates a FrostByte-themed meteogram plot for an ICAO station."""
     icao = icao.upper()
     try:
-        metar_list = get_metar(icao, hoursback)
+        records = get_metar_records(icao, hoursback)
+        metar_list = [entry['rawOb'] for entry in records]
+        stn_lat, stn_lon = station_latlon(records)
         df = process_metar_data(metar_list)
         utc_time = datetime.now(timezone.utc)
 
@@ -599,17 +674,37 @@ def generate_meteogram(icao, hoursback):
             elif any(code in weather_codes for code in ['PL', 'GS']): total_sleet += precip_amount
             total_precip += precip_amount
 
+        # --- CONDITION SYMBOLS (state-map artwork) ---
+        # One symbol per observation, resolved from present weather + cloud
+        # cover, with the night art picked from the station's solar elevation
+        # at that observation's own time.
+        ribbon_conditions, ribbon_nights = [], []
+        if fb_wxicons is not None:
+            for _, row in df.iterrows():
+                when = row['time']
+                if stn_lat is not None:
+                    day = fb_wxicons.is_daytime(stn_lat, stn_lon, when.to_pydatetime())
+                else:
+                    day = True
+                ribbon_nights.append(not day)
+                ribbon_conditions.append(fb_wxicons.condition_from_metar(
+                    row.get('wx_groups') or [], row.get('cloud_layers') or [], day))
+
         fig = plt.figure(figsize=(20, 20))
         fig.set_facecolor(FIG_BG_COLOR)
 
-        gs = fig.add_gridspec(6, 2, width_ratios=[1, 0.03], wspace=0.05)
+        # Row 0 is the slim Sky & Weather ribbon; the six data panels follow.
+        gs = fig.add_gridspec(7, 2, width_ratios=[1, 0.03],
+                              height_ratios=[0.40] + [1] * 6, wspace=0.05)
         axs = []
         for i in range(6):
-            ax = fig.add_subplot(gs[i, 0])
+            ax = fig.add_subplot(gs[i + 1, 0])
             if i > 0: ax.sharex(axs[0])
             ax.set_facecolor(AXES_BG_COLOR)
             axs.append(ax)
-        cax = fig.add_subplot(gs[1, 1])
+        ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
+        ribbon_ax.set_facecolor(AXES_BG_COLOR)
+        cax = fig.add_subplot(gs[2, 1])
 
         # 0. Temperature Plots
         if not df[['tempF', 'dewF']].isnull().all().any():
@@ -733,29 +828,43 @@ def generate_meteogram(icao, hoursback):
             axs[4].axhline(0, color='white')
             axs[4].set_ylabel('Precipitation (in)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
-        icon_y_offset = 0.07
-        icon_size = 0.07
-        for index, row in df.iterrows():
-            timestamp = row['time']
-            weather_codes = row['present_weather_codes']
-            if weather_codes and pd.notna(timestamp):
-                icon_path = None
-                icon_base_path = ICON_DIR
-                if any(code in weather_codes for code in ['RA', '+RA', '-RA', 'SHRA']): icon_path = os.path.join(icon_base_path, 'meteogram_rain_icon.png')
-                elif any(code in weather_codes for code in ['SN', '+SN', '-SN', 'SHSN']): icon_path = os.path.join(icon_base_path, 'meteogram_snow_icon.png')
-                elif any(code in weather_codes for code in ['TS', 'TSRA', '+TSRA']): icon_path = os.path.join(icon_base_path, 'meteogram_thunderstorm_icon.png')
-                elif any(code in weather_codes for code in ['DZ', '+DZ', '-DZ']): icon_path = os.path.join(icon_base_path, 'meteogram_drizzle_icon.png')
-                elif any(code in weather_codes for code in ['FZRA', 'FZDZ']): icon_path = os.path.join(icon_base_path, 'meteogram_freezing_rain_icon.png')
-
-                if icon_path and os.path.exists(icon_path):
-                    try:
-                        img = plt.imread(icon_path)
-                        im = OffsetImage(img, zoom=icon_size)
-                        ab = AnnotationBbox(im, (mdates.date2num(timestamp), axs[4].get_ylim()[0] + icon_y_offset * (axs[4].get_ylim()[1] - axs[4].get_ylim()[0])),
-                                            xycoords='data', frameon=False, box_alignment=(0.5, 0))
-                        axs[4].add_artist(ab)
-                    except Exception as img_err:
-                        logging.warning(f"Error loading icon {icon_path}: {img_err}")
+        # Precip-type symbols ride the bars themselves: the same state-map
+        # artwork, small, over each hour that actually reported precipitation.
+        if fb_wxicons is not None and not precip_data.empty:
+            from matplotlib.offsetbox import OffsetImage as _OI, AnnotationBbox as _AB
+            # Headroom first, so a symbol sitting on the tallest bar still has
+            # somewhere to go.
+            y_top = (axs[4].get_ylim()[1] or 1.0) * 1.28
+            axs[4].set_ylim(top=y_top)
+            # Cap the strip at ~45 symbols so a long history doesn't smear them
+            # into each other.
+            span_h = max(1.0, (df['time'].max() - df['time'].min()).total_seconds() / 3600.0)
+            min_gap_h = span_h / 45.0
+            last_t = None
+            for _, row in precip_data.iterrows():
+                timestamp = row['time']
+                if pd.isna(timestamp):
+                    continue
+                if last_t is not None and (timestamp - last_t).total_seconds() / 3600.0 < min_gap_h:
+                    continue
+                day = (fb_wxicons.is_daytime(stn_lat, stn_lon, timestamp.to_pydatetime())
+                       if stn_lat is not None else True)
+                _, path = fb_wxicons.condition_from_metar(
+                    row.get('wx_groups') or [], row.get('cloud_layers') or [], day)
+                # An hourly total can be reported by an observation that itself
+                # has no weather group (the rain ended) -- skip rather than
+                # stamp a sun on a precipitation bar.
+                if not fb_wxicons.is_precip_icon(path):
+                    continue
+                arr = fb_wxicons.load_icon(path, glow=True)
+                if arr is None:
+                    continue
+                y = min(row['hourly_precipitation_in'] + 0.05 * y_top, 0.80 * y_top)
+                axs[4].add_artist(_AB(_OI(arr, zoom=0.22),
+                                      (mdates.date2num(timestamp), y),
+                                      xycoords='data', frameon=False,
+                                      box_alignment=(0.5, 0.0), zorder=5))
+                last_t = timestamp
 
         # 5. Relative Humidity
         if not df['relative_humidity'].isnull().all():
@@ -836,7 +945,26 @@ def generate_meteogram(icao, hoursback):
         for spine in cax.spines.values():
             spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
+        # Ribbon panel chrome: no y ticks, no date labels (the panels below
+        # carry those), same cyan rim as the rest of the stack.
+        ribbon_ax.set_ylabel('Sky &\nWeather', color=GLASS_ACCENT, weight='bold',
+                             fontsize=10, path_effects=TEXT_OUTLINE)
+        ribbon_ax.tick_params(axis='x', labelbottom=False, length=0)
+        ribbon_ax.tick_params(axis='y', length=0)
+        ribbon_ax.set_yticks([])
+        for spine in ribbon_ax.spines.values():
+            spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+
         gs.update(hspace=0.5, left=0.05, right=0.95, top=0.95, bottom=0.15)
+
+        # Condition symbols go on AFTER gs.update: the ribbon's final width and
+        # height decide the icon zoom and how many runs fit without colliding.
+        if fb_wxicons is not None and ribbon_conditions:
+            drawn = fb_wxicons.draw_icon_ribbon(
+                ribbon_ax, df['time'], ribbon_conditions,
+                night_flags=ribbon_nights, accent=GLASS_ACCENT,
+                text_outline=TEXT_OUTLINE)
+            logging.info(f"Sky & Weather ribbon: {drawn} condition symbols.")
 
         # Tropical_wpac-style header: title plate (left) + emblem badge (right).
         # Drawn AFTER gs.update so the emblem's right edge can be pinned to the panels'
@@ -856,7 +984,7 @@ def generate_meteogram(icao, hoursback):
         if draw_map_watermark:
             draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
 
-        plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
+        plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1))
 
         print(f"✅ Generated {out_path}")
 
