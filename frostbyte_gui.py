@@ -771,8 +771,8 @@ SATRAD_SUBTAB_HINTS = {
 SPECIALTY_SUBTAB_HINTS = {
     "Tropical": "Tropical — storm tracks and cones, spaghetti models, and TC "
                 "diagnostics per basin.",
-    "Aviation": "Aviation — Skew-T soundings (observed or model) and model "
-                "cross-sections along a route.",
+    "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
+                "model forecast) and model cross-sections along a route.",
     "Meteograms": "Meteograms — time series for one point: observed history, model "
                   "forecast, and GEFS ensemble plumes.",
     "Windrose": "Windrose — wind direction and speed climatology for a station.",
@@ -5732,12 +5732,14 @@ class WeatherLauncherApp(QMainWindow):
             GFS-only OCONUS scripts don't carry."""
             surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:]
             upper = list(UPPER_ITEMS)
-            # MU LI + composites: CONUS gfs/nam via forecast_maps.py,
-            # OCONUS via the GFS adapters' --fhr path.
+            # MU LI + composites: CONUS gfs/nam/hrrr/nam3k via
+            # forecast_maps.py (the 3 km models read their profile stack from
+            # NCEP's pressure-level files), OCONUS via the GFS adapters'
+            # --fhr path.
             severe = (list(CAPE_ITEMS) + ["MU Lifted Index + Winds"]
                       + COMP_ITEMS)
-            # Tropo ducting: CONUS gfs/nam via forecast_maps.py, OCONUS via
-            # the GFS adapters' --fhr path.
+            # Tropo ducting: CONUS gfs/nam/hrrr/nam3k via forecast_maps.py,
+            # OCONUS via the GFS adapters' --fhr path.
             groups = {"Surface": surface, "Upper Air": upper,
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
@@ -9338,15 +9340,27 @@ class WeatherLauncherApp(QMainWindow):
         avn = sub_pages["Aviation"]
         r = _hrow(avn)
         r.addWidget(_bold("Skew-T"))
-        self.skewt_type = _combo(["Observed", "Forecast"], "Observed", width=100)
+        # Analysis leads and is the default: it plots forecast hour 0 of the
+        # freshest run at the nearest BUFKIT site, which is the same profile
+        # fb_sounding and the city discussion read. Observed plots the last
+        # radiosonde — real data, but up to 12 h stale and only at the ~70
+        # launch sites, which is why the two disagreed.
+        self.skewt_type = _combo(["Analysis", "Observed", "Forecast"],
+                                 "Analysis", width=100)
         r.addWidget(self.skewt_type)
+        self.skewt_type.setToolTip(
+            "Analysis — 0-hour model sounding at the nearest BUFKIT site\n"
+            "Observed — the last radiosonde at a launch site\n"
+            "Forecast — a model sounding at a chosen forecast hour")
         self.skewt_icao = _entry("ICAO", width=60); r.addWidget(self.skewt_icao)
         skewt_map_b = _btn("🗺 Map", self.on_skewt_map_pick, width=66, kind="outline")
         skewt_map_b.setToolTip("Pick the sounding site on a map — hover for "
                                "city/ICAO.\nObserved shows the radiosonde "
-                               "network; Forecast adds every BUFKIT model site")
+                               "network; Analysis and Forecast add every "
+                               "BUFKIT model site")
         r.addWidget(skewt_map_b)
         self.skewt_time = _combo(["00Z", "06Z", "12Z", "18Z"], "12Z", width=70)
+        self.skewt_time.setEnabled(False)
         r.addWidget(self.skewt_time)
         self.skewt_model = _combo(["GFS", "HRRR", "NAM", "NAMM", "RAP"], "NAM", width=80)
         self.skewt_model.setEnabled(False)
@@ -10086,6 +10100,14 @@ class WeatherLauncherApp(QMainWindow):
             self.skewt_model.setEnabled(False)
             self.skewt_fhr.setEnabled(False)
             self.skewt_fhr.clear()
+        elif choice == "Analysis":
+            # Nothing to choose: the hour is 0 by definition and skewt.py picks
+            # the model itself, walking HRRR -> RAP -> NAM nest -> NAM -> GFS
+            # until one answers for a site near the ICAO.
+            self.skewt_time.setEnabled(False)
+            self.skewt_model.setEnabled(False)
+            self.skewt_fhr.setEnabled(False)
+            self.skewt_fhr.clear()
         else:
             self.skewt_time.setEnabled(False)
             self.skewt_model.setEnabled(True)
@@ -10110,7 +10132,9 @@ class WeatherLauncherApp(QMainWindow):
         if not icao or not self.validate_icao(icao):
             self._error("Valid ICAO required.")
             return
-        if obs_type == "Observed":
+        if obs_type == "Analysis":
+            args = [self._skewt_station_code(icao), "analysis"]
+        elif obs_type == "Observed":
             args = [self._skewt_station_code(icao), self.skewt_time.currentText()]
         else:
             model = self.skewt_model.currentText().lower()

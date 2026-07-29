@@ -2578,13 +2578,17 @@ class StationMapDialog(_BaseMapDialog):
 
     `mode` gates how much of the network is on offer, matching the GUI's
     Skew-T type combo. "observed" shows only the radiosonde sites — the ones
-    that can actually answer an observed request. "forecast" adds the ~1300
-    forecast-only BUFKIT sites from skewt_fcst_sites.py (dimmer, smaller dots),
-    framed by a region combo since they don't fit one useful view."""
+    that can actually answer an observed request. Anything else ("forecast",
+    "analysis") adds the ~1300 forecast-only BUFKIT sites from
+    skewt_fcst_sites.py (dimmer, smaller dots), framed by a region combo since
+    they don't fit one useful view. Observed is the special case, so the test
+    is for IT — matching on "f" left Analysis silently showing the 70-site
+    radiosonde network, which is the one network it cannot use."""
 
     def __init__(self, parent=None, mode="observed"):
         super().__init__(parent, "Select Skew-T sounding site on map")
-        self.mode = "forecast" if str(mode).lower().startswith("f") else "observed"
+        self.mode = ("observed" if str(mode).lower().startswith("o")
+                     else "forecast")
         self._hint = ("Hover a site for its station · click to select · "
                       "wheel zooms (dots stay put), middle-drag pans")
         self.readout.setText(self._hint)

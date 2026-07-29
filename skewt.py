@@ -9,6 +9,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # opt-in broadcast banner (FB_BANNER_THEME=1)
 # --- end FrostByte paths ---
 import pytz
 import requests
@@ -133,15 +134,47 @@ def add_glass_panel(fig, x, y, w, h, accent=GLASS_ACCENT, fill=GLASS_FILL,
             transform=fig.transFigure, zorder=zorder + 0.25, clip_on=False))
 
 
-def draw_glass_header(fig, main_title, sub_title, accent=GLASS_ACCENT):
+def draw_banner_flush(fig, main_title, sub_title, stamp=None,
+                      accent=GLASS_ACCENT, h_in=None):
+    """Broadcast banner across the TOP of the finished Skew-T image.
+
+    Call AFTER reframe_to_content: that bakes the content's tight bbox into
+    [0,1], so growing the figure by `h_in` here opens an empty band that the
+    banner fills edge to edge, flush with the top of the product and touching
+    nothing below it. The save then writes the whole figure (no tight bbox) so
+    those edges survive to the PNG.
+
+    Height defaults to fb_banner's width-proportional size, so this ~30-inch
+    canvas wears the same-looking banner as an 18-inch map rather than a ribbon
+    half the apparent size."""
+    if h_in is None:
+        h_in = fb_banner.default_h_in(fig)
+    fb_banner.make_room_on_top(fig, h_in)
+    fb_banner.draw_banner(fig, main_title, sub_title, 0.0, 1.0, top=1.0,
+                          stamp=stamp, icon=load_badge_icon(), accent=accent,
+                          h_in=h_in)
+
+
+def draw_glass_header(fig, main_title, sub_title, accent=GLASS_ACCENT, stamp=None):
     """TV-style glossy header: a glassy gradient title bar with an accent rim.
     The location now rides in `sub_title` (e.g. "Atlanta, GA - FFC - <time>"),
     so the old right-hand location badge is gone; the FrostByte emblem sits in
     that top-right corner instead (falling back to a drawn gel badge if the
-    emblem icon can't be loaded)."""
+    emblem icon can't be loaded).
+
+    Under FB_BANNER_THEME=1 this hands off to the state maps' broadcast banner
+    (fb_banner), which carries the emblem in a left-hand bezel and puts `stamp`
+    — the sounding's OFFICIAL time (its launch cycle, or the model run behind a
+    BUFKIT forecast profile) — in the right-hand chip."""
     # --- Main title bar. Its height matches the emblem's so the bar's top edge
     # is level with the top of the emblem to its right (both share bottom `by`). ---
     bx, by, bw, bh = 0.02, 0.970, 0.90, 0.078
+    if fb_banner.banner_enabled():
+        # The banner is drawn LATER (draw_banner_flush, after reframe_to_content
+        # has baked the tight bbox into [0,1]) so it can sit flush with the top
+        # of the finished image and span its full width. Drawing it here would
+        # send it through the reframe, which insets it by the content pad.
+        return
     ax_h = fig.add_axes([bx, by, bw, bh], zorder=30)
     ax_h.set_axis_off(); ax_h.set_xlim(0, 1); ax_h.set_ylim(0, 1)
     im = ax_h.imshow(_glossy_gradient('#11314d'), aspect='auto', extent=[0, 1, 0, 1], zorder=1)
@@ -766,6 +799,109 @@ async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retrie
             
     return None, None
 
+
+# =========================================================================
+# --- 0-HOUR ANALYSIS SOUNDING ---
+# Forecast hour 0 of the freshest model run at the nearest BUFKIT site. This
+# is the default the GUI offers, and it exists because the observed branch
+# below plots the LAST RADIOSONDE: ask for a sounding at 20Z and you get the
+# 12Z balloon, eight hours stale, from whichever of the ~70 launch sites
+# happens to be closest — which for most of the country is not close. The
+# numbers that come off that profile disagree with what every other FrostByte
+# product is reading, because fb_sounding and the city discussion already work
+# off model soundings. f00 at ~1,300 BUFKIT sites is the same column as the
+# model analyzed it, near enough to the point to be about the point.
+# =========================================================================
+
+# Models worth asking for an analysis profile, best first. The HRRR and RAP
+# run hourly, so their f00 is at most an hour old and usually minutes; the NAM
+# nest, NAM and GFS are the 6-hourly fallbacks for a site the CAMs skip.
+ANALYSIS_MODELS = ('hrrr', 'rap', 'namm', 'nam', 'gfs')
+
+
+def nearest_forecast_sites(lat, lon, model, count=3, max_km=250.0):
+    """BUFKIT sites near a point that carry `model`, closest first.
+
+    Returns [(code, distance_km)]. Equirectangular distance is plenty at these
+    ranges and avoids dragging in a geodesy dependency for a tie-break between
+    sites tens of km apart.
+
+    The pool is the MERGED station table, not skewt_fcst_sites.FORECAST_SITES.
+    That table is the forecast-ONLY network: the radiosonde sites were already
+    in STATIONS so they were left out of it, even though NCEP writes a BUFKIT
+    profile for them too. Searching the forecast table alone sent Norman past
+    OUN and OKC to Ardmore, 104 km away, for a profile that exists under its
+    own code. `has_model` answers True for a code it doesn't know, which is
+    exactly right here — those are the hand-curated observed sites, and the
+    fetch is the real authority.
+    """
+    out = []
+    for code, rec in STATIONS.items():
+        if code not in NWS_STATIONS:          # no BUFKIT id to fetch with
+            continue
+        try:
+            slat, slon = float(rec[0]), float(rec[1])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if skewt_fcst_sites is not None and \
+                not skewt_fcst_sites.has_model(code, model or ''):
+            continue
+        d = float(np.hypot((slat - lat) * 111.0,
+                           (slon - lon) * 111.0 * np.cos(np.radians(lat))))
+        if d <= max_km:
+            out.append((code, d))
+    out.sort(key=lambda r: r[1])
+    return out[:count]
+
+
+async def fetch_analysis_sounding(station_code, model=None, max_km=250.0):
+    """Forecast hour 0 of the freshest run at, or nearest to, `station_code`.
+
+    Walks ANALYSIS_MODELS (or just `model`) and, within each, the nearest sites
+    carrying it, taking the first combination that answers. Failing over rather
+    than giving up is what makes this reliable: a single site can be missing
+    from a cycle, and the CAMs are not written everywhere.
+
+    Retries are deliberately short here. `fetch_bufkit_data_async` defaults to
+    10 attempts two seconds apart, which is right when there is one site to ask
+    and wrong when there are up to fifteen combinations behind it.
+
+    Returns (df, valid_time, site_code, model_used, distance_km).
+    """
+    rec = STATIONS.get(station_code)
+    if not rec:
+        raise ValueError(f"Unknown station {station_code} — no coordinates to "
+                         "search around for an analysis sounding.")
+    lat, lon = float(rec[0]), float(rec[1])
+
+    models = ((model.lower(),) if model else ANALYSIS_MODELS)
+    last_err = None
+    for mdl in models:
+        sites = nearest_forecast_sites(lat, lon, mdl, max_km=max_km)
+        # No site table (or nothing in range): the requested station is still
+        # worth one try — it may well be a BUFKIT site itself.
+        if not sites and station_code in NWS_STATIONS:
+            sites = [(station_code, 0.0)]
+        for code, dist in sites:
+            try:
+                df, valid_time = await fetch_bufkit_data_async(
+                    code, mdl, 0, max_retries=2, retry_delay=1)
+            except Exception as e:                        # noqa: BLE001
+                last_err = e
+                logger.info(f"analysis: {code} {mdl.upper()} f00 unavailable "
+                            f"({type(e).__name__})")
+                continue
+            if df is not None and not df.empty:
+                logger.info(f"analysis: {mdl.upper()} f00 at {code} "
+                            f"({dist:.0f} km from {station_code}), "
+                            f"valid {valid_time:%Y-%m-%d %HZ}")
+                return df, valid_time, code, mdl, dist
+
+    raise ValueError(
+        f"No 0-hour analysis sounding within {max_km:.0f} km of "
+        f"{station_code}. (last: {last_err})")
+
+
 async def _fetch_source_df(source_fn, time, ident, retries=3, retry_delay=2):
     """Returns (df, status). df is a DataFrame on success, else None.
     status is 'no-data', or an error string describing a real failure."""
@@ -1384,17 +1520,49 @@ def reframe_to_content(fig, pad_in=0.15):
 
 async def generate_skewt_plot(args):
     """
-    Generate an enhanced Skew-T diagram from observed or forecast sounding data.
-    This function is designed to be called from the FrostByte GUI.
+    Generate an enhanced Skew-T diagram from analysis, observed or forecast
+    sounding data. This function is designed to be called from the FrostByte
+    GUI.
+
+      <station> analysis [model]      0-hour model profile at the nearest
+                                      BUFKIT site (the default; see
+                                      fetch_analysis_sounding)
+      <station> <XXZ>                 last radiosonde at that synoptic cycle
+      <station> <model> <fhr>         model forecast sounding
     """
     logger.info(f"Received skewt command with args: {args}")
     utc_time = datetime.datetime.now(pytz.UTC)
+    banner_stamp = None       # official time for the banner chip; set per branch
+    # Winds arrive in knots from the radiosonde feeds and in m/s from the
+    # BUFKIT parser, so the unit fix below keys on WHERE the profile came from
+    # — not on how many arguments were passed, which stopped being the same
+    # question once analysis mode joined the observed branch's arity.
+    observed = False
 
     try:
-        if len(args) == 2:
+        if len(args) in (2, 3) and args[1].upper() in ('ANALYSIS', 'ANL', 'F00'):
+            # --- 0-hour model analysis at the nearest BUFKIT site ---
+            requested = args[0].upper()
+            want_model = args[2].lower() if len(args) == 3 else None
+            df, valid_time, station_code, model, dist_km = \
+                await fetch_analysis_sounding(requested, want_model)
+
+            station_lat = STATIONS[station_code][0]
+            station_lon = STATIONS[station_code][1]
+            title = (f"{station_code} {model.upper()} Analysis 0-hr "
+                     f"({valid_time.strftime('%Y-%m-%d %HZ')})")
+            # f00 IS the run, so valid time and run time are the same clock —
+            # no forecast hour to subtract the way the forecast branch does.
+            banner_stamp = f"{model.upper()} ANALYSIS {valid_time:%H}Z"
+            if station_code != requested:
+                logger.info(f"{requested} has no analysis profile; using "
+                            f"{station_code} at {dist_km:.0f} km.")
+
+        elif len(args) == 2:
+            observed = True
             station_code = args[0].upper()
             sounding_time = args[1].upper()
-            
+
             # --- NEW: Allow any valid XXZ time using regex ---
             if not re.match(r'^\d{2}Z$', sounding_time):
                 raise ValueError("Invalid time format. Use 'XXZ' (e.g., '00Z', '06Z', '12Z', '18Z').")
@@ -1440,7 +1608,10 @@ async def generate_skewt_plot(args):
             station_lat = STATIONS.get(station_code, (df.get('latitude', [np.nan])[0], df.get('longitude', [np.nan])[0]))[0]
             station_lon = STATIONS.get(station_code, (df.get('latitude', [np.nan])[0], df.get('longitude', [np.nan])[0]))[1]
             title = f"{station_code} - {now.strftime('%Y-%m-%d %HZ')}"
-            
+            # Official clock for the banner chip: the cycle actually launched
+            # (which the fallback loop above may have stepped back to).
+            banner_stamp = f"OBS {now:%H}Z"
+
         elif len(args) == 3:
             station_code = args[0].upper()
             model = args[1].lower()
@@ -1453,9 +1624,16 @@ async def generate_skewt_plot(args):
             station_lat = STATIONS[station_code][0]
             station_lon = STATIONS[station_code][1]
             title = f"{station_code} {model.upper()} Forecast {forecast_hour}-hr ({valid_time.strftime('%Y-%m-%d %HZ')})"
-            
+            # Official clock for the banner chip: the model RUN behind this
+            # profile (valid time minus the forecast hour), not the valid time
+            # the title already carries.
+            banner_stamp = (f"{model.upper()} RUN "
+                            f"{(valid_time - datetime.timedelta(hours=forecast_hour)):%H}Z")
+
         else:
-            raise ValueError("Usage: `$skewt <station> <time>` or `$skewt <station> <model> <forecast_hour>`")
+            raise ValueError("Usage: `$skewt <station> analysis [model]`, "
+                             "`$skewt <station> <time>` or "
+                             "`$skewt <station> <model> <forecast_hour>`")
 
         z = df['height'].values * units.m
         p = df['pressure'].values * units.hPa
@@ -1463,12 +1641,13 @@ async def generate_skewt_plot(args):
         Td = df['dewpoint'].values * units.degC
         
         # --- FIX THE MASSIVE WIND SPEED BUG ---
-        if len(args) == 2:
+        if observed:
             # Observed Wyoming data is in KNOTS, we must convert to m/s
             u = (df['u'].values * units.knots).to('m/s')
             v = (df['v'].values * units.knots).to('m/s')
         else:
-            # BUFKIT forecast data was already converted to m/s in the parser
+            # BUFKIT data (forecast AND analysis) was already converted to m/s
+            # in the parser
             u = df['u'].values * units('m/s')
             v = df['v'].values * units('m/s')
         
@@ -3295,7 +3474,8 @@ async def generate_skewt_plot(args):
         # "Atlanta, GA - FFC - <time>"); the old right-hand location badge is
         # replaced by the FrostByte emblem inside draw_glass_header.
         header_sub = f"{station_location_label(station_code)} - {title}"
-        draw_glass_header(fig, 'Frostbyte - Upper Air Sounding', header_sub)
+        draw_glass_header(fig, 'Upper Air Sounding: Skew-T Log-P Diagram', header_sub,
+                          stamp=banner_stamp)
         skew.ax.set_title(f'Skew-T Log-P Diagram - Latitude: {station_lat:.2f}, Longitude: {station_lon:.2f}', color='white', path_effects=text_outline)
 
         logger.info(f"Skew-T diagram generated and returning figure for {station_code}")
@@ -3317,6 +3497,12 @@ async def generate_skewt_plot(args):
         # match the saved layout instead of clipping the overhang.
         reframe_to_content(fig)
 
+        # Banner last: it rides in a band grown onto the reframed canvas, so it
+        # lands flush with the top of the image and as wide as it.
+        if fb_banner.banner_enabled():
+            draw_banner_flush(fig, 'Upper Air Sounding: Skew-T Log-P Diagram', header_sub,
+                              stamp=banner_stamp)
+
         out_dir = fb_paths.output_dir('skewt')   # explicit product -> skewt/<date>/
         os.makedirs(out_dir, exist_ok=True)
         clean_title = title.replace(' ', '_').replace('-', '_').replace(':', '')
@@ -3325,7 +3511,11 @@ async def generate_skewt_plot(args):
         try:
             if draw_dynamic_background:
                 draw_dynamic_background(fig, panels=None)
-            fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
+            # Banner mode saves the WHOLE figure: reframe_to_content already put
+            # the content inside [0,1], and a tight bbox would re-pad the edges
+            # the banner is meant to be flush with.
+            fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(),
+                        **({} if fb_banner.banner_enabled() else {'bbox_inches': 'tight'}))
             logger.info(f"✅ Skew-T diagram saved to: {out_path}")
         except Exception as e:
             logger.error(f"Failed to save Skew-T image: {e}")
@@ -3343,6 +3533,7 @@ if __name__ == "__main__":
     
     # Check if there are enough arguments provided
     if len(sys.argv) < 3:
+        print("Usage (Analysis): python3 skewt.py <station> analysis [model]")
         print("Usage (Observed): python3 skewt.py <station> <00Z|12Z>")
         print("Usage (Forecast): python3 skewt.py <station> <model> <forecast_hour>")
         sys.exit(1)
