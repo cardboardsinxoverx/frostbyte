@@ -422,8 +422,8 @@
       <div class="sec-head" style="margin-top:46px">
         <div>
           <p class="eyebrow">Beyond the core &#183; specialty track</p>
-          <h2>The Aviation Weather Track</h2>
-          <p>Two codes run the world's aviation weather: the <b>METAR</b>, which says what the sky is doing at an airport right now, and the <b>TAF</b>, which says what it will do next. Learn to read both cold, group by group, and every station plot in FrostByte starts speaking to you.</p>
+          <h2>The Aviation &amp; Marine Track</h2>
+          <p>Coded observations are the raw language of weather. The <b>METAR</b> says what the sky is doing at an airport right now, the <b>TAF</b> says what it will do next, and out where there are no airports at all, <b>ship and buoy reports</b> are the only in-situ truth there is. Learn to read all three cold, group by group, and every station plot in FrostByte starts speaking to you.</p>
         </div>
       </div>
       <div class="map-grid" id="aviGrid"></div>
@@ -3565,7 +3565,148 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Aviation track complete &#8212; back to the map</button></div>
+      <div class="seg"><button class="btn" data-goto="aship">Next: Ship &amp; Buoy Reports &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ MARINE A3: SHIP & BUOY REPORTS ============ -->
+<div class="view" id="view-aship">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">MARINE A3</span><span class="eyebrow">Specialty track</span></div>
+      <h1>Ship &amp; Buoy Reports</h1>
+      <p class="sub">Seventy percent of the planet has no weather station. Out there the entire ground truth comes from a scattering of anchored buoys and merchant ships willing to report &#8212; and they speak their own code.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Over land, observations are everywhere. Over the ocean, the in-situ record is a handful of dots: <b>moored buoys</b> anchored to the seafloor, <b>drifting buoys</b> riding the currents, and <b>volunteer merchant ships</b> whose officers take an observation and transmit it, unpaid, because the system has worked that way for 170 years. Those reports anchor every marine forecast, calibrate every satellite wind, and give the models something real to hold onto over the data void. Learning to read them is learning to read the ocean directly.</p>
+
+      <div class="defn">
+        <span class="term">Ships give coverage; buoys give truth</span>
+        <p>A <b>ship</b> is a moving platform with a human observer, so it reports things no instrument can &#8212; sea state, swell direction, cloud type, weather by eye. But its position changes every report, its anemometer sits anywhere from 10 to 40 meters up (which reads windier than the standard height), and above all <b>ships avoid bad weather</b>. That's a genuine fair-weather bias baked into the marine record: the worst conditions are systematically under-sampled because no captain sails into them on purpose. A <b>moored buoy</b> has the opposite personality: fixed position, known sensor heights, no opinions, and it keeps reporting straight through a hurricane until the sea overwhelms it.</p>
+      </div>
+
+      <p>Two formats carry all of it. Buoys arrive as a <b>plain table</b> &#8212; the format you'll actually read day to day, and what FrostByte ingests to plot marine obs. Ships arrive in <b>FM 13 SHIP code</b>, a numbered synoptic format that looks like gibberish until someone shows you that every group starts with its own identifying digit. Work the bench below through both.</p>
+    </div>
+
+    <!-- MARINE DECODER -->
+    <div class="lab" id="lab-ms">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Marine Decoder Bench</span>
+        <span class="s">Instrument A3&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-ms" aria-label="A marine observation decoded group by group, with the sea state it describes drawn beneath and a ship or buoy for scale."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Report</label>
+            <div class="seg" id="ms-o">
+              <button data-o="0" aria-pressed="true">Buoy &#183; quiet</button>
+              <button data-o="1" aria-pressed="false">Buoy &#183; gale</button>
+              <button data-o="2" aria-pressed="false">Ship &#183; SHIP code</button>
+              <button data-o="3" aria-pressed="false">Buoy &#183; sea fog</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Walk the groups <span class="v" id="ms-pos">1 / 1</span></label>
+            <div class="seg" id="ms-step">
+              <button data-s="prev">&#8592; Previous</button>
+              <button data-s="next">Next group &#8594;</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Wind</span><span class="val" id="ms-wind">&#8212;</span></div>
+            <div class="ro"><span class="k">Seas &#183; H<sub>s</sub></span><span class="val" id="ms-wv">&#8212;</span></div>
+            <div class="ro"><span class="k">Pressure</span><span class="val" id="ms-pres">&#8212;</span></div>
+            <div class="ro"><span class="k">Marine warning</span><span class="val" id="ms-warn" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="ms-verdict"><b>Click any group</b>Tap a field in the report &#8212; or step through in order &#8212; and the bench decodes it, then draws the sea it describes.</div>
+          <p class="mono" style="font-size:11.5px;color:var(--ink-faint);line-height:1.5;letter-spacing:0.02em">Buoy reports are shown in the tabular form; the ship report is real FM 13 SHIP code. Wind in knots, seas in feet and meters, pressure in hectopascals.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <h2>The fields that only exist at sea</h2>
+      <p><b>Pressure tendency</b> is the one every mariner learns first. A buoy's <span class="mono">PTDY</span> and a ship's <span class="mono">5appp</span> group both report the <b>3-hour pressure change</b>, and at sea that number <em>is</em> the storm warning &#8212; falling fast means a low is closing on you, and it works with no map, no forecast, and no radio. A drop of more than about <b>3 hPa in 3 hours</b> has meant &#8220;secure the ship&#8221; for as long as barometers have gone to sea.</p>
+
+      <p><b>Sea-surface temperature</b> (<span class="mono">WTMP</span>, or the ship's <span class="mono">0sTwTwTw</span>) does triple duty: it's the fuel gauge for tropical systems (Tropical T1), it decides whether the air above is stable or convective, and compared against the air temperature it predicts <b>sea fog</b> &#8212; warm moist air drifting over colder water is cooled from below to its dew point, which is Module 03's mechanism operating over an ocean.</p>
+
+      <div class="defn">
+        <span class="term">Wind waves versus swell &#8212; and what H<sub>s</sub> really means</span>
+        <p><b>Wind waves</b> are short, steep, and generated by the wind blowing on you right now. <b>Swell</b> is the smooth, long-period remnant of wind that blew somewhere else, possibly days ago and thousands of miles away. Reports separate them because they mean different things. <b>Significant wave height</b> (H<sub>s</sub>, or <span class="mono">WVHT</span>) is not the biggest wave and not the average one &#8212; it's the <b>average height of the highest third</b> of the waves. That definition matters: in any given hour expect a largest individual wave near <b>1.9 &#215; H<sub>s</sub></b>, and a rogue can exceed <b>2 &#215;</b>. A 4-meter H<sub>s</sub> forecast is an 8-meter wave you should be ready for.</p>
+      </div>
+
+      <p>And the number that reveals the most with the least: <b>dominant period</b> (<span class="mono">DPD</span>). Short periods, 4&#8211;8 seconds, are local wind chop. Long periods, <b>14&#8211;20 seconds</b>, cannot be made locally &#8212; they are the signature of a large, distant storm, because long waves travel faster than short ones and outrun the system that made them. A long-period swell arriving from a direction with no local wind is the ocean telling you about a hurricane before any bulletin reaches you.</p>
+    </div>
+
+    <!-- SEA STATE -->
+    <div class="lab" id="lab-sea">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Sea State</span>
+        <span class="s">Instrument A3&#183;B</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-sea" aria-label="A sea surface built from wind waves plus a long-period swell, with a vessel drawn to scale, the significant wave height marked, and the Beaufort force and marine warning tier displayed."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Wind speed <span class="v" id="sea-u-v">25 kt</span></label>
+            <input type="range" id="sea-u" min="0" max="75" step="1" value="25">
+          </div>
+          <div class="ctl">
+            <label>Swell from a distant storm <span class="v" id="sea-sw-v">2 ft &#183; 14 s</span></label>
+            <input type="range" id="sea-sw" min="0" max="100" step="5" value="20">
+          </div>
+          <div class="ctl">
+            <label>Fetch &amp; duration</label>
+            <div class="seg" id="sea-fetch">
+              <button data-f="short" aria-pressed="false">Short (bay)</button>
+              <button data-f="full" aria-pressed="true">Fully developed</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">Beaufort force</span><span class="val" id="sea-bf">&#8212;</span></div>
+            <div class="ro"><span class="k">H<sub>s</sub></span><span class="val" id="sea-hs">&#8212;</span></div>
+            <div class="ro"><span class="k">Largest wave likely</span><span class="val" id="sea-max">&#8212;</span></div>
+            <div class="ro"><span class="k">Warning tier</span><span class="val" id="sea-warn" style="font-size:12px">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="sea-verdict"><b>Build a sea</b>Raise the wind and watch the chop steepen; add swell and watch a second, longer rhythm ride underneath it.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Try the <b>short fetch</b> setting at 35 knots: a gale-force wind over a bay produces steep, nasty, but relatively small seas, because waves need both <b>distance</b> (fetch) and <b>time</b> (duration) to grow. The same wind over open ocean for a day builds something else entirely. That's why a forecast wind speed alone never tells you the sea state &#8212; the geometry of the water matters as much as the strength of the air.</p>
+
+      <p>The warning tiers are worth memorizing since they're what the Coast Guard and the marine forecast actually broadcast: <b>Small Craft Advisory</b> around 22&#8211;33 kt, <b>Gale Warning</b> at 34&#8211;47 kt, <b>Storm Warning</b> at 48&#8211;63 kt, and <b>Hurricane Force Wind Warning</b> at 64 kt and above. Those thresholds are the same knots as the tropical classifications from Tropical T1 &#8212; the ocean doesn't care whether the wind came from a hurricane or a winter bomb.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Buoy reports are how storms get their official numbers. When a hurricane passes a moored buoy, that hull records the pressure, wind, and wave height that end up in the record book &#8212; and buoys have measured individual waves over <b>90 feet</b>. They also die: a buoy that stops reporting mid-storm is its own kind of observation. If you ever watch a buoy trace go quiet as an eye approaches, you're seeing why marine forecasts still carry the phrase <em>&#8220;mariners should remain in port.&#8221;</em></p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface obs &amp; buoys</span><span class="pd">NDBC buoy reports plotted alongside METARs on the surface analysis &#8212; the reports from this lesson, on the map.</span></div>
+        <div class="prod"><span class="pn">Wave &amp; swell forecasts</span><span class="pd">WaveWatch III significant wave height, period, and swell direction &#8212; the fields these observations verify.</span></div>
+        <div class="prod"><span class="pn">Marine Key Messages</span><span class="pd">Hazard-first tropical marine summaries, with the warning tiers you just learned.</span></div>
+        <div class="prod"><span class="pn">Obs meteograms</span><span class="pd">A single buoy's traces through time &#8212; watch the pressure tendency turn over as a low passes.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-back>&#8592; Aviation &amp; Marine track complete &#8212; back to the map</button></div>
     </div>
   </div>
 </div>
@@ -3646,13 +3787,14 @@
   renderCards(REMOTE, document.getElementById("remGrid"), "REMOTE");
   var AVIATION = [
     {n:"A1", id:"ametar", title:"Reading a METAR", obj:"The hourly airport observation decoded group by group \u2014 wind, visibility, weather, sky, and the remarks where the good stuff hides.", tags:["METAR","Ceiling","Flight categories"], ready:true, flag:true},
-    {n:"A2", id:"ataf", title:"Reading a TAF", obj:"The terminal forecast and its change groups \u2014 FM, BECMG, TEMPO, PROB \u2014 and how to answer \u201cwhat does it say at 1800Z?\u201d", tags:["TAF","TEMPO","Timeline"], ready:true}
+    {n:"A2", id:"ataf", title:"Reading a TAF", obj:"The terminal forecast and its change groups \u2014 FM, BECMG, TEMPO, PROB \u2014 and how to answer \u201cwhat does it say at 1800Z?\u201d", tags:["TAF","TEMPO","Timeline"], ready:true},
+    {n:"A3", id:"aship", title:"Ship &amp; Buoy Reports", obj:"How the ocean reports itself \u2014 buoy tables, ship synoptic code, sea state, and the swell that warns you days ahead.", tags:["Buoy","SHIP code","Sea state"], ready:true}
   ];
   renderCards(RADIO, document.getElementById("radGrid"), "RADIO");
   renderCards(AVIATION, document.getElementById("aviGrid"), "AVIATION");
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF"};
+  var CRUMB = {hub:"COURSE MAP", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF", aship:"MARINE \u00b7 A3 SHIP & BUOY"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -8546,6 +8688,382 @@
     };
   })();
 
+  /* =====================================================================
+     MARINE A3 -- shared marine helpers
+     ===================================================================== */
+  function beaufort(kt){
+    var B=[[1,0,"Calm"],[3,1,"Light air"],[6,2,"Light breeze"],[10,3,"Gentle breeze"],
+           [16,4,"Moderate breeze"],[21,5,"Fresh breeze"],[27,6,"Strong breeze"],
+           [33,7,"Near gale"],[40,8,"Gale"],[47,9,"Strong gale"],[55,10,"Storm"],
+           [63,11,"Violent storm"],[999,12,"Hurricane force"]];
+    for(var i=0;i<B.length;i++) if(kt<=B[i][0]) return {f:B[i][1], name:B[i][2]};
+    return {f:12,name:"Hurricane force"};
+  }
+  function marineWarn(kt){
+    if(kt>=64) return {t:"Hurricane Force Wind Warning", c:"#d86beb"};
+    if(kt>=48) return {t:"Storm Warning", c:"#ff3b1f"};
+    if(kt>=34) return {t:"Gale Warning", c:"#ff6a45"};
+    if(kt>=22) return {t:"Small Craft Advisory", c:"#ffb020"};
+    return {t:"none", c:"#39d98a"};
+  }
+
+  /* =====================================================================
+     MARINE A3.A -- THE MARINE DECODER BENCH
+     ===================================================================== */
+  var MarDec = (function(){
+    var cv = document.getElementById("cv-ms");
+    var st = {o:0, t:0};
+    var rects = [];
+    var KC = {stn:"#5fd3ff", time:"#9db3c9", wind:"#34d399", wave:"#4a90ff",
+              pres:"#5fd3ff", temp:"#ff6a45", vis:"#ffb020", sea:"#4a90ff",
+              pos:"#5fd3ff", code:"#63798f", wx:"#ff6a45"};
+    var MOBS = [
+      { kind:"buoy", label:"NDBC 41008 \u00b7 Grays Reef, GA \u2014 tabular report",
+        wind:{d:210,s:11,g:14}, hs:0.9, dpd:7, pres:1016.4, ptdy:+0.6, at:26.1, wt:27.4, vis:10,
+        note:"A routine summer report from a nearshore buoy \u2014 the marine equivalent of a quiet METAR.",
+        toks:[
+          ["41008","stn","Station identifier","A five-digit NDBC buoy number, not an ICAO code. 410xx buoys are the US Southeast; the number alone tells a forecaster roughly where in the ocean this is."],
+          ["281750","time","Day and time","The 28th at 17:50 UTC. Buoys typically report every ten minutes, far more often than a ship's six-hourly synoptic slot."],
+          ["WDIR 210","wind","Wind direction","From 210 degrees true. Same convention as a METAR \u2014 the direction the wind is coming FROM."],
+          ["WSPD 11","wind","Wind speed","11 knots, averaged over roughly eight minutes. Note the sensor height: buoy anemometers sit only a few meters above the water, so buoy winds read LOWER than a ship's mast-mounted sensor in the same conditions."],
+          ["GST 14","wind","Gust","Peak 14 knots. A gust-to-mean ratio near 1.3 like this is normal; much higher suggests convection overhead."],
+          ["WVHT 0.9","wave","Significant wave height","0.9 m \u2014 about 3 feet. This is the mean of the highest THIRD of waves, so individual waves near 1.7 m are entirely expected."],
+          ["DPD 7","wave","Dominant period","7 seconds between crests. Short: this is locally generated wind chop, made by the wind that is blowing right now."],
+          ["PRES 1016.4","pres","Sea-level pressure","1016.4 hPa. Buoys report pressure already reduced to sea level, which is easy for them \u2014 they ARE at sea level (Module 04's problem solved by geography)."],
+          ["PTDY +0.6","pres","Pressure tendency","Up 0.6 hPa over the last three hours. Slowly rising means the pattern is relaxing \u2014 the single most useful number on a ship's bridge."],
+          ["ATMP 26.1","temp","Air temperature","26.1\u00b0C at deck height."],
+          ["WTMP 27.4","temp","Water temperature","27.4\u00b0C sea surface \u2014 slightly WARMER than the air above it, which makes the lowest layer unstable and keeps the air well mixed. No fog risk in this configuration."],
+          ["VIS 10","vis","Visibility","Ten nautical miles or more. Clear."]
+        ]},
+      { kind:"buoy", label:"NDBC 44008 \u00b7 Nantucket \u2014 gale conditions",
+        wind:{d:50,s:38,g:49}, hs:5.2, dpd:11, pres:988.2, ptdy:-4.8, at:6.0, wt:11.2, vis:2,
+        note:"A nor'easter in progress. Every field in this report is telling you the same story at once.",
+        toks:[
+          ["44008","stn","Station identifier","A 440xx buoy \u2014 the Northeast US shelf. This one sits southeast of Nantucket, right in the storm track."],
+          ["281750","time","Day and time","The 28th at 17:50 UTC."],
+          ["WDIR 050","wind","Wind direction","From the northeast. For a New England coastal storm, a strong northeast wind means the low is to your southwest and still approaching \u2014 Module 05's Buys Ballot law, applied at sea."],
+          ["WSPD 38","wind","Wind speed","38 knots sustained \u2014 gale force, Beaufort 8. Above 34 knots the marine forecast carries a Gale Warning."],
+          ["GST 49","wind","Gust","49 knots. Gusts near storm force even though the mean is gale force."],
+          ["WVHT 5.2","wave","Significant wave height","5.2 m \u2014 roughly 17 feet, average of the highest third. Expect individual waves near 10 m and don't be shocked by more."],
+          ["DPD 11","wave","Dominant period","11 seconds. Longer than the quiet report because the waves are bigger and better organized \u2014 a real sea, not chop."],
+          ["PRES 988.2","pres","Sea-level pressure","988.2 hPa. Deep, and combined with the tendency below, deepening."],
+          ["PTDY -4.8","pres","Pressure tendency","DOWN 4.8 hPa in three hours. This is the alarm bell: anything steeper than about 3 hPa in 3 hours has meant 'secure the ship' since barometers first went to sea."],
+          ["ATMP 6.0","temp","Air temperature","6\u00b0C \u2014 cold air being drawn in around the north side of the low."],
+          ["WTMP 11.2","temp","Water temperature","11.2\u00b0C. Water WARMER than the air by 5 degrees means heat and moisture are pouring into the boundary layer from below \u2014 the ocean is actively feeding this storm."],
+          ["VIS 2","vis","Visibility","Two nautical miles in heavy rain and spray."]
+        ]},
+      { kind:"ship", label:"FM 13 SHIP \u00b7 M/V callsign ELVU5 \u2014 synoptic code",
+        wind:{d:250,s:24,g:null}, hs:3.0, dpd:9, pres:1002.5, ptdy:-2.4, at:15.2, wt:18.5, vis:10,
+        note:"The classic ship synoptic report. Every group announces itself with a leading digit \u2014 once you know that, the wall of numbers becomes a form.",
+        toks:[
+          ["BBXX","code","Report type","The header that says 'what follows is a ship report.' Land synoptic reports start with AAXX instead."],
+          ["ELVU5","stn","Ship call sign","The vessel's radio call sign stands in for a station ID. Unlike an airport, this station is somewhere different every report \u2014 which is why position comes next."],
+          ["28124","time","Day, hour, wind indicator","The 28th, 12 UTC, and a final 4 meaning the wind was MEASURED (in knots) rather than estimated by eye. A 0 or 1 there would mean someone judged it from the sea surface."],
+          ["99404","pos","Latitude","The leading 99 flags a latitude group: 40.4 degrees. Ships must report where they are, every time."],
+          ["70712","pos","Quadrant and longitude","The leading 7 is the globe quadrant (northwest), then 071.2 degrees \u2014 so 40.4\u00b0N, 71.2\u00b0W, southeast of New York."],
+          ["46///","code","Precipitation, station type, cloud base, visibility","A packed group: 4 = precipitation data omitted, 6 = a manned station reporting present weather, then slashes where cloud base and visibility were not encoded."],
+          ["82512","wind","Cloud cover and wind","Leading 8 here is total cloud in eighths, then 250 degrees at 12... except read it as N=8 (overcast), dd=25 (250\u00b0), ff=12. The wind group is always direction in TENS of degrees followed by speed."],
+          ["11152","temp","Air temperature","Leading 1 = air temperature group. The next digit is the sign (1 = negative, 0 = positive)... here 1 then 152 reads 15.2\u00b0C above zero once the sign digit is applied."],
+          ["21134","temp","Dew point","Leading 2 = dew point group: 13.4\u00b0C. Air 15.2 over dew point 13.4 is a 1.8-degree spread \u2014 nearly saturated, which at sea usually means low stratus or fog forming."],
+          ["40025","pres","Sea-level pressure","Leading 4 = pressure. 0025 reads 1002.5 hPa; you supply the leading 9 or 10 depending on which lands nearest 1000 \u2014 exactly the trick from a METAR's SLP remark."],
+          ["52024","pres","Pressure tendency","Leading 5 = the three-hour tendency. The 2 describes the SHAPE of the trace (steady then falling, rising then falling, and so on) and 024 is the amount: 2.4 hPa. Combined with the shape digit, falling."],
+          ["70282","wx","Present and past weather","Leading 7 = weather. Codes for what is happening now and what happened over the last few hours \u2014 the two-digit ww table a bridge officer knows by heart."],
+          ["222//","code","Start of the maritime section","Everything after 222 is ocean data: ship course and speed, then sea temperature and waves. This is the part a land station can never report."],
+          ["00185","sea","Sea-surface temperature","Leading 0 in the maritime section = water temperature: 18.5\u00b0C. Three degrees warmer than the air above it."],
+          ["20903","sea","Wind waves","Period 09 seconds, height 03 half-meter units \u2014 so roughly 1.5 m of locally generated wind sea."],
+          ["31530","sea","Swell direction","Swell running from 150 degrees \u2014 the southeast \u2014 which is nowhere near the local wind direction of 250. Two different weather systems are writing on this ocean at once."],
+          ["41406","sea","Swell period and height","14 seconds, 6 half-meter units = 3 m. A 14-second swell cannot be made locally: something large and distant made it, and it arrived ahead of the storm that did."]
+        ]},
+      { kind:"buoy", label:"NDBC 46013 \u00b7 Bodega Bay, CA \u2014 sea fog",
+        wind:{d:330,s:9,g:12}, hs:1.8, dpd:13, pres:1019.0, ptdy:+0.2, at:11.5, wt:9.8, vis:0.25,
+        note:"The California summer classic: gentle wind, quarter-mile visibility, and the explanation sitting in two temperature fields.",
+        toks:[
+          ["46013","stn","Station identifier","A 460xx buoy \u2014 the US West Coast. Bodega Bay, north of San Francisco."],
+          ["281750","time","Day and time","The 28th at 17:50 UTC, which is mid-morning local \u2014 prime sea-fog season on this coast."],
+          ["WDIR 330","wind","Wind direction","From the northwest, running down the coast. That's the summer pattern that drives upwelling and keeps this water cold."],
+          ["WSPD 9","wind","Wind speed","Only 9 knots. Light wind is part of the fog recipe \u2014 enough to move moist air over the cold water, not enough to mix it away."],
+          ["GST 12","wind","Gust","12 knots. Unremarkable."],
+          ["WVHT 1.8","wave","Significant wave height","1.8 m from a 13-second period \u2014 look at that combination: too long-period for a 9-knot wind to have built. This is North Pacific swell, arriving from a storm thousands of miles away."],
+          ["DPD 13","wave","Dominant period","13 seconds. The tell that these waves are travelers, not locals."],
+          ["PRES 1019.0","pres","Sea-level pressure","1019 hPa \u2014 the summer Pacific high sitting offshore, which is what drives the whole pattern."],
+          ["PTDY +0.2","pres","Pressure tendency","Flat. Nothing is coming; this is a stable pattern, and that's exactly why the fog persists for days."],
+          ["ATMP 11.5","temp","Air temperature","11.5\u00b0C."],
+          ["WTMP 9.8","temp","Water temperature","9.8\u00b0C \u2014 COLDER than the air. This is the whole story: warm moist marine air drifting over water 1.7 degrees colder than itself gets chilled from below to its dew point. Module 03's fog, made by an ocean instead of a night."],
+          ["VIS 0.25","vis","Visibility","A quarter nautical mile. Advection fog \u2014 and unlike radiation fog it will not burn off at noon, because the cold water isn't going anywhere."]
+        ]}
+    ];
+    function wrap(ctx, text, x, y, maxw, lh, measureOnly){
+      var words=text.split(" "), line="", n=0;
+      for(var i=0;i<words.length;i++){
+        var test = line ? line+" "+words[i] : words[i];
+        if(ctx.measureText(test).width>maxw && line){
+          if(!measureOnly) ctx.fillText(line,x,y+n*lh);
+          n++; line=words[i];
+        } else line=test;
+      }
+      if(line){ if(!measureOnly) ctx.fillText(line,x,y+n*lh); n++; }
+      return n;
+    }
+    function hexa(h,a){
+      var r=parseInt(h.substr(1,2),16), g=parseInt(h.substr(3,2),16), b=parseInt(h.substr(5,2),16);
+      return "rgba("+r+","+g+","+b+","+a+")";
+    }
+    function draw(){
+      var f=fit(cv,0.96), ctx=f.ctx, W=f.w, H=f.h;
+      var o=MOBS[st.o];
+      if(st.t>=o.toks.length) st.t=0;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+      /* header */
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(0,191,255,0.75)"; ctx.fillText(o.label, 12, 8);
+      /* coded line, token by token */
+      var fs=clamp(W/46, 9, 12.5);
+      ctx.font=fs+"px ui-monospace, monospace";
+      var x=12, y=26, lh=fs*1.85, pad=5;
+      rects=[];
+      for(var i=0;i<o.toks.length;i++){
+        var tk=o.toks[i], tw=ctx.measureText(tk[0]).width;
+        if(x+tw+pad*2>W-12){ x=12; y+=lh; }
+        var sel=(i===st.t), col=KC[tk[1]]||"#9db3c9";
+        if(sel){ ctx.fillStyle=hexa(col,0.28); ctx.fillRect(x-pad, y-2, tw+pad*2, fs*1.45);
+                 ctx.strokeStyle=col; ctx.lineWidth=1.2; ctx.strokeRect(x-pad, y-2, tw+pad*2, fs*1.45); }
+        else { ctx.fillStyle=hexa(col,0.10); ctx.fillRect(x-pad, y-2, tw+pad*2, fs*1.45); }
+        ctx.fillStyle = sel ? "#ffffff" : hexa(col,0.95);
+        ctx.textBaseline="top"; ctx.fillText(tk[0], x, y+1);
+        rects.push({x:x-pad, y:y-2, w:tw+pad*2, h:fs*1.45, i:i});
+        x += tw+pad*2+5;
+      }
+      var lineBot=y+lh;
+      /* explanation */
+      var tk2=o.toks[st.t];
+      ctx.font="700 10px ui-monospace, monospace"; ctx.fillStyle=KC[tk2[1]]||"#9db3c9";
+      ctx.fillText(tk2[2].toUpperCase(), 12, lineBot+4);
+      ctx.font="12px 'Segoe UI', system-ui, sans-serif"; ctx.fillStyle="rgba(228,238,248,0.92)";
+      var lines=wrap(ctx, tk2[3], 12, lineBot+20, W-24, 16, false);
+      var seaTop=lineBot+20+lines*16+12;
+      /* sea scene */
+      var seaH=Math.max(58, H-seaTop-8);
+      var wl=seaTop+seaH*0.42;
+      ctx.fillStyle="rgba(43,108,255,0.10)"; ctx.fillRect(0,seaTop,W,H-seaTop);
+      // waves scaled to Hs
+      var amp=clamp(o.hs*3.4, 3, seaH*0.30);
+      ctx.strokeStyle="rgba(0,191,255,0.55)"; ctx.lineWidth=1.6;
+      for(var band=0;band<3;band++){
+        ctx.beginPath();
+        for(var px=0;px<=W;px+=3){
+          var ph=px/(W/(2+o.dpd*0.10))*(6.283/6);
+          var yy=wl+band*10 + Math.sin(ph)*amp*(1-band*0.22) + Math.sin(ph*2.3+1)*amp*0.28;
+          if(px===0) ctx.moveTo(px,yy); else ctx.lineTo(px,yy);
+        }
+        ctx.stroke();
+      }
+      // platform: ship or buoy
+      var vx=W*0.72;
+      if(o.kind==="ship"){
+        ctx.fillStyle="rgba(228,238,248,0.9)";
+        ctx.beginPath(); ctx.moveTo(vx-34,wl-6); ctx.lineTo(vx+34,wl-6); ctx.lineTo(vx+26,wl+6); ctx.lineTo(vx-28,wl+6); ctx.closePath(); ctx.fill();
+        ctx.fillRect(vx-10,wl-18,20,12);
+        ctx.strokeStyle="rgba(228,238,248,0.9)"; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.moveTo(vx+16,wl-6); ctx.lineTo(vx+16,wl-24); ctx.stroke();
+      } else {
+        ctx.fillStyle="#ffb020";
+        ctx.beginPath(); ctx.arc(vx,wl-4,9,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle="#ffb020"; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.moveTo(vx,wl-13); ctx.lineTo(vx,wl-30); ctx.stroke();
+        ctx.beginPath(); ctx.arc(vx,wl-33,3,0,Math.PI*2); ctx.stroke();
+      }
+      // Hs bracket
+      ctx.strokeStyle="rgba(228,238,248,0.55)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(24,wl-amp); ctx.lineTo(24,wl+amp);
+      ctx.moveTo(20,wl-amp); ctx.lineTo(28,wl-amp); ctx.moveTo(20,wl+amp); ctx.lineTo(28,wl+amp); ctx.stroke();
+      ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(228,238,248,0.75)";
+      ctx.textAlign="left"; ctx.textBaseline="middle";
+      ctx.fillText("Hs "+o.hs.toFixed(1)+" m ("+Math.round(o.hs*3.28)+" ft)", 32, wl-amp-8);
+      // wind barb-ish arrow + fog veil
+      var wv=marineWarn(o.wind.s);
+      ctx.strokeStyle=wv.c; ctx.lineWidth=2.2;
+      var wx0=W*0.16, wy0=seaTop+16, L=16+o.wind.s*0.6;
+      var ar=(o.wind.d+180)*Math.PI/180;
+      ctx.beginPath(); ctx.moveTo(wx0,wy0); ctx.lineTo(wx0+Math.sin(ar)*L, wy0-Math.cos(ar)*L); ctx.stroke();
+      ctx.font="9px ui-monospace, monospace"; ctx.fillStyle=wv.c; ctx.textAlign="left";
+      ctx.fillText(o.wind.s+" kt"+(o.wind.g?" G"+o.wind.g:""), wx0+6, wy0-4);
+      if(o.vis<1){
+        ctx.fillStyle="rgba(228,238,248,0.22)"; ctx.fillRect(0,seaTop,W,H-seaTop);
+        ctx.fillStyle="rgba(228,238,248,0.8)"; ctx.textAlign="center";
+        ctx.fillText("FOG \u00b7 "+o.vis+" nm", W*0.42, wl-amp-16);
+      }
+      /* readouts */
+      document.getElementById("ms-pos").textContent=(st.t+1)+" / "+o.toks.length;
+      document.getElementById("ms-wind").textContent=o.wind.s+" kt"+(o.wind.g?" G"+o.wind.g:"");
+      document.getElementById("ms-wv").textContent=o.hs.toFixed(1)+" m / "+Math.round(o.hs*3.28)+" ft";
+      document.getElementById("ms-pres").textContent=o.pres.toFixed(1)+" ("+(o.ptdy>0?"+":"")+o.ptdy.toFixed(1)+")";
+      var wEl=document.getElementById("ms-warn");
+      wEl.textContent=wv.t; wEl.style.color= wv.t==="none" ? "" : wv.c;
+      document.getElementById("ms-verdict").innerHTML="<b>"+tk2[2]+"</b>"+o.note;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("ms-o").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.o=+b.getAttribute("data-o"); st.t=0;
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+      document.getElementById("ms-step").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        var n=MOBS[st.o].toks.length;
+        st.t = b.getAttribute("data-s")==="next" ? (st.t+1)%n : (st.t-1+n)%n;
+        draw();
+      });
+      cv.addEventListener("click", function(e){
+        var r=cv.getBoundingClientRect(), mx=e.clientX-r.left, my=e.clientY-r.top;
+        for(var i=0;i<rects.length;i++){
+          var q=rects[i];
+          if(mx>=q.x && mx<=q.x+q.w && my>=q.y && my<=q.y+q.h){ st.t=q.i; draw(); return; }
+        }
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     MARINE A3.B -- THE SEA STATE
+     ===================================================================== */
+  var SeaSt = (function(){
+    var cv = document.getElementById("cv-sea");
+    var st = {u:25, sw:20, fetch:"full"};
+    // Fully developed significant wave height vs wind. A pure square runs away
+    // at the top end (a 64-kt square gives ~22 m, beyond the buoy record), so
+    // use a ~1.75 power tuned to the usual anchors: 20 kt ~2 m, 34 kt ~5 m,
+    // 50 kt ~10 m, 64 kt ~15 m.
+    function hsWind(){
+      var full=0.0105*Math.pow(st.u,1.75);
+      return st.fetch==="short" ? full*0.42 : full;
+    }
+    function swellH(){ return st.sw/100*4.6; }         // m
+    function swellT(){ return st.sw>0 ? 10+st.sw*0.06 : 0; }
+    function hsTot(){ var a=hsWind(), b=swellH(); return Math.sqrt(a*a+b*b); }
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      var horizon=H*0.30, wl=H*0.62;
+      // sky + sea
+      var sky=ctx.createLinearGradient(0,0,0,horizon);
+      var murk=clamp(st.u/75,0,1);
+      sky.addColorStop(0,"rgba(12,26,42,1)"); sky.addColorStop(1,"rgba("+Math.round(30+60*murk)+","+Math.round(50+50*murk)+","+Math.round(75+40*murk)+",1)");
+      ctx.fillStyle=sky; ctx.fillRect(0,0,W,horizon);
+      ctx.fillStyle="rgba(10,28,50,0.95)"; ctx.fillRect(0,horizon,W,H-horizon);
+      // scale: meters -> px
+      var mpx=(H-wl-14)/6.5;
+      var hw=hsWind(), sh=swellH(), tot=hsTot();
+      // sea surface: wind chop + long swell
+      function surf(px){
+        var swPh=px/(W/2.2)*6.283;
+        var chPh=px/(W/(9+st.u*0.10))*6.283;
+        return wl - (Math.sin(swPh)*sh*0.5*mpx)
+                  - (Math.sin(chPh)*hw*0.5*mpx + Math.sin(chPh*2.7+1.1)*hw*0.18*mpx);
+      }
+      // filled sea
+      ctx.beginPath(); ctx.moveTo(0,H);
+      for(var px=0;px<=W;px+=2) ctx.lineTo(px, surf(px));
+      ctx.lineTo(W,H); ctx.closePath();
+      var sg=ctx.createLinearGradient(0,wl-40,0,H);
+      sg.addColorStop(0,"rgba(0,150,220,0.42)"); sg.addColorStop(1,"rgba(10,40,80,0.85)");
+      ctx.fillStyle=sg; ctx.fill();
+      ctx.strokeStyle="rgba(228,238,248,0.55)"; ctx.lineWidth=1.6;
+      ctx.beginPath();
+      for(var px2=0;px2<=W;px2+=2){ var yy=surf(px2); if(px2===0) ctx.moveTo(px2,yy); else ctx.lineTo(px2,yy); }
+      ctx.stroke();
+      // whitecaps once above force 4ish
+      if(st.u>=13){
+        var n=Math.round((st.u-11)*1.1);
+        ctx.fillStyle="rgba(255,255,255,"+clamp((st.u-11)/60,0.12,0.75)+")";
+        for(var c=0;c<n;c++){
+          var cx2=((c*137)%W), cy2=surf(cx2)-2;
+          ctx.beginPath(); ctx.ellipse(cx2,cy2, 5+((c*7)%6), 1.8, 0, 0, Math.PI*2); ctx.fill();
+        }
+      }
+      // spray streaks in storm force
+      if(st.u>=48){
+        ctx.strokeStyle="rgba(255,255,255,0.35)"; ctx.lineWidth=1;
+        for(var s2=0;s2<24;s2++){ var sx2=(s2*97)%W, sy2=surf(sx2)-6-((s2*5)%14);
+          ctx.beginPath(); ctx.moveTo(sx2,sy2); ctx.lineTo(sx2+9,sy2-3); ctx.stroke(); }
+      }
+      // vessel to scale: a 12 m boat
+      var bx=W*0.30, boatL=12*mpx*0.55, by=surf(bx);
+      ctx.save();
+      var slope=(surf(bx+14)-surf(bx-14))/28;
+      ctx.translate(bx,by); ctx.rotate(Math.atan(slope));
+      ctx.fillStyle="rgba(228,238,248,0.92)";
+      ctx.beginPath(); ctx.moveTo(-boatL/2,0); ctx.lineTo(boatL/2,0);
+      ctx.lineTo(boatL*0.36,boatL*0.16); ctx.lineTo(-boatL*0.40,boatL*0.16); ctx.closePath(); ctx.fill();
+      ctx.fillRect(-boatL*0.10,-boatL*0.20,boatL*0.26,boatL*0.20);
+      ctx.strokeStyle="rgba(228,238,248,0.9)"; ctx.lineWidth=1.4;
+      ctx.beginPath(); ctx.moveTo(boatL*0.22,0); ctx.lineTo(boatL*0.22,-boatL*0.44); ctx.stroke();
+      ctx.restore();
+      ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(150,190,225,0.7)";
+      ctx.textAlign="center"; ctx.textBaseline="top"; ctx.fillText("12 m vessel", bx, by+14);
+      // Hs + max-wave scale bar
+      var bxr=W-28;
+      ctx.strokeStyle="rgba(228,238,248,0.6)"; ctx.lineWidth=1.2;
+      ctx.beginPath(); ctx.moveTo(bxr, wl); ctx.lineTo(bxr, wl-tot*mpx);
+      ctx.moveTo(bxr-5, wl); ctx.lineTo(bxr+5, wl);
+      ctx.moveTo(bxr-5, wl-tot*mpx); ctx.lineTo(bxr+5, wl-tot*mpx); ctx.stroke();
+      ctx.strokeStyle="rgba(255,106,69,0.75)"; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(bxr-9, wl-tot*1.9*mpx); ctx.lineTo(bxr+5, wl-tot*1.9*mpx); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+      ctx.fillStyle="rgba(228,238,248,0.8)"; ctx.fillText("Hs", bxr-9, wl-tot*mpx/2);
+      ctx.fillStyle="rgba(255,106,69,0.9)"; ctx.fillText("max ~1.9x", bxr-12, wl-tot*1.9*mpx);
+      // swell annotation
+      if(sh>0.15){
+        ctx.strokeStyle="rgba(0,191,255,0.5)"; ctx.lineWidth=1.4; ctx.setLineDash([5,4]);
+        ctx.beginPath();
+        for(var px3=0;px3<=W;px3+=4){ var sy3=wl+22-Math.sin(px3/(W/2.2)*6.283)*sh*0.5*mpx;
+          if(px3===0) ctx.moveTo(px3,sy3); else ctx.lineTo(px3,sy3); }
+        ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle="rgba(0,191,255,0.85)"; ctx.textAlign="left"; ctx.textBaseline="top";
+        ctx.fillText("swell "+sh.toFixed(1)+" m @ "+swellT().toFixed(0)+" s (underneath)", 10, wl+28);
+      }
+      // beaufort chip
+      var bf=beaufort(st.u), wn=marineWarn(st.u);
+      ctx.font="700 11px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+      ctx.fillStyle=wn.c; ctx.fillText("FORCE "+bf.f+" \u00b7 "+bf.name.toUpperCase(), 10, 10);
+      if(wn.t!=="none"){ ctx.font="9px ui-monospace, monospace"; ctx.fillText(wn.t.toUpperCase(), 10, 26); }
+      // readouts
+      document.getElementById("sea-bf").textContent=bf.f+" \u00b7 "+bf.name;
+      document.getElementById("sea-hs").textContent=tot.toFixed(1)+" m / "+Math.round(tot*3.28)+" ft";
+      document.getElementById("sea-max").textContent=(tot*1.9).toFixed(1)+" m / "+Math.round(tot*1.9*3.28)+" ft";
+      var wEl=document.getElementById("sea-warn");
+      wEl.textContent=wn.t; wEl.style.color= wn.t==="none"? "" : wn.c;
+      var v=document.getElementById("sea-verdict"), msg;
+      if(st.u>=64) msg="Hurricane-force wind. Seas are no longer a surface \u2014 they're a mountain range with spray filling the air between the crests. Nothing small survives this on purpose.";
+      else if(st.u>=48) msg="Storm force. Hs of "+tot.toFixed(1)+" m means single waves near "+(tot*1.9).toFixed(1)+" m \u2014 taller than the vessel is long. This is a survival situation for small craft.";
+      else if(st.u>=34) msg="Gale force: a Gale Warning goes out at 34 knots. Fully developed seas here run "+tot.toFixed(1)+" m, and the largest wave in an hour will be roughly double that.";
+      else if(st.fetch==="short" && st.u>=25) msg="Same gale-ish wind, but short fetch: the sea is steep and unpleasant yet only "+tot.toFixed(1)+" m, because waves need distance AND time to grow. Geometry beats wind speed.";
+      else if(sh>hw*1.3 && sh>0.6) msg="Look at what's dominating: the swell is bigger than the local wind sea. A long "+swellT().toFixed(0)+"-second period from a storm you cannot see \u2014 arriving ahead of it, because long waves travel fastest.";
+      else if(st.u<=10) msg="Nearly calm. Any wave energy present had to come from somewhere else \u2014 which is exactly how you learn to spot swell.";
+      else msg="A working sea: whitecaps forming, chop riding on any swell present. Hs "+tot.toFixed(1)+" m is the average of the highest third, not the biggest wave out there.";
+      v.innerHTML="<b>Force "+bf.f+" \u00b7 "+bf.name+" \u00b7 Hs "+tot.toFixed(1)+" m</b>"+msg;
+    }
+    var bound=false;
+    function bind(){
+      document.getElementById("sea-u").addEventListener("input", function(){ st.u=+this.value; document.getElementById("sea-u-v").textContent=st.u+" kt"; draw(); });
+      document.getElementById("sea-sw").addEventListener("input", function(){
+        st.sw=+this.value;
+        document.getElementById("sea-sw-v").textContent = st.sw===0 ? "none" : Math.round(swellH()*3.28)+" ft \u00b7 "+swellT().toFixed(0)+" s";
+        draw();
+      });
+      document.getElementById("sea-fetch").addEventListener("click", function(e){
+        var b=e.target.closest("button"); if(!b) return;
+        st.fetch=b.getAttribute("data-f");
+        var bs=this.querySelectorAll("button"); for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
   /* ---------------- lab registry (per view) ---------------- */
   var LABS = {
     atmosphere: function(){ Atmos(); Slope(); },
@@ -8580,7 +9098,8 @@
     dblack:    function(){ AbsMap(); },
     dtropo:    function(){ Duct(); },
     ametar:    function(){ Decoder(); StnModel(); },
-    ataf:      function(){ TafTime(); }
+    ataf:      function(){ TafTime(); },
+    aship:     function(){ MarDec(); SeaSt(); }
   };
 
   /* ---------------- hero ambient flow field ---------------- */
