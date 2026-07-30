@@ -93,8 +93,10 @@ function setBox(label, box, combo, value, rows, tip) {
 }
 var MODES = {
   "Tropical": {
-    view: WORLD, boxes: BASINS, discs: [], badges: [], point: null,
-    idle: "TROPICAL &#8212; click a basin to aim the Outlook / Shear / SST / Waves rows"
+    view: WORLD, boxes: BASINS, discs: [], badges: [],
+    point: {targets:["wave_pt","bathy_loc"], rows:["waves","bathy"],
+            tip:"drop a point &#8594; fills Waves point-forecast + Bathymetry"},
+    idle: "TROPICAL &#8212; click a basin to aim the Outlook / Shear / SST / Waves rows, or any open-ocean point for Waves + Bathymetry"
   },
   "Aviation": {
     view: WORLD,
