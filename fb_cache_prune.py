@@ -15,6 +15,10 @@ Policy per file:
   * modified within the last hour                 -> kept (in-flight writes)
   * sector_maps/ basemaps older than 30 days      -> deleted (long leash:
     tiny on disk but slow to rebuild)
+  * bathy/ DEM responses older than 30 days       -> deleted (same leash, for a
+    different reason: the seabed does not change, so a 7-day TTL would refetch
+    identical bytes forever. Not KEEP_NAMES, because the box a user asked for
+    once is not necessarily worth keeping on disk indefinitely.)
   * anything else older than 7 days               -> deleted
 
 Call sites: frostbyte_gui.py startup (daemon thread) and watch_wpac.sh.
@@ -76,7 +80,8 @@ def prune_cache_once_per_boot(dry_run=False, log=print):
     now = time.time()
     for root, _dirs, files in os.walk(CACHE_DIR):
         rel_parts = os.path.relpath(root, CACHE_DIR).split(os.sep)
-        ttl_secs = (SECTOR_MAX_AGE_DAYS if 'sector_maps' in rel_parts
+        ttl_secs = (SECTOR_MAX_AGE_DAYS
+                    if ('sector_maps' in rel_parts or 'bathy' in rel_parts)
                     else MAX_AGE_DAYS) * 86400.0
         for fn in files:
             if fn.startswith('.') or fn in KEEP_NAMES:
