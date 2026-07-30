@@ -2220,6 +2220,16 @@ class ServedPageWindow(QDialog):
         super().__init__(parent)
         self._proc = proc
         self.setWindowTitle(title)
+        # A parented QDialog is a TRANSIENT window: most window managers give
+        # it no minimize button and keep it pinned above the main window. This
+        # one is not a dialog in spirit — you leave the map open and work
+        # beside it — so ask for a real top-level window with the full set of
+        # buttons and its own taskbar entry. Still parented, so it is destroyed
+        # with the main window.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
         self.resize(*size)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)

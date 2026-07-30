@@ -306,12 +306,35 @@ def _stats_panel(fig, geom, sc, items, x_frac, w_frac, columns=4):
         col, row = i % columns, i // columns
         cx = px + pad_x + col * cell_w
         top = panel_y + panel_h - pad_y - row * cell_h
-        fig.text(cx, top - 0.30 * cell_h, str(label).upper(), fontsize=7.0,
-                 color='#9AA0A6', ha='left', va='center', zorder=31,
-                 fontweight='bold')
-        fig.text(cx, top - 0.72 * cell_h, str(value), fontsize=9.5, color='white',
-                 ha='left', va='center', fontweight='bold', zorder=31,
-                 path_effects=sc['text_outline'])
+        tl = fig.text(cx, top - 0.30 * cell_h, str(label).upper(), fontsize=7.0,
+                      color='#9AA0A6', ha='left', va='center', zorder=31,
+                      fontweight='bold')
+        tv = fig.text(cx, top - 0.72 * cell_h, str(value), fontsize=9.5,
+                      color='white', ha='left', va='center', fontweight='bold',
+                      zorder=31, path_effects=sc['text_outline'])
+        # Same reason as the profile panel: a wide depth range or a long source
+        # name must not cross the glass border or the next column.
+        for t in (tl, tv):
+            _fit_text(fig, t, cx + cell_w - 0.006)
+
+
+def _fit_text(fig, artist, max_right, floor=6.0):
+    """Shrink a text until its right edge sits inside `max_right` (a figure
+    fraction).
+
+    Sizing by character count does not survive a longer dataset name, a
+    different font or a narrower panel — "NOAA NCEI DEM global mosaic" cleared
+    a 4-column strip and ran out through the border of a 2-column one. Measure
+    the drawn extent instead."""
+    try:
+        rend = fig.canvas.get_renderer()
+    except AttributeError:                                     # not yet drawn
+        fig.canvas.draw()
+        rend = fig.canvas.get_renderer()
+    while artist.get_fontsize() > floor:
+        if artist.get_window_extent(renderer=rend).x1 / fig.bbox.width <= max_right:
+            return
+        artist.set_fontsize(artist.get_fontsize() - 0.5)
 
 
 def _grid_mesh(transform, shape):
@@ -486,8 +509,15 @@ def render_profile(coords, label, output, samples=200, warnings=None):
     floor = lo - pad
     ceiling = max(hi + pad, pad)
 
+    # Chart left, sidebar right. The route inset and the statistics both live
+    # on the figure background in that sidebar rather than floating over the
+    # cross-section: an inset in the upper-right corner of the axes sits
+    # exactly where a track that climbs to a shoreline puts its land, so it
+    # covered the data it was meant to explain.
     fig = plt.figure(figsize=(16, 9), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.065, 0.30, 0.87, 0.56])
+    CHART = [0.060, 0.145, 0.615, 0.715]        # x0, y0, w, h
+    SIDE_X, SIDE_W = 0.725, 0.245               # sidebar column
+    ax = fig.add_axes(CHART)
     ax.set_facecolor('#2B2B2B')
 
     # Seabed as a solid mass under the curve, water column above it to sea
@@ -542,7 +572,9 @@ def render_profile(coords, label, output, samples=200, warnings=None):
 
     # Inset: where on Earth this cut was taken. A cross-section with no plan
     # view is unreadable to anyone who did not choose the route.
-    axm = fig.add_axes([0.735, 0.615, 0.20, 0.235], projection=ccrs.PlateCarree())
+    # Top of the sidebar, its top edge level with the chart's.
+    axm = fig.add_axes([SIDE_X, CHART[1] + CHART[3] - 0.260, SIDE_W, 0.260],
+                       projection=ccrs.PlateCarree())
     lons = [c[0] for c in coords]
     lats = [c[1] for c in coords]
     mpad = max(max(lons) - min(lons), max(lats) - min(lats), 0.4) * 0.55
@@ -584,24 +616,36 @@ def render_profile(coords, label, output, samples=200, warnings=None):
         ("Source", ", ".join(prof.get("sources") or []) or "—"),
     ]
     # Same glass panel as the maps, positioned in figure fractions here because
-    # a chart has no map-axes geometry to hang it off.
-    px, py, pw, ph = 0.065, 0.075, 0.87, 0.145
+    # a chart has no map-axes geometry to hang it off. It fills the sidebar
+    # under the route inset, bottom edge level with the chart's.
+    px, pw = SIDE_X, SIDE_W
+    py = CHART[1]
+    ph = (axm.get_position().y0 - 0.030) - py
     fig.add_artist(FancyBboxPatch((px, py), pw, ph,
                    boxstyle="round,pad=0,rounding_size=0.012",
                    transform=fig.transFigure, facecolor=GLASS_FILL, alpha=0.85,
                    edgecolor=GLASS_ACCENT, linewidth=1.5, zorder=8,
                    mutation_aspect=0.5))
-    cols = 4
+    # Two columns in a tall narrow panel, where the old full-width strip used
+    # four. Offsets are fractions of the row, not fixed figure distances —
+    # those were tuned to one panel height and silently overlap at another.
+    cols = 2
     rows = math.ceil(len(items) / cols)
+    cell_w = (pw - 0.028) / cols
+    cell_h = (ph - 0.024) / rows
     for i, (k, v) in enumerate(items):
         col, row = i % cols, i // cols
-        cx = px + 0.014 + col * ((pw - 0.028) / cols)
-        top = py + ph - 0.012 - row * ((ph - 0.024) / rows)
-        fig.text(cx, top - 0.026, str(k).upper(), fontsize=7.5, color='#9AA0A6',
-                 ha='left', va='center', fontweight='bold', zorder=9)
-        fig.text(cx, top - 0.058, str(v), fontsize=10, color='white', ha='left',
-                 va='center', fontweight='bold', zorder=9,
-                 path_effects=TEXT_OUTLINE)
+        cx = px + 0.014 + col * cell_w
+        top = py + ph - 0.012 - row * cell_h
+        fig.text(cx, top - 0.32 * cell_h, str(k).upper(), fontsize=7.5,
+                 color='#9AA0A6', ha='left', va='center', fontweight='bold',
+                 zorder=9)
+        tv = fig.text(cx, top - 0.70 * cell_h, str(v), fontsize=10, color='white',
+                      ha='left', va='center', fontweight='bold', zorder=9,
+                      path_effects=TEXT_OUTLINE)
+        # Keep every value inside its own column, so nothing crosses the glass
+        # border or collides with the column beside it.
+        _fit_text(fig, tv, cx + cell_w - 0.008)
 
     if prof.get("oversampled"):
         warnings.append(
@@ -612,7 +656,7 @@ def render_profile(coords, label, output, samples=200, warnings=None):
                         "the track crosses a shoreline.")
 
     note = "   ·   ".join([DISCLAIMER] + warnings)
-    fig.text(0.065, 0.038, note, fontsize=9, color='#B8C0CC', ha='left', va='center')
+    fig.text(0.060, 0.070, note, fontsize=9, color='#B8C0CC', ha='left', va='center')
     for line in warnings:
         log.warning(line)
 
