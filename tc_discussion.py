@@ -32,6 +32,7 @@ USAGE:
 import os
 import re
 import sys
+import math
 import gzip
 import json
 import html
@@ -41,6 +42,7 @@ import argparse
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
 
+import numpy as np
 import requests
 import urllib3
 import matplotlib
@@ -109,9 +111,16 @@ INTENSITY_MODELS = {
     'HWFI': 'HWRF', 'HMNI': 'HMON', 'HFAI': 'HAFS-A', 'HFBI': 'HAFS-B',
     'CTCI': 'COAMPS-TC', 'IVCN': 'IVCN consensus', 'HCCA': 'HCCA consensus',
     'GDMI': 'DeepMind GraphCast',
-    # JTWC basins: CHIPS is the statistical intensity aid in WP decks.
+    # JTWC basins: CHIPS is the intensity aid the WP decks actually carry.
     'CHIP': 'CHIPS',
 }
+
+# The CHIPS family as it appears in a JTWC a-deck. CHIP is the deterministic
+# run; CHP2..CHP7 are its ensemble members and are deliberately NOT in
+# INTENSITY_MODELS — counting them there would fake a 7-model consensus out of
+# one model. They are summarized separately by chips_ensemble(), because their
+# spread is the one honest intensity-uncertainty number the WPac deck gives.
+CHIPS_TECHS = ('CHIP', 'CHP2', 'CHP3', 'CHP4', 'CHP5', 'CHP6', 'CHP7')
 
 SECTIONS = [
     ("headline", "Headline"),
@@ -525,6 +534,43 @@ def intensity_guidance(adeck_rows, cycle, min_models=2):
     return out
 
 
+def chips_ensemble(adeck_rows, cycle):
+    """The CHIPS ensemble envelope at each tau, or None.
+
+    CHIPS (Emanuel) is a coupled atmosphere-ocean intensity model, so unlike a
+    purely statistical aid its solution already contains the ocean's response
+    to the storm — upwelling and mixing under a slow, strong cyclone included.
+    That makes the ENVELOPE across its members the closest thing the JTWC
+    basins have to an intensity-uncertainty estimate, and makes a CHIPS-vs-
+    environment disagreement physically interesting rather than just noise.
+
+    Reported per tau: every member's wind, the deterministic CHIP run, and the
+    min/median/max. Member roles are NOT asserted here — the numbers are given
+    as they come, and the spread speaks for itself."""
+    out = []
+    for tau in (0,) + TAUS:
+        vals = {}
+        for r in adeck_rows:
+            if (r['cycle'] == cycle and r['tau'] == tau
+                    and r['tech'] in CHIPS_TECHS and r['vmax']):
+                vals.setdefault(r['tech'], r['vmax'])
+        if len(vals) < 2:
+            continue
+        v = sorted(vals.values())
+        med = (v[len(v) // 2] if len(v) % 2
+               else round((v[len(v) // 2 - 1] + v[len(v) // 2]) / 2))
+        out.append({
+            'tau_h': tau,
+            'n_members': len(vals),
+            'deterministic_kt': vals.get('CHIP'),
+            'range_kt': [v[0], v[-1]],
+            'spread_kt': v[-1] - v[0],
+            'median_kt': med,
+            'members_kt': dict(sorted(vals.items())),
+        })
+    return out or None
+
+
 # SHIPS diagnostic rows worth reasoning from, ATCF label -> (key, unit note).
 # This is the physics substrate: without it a discussion can only do guidance
 # bookkeeping ("the models disagree by 168 nm"); with it the discussion can say
@@ -637,6 +683,161 @@ def _trim_ships(ships, taus):
     out['diagnostics'] = {k: {t: v for t, v in s.items() if t in keep}
                           for k, s in ships['diagnostics'].items()}
     return out
+
+
+# ===========================================================================
+# DERIVED ENVIRONMENT (any basin)
+# ===========================================================================
+# SHIPS text exists only for the NHC basins; JTWC's STIPS output never reaches
+# the public feeds (same Navy withdrawal as COAMPS-TC). So FrostByte derives
+# the same class of diagnostics itself, from GFS fields sampled along the
+# OFFICIAL track at each tau: deep-layer shear, mid-level RH, water-only SST,
+# and — beyond what the SHIPS text carries — the 850-300 steering flow, which
+# is what lets the discussion talk about ridges and recurvature with numbers
+# behind it. Pattern follows tc_diagnostics (grib-filter subset -> cfgrib ->
+# 3-7 degree annulus means, which largely excludes the vortex itself).
+NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
+_ENV_UV_LEVS = (200, 300, 500, 850)
+_ENV_RH_LEVS = (500, 700)
+
+
+def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
+    """One GFS forecast subset around (clat, clon) at hour `fhr`: u/v at
+    200/300/500/850, RH at 700/500, skin temperature + land mask. Returns
+    {lat, lon, u{lev}, v{lev}, rh{lev}, sst_k, lsm} or None."""
+    half = 8.0
+    lev_q = "".join(f"&lev_{l}_mb=on" for l in
+                    sorted(set(_ENV_UV_LEVS) | set(_ENV_RH_LEVS)))
+    lev_q += "&lev_surface=on"
+    var_q = "&var_UGRD=on&var_VGRD=on&var_RH=on&var_TMP=on&var_LAND=on"
+    lo0 = max(0.0, (clon % 360.0) - half)
+    lo1 = min(359.75, (clon % 360.0) + half)
+    la0, la1 = max(-85.0, clat - half), min(85.0, clat + half)
+    box = (f"&subregion=&leftlon={lo0:.2f}&rightlon={lo1:.2f}"
+           f"&toplat={la1:.2f}&bottomlat={la0:.2f}")
+    q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
+         f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{fhr:03d}{var_q}{lev_q}{box}")
+    try:
+        r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
+    except Exception:
+        return None
+    if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
+        return None
+    import tempfile
+    import xarray as xr
+    tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
+    tf.write(r.content)
+    tf.close()
+    out = None
+    try:
+        dsp = xr.open_dataset(tf.name, engine="cfgrib", backend_kwargs=dict(
+            indexpath="", filter_by_keys={"typeOfLevel": "isobaricInhPa"}))
+        lat = dsp["latitude"].values
+        lon = dsp["longitude"].values
+        u = {l: dsp["u"].sel(isobaricInhPa=l).values for l in _ENV_UV_LEVS}
+        v = {l: dsp["v"].sel(isobaricInhPa=l).values for l in _ENV_UV_LEVS}
+        rh = {l: dsp["r"].sel(isobaricInhPa=l).values for l in _ENV_RH_LEVS}
+        dsp.close()
+        dss = xr.open_dataset(tf.name, engine="cfgrib", backend_kwargs=dict(
+            indexpath="", filter_by_keys={"typeOfLevel": "surface"}))
+        sst_k = dss["t"].values
+        lsm = dss["lsm"].values
+        dss.close()
+        if len(lat) > 1 and lat[0] > lat[-1]:          # GRIB lats run N->S
+            lat = lat[::-1]
+            u = {l: a[::-1] for l, a in u.items()}
+            v = {l: a[::-1] for l, a in v.items()}
+            rh = {l: a[::-1] for l, a in rh.items()}
+            sst_k, lsm = sst_k[::-1], lsm[::-1]
+        out = {"lat": lat, "lon": lon, "u": u, "v": v, "rh": rh,
+               "sst_k": sst_k, "lsm": lsm}
+    except Exception:
+        out = None
+    finally:
+        try:
+            os.unlink(tf.name)
+        except Exception:
+            pass
+    return out
+
+
+def _ring_samples(la, lo, r0_nm, r1_nm, naz=24, nr=4):
+    r = np.linspace(r0_nm, r1_nm, nr)[:, None]
+    az = np.linspace(0, 2 * math.pi, naz, endpoint=False)[None, :]
+    dla = (r / 60.0) * np.cos(az)
+    dlo = (r / 60.0) * np.sin(az) / max(0.2, math.cos(math.radians(la)))
+    return (la + dla).ravel(), (lo + dlo).ravel()
+
+
+def _bilin(fld, lat_g, lon_g, las, los):
+    """Bilinear samples of a 2-D grid at scattered points (arrays)."""
+    i = np.clip(np.searchsorted(lat_g, las) - 1, 0, len(lat_g) - 2)
+    j = np.clip(np.searchsorted(lon_g, los % 360.0) - 1, 0, len(lon_g) - 2)
+    fy = np.clip((las - lat_g[i]) / np.maximum(lat_g[i + 1] - lat_g[i], 1e-9), 0, 1)
+    fx = np.clip((los % 360.0 - lon_g[j])
+                 / np.maximum(lon_g[j + 1] - lon_g[j], 1e-9), 0, 1)
+    return (fld[i, j] * (1 - fy) * (1 - fx) + fld[i + 1, j] * fy * (1 - fx)
+            + fld[i, j + 1] * (1 - fy) * fx + fld[i + 1, j + 1] * fy * fx)
+
+
+def _annulus_mean(fld, box, la, lo, r0_nm=180.0, r1_nm=420.0):
+    las, los = _ring_samples(la, lo % 360.0, r0_nm, r1_nm)
+    return float(np.nanmean(_bilin(fld, box["lat"], box["lon"], las, los)))
+
+
+def fetch_env_derived(ofcl, cycle, progress=None):
+    """FrostByte-derived environmental diagnostics along the official track.
+
+    Per tau (where the official track has a point): 200-850 hPa shear
+    magnitude + heading, 700-500 RH, water-only SST within ~150 nm, and the
+    850/500/300 steering flow. All means over the 3-7 degree annulus except
+    SST (10-150 nm disc, land masked). Non-fatal: None when fewer than three
+    taus could be sampled (NOMADS holds ~10 days of GFS)."""
+    if not ofcl:
+        return None
+    diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
+                             "sst_c", "steering_kt", "steering_toward")}
+    taus = []
+    for f in ofcl:
+        tau, la, lo = f["tau_h"], f["lat"], f["lon"]
+        box = _gfs_env_box(la, lo, cycle, tau)
+        if box is None:
+            continue
+        if progress:
+            progress(tau)
+        um = {l: _annulus_mean(box["u"][l], box, la, lo) for l in _ENV_UV_LEVS}
+        vm = {l: _annulus_mean(box["v"][l], box, la, lo) for l in _ENV_UV_LEVS}
+        du, dv = um[200] - um[850], vm[200] - vm[850]
+        diags["shear_kt"][tau] = round(math.hypot(du, dv) * 1.94384, 1)
+        diags["shear_dir_deg"][tau] = round(
+            (math.degrees(math.atan2(du, dv)) + 360) % 360)
+        su = (um[850] + um[500] + um[300]) / 3.0
+        sv = (vm[850] + vm[500] + vm[300]) / 3.0
+        diags["steering_kt"][tau] = round(math.hypot(su, sv) * 1.94384, 1)
+        diags["steering_toward"][tau] = _compass(
+            (math.degrees(math.atan2(su, sv)) + 360) % 360)
+        diags["midlevel_rh_pct"][tau] = round(sum(
+            _annulus_mean(box["rh"][l], box, la, lo)
+            for l in _ENV_RH_LEVS) / len(_ENV_RH_LEVS))
+        las, los = _ring_samples(la, lo % 360.0, 10.0, 150.0)
+        sst = _bilin(box["sst_k"], box["lat"], box["lon"], las, los)
+        wet = _bilin(box["lsm"], box["lat"], box["lon"], las, los) < 0.5
+        if wet.sum() >= 8:
+            diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
+        taus.append(tau)
+    if len(taus) < 3:
+        return None
+    return {
+        "cycle": cycle.strftime("%Y-%m-%d %HZ"),
+        "taus": taus,
+        "method": ("FrostByte-derived from GFS 0.25-deg forecast fields "
+                   "sampled along the OFFICIAL track — not SHIPS/STIPS "
+                   "output. Shear, RH and steering are 3-7 deg annulus means "
+                   "(the vortex itself is largely excluded); steering is the "
+                   "mean 850/500/300 flow and its heading; SST is water-only "
+                   "skin temperature within 150 nm."),
+        "diagnostics": diags,
+    }
 
 
 def fetch_advisory_text(url, timeout=20):
@@ -848,7 +1049,7 @@ def gather(storm):
     # mapped aid (CHIPS) on JTWC's own cycles, so walk to the newest cycle
     # that has ANY intensity aid and accept a single-model read there.
     intens = intensity_guidance(a_rows, cycle)
-    intens_note = ""
+    intens_cycle, intens_note = cycle, ""
     if not intens:
         c2 = next((c for c in cycles
                    if any(r['cycle'] == c and r['tech'] in INTENSITY_MODELS
@@ -856,9 +1057,20 @@ def gather(storm):
         if c2 is not None:
             intens = intensity_guidance(a_rows, c2, min_models=1)
             if intens and c2 != cycle:
+                intens_cycle = c2
                 intens_note = (f"intensity aids are from the "
                                f"{c2:%d/%HZ} cycle — the track guidance "
                                f"cycle carried none")
+    # CHIPS members ride the same cycle as the deterministic CHIP run.
+    chips = chips_ensemble(a_rows, intens_cycle)
+
+    # Environment. SHIPS first (it carries ocean heat content and potential
+    # intensity, which GFS alone cannot give); the derived set always runs,
+    # because only it covers the JTWC basins and only it has steering flow.
+    ships = fetch_ships(sid, cycle)
+    print("PROGRESS: 25 Sampling the environment along the official track",
+          flush=True)
+    env = fetch_env_derived(ofcl, cycle)
 
     cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
@@ -891,10 +1103,17 @@ def gather(storm):
         'track_guidance': guidance_spread(a_rows, cycle, ofcl),
         'intensity_guidance': intens,
         # The environmental diagnostics are what let the discussion explain WHY
-        # rather than just tabulate the spread. Non-fatal when absent (SHIPS
-        # needs IR/OHC availability and lags the deck slightly; coverage of
-        # the JTWC basins on the NHC stext feed is spottier still).
-        'environment_ships': _trim_ships(fetch_ships(sid, cycle), TAUS),
+        # rather than just tabulate the spread. Two independent sources, both
+        # non-fatal when absent:
+        #   ships   — NHC's SHIPS text. NHC BASINS ONLY (verified 2026-07-30:
+        #             295 files on /atcf/stext/, zero for WP/IO/SH — JTWC's
+        #             STIPS equivalent is not publicly posted).
+        #   derived — FrostByte's own GFS sampling along the official track,
+        #             which is what gives the JTWC basins their physics and
+        #             adds steering flow everywhere.
+        'environment_ships': _trim_ships(ships, TAUS),
+        'environment_derived': env,
+        'intensity_chips_ensemble': chips,
         'watches_warnings': _watches_warnings(adv),
         # For JTWC storms this excerpt IS the official current product —
         # warning position, motion, intensity, seas and the forecast table.
@@ -927,29 +1146,89 @@ _SYS = (
     "never invent a position, intensity, spread figure, threshold or model name, "
     "and never add outside knowledge about this storm. Where a section's data is "
     "missing, say what is missing rather than guessing.\n\n"
-    "REASON FROM THE PHYSICS, don't just tabulate the spread. When "
-    "`environment_ships` is present it gives you, at each tau: sea-surface "
-    "temperature, ocean heat content, potential intensity (the thermodynamic "
-    "ceiling), deep-layer shear and its direction, mid-level (700-500 mb) "
-    "relative humidity, upper-level divergence, and distance to land. Use them "
-    "to explain WHY the intensity forecast looks the way it does — a storm "
-    "running out of ocean heat content, a shear axis relaxing then rebuilding, "
-    "a potential intensity falling below the current wind speed (which caps the "
-    "storm no matter what else is favorable), dry mid-levels undercutting the "
-    "convective core. Quote the numbers and the taus they occur at.\n\n"
-    "The same discipline still applies: a mechanism you cannot see in the data "
-    "is not yours to assert. Do NOT invent a ridge position, a trough "
-    "interaction, an eyewall replacement cycle or a dry-air intrusion that no "
-    "supplied field shows. When the track guidance splits and nothing in the "
-    "data explains why, say the steering is the open question — do not invent "
-    "the synoptic pattern behind it. If `environment_ships` is absent, say the "
-    "environmental diagnostics were unavailable and keep the intensity "
-    "reasoning to what the aids themselves show.\n\n"
-    "This is guidance-derived reasoning, not a copy of the official product. "
-    "Explain WHY the forecast looks the way it does: which models are on which "
-    "side of the official track and by how far, whether the spread is growing "
-    "or holding, what the intensity aids support versus what the official "
-    "forecast carries, and which of those disagreements actually matters.\n\n"
+    "WRITE PROGNOSTIC REASONING, NOT A MODEL SCOREBOARD. A line like 'the "
+    "GFS is 40 nm left of the official track' is bookkeeping, not reasoning. "
+    "The product you are writing explains the ATMOSPHERE: what is steering "
+    "this cyclone, what is helping or hurting it, and what would have to "
+    "change for the forecast to bust. Guidance numbers are EVIDENCE for that "
+    "argument, never the argument itself. Every model comparison you make "
+    "must be followed by, or folded into, a physical statement of what the "
+    "disagreement implies.\n\n"
+    "YOUR PHYSICS SUBSTRATE. Two diagnostic blocks may be present; use "
+    "whichever you get, and say which is missing.\n"
+    "  `environment_derived` — FrostByte's own sampling of GFS fields along "
+    "the official track, per tau: `steering_kt` and `steering_toward` (the "
+    "mean 850-500-300 hPa flow through a 3-7 degree annulus — the deep-layer "
+    "current the vortex is embedded in), `shear_kt` and `shear_dir_deg` "
+    "(200-850 hPa, direction the shear vector points TOWARD), "
+    "`midlevel_rh_pct` (700-500 hPa), and `sst_c` (water-only, within "
+    "150 nm). Available in EVERY basin.\n"
+    "  `environment_ships` — NHC's SHIPS text, NHC basins only. Adds ocean "
+    "heat content, potential intensity (the thermodynamic ceiling), "
+    "upper-level divergence and distance to land.\n\n"
+    "REASON LIKE A FORECASTER, FROM THOSE FIELDS:\n"
+    "  STEERING AND TRACK. The steering flow is your window onto the "
+    "synoptic pattern, and you may reason from it explicitly. Deep-layer "
+    "flow toward the west or WNW at low latitude means the cyclone is on "
+    "the equatorward side of a subtropical ridge, and the ridge lies "
+    "poleward of the track. A steering vector that backs toward the north "
+    "and weakens with time is the signature of a WEAKNESS or break in that "
+    "ridge — the classic recurvature setup — and the tau at which "
+    "`steering_toward` starts turning poleward is your best estimate of "
+    "when recurvature begins. A steering magnitude that collapses means the "
+    "cyclone is approaching a col or saddle between features, where track "
+    "guidance always diverges and forecast skill falls off a cliff. Say "
+    "which of these the numbers show, name the tau, and connect it to where "
+    "the aids split. This is the reasoning the guidance spread exists to "
+    "support.\n"
+    "  SHEAR, MOISTURE AND STRUCTURE. Under 10 kt is a relaxed shear "
+    "environment, 10-20 kt moderate, over 20 kt hostile to a symmetric "
+    "core, and the trend matters more than the value. Use `shear_dir_deg` "
+    "for structure: convection and the heaviest rain concentrate DOWNSHEAR "
+    "and downshear-left of the center in the Northern Hemisphere, so a "
+    "shear vector pointing toward the northeast means an exposed "
+    "low-level center to the southwest if the shear wins. Dry mid-levels "
+    "(`midlevel_rh_pct` in the 40s or below) undercut the convective core, "
+    "and dry air plus shear is a far more damaging combination than either "
+    "alone. Warm water (`sst_c` at or above 28 C) sustains a mature "
+    "cyclone; below about 26 C the heat flux no longer supports one.\n"
+    "  THE INTENSITY ARGUMENT. Build it from the fields, then check the "
+    "aids against it: potential intensity below the current wind caps the "
+    "storm regardless of everything else; falling ocean heat content or SST "
+    "with a strong storm implies upwelling-limited weakening; relaxing "
+    "shear over warm water with a moist column is an intensification "
+    "signal. When the official forecast and the aids disagree, decide which "
+    "the environment supports and SAY SO.\n"
+    "  CHIPS AND WHAT ITS DISAGREEMENT MEANS. In the JTWC basins the "
+    "intensity aid is CHIPS (Emanuel), a COUPLED atmosphere-ocean model: its "
+    "solution already contains the ocean's response to the storm, including "
+    "the cold wake a slow-moving or intense cyclone mixes up beneath itself. "
+    "The GFS-derived fields you are given do NOT contain that feedback — "
+    "`sst_c` is the undisturbed forecast sea surface, not what the storm "
+    "leaves behind it. So when CHIPS weakens a cyclone that your "
+    "environmental fields say sits over warm water in low shear, the leading "
+    "physical explanation is ocean feedback — upwelling and mixing under a "
+    "strong, slow core — and you should say that, while being clear it is an "
+    "inference from the model disagreement rather than a measured "
+    "quantity. When CHIPS and the environment AGREE, say the intensity "
+    "forecast rests on two independent lines of evidence. "
+    "`intensity_chips_ensemble` gives the member envelope per tau: use "
+    "`range_kt` and `spread_kt` as the model's own uncertainty, and note "
+    "where the deterministic run sits inside its ensemble. A widening "
+    "envelope is falling intensity confidence, and if the official forecast "
+    "lies outside the envelope entirely, that is a genuine disagreement "
+    "worth naming.\n\n"
+    "DISCIPLINE — this is what separates reasoning from storytelling. Every "
+    "mechanism you assert must be traceable to a supplied number, and you "
+    "should name that number when you assert it. You may infer a ridge, a "
+    "weakness, a col, recurvature timing, or a downshear convective "
+    "asymmetry FROM the steering and shear fields, because those fields are "
+    "the evidence for them. You may NOT invent a trough interaction, an "
+    "eyewall replacement cycle, a dry-air intrusion, a binary interaction "
+    "or an outflow channel that no supplied field shows. If both diagnostic "
+    "blocks are absent, say the environmental fields were unavailable, keep "
+    "the reasoning to what the aids and the observed trend show, and name "
+    "that as the primary limitation of the discussion.\n\n"
     "Name models the way the data names them (GFS, ECMWF, HWRF, HAFS-A). Quote "
     "distances in nautical miles and intensities in knots, with the "
     "Saffir-Simpson category on first mention. Refer to forecast times by tau "
@@ -958,10 +1237,15 @@ _SYS = (
     "most consequential thing about the forecast. "
     "current_state: intensity, motion and the recent trend, including whether it "
     "meets rapid intensification or weakening. "
-    "track: the official track and what the guidance spread says about "
-    "confidence in it, naming the outliers and their side. "
-    "intensity: what the intensity aids support and how that compares with the "
-    "official intensity forecast. "
+    "track: LEAD WITH THE STEERING — what the deep-layer flow says is moving "
+    "this cyclone, what that implies about the ridge or weakness governing "
+    "it, and when that pattern changes. Then use the guidance spread as "
+    "evidence: who is left or right of the official track, by how far, and "
+    "whether the environment explains the split. "
+    "intensity: LEAD WITH THE ENVIRONMENT — shear magnitude and trend, "
+    "moisture, ocean, and any thermodynamic ceiling — then say what the "
+    "aids support and whether the environment backs the official forecast "
+    "or argues against it. "
     "hazards: land threats implied by the track and any watches/warnings given. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
@@ -1086,6 +1370,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="FrostByte TC forecast discussion")
     ap.add_argument("storm", nargs="?", help="storm id (AL052026) or name")
     ap.add_argument("output", nargs="?", help="output PNG path")
+    # Two optional positionals plus interspersed flags is an argparse trap:
+    # `tc_discussion.py WP12 --engine claude out.png` fails to parse. --out is
+    # the unambiguous form and wins when both are given.
+    ap.add_argument("--out", default=None, metavar="PATH",
+                    help="output PNG path (flag form; avoids the positional "
+                         "ordering trap when other flags are present)")
     ap.add_argument("--list", action="store_true",
                     help="list active storms and exit")
     ap.add_argument("--model", default=None, help="override the Claude model id")
@@ -1106,7 +1396,7 @@ def main(argv=None):
         with open(args.from_json, encoding="utf-8") as f:
             bundle = json.load(f)
         data, disc = bundle["payload"], bundle["discussion"]
-        out = args.output or os.path.join(
+        out = args.out or args.output or os.path.join(
             OUTPUT_DIR, "tc_discussion",
             f"{data['storm']['id']}_discussion_"
             f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
@@ -1149,14 +1439,21 @@ def main(argv=None):
               "AI features are unavailable in this install.", file=sys.stderr)
         return 3
 
-    print("PROGRESS: 45 Writing the discussion", flush=True)
+    # Say WHICH engine before the tokens start — a pinned engine that isn't
+    # honored should be visible in the job terminal, not a card-footer surprise.
+    if args.engine:
+        eng = (f"pinned {args.engine}"
+               + (f" ({args.model})" if args.model else ""))
+    else:
+        eng = "auto — " + (fb_llm.engine_label("text") if fb_llm else "?")
+    print(f"PROGRESS: 45 Writing the discussion — engine: {eng}", flush=True)
     disc = llm_discussion(data, args.model, backend=args.engine)
     if not disc:
         print("The discussion request failed — see the log above.",
               file=sys.stderr)
         return 4
 
-    out = args.output or os.path.join(
+    out = args.out or args.output or os.path.join(
         OUTPUT_DIR, "tc_discussion",
         f"{storm['id']}_discussion_"
         f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
