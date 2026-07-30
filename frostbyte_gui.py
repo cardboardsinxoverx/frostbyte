@@ -750,7 +750,7 @@ TAB_HINTS = {
     "Utilities": "Utilities — housekeeping and one-off tools that sit outside the map "
                  "products.",
     "Guides": "Guides — the Weather School course plus the reading guides for satellite "
-              "RGB products and radio weather.",
+              "RGB products, radio weather and bathymetry.",
     "Settings": "Settings — API keys, defaults and preferences. Nothing here renders a map.",
 }
 
@@ -3449,6 +3449,16 @@ class WeatherLauncherApp(QMainWindow):
         loop; one cached dialog per guide."""
         pages = _guide_pages(base)
         if not any(os.path.exists(p) for p in pages):
+            # The bathymetry guide is built by a shell script in its own project
+            # rather than a make_*.py here, so it gets the command it needs
+            # instead of a "python <script>" line that would not work.
+            if base == "bathy":
+                self._info("Guide not built yet",
+                           "The guide images are missing.\n\nBuild them with:\n"
+                           "    /media/evan/Main/bathy/docs/build_guide.sh\n\n"
+                           "then copy bathy_guide.pdf and bathy_guide_p1..p4.png "
+                           f"into {GUIDES_DIR}.")
+                return
             builder = ("make_radio_guide.py" if base == "radiowx"
                        else "make_rgb_guides.py")
             self._info("Guide not built yet",
@@ -8956,6 +8966,26 @@ class WeatherLauncherApp(QMainWindow):
         rb.setMinimumHeight(38)
         rv.addWidget(rb)
         lay.addWidget(rcard)
+
+        # --- Bathymetry reading guide (built by bathy/docs/build_guide.sh) ---
+        bcard = QFrame(); bcard.setObjectName("Card")
+        bv = QVBoxLayout(bcard)
+        bv.setContentsMargins(10, 8, 10, 8)
+        bv.addWidget(_section_header(
+            "Bathymetry Reading Guide",
+            "How to read the seabed products — spot depths and what the "
+            "cross-check tells you, route cross-sections, area statistics and "
+            "ruggedness, and why the reported grid cell size decides whether a "
+            "depth is a survey or an average."))
+        bb = _btn("🌊  Bathymetry (depths · profiles · area statistics)",
+                  lambda _=False: self._show_guide("bathy", "Bathymetry"),
+                  kind="outline")
+        bb.setToolTip("Four-page guide: the three modes, every accepted location "
+                      "format, and how ambiguous coordinates are surfaced "
+                      "instead of guessed.")
+        bb.setMinimumHeight(38)
+        bv.addWidget(bb)
+        lay.addWidget(bcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):
