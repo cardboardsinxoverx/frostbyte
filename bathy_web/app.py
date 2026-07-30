@@ -48,9 +48,11 @@ FONTS = os.path.join(PROJ, "fonts")
 MAX_BODY = 8 * 1024 * 1024  # a pasted GeoJSON track can be large; 8 MB is plenty
 
 DISCLAIMER = (
-    "Gridded bathymetry, interpolated from surveys of mixed age and quality "
-    "and referenced to approximately mean sea level -- not to a chart datum. "
-    "Not for navigation. Use official ENC/S-57 charts for that."
+    "Depths are referenced to approximately mean sea level, not to a chart "
+    "datum such as MLLW or LAT, so at low water the real depth can be LESS "
+    "than shown. Gridded and interpolated from surveys of mixed age and "
+    "quality, worst near shore. Not for navigation -- use official ENC/S-57 "
+    "charts for that."
 )
 
 

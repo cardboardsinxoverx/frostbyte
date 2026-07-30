@@ -21,9 +21,12 @@ magnitude and the map itself cannot show you which one you got. Point products
 also cross-check against GMRT — a second dataset built by a different group
 agreeing is much stronger evidence than one number alone.
 
-NOT FOR NAVIGATION. Every source here is a gridded, interpolated model built
-from surveys of mixed age and quality, referenced to approximately mean sea
-level rather than to a chart datum. Use official ENC/S-57 charts to navigate.
+REFERENCED TO MSL, NOT A CHART DATUM. Every source here is a gridded,
+interpolated model built from surveys of mixed age and quality, referenced to
+approximately mean sea level rather than to a chart datum such as MLLW or LAT.
+At low water the real depth can therefore be LESS than shown, which is the
+direction that grounds a vessel. Not for navigation — use official ENC/S-57
+charts for that.
 
 SIGN CONVENTION, fixed throughout: the rasters store ELEVATION, so below sea
 level is negative and `depth` is its positive mirror. A cell at or above zero
@@ -83,7 +86,12 @@ TITLES = {
     "point":   "Spot Depth",
 }
 
-DISCLAIMER = "Modelled seabed — NOT FOR NAVIGATION"
+# Lead with the FACT, not the prohibition. "Not for navigation" alone says
+# neither which navigation nor why, so it reads as boilerplate and gets
+# skipped. The datum is the actual constraint: referenced to approximately mean
+# sea level rather than a chart datum (MLLW/LAT), so at low water the real
+# depth can be LESS than shown — which is the direction that grounds a vessel.
+DISCLAIMER = "Modelled seabed — referenced to MSL, not chart datum"
 
 # Default box drawn around a bare point, in degrees of latitude. ~0.5 deg is
 # about 55 km, wide enough to show the shelf/slope context a single number has
@@ -550,9 +558,17 @@ def render_profile(coords, label, output, samples=200, warnings=None):
         i = int(np.nanargmin(water))
         ax.plot(dist_km[i], elev[i], marker='v', markersize=10, color='#FFFFFF',
                 markeredgecolor='black', zorder=4)
+        # Anchor the callout so it cannot cross the frame. The deepest sample
+        # is very often the FIRST or LAST one — a track run off the shelf ends
+        # at its deepest point — and a centred label there hangs half its width
+        # outside the axes.
+        span = max(float(dist_km[-1] - dist_km[0]), 1e-9)
+        frac = float(dist_km[i] - dist_km[0]) / span
+        ha, dx = (('right', -8) if frac > 0.85 else
+                  ('left', 8) if frac < 0.15 else ('center', 0))
         ax.annotate(f"deepest {abs(elev[i]):,.0f} m\n{dist_km[i]:,.1f} km along",
-                    xy=(dist_km[i], elev[i]), xytext=(0, -34),
-                    textcoords='offset points', ha='center', color='white',
+                    xy=(dist_km[i], elev[i]), xytext=(dx, -34),
+                    textcoords='offset points', ha=ha, color='white',
                     fontsize=10, fontweight='bold', zorder=4.2,
                     path_effects=TEXT_OUTLINE)
 
@@ -803,7 +819,8 @@ def build(args):
 def main(argv=None):
     p = argparse.ArgumentParser(
         description="FrostByte bathymetry — seabed depth maps, profiles and "
-                    "area statistics from NOAA NCEI. NOT FOR NAVIGATION.")
+                    "area statistics from NOAA NCEI. Referenced to MSL, not a "
+                    "chart datum — not for navigation.")
     p.add_argument("product", choices=PRODUCTS)
     p.add_argument("out", nargs="?", default=None, help="output PNG path")
     p.add_argument("--location", "-l", default=None,
