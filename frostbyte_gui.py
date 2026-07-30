@@ -7512,21 +7512,40 @@ class WeatherLauncherApp(QMainWindow):
         threshold go disabled too while "Fresh only" is on, tagged 'STALE' with
         their age so it's clear they exist and why they're locked; everything
         current stays selectable, labelled with pass age, platform and usable
-        frame depth, and tinted normal when fresh or amber once aging. Falls fully
-        open when availability is unknown (no storm, probe in flight, or probe
-        failed) -- a network hiccup must never stand between you and an image."""
+        frame depth, and tinted normal when fresh or amber once aging.
+
+        With NO storm picked the whole microwave menu is disabled, because the
+        tcweb floater renders per-cyclone: without --storm not one of these 47
+        products can produce an image, so none of them should look selectable.
+        Falls fully open only when a storm IS picked but its availability is
+        genuinely unknown (probe in flight or failed) -- a network hiccup must
+        never stand between you and an image."""
         region = self._current_region()
         model = self.sat_product.model()
         is_mw = region == "tcweb_floater"
         products = self.sat_product_codes.get(region, {})
         gate = self._mw_avail if is_mw else None
         fresh_only = self.sat_mw_fresh.isChecked()
+        # Nothing is renderable off a storm, so "no storm" is a harder gate than
+        # "unknown availability" -- it disables rather than falls open.
+        needs_storm = is_mw and not self._selected_storm_arg()
 
         n_stale = 0
         first_ok = None
         for i in range(self.sat_product.count()):
             item = model.item(i) if hasattr(model, "item") else None
             code = self.sat_product.itemText(i).split(" - ")[0].strip()
+            if needs_storm:
+                self.sat_product.setItemText(i, f"{code} - {products.get(code, '')}")
+                if item is not None:
+                    item.setEnabled(False)
+                    item.setForeground(QColor(C("text_faint")))
+                    desc = self._mw_desc.get(code, "")
+                    item.setToolTip(
+                        (f"{desc}\n\n" if desc else "") +
+                        "Pick a storm first — microwave imagery is fetched per "
+                        "cyclone, so no product can render until one is selected.")
+                continue
             if gate is None:
                 # Nothing to gate on. Strip any suffix a previous storm left
                 # behind (tcweb only -- other menus are never rewritten).
@@ -7589,25 +7608,30 @@ class WeatherLauncherApp(QMainWindow):
             w.setVisible(is_mw)
         if not is_mw:
             return
+        # A platform pin and a freshness gate are both meaningless with no storm.
+        self.sat_mw_fresh.setEnabled(not needs_storm)
+        self.sat_mw_refresh_btn.setEnabled(not needs_storm)
+        if needs_storm:
+            self.sat_mw_status.setText("↑ pick a storm — no product can render yet")
+            self.sat_mw_status.setToolTip(
+                "Microwave imagery is fetched per cyclone, so the whole product "
+                "menu stays disabled until a storm is selected. Type a designation "
+                "(09W, 05L, 01E) or hit '⟳ Storms'. Once one is picked, products "
+                "with no pass are grayed out and passes too old to be "
+                "representative are held behind 'Fresh only'.")
+            self._sync_mw_platforms()      # collapses the pin back to 'Auto'
+            return
         if probing:
             self.sat_mw_status.setText("checking passes…")
             self.sat_mw_status.setToolTip("")
         elif gate is None:
-            # No map. Distinguish "you haven't told me which storm" from "I asked
-            # and couldn't find out" -- telling someone to pick a storm they've
-            # already picked just reads as a broken readout.
-            if self._selected_storm_arg():
-                self.sat_mw_status.setText("availability unknown — menu open")
-                self.sat_mw_status.setToolTip(
-                    "Couldn't reach the NRL tcweb archive to check which passes this "
-                    "storm has, so nothing is filtered and every product is "
-                    "selectable. Hit ⟳ to try again.")
-            else:
-                self.sat_mw_status.setText("pick a storm to filter products")
-                self.sat_mw_status.setToolTip(
-                    "With a storm selected, products the NRL tcweb archive has no "
-                    "pass for are grayed out, and passes too old to be "
-                    "representative are held behind 'Fresh only'.")
+            # Storm IS picked but the probe couldn't tell us anything -- say so
+            # rather than telling someone to pick a storm they've already picked.
+            self.sat_mw_status.setText("availability unknown — menu open")
+            self.sat_mw_status.setToolTip(
+                "Couldn't reach the NRL tcweb archive to check which passes this "
+                "storm has, so nothing is filtered and every product is "
+                "selectable. Hit ⟳ to try again.")
         else:
             n_live = sum(1 for c in products
                          if c in gate and self._mw_row_class(gate[c]) != "stale")
