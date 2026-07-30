@@ -818,6 +818,22 @@ QUICKSTART_PRODUCTS = [
 # this exists because a urllib stack trace reads as "the app is broken" to
 # anyone who didn't build it, when 9 times out of 10 it's the data source.
 _ERROR_PATTERNS = [
+    # FIRST, deliberately: severe_outlook.py --calibrated exits 2 with a
+    # specific, actionable message, and the generic classifiers below would
+    # otherwise swallow it into "The job failed."
+    (re.compile(r"no calibration file|calibration on disk was fitted on "
+                r"recipe|no fitted curve at any lead", re.I),
+     "The calibrated severe outlook has no calibration to plot.",
+     "The calibrated product needs a fitted curve, and one either doesn't "
+     "exist yet or was fitted on an older version of the probability recipe. "
+     "Build the bank and fit it from a terminal:\n\n"
+     "    python3 severe_verify.py backfill --start 20210301 "
+     "--months 3 4 5 6 --every 3 --yes\n"
+     "    python3 severe_calibrate.py fit\n\n"
+     "The backfill is ~4.5 GB per cycle and re-runs past GEFS cycles into the "
+     "verification bank; it prints an estimate and does nothing without "
+     "--yes. Until then, run the same product with Calibrated switched off — "
+     "that plots the raw ensemble member fraction."),
     (re.compile(r"Temporary failure in name resolution|getaddrinfo|"
                 r"Name or service not known|NewConnectionError|"
                 r"Network is unreachable|Connection refused", re.I),
@@ -6215,6 +6231,20 @@ class WeatherLauncherApp(QMainWindow):
                                         "polygons. Ignored by every other "
                                         "product.")
         overlayrow.addWidget(self.conus_wwa_radar)
+        # 14-Day Severe products only: plot the CALIBRATED probability of a
+        # storm report within 25 mi instead of the raw GEFS member fraction.
+        # Off by default — the raw fraction is what this suite has always
+        # shown, and a calibration only exists once one has been fitted.
+        self.conus_sev_calibrated = _switch("Calibrated (14-Day Severe)")
+        self.conus_sev_calibrated.setToolTip(
+            "14-Day Severe charts only: plot the calibrated probability of a "
+            "severe report within 25 miles, fitted against SPC storm reports, "
+            "instead of the raw '% of GEFS members with a supportive "
+            "environment'. The two differ by roughly a factor of ten — the "
+            "raw fraction is an environment count, not a forecast. Needs a "
+            "fitted calibration (severe_calibrate.py fit); grayed out until "
+            "one exists for the current probability recipe.")
+        overlayrow.addWidget(self.conus_sev_calibrated)
         # Monsoonal trough / ITCZ axis on the tropical basins' surface analysis
         # (ATL / WPAC / AU / MIDEAST mslp). Off by default; on appends --itcz.
         self.regional_itcz = _switch("ITCZ / monsoon trough")
@@ -6266,6 +6296,16 @@ class WeatherLauncherApp(QMainWindow):
         self.conus_map_type.currentTextChanged.connect(
             lambda _t: self._sync_hatch_enabled())
         self._sync_hatch_enabled()   # initial state (default product isn't an outlook)
+        # Same two-combo watch for the Calibrated toggle, which additionally
+        # depends on whether a calibration has been fitted — re-checked on
+        # every selection change so fitting one with the GUI open takes effect.
+        for _cb in ("conus_map_group", "conus_map_type",
+                    "conus_past_group", "conus_past_type"):
+            _w = getattr(self, _cb, None)
+            if _w is not None:
+                _w.currentTextChanged.connect(
+                    lambda _t: self._sync_sev_calibrated_enabled())
+        self._sync_sev_calibrated_enabled()
 
         # ---- Card 2: Forecast Models ----
         # Per-region grouped product menus come from _fcst_groups() above.
@@ -7691,6 +7731,78 @@ class WeatherLauncherApp(QMainWindow):
         prod = self.conus_map_type.currentText()
         hatch.setEnabled(prod.startswith(("SPC ", "WPC ")))
 
+    @staticmethod
+    def _severe_calibration_state():
+        """(usable, why) for the current gefs_severe probability recipe.
+
+        A calibration fitted under an older recipe describes a different
+        quantity, so it does NOT count as usable — severe_outlook.py refuses
+        it, and the toggle must say so before the user spends a GEFS fetch
+        finding out."""
+        try:
+            import gefs_severe as gs
+            import severe_calibrate as sc
+        except Exception as e:                        # noqa: BLE001
+            return False, f"calibration module unavailable ({e})"
+        try:
+            cal = sc.load()
+            if cal is None:
+                return False, ("no calibration has been fitted yet — run "
+                               "severe_calibrate.py fit")
+            rid = gs.recipe()["id"]
+            if not sc.is_usable(cal, rid):
+                return False, (f"the calibration on disk was fitted on recipe "
+                               f"{cal.get('recipe_id', '?')} but the current "
+                               f"product is {rid} — re-fit it")
+            return True, f"fitted {str(cal.get('created', ''))[:10]}"
+        except Exception as e:                        # noqa: BLE001
+            return False, f"calibration unreadable ({e})"
+
+    def _sync_sev_calibrated_enabled(self):
+        """Enable the Calibrated toggle only for 14-Day Severe products that
+        actually have a fitted curve to plot.
+
+        Unlike _sync_hatch_enabled this is not purely cosmetic: a disabled
+        QCheckBox keeps its checked state, so the run handlers must ALSO test
+        isEnabled() before passing --calibrated (see on_run_conus). Otherwise
+        a box ticked while a calibration existed would keep sending the flag
+        after the recipe changed, and every run would fail with exit 2."""
+        sw = getattr(self, "conus_sev_calibrated", None)
+        if sw is None:
+            return
+        # The Overlays row serves BOTH the analysis row and the past/animate
+        # row below it, and each has its own product combo. Keying only on the
+        # analysis one would leave the toggle dead for a severe animation.
+        is_sev = any(
+            getattr(self, name, None) is not None
+            and getattr(self, name).currentText() in self._SEV14_CMD
+            for name in ("conus_map_type", "conus_past_type"))
+        usable, why = (self._severe_calibration_state() if is_sev
+                       else (False, ""))
+        sw.setEnabled(bool(is_sev and usable))
+        if not is_sev:
+            sw.setToolTip("14-Day Severe products only — pick one from the "
+                          "Severe 14-Day group to enable this.")
+        elif usable:
+            sw.setToolTip(
+                f"Plot the calibrated probability of a severe report within "
+                f"25 miles instead of the raw member fraction ({why}). The "
+                f"two differ by roughly a factor of ten.")
+        else:
+            sw.setChecked(False)      # never leave a dead flag armed
+            sw.setToolTip(
+                f"Unavailable: {why}.\n\nFrom a terminal:\n"
+                f"    python3 severe_verify.py backfill --start 20210301 "
+                f"--months 3 4 5 6 --every 3 --yes\n"
+                f"    python3 severe_calibrate.py fit")
+
+    def _maybe_calibrated(self, cmd):
+        """Append --calibrated for a 14-Day Severe run when the toggle is both
+        checked and live. Called from BOTH severe branches before they return."""
+        sw = getattr(self, "conus_sev_calibrated", None)
+        if sw is not None and sw.isEnabled() and sw.isChecked():
+            cmd.append("--calibrated")
+
     def on_run_atl(self):
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(self.atl_map_type.currentText(), "mslp")
@@ -7727,6 +7839,9 @@ class WeatherLauncherApp(QMainWindow):
             sector = self._CONUS_SECTORS.get(self.conus_sector.currentText())
             if sector:
                 cmd += ["--sector", sector]
+            # Read EVERY widget this branch needs before returning — the
+            # sector pick was once silently dropped for exactly this reason.
+            self._maybe_calibrated(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -7770,6 +7885,7 @@ class WeatherLauncherApp(QMainWindow):
                 self.conus_past_sector.currentText())
             if sector:
                 cmd += ["--sector", sector]
+            self._maybe_calibrated(cmd)
             self._anim_reset()
             self._spawn_job(cmd, want_anim=True)
             return
