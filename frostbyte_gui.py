@@ -6906,6 +6906,9 @@ class WeatherLauncherApp(QMainWindow):
 
         # Row 1: bird / pos / sector / product / Generate
         f1 = _hrow(v)
+        # Not width-pinned to the 74px gutter the rows below share: row 1 is the
+        # widest row in the card, and padding its label just to line up with
+        # "Floater" would spend 49px of the scarcest space here on cosmetics.
         f1.addWidget(_bold("Bird"))
         self.sat_bird = _combo(list(self.SATELLITES.keys()), width=190)
         f1.addWidget(self.sat_bird)
@@ -6923,7 +6926,8 @@ class WeatherLauncherApp(QMainWindow):
         f1.addStretch(1)
         f1.addWidget(_btn("Generate", self.on_run_sat, width=80))
 
-        # Row 2: floater basin / storm / source / GLM
+        # Row 2: floater basin / storm / source / GLM  (microwave controls live on
+        # their own row 2b below, which only appears on the tcweb floater)
         self._BASIN_LABELS = {
             "W. Pacific": "wpac", "Atlantic": "atlantic", "E. Pacific": "epac",
             "C. Pacific": "cpac",
@@ -6949,7 +6953,9 @@ class WeatherLauncherApp(QMainWindow):
             "meteosat_0_floater": "Atlantic", "meteosat_iodc_floater": "N. Indian",
         }
         f2 = _hrow(v)
-        f2.addWidget(_bold("Floater"))
+        # Same 74px label gutter as the Microwave and Animation rows, so the card's
+        # rows start on one vertical line.
+        flab = _bold("Floater"); flab.setFixedWidth(74); f2.addWidget(flab)
         self.sat_basin = _combo(list(self._BASIN_LABELS.keys()), "W. Pacific", width=110)
         self.sat_basin.setEnabled(False)
         f2.addWidget(self.sat_basin)
@@ -6981,42 +6987,6 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
-        # Platform pin. Several birds carry the same product at different times and
-        # resolutions (AMSR2 89 GHz is far sharper than SSMIS 91 GHz), and the
-        # freshest pass is not always the best one. Auto = whatever tcweb returns
-        # newest; otherwise this becomes --mw-platform. tcweb floater only.
-        self.sat_mw_platform = _combo(["Auto (freshest)"], width=190)
-        self.sat_mw_platform.setVisible(False)
-        self.sat_mw_platform.setToolTip(
-            "Which satellite's pass to draw for the selected product. 'Auto' takes "
-            "the newest. Pinning a platform lets you pick a sharper sensor (AMSR2 / "
-            "GMI over SSMIS) or step back to an earlier, better-centered overpass.")
-        f2.addWidget(self.sat_mw_platform)
-        # Freshness gate. Availability alone isn't enough: tcweb keeps a storm's
-        # whole history, so a product whose last pass was 20 hours ago still reads
-        # as "available" while showing structure the cyclone no longer has. On by
-        # default; uncheck to reach back into the stale passes deliberately.
-        self.sat_mw_fresh = _switch("Fresh only", width=88)
-        self.sat_mw_fresh.setChecked(True)
-        self.sat_mw_fresh.setVisible(False)
-        self.sat_mw_fresh.setToolTip(
-            "Only allow products whose newest pass is still current — microwave "
-            "within 12 h, geostationary passthroughs within 3 h. Uncheck to select "
-            "older passes anyway (useful for reconstructing a past intensity change).")
-        f2.addWidget(self.sat_mw_fresh)
-        # Microwave availability readout: a storm only carries the products its
-        # overpasses happened to deliver, so the product menu is gated per storm
-        # (see _refresh_mw_availability). Only shown on the tcweb floater.
-        self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
-        self.sat_mw_status.setVisible(False)
-        f2.addWidget(self.sat_mw_status)
-        self.sat_mw_refresh_btn = _btn("⟳", lambda: self._refresh_mw_availability(force=True),
-                                       width=30, kind="outline")
-        self.sat_mw_refresh_btn.setVisible(False)
-        self.sat_mw_refresh_btn.setToolTip(
-            "Re-check which passes this storm has. The list also refreshes itself "
-            "every few minutes, so ages stay honest.")
-        f2.addWidget(self.sat_mw_refresh_btn)
         self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
         f2.addWidget(QLabel("Source"))
         self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
@@ -7037,6 +7007,57 @@ class WeatherLauncherApp(QMainWindow):
             "Texas, etc.). Time-matched per frame in animations.")
         f2.addWidget(self.radar_switch)
         f2.addStretch(1)
+
+        # Row 2b: microwave-only controls. These used to ride along on row 2, which
+        # already carried basin, storm, two buttons, source, GLM and radar -- once
+        # the platform pin and the availability readout joined them the row ran past
+        # the card and the readout, being last and unfixed, was the first thing to
+        # clip. They also apply to exactly one bird, so the whole row hides itself
+        # off the tcweb floater and costs the GOES sectors no vertical space.
+        f2b = _hrow(v)
+        self.sat_mw_row = f2b.parentWidget()
+        self.sat_mw_row.setVisible(False)
+        mwlab = _bold("Microwave"); mwlab.setFixedWidth(74); f2b.addWidget(mwlab)
+        f2b.addWidget(QLabel("Platform"))
+        # Platform pin. Several birds carry the same product at different times and
+        # resolutions (AMSR2 89 GHz is far sharper than SSMIS 91 GHz), and the
+        # freshest pass is not always the best one. Auto = whatever tcweb returns
+        # newest; otherwise this becomes --mw-platform. tcweb floater only.
+        self.sat_mw_platform = _combo(["Auto (freshest)"], width=240)
+        self.sat_mw_platform.setToolTip(
+            "Which satellite's pass to draw for the selected product. 'Auto' takes "
+            "the newest. Pinning a platform lets you pick a sharper sensor (AMSR2 / "
+            "GMI over SSMIS) or step back to an earlier, better-centered overpass.")
+        f2b.addWidget(self.sat_mw_platform)
+        # Freshness gate. Availability alone isn't enough: tcweb keeps a storm's
+        # whole history, so a product whose last pass was 20 hours ago still reads
+        # as "available" while showing structure the cyclone no longer has. On by
+        # default; uncheck to reach back into the stale passes deliberately. Stands
+        # down entirely for a sensor class with nothing current (_mw_quiet_classes)
+        # -- hiding a quiet storm's only imagery would leave an empty menu.
+        self.sat_mw_fresh = _switch("Fresh only", width=88)
+        self.sat_mw_fresh.setChecked(True)
+        self.sat_mw_fresh.setToolTip(
+            "Hide products whose newest pass has aged out — microwave past 12 h, "
+            "geostationary passthroughs past 3 h. Uncheck to reach older passes "
+            "deliberately (reconstructing a past intensity change).\n\n"
+            "If the storm has gone quiet and nothing is current, this stands down "
+            "rather than emptying the menu: the old passes stay selectable, tagged "
+            "'newest there is'.")
+        f2b.addWidget(self.sat_mw_fresh)
+        self.sat_mw_refresh_btn = _btn("⟳", lambda: self._refresh_mw_availability(force=True),
+                                       width=30, kind="outline")
+        self.sat_mw_refresh_btn.setToolTip(
+            "Re-check which passes this storm has. The list also refreshes itself "
+            "every few minutes, so ages stay honest.")
+        f2b.addWidget(self.sat_mw_refresh_btn)
+        # Microwave availability readout: a storm only carries the products its
+        # overpasses happened to deliver, so the product menu is gated per storm
+        # (see _refresh_mw_availability). Last on the row and free to grow, since
+        # it's the one control here whose text length isn't known up front.
+        self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
+        f2b.addWidget(self.sat_mw_status)
+        f2b.addStretch(1)
 
         # Row 3: animation controls
         af = _hrow(v)
@@ -7340,11 +7361,8 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(is_floater)
         self.sat_source.setEnabled(is_geo_floater)   # RAMMB/SLIDER source; unused by tcweb
         # Platform pin / freshness gate / re-probe only mean anything on the
-        # microwave floater, so they appear and vanish with it.
-        is_mw = selected_region == "tcweb_floater"
-        self.sat_mw_platform.setVisible(is_mw)
-        self.sat_mw_fresh.setVisible(is_mw)
-        self.sat_mw_refresh_btn.setVisible(is_mw)
+        # microwave floater, so their whole row appears and vanishes with it.
+        self.sat_mw_row.setVisible(selected_region == "tcweb_floater")
         # Offer only the basins this floater's satellite can actually see, and
         # default to its home ocean (Atlantic for East, E-Pac for West, W-Pac for
         # the Himawari raw floater). Global floaters keep the full basin list.
@@ -7377,6 +7395,12 @@ class WeatherLauncherApp(QMainWindow):
     # cyclone that no longer exists. So each product is also classed by the age
     # of its newest pass, and the stale ones are held behind the "Fresh only"
     # switch instead of sitting in the menu looking identical to a live pass.
+    #
+    # That gate is RELATIVE, though, not a wall clock. Holding a pass back only
+    # helps if a fresher one is reachable; when a cyclone goes quiet and every
+    # pass it has is old, hiding them all leaves an empty menu and no imagery at
+    # all. So the gate stands down for any sensor class with nothing current --
+    # the age tag and the red tint still tell the truth about the clock.
 
     # Age thresholds in hours: (aging, stale). What counts as "old" depends on
     # how often the sensor can revisit, so this is keyed on the SENSOR of the
@@ -7389,6 +7413,10 @@ class WeatherLauncherApp(QMainWindow):
     # a day, and 'Night-Vis'/'TrueColor' are VIIRS-only -- judging those on the
     # geostationary budget would mark them permanently stale, since VIIRS can
     # never beat 3 hours.)
+    #
+    # These thresholds always CLASSIFY -- the age tag and the red/amber tint are
+    # absolute, and honest about the clock. They only GATE when the storm has
+    # something current to gate in favour of; see _mw_quiet_classes.
     _MW_AGE_LIMITS_POLAR = (6.0, 12.0)
     _MW_AGE_LIMITS_GEO = (1.0, 3.0)
     _MW_GEO_SENSORS = frozenset({"abi", "ahi", "seviri", "ami", "agri", "imager"})
@@ -7512,7 +7540,10 @@ class WeatherLauncherApp(QMainWindow):
         threshold go disabled too while "Fresh only" is on, tagged 'STALE' with
         their age so it's clear they exist and why they're locked; everything
         current stays selectable, labelled with pass age, platform and usable
-        frame depth, and tinted normal when fresh or amber once aging.
+        frame depth, and tinted normal when fresh or amber once aging. The stale
+        gate is relative: in a sensor class where even the freshest pass has aged
+        out, the storm has gone quiet and those products stay selectable (tagged
+        'newest there is') rather than the menu emptying itself.
 
         With NO storm picked the whole microwave menu is disabled, because the
         tcweb floater renders per-cyclone: without --storm not one of these 47
@@ -7529,8 +7560,12 @@ class WeatherLauncherApp(QMainWindow):
         # Nothing is renderable off a storm, so "no storm" is a harder gate than
         # "unknown availability" -- it disables rather than falls open.
         needs_storm = is_mw and not self._selected_storm_arg()
+        # Classes with nothing current: 'Fresh only' stands down for these rather
+        # than hiding a storm's only imagery (see _mw_quiet_classes).
+        quiet_classes = self._mw_quiet_classes() if gate else set()
 
         n_stale = 0
+        n_blocked = 0
         first_ok = None
         for i in range(self.sat_product.count()):
             item = model.item(i) if hasattr(model, "item") else None
@@ -7574,14 +7609,17 @@ class WeatherLauncherApp(QMainWindow):
             cls = self._mw_row_class(row)
             stale = cls == "stale"
             n_stale += stale
-            ok = not (stale and fresh_only)
+            quiet = stale and self._mw_sensor_class(row.get("sensor")) in quiet_classes
+            ok = not (stale and fresh_only and not quiet)
+            n_blocked += not ok
             if ok and first_ok is None:
                 first_ok = i
             n_plat = len(row.get("platforms") or [row])
             plat_tag = f"{row['platform']}+{n_plat - 1}" if n_plat > 1 else row["platform"]
             self.sat_product.setItemText(
                 i, f"{base}   [{self._mw_age_str(row['latest'])} · {plat_tag}"
-                   f"{' · STALE' if stale else ''}]")
+                   f"{' · STALE' if stale else ''}"
+                   f"{' · newest there is' if quiet else ''}]")
             if item is not None:
                 item.setEnabled(ok)
                 item.setForeground(QColor(
@@ -7598,14 +7636,16 @@ class WeatherLauncherApp(QMainWindow):
                        + ", ".join(f"{p['platform']} ({self._mw_age_str(p['latest'])})"
                                    for p in (row.get('platforms') or [])[1:5])
                        + "\n" if n_plat > 1 else "")
-                    + ("This pass is too old to describe the storm's current "
-                       "structure — uncheck 'Fresh only' to use it anyway."
-                       if stale else ""))
+                    + ("" if not stale else
+                       "Old enough that the structure may have moved on, but it's "
+                       "the newest this storm has — 'Fresh only' stands down when "
+                       "there's nothing current to prefer."
+                       if quiet else
+                       "This pass is too old to describe the storm's current "
+                       "structure — uncheck 'Fresh only' to use it anyway."))
 
         # Status readout + don't leave a dead product selected.
-        for w in (self.sat_mw_status, self.sat_mw_platform,
-                  self.sat_mw_fresh, self.sat_mw_refresh_btn):
-            w.setVisible(is_mw)
+        self.sat_mw_row.setVisible(is_mw)
         if not is_mw:
             return
         # A platform pin and a freshness gate are both meaningless with no storm.
@@ -7641,18 +7681,28 @@ class WeatherLauncherApp(QMainWindow):
                 self.sat_mw_status.setText("no imagery for this storm yet")
             else:
                 bits = [f"{n_live}/{len(products)} current"]
-                if n_stale:
-                    bits.append(f"{n_stale} stale")
+                if n_blocked:
+                    bits.append(f"{n_blocked} hidden")
+                # Stale but kept: this storm has nothing newer in that sensor
+                # class, so locking them away would have left you with nothing.
+                if n_stale > n_blocked:
+                    # Only claim the quiet stand-down kept them if the gate was
+                    # actually on -- with 'Fresh only' off they're simply not gated.
+                    bits.append(f"{n_stale - n_blocked} old"
+                                + (" · kept, nothing newer" if fresh_only else ""))
                 self.sat_mw_status.setText(" · ".join(bits))
             self.sat_mw_status.setToolTip(
                 "Grayed-out products have no pass for this storm in the NRL tcweb "
                 "archive; red 'STALE' ones have a pass, but one too old to reflect "
-                "the current structure (microwave >12 h, geostationary >3 h). Hit "
-                "'⧗ Next passes' for when the next overpass is due.")
-            self._bump_dead_mw_selection(gate, fresh_only, first_ok)
+                "the current structure (microwave >12 h, geostationary >3 h).\n\n"
+                "'Fresh only' hides those — unless the storm has gone quiet and "
+                "they're the newest it has, in which case they stay selectable and "
+                "read 'newest there is' rather than leaving you an empty menu.\n\n"
+                "Hit '⧗ Next passes' for when the next overpass is due.")
+            self._bump_dead_mw_selection(gate, fresh_only, first_ok, quiet_classes)
         self._sync_mw_platforms()
 
-    def _bump_dead_mw_selection(self, gate, fresh_only, first_ok):
+    def _bump_dead_mw_selection(self, gate, fresh_only, first_ok, quiet=()):
         """Move off a product this storm can't draw. Prefers the money products
         (eyewall / RI ring), then any current pass, and only then -- if the storm
         has nothing current at all -- the freshest stale pass, so the picker is
@@ -7663,7 +7713,10 @@ class WeatherLauncherApp(QMainWindow):
                 return False
             if not fresh_only:
                 return True
-            return self._mw_row_class(row) != "stale"
+            # Mirror the menu's own gate: a stale pass in a quiet sensor class was
+            # left selectable, so it counts as reachable here too.
+            return (self._mw_row_class(row) != "stale"
+                    or self._mw_sensor_class(row.get("sensor")) in quiet)
 
         cur = self.sat_product.currentText().split(" - ")[0].strip()
         if _live(cur):
@@ -7740,26 +7793,65 @@ class WeatherLauncherApp(QMainWindow):
         return next((p for p in row.get("platforms") or []
                      if p["platform"] == plat), row)
 
-    def _mw_age_class(self, sensor, mins):
-        """'fresh' / 'aging' / 'stale' for a pass `mins` old from `sensor`, which
-        picks the threshold pair (geostationary stares, polar orbiters revisit).
-        Unparseable ages count as fresh -- a bad timestamp shouldn't lock a
-        product out; an unknown sensor gets the forgiving polar budget."""
+    @classmethod
+    def _mw_sensor_class(cls, sensor):
+        """'geo' for a continuously staring imager, 'polar' for everything else --
+        including an unrecognised sensor, which gets the forgiving budget."""
+        return ("geo" if str(sensor or "").strip().lower() in cls._MW_GEO_SENSORS
+                else "polar")
+
+    @classmethod
+    def _mw_class_age(cls, klass, mins):
+        """'fresh' / 'aging' / 'stale' for a pass `mins` old in sensor class
+        `klass`. Unparseable ages count as fresh -- a bad timestamp shouldn't lock
+        a product out."""
         if mins is None:
             return "fresh"
-        aging, stale = (self._MW_AGE_LIMITS_GEO
-                        if str(sensor or "").strip().lower() in self._MW_GEO_SENSORS
-                        else self._MW_AGE_LIMITS_POLAR)
+        aging, stale = (cls._MW_AGE_LIMITS_GEO if klass == "geo"
+                        else cls._MW_AGE_LIMITS_POLAR)
         hours = mins / 60.0
         if hours > stale:
             return "stale"
         return "aging" if hours > aging else "fresh"
+
+    def _mw_age_class(self, sensor, mins):
+        """'fresh' / 'aging' / 'stale' for a pass `mins` old from `sensor`, whose
+        class picks the threshold pair (geostationary stares, polar orbiters
+        revisit)."""
+        return self._mw_class_age(self._mw_sensor_class(sensor), mins)
 
     def _mw_row_class(self, row):
         """Age class of an availability row (or of its freshest platform)."""
         if not row:
             return "fresh"
         return self._mw_age_class(row.get("sensor"), self._mw_age_min(row.get("latest")))
+
+    def _mw_quiet_classes(self):
+        """The sensor classes in which this storm has nothing current at all.
+
+        'Fresh only' exists to stop an old pass being mistaken for a live one,
+        and that is only a hazard when a live one is actually within reach. If
+        every polar pass a cyclone has is 17 h old, then 17 h IS the state of
+        knowledge: hiding all of it empties the menu and tells the user nothing
+        a label couldn't. So a class whose own freshest pass is already stale is
+        declared QUIET, and the gate stands down for it -- the products stay
+        selectable, still tagged with their real age and tinted red.
+
+        Judged per class because the two revisit budgets are an order apart: a
+        geostationary passthrough refreshing every 10 min must not make a polar
+        orbiter's 20-hour gap look reachable, nor the reverse.
+        """
+        best = {}
+        for row in (self._mw_avail or {}).values():
+            for p in (row.get("platforms") or [row]):
+                mins = self._mw_age_min(p.get("latest"))
+                if mins is None:
+                    continue
+                k = self._mw_sensor_class(p.get("sensor"))
+                if k not in best or mins < best[k]:
+                    best[k] = mins
+        return {k for k, mins in best.items()
+                if self._mw_class_age(k, mins) == "stale"}
 
     @staticmethod
     def _mw_age_min(latest):
@@ -7816,6 +7908,12 @@ class WeatherLauncherApp(QMainWindow):
         # frame than the menu's headline age suggests.
         row = self._selected_mw_row(code) or row
         if self._mw_row_class(row) != "stale":
+            return True
+        # Only worth asking when a fresher pass was actually within reach. If the
+        # whole sensor class has gone quiet this IS the newest imagery of the storm
+        # in existence, the menu already tags it 'STALE · newest there is' in red,
+        # and a dialog on every Generate would just be a keystroke tax.
+        if self._mw_sensor_class(row.get("sensor")) in self._mw_quiet_classes():
             return True
         return QMessageBox.question(
             self, "Use a stale pass?",
@@ -9199,18 +9297,27 @@ class WeatherLauncherApp(QMainWindow):
                 if not isinstance(w, QLineEdit)
                 or w.echoMode() == QLineEdit.EchoMode.Normal]
 
+    @staticmethod
+    def _ui_state_kind(w):
+        """Which of the three saved kinds a widget is. Shared by capture and
+        restore so the two can't disagree about what a position holds."""
+        if isinstance(w, QComboBox):
+            return "combo"
+        return "check" if isinstance(w, QCheckBox) else "line"
+
     def _capture_ui_state(self):
         state = {}
         for tab in self._UI_STATE_TABS:
             widgets = self._ui_state_widgets(tab)
             entries = []
             for w in widgets:
-                if isinstance(w, QComboBox):
-                    entries.append(["combo", w.currentText()])
-                elif isinstance(w, QCheckBox):
-                    entries.append(["check", bool(w.isChecked())])
+                kind = self._ui_state_kind(w)
+                if kind == "combo":
+                    entries.append([kind, w.currentText()])
+                elif kind == "check":
+                    entries.append([kind, bool(w.isChecked())])
                 else:
-                    entries.append(["line", w.text()])
+                    entries.append([kind, w.text()])
             state[tab] = entries
         return state
 
@@ -9221,6 +9328,18 @@ class WeatherLauncherApp(QMainWindow):
             widgets = self._ui_state_widgets(tab)
             if not isinstance(entries, list) or len(entries) != len(widgets):
                 continue                      # layout changed since last save
+            # Entries are positional, and the count alone is a weak guard: moving
+            # one checkbox past two others leaves the length identical while every
+            # value lands on the wrong widget (a real hazard -- shifting the
+            # microwave controls onto their own row did exactly that, handing GLM
+            # the freshness gate's state). So the kind sequence has to match too,
+            # and a mismatch drops the whole tab to defaults for one launch rather
+            # than restoring it wrong.
+            def _saved_kind(ent):
+                return ent[0] if isinstance(ent, (list, tuple)) and ent else None
+            if any(_saved_kind(ent) != self._ui_state_kind(w)
+                   for w, ent in zip(widgets, entries)):
+                continue
             for w, ent in zip(widgets, entries):
                 try:
                     kind, val = ent[0], ent[1]
