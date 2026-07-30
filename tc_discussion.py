@@ -88,16 +88,29 @@ TRACK_MODELS = {
     'COTC': 'COAMPS-TC', 'CTCI': 'COAMPS-TC',
     'TVCN': 'TVCN consensus', 'HCCA': 'HCCA consensus',
     'AEMN': 'GEFS mean', 'AEMI': 'GEFS mean',
+    # JTWC-basin spellings. The public WP/IO/SH decks omit the NHC majors
+    # (no AVNO/ECMWF/HAFS — see tropical_wpac's source audit): UKMet is
+    # 'UKM', NAVGEM is 'NGX', and the GFS is only present as its ensemble
+    # control AC00. Individual ensemble members (APnn/CPnn/NPnn) stay out —
+    # 70 members would drown the deterministic spread; the CC00/NC00
+    # controls stay out because their deterministic parents ARE listed.
+    'UKM': 'UKMet', 'UKMI': 'UKMet',
+    'NGX': 'Navy NAVGEM', 'NGXI': 'Navy NAVGEM',
+    'AC00': 'GFS (ens control)',
+    'CEMN': 'Canadian ens mean', 'NEMN': 'NAVGEM ens mean',
 }
 # Consensus aids are summaries of the others — useful to quote, but including
 # them in the spread would double-count the members they average.
-CONSENSUS_TECHS = {'TVCN', 'HCCA', 'AEMN', 'AEMI', 'TVCA', 'IVCN', 'RVCN', 'GFEX'}
+CONSENSUS_TECHS = {'TVCN', 'HCCA', 'AEMN', 'AEMI', 'TVCA', 'IVCN', 'RVCN',
+                   'GFEX', 'CEMN', 'NEMN', 'CONW'}
 
 INTENSITY_MODELS = {
     'DSHP': 'SHIPS (decay)', 'SHIP': 'SHIPS', 'LGEM': 'LGEM',
     'HWFI': 'HWRF', 'HMNI': 'HMON', 'HFAI': 'HAFS-A', 'HFBI': 'HAFS-B',
     'CTCI': 'COAMPS-TC', 'IVCN': 'IVCN consensus', 'HCCA': 'HCCA consensus',
     'GDMI': 'DeepMind GraphCast',
+    # JTWC basins: CHIPS is the statistical intensity aid in WP decks.
+    'CHIP': 'CHIPS',
 }
 
 SECTIONS = [
@@ -143,9 +156,48 @@ def list_active_storms(timeout=20):
     return out
 
 
+def list_active_storms_worldwide(timeout=20):
+    """NHC's storms plus the JTWC-basin systems (WP / IO / SH) from the NRL
+    tcweb feed, in the same dict shape.
+
+    JTWC entries carry agency='JTWC' and no advisory metadata — their current
+    state is backfilled from the b-deck in gather(). Invests (numbers >= 90)
+    are excluded: JTWC only issues warnings (and we only have an official
+    forecast to reason about) for numbered cyclones. NHC duplicates win."""
+    storms = list_active_storms(timeout=timeout)
+    for s in storms:
+        s['agency'] = 'NHC'
+    seen = {s['id'] for s in storms}
+    try:
+        import sat_tcweb
+        for s in sat_tcweb.active_storms():
+            m = re.match(r'^([a-z]{2})(\d{2})(\d{4})',
+                         str(s.get('id') or '').lower())
+            if not m:
+                continue
+            sid = ''.join(m.groups()).upper()
+            if sid in seen or int(m.group(2)) >= 90:
+                continue
+            seen.add(sid)
+            storms.append({
+                'id': sid, 'name': (s.get('name') or '').upper(),
+                'classification': s.get('type') or '',
+                'lat': s.get('lat'), 'lon': s.get('lon'),
+                'vmax_kt': _num(s.get('vmax')), 'mslp_mb': None,
+                'movement_dir': None, 'movement_kt': None,
+                'last_update': '', 'advisory': '', 'advisory_url': '',
+                'agency': 'JTWC',
+            })
+    except Exception as e:                            # noqa: BLE001
+        log.warning("worldwide storm list: tcweb feed failed (%s: %s)",
+                    type(e).__name__, e)
+    return storms
+
+
 def resolve_storm(token, storms=None):
-    """Accept a storm id (EP072026 / ep07) or a name ('genevieve')."""
-    storms = storms if storms is not None else list_active_storms()
+    """Accept a storm id (EP072026 / ep07 / WP12) or a name ('genevieve'),
+    resolved against every agency's active storms (NHC + JTWC basins)."""
+    storms = storms if storms is not None else list_active_storms_worldwide()
     t = (token or "").strip().upper()
     if not t:
         return None
@@ -193,29 +245,49 @@ def _split_id(storm_id):
     return m.group(1).lower(), m.group(2), m.group(3)
 
 
+_RAL = "http://hurricanes.ral.ucar.edu/repository/data"
+
+
 def fetch_bdeck(storm_id):
+    """Any basin: NHC's interagency ATCF ftp carries JTWC's btk files too;
+    RAL's open repo is the fallback. SHEM season years can live under the
+    previous CALENDAR year's directory (see tropical_wpac)."""
     p = _split_id(storm_id)
     if not p:
         return None
     b, n, y = p
-    return _get_deck([
+    urls = [
         f"https://ftp.nhc.noaa.gov/atcf/btk/b{b}{n}{y}.dat",
-        f"http://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{y}/b{b}{n}{y}.dat",
-        f"https://ftp.nhc.noaa.gov/atcf/archive/{y}/b{b}{n}{y}.dat.gz",
-    ])
+        f"{_RAL}/bdecks_open/{y}/b{b}{n}{y}.dat",
+        f"{_RAL}/bdecks_open/b{b}{n}{y}.dat",
+    ]
+    if b == 'sh':
+        urls.append(f"{_RAL}/bdecks_open/{int(y) - 1}/b{b}{n}{y}.dat")
+    urls.append(f"https://ftp.nhc.noaa.gov/atcf/archive/{y}/b{b}{n}{y}.dat.gz")
+    return _get_deck(urls)
 
 
 def fetch_adeck(storm_id):
+    """Any basin. Chain follows tropical_wpac's 2026-07-13 source audit:
+    RAL adecks_active/ is dead (dir 404s) so it's gone; adecks_open (both
+    layouts) covers the JTWC basins; the metoc path is authoritative-JTWC
+    but usually S3-denied — kept because it fails fast and may return."""
     p = _split_id(storm_id)
     if not p:
         return None
     b, n, y = p
-    return _get_deck([
+    urls = [
         f"https://ftp.nhc.noaa.gov/atcf/aid_public/a{b}{n}{y}.dat.gz",
-        f"http://hurricanes.ral.ucar.edu/repository/data/adecks_active/a{b}{n}{y}.dat",
-        f"http://hurricanes.ral.ucar.edu/repository/data/adecks_open/{y}/a{b}{n}{y}.dat",
+        f"{_RAL}/adecks_open/a{b}{n}{y}.dat",
+        f"{_RAL}/adecks_open/{y}/a{b}{n}{y}.dat",
+    ]
+    if b == 'sh':
+        urls.append(f"{_RAL}/adecks_open/{int(y) - 1}/a{b}{n}{y}.dat")
+    urls += [
+        f"https://www.metoc.navy.mil/jtwc/products/atcf/{b}/a{b}{n}{y}.dat",
         f"https://ftp.nhc.noaa.gov/atcf/archive/{y}/a{b}{n}{y}.dat.gz",
-    ], timeout=40)
+    ]
+    return _get_deck(urls, timeout=40)
 
 
 def _coord(tok):
@@ -283,19 +355,24 @@ def _compass(deg):
     return pts[int((deg % 360) / 22.5 + 0.5) % 16]
 
 
-def category(vmax):
-    """Saffir-Simpson label for a wind speed in knots."""
+def category(vmax, basin='AL'):
+    """Saffir-Simpson-equivalent label in the basin's own vocabulary:
+    hurricane (AL/EP/CP), typhoon + super typhoon >= 130 kt (WP, JTWC's
+    threshold), tropical cyclone (IO/SH)."""
     if vmax is None:
         return "unknown"
     if vmax < 34:
         return "tropical depression"
     if vmax < 64:
         return "tropical storm"
-    for lim, name in ((83, "category 1 hurricane"), (96, "category 2 hurricane"),
-                      (113, "category 3 hurricane"), (137, "category 4 hurricane")):
-        if vmax < lim:
-            return name
-    return "category 5 hurricane"
+    n = next(c for lim, c in ((83, 1), (96, 2), (113, 3), (137, 4), (9999, 5))
+             if vmax < lim)
+    if basin == 'WP':
+        return (f"super typhoon (category {n} equivalent)" if vmax >= 130
+                else f"category {n} typhoon")
+    if basin in ('IO', 'SH'):
+        return f"tropical cyclone (category {n} equivalent)"
+    return f"category {n} hurricane"
 
 
 def observed_history(bdeck_rows, hours=48):
@@ -422,8 +499,12 @@ def guidance_spread(adeck_rows, cycle, ofcl):
     return out
 
 
-def intensity_guidance(adeck_rows, cycle):
-    """Intensity aids by tau: the range the guidance supports."""
+def intensity_guidance(adeck_rows, cycle, min_models=2):
+    """Intensity aids by tau: the range the guidance supports.
+
+    min_models=1 is the JTWC-basin fallback — the public WP decks often
+    carry a single mapped intensity aid (CHIPS), and quoting one aid beats
+    reporting none; the n_models field keeps the count honest."""
     out = []
     for tau in TAUS:
         vals = {}
@@ -433,7 +514,7 @@ def intensity_guidance(adeck_rows, cycle):
             name = INTENSITY_MODELS.get(r['tech'])
             if name:
                 vals.setdefault(name, r['vmax'])
-        if len(vals) < 2:
+        if len(vals) < min_models:
             continue
         lo, hi = min(vals.values()), max(vals.values())
         out.append({'tau_h': tau, 'n_models': len(vals),
@@ -572,6 +653,137 @@ def fetch_advisory_text(url, timeout=20):
     return re.sub(r'\n{3,}', '\n\n', body).strip()
 
 
+def fetch_jtwc_warning(storm_id, timeout=20):
+    """The current JTWC warning text (wpNN{yy}web.txt) — warning position,
+    motion, intensity, wave height and the forecast table. Same URL family
+    tropical_wpac reads its warning headers from. "" on any failure."""
+    p = _split_id(storm_id)
+    if not p:
+        return ""
+    b, n, y = p
+    yy = y[2:]
+    for u in (f"https://www.metoc.navy.mil/jtwc/products/{b}{n}{yy}web.txt",
+              f"https://www.metoc.navy.mil/jtwc/products/warnings/{b}{n}{yy}web.txt"):
+        try:
+            r = requests.get(u, headers=_HDRS, verify=False, timeout=timeout)
+            if r.status_code == 200 and 'WARNING' in r.text.upper():
+                return re.sub(r'\n{3,}', '\n\n', r.text).strip()
+        except Exception:
+            continue
+    return ""
+
+
+def parse_jtwc_forecast(warning_text, basin='WP'):
+    """JTWC warning text -> (base_dtg 'DDHHMM' or None, OFCL-shaped list).
+
+    The a-decks for the JTWC basins carry no OFCL tech at all — the official
+    forecast exists only in the warning prose. Tau 0 comes from the WARNING
+    POSITION block, later taus from the FORECASTS blocks. Taus are hours from
+    the warning's own base time, NOT necessarily the model guidance cycle —
+    see _interp_official."""
+    t = warning_text or ""
+
+    def _ll(lat_s, lat_h, lon_s, lon_h):
+        return (float(lat_s) * (-1 if lat_h.upper() == 'S' else 1),
+                float(lon_s) * (-1 if lon_h.upper() == 'W' else 1))
+
+    out, base = [], None
+    m = re.search(r"WARNING POSITION:\s*\r?\n\s*(\d{6})Z\s*---\s*NEAR\s*"
+                  r"(\d+\.?\d*)([NS])\s+(\d+\.?\d*)([EW])", t)
+    if m:
+        base = m.group(1)
+        lat, lon = _ll(*m.group(2, 3, 4, 5))
+        mw = re.search(r"PRESENT WIND DISTRIBUTION:\s*\r?\n\s*MAX SUSTAINED"
+                       r"\s+WINDS\s*-\s*(\d+)\s*KT", t)
+        vmax = _num(mw.group(1)) if mw else None
+        out.append({'tau_h': 0, 'lat': lat, 'lon': lon, 'vmax_kt': vmax,
+                    'category': category(vmax, basin)})
+    for m in re.finditer(
+            r"(\d+)\s*HRS?, VALID AT:\s*\r?\n\s*(\d{6})Z\s*---\s*"
+            r"(\d+\.?\d*)([NS])\s+(\d+\.?\d*)([EW])\s*\r?\n\s*"
+            r"MAX SUSTAINED WINDS\s*-\s*(\d+)\s*KT", t):
+        tau = _num(m.group(1))
+        if tau is None or tau > max(TAUS):
+            continue
+        lat, lon = _ll(*m.group(3, 4, 5, 6))
+        vmax = _num(m.group(7))
+        out.append({'tau_h': tau, 'lat': lat, 'lon': lon, 'vmax_kt': vmax,
+                    'category': category(vmax, basin)})
+    return base, out
+
+
+def _interp_official(ofcl, base_dtg, cycle, basin='AL'):
+    """Re-base a warning-time official track onto the guidance cycle's taus.
+
+    A JTWC warning's base time is often 6 h newer than the fullest a-deck
+    cycle, so a model's tau-T valid time lands BETWEEN two warning taus.
+    Linear interpolation puts the official reference at each model valid
+    time; without it every left/right-of-official call would carry a fixed
+    ~6 h timing skew. Returns [] when the warning window doesn't overlap."""
+    if not ofcl or not base_dtg:
+        return []
+    try:
+        d, hh = int(base_dtg[:2]), int(base_dtg[2:4])
+    except ValueError:
+        return []
+    base = None                       # nearest month that owns day `d`
+    for moff in (-1, 0, 1):
+        y, mo = cycle.year, cycle.month + moff
+        y += (mo - 1) // 12
+        mo = (mo - 1) % 12 + 1
+        try:
+            c = cycle.replace(year=y, month=mo, day=d, hour=hh, minute=0)
+        except ValueError:
+            continue
+        if base is None or abs((c - cycle).total_seconds()) \
+                < abs((base - cycle).total_seconds()):
+            base = c
+    if base is None or abs((base - cycle).total_seconds()) > 24 * 3600:
+        return []
+    pts = sorted(((base + timedelta(hours=f['tau_h']), f) for f in ofcl),
+                 key=lambda vf: vf[0])
+    out = []
+    for tau in (0,) + TAUS:
+        target = cycle + timedelta(hours=tau)
+        for (v0, f0), (v1, f1) in zip(pts, pts[1:]):
+            if not (v0 <= target <= v1):
+                continue
+            w = ((target - v0).total_seconds()
+                 / max((v1 - v0).total_seconds(), 1.0))
+            vmax = (None if f0['vmax_kt'] is None or f1['vmax_kt'] is None
+                    else round(f0['vmax_kt'] + w * (f1['vmax_kt']
+                                                    - f0['vmax_kt'])))
+            out.append({'tau_h': tau,
+                        'lat': round(f0['lat'] + w * (f1['lat'] - f0['lat']), 2),
+                        'lon': round(f0['lon'] + w * (f1['lon'] - f0['lon']), 2),
+                        'vmax_kt': vmax, 'category': category(vmax, basin)})
+            break
+    return out
+
+
+def _bdeck_current(b_rows):
+    """Current state from the newest BEST fixes — the JTWC path's stand-in
+    for NHC's advisory feed. Position/intensity from the newest fix, motion
+    from the two newest distinct fix times (b-decks repeat a cycle once per
+    wind-radii line, so dedupe by cycle first)."""
+    best = sorted((r for r in b_rows if r['tech'] == 'BEST'),
+                  key=lambda r: r['cycle'])
+    if not best:
+        return {}
+    new = best[-1]
+    out = {'lat': new['lat'], 'lon': new['lon'],
+           'vmax_kt': new['vmax'], 'mslp_mb': new['mslp']}
+    prev = next((r for r in reversed(best) if r['cycle'] < new['cycle']), None)
+    if prev:
+        hrs = (new['cycle'] - prev['cycle']).total_seconds() / 3600.0
+        if 0 < hrs <= 12:
+            nm = _haversine_nm(prev['lat'], prev['lon'], new['lat'], new['lon'])
+            out['movement_dir'] = _bearing(prev['lat'], prev['lon'],
+                                           new['lat'], new['lon'])
+            out['movement_kt'] = round(nm / hrs, 1)
+    return out
+
+
 def _watches_warnings(advisory_text):
     """The WATCHES/WARNINGS block of the public advisory, if any."""
     m = re.search(r'WATCHES AND WARNINGS\s*-+(.*?)(?:\n\s*\n\s*[A-Z ]{6,}\n|\Z)',
@@ -595,37 +807,100 @@ def gather(storm):
 
     # Newest cycle that actually carries an official track — the last cycle in
     # the deck is sometimes a partial post where only a few aids have landed.
+    # JTWC decks carry NO official tech at all, so there the pick falls to the
+    # newest cycle with a usable model suite (a fresh WP cycle is often
+    # CARQ-only until the aids land).
     cycles = sorted({r['cycle'] for r in a_rows}, reverse=True)
     cycle = next((c for c in cycles
                   if any(r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == c
-                         for r in a_rows)), cycles[0])
+                         for r in a_rows)), None)
+    if cycle is None:
+        def _aid_count(c):
+            return len({TRACK_MODELS[r['tech']] for r in a_rows
+                        if r['cycle'] == c and r['tech'] in TRACK_MODELS
+                        and r['tech'] not in CONSENSUS_TECHS})
+        cycle = next((c for c in cycles if _aid_count(c) >= 2), cycles[0])
 
     ofcl = official_forecast(a_rows, cycle)
-    adv = fetch_advisory_text(storm.get('advisory_url', ''))
+    basin2 = sid[:2]
+    agency = 'JTWC' if basin2 in ('WP', 'IO', 'SH') else 'NHC'
+    adv = ("" if agency == 'JTWC'
+           else fetch_advisory_text(storm.get('advisory_url', '')))
+    jtwc_txt = fetch_jtwc_warning(sid) if agency == 'JTWC' else ""
+
+    # No OFCL in a JTWC deck — the official forecast lives in the warning
+    # prose. Parse it and re-base it onto the guidance cycle's valid times so
+    # the left/right-of-official spread stays meaningful.
+    ofcl_note = ""
+    if not ofcl and jtwc_txt:
+        base_dtg, jt_ofcl = parse_jtwc_forecast(jtwc_txt, basin2)
+        ofcl = _interp_official(jt_ofcl, base_dtg, cycle, basin2)
+        if ofcl:
+            ofcl_note = (f"official forecast parsed from the JTWC warning "
+                         f"(base {base_dtg}Z) and interpolated to the "
+                         f"guidance cycle's valid times")
     obs = observed_history(b_rows) if b_rows else None
+
+    # Current state: NHC's advisory feed when it has one; any field it
+    # lacks (all of them, for a JTWC storm off the tcweb list) backfills
+    # from the newest b-deck BEST fixes.
+    # Intensity aids: the guidance cycle first; JTWC decks post their sole
+    # mapped aid (CHIPS) on JTWC's own cycles, so walk to the newest cycle
+    # that has ANY intensity aid and accept a single-model read there.
+    intens = intensity_guidance(a_rows, cycle)
+    intens_note = ""
+    if not intens:
+        c2 = next((c for c in cycles
+                   if any(r['cycle'] == c and r['tech'] in INTENSITY_MODELS
+                          for r in a_rows)), None)
+        if c2 is not None:
+            intens = intensity_guidance(a_rows, c2, min_models=1)
+            if intens and c2 != cycle:
+                intens_note = (f"intensity aids are from the "
+                               f"{c2:%d/%HZ} cycle — the track guidance "
+                               f"cycle carried none")
+
+    cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
+           'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
+           'movement_dir': storm.get('movement_dir'),
+           'movement_kt': storm.get('movement_kt')}
+    fallback = _bdeck_current(b_rows) if b_rows else {}
+    for k, v in fallback.items():
+        if cur.get(k) is None:
+            cur[k] = v
+
     return {
         'storm': {'id': sid, 'name': storm.get('name', ''),
                   'classification': storm.get('classification', ''),
                   'advisory_number': storm.get('advisory', ''),
+                  'agency': agency,
                   'basin': {'AL': 'Atlantic', 'EP': 'eastern Pacific',
-                            'CP': 'central Pacific'}.get(sid[:2], sid[:2])},
+                            'CP': 'central Pacific', 'WP': 'western Pacific',
+                            'IO': 'north Indian Ocean',
+                            'SH': 'Southern Hemisphere'}.get(basin2, basin2)},
         'guidance_cycle': cycle.strftime("%Y-%m-%d %HZ"),
         'observed': obs,
         'current_from_advisory': {
-            'lat': storm.get('lat'), 'lon': storm.get('lon'),
-            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
-            'category': category(storm.get('vmax_kt')),
-            'moving_toward': _compass(storm.get('movement_dir')),
-            'motion_kt': storm.get('movement_kt'),
+            'lat': cur['lat'], 'lon': cur['lon'],
+            'vmax_kt': cur['vmax_kt'], 'mslp_mb': cur['mslp_mb'],
+            'category': category(cur['vmax_kt'], basin2),
+            'moving_toward': _compass(cur['movement_dir']),
+            'motion_kt': cur['movement_kt'],
         },
         'official_forecast': ofcl,
         'track_guidance': guidance_spread(a_rows, cycle, ofcl),
-        'intensity_guidance': intensity_guidance(a_rows, cycle),
+        'intensity_guidance': intens,
         # The environmental diagnostics are what let the discussion explain WHY
         # rather than just tabulate the spread. Non-fatal when absent (SHIPS
-        # needs IR/OHC availability and lags the deck slightly).
+        # needs IR/OHC availability and lags the deck slightly; coverage of
+        # the JTWC basins on the NHC stext feed is spottier still).
         'environment_ships': _trim_ships(fetch_ships(sid, cycle), TAUS),
         'watches_warnings': _watches_warnings(adv),
+        # For JTWC storms this excerpt IS the official current product —
+        # warning position, motion, intensity, seas and the forecast table.
+        'jtwc_warning': jtwc_txt[:1800],
+        **({'official_forecast_note': ofcl_note} if ofcl_note else {}),
+        **({'intensity_guidance_note': intens_note} if intens_note else {}),
     }
 
 
@@ -640,9 +915,14 @@ _SCHEMA = {
 }
 
 _SYS = (
-    "You are a hurricane specialist writing the forecast reasoning for one "
-    "tropical cyclone, in the voice of an NHC Forecast Discussion: technical, "
-    "direct, no hedging filler.\n\n"
+    "You are a tropical cyclone forecaster writing the forecast reasoning for "
+    "one cyclone, in the voice of the issuing agency's own product — NHC "
+    "Forecast Discussion style when the storm's `agency` is NHC, JTWC "
+    "Prognostic Reasoning style when it is JTWC (western Pacific, north "
+    "Indian Ocean, Southern Hemisphere): technical, direct, no hedging "
+    "filler. When `jtwc_warning` is present it is an excerpt of the current "
+    "JTWC warning — treat it as the official source for the storm's present "
+    "position, intensity, motion, seas and any stated hazards.\n\n"
     "Use ONLY the supplied data. Every number you state must come from it — "
     "never invent a position, intensity, spread figure, threshold or model name, "
     "and never add outside knowledge about this storm. Where a section's data is "
@@ -689,14 +969,16 @@ _SYS = (
 )
 
 
-def llm_discussion(data, model_id=None):
+def llm_discussion(data, model_id=None, backend=None):
     """The written discussion, or None when unavailable / the call fails.
 
-    Runs on whichever engine fb_llm resolves — the bundled local model on a
-    keyless install, Claude when a key is configured. Sections are checked for
-    emptiness either way, because that failure mode is shared: the budget caps
-    thinking AND response together, so an under-budgeted request does not error,
-    it quietly ships empty strings for the later sections to fit.
+    Runs on whichever engine fb_llm resolves — note that AUTO prefers the
+    local model whenever it is installed (free/offline first), so pass
+    backend='claude' to pin Claude even on a local-capable install. Sections
+    are checked for emptiness either way, because that failure mode is
+    shared: the budget caps thinking AND response together, so an
+    under-budgeted request does not error, it quietly ships empty strings
+    for the later sections to fit.
     """
     # max_tokens is sized for Claude here; fb_llm clamps it down to whatever is
     # left of the local context window when the local backend serves it.
@@ -704,7 +986,8 @@ def llm_discussion(data, model_id=None):
         system=_SYS,
         user=("Write the forecast discussion from this guidance:\n\n"
               + json.dumps(data, indent=1, default=str)),
-        schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id)
+        schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id,
+        backend=backend)
     if res is None:
         return None
     out = res["data"]
@@ -770,7 +1053,8 @@ def render_card(data, disc, output):
                           badge_align='center', main_fontsize=title_fs)
 
     cur = data['current_from_advisory']
-    src = (f"{s['id']}  ·  {s['basin']}  ·  advisory {s.get('advisory_number') or '—'}"
+    src = (f"{s['id']}  ·  {s['basin']}  ·  {s.get('agency', 'NHC')}"
+           f"  ·  advisory {s.get('advisory_number') or '—'}"
            f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb"
            f"  ·  guidance {data['guidance_cycle']}"
            f"  ·  {disc.get('engine', 'template')}"
@@ -805,6 +1089,9 @@ def main(argv=None):
     ap.add_argument("--list", action="store_true",
                     help="list active storms and exit")
     ap.add_argument("--model", default=None, help="override the Claude model id")
+    ap.add_argument("--engine", default=None, choices=("local", "claude"),
+                    help="pin the drafting engine (auto prefers the local "
+                         "model whenever it is installed)")
     ap.add_argument("--json", action="store_true",
                     help="dump the gathered guidance as JSON and exit "
                          "(no API call — use to check the inputs)")
@@ -829,17 +1116,19 @@ def main(argv=None):
         print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
         return 0
 
-    storms = list_active_storms()
+    storms = list_active_storms_worldwide()
     if args.list or not args.storm:
         if not storms:
-            print("No active storms in the NHC basins (Atlantic / eastern "
-                  "Pacific / central Pacific).")
+            print("No active storms anywhere — NHC basins (Atlantic / "
+                  "eastern Pacific / central Pacific) or JTWC basins "
+                  "(W. Pacific / Indian Ocean / S. Hemisphere).")
             return 0
         print(f"{len(storms)} active storm(s):")
         for s in storms:
             print(f"  {s['id']}  {s['name']:<14} {s['classification']:>3}  "
-                  f"{s['vmax_kt']} kt / {s['mslp_mb']} mb  "
-                  f"adv #{s['advisory']}")
+                  f"{s['vmax_kt'] or '—'} kt / {s['mslp_mb'] or '—'} mb  "
+                  f"{s.get('agency', 'NHC')}"
+                  + (f"  adv #{s['advisory']}" if s.get('advisory') else ""))
         return 0
 
     storm = resolve_storm(args.storm, storms)
@@ -861,7 +1150,7 @@ def main(argv=None):
         return 3
 
     print("PROGRESS: 45 Writing the discussion", flush=True)
-    disc = llm_discussion(data, args.model)
+    disc = llm_discussion(data, args.model, backend=args.engine)
     if not disc:
         print("The discussion request failed — see the log above.",
               file=sys.stderr)
