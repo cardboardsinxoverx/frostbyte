@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bathymetry</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand">Bathymetry</div>
+
+  <form id="findForm" class="find" autocomplete="off">
+    <input id="q" type="text" placeholder="Coordinates, place name, bbox:… , utm:… , plus code, or @file.gpx"
+           aria-label="Location">
+    <button type="submit" id="goBtn">Look up</button>
+  </form>
+
+  <div class="modes" role="group" aria-label="Drawing mode">
+    <button type="button" class="mode is-on" data-mode="point">Point</button>
+    <button type="button" class="mode" data-mode="line">Profile</button>
+    <button type="button" class="mode" data-mode="area">Area</button>
+  </div>
+</header>
+
+<div id="hint" class="hint">Click the map for a spot depth, or type a location above.</div>
+
+<main>
+  <section class="mapwrap">
+    <div id="map"></div>
+    <div id="legend" class="legend" hidden>
+      <div class="legend-title"></div>
+      <div class="legend-ramp"></div>
+      <div class="legend-ends"><span></span><span></span></div>
+    </div>
+    <div id="lineTools" class="linetools" hidden>
+      <span id="lineCount">0 points</span>
+      <button type="button" id="finishLine">Finish profile</button>
+      <button type="button" id="clearLine">Clear</button>
+    </div>
+  </section>
+
+  <aside id="panel" class="panel">
+    <div id="status" class="status" hidden></div>
+    <div id="results"></div>
+
+    <details class="help">
+      <summary>Ways to enter a location</summary>
+      <dl id="helpList"></dl>
+    </details>
+
+    <p id="disclaimer" class="disclaimer"></p>
+  </aside>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

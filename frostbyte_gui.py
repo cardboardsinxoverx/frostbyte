@@ -2206,6 +2206,50 @@ class HtmlWindow(QDialog):
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
 
 
+class ServedPageWindow(QDialog):
+    """In-app browser pane for a page served by a LOCAL SERVER we own, rather
+    than a file on disk (HtmlWindow's job) — currently the interactive
+    bathymetry map, which needs a live backend to answer depth queries.
+
+    The window owns the server process for its lifetime and kills the whole
+    process group when it closes. Anything less leaks a listening socket every
+    time the user opens and closes the map, and the orphan outlives the GUI."""
+
+    def __init__(self, title, url, proc, parent=None, size=(1360, 900)):
+        super().__init__(parent)
+        self._proc = proc
+        self.setWindowTitle(title)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self._view = QWebEngineView()
+        lay.addWidget(self._view, 1)
+        self._view.setUrl(QUrl(url))
+
+    def stop_server(self):
+        p, self._proc = self._proc, None
+        if p is None or p.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(p.pid, signal.SIGTERM)   # pgid == pid: start_new_session
+            else:
+                p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    os.killpg(p.pid, signal.SIGKILL)
+                else:
+                    p.kill()
+        except (OSError, ProcessLookupError):
+            pass
+
+    def closeEvent(self, ev):
+        self.stop_server()
+        super().closeEvent(ev)
+
+
 class RegionPickerBridge(QObject):
     """QWebChannel endpoint the embedded picker pages call into. Registered
     as `frostbyte` on each panel's channel; the pages invoke regionPicked(key)
@@ -5044,6 +5088,19 @@ class WeatherLauncherApp(QMainWindow):
     def closeEvent(self, ev):
         self._save_ui_state()
         self._kill_all_jobs()
+        # The bathymetry map server is not a job, so _kill_all_jobs never sees
+        # it. Its window would normally stop it, but a child dialog is not
+        # guaranteed a closeEvent when the main window goes down — and a
+        # listening socket that outlives the app is the worst kind of orphan.
+        win = getattr(self, "_bathy_map_win", None)
+        if win is not None:
+            win.stop_server()
+        proc = getattr(self, "_bathy_map_proc", None)   # browser-fallback path
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
+            except OSError:
+                pass
         super().closeEvent(ev)
 
     def _close_job_card(self, card):
@@ -10786,6 +10843,15 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.bathy_span)
         bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
         r.addStretch(1)
+        # The other half of the product: a live map you click, rather than a
+        # rendered image. Own window, own local server (see on_open_bathy_map).
+        map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
+        map_b.setToolTip(
+            "Open the interactive bathymetry map — click any point for a spot "
+            "depth, click a route for a profile, shift-drag a box for area\n"
+            "statistics, and hover anywhere for a live readout. Use this to "
+            "explore; use Generate for a briefing image of what you found.")
+        r.addWidget(map_b)
         r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
         self._specialty_named_rows["bathy"] = r.parentWidget()
 
@@ -12138,6 +12204,72 @@ class WeatherLauncherApp(QMainWindow):
             return False
         pairs = [c for c in t.replace(';', ' ').split() if c.count(',') == 1]
         return len(pairs) >= 2
+
+    def on_open_bathy_map(self):
+        """Open the interactive bathymetry map — the click-and-explore half of
+        the product, in its own in-app window.
+
+        It needs a live backend (every click is a depth query), so this starts
+        the bundled loopback server on a port the OS hands us and points the
+        window at it. A fixed port would collide with a second FrostByte, or
+        with whatever else on the machine claimed 8765 first."""
+        import socket
+
+        app_py = os.path.join(fb_paths.BASE_DIR, "bathy_web", "app.py")
+        if not os.path.exists(app_py):
+            self._error(f"Interactive map not found:\n{app_py}")
+            return
+
+        win = getattr(self, "_bathy_map_win", None)
+        if win is not None and win.isVisible():
+            win.raise_(); win.activateWindow()
+            return
+
+        with socket.socket() as s:                # port 0 = let the OS choose
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/"
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, app_py, "--port", str(port), "--no-browser"],
+                cwd=fb_paths.BASE_DIR, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+                start_new_session=(os.name == "posix"))
+        except OSError as e:
+            self._error(f"Could not start the bathymetry map server:\n{e}")
+            return
+
+        # Wait for it to actually accept. Loading the page before the socket is
+        # listening shows a Chromium connection error that never retries.
+        for _ in range(80):                       # ~8 s
+            if proc.poll() is not None:
+                out = (proc.stdout.read() or "").strip() if proc.stdout else ""
+                self._error("The bathymetry map server exited immediately.\n\n"
+                            + (out[-800:] or "No output."))
+                return
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
+            except OSError:
+                pass
+            self._error("The bathymetry map server did not come up in time.")
+            return
+
+        if not HAVE_WEBENGINE:                    # no in-app pane: use the browser
+            self._bathy_map_proc = proc
+            webbrowser.open(url)
+            self._info("Bathymetry map",
+                       f"Serving on {url} — opened in your browser.\n\n"
+                       "It stops when you quit FrostByte.")
+            return
+        self._bathy_map_win = ServedPageWindow(
+            "FrostByte — Bathymetry (interactive)", url, proc, parent=self)
+        self._bathy_map_win.show()
 
     def on_run_bathy(self):
         prod = {"Depth map": "depth", "Slope": "slope", "Ruggedness": "rugged",
