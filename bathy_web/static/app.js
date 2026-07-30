@@ -12,7 +12,8 @@ const $ = (s) => document.querySelector(s);
 const results = $("#results");
 const statusEl = $("#status");
 
-const state = { mode: "point", linePts: [] /* [lon,lat] */, layers: [] };
+const state = { mode: "point", linePts: [] /* [lon,lat] */, layers: [],
+                target: null /* what "Render in FrostByte" would send */ };
 
 /* Leaflet writes stroke/fill as SVG presentation attributes, which do not
    resolve CSS var(), so map vector colours are read out of the stylesheet once
@@ -51,6 +52,53 @@ function clearLayers() {
   state.layers = [];
   $("#legend").hidden = true;
 }
+/* An answer on screen belongs to one specific point, route or box. Clearing
+   the input without clearing the answer leaves the panel contradicting the
+   map — "0 points" and a red "needs at least two points" sitting above a
+   finished profile, with its track still drawn. So the result, its map layers
+   and the status line always go together. */
+function clearResults() {
+  results.innerHTML = "";
+  clearLayers();
+  done();
+  setTarget(null);
+}
+
+/* --------------------------------------------------- render in FrostByte --
+   The map finds the place; the product renders it. Without this the user has
+   to read coordinates off the map and retype them into the GUI's location
+   box, which is both tedious and a chance to fat-finger a sign.
+
+   What we send is exactly what that box accepts, so there is one contract to
+   keep, not two: "lat, lon" for a point, space-separated "lat,lon" waypoints
+   for a route (the GUI detects those as a route), "bbox:w,s,e,n" for an area. */
+let bridge = null;
+if (window.qt && window.qt.webChannelTransport) {
+  const s = document.createElement("script");
+  s.src = "qrc:///qtwebchannel/qwebchannel.js";
+  s.onload = () => new QWebChannel(qt.webChannelTransport, (ch) => {
+    bridge = ch.objects.frostbyte;
+    $("#renderBtn").hidden = false;          // only useful once we can send
+  });
+  document.head.appendChild(s);
+}
+
+function setTarget(t) {
+  state.target = t;
+  const b = $("#renderBtn");
+  if (!b) return;
+  b.disabled = !t;
+  b.textContent = t
+    ? `Render ${{ point: "spot depth", line: "profile", area: "depth map" }[t.mode]} in FrostByte`
+    : "Render this in FrostByte";
+}
+
+$("#renderBtn").addEventListener("click", () => {
+  if (!bridge || !state.target) return;
+  bridge.action(JSON.stringify({ kind: "render", ...state.target }));
+  busy("Sent to FrostByte — see the Jobs panel.");
+  setTimeout(done, 4000);
+});
 function addLayer(l) {
   l.addTo(map);
   state.layers.push(l);
@@ -493,6 +541,7 @@ async function doPoint(lat, lon, { fit = true } = {}) {
   if (fit) map.setView([lat, lon], Math.max(map.getZoom(), 10));
   try {
     renderPoint(await post("/api/point", { lat, lon }));
+    setTarget({ mode: "point", location: `${lat.toFixed(5)}, ${lon.toFixed(5)}` });
     done();
   } catch (e) { fail(e.message); }
 }
@@ -505,6 +554,10 @@ async function doProfile(coords, { fit = true } = {}) {
   if (fit) map.fitBounds(L.latLngBounds(latlngs).pad(0.15));
   try {
     renderProfile(await post("/api/profile", { coords, samples: 200 }));
+    // lat,lon per waypoint — human order, matching what the GUI box expects.
+    setTarget({ mode: "line",
+                location: coords.map(([lon, lat]) =>
+                  `${lat.toFixed(5)},${lon.toFixed(5)}`).join(" ") });
     done();
   } catch (e) { fail(e.message); }
 }
@@ -524,6 +577,9 @@ async function doArea(bbox, { fit = true } = {}) {
     showOverlay(a);
     showContours(a.contours);
     renderArea(a);
+    setTarget({ mode: "area",
+                location: `bbox:${w.toFixed(4)},${s.toFixed(4)},`
+                          + `${e.toFixed(4)},${n.toFixed(4)}` });
     done();
   } catch (e) { fail(e.message); }
 }
@@ -592,6 +648,9 @@ function setMode(mode) {
     area: "Shift-drag on the map to draw a box, or type bbox:west,south,east,north above.",
   }[mode];
   resetLine();
+  // Same reason as the Clear button: a profile card left standing while the
+  // user is now in Point mode describes something they can no longer see.
+  clearResults();
 }
 document.querySelectorAll(".mode").forEach((b) =>
   b.addEventListener("click", () => setMode(b.dataset.mode)));
@@ -614,7 +673,7 @@ $("#finishLine").addEventListener("click", () => {
   resetLine();
   doProfile(pts, { fit: false });
 });
-$("#clearLine").addEventListener("click", resetLine);
+$("#clearLine").addEventListener("click", () => { resetLine(); clearResults(); });
 
 map.on("click", (ev) => {
   const { lat, lng } = ev.latlng;

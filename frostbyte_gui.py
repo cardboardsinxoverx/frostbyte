@@ -2215,7 +2215,8 @@ class ServedPageWindow(QDialog):
     process group when it closes. Anything less leaks a listening socket every
     time the user opens and closes the map, and the orphan outlives the GUI."""
 
-    def __init__(self, title, url, proc, parent=None, size=(1360, 900)):
+    def __init__(self, title, url, proc, parent=None, size=(1360, 900),
+                 bridge=None):
         super().__init__(parent)
         self._proc = proc
         self.setWindowTitle(title)
@@ -2224,6 +2225,14 @@ class ServedPageWindow(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         self._view = QWebEngineView()
         lay.addWidget(self._view, 1)
+        # Channel BEFORE the page loads: the page's QWebChannel constructor
+        # runs on its own load and finds nothing if we register afterwards —
+        # the same ordering trap the region picker hit.
+        self._bridge = bridge
+        if bridge is not None and QWebChannel is not None:
+            self._channel = QWebChannel(self._view.page())
+            self._channel.registerObject("frostbyte", bridge)
+            self._view.page().setWebChannel(self._channel)
         self._view.setUrl(QUrl(url))
 
     def stop_server(self):
@@ -12267,9 +12276,47 @@ class WeatherLauncherApp(QMainWindow):
                        f"Serving on {url} — opened in your browser.\n\n"
                        "It stops when you quit FrostByte.")
             return
+        # Bridge so the map can hand what it is showing straight to the
+        # product — see _on_bathy_map_action.
+        bridge = None
+        if QWebChannel is not None:
+            bridge = RegionPickerBridge()
+            bridge.acted.connect(self._on_bathy_map_action)
+            self._bathy_map_bridge = bridge          # keep it alive with us
         self._bathy_map_win = ServedPageWindow(
-            "FrostByte — Bathymetry (interactive)", url, proc, parent=self)
+            "FrostByte — Bathymetry (interactive)", url, proc, parent=self,
+            bridge=bridge)
         self._bathy_map_win.show()
+
+    def _on_bathy_map_action(self, payload):
+        """The map's "Render this in FrostByte" button: {"kind":"render",
+        "mode":"point"|"line"|"area", "location":"..."}.
+
+        The map sends the SAME text the location box accepts, so this fills the
+        row and presses Generate rather than owning a second way to describe a
+        place. Without it you have to read coordinates off the map and retype
+        them, which is where a sign gets dropped."""
+        try:
+            d = json.loads(payload)
+        except Exception:                                      # noqa: BLE001
+            return
+        if d.get("kind") != "render":
+            return
+        product = {"point": "Spot depth", "line": "Profile (route)",
+                   "area": "Depth map"}.get(d.get("mode"))
+        loc = (d.get("location") or "").strip()
+        if not product or not loc:
+            return
+        if self.bathy_product.findText(product) >= 0:
+            self.bathy_product.setCurrentText(product)
+        self.bathy_loc.setText(loc)
+        # Show the user where their click landed: the job appears in the Jobs
+        # panel behind the map window, which is otherwise invisible from there.
+        self._specialty_goto("Tropical")
+        row = getattr(self, "_specialty_named_rows", {}).get("bathy")
+        if row is not None:
+            self._flash_row(row)
+        self.on_run_bathy()
 
     def on_run_bathy(self):
         prod = {"Depth map": "depth", "Slope": "slope", "Ruggedness": "rugged",

@@ -44,6 +44,11 @@
 
   <aside id="panel" class="panel">
     <div id="status" class="status" hidden></div>
+    <!-- Only ever shown inside FrostByte: in a plain browser there is no
+         QWebChannel to send the render request over. -->
+    <button type="button" id="renderBtn" class="render" hidden disabled>
+      Render this in FrostByte
+    </button>
     <div id="results"></div>
 
     <details class="help">
