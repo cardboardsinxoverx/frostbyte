@@ -41,6 +41,7 @@ llm/
 # --- Runtime output & caches (unanchored: also catches "state maps/.wx_cache") ---
 output/
 outputs/
+.skewt_guide_build/
 output_sat/
 cache/
 .wx_cache/
