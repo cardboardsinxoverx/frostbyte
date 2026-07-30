@@ -383,8 +383,16 @@ def cached_cycles():
     return sorted(out, reverse=True)
 
 
+# Ingredients whose useful daily summary is the MINIMUM, not the maximum.
+# cin is stored as a positive inhibition magnitude, so its daily max is the
+# most strongly capped hour of the day — the opposite of the diagnostic
+# anyone wants. Its daily min is the hour the day came closest to going.
+_DAILY_MIN = ("cin",)
+
+
 def ingredient_summary(cycle, ndays, lats, lons):
-    """Ensemble mean of each member's DAILY MAX ingredient, per day.
+    """Ensemble mean of each member's DAILY MAX ingredient, per day (daily MIN
+    for the inhibition-like ones — see _DAILY_MIN).
 
     Why bank this at all: the probabilities are computed against today's
     gefs_severe.CRITERIA, so a banked probability is frozen at the thresholds
@@ -406,19 +414,16 @@ def ingredient_summary(cycle, ndays, lats, lons):
 
     acc, used = {}, 0
     for mem in gs.MEMBERS:
-        path = gs._member_cache(cycle, mem)
-        if not os.path.exists(path):
-            continue
         try:
-            with np.load(path) as z:
-                if list(z["fhrs"]) != list(fhrs):
-                    continue
-                ing = {k: z[k] for k in gs.INGREDIENTS}
-        except Exception:                             # noqa: BLE001
-            continue                                  # one bad npz must not kill it
+            ing = gs.load_member(cycle, mem, fhrs)
+        except Exception:                             # noqa: BLE001 - stale or
+            continue                                  # bad npz must not kill it
+        if ing is None:
+            continue
         used += 1
         for k, arr in ing.items():
-            daily = np.stack([arr[idx].max(axis=0) if idx
+            reduce = np.min if k in _DAILY_MIN else np.max
+            daily = np.stack([reduce(arr[idx], axis=0) if idx
                               else np.zeros(arr.shape[1:], arr.dtype)
                               for idx in day_idx])
             acc[k] = daily if k not in acc else acc[k] + daily
@@ -458,14 +463,21 @@ def bank_forecast(cycle, ndays=14, with_ingredients=True, force=False):
         except Exception as e:                        # noqa: BLE001
             log.warning("ingredient summary skipped (%s: %s)", type(e).__name__, e)
 
+    # The recipe id is what makes the bank fittable. A probability is only
+    # comparable to another one built the same way, so every pair carries the
+    # hash of the criteria, ingredients, neighbourhood and smoothing that
+    # produced it, and the scorer refuses to pool across different ones.
+    rec = hp.get("recipe") or gs.recipe()
     _atomic_npz(path, lats=lats, lons=lons, day_start=day_start,
                 lead_hours=lead_hours,
                 cycle=f"{cycle:%Y%m%d%H}", ndays=ndays,
                 members=json.dumps(list(hp["members"])),
                 criteria=json.dumps(gs.CRITERIA, default=str),
+                recipe=json.dumps(rec, sort_keys=True),
+                recipe_id=str(rec["id"]),
                 **arrays)
-    log.info("banked forecast %s (%d members, %d days)",
-             f"{cycle:%Y%m%d%H}", len(hp["members"]), ndays)
+    log.info("banked forecast %s (%d members, %d days, recipe %s)",
+             f"{cycle:%Y%m%d%H}", len(hp["members"]), ndays, rec["id"])
     return True
 
 
@@ -526,13 +538,19 @@ def cmd_obs(args):
     return 0 if n else 1
 
 
-def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0):
-    """[(lead_day, lead_hours, prob array, obs bool array)] over everything banked.
+def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
+    """[(lead_day, lead_hours, recipe_id, prob array, obs bool array)] over
+    everything banked.
 
     `min_lead_hours` drops windows that had already begun when the model ran —
     an 18Z cycle's day 1 starts 6 h in the past, and scoring it as a forecast
     inflates day-1 skill. Older banks without the field get it recomputed from
     the 12Z window convention.
+
+    `recipe` restricts to one recipe id. Callers that intend to FIT anything
+    must pass one: pooling probabilities built under different criteria or
+    neighbourhoods averages two different products into a curve describing
+    neither.
     """
     obs_field = HAZARD_OBS.get(hazard)
     if obs_field is None:
@@ -550,8 +568,12 @@ def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0):
                 day_start = [str(d) for d in f["day_start"]]
                 lead_h = (f["lead_hours"].tolist() if "lead_hours" in f
                           else None)
+                # Banked before recipe stamping: a known-unknown, not a match.
+                rid = str(f["recipe_id"]) if "recipe_id" in f else "legacy"
         except Exception as e:                        # noqa: BLE001
             log.warning("unreadable forecast %s (%s)", name, e)
+            continue
+        if recipe and rid != recipe:
             continue
         if lead_h is None:
             cyc = datetime.strptime(name[:-4], "%Y%m%d%H").replace(tzinfo=timezone.utc)
@@ -575,7 +597,7 @@ def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0):
                     truth = o[okey]
             except Exception:                         # noqa: BLE001
                 continue
-            pairs.append((lead, float(lead_h[k]),
+            pairs.append((lead, float(lead_h[k]), rid,
                           probs[k][mask] / 100.0, truth[mask]))
     return pairs
 
@@ -599,16 +621,25 @@ def cmd_report(args):
             print(f"\n{hz}: not verifiable against storm reports "
                   f"(reports are severe-only) — skipped")
             continue
-        pairs = _load_pairs(hz, mask, leads, args.min_lead_hours)
+        pairs = _load_pairs(hz, mask, leads, args.min_lead_hours, args.recipe)
         if not pairs:
             print(f"\n{hz}: no forecast/observation pairs banked yet")
             continue
+        seen = sorted({r for _l, _h, r, _p, _o in pairs})
+        if len(seen) > 1 and not args.pool_recipes:
+            newest = seen[-1]
+            print(f"\n{hz}: {len(seen)} recipes banked ({', '.join(seen)}); "
+                  f"scoring only {newest}. These are different products — "
+                  f"pass --recipe to pick another, or --pool-recipes to "
+                  f"deliberately mix them.")
+            pairs = [x for x in pairs if x[2] == newest]
+            seen = [newest]
         any_scored = True
-        print(f"\n=== {hz} ===")
+        print(f"\n=== {hz} ===   recipe {'+'.join(seen)}")
         print(f"{'day':>4} {'lead h':>7} {'cyc':>4} {'points':>10} {'fcst%':>7} "
               f"{'obs%':>7} {'Brier':>9} {'BSS':>7}")
         by_lead = {}
-        for lead, lead_h, p, o in pairs:
+        for lead, lead_h, _rid, p, o in pairs:
             by_lead.setdefault(lead, []).append((lead_h, p, o))
         allp, allo = [], []
         for lead in sorted(by_lead):
@@ -646,10 +677,12 @@ def cmd_report(args):
                 args.csv.replace(".csv", f".{hz}.csv")
             with open(out, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
-                w.writerow(["lead_day", "lead_hours", "forecast_prob", "observed"])
-                for lead, lead_h, p, o in pairs:
+                w.writerow(["lead_day", "lead_hours", "recipe_id",
+                            "forecast_prob", "observed"])
+                for lead, lead_h, rid, p, o in pairs:
                     for pv, ov in zip(p, o):
-                        w.writerow([lead, f"{lead_h:.0f}", f"{pv:.4f}", int(ov)])
+                        w.writerow([lead, f"{lead_h:.0f}", rid,
+                                    f"{pv:.4f}", int(ov)])
             print(f"  wrote {out}")
     return 0 if any_scored else 1
 
@@ -661,6 +694,21 @@ def cmd_list(args):
     print(f"forecast cycles banked : {len(fc)}")
     if fc:
         print(f"  {fc[0][:-4]} .. {fc[-1][:-4]}")
+        rec = {}
+        for name in fc:
+            try:
+                with np.load(os.path.join(FCST_DIR, name), allow_pickle=False) as z:
+                    rid = str(z["recipe_id"]) if "recipe_id" in z else "legacy"
+            except Exception:                         # noqa: BLE001
+                continue
+            rec[rid] = rec.get(rid, 0) + 1
+        for rid, n in sorted(rec.items(), key=lambda kv: -kv[1]):
+            try:
+                import gefs_severe as gs
+                now = " (current)" if rid == gs.recipe()["id"] else ""
+            except Exception:                         # noqa: BLE001
+                now = ""
+            print(f"  recipe {rid}: {n} cycle(s){now}")
     print(f"observation days banked: {len(ob)}")
     if ob:
         print(f"  {ob[0][:-4]} .. {ob[-1][:-4]}")
@@ -716,6 +764,11 @@ def main(argv=None):
                         "is part hindcast). Pass a negative value to keep them.")
     r.add_argument("--bins", type=float, nargs="*",
                    default=[0, 1, 2, 5, 10, 20, 30, 45, 60, 80, 100])
+    r.add_argument("--recipe", help="score only this recipe id "
+                                    "(see `list` for what is banked)")
+    r.add_argument("--pool-recipes", action="store_true",
+                   help="score across differing recipes anyway (the pooled "
+                        "curve then describes no single product)")
     r.set_defaults(func=cmd_report)
 
     l = sub.add_parser("list", help="what is banked")

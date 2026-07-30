@@ -13,6 +13,7 @@ CGI politeness budget: S3 tolerates the ~10k small parallel GETs a full
 Per member and 6-hourly step the engine derives the severe INGREDIENTS on
 a 0.5-deg CONUS crop:
     cape    180-0 mb layer CAPE (J/kg)
+    cin     180-0 mb layer inhibition, POSITIVE magnitude (J/kg)
     precip  6-h APCP bucket ending at the step (mm)
     shr6    |V500 - V10m|  (m/s)  - deep-shear proxy
     shr1    |V925 - V10m|  (m/s)  - low-level-shear proxy
@@ -21,7 +22,8 @@ a 0.5-deg CONUS crop:
     wind10  |V10m| (m/s)
 cached one .npz per member per cycle. Hazard probabilities are then the
 fraction of members whose environment meets a hazard's criteria at ANY
-step of a convective day (12Z-12Z window), lightly smoothed. The member
+step of a convective day (12Z-12Z window), within NEIGHBORHOOD_KM of the
+point (the standard NMEP construction - see _neighborhood_max). The member
 fraction is an ENVIRONMENT probability - a different (larger) quantity
 than SPC's within-25-mi event probabilities; severe_outlook.py overlays
 the official SPC areas as outlines for exactly that reason.
@@ -29,7 +31,9 @@ the official SPC areas as outlines for exactly that reason.
 created for the FrostByte suite (data engine - no rendering here).
 """
 
+import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -86,7 +90,12 @@ _WANT = {
     ("UGRD", "925 mb"): "u925",
     ("VGRD", "925 mb"): "v925",
 }
-INGREDIENTS = ("cape", "precip", "shr6", "shr1", "lcl", "lr85", "wind10")
+INGREDIENTS = ("cape", "cin", "precip", "shr6", "shr1", "lcl", "lr85", "wind10")
+
+# Bumped whenever INGREDIENTS or _derive changes: a cached .npz written by an
+# older build is missing arrays this one needs, and silently skipping such
+# members would deflate every probability to zero rather than fail loudly.
+CACHE_VERSION = 2
 
 KT = 1.94384
 
@@ -95,19 +104,44 @@ KT = 1.94384
 # mesoscale peaks, and these are day-8-plus signals, not warning polygons.
 # Each entry: field -> (op, value). 'capeshear' is cape*shr6 (m3/s3-ish,
 # the Craven-Brooks significant-severe flavor).
+#
+# The cin gate is deliberately loose (150 J/kg of inhibition). Its job is not
+# to resolve whether a cap breaks - a 0.5-deg 6-hourly ensemble cannot know
+# that - but to drop the specific false-alarm mode where CAPE and shear
+# coexist aloft while the modelled precip is warm-advection stratiform under
+# a hard cap. Days 8-14 are riddled with those over the Gulf coast.
 CRITERIA = {
-    "thunder": {"cape": (">=", 300.0), "precip": (">=", 0.5)},
+    "thunder": {"cape": (">=", 300.0), "cin": ("<=", 150.0),
+                "precip": (">=", 0.5)},
     "any":     {"cape": (">=", 500.0), "shr6": (">=", 25.0 / KT),
-                "capeshear": (">=", 8000.0), "precip": (">=", 0.5)},
+                "capeshear": (">=", 8000.0), "cin": ("<=", 150.0),
+                "precip": (">=", 0.5)},
     "wind":    {"cape": (">=", 750.0), "shr6": (">=", 30.0 / KT),
-                "capeshear": (">=", 15000.0), "precip": (">=", 0.5)},
+                "capeshear": (">=", 15000.0), "cin": ("<=", 150.0),
+                "precip": (">=", 0.5)},
     "hail":    {"cape": (">=", 1000.0), "shr6": (">=", 30.0 / KT),
-                "lr85": (">=", 6.5), "precip": (">=", 0.5)},
+                "lr85": (">=", 6.5), "cin": ("<=", 150.0),
+                "precip": (">=", 0.5)},
     "torn":    {"cape": (">=", 500.0), "shr6": (">=", 35.0 / KT),
                 "shr1": (">=", 15.0 / KT), "lcl": ("<=", 1500.0),
-                "precip": (">=", 0.5)},
+                "cin": ("<=", 150.0), "precip": (">=", 0.5)},
 }
 HAZARDS = tuple(CRITERIA)
+
+# Forecast-side neighborhood radius for the NMEP construction (km).
+#
+# NOT the same number as severe_verify's 40.2 km (25 statute miles). That one
+# defines the TARGET - "was there a report within 25 mi of this point" - and
+# stays on SPC's convention so the calibrated output is comparable to SPC's own
+# probabilities. This one is a feature-construction choice on the forecast side,
+# and it has a hard floor set by the grid: at 0.5 deg a step is 55.7 km in
+# latitude and 30-53 km in longitude, so a radius under ~44 km reaches no
+# neighbouring point at all and the dilation silently becomes a no-op.
+NEIGHBORHOOD_KM = float(os.environ.get("FROSTBYTE_SEVERE_NBHD_KM", 100.0))
+
+# Bumped when the probability CONSTRUCTION changes shape (not merely its
+# thresholds - those ride in CRITERIA and the recipe hash picks them up).
+PROB_VERSION = 2
 
 _SESSION = None
 _SESSION_LOCK = threading.Lock()
@@ -312,6 +346,11 @@ def _derive(fields):
     dz_km = np.maximum((fields["z500"] - fields["z850"]) / 1000.0, 0.1)
     return {
         "cape": fields["cape"],
+        # Stored as a POSITIVE inhibition magnitude. NCEP writes CIN negative,
+        # but taking abs() here means the criterion is sign-convention-proof:
+        # if a GRIB table change ever flipped it, a `cin >= -150` test would
+        # quietly become always-true, whereas `abs(cin) <= 150` cannot.
+        "cin": np.abs(fields["cin"]),
         "precip": np.maximum(fields["apcp"], 0.0),
         "shr6": np.hypot(fields["u500"] - fields["u10"],
                          fields["v500"] - fields["v10"]),
@@ -327,6 +366,32 @@ def _member_cache(cycle, mem):
     return os.path.join(CACHE_ROOT, cycle.strftime("%Y%m%d%H"), f"{mem}.npz")
 
 
+class StaleCache(Exception):
+    """A cached member predates the current CACHE_VERSION / step list."""
+
+
+def load_member(cycle, mem, fhrs, fields=INGREDIENTS):
+    """Ingredient dict for one cached member, or None if it isn't on disk.
+
+    Raises StaleCache when the npz was written by an older build — every
+    consumer has to treat that as "refetch", never as "skip this member",
+    because skipping all 31 of them yields a confident field of zeroes.
+    """
+    path = _member_cache(cycle, mem)
+    if not os.path.exists(path):
+        return None
+    with np.load(path) as z:
+        ver = int(z["version"][()]) if "version" in z.files else 1
+        if ver != CACHE_VERSION:
+            raise StaleCache(f"{mem}: cache v{ver}, need v{CACHE_VERSION}")
+        if list(z["fhrs"]) != list(fhrs):
+            raise StaleCache(f"{mem}: cached step list differs")
+        missing = [k for k in fields if k not in z.files]
+        if missing:
+            raise StaleCache(f"{mem}: missing {missing}")
+        return {k: z[k] for k in fields}
+
+
 def _save_member(path, fhrs, good, stacks):
     """Atomic npz publish. The tmp name must be UNIQUE per process — two GUI
     jobs on a fresh cycle fetch the same members concurrently, and a shared
@@ -336,6 +401,7 @@ def _save_member(path, fhrs, good, stacks):
     try:
         with os.fdopen(fd, "wb") as f:
             np.savez_compressed(f, fhrs=np.array(fhrs), good=good,
+                                version=np.array(CACHE_VERSION),
                                 lats=LATS, lons=LONS, **stacks)
         os.replace(tmp, path)
     except BaseException:
@@ -359,12 +425,19 @@ def _fetch_member(cycle, mem, fhrs, progress=None):
     if os.path.exists(path):
         try:
             with np.load(path) as z:
-                if list(z["fhrs"]) == list(fhrs):
+                ver = int(z["version"][()]) if "version" in z.files else 1
+                # A pre-CACHE_VERSION npz is missing whole ingredient arrays,
+                # so there is nothing to salvage frame-by-frame: drop it and
+                # refetch the member from scratch.
+                if ver == CACHE_VERSION and list(z["fhrs"]) == list(fhrs):
                     good = (z["good"] if "good" in z.files else
                             np.ones(len(fhrs), bool))
                     if good.all():
                         return path
                     stacks = {k: z[k].copy() for k in INGREDIENTS}
+                elif ver != CACHE_VERSION:
+                    log.info("%s cache is v%d (need v%d) - refetching",
+                             mem, ver, CACHE_VERSION)
         except Exception:               # noqa: BLE001 - corrupt cache
             try:
                 os.unlink(path)
@@ -476,42 +549,153 @@ def _apply_criteria(ing, crit):
     return ok
 
 
-def hazard_probs(cycle, ndays=14, members=None, smooth_sigma=1.0):
-    """The product: {'lat','lon','cycle','members',
+def _footprints(radius_km, lats=LATS):
+    """Circular neighbourhood footprints for a 0.5-deg lat/lon grid, grouped by
+    latitude band.
+
+    A degree of longitude shrinks with latitude (30 km at 57N, 53 km at 17N)
+    while a degree of latitude does not, so one square footprint cannot serve
+    the whole crop: it would reach ~75% further east-west in the south than in
+    the north. scipy's maximum_filter takes a single footprint, so instead the
+    rows are grouped by their integer longitudinal half-width — across this
+    crop that is only a handful of distinct groups — and each group gets its
+    own correctly-shaped ellipse.
+
+    Returns [(row_slice, footprint_bool_2d), ...], or [] when the radius is too
+    small to reach any neighbouring point (the caller must then skip the
+    dilation entirely rather than pretend it happened).
+    """
+    dlat = abs(float(lats[1] - lats[0]))
+    dy = 111.32 * dlat                                   # km per row
+    hj = int(np.floor(radius_km / dy)) if dy else 0
+    # Longitudinal half-width per row, at the row's own latitude.
+    dx = 111.32 * dlat * np.cos(np.radians(np.abs(lats)))
+    hi_row = np.floor(radius_km / np.maximum(dx, 1e-6)).astype(int)
+    if hj == 0 and hi_row.max() == 0:
+        return []
+
+    groups = []
+    start = 0
+    for j in range(1, len(lats) + 1):
+        if j == len(lats) or hi_row[j] != hi_row[start]:
+            groups.append((slice(start, j), int(hi_row[start])))
+            start = j
+
+    out = []
+    for rows, hi in groups:
+        jj = np.arange(-hj, hj + 1)[:, None] * dy
+        # Use the band's own mean latitude for the ellipse's east-west scale.
+        band_dx = float(dx[rows].mean())
+        ii = np.arange(-hi, hi + 1)[None, :] * band_dx
+        fp = (jj ** 2 + ii ** 2) <= radius_km ** 2
+        fp[hj, hi] = True                                # centre always in
+        out.append((rows, fp))
+    return out
+
+
+def _neighborhood_max(flag, radius_km, lats=LATS):
+    """NMEP dilation: True if this member's event occurs ANYWHERE within
+    `radius_km` of the point. `flag` is (nday, ny, nx) bool.
+
+    This is the whole reason NMEP beats smoothing an already-averaged
+    probability field. Averaging first throws away which member was on where,
+    so a blur of the mean can produce values no member configuration could
+    actually justify; dilating each member first keeps the output a genuine
+    fraction — "N of 31 members put this hazard within R of you".
+    """
+    from scipy.ndimage import maximum_filter
+    fps = _footprints(radius_km, lats)
+    if not fps:
+        return flag
+    out = np.empty_like(flag)
+    for rows, fp in fps:
+        hj = fp.shape[0] // 2
+        # Dilating a band needs hj rows of context on each side, or the points
+        # nearest a band boundary would see a false edge inside the domain.
+        j0 = max(rows.start - hj, 0)
+        j1 = min(rows.stop + hj, flag.shape[1])
+        pad_lo = rows.start - j0
+        for d in range(flag.shape[0]):
+            block = maximum_filter(flag[d, j0:j1], footprint=fp, mode="nearest")
+            out[d, rows] = block[pad_lo:pad_lo + (rows.stop - rows.start)]
+    return out
+
+
+def recipe(smooth_sigma=0.6, neighborhood_km=None):
+    """Everything that defines the NUMBER a probability carries, plus a short
+    stable hash of it.
+
+    Banked verification pairs are only poolable across cycles that share this.
+    Change a threshold, the ingredient set or the neighbourhood and the old
+    pairs describe a different quantity — fitting a calibration across the
+    change would silently average two products together.
+    """
+    body = {
+        "criteria": {h: {k: [op, float(v)] for k, (op, v) in c.items()}
+                     for h, c in CRITERIA.items()},
+        "ingredients": list(INGREDIENTS),
+        "neighborhood_km": float(NEIGHBORHOOD_KM if neighborhood_km is None
+                                 else neighborhood_km),
+        "smooth_sigma": float(smooth_sigma or 0.0),
+        "prob_version": PROB_VERSION,
+    }
+    blob = json.dumps(body, sort_keys=True)
+    body["id"] = hashlib.sha1(blob.encode()).hexdigest()[:10]
+    return body
+
+
+def hazard_probs(cycle, ndays=14, members=None, smooth_sigma=0.6,
+                 neighborhood_km=None):
+    """The product: {'lat','lon','cycle','members','recipe',
     'windows': [{'start','end'}...],
     'probs': {hazard: (ndays, ny, nx) float %}}. Reads only the member
-    cache - call fetch_cycle first."""
+    cache - call fetch_cycle first.
+
+    Per member: does the environment meet the hazard criteria at any 6-h step
+    of the convective day, anywhere within `neighborhood_km`? The fraction of
+    members answering yes is the NMEP. `smooth_sigma` is cosmetic only — the
+    neighbourhood now does the spatial work, so it is much smaller than the
+    old point-probability blur.
+    """
     from scipy.ndimage import gaussian_filter
+    radius = NEIGHBORHOOD_KM if neighborhood_km is None else neighborhood_km
     mems = MEMBERS[:members] if members else MEMBERS
     fhrs = steps_for(cycle, ndays)
     windows = day_windows(cycle, ndays)
     valid = [cycle + timedelta(hours=f) for f in fhrs]
     day_idx = [[i for i, v in enumerate(valid)
                 if w["start"] < v <= w["end"]] for w in windows]
+    if radius and not _footprints(radius):
+        log.warning("neighbourhood %.0f km reaches no adjacent grid point "
+                    "(0.5 deg is %.0f km in latitude) - no dilation applied",
+                    radius, 111.32 * abs(float(LATS[1] - LATS[0])))
 
     flags = {hz: [] for hz in HAZARDS}   # per member: (ndays, ny, nx) bool
-    used = []
+    used, stale = [], 0
     for mem in mems:
-        path = _member_cache(cycle, mem)
-        if not os.path.exists(path):
-            continue
         try:
-            with np.load(path) as z:
-                if list(z["fhrs"]) != list(fhrs):
-                    continue
-                ing = {k: z[k] for k in INGREDIENTS}
+            ing = load_member(cycle, mem, fhrs)
+        except StaleCache as e:
+            log.warning("%s", e)
+            stale += 1
+            continue
         except Exception as e:          # noqa: BLE001 - one bad npz must not
             log.warning("%s cache unreadable (%s) - skipped", mem, e)
             continue                    # kill a 30-member ensemble
+        if ing is None:
+            continue
         used.append(mem)
         for hz in HAZARDS:
             ok = _apply_criteria(ing, CRITERIA[hz])
-            flags[hz].append(np.stack(
-                [ok[idx].any(axis=0) if idx else
-                 np.zeros(ok.shape[1:], bool) for idx in day_idx]))
+            daily = np.stack([ok[idx].any(axis=0) if idx else
+                              np.zeros(ok.shape[1:], bool) for idx in day_idx])
+            flags[hz].append(_neighborhood_max(daily, radius) if radius
+                             else daily)
     if len(used) < min(MIN_MEMBERS, len(mems)):
+        extra = (f" ({stale} were written by an older build and need "
+                 f"refetching)" if stale else "")
         raise RuntimeError(f"Only {len(used)} cached members for "
-                           f"{cycle:%Y%m%d%H} - run fetch_cycle first")
+                           f"{cycle:%Y%m%d%H}{extra} - run fetch_cycle first")
     probs = {}
     for hz in HAZARDS:
         p = np.mean(np.stack(flags[hz]), axis=0) * 100.0
@@ -519,17 +703,18 @@ def hazard_probs(cycle, ndays=14, members=None, smooth_sigma=1.0):
             p = np.stack([gaussian_filter(d, smooth_sigma) for d in p])
         probs[hz] = p.astype(np.float32)
     return {"lat": LATS, "lon": LONS, "cycle": cycle, "members": used,
-            "windows": windows, "probs": probs}
+            "windows": windows, "probs": probs,
+            "recipe": recipe(smooth_sigma, radius)}
 
 
 def describe_criteria(hazard):
     """One footer-ready line, e.g. 'CAPE>=500, 0-6km shear>=25kt, ...'."""
     # shr6/shr1 are PRESSURE-LEVEL proxies (|V500-V10m|, |V925-V10m|), not
     # true AGL-depth shear — label them as what they are.
-    names = {"cape": "CAPE", "precip": "precip", "shr6": "sfc-500mb shear",
-             "shr1": "sfc-925mb shear", "lcl": "LCL", "lr85": "850-500 lapse",
-             "capeshear": "CAPE*shear"}
-    units = {"cape": " J/kg", "precip": " mm/6h", "shr6": " kt",
+    names = {"cape": "CAPE", "cin": "CIN", "precip": "precip",
+             "shr6": "sfc-500mb shear", "shr1": "sfc-925mb shear",
+             "lcl": "LCL", "lr85": "850-500 lapse", "capeshear": "CAPE*shear"}
+    units = {"cape": " J/kg", "cin": " J/kg", "precip": " mm/6h", "shr6": " kt",
              "shr1": " kt", "lcl": " m", "lr85": " K/km", "capeshear": ""}
     parts = []
     for field, (op, val) in CRITERIA[hazard].items():

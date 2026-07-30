@@ -225,9 +225,13 @@ def _day_tag(window):
 
 def _meta_line(data, hazard):
     cyc = data["cycle"]
+    # State the neighbourhood: the fill is an NMEP, so the number means
+    # "within R of here", not "at this grid point". Without the radius the
+    # percentage is not interpretable.
+    r = (data.get("recipe") or {}).get("neighborhood_km") or gs.NEIGHBORHOOD_KM
     return (f"GEFS {cyc:%Y%m%d %HZ} · {len(data['members'])} members · "
-            f"fill = % of members with a supportive environment "
-            f"({gs.describe_criteria(hazard)})")
+            f"fill = % of members with a supportive environment within "
+            f"{r:.0f} km ({gs.describe_criteria(hazard)})")
 
 
 def _legend_handles(style, drawn_levels, overlays_present):
@@ -331,7 +335,13 @@ def render_calendar(hazard, data, overlays_by_day):
     if cur:
         lines.append(cur)
     crit = "\n".join(lines).rstrip(",")
-    ax_leg.text(0.045, 0.40, f"Env. test (any 6-h step, 12Z–12Z day):\n{crit}",
+    # The neighbourhood radius belongs next to the criteria, not buried: the
+    # fill is an NMEP, so a percentage means "within R of here" and is not
+    # interpretable without R.
+    r = (data.get("recipe") or {}).get("neighborhood_km") or gs.NEIGHBORHOOD_KM
+    ax_leg.text(0.045, 0.40,
+                f"Env. test (any 6-h step, 12Z–12Z day,\n"
+                f"within {r:.0f} km of the point):\n{crit}",
                 transform=ax_leg.transAxes, fontsize=6.4, color="#C9D4DC",
                 va="top", ha="left")
     ax_leg.text(0.045, 0.045,
