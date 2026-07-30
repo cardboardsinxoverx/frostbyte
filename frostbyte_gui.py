@@ -2530,6 +2530,7 @@ CITY7_ENGINES = (
     ("Automatic", None, None),
     ("Local model (offline)", "local", None),
     ("Claude Opus 5", "claude", "claude-opus-5"),
+    ("Claude Opus 4.8", "claude", "claude-opus-4-8"),
     ("Claude Sonnet 5", "claude", "claude-sonnet-5"),
     ("Claude Haiku 4.5", "claude", "claude-haiku-4-5-20251001"),
 )
@@ -10036,6 +10037,10 @@ class WeatherLauncherApp(QMainWindow):
             if val == getattr(self, "ai_backend", "auto"):
                 self.settings_backend_combo.setCurrentText(disp)
                 break
+        # Connected AFTER the restore above so init can't fire a save; from
+        # here on, picking an engine applies + persists immediately.
+        self.settings_backend_combo.currentTextChanged.connect(
+            lambda _t: self._save_ai_backend(quiet=True))
         self._refresh_local_ai_status()
 
         lay.addStretch(1)
@@ -10163,8 +10168,13 @@ class WeatherLauncherApp(QMainWindow):
 
         self._run_ai(_work, _done)
 
-    def _save_ai_backend(self):
-        """Persist the engine preference and apply it without a restart."""
+    def _save_ai_backend(self, _arg=None, quiet=False):
+        """Persist the engine preference and apply it without a restart.
+
+        Wired to BOTH the combo's currentTextChanged (quiet — picking an
+        engine simply takes effect; before 2026-07-30 the choice silently
+        reverted on relaunch unless the separate Save button was also
+        clicked) and the Save button (a confirmation dialog)."""
         disp = self.settings_backend_combo.currentText()
         val = self._AI_BACKENDS.get(disp, "auto")
         self.ai_backend = val
@@ -10176,7 +10186,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._refresh_local_ai_status()
         self._refresh_ai_controls()
-        self._info("AI engine updated", f"AI engine preference saved: {disp}")
+        if not quiet:
+            self._info("AI engine updated", f"AI engine preference saved: {disp}")
 
     def _has_anthropic_key(self):
         return bool(self.anthropic_key)
@@ -10704,9 +10715,13 @@ class WeatherLauncherApp(QMainWindow):
         self.tcdisc_engine = _combo([lbl for lbl, _be, _mid in CITY7_ENGINES],
                                     "Automatic", width=150)
         self.tcdisc_engine.setToolTip(
-            "Who writes the discussion. Automatic prefers the free local "
-            "model when it's installed; pick a Claude model to pin it "
-            "(needs the API key in Settings).")
+            "Who writes the discussion.\n"
+            "Automatic — follows Settings › AI engine, which defaults to "
+            "'Auto'. Auto is LOCAL-FIRST: with the local model installed it "
+            "uses Qwen even when an API key is configured.\n"
+            "Pick a Claude entry here to pin it for this product regardless "
+            "of that setting. The job terminal names the engine it used "
+            "before it starts writing.")
         r.addWidget(self.tcdisc_engine)
         self.tcdisc_review = _switch("Review first")
         self.tcdisc_review.setToolTip(
