@@ -7937,6 +7937,9 @@ if __name__ == "__main__":
     # ATMS-only system has no 37 GHz, an ASCAT-less one has no windspeed. The GUI
     # runs this to gray out products it can't render for the selected cyclone.
     # machine-readable: MWPROD <product>|<platform>|<sensor>|<count>|<latest>
+    # plus MWDESC <product>|<label>|<desc> so the GUI can tooltip each product in
+    # plain English without importing sat_tcweb (which forces matplotlib's Agg
+    # backend and would fight the GUI's own Qt canvases).
     if args.mw_availability:
         import sat_tcweb
         if not args.storm:
@@ -7951,6 +7954,9 @@ if __name__ == "__main__":
         for r in rows:
             print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"
                   f"{r.get('count') or 0}|{r.get('latest') or ''}", flush=True)
+        for prod, meta in sat_tcweb.PRODUCT_CATALOG.items():
+            desc = str(meta.get("desc") or "").replace("|", "/").replace("\n", " ")
+            print(f"MWDESC {prod}|{meta.get('label') or prod}|{desc}", flush=True)
         print(f"Found {len(rows)} product record(s) for {st['id']}.")
         sys.exit(0)
 

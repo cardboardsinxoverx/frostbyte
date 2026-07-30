@@ -1733,6 +1733,11 @@ DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
 USER_GUIDE_PDF = os.path.join(DOCS_DIR, "userguide", "frostbyte_userguide.pdf")
 THEORY_PDF = os.path.join(DOCS_DIR, "theory", "frostbyte_theory.pdf")
 
+# Skew-T field guide — a standalone 20-page PDF rather than the four-PNG page
+# set the RGB guides use, so it opens straight in the OS viewer instead of
+# going through GuideDialog. Lives in GUIDES/ with the other reading guides.
+SKEWT_GUIDE_PDF = os.path.join(GUIDES_DIR, "skewt_guide.pdf")
+
 
 def _guide_pages(base):
     """The four pre-rendered PNG pages for a reading guide (in GUIDES/)."""
@@ -4885,14 +4890,17 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not reveal {path}: {e}")
 
-    def _open_doc(self, path, human_name):
+    def _open_doc(self, path, human_name, hint=None):
         """Open a bundled documentation PDF in the OS viewer. Same cross-platform
-        idiom as _open_output_folder, with a friendly guard if it isn't built."""
+        idiom as _open_output_folder, with a friendly guard if it isn't built.
+        `hint` overrides the where-does-this-come-from line for docs that aren't
+        the Tectonic-built pair (e.g. the Skew-T guide, which ships in GUIDES/)."""
         if not os.path.exists(path):
             self._info(f"{human_name} not found",
                        f"Couldn't find the {human_name}:\n\n{path}\n\n"
-                       "It may not have been built or installed yet. The PDFs are "
-                       "generated with Tectonic from docs/userguide and docs/theory.")
+                       + (hint or
+                          "It may not have been built or installed yet. The PDFs are "
+                          "generated with Tectonic from docs/userguide and docs/theory."))
             return
         try:
             if sys.platform.startswith("darwin"):
@@ -4909,6 +4917,12 @@ class WeatherLauncherApp(QMainWindow):
 
     def _open_theory(self):
         self._open_doc(THEORY_PDF, "Theory reference")
+
+    def _open_skewt_guide(self):
+        self._open_doc(SKEWT_GUIDE_PDF, "Skew-T field guide",
+                       hint="It ships alongside the app as "
+                            "GUIDES/skewt_guide.pdf — if it's missing, the file "
+                            "was removed or the install is incomplete.")
 
     def _prune_jobs(self):
         while len(self._job_cards) > self._job_max:
@@ -6940,13 +6954,20 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_basin.setEnabled(False)
         f2.addWidget(self.sat_basin)
         self._storm_map = {}
-        # Per-storm NRL tcweb availability: {product: {platform, sensor, count,
-        # latest}} once probed, None while unknown (no storm picked / probe in
-        # flight / probe failed). None means "don't gate" -- never hide a product
-        # just because the network hiccuped.
+        # Per-storm NRL tcweb availability. {product: {"platforms": [row, ...]
+        # newest-first, plus the freshest row's platform/sensor/count/latest
+        # promoted to the top level}} once probed; None while unknown (no storm
+        # picked / probe in flight / probe failed). None means "don't gate" --
+        # never hide a product just because the network hiccuped. Each row is
+        # per-platform and keeps its OWN frame count: an animation's usable frame
+        # depth is per-platform (sat_tcweb walks one platform's records by
+        # offset), so counts must never be pooled across birds.
         self._mw_avail = None
         self._mw_avail_storm = None      # storm arg the cached map belongs to
         self._mw_avail_seq = 0           # stale-response guard for the probe thread
+        self._mw_avail_at = 0.0          # monotonic stamp of the cached probe
+        self._mw_desc = {}               # product -> plain-English description
+        self._mw_platform_map = {}       # platform-combo label -> tcweb platform
         self._STORM_HINT = "type 09W/05L • or ⟳ Storms"
         self._STORM_PLACEHOLDERS = {self._STORM_HINT, "click ⟳ Storms",
                                     "loading…", "(none active)", ""}
@@ -6960,12 +6981,42 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
+        # Platform pin. Several birds carry the same product at different times and
+        # resolutions (AMSR2 89 GHz is far sharper than SSMIS 91 GHz), and the
+        # freshest pass is not always the best one. Auto = whatever tcweb returns
+        # newest; otherwise this becomes --mw-platform. tcweb floater only.
+        self.sat_mw_platform = _combo(["Auto (freshest)"], width=190)
+        self.sat_mw_platform.setVisible(False)
+        self.sat_mw_platform.setToolTip(
+            "Which satellite's pass to draw for the selected product. 'Auto' takes "
+            "the newest. Pinning a platform lets you pick a sharper sensor (AMSR2 / "
+            "GMI over SSMIS) or step back to an earlier, better-centered overpass.")
+        f2.addWidget(self.sat_mw_platform)
+        # Freshness gate. Availability alone isn't enough: tcweb keeps a storm's
+        # whole history, so a product whose last pass was 20 hours ago still reads
+        # as "available" while showing structure the cyclone no longer has. On by
+        # default; uncheck to reach back into the stale passes deliberately.
+        self.sat_mw_fresh = _switch("Fresh only", width=88)
+        self.sat_mw_fresh.setChecked(True)
+        self.sat_mw_fresh.setVisible(False)
+        self.sat_mw_fresh.setToolTip(
+            "Only allow products whose newest pass is still current — microwave "
+            "within 12 h, geostationary passthroughs within 3 h. Uncheck to select "
+            "older passes anyway (useful for reconstructing a past intensity change).")
+        f2.addWidget(self.sat_mw_fresh)
         # Microwave availability readout: a storm only carries the products its
         # overpasses happened to deliver, so the product menu is gated per storm
         # (see _refresh_mw_availability). Only shown on the tcweb floater.
         self.sat_mw_status = QLabel(""); self.sat_mw_status.setObjectName("Muted")
         self.sat_mw_status.setVisible(False)
         f2.addWidget(self.sat_mw_status)
+        self.sat_mw_refresh_btn = _btn("⟳", lambda: self._refresh_mw_availability(force=True),
+                                       width=30, kind="outline")
+        self.sat_mw_refresh_btn.setVisible(False)
+        self.sat_mw_refresh_btn.setToolTip(
+            "Re-check which passes this storm has. The list also refreshes itself "
+            "every few minutes, so ages stay honest.")
+        f2.addWidget(self.sat_mw_refresh_btn)
         self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
         f2.addWidget(QLabel("Source"))
         self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
@@ -7016,6 +7067,17 @@ class WeatherLauncherApp(QMainWindow):
         self._mw_probe_timer.timeout.connect(self._refresh_mw_availability)
         self.sat_storm.currentTextChanged.connect(
             lambda _t: self._mw_probe_timer.start(600))
+        # Freshness decays while the window just sits there, so re-paint the age
+        # tags once a minute and re-probe once the cache passes its TTL. Without
+        # this a menu gated at 11.8h stays green and selectable hours later.
+        self._mw_tick_timer = QTimer(self)
+        self._mw_tick_timer.timeout.connect(self._mw_tick)
+        self._mw_tick_timer.start(60_000)
+        # Pinning a platform changes the usable frame depth, and the freshness
+        # gate changes what's selectable at all -> re-paint on either.
+        self.sat_mw_fresh.toggled.connect(lambda _c: self._apply_mw_availability())
+        # Product change repopulates the platform list for that product.
+        self.sat_product.currentTextChanged.connect(lambda _t: self._sync_mw_platforms())
         self.sat_bird.setCurrentText("GOES-East (GOES-19)")
         self._on_sat_change()
 
@@ -7277,6 +7339,12 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_storm_btn.setEnabled(is_floater)
         self.sat_overpass_btn.setEnabled(is_floater)
         self.sat_source.setEnabled(is_geo_floater)   # RAMMB/SLIDER source; unused by tcweb
+        # Platform pin / freshness gate / re-probe only mean anything on the
+        # microwave floater, so they appear and vanish with it.
+        is_mw = selected_region == "tcweb_floater"
+        self.sat_mw_platform.setVisible(is_mw)
+        self.sat_mw_fresh.setVisible(is_mw)
+        self.sat_mw_refresh_btn.setVisible(is_mw)
         # Offer only the basins this floater's satellite can actually see, and
         # default to its home ocean (Atlantic for East, E-Pac for West, W-Pac for
         # the Himawari raw floater). Global floaters keep the full basin list.
@@ -7302,25 +7370,74 @@ class WeatherLauncherApp(QMainWindow):
     # picks fail at render time with "no pass for storm". So we probe
     # /products/summary via `sat.py --mw-availability` and gray out everything
     # the selected cyclone can't actually draw.
+    #
+    # Existence is only half the gate, though. tcweb keeps a storm's whole
+    # history, so "available" includes a 91 GHz pass from 20 hours and two
+    # intensity changes ago -- imagery that will render happily and describe a
+    # cyclone that no longer exists. So each product is also classed by the age
+    # of its newest pass, and the stale ones are held behind the "Fresh only"
+    # switch instead of sitting in the menu looking identical to a live pass.
 
-    def _refresh_mw_availability(self):
+    # Age thresholds in hours: (aging, stale). What counts as "old" depends on
+    # how often the sensor can revisit, so this is keyed on the SENSOR of the
+    # newest pass, not the product name. ABI/AHI stare continuously and deliver
+    # every ~10 min, so an hour-old geostationary frame already means the feed
+    # stopped following this storm. A polar orbiter manages a couple of passes a
+    # day, so 6 h is merely aging and 12 h is where it stops describing the storm
+    # as it is now. (Product name is the wrong discriminator here: 'Infrared' and
+    # 'Visible' arrive from BOTH goes-18/abi every 10 min and NOAA-20/viirs twice
+    # a day, and 'Night-Vis'/'TrueColor' are VIIRS-only -- judging those on the
+    # geostationary budget would mark them permanently stale, since VIIRS can
+    # never beat 3 hours.)
+    _MW_AGE_LIMITS_POLAR = (6.0, 12.0)
+    _MW_AGE_LIMITS_GEO = (1.0, 3.0)
+    _MW_GEO_SENSORS = frozenset({"abi", "ahi", "seviri", "ami", "agri", "imager"})
+    _MW_AVAIL_TTL = 300.0      # seconds before a cached probe is re-run
+
+    def _mw_tick(self):
+        """Once-a-minute upkeep for the microwave menu: re-paint the age tags so
+        they keep counting up (a product sitting at 11.8h must not still read
+        green half an hour later), and re-probe once the cache outlives its TTL.
+        Retries on a failed probe too -- _mw_avail is None then, and without a
+        retry the menu would stay ungated until the user touched it. A no-op off
+        the tcweb floater, so it costs nothing on the GOES sectors."""
+        if self._current_region() != "tcweb_floater":
+            return
+        if (self._selected_storm_arg()
+                and time.monotonic() - self._mw_avail_at > self._MW_AVAIL_TTL):
+            self._refresh_mw_availability(force=True)
+        else:
+            self._apply_mw_availability()
+
+    def _refresh_mw_availability(self, force=False):
         """Re-gate the microwave product menu for the currently selected storm,
-        probing tcweb in a worker thread if this storm isn't cached yet. Cheap
-        and idempotent: a no-op off the tcweb floater, and the cached map is
-        re-applied without a network round-trip when only the menu was rebuilt."""
+        probing tcweb in a worker thread if this storm isn't cached yet (or the
+        cache has gone stale). Cheap and idempotent: a no-op off the tcweb
+        floater, and the cached map is re-applied without a network round-trip
+        when only the menu was rebuilt. `force` re-probes regardless of cache."""
         if self._current_region() != "tcweb_floater":
             self._apply_mw_availability()      # un-gate any other menu
             return
         storm = self._selected_storm_arg()
         if not storm:                          # nothing picked -> everything open
             self._mw_avail, self._mw_avail_storm = None, None
+            self._mw_avail_at = 0.0
             self._apply_mw_availability()
             return
-        if storm == self._mw_avail_storm:      # already probed this storm
+        fresh_cache = (storm == self._mw_avail_storm
+                       and self._mw_avail is not None
+                       and time.monotonic() - self._mw_avail_at <= self._MW_AVAIL_TTL)
+        if fresh_cache and not force:          # already probed this storm, recently
             self._apply_mw_availability()
             return
 
-        self._mw_avail, self._mw_avail_storm = None, storm
+        # Re-probing the SAME storm keeps the existing map on screen: dropping it
+        # would un-gate the whole menu for the second or two the probe takes, and
+        # the every-5-minute refresh would flash every stale product back to
+        # selectable. A different storm has no valid map, so that one clears.
+        if storm != self._mw_avail_storm:
+            self._mw_avail = None
+        self._mw_avail_storm = storm
         self._mw_avail_seq += 1
         seq = self._mw_avail_seq
         basin = self._selected_basin()
@@ -7331,27 +7448,40 @@ class WeatherLauncherApp(QMainWindow):
             return
 
         def _work():
-            avail = {}
+            avail, descs = {}, {}
             try:
                 out = subprocess.run(
                     [sys.executable, script, "--mw-availability",
                      "--storm", storm, "--basin", basin],
                     capture_output=True, text=True, timeout=90)
                 for ln in (out.stdout or "").splitlines():
+                    if ln.startswith("MWDESC "):
+                        parts = ln[7:].split("|")
+                        if len(parts) >= 3 and parts[2].strip():
+                            descs[parts[0]] = parts[2].strip()
+                        continue
                     if not ln.startswith("MWPROD "):
                         continue
                     parts = ln[7:].split("|")
                     if len(parts) < 5:
                         continue
                     prod, plat, sens, count, latest = parts[:5]
-                    # Rows arrive newest-first, so the first hit per product is
-                    # the freshest platform -- keep it, just sum the frame counts.
-                    row = avail.setdefault(prod, {"platform": plat, "sensor": sens,
-                                                  "count": 0, "latest": latest})
                     try:
-                        row["count"] += int(count)
+                        n = int(count)
                     except ValueError:
-                        pass
+                        n = 0
+                    # Keep every platform as its own row. Frame counts are NOT
+                    # pooled: an animation walks one platform's records by
+                    # offset, so three F17 frames plus two GMI frames is a
+                    # 3-frame loop, not a 5-frame one. Rows arrive newest-first,
+                    # so the first per product is the freshest platform.
+                    entry = avail.setdefault(prod, {"platforms": []})
+                    entry["platforms"].append(
+                        {"platform": plat, "sensor": sens, "count": n, "latest": latest})
+                for entry in avail.values():
+                    top = entry["platforms"][0]
+                    entry.update(platform=top["platform"], sensor=top["sensor"],
+                                 count=top["count"], latest=top["latest"])
             except Exception as e:
                 print(f"tcweb availability probe failed: {e}", file=sys.stderr)
                 avail = None                    # unknown -> leave the menu open
@@ -7359,24 +7489,40 @@ class WeatherLauncherApp(QMainWindow):
             def _apply():
                 if seq != self._mw_avail_seq:   # a newer probe already won
                     return
-                self._mw_avail = avail
+                # Stamp either way, so a failing probe retries once per TTL
+                # instead of on every one-minute tick.
+                self._mw_avail_at = time.monotonic()
+                if descs:
+                    self._mw_desc = descs
+                # A hiccup on REFRESH keeps the map we already had -- throwing a
+                # good map away over one failed round-trip would un-gate the menu
+                # and undo the whole point. Only a first probe falls open.
+                if not (avail is None and self._mw_avail is not None):
+                    self._mw_avail = avail
                 self._apply_mw_availability()
             self.sig_invoke.emit(_apply)
 
         threading.Thread(target=_work, daemon=True).start()
 
     def _apply_mw_availability(self, probing=False):
-        """Paint the current availability map onto the product combo: unavailable
-        products go disabled + faint (and unselectable in the popup), available
-        ones get their platform/sensor and frame age appended so you can see at a
-        glance which pass you'd be pulling. Falls fully open when availability is
-        unknown (no storm, probe in flight, or probe failed)."""
+        """Paint the current availability map onto the product combo.
+
+        Three states per product, not two: products with no pass at all go
+        disabled + faint; products whose newest pass has aged past the stale
+        threshold go disabled too while "Fresh only" is on, tagged 'STALE' with
+        their age so it's clear they exist and why they're locked; everything
+        current stays selectable, labelled with pass age, platform and usable
+        frame depth, and tinted normal when fresh or amber once aging. Falls fully
+        open when availability is unknown (no storm, probe in flight, or probe
+        failed) -- a network hiccup must never stand between you and an image."""
         region = self._current_region()
         model = self.sat_product.model()
         is_mw = region == "tcweb_floater"
         products = self.sat_product_codes.get(region, {})
         gate = self._mw_avail if is_mw else None
+        fresh_only = self.sat_mw_fresh.isChecked()
 
+        n_stale = 0
         first_ok = None
         for i in range(self.sat_product.count()):
             item = model.item(i) if hasattr(model, "item") else None
@@ -7389,61 +7535,214 @@ class WeatherLauncherApp(QMainWindow):
                 if item is not None:
                     item.setEnabled(True)
                     item.setForeground(QColor(C("text")))
-                    item.setToolTip("")
+                    item.setToolTip(self._mw_desc.get(code, "") if is_mw else "")
                 continue
             base = f"{code} - {products.get(code, '')}"
             row = gate.get(code)
-            ok = row is not None
+            desc = self._mw_desc.get(code, "")
+
+            if row is None:
+                self.sat_product.setItemText(i, f"{base}   [no pass]")
+                if item is not None:
+                    item.setEnabled(False)
+                    item.setForeground(QColor(C("text_faint")))
+                    item.setToolTip(
+                        (f"{desc}\n\n" if desc else "") +
+                        "No pass carrying this product for the selected storm — "
+                        "check '⧗ Next passes' for when one is due.")
+                continue
+
+            cls = self._mw_row_class(row)
+            stale = cls == "stale"
+            n_stale += stale
+            ok = not (stale and fresh_only)
             if ok and first_ok is None:
                 first_ok = i
+            n_plat = len(row.get("platforms") or [row])
+            plat_tag = f"{row['platform']}+{n_plat - 1}" if n_plat > 1 else row["platform"]
             self.sat_product.setItemText(
-                i, f"{base}   [{self._mw_age_str(row['latest'])} · {row['platform']}]"
-                if ok else f"{base}   [no pass]")
+                i, f"{base}   [{self._mw_age_str(row['latest'])} · {plat_tag}"
+                   f"{' · STALE' if stale else ''}]")
             if item is not None:
                 item.setEnabled(ok)
-                item.setForeground(QColor(C("text") if ok else C("text_faint")))
+                item.setForeground(QColor(
+                    C("text_faint") if not ok
+                    else C("text") if cls == "fresh"
+                    else C("warning") if cls == "aging"
+                    else C("danger")))
                 item.setToolTip(
-                    f"{row['count']} frame(s) from {row['platform']}/{row['sensor']} — "
-                    f"latest {row['latest']} UTC" if ok else
-                    "No pass carrying this product for the selected storm — "
-                    "check '⧗ Next passes' for when one is due")
+                    (f"{desc}\n\n" if desc else "") +
+                    f"Newest: {row['platform']}/{row['sensor']} at {row['latest']} UTC "
+                    f"({self._mw_age_str(row['latest'])} old), "
+                    f"{row['count']} frame(s) deep.\n"
+                    + (f"Also on: "
+                       + ", ".join(f"{p['platform']} ({self._mw_age_str(p['latest'])})"
+                                   for p in (row.get('platforms') or [])[1:5])
+                       + "\n" if n_plat > 1 else "")
+                    + ("This pass is too old to describe the storm's current "
+                       "structure — uncheck 'Fresh only' to use it anyway."
+                       if stale else ""))
 
         # Status readout + don't leave a dead product selected.
-        self.sat_mw_status.setVisible(is_mw)
+        for w in (self.sat_mw_status, self.sat_mw_platform,
+                  self.sat_mw_fresh, self.sat_mw_refresh_btn):
+            w.setVisible(is_mw)
         if not is_mw:
             return
         if probing:
             self.sat_mw_status.setText("checking passes…")
             self.sat_mw_status.setToolTip("")
         elif gate is None:
-            self.sat_mw_status.setText("pick a storm to filter products")
-            self.sat_mw_status.setToolTip(
-                "With a storm selected, products the NRL tcweb archive has no pass "
-                "for are grayed out.")
+            # No map. Distinguish "you haven't told me which storm" from "I asked
+            # and couldn't find out" -- telling someone to pick a storm they've
+            # already picked just reads as a broken readout.
+            if self._selected_storm_arg():
+                self.sat_mw_status.setText("availability unknown — menu open")
+                self.sat_mw_status.setToolTip(
+                    "Couldn't reach the NRL tcweb archive to check which passes this "
+                    "storm has, so nothing is filtered and every product is "
+                    "selectable. Hit ⟳ to try again.")
+            else:
+                self.sat_mw_status.setText("pick a storm to filter products")
+                self.sat_mw_status.setToolTip(
+                    "With a storm selected, products the NRL tcweb archive has no "
+                    "pass for are grayed out, and passes too old to be "
+                    "representative are held behind 'Fresh only'.")
         else:
-            n_ok = sum(1 for c in products if c in gate)
-            self.sat_mw_status.setText(f"{n_ok}/{len(products)} products available")
+            n_live = sum(1 for c in products
+                         if c in gate and self._mw_row_class(gate[c]) != "stale")
+            if not gate:
+                # Storm resolved but tcweb has nothing for it -- usually a freshly
+                # numbered invest that no orbiter has crossed yet.
+                self.sat_mw_status.setText("no imagery for this storm yet")
+            else:
+                bits = [f"{n_live}/{len(products)} current"]
+                if n_stale:
+                    bits.append(f"{n_stale} stale")
+                self.sat_mw_status.setText(" · ".join(bits))
             self.sat_mw_status.setToolTip(
                 "Grayed-out products have no pass for this storm in the NRL tcweb "
-                "archive. Hit '⧗ Next passes' for when the next overpass is due.")
-            cur = self.sat_product.currentText().split(" - ")[0].strip()
-            if cur not in gate:
-                # Prefer the money products (eyewall / RI ring) when bumping off a
-                # dead selection, else just the first thing this storm actually has.
-                pick = next((c for c in ("color89", "color37", "89pct", "37V", "color91")
-                             if c in gate), None)
-                idx = (self.sat_product.findText(f"{pick} - ", Qt.MatchFlag.MatchStartsWith)
-                       if pick else -1)
-                if idx < 0:
-                    idx = first_ok if first_ok is not None else -1
-                if idx >= 0:
-                    self.sat_product.setCurrentIndex(idx)
+                "archive; red 'STALE' ones have a pass, but one too old to reflect "
+                "the current structure (microwave >12 h, geostationary >3 h). Hit "
+                "'⧗ Next passes' for when the next overpass is due.")
+            self._bump_dead_mw_selection(gate, fresh_only, first_ok)
+        self._sync_mw_platforms()
+
+    def _bump_dead_mw_selection(self, gate, fresh_only, first_ok):
+        """Move off a product this storm can't draw. Prefers the money products
+        (eyewall / RI ring), then any current pass, and only then -- if the storm
+        has nothing current at all -- the freshest stale pass, so the picker is
+        never left sitting on a selection that would fail at render time."""
+        def _live(code):
+            row = gate.get(code)
+            if row is None:
+                return False
+            if not fresh_only:
+                return True
+            return self._mw_row_class(row) != "stale"
+
+        cur = self.sat_product.currentText().split(" - ")[0].strip()
+        if _live(cur):
+            return
+        pick = next((c for c in ("color89", "color37", "89pct", "37V", "color91")
+                     if _live(c)), None)
+        idx = (self.sat_product.findText(f"{pick} - ", Qt.MatchFlag.MatchStartsWith)
+               if pick else -1)
+        if idx < 0:
+            idx = first_ok if first_ok is not None else -1
+        if idx < 0 and gate:
+            # Everything this storm has is stale. Land on the freshest of them
+            # rather than leaving a '[no pass]' product selected -- with 'Fresh
+            # only' still on, Generate will explain the block.
+            newest = max(gate, key=lambda c: gate[c]["latest"] or "")
+            idx = self.sat_product.findText(f"{newest} - ",
+                                            Qt.MatchFlag.MatchStartsWith)
+        if idx >= 0:
+            self.sat_product.setCurrentIndex(idx)
+
+    def _sync_mw_platforms(self):
+        """Repopulate the platform pin for the selected product: 'Auto' plus one
+        entry per bird that carries it, newest first, each showing sensor, pass age
+        and frame depth. Keeps the current pin if that bird still has the product,
+        otherwise falls back to Auto (a pin from the last product is meaningless)."""
+        if self._current_region() != "tcweb_floater":
+            return
+        code = self.sat_product.currentText().split(" - ")[0].strip()
+        row = (self._mw_avail or {}).get(code)
+        rows = (row or {}).get("platforms") or []
+        prev = self._selected_mw_platform()
+        labels = ["Auto (freshest)"]
+        self._mw_platform_map = {}
+        for p in rows:
+            # Tag each bird's own age class: 'Auto' hides the fact that the
+            # second entry down may be a day old, and pinning it is a deliberate
+            # choice that deserves to be labelled as such.
+            cls = self._mw_row_class(p)
+            label = (f"{p['platform']} / {p['sensor']} · "
+                     f"{self._mw_age_str(p['latest'])} · {p['count']}f"
+                     + ("  ⚠ stale" if cls == "stale" else ""))
+            self._mw_platform_map[label] = p["platform"]
+            labels.append(label)
+        self.sat_mw_platform.blockSignals(True)
+        self.sat_mw_platform.clear()
+        self.sat_mw_platform.addItems(labels)
+        keep = next((lab for lab, plat in self._mw_platform_map.items()
+                     if plat == prev), None)
+        self.sat_mw_platform.setCurrentText(keep or labels[0])
+        self.sat_mw_platform.blockSignals(False)
+        self.sat_mw_platform.setEnabled(len(labels) > 1)
+
+    def _selected_mw_platform(self):
+        """The pinned tcweb platform, or None for Auto."""
+        return getattr(self, "_mw_platform_map", {}).get(
+            self.sat_mw_platform.currentText())
+
+    def _selected_mw_row(self, code=None):
+        """Availability row for `code` (default: the selected product) narrowed to
+        the pinned platform, or the freshest row when Auto / when the pin names a
+        bird that doesn't carry this product. None if unknown or absent.
+
+        `code` is explicit rather than always read off the combo so callers can
+        ask about a specific product without silently getting the pin belonging
+        to whatever happens to be selected."""
+        if code is None:
+            code = self.sat_product.currentText().split(" - ")[0].strip()
+        row = (self._mw_avail or {}).get(code)
+        if row is None:
+            return None
+        plat = self._selected_mw_platform()
+        if not plat:
+            return row
+        return next((p for p in row.get("platforms") or []
+                     if p["platform"] == plat), row)
+
+    def _mw_age_class(self, sensor, mins):
+        """'fresh' / 'aging' / 'stale' for a pass `mins` old from `sensor`, which
+        picks the threshold pair (geostationary stares, polar orbiters revisit).
+        Unparseable ages count as fresh -- a bad timestamp shouldn't lock a
+        product out; an unknown sensor gets the forgiving polar budget."""
+        if mins is None:
+            return "fresh"
+        aging, stale = (self._MW_AGE_LIMITS_GEO
+                        if str(sensor or "").strip().lower() in self._MW_GEO_SENSORS
+                        else self._MW_AGE_LIMITS_POLAR)
+        hours = mins / 60.0
+        if hours > stale:
+            return "stale"
+        return "aging" if hours > aging else "fresh"
+
+    def _mw_row_class(self, row):
+        """Age class of an availability row (or of its freshest platform)."""
+        if not row:
+            return "fresh"
+        return self._mw_age_class(row.get("sensor"), self._mw_age_min(row.get("latest")))
 
     @staticmethod
-    def _mw_age_str(latest):
-        """'2026-07-25 09:28:59' -> '1.4h' / '22m' age tag, or '?' if unparseable."""
+    def _mw_age_min(latest):
+        """'2026-07-25 09:28:59' -> age in minutes, or None if unparseable.
+        Clamped at 0 so a clock skew of a few seconds never reads as negative."""
         if not latest:
-            return "?"
+            return None
         txt = str(latest).split(".")[0].strip()
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
             try:
@@ -7452,11 +7751,58 @@ class WeatherLauncherApp(QMainWindow):
             except ValueError:
                 continue
         else:
+            return None
+        return max(0.0, (datetime.now(timezone.utc) - t).total_seconds() / 60.0)
+
+    @classmethod
+    def _mw_age_str(cls, latest):
+        """'2026-07-25 09:28:59' -> '1.4h' / '22m' age tag, or '?' if unparseable."""
+        mins = cls._mw_age_min(latest)
+        if mins is None:
             return "?"
-        mins = (datetime.now(timezone.utc) - t).total_seconds() / 60.0
-        if mins < 0:
+        if mins < 1:
             return "new"
         return f"{mins:.0f}m" if mins < 90 else f"{mins / 60:.1f}h"
+
+    def _check_mw_selection(self, code):
+        """Gate a microwave Generate on what the selected product actually has.
+        Returns True to proceed. Refuses outright when this storm has no pass for
+        the product (that render can only fail), and asks first when the newest
+        pass is too old to represent the storm as it is now -- an 18-hour-old
+        89 GHz image is a real, useful picture of a cyclone that no longer looks
+        like that, so it's a confirm rather than a block. Silent when availability
+        is unknown: a failed probe must never stand between you and an image."""
+        gate = self._mw_avail
+        if gate is None:
+            return True
+        row = gate.get(code)
+        if row is None:
+            live = sorted(c for c in gate if self._mw_row_class(gate[c]) != "stale")
+            self._info(
+                "No pass for that product",
+                f"The NRL tcweb archive has no '{code}' imagery for this storm, so "
+                f"there's nothing to render.\n\n"
+                + (f"What it does have right now: {', '.join(live[:16])}"
+                   f"{'…' if len(live) > 16 else ''}\n\n" if live else
+                   "It currently has no fresh products at all.\n\n")
+                + "'⧗ Next passes' shows when the next overpass is due.")
+            return False
+        # Judge the pass we'd actually FETCH, which is the pinned platform's when
+        # one is pinned -- pinning F18 while F17 is freshest means a much older
+        # frame than the menu's headline age suggests.
+        row = self._selected_mw_row(code) or row
+        if self._mw_row_class(row) != "stale":
+            return True
+        return QMessageBox.question(
+            self, "Use a stale pass?",
+            f"The '{code}' pass this would fetch is "
+            f"{self._mw_age_str(row['latest'])} old "
+            f"({row['platform']}/{row['sensor']} at {row['latest']} UTC).\n\n"
+            f"It will render, but it shows the storm as it was, not as it is — "
+            f"convective structure and intensity may have changed since.\n\n"
+            f"Render it anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
     def _sync_glm_enabled(self, region=None):
         """Enable the GLM Lightning toggle only where flashes can actually render.
@@ -8435,6 +8781,19 @@ class WeatherLauncherApp(QMainWindow):
         prod_pos = "2" if (is_slider_sector or is_tcweb) else product_raw
         slider_args = ["--slider-product", product_raw] if is_slider_sector else []
         mw_args = ["--mw-product", product_raw] if is_tcweb else []
+        # Last line of defence for the microwave picker. The menu grays out what
+        # this storm can't draw, but the selection can still be dead -- a probe
+        # that failed leaves the menu open, and the cached map may have aged out
+        # since it was painted. Check before spending a fetch that would come
+        # back "no pass for storm".
+        mw_row = None
+        if is_tcweb:
+            mw_row = self._selected_mw_row(product_raw)
+            if not self._check_mw_selection(product_raw):
+                return
+            plat = self._selected_mw_platform()
+            if plat:
+                mw_args += ["--mw-platform", plat]
         self._anim_reset()
 
         if self.sat_animate_switch.isChecked():
@@ -8443,6 +8802,28 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 n = 12
             n = max(2, min(72, n))
+            # tcweb animations step back through ONE platform's records by
+            # offset, so a 3-record product can only ever make a 3-frame loop --
+            # asking for 12 renders 9 frames that fail. Clamp to what exists.
+            if is_tcweb and mw_row and mw_row.get("count"):
+                depth = int(mw_row["count"])
+                if depth < 2:
+                    self._info(
+                        "Only one frame available",
+                        f"'{product_raw}' has a single {mw_row['platform']} pass for this "
+                        f"storm, so there's nothing to animate.\n\nTurn Animate off for a "
+                        f"still, or pick a product with more passes (the platform box "
+                        f"shows each bird's frame depth as '…f').")
+                    return
+                if depth < n:
+                    n = depth
+                    self.sat_frames.setText(str(n))
+                    self.sat_mw_status.setText(f"frames clamped to {n} (all there is)")
+                    self.sat_mw_status.setToolTip(
+                        f"{product_raw} has {depth} {mw_row['platform']} pass(es) for this "
+                        f"storm, so the loop is {depth} frames. Asking for more would "
+                        f"render empty frames.")
+                    self._flash_widget(self.sat_frames)
             try:
                 fps = int(self.sat_fps.text())
             except (ValueError, TypeError):
