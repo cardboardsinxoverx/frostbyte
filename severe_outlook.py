@@ -9,9 +9,17 @@ geojson fetchers), the day 4-8 probabilistic outlook (new MapServer fetch,
 layers 21-25 of the same SPC_wx_outlks service the ERO/CPC charts use), and
 the categorical TSTM / MRGL lines where no hazard-specific product exists.
 The two quantities are deliberately distinct on the chart: FILLS are "% of
-GEFS members whose environment supports the hazard that day" (large numbers),
-OUTLINES are SPC's within-25-mi event probabilities (small numbers) — the
-legend says so.
+GEFS members whose environment supports the hazard within 100 km that day"
+(large numbers), OUTLINES are SPC's within-25-mi event probabilities (small
+numbers) — the legend says so.
+
+--calibrated collapses that distinction, which is the point of it: the fill
+becomes the fitted probability of a storm report within 25 mi (see
+severe_calibrate.py), plotted on SPC's own 2-45% thresholds, so the fill and
+the outlines can finally be read against each other. It refuses to run rather
+than degrade — no calibration file, a calibration fitted on a different
+gefs_severe.recipe(), or a lead with no fitted curve all produce an error or a
+blanked panel, never a raw member fraction wearing a calibrated label.
 
 Products (one PNG each):
     calendar (default)  3x5 grid: 14 day-panels + legend cell
@@ -19,7 +27,7 @@ Products (one PNG each):
 
 CLI:  severe_outlook.py {thunder|wind|hail|torn|any|all} [--animate]
           [--fps N] [--members N] [--cycle YYYYMMDDHH] [--days N]
-          [--no-spc] [--workers N] [--sector KEY]
+          [--no-spc] [--workers N] [--sector KEY] [--calibrated]
 --sector crops to a weather_maps SPC mesoscale sector (nw..se); the GEFS
 fetch and probability grids stay CONUS-wide, only the view/titles change.
 'all' renders every hazard's calendar, any-severe LAST (the GUI previews the
@@ -84,6 +92,14 @@ HAZARD_STYLE = {
     },
 }
 HAZARD_ORDER = ("thunder", "torn", "hail", "wind", "any")   # 'all' render order
+
+# Calibrated mode plots a completely different quantity — the probability of a
+# report within 25 mi, not a member fraction — and it lives in a much smaller
+# range. Reusing the raw 5-75% bands would render every calibrated day blank.
+# These are SPC's own outlook thresholds, which is the point: once calibrated,
+# the fill and the SPC outlines finally mean the same thing and can be read
+# against each other.
+CALIB_LEVELS = [2, 5, 10, 15, 30, 45]
 
 _D48_COLORS = {15: "#E6C34A", 30: "#E8963C"}   # SPC day 4-8 prob outline hues
 
@@ -210,8 +226,11 @@ def _draw_overlays(ax, overlays, frame, lw=2.0, labels=True, fontsize=8):
 def _prob_fill(ax, data, day, style):
     """Filled member-fraction bands for one day on any GeoAxes."""
     grid = data["_probs_hz"][day]
-    if not np.any(grid >= style["levels"][0]):
-        return None
+    # NaN marks a day with no fitted calibration curve; comparing it would
+    # warn, and it must read as "nothing to draw", not as zero.
+    with np.errstate(invalid="ignore"):
+        if not np.any(grid >= style["levels"][0]):
+            return None
     levels = list(style["levels"]) + [101]
     return ax.contourf(data["lon"], data["lat"], grid, levels=levels,
                        colors=style["colors"], extend="neither", alpha=0.72,
@@ -225,6 +244,13 @@ def _day_tag(window):
 
 def _meta_line(data, hazard):
     cyc = data["cycle"]
+    if data.get("_calibrated"):
+        cal = data.get("_cal") or {}
+        return (f"GEFS {cyc:%Y%m%d %HZ} · {len(data['members'])} members · "
+                f"fill = calibrated probability of a report within "
+                f"{cal.get('radius_km', 40.2):.0f} km "
+                f"(fit {cal.get('created', '?')[:10]}, "
+                f"{gs.describe_criteria(hazard)})")
     # State the neighbourhood: the fill is an NMEP, so the number means
     # "within R of here", not "at this grid point". Without the radius the
     # percentage is not interpretable.
@@ -247,10 +273,42 @@ def _legend_handles(style, drawn_levels, overlays_present):
     return handles
 
 
+def _legend_title(data):
+    # In calibrated mode the fill and the SPC outlines are the same quantity
+    # for the first time, so the legend must stop implying they are not.
+    return ("Report within 25 mi" if data.get("_calibrated")
+            else "Members with supportive env.")
+
+
+def _criteria_block(data, hazard):
+    """The small print under the legend swatches."""
+    lines, cur = [], ""
+    for part in gs.describe_criteria(hazard).split(", "):
+        cur = f"{cur}, {part}" if cur else part
+        if len(cur) > 34:
+            lines.append(cur + ",")
+            cur = ""
+    if cur:
+        lines.append(cur)
+    crit = "\n".join(lines).rstrip(",")
+    if data.get("_calibrated"):
+        cal = data.get("_cal") or {}
+        return (f"Calibrated to SPC storm reports within\n"
+                f"{cal.get('radius_km', 40.2):.0f} km "
+                f"({cal.get('created', '?')[:10]} fit).\n"
+                f"Underlying env. test (any 6-h step):\n{crit}")
+    # The neighbourhood radius belongs next to the criteria, not buried: the
+    # fill is an NMEP, so a percentage means "within R of here" and is not
+    # interpretable without R.
+    r = (data.get("recipe") or {}).get("neighborhood_km") or gs.NEIGHBORHOOD_KM
+    return (f"Env. test (any 6-h step, 12Z–12Z day,\n"
+            f"within {r:.0f} km of the point):\n{crit}")
+
+
 def render_calendar(hazard, data, overlays_by_day):
     """The flagship: 14 CONUS day-panels (3 rows x 5 cols, last cell =
     legend/criteria) on one wide canvas."""
-    style = HAZARD_STYLE[hazard]
+    style = data.get("_style_hz") or HAZARD_STYLE[hazard]
     windows = data["windows"]
     ndays = len(windows)
 
@@ -297,7 +355,11 @@ def render_calendar(hazard, data, overlays_by_day):
                  path_effects=[pe.Stroke(linewidth=2.2, foreground="black"),
                                pe.Normal()])
         if cf is None:
-            axi.text(0.5, 0.47, "quiet", transform=axi.transAxes,
+            # An empty panel because nothing was forecast and an empty panel
+            # because no curve exists for that lead are opposite statements.
+            blank = ("no calibration\nfor this lead"
+                     if k in data.get("_uncal_days", []) else "quiet")
+            axi.text(0.5, 0.47, blank, transform=axi.transAxes,
                      fontsize=8, color="#9AA0A6", style="italic",
                      ha="center", va="center", zorder=11,
                      path_effects=[pe.Stroke(linewidth=2.0,
@@ -318,7 +380,7 @@ def render_calendar(hazard, data, overlays_by_day):
     leg = ax_leg.legend(handles=handles, loc="upper left", ncol=2,
                         facecolor=wm.LAND_COLOR, edgecolor="black",
                         labelcolor="white", fontsize=7.6, borderpad=0.6,
-                        title="Members with supportive env.", fancybox=True,
+                        title=_legend_title(data), fancybox=True,
                         columnspacing=0.9, handlelength=1.3)
     leg.get_title().set_color("white")
     leg.get_title().set_fontsize(7.8)
@@ -326,22 +388,7 @@ def render_calendar(hazard, data, overlays_by_day):
     wm.outline_legend(leg)
     # Comma-aware wrap — matplotlib's wrap= keys on figure width, not the
     # axes box, so long criteria (torn) would run under the cycle stamp.
-    lines, cur = [], ""
-    for part in gs.describe_criteria(hazard).split(", "):
-        cur = f"{cur}, {part}" if cur else part
-        if len(cur) > 34:
-            lines.append(cur + ",")
-            cur = ""
-    if cur:
-        lines.append(cur)
-    crit = "\n".join(lines).rstrip(",")
-    # The neighbourhood radius belongs next to the criteria, not buried: the
-    # fill is an NMEP, so a percentage means "within R of here" and is not
-    # interpretable without R.
-    r = (data.get("recipe") or {}).get("neighborhood_km") or gs.NEIGHBORHOOD_KM
-    ax_leg.text(0.045, 0.40,
-                f"Env. test (any 6-h step, 12Z–12Z day,\n"
-                f"within {r:.0f} km of the point):\n{crit}",
+    ax_leg.text(0.045, 0.40, _criteria_block(data, hazard),
                 transform=ax_leg.transAxes, fontsize=6.4, color="#C9D4DC",
                 va="top", ha="left")
     ax_leg.text(0.045, 0.045,
@@ -360,6 +407,8 @@ def render_calendar(hazard, data, overlays_by_day):
     # the only official clock here, since the sub-bar shows the render time.
     wm.set_banner_stamp(f"GEFS RUN {data['cycle']:%H}Z")
     title = f"14-Day Severe Outlook — {style['title']}"
+    if data.get("_calibrated"):
+        title += " (Calibrated)"
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(
                                  "%d %B %Y %H:%MZ"),
@@ -378,7 +427,7 @@ def render_calendar(hazard, data, overlays_by_day):
 def render_day_frame(hazard, data, day, overlays, out_path=None):
     """Full-size single-day chart on the generate_outlook_map layout (the
     animation frame, but perfectly usable standalone)."""
-    style = HAZARD_STYLE[hazard]
+    style = data.get("_style_hz") or HAZARD_STYLE[hazard]
     w = data["windows"][day]
     fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes([0.08, 0.55 / 11, 0.86, 9.46 / 11],
@@ -432,7 +481,9 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
 
     # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
     wm.set_banner_stamp(f"GEFS RUN {data['cycle']:%H}Z")
-    title = (f"Severe Outlook Day {day + 1} — {style['title']}")
+    title = f"Severe Outlook Day {day + 1} — {style['title']}"
+    if data.get("_calibrated"):
+        title += " (Calibrated)"
     wm.draw_glass_map_header(fig, title,
                              datetime.now(timezone.utc).strftime(
                                  "%d %B %Y %H:%MZ"),
@@ -457,10 +508,43 @@ def render_day_frame(hazard, data, day, overlays, out_path=None):
 
 # --------------------------------------------------------------- drivers ---
 
-def _prepare(hazard, data):
+def _prepare(hazard, data, cal=None):
     """Stash the hazard's (ndays, ny, nx) prob stack where the renderers
-    expect it (keeps their signatures simple across hazards)."""
-    data["_probs_hz"] = data["probs"][hazard]
+    expect it (keeps their signatures simple across hazards), applying the
+    fitted calibration when one is supplied.
+
+    Days whose lead group has no fitted curve are blanked, not left raw. A
+    calendar mixing calibrated and uncalibrated panels under one legend would
+    be actively misleading — the reader has no way to tell which is which, and
+    the two differ by nearly an order of magnitude.
+    """
+    probs = data["probs"][hazard]
+    data["_style_hz"] = dict(HAZARD_STYLE[hazard])
+    data["_calibrated"] = False
+    data["_uncal_days"] = []
+    if cal is None:
+        data["_probs_hz"] = probs
+        return data
+
+    import severe_calibrate as sc
+    rid = (data.get("recipe") or {}).get("id")
+    out = np.full(probs.shape, np.nan, np.float32)
+    for d in range(probs.shape[0]):
+        if sc.curve_for(cal, hazard, d + 1) is None:
+            data["_uncal_days"].append(d)
+            continue
+        # force=True: main() already refused to enable calibrated mode on a
+        # recipe mismatch, so a silent pass-through here would mislabel a raw
+        # panel as calibrated.
+        out[d] = sc.apply_field(probs[d], hazard, d + 1, cal,
+                                recipe_id=rid, force=True)
+    data["_probs_hz"] = out
+    data["_calibrated"] = True
+    style = data["_style_hz"]
+    style["levels"] = list(CALIB_LEVELS)
+    style["colors"] = list(style["colors"])[:len(CALIB_LEVELS)]
+    while len(style["colors"]) < len(style["levels"]):    # thunder has only 5
+        style["colors"].append(style["colors"][-1])
     return data
 
 
@@ -522,6 +606,11 @@ def main():
     p.add_argument("--no-spc", action="store_true",
                    help="skip the official SPC overlay fetches")
     p.add_argument("--workers", type=int)
+    p.add_argument("--calibrated", action="store_true",
+                   help="plot the calibrated probability of a storm report "
+                        "within 25 mi instead of the raw member fraction "
+                        "(requires severe_calibrate.py fit)")
+    p.add_argument("--calibration", help="path to a calibration.json")
     p.add_argument("--sector", choices=list(wm.SPC_SECTORS),
                    help="SPC mesoscale sector crop (default full CONUS)")
     a = p.parse_args()
@@ -546,10 +635,40 @@ def main():
     data = gs.hazard_probs(cyc, ndays=a.days, members=a.members)
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
 
+    # Validate the calibration ONCE, up front, and refuse rather than degrade.
+    # A chart that silently falls back to the raw member fraction while still
+    # being labelled calibrated is the worst possible outcome here: the two
+    # differ by nearly an order of magnitude.
+    cal = None
+    if a.calibrated:
+        import severe_calibrate as sc
+        cal = sc.load(a.calibration or sc.CALIB_PATH)
+        rid = data["recipe"]["id"]
+        if cal is None:
+            print("ERROR: no calibration file. Fit one first:\n"
+                  "  python3 severe_calibrate.py fit", file=sys.stderr)
+            return 2
+        if not sc.is_usable(cal, rid):
+            print(f"ERROR: the calibration on disk was fitted on recipe "
+                  f"{cal.get('recipe_id')!r} but this product is {rid!r}, or "
+                  f"it contains no fitted curves. Re-fit after banking cycles "
+                  f"under the current recipe:\n"
+                  f"  python3 severe_verify.py backfill --start ... --yes\n"
+                  f"  python3 severe_calibrate.py fit", file=sys.stderr)
+            return 2
+        data["_cal"] = cal
+
     hazards = list(HAZARD_ORDER) if a.hazard == "all" else [a.hazard]
     n_jobs = len(hazards)
     for i, hz in enumerate(hazards):
-        _prepare(hz, data)
+        if cal is not None and not any(
+                sc.curve_for(cal, hz, d + 1) for d in range(a.days)):
+            # Every panel would read "no calibration" — emit nothing rather
+            # than a blank chart the GUI would then preview as the result.
+            print(f"skipping {hz}: no fitted curve at any lead "
+                  f"(rarer hazards need far more banked cycles)", flush=True)
+            continue
+        _prepare(hz, data, cal)
         overlays = build_overlays(hz, data["windows"], want_spc=not a.no_spc)
         if a.animate:
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")

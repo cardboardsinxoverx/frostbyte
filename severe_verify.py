@@ -50,10 +50,25 @@ LAYOUT   (under $FROSTBYTE_VERIFY_DIR/severe, default fb_paths.DATA_DIR/verify/s
     conus_mask.npz            point-in-CONUS mask for this grid (built once)
     manifest.jsonl            one JSON line appended per collection event
 
+    The forecast side does NOT have to be collected only as it happens. The
+    operational S3 bucket keeps every cycle back to GEFSv12's first operational
+    run (2020-09-23), so `backfill` can re-run past cycles into the bank and
+    fit a calibration now rather than after a season of collecting. It costs
+    ~4.5 GB per cycle, so it defaults to a dry run.
+
+    (The GEFSv12 REFORECAST is not used, despite being the obvious candidate.
+    Its CAPE and CIN are surface-based, not the 180-0 mb mixed layer this
+    engine tests, and it is 0.25-deg with 11 members. Fitting on a different
+    parcel and applying to this one would bias every curve, and per usable
+    member it is not even cheaper than the operational archive, which needs no
+    second fetch engine at all.)
+
 USAGE
     python3 severe_verify.py collect                # newest cached cycle + backfill truth
     python3 severe_verify.py collect --cycle 2026072512
     python3 severe_verify.py collect --fetch        # pull the GEFS run if not cached (~4.5 GB)
+    python3 severe_verify.py backfill --start 20210301 --months 3 4 5 6 --every 3
+    python3 severe_verify.py backfill --start 20210301 --max-cycles 20 --yes
     python3 severe_verify.py obs --days 30          # truth only, no forecast
     python3 severe_verify.py report                 # reliability / Brier / BSS
     python3 severe_verify.py report --hazard torn --csv pairs.csv
@@ -529,6 +544,110 @@ def cmd_collect(args):
     return 0 if (banked_fcst or n_obs) else 1
 
 
+# The operational S3 bucket keeps history, which is what makes the calibration
+# fittable without waiting a season for the live collector. Two hard floors:
+#   * GEFSv12 went operational on this date and the pgrb2ap5 path (and the
+#     180-0 mb CAPE/CIN messages gefs_severe wants) does not exist before it.
+#     Earlier cycles are GEFSv11 in a different layout - a different model, and
+#     not something to quietly pool into one calibration.
+#   * SPC's daily filtered report CSVs 404 before 2012, so there is no truth to
+#     pair with anyway.
+GEFS_V12_START = datetime(2020, 9, 23, tzinfo=timezone.utc)
+BYTES_PER_CYCLE = 4.5e9        # measured: 31 members x 6-hourly to f342
+
+
+def cmd_backfill(args):
+    """Re-run past operational cycles into the bank.
+
+    The forecast side is the perishable half (see the module docstring): a cycle
+    that was never banked can only be recovered by re-downloading the run. At
+    ~4.5 GB each that is a real cost, so this defaults to a DRY RUN and prints
+    what it would pull.
+    """
+    import gefs_severe as gs
+    _ensure_dirs()
+    lats, lons = grid()
+    conus_mask(lats, lons)
+
+    start = datetime.strptime(args.start, "%Y%m%d").replace(tzinfo=timezone.utc)
+    end = (datetime.strptime(args.end, "%Y%m%d").replace(tzinfo=timezone.utc)
+           if args.end else
+           datetime.now(timezone.utc) - timedelta(days=REFETCH_DAYS))
+    if start < GEFS_V12_START:
+        log.warning("start clamped to %s - GEFSv12's first operational cycle; "
+                    "earlier runs are a different model in a different layout",
+                    GEFS_V12_START.strftime("%Y-%m-%d"))
+        start = GEFS_V12_START
+
+    months = set(args.months) if args.months else None
+    hours = sorted(set(args.hours))
+    want = []
+    day = start
+    while day <= end:
+        if (months is None or day.month in months) and \
+                ((day - start).days % max(args.every, 1) == 0):
+            for h in hours:
+                cyc = day.replace(hour=h)
+                if cyc > end:
+                    continue
+                if os.path.exists(os.path.join(FCST_DIR, f"{cyc:%Y%m%d%H}.npz")) \
+                        and not args.force:
+                    continue                          # already banked; resume
+                want.append(cyc)
+        day += timedelta(days=1)
+    if args.max_cycles:
+        want = want[:args.max_cycles]
+
+    gb = len(want) * BYTES_PER_CYCLE / 1e9
+    print(f"{len(want)} cycle(s) to bank: "
+          + (f"{want[0]:%Y%m%d%H} .. {want[-1]:%Y%m%d%H}" if want else "-"))
+    print(f"estimated download: {gb:,.0f} GB "
+          f"(~{BYTES_PER_CYCLE/1e9:.1f} GB per cycle, bandwidth-bound)")
+    if not want:
+        return 1
+    if not args.yes:
+        print("\nDRY RUN. Re-run with --yes to actually fetch. Consider "
+              "--months 3 4 5 6 --every 3 to sample the severe season, and "
+              "--max-cycles to bound a first batch.")
+        return 0
+
+    banked = 0
+    for i, cyc in enumerate(want, 1):
+        tag = f"{cyc:%Y%m%d%H}"
+        print(f"[{i}/{len(want)}] {tag}", flush=True)
+        try:
+            gs.fetch_cycle(cyc, ndays=args.days, workers=args.workers)
+            if bank_forecast(cyc, ndays=args.days,
+                             with_ingredients=not args.no_ingredients,
+                             force=args.force):
+                banked += 1
+        except Exception as e:                        # noqa: BLE001 - one dead
+            log.error("%s failed (%s: %s)", tag, type(e).__name__, e)
+        finally:
+            # Non-negotiable: a backfill run would otherwise leave one member
+            # cache per cycle on disk and fill the volume within a few dozen
+            # cycles. gefs_severe's own pruner deliberately spares anything
+            # touched in the last 12 h, which is every directory we just wrote.
+            if not args.keep_cache:
+                import shutil
+                shutil.rmtree(os.path.join(gs.CACHE_ROOT, tag),
+                              ignore_errors=True)
+        # Truth for the days this cycle forecast. Cheap, and a banked forecast
+        # with no obs to pair against is dead weight.
+        for k in range(args.days):
+            d = (cyc.replace(hour=12) + timedelta(days=k)).date()
+            if d >= datetime.now(timezone.utc).date():
+                break
+            try:
+                bank_obs(d, lats, lons)
+            except Exception as e:                    # noqa: BLE001
+                log.warning("obs %s failed (%s)", d, e)
+
+    _manifest({"event": "backfill", "requested": len(want), "banked": banked})
+    print(f"\nbanked {banked}/{len(want)} cycles")
+    return 0 if banked else 1
+
+
 def cmd_obs(args):
     _ensure_dirs()
     lats, lons = grid()
@@ -538,24 +657,25 @@ def cmd_obs(args):
     return 0 if n else 1
 
 
-def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
-    """[(lead_day, lead_hours, recipe_id, prob array, obs bool array)] over
-    everything banked.
+def iter_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
+    """Yield one dict per banked (cycle, lead-day) that has truth to match it:
 
-    `min_lead_hours` drops windows that had already begun when the model ran —
-    an 18Z cycle's day 1 starts 6 h in the past, and scoring it as a forecast
-    inflates day-1 skill. Older banks without the field get it recomputed from
-    the 12Z window convention.
+        {'cycle','lead','lead_hours','recipe_id','prob','obs'}
 
-    `recipe` restricts to one recipe id. Callers that intend to FIT anything
-    must pass one: pooling probabilities built under different criteria or
-    neighbourhoods averages two different products into a curve describing
-    neither.
+    `prob` is a fraction (not %) and `obs` a bool array, both already reduced
+    to the CONUS mask. The cycle is carried because any honest cross-validation
+    has to split on it: points inside one convective day are enormously
+    correlated, so a random split over points leaks the answer across folds and
+    reports a skill the product does not have.
     """
+    for rec in _load_records(hazard, mask, leads, min_lead_hours, recipe):
+        yield rec
+
+
+def _load_records(hazard, mask, leads, min_lead_hours, recipe):
     obs_field = HAZARD_OBS.get(hazard)
     if obs_field is None:
-        return []
-    pairs = []
+        return
     for name in sorted(os.listdir(FCST_DIR)) if os.path.isdir(FCST_DIR) else []:
         if not name.endswith(".npz"):
             continue
@@ -566,17 +686,16 @@ def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
                     continue
                 probs = f[key].astype(np.float32)
                 day_start = [str(d) for d in f["day_start"]]
-                lead_h = (f["lead_hours"].tolist() if "lead_hours" in f
-                          else None)
-                # Banked before recipe stamping: a known-unknown, not a match.
+                lead_h = f["lead_hours"].tolist() if "lead_hours" in f else None
                 rid = str(f["recipe_id"]) if "recipe_id" in f else "legacy"
         except Exception as e:                        # noqa: BLE001
             log.warning("unreadable forecast %s (%s)", name, e)
             continue
         if recipe and rid != recipe:
             continue
+        cycle = name[:-4]
         if lead_h is None:
-            cyc = datetime.strptime(name[:-4], "%Y%m%d%H").replace(tzinfo=timezone.utc)
+            cyc = datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
             lead_h = [(datetime.strptime(d, "%Y%m%d").replace(
                 hour=12, tzinfo=timezone.utc) - cyc).total_seconds() / 3600.0
                 for d in day_start]
@@ -597,9 +716,27 @@ def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
                     truth = o[okey]
             except Exception:                         # noqa: BLE001
                 continue
-            pairs.append((lead, float(lead_h[k]), rid,
-                          probs[k][mask] / 100.0, truth[mask]))
-    return pairs
+            yield {"cycle": cycle, "day": ymd, "lead": lead,
+                   "lead_hours": float(lead_h[k]), "recipe_id": rid,
+                   "prob": probs[k][mask] / 100.0, "obs": truth[mask]}
+
+
+def _load_pairs(hazard, mask, leads=None, min_lead_hours=0.0, recipe=None):
+    """[(lead_day, lead_hours, recipe_id, prob array, obs bool array)] over
+    everything banked.
+
+    `min_lead_hours` drops windows that had already begun when the model ran —
+    an 18Z cycle's day 1 starts 6 h in the past, and scoring it as a forecast
+    inflates day-1 skill. Older banks without the field get it recomputed from
+    the 12Z window convention.
+
+    `recipe` restricts to one recipe id. Callers that intend to FIT anything
+    must pass one: pooling probabilities built under different criteria or
+    neighbourhoods averages two different products into a curve describing
+    neither.
+    """
+    return [(r["lead"], r["lead_hours"], r["recipe_id"], r["prob"], r["obs"])
+            for r in _load_records(hazard, mask, leads, min_lead_hours, recipe)]
 
 
 def _brier(p, o):
@@ -749,6 +886,28 @@ def main(argv=None):
     c.add_argument("--no-ingredients", action="store_true")
     c.add_argument("--force", action="store_true", help="rebank an existing cycle")
     c.set_defaults(func=cmd_collect)
+
+    b = sub.add_parser("backfill", help="re-run past operational cycles into "
+                                        "the bank (dry run unless --yes)")
+    b.add_argument("--start", required=True, help="YYYYMMDD (>= 20200923)")
+    b.add_argument("--end", help="YYYYMMDD (default: today - REFETCH_DAYS, so "
+                                 "the truth has settled)")
+    b.add_argument("--hours", type=int, nargs="*", default=[0],
+                   choices=[0, 6, 12, 18],
+                   help="which cycles per day (default 00Z only)")
+    b.add_argument("--every", type=int, default=1, help="day stride")
+    b.add_argument("--months", type=int, nargs="*",
+                   help="restrict to these months, e.g. 3 4 5 6")
+    b.add_argument("--max-cycles", type=int, help="bound a first batch")
+    b.add_argument("--days", type=int, default=14)
+    b.add_argument("--workers", type=int)
+    b.add_argument("--keep-cache", action="store_true",
+                   help="keep each cycle's ~GB member cache (default: delete "
+                        "it after banking, or the volume fills)")
+    b.add_argument("--no-ingredients", action="store_true")
+    b.add_argument("--force", action="store_true", help="rebank existing cycles")
+    b.add_argument("--yes", action="store_true", help="actually fetch")
+    b.set_defaults(func=cmd_backfill)
 
     o = sub.add_parser("obs", help="backfill storm-report truth only")
     o.add_argument("--days", type=int, default=BACKFILL_DAYS)
