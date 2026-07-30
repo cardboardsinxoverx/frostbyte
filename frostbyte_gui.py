@@ -2185,6 +2185,16 @@ class HtmlWindow(QDialog):
         self._path = path
         self._mtime = None
         self.setWindowTitle(title)
+        # Same reasoning as ServedPageWindow: a parented QDialog is a TRANSIENT
+        # window, so most window managers give it no minimize button and pin it
+        # above the main window. The Weather School is read for a long time
+        # beside a running job, not dismissed like a dialog — ask for a real
+        # top-level window with the full button set and its own taskbar entry.
+        # Still parented, so it is destroyed with the main window.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
         self.resize(*size)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3783,6 +3793,12 @@ class WeatherLauncherApp(QMainWindow):
             else:
                 win.reload_page()
             win.show()
+            # show() on an already-minimized window leaves it minimized, so
+            # re-clicking the card would look like nothing happened. Clear only
+            # the minimized bit, which restores a maximized window as maximized.
+            if win.isMinimized():
+                win.setWindowState(win.windowState()
+                                   & ~Qt.WindowState.WindowMinimized)
             win.raise_()
             win.activateWindow()
             return
