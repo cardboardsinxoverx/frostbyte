@@ -277,7 +277,7 @@ if __name__ == "__main__":
     try:
         generate_state_md(st)
     except KeyboardInterrupt:
-        logging.info("MD map cancelled by user.")
+        logging.info("MD map canceled by user.")
     except Exception as e:
         logging.error(f"MD map failed: {e}", exc_info=True)
         print(f"--- MD MAP ERROR: {e} ---")

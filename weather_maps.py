@@ -1133,7 +1133,7 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
 # flat gel bar.
 # ---------------------------------------------------------------------------
 import fb_banner
-from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
+from fb_attribution import eumetsat_credit   # EUMETSAT license para. 6 attribution
 BANNER_THEME = fb_banner.banner_enabled()
 BANNER_ACCENT = fb_banner.BANNER_ACCENT
 set_banner_stamp = fb_banner.set_stamp     # products announce an official time
@@ -6191,7 +6191,7 @@ def fetch_rap_full(extent):
         return None
 
 # Composite sectors whose second bird is Meteosat/SEVIRI (EUMETSAT Data Tailor):
-# these need EUMETSAT creds and are subject to the NRT licence-gate 403 on
+# these need EUMETSAT creds and are subject to the NRT license-gate 403 on
 # <1 h-old imagery (see sat.py fetch_seviri; not usage throttling).
 # (Mirrors sat.py's COMPOSITE_SECTORS 'birds' entries; sat is NOT importable
 # here -- see the HDF5 note in fetch_composite_wv -- so the set is duplicated.)
@@ -6200,7 +6200,7 @@ COMPOSITE_WV_TTL_MIN = 20   # reuse a fetched grid this long (GOES FD cadence is
 
 # Set by fetch_composite_wv when the grid it hands back actually contains a
 # Meteosat pane; generate_upper_air_map reads it to decide whether the EUMETSAT
-# licence para. 6 attribution belongs on the chart. A module global (rather than a
+# license para. 6 attribution belongs on the chart. A module global (rather than a
 # return value) because the regional adapters monkeypatch fetch_composite_wv and
 # thread the result through unchanged -- the flag rides along without touching
 # every wrapper's signature.
@@ -6235,7 +6235,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
 
     Same protections as the tropical scripts' fetch_composite_ir:
       * cross-agency sectors bail early without EUMETSAT creds, and honor the
-        shared /tmp 403 memo (an NRT licence-gate 403 that survives even
+        shared /tmp 403 memo (an NRT license-gate 403 that survives even
         fetch_seviri's aged-slot fallback parks ALL composite fetches on
         their fallbacks for 15 min);
       * the fetch window is padded ±4° so view aspect-padding never exposes
@@ -6259,7 +6259,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
             return None
         try:
             if os.path.exists(_memo) and (_time.time() - os.path.getmtime(_memo) < 15 * 60):
-                logging.info("Composite WV: EUMETSAT 403 memo fresh (NRT licence gate); falling back to single-bird.")
+                logging.info("Composite WV: EUMETSAT 403 memo fresh (NRT license gate); falling back to single-bird.")
                 return None
         except OSError:
             pass
@@ -12677,7 +12677,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                 transform=ccrs.PlateCarree(), cmap=wv_cmap, norm=norm,
                                 zorder=1.5, alpha=0.90, interpolation='nearest')
 
-            # EUMETSAT licence para. 6: the Atlantic sectors blend a Meteosat pane
+            # EUMETSAT license para. 6: the Atlantic sectors blend a Meteosat pane
             # into this grid (flag set by fetch_composite_wv, which is the one place
             # that knows the sector -- the ATL adapter monkeypatches the wrapper but
             # still calls through). GOES-only grids stay uncredited.
@@ -12744,7 +12744,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
 
             # Same single-bird slot serves GOES Ch9 (CONUS) and Meteosat IODC (the
             # Mideast adapter patches fetch_goes_ch9); only the latter sets the flag,
-            # so only the latter earns the EUMETSAT licence para. 6 attribution.
+            # so only the latter earns the EUMETSAT license para. 6 attribution.
             if _EUMETSAT_IN_FRAME:
                 ax.text(0.005, 0.006, eumetsat_credit(), transform=ax.transAxes,
                         fontsize=6.5, color='#D8DCE0', ha='left', va='bottom',

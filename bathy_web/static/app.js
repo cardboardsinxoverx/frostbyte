@@ -273,7 +273,7 @@ function profileChart(prof) {
       text-anchor="${x(dist[di]) > plot.left + plot.w * 0.7 ? "end" : "middle"}">${num(-elev[di])} m</text>`;
 
   const svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
-      aria-label="Seabed profile along the track, ${num(prof.total_m / 1000, 1)} kilometres">
+      aria-label="Seabed profile along the track, ${num(prof.total_m / 1000, 1)} kilometers">
     ${grid}
     ${water}${seabed}${land}
     <line class="sealevel" x1="${plot.left}" x2="${plot.left + plot.w}" y1="${y(0)}" y2="${y(0)}"/>

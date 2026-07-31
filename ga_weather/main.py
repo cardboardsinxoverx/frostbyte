@@ -211,6 +211,6 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Process cancelled by user.")
+        logger.info("Process canceled by user.")
     except Exception as e:
         logger.exception("Critical Error in Main Loop")

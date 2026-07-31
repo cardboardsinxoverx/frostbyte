@@ -1,9 +1,11 @@
 # FrostByte User Guide
 
-A ~37-page practical guide to the FrostByte app: a tour of the interface, then a
-walkthrough of every product family, with real screenshots. Source-controlled and
+A ~59-page landscape practical guide to the FrostByte app: a tour of the interface, then
+a walkthrough of every product family, with real screenshots. Source-controlled and
 rebuildable (the old `FrostByte_User_Guide.pdf` at the repo root had no source and is
-superseded by this).
+superseded by this). Screenshots are live captures: UI shots come from the app itself
+(offscreen `QWidget.grab()`), product figures from the same CLI commands the GUI spawns,
+downsampled to ≤1024--1500 px 8-bit palette PNGs.
 
 ## Rebuild the PDF
 

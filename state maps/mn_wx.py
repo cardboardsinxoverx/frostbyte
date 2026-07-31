@@ -1424,7 +1424,7 @@ if __name__ == "__main__":
     try:
         generate_minnesota_weather_map() # <-- Renamed function
     except KeyboardInterrupt:
-        logging.info("Map generation cancelled by user.")
+        logging.info("Map generation canceled by user.")
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}", exc_info=True)
         print(f"--- A CRITICAL UNEXPECTED ERROR OCCURRED ---")

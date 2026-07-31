@@ -10,7 +10,7 @@ This chapter documents both, plus the reconnaissance decoders behind the recon m
 \label{sec:deepshear}
 
 Tropical-cyclone shear is the vector difference between the $200$ and
-$850\,\si{\hecto\pascal}$ winds. In FBYT it is an annulus mean about the centre
+$850\,\si{\hecto\pascal}$ winds. In FBYT it is an annulus mean about the center
 (inner radius zero, outer $270\,\si{\nmi}$); on the basin shear maps it is a smoothed
 grid field:
 \begin{equation}
@@ -20,19 +20,19 @@ grid field:
 \end{equation}
 The upshear direction $\operatorname{atan2}(-S_v,-S_u)$---opposite the shear
 vector---identifies the quadrant into which dry environmental air is drawn, used by
-the dry-air ventilation brake of \S\ref{ch:fbyt}. A single favourability mapping,
+the dry-air ventilation brake of \S\ref{ch:fbyt}. A single favorability mapping,
 shared by the basin map, the storm close-up, and the per-storm trend, bins the
 magnitude:
 
-\begin{constbox}[Deep-layer shear favourability (\texttt{\_SHEAR\_BINS})]
+\begin{constbox}[Deep-layer shear favorability (\texttt{\_SHEAR\_BINS})]
 \centering\small
 \begin{tabular}{@{}ll@{}}
 \toprule
 $S\ge27.5\ \si{\kt}$ & very unfavourable \\
 $20.0$--$27.5$ & unfavourable \\
 $12.5$--$20.0$ & neutral \\
-$7.5$--$12.5$ & favourable \\
-$<7.5$ & very favourable \\
+$7.5$--$12.5$ & favorable \\
+$<7.5$ & very favorable \\
 \bottomrule
 \end{tabular}
 \end{constbox}
@@ -95,7 +95,7 @@ $150\,\si{\meter}$ mean winds from the remarks.
 
 \begin{prodbox}
 \textbf{Products.} The basin shear maps (\texttt{tropical\_shear\_atl/epac/wpac.py}),
-the storm-centred shear close-up (\texttt{tc\_shear\_closeup.py}), the shear-trend
+the storm-centered shear close-up (\texttt{tc\_shear\_closeup.py}), the shear-trend
 and intensity-consensus diagnostics (\texttt{tc\_diagnostics.py}), and the aircraft
 reconnaissance maps and dropsonde skew-Ts (\texttt{tc\_recon.py}).
 \end{prodbox}

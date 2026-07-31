@@ -18,22 +18,31 @@ combinations.
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Bird}    & GOES-East, GOES-West, the GOES East+West and GOES+Meteosat composites, Himawari-9, Meteosat 0\degree{} and IODC, and NRL passive microwave.\\
 \textbf{Sector}  & Full disk, CONUS, regional crops, or mesoscale windows---use the map-picker button to click a sector on a locator map.\\
-\textbf{Product} & Single bands (visible, water vapour, IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, and Sandwich.\\
+\textbf{Product} & Single bands (visible, water vapor, IR) and the multispectral RGBs: GeoColor, Air Mass, Dust, Day Cloud Phase, Nighttime Microphysics, Day Convection, and Sandwich.\\
 \end{tabularx}
 \end{optbox}
 
-\shot[0.62]{sat_goes.png}{GOES-East CONUS Channel-2 reflectance. Switch the product
-drop-down to any band or RGB recipe; the maths behind each recipe is in the theory
-reference.}{fig:sat}
+\shot[0.62]{sat_goes.png}{GOES-East CONUS Channel-13 clean-window IR---the workhorse
+band that sees cloud tops day and night. Switch the product drop-down to any band or RGB
+recipe; the maths behind each recipe is in the theory reference.}{fig:sat}
 
 \noindent
 The card also has a \textbf{storm floater} row---pick a basin and an active storm (press
-the storms-refresh button to update the list) to auto-centre on it---plus toggles for the
+the storms-refresh button to update the list) to auto-center on it---plus toggles for the
 \emph{GLM} lightning overlay and a \emph{radar} overlay, a \emph{next-passes} predictor
 for the microwave birds, and an \emph{Animate} row for looped imagery.
 
 \begin{tipbox}
-\textbf{Reading the RGBs.} The multispectral recipes are powerful but their colours take
+\textbf{Microwave imagery is storm-locked.} The passive-microwave products only make
+sense centered on a cyclone, so their menu stays disabled until you pick a storm in the
+floater row. Once picked, the microwave row shows \emph{per-platform} availability, lets
+you \emph{pin} a platform to stick with one sensor, and a freshness gate greys out passes
+older than your chosen age limit---so a stale swath never masquerades as current
+structure.
+\end{tipbox}
+
+\begin{tipbox}
+\textbf{Reading the RGBs.} The multispectral recipes are powerful but their colors take
 practice. The \menu{Guides} tab holds an illustrated reading guide for each one---what
 fog, low stratus, dust, and deep convection look like, and the gotchas
 (Chapter~\ref{ch:settings}).

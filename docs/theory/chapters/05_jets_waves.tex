@@ -9,7 +9,7 @@ classification machinery, all pure \textsc{NumPy}/\textsc{SciPy}.
 \section{Vorticity, divergence, and advection}
 
 On the spherical grid with metric factors $\mathrm{d}x=a\cos\phi\,\mathrm{d}\lambda$
-and $\mathrm{d}y=a\,\mathrm{d}\phi$, the engine forms centred-difference relative
+and $\mathrm{d}y=a\,\mathrm{d}\phi$, the engine forms centered-difference relative
 vorticity and divergence (scaled to $10^{-5}\,\si{\per\second}$),
 \begin{equation}
   \zeta=\pd{v}{x}-\pd{u}{y},\qquad
@@ -51,8 +51,8 @@ Height curvature is a spherical quantity, but the axis-tracing pipeline
 hand-drawn zig-zag) is far simpler on a flat metric. FrostByte therefore performs
 the entire trace in a \emph{conformal working plane}: the height field is resampled
 onto a regular $\si{\kilo\meter}$ grid in a \verb|ccrs.Stereographic| projection,
-pole-centred when the grid wraps a full $360\degree$ of longitude or reaches
-$\lvert\phi\rvert>82\degree$, and centred on the domain centroid otherwise. Because
+pole-centered when the grid wraps a full $360\degree$ of longitude or reaches
+$\lvert\phi\rvert>82\degree$, and centered on the domain centroid otherwise. Because
 the stereographic projection is conformal, angles---and therefore the \emph{sign}
 and topology of curvature---are preserved; only lengths scale, by the local map
 factor $m(\vv{x})$. Earth-frame curvature and arc length are recovered pointwise,
@@ -74,7 +74,7 @@ wall. On grids that wrap the globe (or a polar cap) the trace is run instead on 
 isolates the migratory waves; sectored domains keep the full field. Smoothing is
 \textsc{NaN}-aware and normalized, $\tilde z=G_\sigma(z\,w)/G_\sigma(w)$ with a
 validity mask $w$, so that filling missing cells before smoothing cannot manufacture
-phantom closed centres or curvature rings along the data boundary.
+phantom closed centers or curvature rings along the data boundary.
 
 \subsection{Seeding, tracing, and pruning}
 
@@ -82,13 +82,13 @@ Axes are seeded by non-maximum suppression of $\lvert\kappa_z\rvert$ along the
 direction perpendicular to $\nabla z$---the curvature \emph{spine}---at roughly one
 seed per $400\,\si{\kilo\meter}$ (capped at $64$). Each seed is grown along the spine
 in both directions until the curvature flattens, the arc leaves the data, or it
-orbits a closed centre. The resulting traces are pruned by three geometric rules:
+orbits a closed center. The resulting traces are pruned by three geometric rules:
 
 \begin{itemize}
 \item \textbf{Convergence dedup.} Two traces whose closest approach falls below
   $300\,\si{\kilo\meter}$ are the same axis; ties are broken by depth bin, then by
   $\int\!\lvert\kappa_z\rvert\,\mathrm{d}\ell$. The two arms of a single axis passing
-  \emph{through} a closed centre (which trace as two segments that both die at the
+  \emph{through} a closed center (which trace as two segments that both die at the
   flat core) are re-\textbf{spliced} rather than discarded.
 \item \textbf{Self-scaling end-trim.} Each end is trimmed back to where the curvature
   falls below $\max\!\bigl(\kappa_0,\,0.25\,P_{80}[\kappa_z]\bigr)$ along that axis.

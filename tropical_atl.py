@@ -9,7 +9,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 import fb_banner        # broadcast banner (shared house header)
-from fb_attribution import eumetsat_credit        # EUMETSAT licence para. 6
+from fb_attribution import eumetsat_credit        # EUMETSAT license para. 6
 # --- end FrostByte paths ---
 import logging
 import re
@@ -1926,14 +1926,14 @@ def fetch_composite_ir(extent, timeout=420):
         return None
 
     temp_dir = tempfile.gettempdir()
-    # 403 memo: when EUMETSAT's NRT licence gate 403s even fetch_seviri's
+    # 403 memo: when EUMETSAT's NRT license gate 403s even fetch_seviri's
     # aged-slot fallback (see sat.py), a doomed Data Tailor attempt still costs
     # ~60 s and a wasted job. Any FrostByte process that ran into the 403 stamps
     # this marker; everyone skips straight to GeoColor until it ages out.
     _memo = os.path.join(temp_dir, "fb_comp_ir_throttled")
     try:
         if os.path.exists(_memo) and (_time.time() - os.path.getmtime(_memo) < 15 * 60):
-            print("[DEBUG] Composite IR: EUMETSAT 403 memo fresh (NRT licence gate); keeping GeoColor.")
+            print("[DEBUG] Composite IR: EUMETSAT 403 memo fresh (NRT license gate); keeping GeoColor.")
             return None
     except OSError:
         pass
@@ -4869,7 +4869,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _half = 0.5 * (_elon1 - _elon0)
         _proj_extent = [-_half, _half, extent_list[2], extent_list[3]]
         print(f"[DEBUG] {ensemble_name or title_suffix}: window crosses antimeridian "
-              f"({_elon0:.1f}..{_elon1:.1f}) -> projection re-centred on {_proj_clon:.1f}.")
+              f"({_elon0:.1f}..{_elon1:.1f}) -> projection re-centered on {_proj_clon:.1f}.")
     else:
         _map_proj_local = map_proj
         _proj_extent = None
@@ -4958,7 +4958,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                       zorder=1.0, interpolation='bilinear',
                       alpha=(0.82 if _sst_drawn else 1.0))
             _bg_drawn = True
-            _used_seviri = True     # EUMETSAT pixels on the canvas -> licence para. 6
+            _used_seviri = True     # EUMETSAT pixels on the canvas -> license para. 6
         except Exception as e:
             print(f"[DEBUG] Failed to plot composite IR background: {e}")
     if not _bg_drawn and sat_img is not None:
@@ -5805,7 +5805,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     
     ax.text(0.02, 0.98, time_str_box, transform=ax.transAxes, fontsize=11, fontweight='bold', color='white', va='top', ha='left', path_effects=text_outline, bbox=dict(facecolor=AX_COLOR, alpha=0.8, edgecolor='black', pad=5), zorder=12)
 
-    # EUMETSAT licence para. 6: mandatory attribution whenever Meteosat pixels are
+    # EUMETSAT license para. 6: mandatory attribution whenever Meteosat pixels are
     # in the published frame (composite background only -- the GeoColor fallback
     # is NOAA/CIRA and must not carry it).
     if _used_seviri:

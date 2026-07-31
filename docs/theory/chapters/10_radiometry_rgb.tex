@@ -2,7 +2,7 @@
 \label{ch:radiometry}
 
 Satellite products convert calibrated radiances into brightness temperatures,
-reflectances, and multi-band false-colour composites. FrostByte consumes calibrated
+reflectances, and multi-band false-color composites. FrostByte consumes calibrated
 Level-2 imagery where available and hand-computes the radiometry only for the SEVIRI
 raw path.
 
@@ -35,7 +35,7 @@ solar-zenith angle (\S\ref{sec:solzen}).
 
 \section{The RGB composite framework}
 
-A false-colour recipe assigns to each of the red, green, and blue channels either a
+A false-color recipe assigns to each of the red, green, and blue channels either a
 single band or a band \emph{difference}, then applies a linear stretch and a gamma.
 For a component with input $x$, lower/upper limits $(\ell,h)$, and gamma $\gamma$,
 
@@ -74,7 +74,7 @@ Day Convection & $(8{-}10,\,-35,\,5)$ & $(7{-}13,\,-5,\,60)$ & $(5{-}2,\,-0.75,\
 \noindent
 The physical logic is legible in the numbers: the Air-Mass green
 $12{-}13$ ($9.6{-}10.3\,\si{\micro\meter}$) tracks total-column ozone, its blue an
-inverted $6.2\,\si{\micro\meter}$ water-vapour band so that dry descending
+inverted $6.2\,\si{\micro\meter}$ water-vapor band so that dry descending
 stratospheric air glows red; the Dust green difference $13{-}11$ carries a
 $\gamma=2.5$ to lift the subtle silicate signal. Parallel recipe tables exist for AHI
 and SEVIRI with the appropriate native band tokens and EUMETSAT ranges.
@@ -82,7 +82,7 @@ and SEVIRI with the appropriate native band tokens and EUMETSAT ranges.
 \section{The sandwich product}
 
 The ``sandwich'' modulates a gamma-stretched visible image by an infrared
-colour-table, so that cold convective tops are tinted while warm/clear scenes stay
+color-table, so that cold convective tops are tinted while warm/clear scenes stay
 grey. With brightness temperature $T_c$ (\degC) and visible reflectance $v$,
 \begin{equation}
   w=\operatorname{clip}\!\Bigl(\frac{-20-T_c}{15},\,0,\,1\Bigr),\qquad
@@ -90,14 +90,14 @@ grey. With brightness temperature $T_c$ (\degC) and visible reflectance $v$,
   \label{eq:sandwich}
 \end{equation}
 where $v'=\bigl(v/v_{95}\bigr)^{0.55}$ is normalized to the $95$th-percentile white
-point and $\vv{C}_{\text{IR}}$ is the house infrared colour map; the IR tint feathers
+point and $\vv{C}_{\text{IR}}$ is the house infrared color map; the IR tint feathers
 in below $-20\,\degC$.
 
 \begin{prodbox}
 \textbf{Products.} The RGB composite codes (Day Cloud Phase, Air Mass, Dust, Night
 Microphysics, Day Convection, Fire, Sandwich) across GOES ABI, Himawari AHI, and
 Meteosat SEVIRI (\texttt{sat.py}); the multi-bird composite mosaics; and the SEVIRI
-raw radiance path. GeoColor true-colour is fetched pre-rendered from CIRA SLIDER and
+raw radiance path. GeoColor true-color is fetched pre-rendered from CIRA SLIDER and
 is not computed here.
 \end{prodbox}
 

@@ -217,7 +217,7 @@ if __name__ == "__main__":
     try:
         generate_state_ero(st, dy)
     except KeyboardInterrupt:
-        logging.info("ERO map cancelled by user.")
+        logging.info("ERO map canceled by user.")
     except SystemExit:
         raise
     except Exception as e:

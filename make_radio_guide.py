@@ -6,7 +6,7 @@ make_radio_guide.py — build the reading guide for the Radio Wx charts.
 Companion to make_rgb_guides.py / make_ntmicro_guide.py: the same four-page,
 dark-theme, source-faithful guide format, but for the radio-weather suite —
 
-    radio_hf.py      muf · fof2 · drap · greyline   (global HF nowcast maps)
+    radio_hf.py      muf · fof2 · drap · grayline   (global HF nowcast maps)
     space_wx.py      swx dashboard · bands · aurora (SWPC / N0NBH products)
     weather_maps.py  tropo                          (VHF/UHF ducting index)
 
@@ -216,7 +216,7 @@ def page1(pdf, save_png):
         ("muf",      "Which HF band will span a long DX path right now?"),
         ("fof2",     "Will 80/60/40 m cover my region (NVIS, 0-650 km)?"),
         ("drap",     "A flare just fired — what is blacked out, and where?"),
-        ("greyline", "When do 160/80/40 m peak toward dawn/dusk DX?"),
+        ("grayline", "When do 160/80/40 m peak toward dawn/dusk DX?"),
     ]
     rows_r = [
         ("swx",    "What are the Sun and geomagnetic field doing overall?"),
@@ -299,12 +299,12 @@ def page2(pdf, save_png):
 
 
 # ---------------------------------------------------------------------------
-# Page 3 — D-RAP, greyline, dashboard + band conditions
+# Page 3 — D-RAP, gray line, dashboard + band conditions
 # ---------------------------------------------------------------------------
 def page3(pdf, save_png):
     fig = new_page()
-    header(fig, "Blackouts, Greyline & Band Status", 3,
-           subtitle="radio_hf drap / greyline — space_wx swx / bands "
+    header(fig, "Blackouts, Gray Line & Band Status", 3,
+           subtitle="radio_hf drap / grayline — space_wx swx / bands "
                     "(NOAA SWPC · N0NBH).")
 
     y = heading(fig, 0.045, 0.822, "drap — HF radio blackout (D-RAP)")
@@ -324,7 +324,7 @@ def page3(pdf, save_png):
          "\"quiet baseline\" or \"ELEVATED — flare/proton absorption in progress\"",
          size=9, color=MUTED)
 
-    y = heading(fig, 0.045, 0.482, "greyline — the twilight DX window")
+    y = heading(fig, 0.045, 0.482, "grayline — the twilight DX window")
     y = body(fig, 0.045, y - 0.006,
              "At dawn and dusk the D layer (which needs direct sunlight) evaporates minutes "
              "ahead of the F layer's decay: absorption drops while refraction persists. The "
@@ -409,7 +409,7 @@ def page4(pdf, save_png):
          "2  bands — the quick go/no-go grid for your band, day vs night.\n"
          "3  muf (DX) or fof2 (NVIS) — pick the working band at the path midpoint.\n"
          "4  Flare on the X-ray panel? Open drap before blaming your antenna.\n"
-         "5  greyline — schedule the low-band windows at dawn/dusk.\n"
+         "5  grayline — schedule the low-band windows at dawn/dusk.\n"
          "6  Kp at 5 or more? aurora disc: sky-watching and VHF aurora scatter; expect "
          "polar-path HF flutter.\n"
          "7  VHF/UHF: tropo for ducting corridors, plus the E-skip row on bands.",

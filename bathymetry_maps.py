@@ -91,7 +91,7 @@ TITLES = {
 # skipped. The datum is the actual constraint: referenced to approximately mean
 # sea level rather than a chart datum (MLLW/LAT), so at low water the real
 # depth can be LESS than shown — which is the direction that grounds a vessel.
-DISCLAIMER = "Modelled seabed — referenced to MSL, not chart datum"
+DISCLAIMER = "Modeled seabed — referenced to MSL, not chart datum"
 
 # Default box drawn around a bare point, in degrees of latitude. ~0.5 deg is
 # about 55 km, wide enough to show the shelf/slope context a single number has
@@ -793,7 +793,7 @@ def build(args):
             w, s, e, n = _bbox_of(res.geometry)
             pts = [[(w + e) / 2.0, (s + n) / 2.0]]
             warnings.append("Location covers an area; the spot depth is taken at "
-                            "its centre.")
+                            "its center.")
         lon, lat = pts[0]
         return render_point(lat, lon, label, args.out, span=args.span,
                             max_px=min(args.max_px, 512),

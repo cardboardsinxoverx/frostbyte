@@ -512,7 +512,7 @@ if __name__ == "__main__":
     try:
         generate_fl_wwa_map(_kind)
     except KeyboardInterrupt:
-        logging.info("WWA map cancelled by user.")
+        logging.info("WWA map canceled by user.")
     except Exception as e:
         logging.error(f"WWA map failed: {e}", exc_info=True)
         print(f"--- WWA MAP ERROR: {e} ---")

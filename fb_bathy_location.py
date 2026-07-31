@@ -415,7 +415,7 @@ def parse_mgrs(spec: str) -> Resolved:
     raise LocationError(
         "MGRS is not supported. The 100 km square lettering has three "
         "column schemes and a per-zone row offset, and a subtly wrong "
-        "implementation would put you kilometres off without any error. "
+        "implementation would put you kilometers off without any error. "
         "Convert to UTM or lat/lon first, or install the 'mgrs' package and "
         "wire it into parse_mgrs()."
     )
@@ -671,7 +671,7 @@ def lookup_place(name: str) -> Resolved:
     if not hits:
         raise LocationError(
             f"No coordinates found for {name!r}. Try coordinates, or a more "
-            "specific name (a sea, bank, trench, harbour or town)."
+            "specific name (a sea, bank, trench, harbor or town)."
         )
     best = hits[0]
     if len(hits) > 1:

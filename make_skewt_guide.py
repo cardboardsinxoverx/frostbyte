@@ -357,7 +357,7 @@ def build(img_paths):
     story.append(P("Every panel, marker, color and number on the chart — "
                    "what it is, what it means, and the order to read them in.", "cov_b"))
     story.append(Spacer(1, 8))
-    story.append(P("Sample sounding: FFC (Atlanta, GA) · HRRR Analysis 0-hr · "
+    story.append(P("Sample sounding: FFC (Peachtree City, GA) · HRRR Analysis 0-hr · "
                    "2026-07-30 08Z", "cov_b"))
 
     # ---- 2 · at a glance -------------------------------------------------
@@ -405,7 +405,7 @@ def build(img_paths):
         table(["#", "Element", "What it is", "Page"], idx_rows(idx2), wids)))
     story.append(Spacer(1, 10))
     story.append(P("The sample sounding used throughout this guide is <b>FFC "
-                   "(Atlanta, Georgia), HRRR Analysis 0-hr, 2026-07-30 08Z</b> — a "
+                   "(Peachtree City, Georgia), HRRR Analysis 0-hr, 2026-07-30 08Z</b> — a "
                    "moist, lightly sheared mid-summer overnight profile. It is "
                    "deliberately unremarkable: every panel is populated, and nothing "
                    "is so extreme that it distracts from learning the layout."))

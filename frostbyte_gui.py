@@ -410,7 +410,7 @@ def build_stylesheet():
         border: 1px solid {C('cyan')};
     }}
     QCheckBox:disabled {{ color: {C('text_faint')}; }}
-    /* Grey the pill itself when disabled (a context-disabled toggle like the
+    /* Gray the pill itself when disabled (a context-disabled toggle like the
        outlook-only Hatching switch must not sit bright-cyan while grayed). The
        :checked:disabled rule wins over :checked above via higher specificity. */
     QCheckBox::indicator:disabled,
@@ -862,7 +862,7 @@ _ERROR_PATTERNS = [
      "The data isn't posted (or isn't accessible) for the requested time.",
      "Model cycles and satellite slots lag real time — often by 1-4 hours. "
      "Try an earlier cycle/hour, or try again later. (A 403 on sub-hourly "
-     "EUMETSAT imagery means the account lacks the NRT licence.)"),
+     "EUMETSAT imagery means the account lacks the NRT license.)"),
     (re.compile(r"\b429\b|Too Many Requests|status(?:\s+code)?[:=]?\s*503|"
                 r"HTTP Error 503|Service Unavailable", re.I),
      "The data source is throttling or temporarily overloaded.",
@@ -1312,8 +1312,8 @@ class ScriptRunner(QObject):
                     self.sig_preview_text.emit("\n".join(stdout_lines))
             elif self.cancelled:
                 self._set_bar(0.0)
-                self.sig_status.emit("Cancelled.")
-                self.sig_log.emit("\nCancelled by user.\n")
+                self.sig_status.emit("Canceled.")
+                self.sig_log.emit("\nCanceled by user.\n")
                 finish(False)
             else:
                 self._set_bar(0.0)
@@ -2505,12 +2505,17 @@ def _airport_items():
 
 
 def _sounding_items():
-    """Radiosonde sites + the ~1300 BUFKIT forecast sites from skewt.py /
-    skewt_fcst_sites.py, radiosonde tagged so both networks are typeable."""
+    """Radiosonde sites + the ~1300 BUFKIT forecast sites from
+    skewt_raob_sites.py / skewt_fcst_sites.py, radiosonde tagged (with the
+    hours it launches at) so both networks are typeable and it's clear which
+    ones an observed request can actually answer."""
     import sector_map as SM
-    obs = SM.load_skewt_stations()
-    items = [f"{code}  {city} — radiosonde"
-             for code, (_la, _lo, city, _ic) in sorted(obs.items())]
+    try:
+        obs, _regions = SM.load_skewt_raob_sites()
+    except Exception:                                  # noqa: BLE001
+        obs = {}
+    items = [f"{code}  {city} — radiosonde" + (f" {cyc}Z" if cyc else "")
+             for code, (_la, _lo, city, _ic, cyc) in sorted(obs.items())]
     try:
         fcst, _regions = SM.load_skewt_fcst_sites()
         items += [f"{code}  {city}"
@@ -5876,7 +5881,7 @@ class WeatherLauncherApp(QMainWindow):
             self._error(f"No excessive-rainfall map is configured for {code.upper()} yet.")
 
     def _mark_engine_availability(self, cb):
-        """Grey out engines this install cannot actually run, with the reason in
+        """Gray out engines this install cannot actually run, with the reason in
         the tooltip. Disabled beats hidden: a user who expects Claude in the list
         should see it there and be told it needs a key, not wonder where it went.
         """
@@ -9864,7 +9869,7 @@ class WeatherLauncherApp(QMainWindow):
         rv.addWidget(_section_header(
             "Radio Wx Reading Guide",
             "How to read and apply the radio-weather charts — MUF/foF2 "
-            "ceilings, D-RAP blackouts, greyline, the space-weather dashboard "
+            "ceilings, D-RAP blackouts, gray line, the space-weather dashboard "
             "and band conditions, the aurora disc, and VHF/UHF tropo ducting."))
         rb = _btn("📻  Radio Wx Charts (HF · VHF · space weather)",
                   lambda _=False: self._show_guide("radiowx", "Radio Wx Charts"),
@@ -11050,11 +11055,11 @@ class WeatherLauncherApp(QMainWindow):
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx)
         r.addWidget(_bold("HF Propagation"))
-        self.radiohf_product = _combo(["muf", "fof2", "drap", "greyline"],
+        self.radiohf_product = _combo(["muf", "fof2", "drap", "grayline"],
                                       "muf", width=110)
         r.addWidget(self.radiohf_product)
         r.addWidget(QLabel("muf/fof2 = usable freq · drap = HF blackout · "
-                           "greyline = terminator DX"))
+                           "grayline = terminator DX"))
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_radio_hf, width=60))
 
@@ -11189,14 +11194,23 @@ class WeatherLauncherApp(QMainWindow):
                         output_image_name="DYNAMIC_CONUS")
 
     def on_skewt_map_pick(self):
-        """Clickable sounding-site map (sector_map.py): dots for every station
-        in skewt.py. A pick fills the ICAO box with the station code and, if
-        the dialog's checkbox is on, plots straight away.
+        """Clickable sounding-site map (sector_map.py). A pick fills the ICAO
+        box with the station code and, if the dialog's checkbox is on, plots
+        straight away.
 
         The type combo gates the network: Observed shows only the radiosonde
         sites (the only ones that can answer an observed request), Forecast
-        adds the ~1300 model BUFKIT sites from skewt_fcst_sites.py."""
-        dlg = StationMapDialog(self, mode=self.skewt_type.currentText())
+        adds the ~1300 model BUFKIT sites from skewt_fcst_sites.py.
+
+        Observed also hands over the selected cycle, which the map needs to be
+        honest: the launch schedule is no longer 00Z/12Z everywhere, so at 06Z
+        three sites in Montana and Washington are the entire network and at 18Z
+        it's a different third of the country than at 12Z. The picker dims
+        whatever didn't fly."""
+        observed = self.skewt_type.currentText().lower().startswith("o")
+        dlg = StationMapDialog(self, mode=self.skewt_type.currentText(),
+                               cycle=self.skewt_time.currentText() if observed
+                               else None)
         if not dlg.exec() or not dlg.picked_key:
             return
         self.skewt_icao.setText(dlg.picked_key)

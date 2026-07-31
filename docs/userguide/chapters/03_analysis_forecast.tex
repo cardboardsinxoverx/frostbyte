@@ -22,7 +22,7 @@ reads at a glance.
 
 Below the regional rows, a \menu{POLAR} section holds the \emph{round} circumpolar
 charts: an \menu{N-POLAR} row for the whole Arctic and an \menu{S-POLAR} row for the
-whole Antarctic, each on a pole-centred stereographic disc with analysis products and
+whole Antarctic, each on a pole-centered stereographic disc with analysis products and
 forecast hours. (The \menu{ANTARCTICA} and \menu{ARCTIC} rows above them draw the
 rectangular \emph{sector} maps---Greenland, the Ross Sea, and so on.)
 
@@ -30,7 +30,7 @@ rectangular \emph{sector} maps---Greenland, the Ross Sea, and so on.)
 \textbf{Eastern-Pacific basins.} \menu{EPAC} (the East Pacific out to $140\degree$W) and
 \menu{CPAC} (the Central Pacific, $140\degree$W to the dateline) draw the same product
 catalogue as the other ocean basins over the National Hurricane Center and Central Pacific
-Hurricane Center windows, using GOES-West water vapour for the $500\,$mb imagery. They are
+Hurricane Center windows, using GOES-West water vapor for the $500\,$mb imagery. They are
 the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropical}.
 \end{tipbox}
 
@@ -48,14 +48,14 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Overlay switches (analysis card)]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\emph{Station models} & Full AWC-style METAR station plots on any region's surface analysis---sky cover coloured by flight category, temperature/dewpoint, present weather, and wind barb per station, thinned automatically to match the zoom.\\
+\emph{Station models} & Full AWC-style METAR station plots on any region's surface analysis---sky cover colored by flight category, temperature/dewpoint, present weather, and wind barb per station, thinned automatically to match the zoom.\\
 \emph{Radar (WWA/MD)} & Underlay live MRMS reflectivity beneath the hazard and mesoscale-discussion polygons.\\
 \emph{ITCZ / monsoon trough} & Draw the objective monsoonal-trough / ITCZ axis on the tropical basins' surface analysis, in the WMO double-dash symbol.\\
 \emph{Hatching} & Significant-severe and conditional-intensity hatched overlays on the SPC outlook products.\\
 \end{tabularx}
 \end{optbox}
 
-\shot[0.8]{map_rap500.png}{A 500\,mb analysis (heights, water vapour, and vorticity maxima)
+\shot[0.8]{map_rap500.png}{A 500\,mb analysis (heights, water vapor, and vorticity maxima)
 from the \menu{Upper Air} category. The model, region, and level all come from the row's
 controls.}{fig:rap500}
 
@@ -75,8 +75,9 @@ precipitation, cloud cover, simulated reflectivity, and simulated satellite).
 \end{tabularx}
 \end{optbox}
 
-\shot[0.62]{map_gfs850.png}{An 850\,mb forecast with streamlines. Toggle \emph{Fronts} to
-overlay analyzed frontal boundaries.}{fig:gfs850}
+\shot[0.62]{map_gfs850.png}{An 850\,mb wind-speed forecast at F024 from the
+\menu{Upper Air} category. On the CONUS \menu{MSLP} product a \emph{Fronts} toggle
+overlays analyzed frontal boundaries.}{fig:gfs850}
 
 \section{Live hazards: watches, warnings, and advisories}
 \label{sec:hazards}
@@ -126,8 +127,9 @@ county-based watches inside it carry---so the \texttt{WW \#523} on the box and t
 \texttt{\#0523} on a county's Severe Thunderstorm Watch are the same watch.
 \end{tipbox}
 
-\shot[0.72]{hazards_wwa.png}{The convective hazard chart---marine warning polygons over the
-eastern Gulf, with the product list on its own plate beneath the map.}{fig:hazwwa}
+\shot[0.72]{hazards_wwa.png}{The convective hazard chart on a quiet overnight---a marine
+weather statement off the Florida coast, with the product list on its own plate beneath
+the map.}{fig:hazwwa}
 
 \shot[0.96]{hazards_plate.png}{The plate from that chart, close up: each warning's
 identifier and expiry, then its hazard wording and the zones it covers.}{fig:hazplate}
@@ -135,13 +137,13 @@ identifier and expiry, then its hazard wording and the zones it covers.}{fig:haz
 \subsection*{Indexed by office}
 
 The two synoptic charts do something different, because they are dense in a different
-way---eighty advisories from seventy offices, mostly the same few hazards repeated. Rather
+way---dozens of advisories from dozens of offices, mostly the same few hazards repeated. Rather
 than spell out six of them and hide the rest, their plate is an \textbf{index by issuing
 office}: each WFO's ICAO identifier with its products and issue numbers listed beneath it,
 alphabetically, so every single product on the map is named.
 
-\shot[0.96]{hazards_index.png}{The advisory chart's plate: seventy-nine advisories from
-sixty-nine offices, every one of them named.}{fig:hazindex}
+\shot[0.96]{hazards_index.png}{The advisory chart's plate: forty-four advisories from
+thirty-one offices, every one of them named.}{fig:hazindex}
 
 \begin{tipbox}
 \textbf{The full detail is in the terminal.} Whatever the plate summarises, the run's log
@@ -160,6 +162,14 @@ through eight.
 
 \shot[0.9]{severe14.png}{The 14-day severe outlook---one panel per day, shaded by the
 ensemble probability of the selected hazard.}{fig:sev14}
+
+\begin{tipbox}
+\textbf{Calibrated mode.} The \emph{Calibrated (14-Day Severe)} toggle in the Overlays
+strip re-scales the raw member fractions through a calibration fitted against past SPC
+outlooks, so a shaded ``40\%'' verifies like a 40\%. The toggle arms only when a fitted
+calibration matching the current recipe exists; until then the chart runs uncalibrated
+and its legend says so.
+\end{tipbox}
 
 \begin{tipbox}
 \textbf{Past-hours animation.} On the CONUS analysis row you can also animate the recent

@@ -781,6 +781,21 @@ def _claude_complete(system, user, schema, max_tokens, effort, images, model_id,
         return None
 
 
+# House style for every product this app renders. It lives here rather than in
+# each caller's prompt so a new AI-written product inherits it for free, and so
+# there is one place to change it. Appended, not prepended, so it reads as the
+# last word on style without displacing the caller's framing -- and it stays
+# byte-stable across calls, which keeps `cache_system` prefixes cacheable.
+HOUSE_STYLE = (
+    "\n\nSPELLING: American English throughout -- color, gray, center, meter, "
+    "kilometer, analyze, modeled, labeled, canceled, vapor, behavior, "
+    "neighboring, harbor, license, defense, program. Never British spellings "
+    "(colour, grey, centre, metre, analyse, modelled, cancelled, vapour, "
+    "behaviour, licence). Proper nouns keep their own spelling (Sachs Harbour, "
+    "Pearl Harbor)."
+)
+
+
 def complete(system, user, schema=None, max_tokens=4096, effort=None,
              images=None, task=None, backend=None, model_id=None, timeout=None,
              cache_system=False):
@@ -801,6 +816,7 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
     configured, so a crashed server degrades instead of going dark.
     """
     task = task or ("vision" if images else "text")
+    system = (system or "") + HOUSE_STYLE
     tmo = timeout or REQUEST_TIMEOUT_S
     chosen = backend or resolve_backend(task)
     if chosen is None:

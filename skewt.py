@@ -403,106 +403,159 @@ import re
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Station coordinates (latitude, longitude)
-STATIONS = {
-    'FFC': (33.36, -84.57),  'OUN': (35.18, -97.44),  'HOU': (29.65, -95.28),
-    'OKC': (35.39, -97.60),  'LAX': (33.94, -118.41), 'BOS': (42.36, -71.01),
-    'ORD': (41.98, -87.90),  'DEN': (39.86, -104.67), 'DFW': (32.90, -97.04),
-    'IND': (39.72, -86.29),  'LAS': (36.08, -115.15), 'MIA': (25.79, -80.29),
-    'PHX': (33.43, -112.01), 'SEA': (47.45, -122.31), 'MSP': (44.88, -93.22),
-    'ASH': (42.78, -71.51),  'JFK': (40.64, -73.78),  'PDX': (45.59, -122.60),
-    'PHL': (39.87, -75.24),  'PIT': (40.49, -80.23),  'SAN': (32.73, -117.19),
-    'SFO': (37.62, -122.37), 'STL': (38.75, -90.37),  'TPA': (27.98, -82.53),
-    'TVC': (44.74, -85.58),  'IAD': (38.94, -77.46),  'GPT': (30.41, -89.07),
-    'VQQ': (30.22, -81.88),  'TIH': (-31.94, 115.97), 'FNY': (55.75, 37.62),
-    'INL': (48.56, -93.40),
-    
-    # --- Added Midwest / Core SPC Sounding Additions ---
-    'GRB': (44.48, -88.13),  'DVN': (41.61, -90.58),  'ILX': (40.15, -89.34),
-    'TOP': (39.07, -95.63),  'SGF': (37.23, -93.39),  'LZK': (34.84, -92.26),
-    'OAX': (41.32, -96.37),  'MPX': (44.85, -93.56),  'DDC': (37.76, -100.02),
-    'AMA': (35.22, -101.71), 'FWD': (32.82, -97.30),  'JAN': (32.31, -90.08),
-    'BNA': (36.12, -86.68),  'GSO': (36.08, -79.95),  'ILN': (39.43, -83.81),
-    'LBF': (41.13, -100.68), 'ABR': (45.45, -98.42),  'BIS': (46.77, -100.75),
-    'RAP': (44.05, -103.21), 'EET': (33.17, -86.77),  'CHS': (32.90, -80.04),
-    'TLH': (30.39, -84.35),  'JAX': (30.49, -81.69),
+# ---------------------------------------------------------------------------
+# Station tables
+#
+# Three networks feed this module, and they are not the same set:
+#
+#   skewt_raob_sites.RAOB_SITES      the OBSERVED network — the sites that
+#                                    actually launch a balloon. Only these can
+#                                    answer an observed request.
+#   skewt_fcst_sites.FORECAST_SITES  ~1300 BUFKIT model-profile sites.
+#   EXTRA_BUFKIT_SITES               airports that predate that table (below).
+#
+# STATIONS is the UNION of all three: every code the module can plot something
+# for, and the coordinate lookup the analysis search and the plot header read.
+# It is deliberately NOT the observed network — for years it was treated as
+# one, which is how the map picker came to offer HOU, LAX, ORD and DFW as
+# sounding sites. None of those has ever flown a radiosonde; the balloons near
+# them go up at LCH, NKX, ILX and FWD, under codes STATIONS did not even have.
+# Anything asking "is there an observed sounding here?" wants skewt_raob_sites.
+# ---------------------------------------------------------------------------
 
-    # --- Added Texas Sounding Additions ---
-    'AUS': (30.19, -97.67),  'SAT': (29.53, -98.47),  'BRO': (25.92, -97.43),
-    'CRP': (27.77, -97.50),  'SJT': (31.35, -100.50), 'MAF': (31.94, -102.20),
-    'LBB': (33.66, -101.82), 'ELP': (31.81, -106.38), 'GGG': (32.38, -94.71)
+# Airports that are BUFKIT sites but not radiosonde sites. They were in the old
+# hand-typed STATIONS dict, and scripts/gen_skewt_fcst_sites.py skips any code
+# already present in skewt.py — so they never made it into FORECAST_SITES and
+# have to stay here or their model soundings stop resolving.
+# {code: (lat, lon, place, bufkit id)}; the id is '' where NCEP writes no
+# file for the site, which leaves the coordinate usable for the analysis
+# search — it borrows the nearest site that does have one — without promising
+# a direct forecast fetch that would 404. The old table pointed EET and VQQ at
+# KBMX and KCRG, neither of which is a BUFKIT id; their own KEET and KVQQ are.
+EXTRA_BUFKIT_SITES = {
+    'ASH': (42.78, -71.51, 'Nashua, NH', ''),        # no BUFKIT file
+    'AUS': (30.19, -97.67, 'Austin, TX', 'KAUS'),
+    'BOS': (42.36, -71.01, 'Boston, MA', 'KBOS'),
+    'DEN': (39.86, -104.67, 'Denver, CO', 'KDEN'),
+    'DFW': (32.90, -97.04, 'Dallas, TX', 'KDFW'),
+    'EET': (33.17, -86.77, 'Alabaster, AL', 'KEET'),
+    'ELP': (31.81, -106.38, 'El Paso, TX', 'KELP'),
+    'GGG': (32.38, -94.71, 'Longview, TX', 'KGGG'),
+    'GPT': (30.41, -89.07, 'Gulfport, MS', 'KGPT'),
+    'HOU': (29.65, -95.28, 'Houston, TX', 'KHOU'),
+    'IND': (39.72, -86.29, 'Indianapolis, IN', 'KIND'),
+    'JFK': (40.64, -73.78, 'New York, NY', 'KJFK'),
+    'LAS': (36.08, -115.15, 'Las Vegas, NV', 'KLAS'),
+    'LAX': (33.94, -118.41, 'Los Angeles, CA', 'KLAX'),
+    'LBB': (33.66, -101.82, 'Lubbock, TX', 'KLBB'),
+    'MIA': (25.79, -80.29, 'Miami, FL', 'KMIA'),
+    'MSP': (44.88, -93.22, 'Minneapolis, MN', 'KMSP'),
+    'OKC': (35.39, -97.60, 'Oklahoma City, OK', 'KOKC'),
+    'ORD': (41.98, -87.90, 'Chicago, IL', 'KORD'),
+    'PDX': (45.59, -122.60, 'Portland, OR', 'KPDX'),
+    'PHL': (39.87, -75.24, 'Philadelphia, PA', 'KPHL'),
+    'PHX': (33.43, -112.01, 'Phoenix, AZ', 'KPHX'),
+    'RAP': (44.05, -103.21, 'Rapid City, SD', 'KRAP'),
+    'SAN': (32.73, -117.19, 'San Diego, CA', 'KSAN'),
+    'SAT': (29.53, -98.47, 'San Antonio, TX', 'KSAT'),
+    'SEA': (47.45, -122.31, 'Seattle, WA', 'KSEA'),
+    'SFO': (37.62, -122.37, 'San Francisco, CA', 'KSFO'),
+    'SJT': (31.35, -100.50, 'San Angelo, TX', 'KSJT'),
+    'STL': (38.75, -90.37, 'St. Louis, MO', 'KSTL'),
+    'TLH': (30.39, -84.35, 'Tallahassee, FL', 'KTLH'),
+    'TPA': (27.98, -82.53, 'Tampa, FL', 'KTPA'),
+    'TVC': (44.74, -85.58, 'Traverse City, MI', 'KTVC'),
+    'VQQ': (30.22, -81.88, 'Cecil Field, FL', 'KVQQ'),
 }
+# The old table also carried 'TIH' -> 'XTIH' (Perth) and 'FNY' -> 'XFNY'
+# (Moscow). Those ids are invented — no feed has ever answered to either — so
+# both are gone; Perth is back as YPPH, its real ICAO, in skewt_raob_sites.
 
-# Mapping to NWS station IDs with working BUFKIT links
-NWS_STATIONS = {
-    'FFC': 'KATL', 'OUN': 'KOUN', 'HOU': 'KHOU', 'OKC': 'KOKC', 'LAX': 'KLAX',
-    'BOS': 'KBOS', 'ORD': 'KORD', 'DEN': 'KDEN', 'DFW': 'KDFW', 'IND': 'KIND',
-    'LAS': 'KLAS', 'MIA': 'KMIA', 'PHX': 'KPHX', 'SEA': 'KSEA', 'MSP': 'KMSP',
-    'ASH': 'KASH', 'JFK': 'KJFK', 'PDX': 'KPDX', 'PHL': 'KPHL', 'PIT': 'KPIT',
-    'SAN': 'KSAN', 'SFO': 'KSFO', 'STL': 'KSTL', 'TPA': 'KTPA', 'TVC': 'KTVC',
-    'IAD': 'KIAD', 'GPT': 'KGPT', 'VQQ': 'KCRG', 'TIH': 'XTIH', 'FNY': 'XFNY',
-    'INL': 'KINL',
-    
-    # --- Added Midwest / Core SPC Sounding Additions ---
-    'GRB': 'KGRB', 'DVN': 'KDVN', 'ILX': 'KILX', 'TOP': 'KTOP', 'SGF': 'KSGF',
-    'LZK': 'KLZK', 'OAX': 'KOAX', 'MPX': 'KMPX', 'DDC': 'KDDC', 'AMA': 'KAMA',
-    'FWD': 'KFWD', 'JAN': 'KJAN', 'BNA': 'KBNA', 'GSO': 'KGSO', 'ILN': 'KILN',
-    'LBF': 'KLBF', 'ABR': 'KABR', 'BIS': 'KBIS', 'RAP': 'KRAP', 'EET': 'KBMX',
-    'CHS': 'KCHS', 'TLH': 'KTLH', 'JAX': 'KJAX',
+# There is no alias table any more. The old one sent FFC to KATL, and OUN, ILX,
+# MPX and five others to a K-prefixed id that IEM answers with a 422 — because
+# BUFKIT files an airport under its ICAO (KTLH) but an NWS upper-air office
+# under its bare code (OUN, FFC, ILX). skewt_raob_sites now records the id each
+# site's file is ACTUALLY named, checked against the mtarchive listing, so
+# Peachtree City gets Peachtree City's column instead of Atlanta's. A site with
+# no model profile anywhere is left unmapped on purpose: fetch_analysis_sounding
+# then borrows the nearest one that has a file, which is honest about what it
+# did, where a hand-guessed stand-in silently goes stale.
 
-    # --- Added Texas Sounding Additions ---
-    'AUS': 'KAUS', 'SAT': 'KSAT', 'BRO': 'KBRO', 'CRP': 'KCRP', 'SJT': 'KSJT',
-    'MAF': 'KMAF', 'LBB': 'KLBB', 'ELP': 'KELP', 'GGG': 'KGGG'
-}
+STATIONS = {}           # {code: (lat, lon)} — the union, see above
+NWS_STATIONS = {}       # {code: BUFKIT id}
+ICAO_LOCATIONS = {}     # {ICAO or BUFKIT id: 'Place, ST'} for the header badge
 
+for _code, (_lat, _lon, _place, _bid) in EXTRA_BUFKIT_SITES.items():
+    STATIONS[_code] = (_lat, _lon)
+    if _bid:
+        NWS_STATIONS[_code] = _bid
+        ICAO_LOCATIONS[_bid] = _place
 
-# Recognizable location derived from the ICAO (used for the header badge)
-ICAO_LOCATIONS = {
-    'KATL': 'Atlanta, GA',      'KOUN': 'Norman, OK',        'KHOU': 'Houston, TX',
-    'KOKC': 'Oklahoma City, OK', 'KLAX': 'Los Angeles, CA',  'KBOS': 'Boston, MA',
-    'KORD': 'Chicago, IL',      'KDEN': 'Denver, CO',        'KDFW': 'Dallas, TX',
-    'KIND': 'Indianapolis, IN', 'KLAS': 'Las Vegas, NV',     'KMIA': 'Miami, FL',
-    'KPHX': 'Phoenix, AZ',      'KSEA': 'Seattle, WA',       'KMSP': 'Minneapolis, MN',
-    'KASH': 'Nashua, NH',       'KJFK': 'New York, NY',      'KPDX': 'Portland, OR',
-    'KPHL': 'Philadelphia, PA', 'KPIT': 'Pittsburgh, PA',    'KSAN': 'San Diego, CA',
-    'KSFO': 'San Francisco, CA','KSTL': 'St. Louis, MO',     'KTPA': 'Tampa, FL',
-    'KTVC': 'Traverse City, MI','KIAD': 'Washington, DC',    'KGPT': 'Gulfport, MS',
-    'KCRG': 'Jacksonville, FL', 'XTIH': 'Perth, AU',         'XFNY': 'Moscow, RU',
-    'KINL': 'Intl Falls, MN',   'KGRB': 'Green Bay, WI',     'KDVN': 'Quad Cities, IA',
-    'KILX': 'Lincoln, IL',      'KTOP': 'Topeka, KS',        'KSGF': 'Springfield, MO',
-    'KLZK': 'Little Rock, AR',  'KOAX': 'Omaha, NE',         'KMPX': 'Minneapolis, MN',
-    'KDDC': 'Dodge City, KS',   'KAMA': 'Amarillo, TX',      'KFWD': 'Fort Worth, TX',
-    'KJAN': 'Jackson, MS',      'KBNA': 'Nashville, TN',     'KGSO': 'Greensboro, NC',
-    'KILN': 'Cincinnati, OH',   'KLBF': 'North Platte, NE',  'KABR': 'Aberdeen, SD',
-    'KBIS': 'Bismarck, ND',     'KRAP': 'Rapid City, SD',    'KBMX': 'Birmingham, AL',
-    'KCHS': 'Charleston, SC',   'KTLH': 'Tallahassee, FL',   'KJAX': 'Jacksonville, FL',
-    'KAUS': 'Austin, TX',       'KSAT': 'San Antonio, TX',   'KBRO': 'Brownsville, TX',
-    'KCRP': 'Corpus Christi, TX','KSJT': 'San Angelo, TX',   'KMAF': 'Midland, TX',
-    'KLBB': 'Lubbock, TX',      'KELP': 'El Paso, TX',       'KGGG': 'Longview, TX'
-}
+# The observed network. Its coordinates are the LAUNCH point and win over the
+# airport ones above wherever a code appears in both — the header badge, the
+# analysis search radius and the map dot all want where the balloon left the
+# ground, not where the airliners are.
+try:
+    import skewt_raob_sites
+    RAOB_SITES = skewt_raob_sites.RAOB_SITES
+    for _code, _row in RAOB_SITES.items():
+        STATIONS[_code] = (_row[0], _row[1])
+        ICAO_LOCATIONS[_row[3]] = _row[2]
+        _bid = _row[7]
+        if _bid:
+            NWS_STATIONS[_code] = _bid
+            ICAO_LOCATIONS.setdefault(_bid, _row[2])
+except Exception as _e:                                   # optional companion
+    skewt_raob_sites = None
+    RAOB_SITES = {}
+    logger.warning(f"skewt_raob_sites unavailable, observed sites limited: {_e}")
 
-
-# The three dicts above are the OBSERVED network — sites that actually launch a
-# radiosonde (plus the handful of extras). Model forecast profiles exist for a
-# far wider set: NCEP writes a BUFKIT sounding for every NWS BUFR site, ~1300 of
-# which resolve to a real ICAO. That table lives in skewt_fcst_sites.py (it
-# would drown this file) and is folded in below; existing entries always win, so
-# the hand-tuned observed mappings (FFC -> KATL) are never overwritten.
+# Model forecast profiles exist for a far wider set: NCEP writes a BUFKIT
+# sounding for every NWS BUFR site, ~1300 of which resolve to a real ICAO. That
+# table lives in skewt_fcst_sites.py (it would drown this file) and is folded in
+# here; existing entries always win, so nothing above is overwritten.
 try:
     import skewt_fcst_sites
     skewt_fcst_sites.merge_into(STATIONS, NWS_STATIONS, ICAO_LOCATIONS)
-    FORECAST_ONLY = set(skewt_fcst_sites.FORECAST_SITES)
+    FORECAST_ONLY = set(skewt_fcst_sites.FORECAST_SITES) - set(RAOB_SITES)
 except Exception as _e:                                   # optional companion
     skewt_fcst_sites = None
     FORECAST_ONLY = set()
     logger.warning(f"skewt_fcst_sites unavailable, forecast sites limited: {_e}")
 
+
+def resolve_cycle(hour, now=None):
+    """The most recent synoptic cycle at `hour`: today's if it has already
+    happened, yesterday's if not. Lives in skewt_avail so the GUI's map picker
+    — which greys the sites that didn't fly at the selected hour — resolves
+    "12Z" to exactly the balloon this module will go and fetch. Reimplemented
+    here only for the case where that companion module is missing."""
+    try:
+        import skewt_avail
+        return skewt_avail.resolve_cycle(hour, now)
+    except Exception:                                     # noqa: BLE001
+        now = now or datetime.datetime.now(pytz.UTC)
+        cycle = now.replace(hour=int(hour) % 24, minute=0, second=0,
+                            microsecond=0)
+        return cycle - datetime.timedelta(days=1) if cycle > now else cycle
+
+
 def station_location_label(station_code):
-    """Return a recognizable place name for the header badge, derived from the
-    station's ICAO. Falls back to the ICAO, then the raw station code."""
+    """Return a recognizable place name for the header badge.
+
+    A radiosonde site answers with where the BALLOON goes up, not where its
+    BUFKIT stand-in is: FFC is Peachtree City even though its model profile is
+    borrowed from Atlanta. Everything else falls back to the BUFKIT id's place,
+    then the id itself, then the raw code."""
+    row = RAOB_SITES.get(station_code)
+    if row:
+        return row[2]
     icao = NWS_STATIONS.get(station_code)
     if icao and icao in ICAO_LOCATIONS:
         return ICAO_LOCATIONS[icao]
+    extra = EXTRA_BUFKIT_SITES.get(station_code)
+    if extra:                      # a site with no BUFKIT id still has a place
+        return extra[2]
     return icao if icao else station_code
 
 # NOTE: the per-run output dir is resolved at SAVE time in generate_skewt_plot
@@ -707,7 +760,20 @@ async def fetch_bufkit_file_async(site_id, model_lower, cycles_back=6):
 async def fetch_bufkit_data_async(station_code, model, forecast_hour, max_retries=10, retry_delay=2):
     nws_station = NWS_STATIONS.get(station_code)
     if not nws_station:
-        raise ValueError(f"No NWS station mapping found for {station_code}.")
+        # Usually a radiosonde site with no model profile of its own — Rapid
+        # City, Upton, Gray. Say what the user can ask for instead rather than
+        # substituting silently: the analysis branch is allowed to borrow a
+        # neighbour because it reports which site it used, and a forecast
+        # labelled UNR that is quietly RAP is a different kind of answer.
+        near = nearest_forecast_sites(*STATIONS[station_code][:2], model,
+                                      count=2) if station_code in STATIONS else []
+        alt = (" Nearest BUFKIT site"
+               + ("s: " if len(near) > 1 else ": ")
+               + ", ".join(f"{c} ({d:.0f} km)" for c, d in near)
+               + ".") if near else ""
+        raise ValueError(
+            f"{station_code} is a radiosonde site with no {model.upper()} "
+            f"BUFKIT profile of its own.{alt}")
 
     bufkit_text = None
     model_lower = model.lower()
@@ -1020,8 +1086,12 @@ def _wyoming_request(time, site_id):
     knots), and no "Station number/Observation time" labels. So we hit the new
     endpoint and parse it ourselves.
 
-    `site_id` is the ICAO (YPPH, KOAX); the endpoint also accepts the numeric
-    WMO id. Returns a DataFrame with pressure/height/temperature/dewpoint/
+    `site_id` is the ICAO (YPPH, KOAX) OR the numeric WMO id — and which one
+    works is per-station, not per-country. Wyoming answers to the ICAO for
+    Fairbanks and Perth but only to the number for Albany (72518), Key West
+    (72201), Phoenix (74626) and every Canadian and Mexican site, so
+    fetch_sounding_data tries the table's ICAO and then its WMO number rather
+    than assuming either. Returns a DataFrame with pressure/height/temperature/dewpoint/
     direction/speed (speed converted to KNOTS to match the rest of the pipeline)
     plus constant latitude/longitude columns, or None if Wyoming has no profile
     for this station/cycle. Raises on network/HTTP/empty-body errors so
@@ -1079,24 +1149,38 @@ async def fetch_sounding_data(time, station_code, data_type, max_retries=10, ret
     source_used = None
     errors = []
 
-    # --- Normalize the station id per source ---
-    # A bare 3-letter code (OAX) is a US station missing its ICAO K-prefix, so
-    # pad it to KOAX for the feeds that key on ICAO. A 4-letter id is ALREADY a
-    # complete ICAO — US "KOAX" or international "YPPH" — and must never be padded
-    # (padding produced the invalid 5-char "KYPPH", which IEM then doubled into
-    # the "KKYPPH" the user saw). International ICAOs simply don't start with K.
+    # --- The station's id at each source ---
+    # These three feeds do NOT agree on what a station is called, and the
+    # differences are not derivable from the code: Key West is KEYW to IEM but
+    # "KEY" to SPC, Phoenix is KPSR but "74626", and Wyoming wants the WMO
+    # number for Albany and everything in Canada and Mexico. skewt_raob_sites
+    # carries all three names per site, so ask it first.
+    #
+    # The old string surgery survives as the fallback for a code that is not a
+    # radiosonde site: pad a bare 3-letter code (OAX) to its ICAO for the feeds
+    # that key on one, strip a leading K back off for SPC. A 4-letter id is
+    # ALREADY a complete ICAO — US "KOAX" or international "YPPH" — and must
+    # never be padded (that produced the invalid 5-char "KYPPH", which IEM then
+    # doubled into the "KKYPPH" the user saw).
     sc = station_code.strip().upper()
-    icao = f"K{sc}" if len(sc) == 3 else sc
-    spc_id = sc[1:] if (sc.startswith('K') and len(sc) == 4) else sc
+    if skewt_raob_sites is not None:
+        icao, wmo, spc_id = skewt_raob_sites.idents(sc)
+    else:
+        icao = f"K{sc}" if len(sc) == 3 else sc
+        spc_id = sc[1:] if (sc.startswith('K') and len(sc) == 4) else sc
+        wmo = ""
     is_us = len(sc) == 3 or sc.startswith('K')
 
-    # Primary: SPC tabular feed (fastest for the current US 00Z/12Z cycle). Bare id.
-    raw, status = await _fetch_source_df(_spc_request, time, spc_id,
-                                         retries=3, retry_delay=retry_delay)
-    if raw is not None:
-        source_used = f"SPC ({spc_id})"
-    else:
-        errors.append(f"SPC[{spc_id}]: {status}")
+    # Primary: SPC tabular feed (fastest for the current US cycle). Bare id, and
+    # only for a site SPC actually files — it stops at North America, so an
+    # international station has no id here and asking would just burn a 404.
+    if spc_id:
+        raw, status = await _fetch_source_df(_spc_request, time, spc_id,
+                                             retries=3, retry_delay=retry_delay)
+        if raw is not None:
+            source_used = f"SPC ({spc_id})"
+        else:
+            errors.append(f"SPC[{spc_id}]: {status}")
 
     # Next: IEM live JSON webservice (North America). IEM keys on the ICAO; try
     # that, then the bare 3-letter code as a backup. Never sends a 5-char id.
@@ -1112,14 +1196,18 @@ async def fetch_sounding_data(time, station_code, data_type, max_retries=10, ret
 
     # Fallback: University of Wyoming archive — the GLOBAL source. This is the
     # only one of these feeds that carries international stations (e.g. Perth /
-    # YPPH); keyed by ICAO on Wyoming's current wsgi endpoint.
+    # YPPH). Which name it answers to is per-station, so try the ICAO and then
+    # the WMO number: Canada, Mexico and a scattering of US sites are indexed
+    # only by the number, and asking under the ICAO returns a valid page with
+    # no data in it — indistinguishable from "didn't launch" unless we retry.
     if raw is None:
-        raw, status = await _fetch_source_df(_wyoming_request, time, icao,
-                                             retries=3, retry_delay=retry_delay)
-        if raw is not None:
-            source_used = f"University of Wyoming ({icao})"
-        else:
-            errors.append(f"Wyoming[{icao}]: {status}")
+        for ident in dict.fromkeys([i for i in (icao, wmo) if i]):
+            raw, status = await _fetch_source_df(_wyoming_request, time, ident,
+                                                 retries=3, retry_delay=retry_delay)
+            if raw is not None:
+                source_used = f"University of Wyoming ({ident})"
+                break
+            errors.append(f"Wyoming[{ident}]: {status}")
 
     # Last-ditch: legacy siphon IEM wrapper (US only — it internally K-pads the
     # id, so it can't handle international ICAOs and would just re-create KKYPPH).
@@ -1177,6 +1265,7 @@ async def fetch_sounding_data(time, station_code, data_type, max_retries=10, ret
     df = df.sort_values(by='pressure', ascending=False).drop_duplicates(subset=['pressure'], keep='first')
 
     return df
+
 
 def calculate_temperature_advection(p, u, v, lat):
     try:
@@ -1573,12 +1662,11 @@ async def generate_skewt_plot(args):
             if not (0 <= hour <= 23):
                 raise ValueError("Hour must be between 00Z and 23Z.")
                 
-            now = datetime.datetime(utc_time.year, utc_time.month, utc_time.day, hour, 0, 0, tzinfo=pytz.UTC)
-            
-            # If the requested hour is ahead of the current UTC time, assume it's from yesterday
-            if now > utc_time: 
-                now -= datetime.timedelta(days=1)
-            # --------------------------------------------------
+            # The most recent cycle at that hour: today's if it has happened,
+            # yesterday's if not. Shared with the map picker (which greys the
+            # sites that didn't fly at it) so the two can't disagree about
+            # which balloon "12Z" means at 07Z in the morning.
+            now = resolve_cycle(hour, utc_time)
             
             # Try the requested cycle; if it isn't available yet anywhere,
             # step back through previous synoptic cycles (12h, then 24h) so the

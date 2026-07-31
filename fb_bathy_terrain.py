@@ -414,7 +414,7 @@ def ramp_norm(values: np.ndarray, kind: str = "depth"):
 
     finite = values[np.isfinite(values)]
     if finite.size == 0:
-        raise ValueError("nothing finite to colour")
+        raise ValueError("nothing finite to color")
     if kind in _SEQUENTIAL:
         vmin = 0.0
         # 98th percentile, not the max: one ruggedness spike on a seamount flank

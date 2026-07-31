@@ -112,7 +112,7 @@ if __name__ == "__main__":
     try:
         generate_al_spc_map(_day_from_argv(sys.argv[1:]))
     except KeyboardInterrupt:
-        logging.info("SPC map cancelled by user.")
+        logging.info("SPC map canceled by user.")
     except Exception as e:
         logging.error(f"SPC map failed: {e}", exc_info=True)
         print(f"--- SPC MAP ERROR: {e} ---")

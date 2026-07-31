@@ -22,11 +22,11 @@ and the \menu{Preview} tab shows \emph{what came out}.
   \node[anchor=east, text=frostslate, font=\sffamily\scriptsize] at (15.25,7.35)
         {Ctrl+K};
   % --- tab bar ---
-  \foreach \i/\t in {0/State Maps,1/Regional Maps,2/Specialty Plots,3/Preview,4/Utilities,5/Guides,6/Settings}{
+  \foreach \x/\t in {0/State Maps,1.95/Regional Maps,4.35/Satellite \& Radar,7.05/Specialty Plots,9.6/Preview,11.05/Utilities,12.6/Guides,13.9/Settings}{
     \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt,
-          minimum height=6mm, inner sep=3pt, anchor=west] at (\i*2.25,6.3) {\t};}
+          minimum height=6mm, inner sep=3pt, anchor=west] at (\x,6.3) {\t};}
   \node[draw=frostrule, fill=frostblue, text=white, rounded corners=2pt,
-        minimum height=6mm, inner sep=3pt, anchor=west] at (2.25,6.3) {Regional Maps};
+        minimum height=6mm, inner sep=3pt, anchor=west] at (1.95,6.3) {Regional Maps};
   % --- product card ---
   \node[draw=frostblue, fill=frostmist!55, rounded corners=3pt, minimum width=15.4cm,
         minimum height=2.5cm, anchor=north west] at (0,5.75) {};
@@ -78,9 +78,18 @@ the \textbf{category}, the second lists the \textbf{products} in that category. 
 a category repopulates the product list, so you always see a short, relevant menu
 instead of one giant list.
 
-\shot[0.86]{picker.png}{The \menu{Analysis \& Regional Maps} card. Each region has its own
-row: a category drop-down, a product drop-down, the model/sector controls, and a
-\textsf{\textbf{Generate}} button. The legend at left shows the categories available.}{fig:picker}
+\shot[0.86]{picker.png}{The \menu{Analysis \& Regional Maps} card. Regions are grouped by
+part of the world (\textsf{Americas~·~Atlantic}, \textsf{Europe~·~Africa~·~Mideast},
+\textsf{Asia-Pacific}, \textsf{Polar}); each region row has its product drop-downs, the
+model/sector controls, and a \textsf{\textbf{Generate}} button, and the \textsf{Overlays}
+strip along the bottom holds the toggles that apply across rows.}{fig:picker}
+
+If you would rather point at a map than scan rows, the \menu{World Region Picker} at the
+top of the tab draws every region as a box on a world chart---hover a box to see what that
+region carries, click it to jump to the matching product row below.
+
+\shot[0.9]{worldpicker.png}{The World Region Picker. Each outlined box is a product
+region; clicking one scrolls to its row.}{fig:worldpicker}
 
 \begin{stepbox}[The universal workflow]
 \begin{enumerate}[leftmargin=1.5em]

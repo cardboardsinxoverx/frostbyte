@@ -215,24 +215,29 @@ def build_conus_sector_boxes(sector_labels):
     return boxes
 
 
-def load_skewt_stations():
-    """Sounding sites from skewt.py: {code: (lat, lon, city, icao)}. The GUI's
-    Skew-T card takes the bare code (its ICAO entry strips a leading K)."""
-    got = _literal_assigns(os.path.join(HERE, "skewt.py"),
-                           {"STATIONS", "NWS_STATIONS", "ICAO_LOCATIONS"})
-    coords = got.get("STATIONS", {})
-    icaos = got.get("NWS_STATIONS", {})
-    cities = got.get("ICAO_LOCATIONS", {})
-    out = {}
-    for code, (lat, lon) in coords.items():
-        icao = icaos.get(code, code)
-        out[code] = (lat, lon, cities.get(icao, icao), icao)
-    return out
+def load_skewt_raob_sites():
+    """The radiosonde network from skewt_raob_sites.py, as
+    {code: (lat, lon, place, icao, cycles)} plus {region name: extent}.
+
+    This is the OBSERVED network — the sites that actually fly a balloon. It is
+    NOT skewt.py's STATIONS dict, which is the union of that, ~1300 BUFKIT
+    forecast sites and a few plain airports. The picker used to read STATIONS
+    for Observed mode, which is how it came to offer LAX, ORD and DFW as
+    sounding sites; none of them has ever launched one.
+
+    `cycles` is the site's surveyed launch schedule ('00/12', '06/18', ...),
+    the offline stand-in for skewt_avail's live per-cycle roster."""
+    got = _literal_assigns(os.path.join(HERE, "skewt_raob_sites.py"),
+                           {"RAOB_SITES", "MAP_REGIONS"})
+    sites = {code: (row[0], row[1], row[2], row[3], row[6])
+             for code, row in got.get("RAOB_SITES", {}).items()}
+    regions = {k: list(v) for k, v in got.get("MAP_REGIONS", {}).items()}
+    return sites, regions
 
 
 def load_skewt_fcst_sites():
     """The forecast-only BUFKIT sites from skewt_fcst_sites.py, in the same
-    {code: (lat, lon, city, icao)} shape as load_skewt_stations(), plus
+    {code: (lat, lon, city, icao)} shape as load_skewt_raob_sites(), plus
     {region name: extent} for the picker's framing combo. ~1300 sites — model
     profiles exist far beyond the radiosonde network."""
     got = _literal_assigns(os.path.join(HERE, "skewt_fcst_sites.py"),
@@ -423,29 +428,39 @@ class StationDotItem(QGraphicsEllipseItem):
     R_SECONDARY = 2.6
 
     def __init__(self, code, city, icao, lat, lon, pos, owner,
-                 secondary=False):
-        r = self.R_SECONDARY if secondary else self.R
-        super().__init__(-r, -r, 2 * r, 2 * r)
-        self.r = r
-        self.secondary = secondary
+                 secondary=False, note=""):
+        super().__init__(-self.R, -self.R, 2 * self.R, 2 * self.R)
         self.key, self.label, self.owner = code, code, owner
         self.city, self.icao, self.lat, self.lon = city, icao, lat, lon
         self.setPos(pos)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-        self.setZValue(4e6 if secondary else 5e6)   # above every sector box
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(f"{code} — {city} ({icao})")
-        p = QColor(PAL["cyan"]); p.setAlpha(120 if secondary else 220)
-        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.0 if secondary else 1.2)
         self._pen_hot = QPen(QColor(PAL["cyan_hi"])); self._pen_hot.setWidthF(2.2)
-        c = QColor(PAL["cyan"]); c.setAlpha(60 if secondary else 110)
-        self._brush_idle = QBrush(c)
         self._brush_hot = QBrush(QColor(PAL["cyan_hi"]))
         self._tag = QGraphicsSimpleTextItem(code, self)
         f = QFont(); f.setPointSizeF(7.5); self._tag.setFont(f)
+        self.set_secondary(secondary, note)
+
+    def set_secondary(self, secondary, note=""):
+        """Set (or change) the dot's rank. Changeable after the fact because
+        the sounding picker only learns which sites actually flew at the
+        selected cycle once the live roster lands off-thread, and rebuilding
+        the scene for that would blink the basemap out from under the user."""
+        self.secondary = secondary = bool(secondary)
+        self.note = note
+        r = self.r = self.R_SECONDARY if secondary else self.R
+        self.setRect(-r, -r, 2 * r, 2 * r)
+        self.setZValue(4e6 if secondary else 5e6)   # above every sector box
+        self.setToolTip(f"{self.key} — {self.city} ({self.icao})"
+                        + (f"\n{note}" if note else ""))
+        p = QColor(PAL["cyan"]); p.setAlpha(120 if secondary else 220)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(1.0 if secondary else 1.2)
+        c = QColor(PAL["cyan"]); c.setAlpha(60 if secondary else 110)
+        self._brush_idle = QBrush(c)
         self._tag.setPos(r + 2, -r - 3)
-        self._tag.setVisible(not secondary)
+        self._tag.setVisible(not secondary
+                             or bool(getattr(self.owner, "_tags_on", True)))
         self.set_hot(False)
 
     def set_tag_visible(self, on):
@@ -485,7 +500,8 @@ class StationDotItem(QGraphicsEllipseItem):
         ns = "S" if self.lat < 0 else "N"
         ew = "W" if self.lon < 0 else "E"
         return (f"{self.key} — {self.city} ({self.icao})   ·   "
-                f"{abs(self.lat):.2f}°{ns} {abs(self.lon):.2f}°{ew}")
+                f"{abs(self.lat):.2f}°{ns} {abs(self.lon):.2f}°{ew}"
+                + (f"   ·   {self.note}" if getattr(self, "note", "") else ""))
 
 
 class MesoFootprintItem(QGraphicsPolygonItem):
@@ -2571,21 +2587,36 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
 # ---------------------------------------------------------------------------
 # Skew-T sounding-site picker
 # ---------------------------------------------------------------------------
+class _AvailSignals(QObject):
+    """Carries the off-thread sounding-availability roster back to the GUI
+    thread. Payload: (codes, source, cycle key) — the key lets the handler drop
+    a roster for a cycle the user has already changed away from."""
+    ready = pyqtSignal(object, str, str)
+
+
 class StationMapDialog(_BaseMapDialog):
-    """Pick a Skew-T sounding site (COD sounding-page style): every station in
-    skewt.py STATIONS as a hoverable dot with its code tag; non-CONUS sites go
-    to the side list. picked_key is the station code the GUI's ICAO box takes.
+    """Pick a Skew-T sounding site (COD sounding-page style): each station a
+    hoverable dot with its code tag, framed by a region combo. picked_key is
+    the station code the GUI's ICAO box takes.
 
-    `mode` gates how much of the network is on offer, matching the GUI's
-    Skew-T type combo. "observed" shows only the radiosonde sites — the ones
-    that can actually answer an observed request. Anything else ("forecast",
-    "analysis") adds the ~1300 forecast-only BUFKIT sites from
-    skewt_fcst_sites.py (dimmer, smaller dots), framed by a region combo since
-    they don't fit one useful view. Observed is the special case, so the test
-    is for IT — matching on "f" left Analysis silently showing the 70-site
-    radiosonde network, which is the one network it cannot use."""
+    `mode` gates which network is on offer, matching the GUI's Skew-T type
+    combo. "observed" shows the radiosonde sites from skewt_raob_sites.py —
+    the ones that can actually answer an observed request. Anything else
+    ("forecast", "analysis") adds the ~1300 forecast-only BUFKIT sites from
+    skewt_fcst_sites.py, dimmer and smaller. Observed is the special case, so
+    the test is for IT — matching on "f" left Analysis silently showing the
+    radiosonde network, which is the one network it cannot use.
 
-    def __init__(self, parent=None, mode="observed"):
+    `cycle` is the synoptic hour the GUI's time combo is on (an int, '12Z', or
+    a datetime). In observed mode the dots are then ranked by whether that site
+    actually launched at that cycle: full brightness and a code tag for the
+    ones that did, a dim untagged dot for the ones that didn't. That ranking is
+    the whole point of passing it — the network stopped being uniformly
+    00Z/12Z, and a map that ignores the hour sends you clicking on sites that
+    have nothing to give. The roster comes from skewt_avail off-thread; until
+    it lands (or if it never does), each site's surveyed timetable stands in."""
+
+    def __init__(self, parent=None, mode="observed", cycle=None):
         super().__init__(parent, "Select Skew-T sounding site on map")
         self.mode = ("observed" if str(mode).lower().startswith("o")
                      else "forecast")
@@ -2593,29 +2624,41 @@ class StationMapDialog(_BaseMapDialog):
                       "wheel zooms (dots stay put), middle-drag pans")
         self.readout.setText(self._hint)
         self.generate_chk.setText("Plot immediately on pick")
-        self._obs = load_skewt_stations()
         self._tags_on = True
         self._tag_scale_min = None     # zoom (px/deg) at which tags appear
         self._dots = []
-
-        if self.mode == "observed":
-            self.top_row.addWidget(
-                QLabel("Skew-T sounding sites — skewt.py station list"))
-            self.top_row.addStretch(1)
-            self._build_observed()
-            return
+        self._live_dots = {}           # code -> dot, for the availability pass
+        self._avail = None             # live roster, once (and if) it lands
+        self._flew = None              # the roster the dots are ranked against
+        self._avail_src = "schedule"
 
         try:
-            self._fcst, self._regions = load_skewt_fcst_sites()
+            self._obs, obs_regions = load_skewt_raob_sites()
         except Exception as e:                              # noqa: BLE001
-            print(f"[sector_map] forecast sites unavailable: {e}")
-            self._fcst, self._regions = {}, {}
-        # Observed sites are forecast sites too (BUFKIT profiles exist for the
-        # RAOB network), so they stay on the map — just brighter and tagged.
-        self._all = dict(self._fcst)
-        self._all.update(self._obs)
+            print(f"[sector_map] radiosonde sites unavailable: {e}")
+            self._obs, obs_regions = {}, {}
 
-        self.top_row.addWidget(QLabel("Forecast sounding sites — region"))
+        if self.mode == "observed":
+            self._all, self._regions = self._obs, obs_regions
+            self._cycle = self._resolve_cycle(cycle)
+            head = "Radiosonde sounding sites — region"
+        else:
+            try:
+                self._fcst, self._regions = load_skewt_fcst_sites()
+            except Exception as e:                          # noqa: BLE001
+                print(f"[sector_map] forecast sites unavailable: {e}")
+                self._fcst, self._regions = {}, obs_regions
+            # Observed sites are forecast sites too (BUFKIT profiles exist for
+            # most of the RAOB network), so they stay on the map — just
+            # brighter and tagged. Pad the forecast rows out to the observed
+            # shape; they have no launch schedule to carry.
+            self._all = {c: (v[0], v[1], v[2], v[3], "")
+                         for c, v in self._fcst.items()}
+            self._all.update(self._obs)
+            self._cycle = None
+            head = "Forecast sounding sites — region"
+
+        self.top_row.addWidget(QLabel(head))
         self.region_combo = QComboBox()
         self.region_combo.addItems(list(self._regions.keys()) or ["CONUS"])
         self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
@@ -2626,34 +2669,98 @@ class StationMapDialog(_BaseMapDialog):
         self.top_row.addStretch(1)
         self.side_scroll.setVisible(False)
         self._rebuild()
+        if self._cycle is not None:
+            self._start_availability()
 
-    # -- observed: the small hand-curated network, one fixed frame -----------
-    def _build_observed(self):
-        conus, side = {}, []
-        for code, (lat, lon, city, icao) in sorted(self._obs.items()):
-            if -130 <= lon <= -60 and 20 <= lat <= 55:
-                conus[code] = (lat, lon, city, icao)
-            else:
-                side.append((code, f"{code} — {city}"))
+    # -- which sites flew at the selected cycle ------------------------------
+    @staticmethod
+    def _resolve_cycle(cycle):
+        """Normalise the GUI's time selection to an aware UTC datetime. None
+        stays None (forecast mode doesn't rank by cycle)."""
+        if cycle is None:
+            return None
+        if hasattr(cycle, "hour") and hasattr(cycle, "year"):
+            return cycle
+        try:
+            import skewt_avail
+            return skewt_avail.resolve_cycle(cycle)
+        except Exception:                                   # noqa: BLE001
+            return None
 
-        lons = [v[1] for v in conus.values()]
-        lats = [v[0] for v in conus.values()]
-        extent = [min(lons) - 3, max(lons) + 3, min(lats) - 2.5, max(lats) + 2.5]
-        panel = MapPanel(self.scene, self, extent, {},
-                         1500.0 / (extent[1] - extent[0]))
-        for code, (lat, lon, city, icao) in conus.items():
-            self.scene.addItem(StationDotItem(code, city, icao, lat, lon,
-                                              panel.pos_for(lon, lat), self))
+    def _scheduled(self):
+        """The offline roster: sites whose surveyed timetable includes this
+        cycle's hour. Instant, so it's what the map opens with."""
+        h = self._cycle.hour
+        return {c: v for c, v in self._obs.items()
+                if v[4] and h in {int(x) for x in v[4].split('/')}}
 
-        if side:
-            self._add_side_header("INTERNATIONAL")
-            for code, label in side:
-                self._add_side_button(code, label)
-        self.side_scroll.setVisible(bool(side))
-        self.side_box.addStretch(1)
-        self.view.fit_all()
+    def _start_availability(self):
+        """Ask the live feeds who actually flew, off the GUI thread. SPC's
+        cycle page is quick; IEM's is a fat response for a station list, and
+        between them they can take a couple of seconds — too long to hold the
+        dialog closed for, and unnecessary: the surveyed schedule already has
+        the map close to right by the time the user's eyes reach it, and the
+        live roster only corrects the handful of sites that missed a launch."""
+        self._avail_sig = _AvailSignals(self)
+        self._avail_sig.ready.connect(self._on_availability)
+        sig, cycle = self._avail_sig, self._cycle
+        key = f"{cycle:%Y%m%d%H}"
 
-    # -- forecast: the full BUFKIT network, reframed per region --------------
+        def _work():
+            try:
+                import skewt_avail
+                codes, source = skewt_avail.observed_availability(cycle)
+            except Exception as e:                          # noqa: BLE001
+                print(f"[sector_map] availability lookup failed: {e}")
+                return
+            try:
+                sig.ready.emit(codes, source, key)
+            except Exception:                               # noqa: BLE001
+                pass                                      # dialog already closed
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_availability(self, codes, source, key):
+        """GUI-thread slot: re-rank the dots in place against the live roster.
+        Restyling beats rebuilding — a rebuild would drop and re-add the
+        basemap pixmap and blink the whole map."""
+        if not self._alive or self._cycle is None:
+            return
+        if key != f"{self._cycle:%Y%m%d%H}":
+            return                                          # cycle moved on
+        self._avail = self._flew = set(codes)
+        self._avail_src = source
+        self._dots = []
+        for code, dot in self._live_dots.items():
+            quiet = code not in self._flew
+            dot.set_secondary(quiet, self._grounded_note(code) if quiet else "")
+            if quiet:
+                self._dots.append(dot)      # the zoom-declutter list
+        self._update_count(len(self._live_dots))
+
+    def _grounded_note(self, code):
+        """Why a dot is dim — and, when the surveyed timetable knows, when that
+        site does go up, so the answer is "come back at 18Z" rather than a
+        station that just looks broken."""
+        if self._cycle is None:
+            return ""
+        sched = (self._obs.get(code) or (0, 0, "", "", ""))[4]
+        return (f"no {self._cycle:%H}Z sounding"
+                + (f" — this site launches {sched}Z" if sched else ""))
+
+    def _update_count(self, shown):
+        if self._cycle is None:
+            n_obs = sum(1 for c in self._live_dots if c in self._obs)
+            self.count_lbl.setText(
+                f"· {shown} sites ({n_obs} with observed soundings)")
+            return
+        n = sum(1 for c in self._live_dots
+                if self._flew is None or c in self._flew)
+        src = "live" if self._avail_src == "live" else "typical schedule"
+        self.count_lbl.setText(f"· {n} of {shown} launched at "
+                               f"{self._cycle:%HZ %d %b} ({src})")
+
+    # -- the network for the chosen region, reframed per region --------------
     def _rebuild(self):
         # Retire any prior panel so its in-flight basemap render can't repaint
         # into (or crash on) the scene we're about to clear.
@@ -2661,6 +2768,7 @@ class StationMapDialog(_BaseMapDialog):
             p._cancelled = True
         self.scene.clear()
         self._dots = []
+        self._live_dots = {}
         self._tags_on = False
         self._tag_scale_min = None
 
@@ -2686,26 +2794,40 @@ class StationMapDialog(_BaseMapDialog):
                 ext = [max(-180.0, min(lons) - 6), min(180.0, max(lons) + 6),
                        max(-90.0, min(lats) - 5), min(90.0, max(lats) + 5)]
         if not sub:
-            self.readout.setText(f"No forecast sites in {name}.")
+            self.readout.setText(
+                f"No {'radiosonde' if self.mode == 'observed' else 'forecast'} "
+                f"sites in {name}.")
+            self.count_lbl.setText("")
             return
 
-        n_obs = sum(1 for c in sub if c in self._obs)
-        self.count_lbl.setText(
-            f"· {len(sub)} sites ({n_obs} with observed soundings)")
-        self.readout.setText(self._hint)
+        # Ranking. Forecast mode dims the sites with no radiosonde; observed
+        # mode dims the ones that didn't fly at the selected cycle, falling
+        # back to their surveyed timetable until the live roster lands.
+        if self._cycle is None:
+            self._flew = None
+        elif self._avail is not None:
+            self._flew = self._avail
+        else:
+            self._flew = set(self._scheduled())
+        flew = self._flew
 
+        self.readout.setText(self._hint)
         panel = MapPanel(self.scene, self, ext, {},
                          1500.0 / (ext[1] - ext[0]))
         # Code tags stay hidden until a degree of longitude is ~35 screen px
         # wide — below that the labels of a 1000-site network just collide.
         self._tag_scale_min = 35.0 / panel.ppd
-        for code, (lat, lon, city, icao) in sorted(sub.items()):
+        for code, (lat, lon, city, icao, _cyc) in sorted(sub.items()):
+            quiet = (code not in flew) if flew is not None else (code not in self._obs)
             dot = StationDotItem(code, city, icao, lat, lon,
                                  panel.pos_for(lon, lat), self,
-                                 secondary=code not in self._obs)
+                                 secondary=quiet,
+                                 note=self._grounded_note(code) if quiet else "")
             self.scene.addItem(dot)
+            self._live_dots[code] = dot
             if dot.secondary:
                 self._dots.append(dot)
+        self._update_count(len(sub))
         self.view.fit_all()
 
     def on_view_zoom(self, scale):
@@ -3342,7 +3464,8 @@ if __name__ == "__main__":
     if mode.startswith("rad"):
         dlg = RadarMapDialog()
     elif mode.startswith("skew"):
-        dlg = StationMapDialog(mode="forecast" if "fc" in mode else "observed")
+        dlg = StationMapDialog(mode="forecast" if "fc" in mode else "observed",
+                               cycle=12)
     elif mode.startswith("sec"):
         dlg = SimpleBoxMapDialog(
             title="Select CONUS sector",
@@ -3368,4 +3491,4 @@ if __name__ == "__main__":
                  f" au={dlg.picked_au!r}" if hasattr(dlg, "picked_region") else "")
               + f" generate={dlg.generate_now}")
     else:
-        print("cancelled")
+        print("canceled")
