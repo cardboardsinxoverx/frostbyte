@@ -3418,7 +3418,17 @@ class WeatherLauncherApp(QMainWindow):
         # Anthropic bring-your-own-key (optional) for AI weather briefings.
         self.anthropic_key = ""
         self.briefing_model = "claude-opus-5"
+        # Background satellite pre-fetch. OFF by default: it is real background
+        # bandwidth on someone else's connection, so it stays a deliberate
+        # opt-in rather than something an install turns on for you.
+        self.goes_prefetch_enabled = False
+        self._prefetch_stop = threading.Event()
         self._load_settings()
+        # Resume warming if the user opted in on a previous run. Daemon thread,
+        # no Qt calls, so it can start before the window is up without blocking
+        # the UI coming together.
+        if self.goes_prefetch_enabled:
+            self._start_prefetch_worker()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -9613,6 +9623,7 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
+        self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
@@ -10059,6 +10070,43 @@ class WeatherLauncherApp(QMainWindow):
             lambda _t: self._save_ai_backend(quiet=True))
         self._refresh_local_ai_status()
 
+        # --- Satellite pre-fetch (background cache warming) -----------------
+        pframe = QFrame(); pframe.setObjectName("Surface")
+        pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        pv = QVBoxLayout(pframe); pv.setContentsMargins(12, 12, 12, 12)
+        ptitle = QLabel("Satellite pre-fetch  —  faster animations, more data use")
+        ptitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        pv.addWidget(ptitle)
+        pdesc = QLabel(
+            "Satellite animations download one file per frame from NOAA's public "
+            "archive. Keeping the newest scans on disk ahead of time is what makes "
+            "a loop build in seconds instead of minutes.\n"
+            "  •  Runs only while FrostByte is open, roughly every 10 minutes\n"
+            "  •  About 70 MB to fill initially, then around 150 MB per hour to "
+            "stay current; anything older than 6 hours is deleted automatically\n"
+            "  •  Covers the CONUS view from both GOES satellites, water vapor "
+            "and clean infrared. Other sectors and bands still download as you "
+            "render them\n"
+            "  •  Leave this off on a metered, mobile or satellite connection")
+        pdesc.setObjectName("Muted")
+        pv.addWidget(pdesc)
+
+        self.prefetch_switch = _switch("Pre-fetch satellite imagery in the background")
+        self.prefetch_switch.setChecked(self.goes_prefetch_enabled)
+        pv.addWidget(self.prefetch_switch)
+        self.prefetch_status = QLabel("")
+        pv.addWidget(self.prefetch_status)
+        pfooter = QLabel("Cached scans live in the app's cache folder and are pruned "
+                         "as they age. Turning this off stops the next sweep; it never "
+                         "deletes what you've already rendered.")
+        pfooter.setObjectName("Faint")
+        pv.addWidget(pfooter)
+        lay.addWidget(pframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.prefetch_switch.toggled.connect(self._save_prefetch_pref)
+        self._refresh_prefetch_status()
+
         lay.addStretch(1)
 
         if self.eumetsat_key:
@@ -10204,6 +10252,88 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_ai_controls()
         if not quiet:
             self._info("AI engine updated", f"AI engine preference saved: {disp}")
+
+    def _save_prefetch_pref(self, on):
+        """Persist the pre-fetch toggle and start/stop the worker immediately.
+
+        Turning it ON starts a sweep right away rather than waiting out the
+        first interval, so the checkbox visibly does something. Turning it OFF
+        sets the stop flag, which the worker polls between files -- an in-flight
+        sweep abandons its remaining downloads instead of running to completion
+        on a connection the user just said not to use."""
+        on = bool(on)
+        self.goes_prefetch_enabled = on
+        try:
+            self._update_config(goes_prefetch_enabled=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        if on:
+            self._start_prefetch_worker()
+        else:
+            self._prefetch_stop.set()
+        self._refresh_prefetch_status()
+
+    def _refresh_prefetch_status(self):
+        lbl = getattr(self, "prefetch_status", None)
+        if lbl is None:
+            return
+        if not self.goes_prefetch_enabled:
+            lbl.setText("Off — satellite frames download as you render them.")
+            return
+        try:
+            import fb_goes_cache
+            n = fb_goes_cache.cache_size_bytes()
+            sz = f"{n/1e9:.1f} GB" if n >= 1e9 else f"{n/1e6:.0f} MB"
+            lbl.setText(f"On — warming in the background. Cache holds {sz}.")
+        except Exception:                                 # noqa: BLE001
+            lbl.setText("On — warming in the background.")
+
+    def _start_prefetch_worker(self):
+        """Background cache warmer: one sweep now, then every 10 minutes.
+
+        The installed app ships goes_prefetch.py but no cron to drive it, so
+        without this the GOES half of the cache is read-only there and every
+        installed render streams each frame live (the dev box gets its speedup
+        from a crontab that only exists on the dev box). A daemon thread here
+        gives installed users the same warm cache on every platform, which a
+        systemd timer could not do for Windows.
+
+        Deliberately leaner than the dev crontab: CONUS only, no --rgb, 6
+        frames, and WV + clean IR only. The heavy full-disk + RGB profile the
+        cron runs is ~1.5 GB/h per bird, which is not a reasonable default to
+        put on someone else's connection -- the CLI still takes the full flag
+        set for anyone who wants it.
+
+        C02 is left out for the same reason FD_BANDS omits it: visible is 0.5 km
+        where the IR bands are 2 km, so it dominates the bill. Measured on a
+        real sweep, 6 CONUS C02 frames are 282 MB against ~18 MB for C09 --
+        including it would put this near 1 GB/h and make the number quoted in
+        Settings a lie."""
+        if getattr(self, "_prefetch_thread", None) and self._prefetch_thread.is_alive():
+            return                        # already running; toggle is idempotent
+        self._prefetch_stop.clear()
+
+        def _work():
+            import logging as _lg
+            while not self._prefetch_stop.is_set():
+                try:
+                    from goes_prefetch import prefetch_once
+                    prefetch_once(sides='east,west', sectors='conus',
+                                  bands='09,14', frames=6, window_hours=2,
+                                  prune_hours=6.0, rgb=False,
+                                  should_stop=self._prefetch_stop.is_set)
+                except Exception as e:                    # noqa: BLE001
+                    # Never let a warm failure surface as a dialog or kill the
+                    # thread -- the cache is an optimization, and the render
+                    # path falls back to live S3 on every miss.
+                    _lg.warning(f"satellite pre-fetch sweep skipped: {e}")
+                # Interruptible sleep: Event.wait returns as soon as the user
+                # unticks the box, so shutdown is immediate, not up to 10 min.
+                self._prefetch_stop.wait(600)
+
+        self._prefetch_thread = threading.Thread(target=_work, daemon=True)
+        self._prefetch_thread.start()
 
     def _has_anthropic_key(self):
         return bool(self.anthropic_key)

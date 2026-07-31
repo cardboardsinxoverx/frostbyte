@@ -155,6 +155,32 @@ def main():
 
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
                         format='%(asctime)s prefetch %(message)s')
+    return prefetch_once(
+        sides=args.sides, sectors=args.sectors, bands=args.bands,
+        frames=args.frames, fd_bands=args.fd_bands, fd_frames=args.fd_frames,
+        window_hours=args.window_hours, prune_hours=args.prune_hours,
+        rgb=args.rgb)
+
+
+def prefetch_once(sides='east,west', sectors='conus,meso1,meso2',
+                  bands=','.join(DEFAULT_BANDS), frames=24,
+                  fd_bands=','.join(FD_BANDS), fd_frames=13,
+                  window_hours=3, prune_hours=6.0, rgb=False,
+                  should_stop=None):
+    """One prefetch sweep. Returns 0 on success, 1 if s3fs is missing.
+
+    Split out of main() so the GUI can warm the cache in-process (a daemon
+    thread on a timer) instead of shelling out -- the installed app ships this
+    module but no cron to drive it, so without an in-app caller the cache is
+    read-only there and every installed render streams live. Arguments mirror
+    the CLI flags one-for-one, so the cron path and the in-app path can never
+    drift apart.
+
+    `should_stop` is an optional zero-arg predicate polled between streams and
+    between files; return True from it to abandon the sweep early. The GUI
+    passes its shutdown flag so closing the app can't leave a thread pulling
+    hundreds of MB. Partial work is kept -- every file already stored stays
+    cached, since the cache is keyed per object with no index to corrupt."""
     try:
         import s3fs
     except ImportError:
@@ -164,51 +190,59 @@ def main():
         return 1
     fs = s3fs.S3FileSystem(anon=True)
 
-    sectors = dict(SECTORS)
-    if args.rgb:
-        sectors['conus_rgb'] = ('ABI-L2-MCMIPC', 'MCMIPC')
-        sectors['meso1_rgb'] = ('ABI-L2-MCMIPM', 'MCMIPM1')
-        sectors['meso2_rgb'] = ('ABI-L2-MCMIPM', 'MCMIPM2')
-        sectors['fd_rgb'] = ('ABI-L2-MCMIPF', 'MCMIPF')
+    _stop = should_stop if callable(should_stop) else (lambda: False)
 
-    req = [s.strip() for s in args.sectors.split(',') if s.strip()]
-    if args.rgb:
+    sec_map = dict(SECTORS)
+    if rgb:
+        sec_map['conus_rgb'] = ('ABI-L2-MCMIPC', 'MCMIPC')
+        sec_map['meso1_rgb'] = ('ABI-L2-MCMIPM', 'MCMIPM1')
+        sec_map['meso2_rgb'] = ('ABI-L2-MCMIPM', 'MCMIPM2')
+        sec_map['fd_rgb'] = ('ABI-L2-MCMIPF', 'MCMIPF')
+
+    req = [s.strip() for s in sectors.split(',') if s.strip()]
+    if rgb:
         # --rgb means "and the MCMIP twin of every requested sector" -- before,
         # the twins had to be NAMED in --sectors as well, which made --rgb a
         # silent no-op with the default sector list.
         req += [f"{s}_rgb" for s in req
-                if f"{s}_rgb" in sectors and f"{s}_rgb" not in req]
+                if f"{s}_rgb" in sec_map and f"{s}_rgb" not in req]
 
     got = skip = fail = 0
     t0 = time.time()
-    for side in [s.strip() for s in args.sides.split(',') if s.strip()]:
+    for side in [s.strip() for s in sides.split(',') if s.strip()]:
         for sec in req:
-            if sec not in sectors:
+            if _stop():
+                logging.info("stopped early")
+                return 0
+            if sec not in sec_map:
                 logging.warning(f"unknown sector {sec!r}; skipping")
                 continue
-            dirname, tok = sectors[sec]
+            dirname, tok = sec_map[sec]
             # Full disk gets its own leaner frame/band budget (see --fd-frames).
             is_fd = sec in ('fd', 'fd_rgb')
-            n_frames = args.fd_frames if is_fd else args.frames
+            n_frames = fd_frames if is_fd else frames
             # MCMIP is multi-band: one file per scan, band arg is ignored.
-            bands = ['ALL'] if tok.startswith('MCMIP') else \
-                [b.strip() for b in (args.fd_bands if is_fd else args.bands).split(',')
+            band_list = ['ALL'] if tok.startswith('MCMIP') else \
+                [b.strip() for b in (fd_bands if is_fd else bands).split(',')
                  if b.strip()]
-            for band in bands:
+            for band in band_list:
                 if band == 'ALL':
                     # MCMIP filenames have no C-band token: OR_ABI-L2-MCMIPC-M6_G19_
                     urls = _newest_mcmip(fs, side, dirname, tok, n_frames,
-                                         args.window_hours)
+                                         window_hours)
                 else:
                     urls = newest_urls(fs, side, dirname, tok, band,
-                                       n_frames, args.window_hours)
+                                       n_frames, window_hours)
                 if not urls:
                     logging.info(f"{side}/{sec}/C{band}: nothing on S3 in last "
-                                 f"{args.window_hours}h")
+                                 f"{window_hours}h")
                     continue
                 sgot = sskip = 0
                 sbytes = 0
                 for u in urls:
+                    if _stop():
+                        logging.info("stopped early")
+                        return 0
                     if cache.lookup(u):
                         skip += 1
                         sskip += 1
@@ -227,7 +261,7 @@ def main():
                              f"({sgot} fetched {sbytes/1e6:.0f} MB, "
                              f"{sskip} already cached)")
 
-    pn, pb = cache.prune(args.prune_hours)
+    pn, pb = cache.prune(prune_hours)
     _sz = cache.cache_size_bytes()
     _szs = f"{_sz/1e9:.2f} GB" if _sz >= 1e9 else f"{_sz/1e6:.0f} MB"
     logging.info(f"done in {time.time()-t0:.1f}s: {got} fetched, {skip} cached, "
