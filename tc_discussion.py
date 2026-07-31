@@ -34,6 +34,12 @@ USAGE:
   python3 tc_discussion.py --list
   python3 tc_discussion.py <storm-id|name> [out.png] [--model ID] [--json]
   python3 tc_discussion.py <storm-id|name> --no-microwave
+  python3 tc_discussion.py --preflight     # can this interpreter decode GRIB?
+
+INTERPRETER: the environmental diagnostics decode GFS GRIB through cfgrib, so
+run this with FrostByte's own venv (./.venv-1/bin/python3), not a bare system
+python. `--preflight` answers that question in a second and exits 0/1; a normal
+run warns up front and then proceeds without those fields.
 """
 import os
 import re
@@ -822,6 +828,36 @@ def _trim_ships(ships, taus):
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 _ENV_UV_LEVS = (200, 300, 500, 850)
 _ENV_RH_LEVS = (500, 700)
+
+
+def env_preflight():
+    """(ok, why-not) for the derived-environment path's dependencies.
+
+    Checked the way it actually fails: xarray resolves `engine="cfgrib"`
+    through its plugin registry at open_dataset time, so a missing cfgrib is a
+    ValueError deep inside the sampling loop rather than an ImportError this
+    module would notice. Asking the registry directly is the same question
+    _gfs_env_box asks, just early and without a 113 KB download first.
+
+    Deliberately NOT fatal anywhere it is used. A discussion without the
+    environment is degraded, not wrong — it reasons from the guidance and the
+    b-deck and says the fields were unavailable. This exists so that a
+    two-minute run tells you at the start, not at the end.
+    """
+    try:
+        import xarray
+    except Exception as e:                                # noqa: BLE001
+        return False, f"xarray is not available ({type(e).__name__}: {e})"
+    try:
+        if "cfgrib" in set(xarray.backends.list_engines()):
+            return True, ""
+    except Exception:                                     # noqa: BLE001
+        pass                                  # fall through to the import test
+    try:
+        import cfgrib                                     # noqa: F401
+    except Exception as e:                                # noqa: BLE001
+        return False, f"cfgrib is not available ({type(e).__name__}: {e})"
+    return False, "cfgrib is installed but xarray has not registered its engine"
 
 
 def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
@@ -1791,6 +1827,10 @@ def main(argv=None):
     ap.add_argument("--engine", default=None, choices=("local", "claude"),
                     help="pin the drafting engine (auto prefers the local "
                          "model whenever it is installed)")
+    ap.add_argument("--preflight", action="store_true",
+                    help="check this interpreter can decode GFS GRIB (the "
+                         "environmental diagnostics) and exit: 0 if it can, "
+                         "1 if it cannot")
     ap.add_argument("--no-microwave", action="store_true",
                     help="skip the passive-microwave eyewall read (one image "
                          "fetch plus a small vision call; Claude-only, and "
@@ -1804,6 +1844,29 @@ def main(argv=None):
                          "how the GUI's review loop hands work back.")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    # Same idiom as preflight_wpac.py: name the missing piece AND the
+    # interpreter that has it, because "wrong python" is the cause every time.
+    env_ok, env_why = env_preflight()
+    _ENV_HINT = (
+        f"Environmental diagnostics (shear, steering, SST, mid-level RH) will "
+        f"be MISSING from this discussion: {env_why}.\n"
+        f"  Run it with FrostByte's own interpreter, which has cfgrib:\n"
+        f"    ./.venv-1/bin/python3 {os.path.basename(__file__)} ...\n"
+        f"  Without them the discussion still writes, from the guidance and "
+        f"the b-deck, and says the fields were unavailable.")
+
+    if args.preflight:
+        print("GFS GRIB decoding: {}".format(
+            "available" if env_ok else "UNAVAILABLE"))
+        if not env_ok:
+            print(_ENV_HINT)
+        return 0 if env_ok else 1
+
+    if not env_ok:
+        # A warning, never a stop — see env_preflight's docstring. Said before
+        # the gather rather than after two minutes of fetching.
+        print(f"⚠ {_ENV_HINT}", file=sys.stderr)
 
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:
