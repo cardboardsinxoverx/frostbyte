@@ -1114,6 +1114,30 @@ _MW_SYS = (
     "rather than closes is NOT a concentric eyewall; say so if that is what you "
     "see. Use the latitude/longitude grid drawn on the image to estimate radii "
     "in nautical miles (1 degree of latitude = 60 nm).\n\n"
+    "SECOND AND SEPARATE QUESTION: what SHAPE is the eyewall? Count the rings "
+    "first, then judge the shape of the innermost one — these are independent "
+    "axes and answering one does not answer the other. A ring can be circular, "
+    "stretched into an ellipse, or drawn out into straight segments meeting at "
+    "corners, which is a POLYGONAL eyewall: three segments is triangular, four "
+    "is square, and five or six sided cases occur. Report the shape of the "
+    "inner eyewall, not of the outer ring or the overall cloud pattern.\n"
+    "  A polygonal eyewall is NOT a concentric eyewall and is NOT evidence of "
+    "an eyewall replacement cycle — it is a single ring with a non-circular "
+    "shape. Do not let straight edges or corners push you toward reporting two "
+    "rings. Only report `concentric (double) eyewall` when you can actually see "
+    "two separate rings with a gap between them.\n"
+    "  Judge shape only when the eye is clearly resolved and near the middle of "
+    "the swath. Near the edge of the scan the geometry stretches and a circular "
+    "eye can look elongated; a small eye a few pixels across cannot support a "
+    "shape call at all. Answer `indeterminate` in those cases.\n"
+    "  READ THE COLORED SWATH ONLY. These frames are composites: the colored "
+    "region is the microwave overpass, and the GRAYSCALE area around it is "
+    "geostationary infrared filling the rest of the scene. Infrared shows cloud "
+    "TOPS, not the eyewall, so an apparent eye or ring in the gray area is a "
+    "cirrus feature and cannot support any of your answers. If the center falls "
+    "outside the colored swath, every field here is `indeterminate` — that is "
+    "the correct answer for a pass that missed, not a reason to fall back on "
+    "the infrared.\n\n"
     "Do not forecast, do not estimate intensity, and do not infer anything the "
     "image does not show. If the pass clips the center, the swath edge cuts the "
     "core, or the structure is genuinely ambiguous, say 'indeterminate' and "
@@ -1127,6 +1151,16 @@ _MW_SCHEMA = {
             "type": "string",
             "enum": ["single closed eyewall", "concentric (double) eyewall",
                      "open or partial eyewall", "no eyewall", "indeterminate"]},
+        # Shape is a SEPARATE axis from ring count, and the enum labels carry
+        # the azimuthal wavenumber because that is the physical quantity — a
+        # polygonal eyewall is the wavenumber-N breakdown of the vorticity ring.
+        "eyewall_shape": {
+            "type": "string",
+            "enum": ["circular", "elliptical (wavenumber 2)",
+                     "triangular (wavenumber 3)",
+                     "square or higher-order polygonal (wavenumber 4+)",
+                     "irregular or asymmetric", "no closed eyewall",
+                     "indeterminate"]},
         "moat_present": {"type": "boolean"},
         "inner_eyewall_radius_nm": {"type": "string"},
         "outer_ring_radius_nm": {"type": "string"},
@@ -1134,7 +1168,8 @@ _MW_SCHEMA = {
         "confidence": {"type": "string",
                        "enum": ["high", "moderate", "low"]},
     },
-    "required": ["eyewall_structure", "moat_present", "inner_eyewall_radius_nm",
+    "required": ["eyewall_structure", "eyewall_shape", "moat_present",
+                 "inner_eyewall_radius_nm",
                  "outer_ring_radius_nm", "description", "confidence"],
     "additionalProperties": False,
 }
@@ -1631,9 +1666,10 @@ _SYS = (
     "findings.\n"
     "  `microwave_structure` — present only when a recent passive-microwave "
     "overpass existed: a reading of the 89/91 GHz (and sometimes 37 GHz) image "
-    "giving `eyewall_structure`, `moat_present`, ring radii and a "
-    "`confidence`. Read its `source` field and honor it — this is an "
-    "interpretation of an image, valid at its `observation_time`, and "
+    "giving `eyewall_structure` (how many rings), `eyewall_shape` (the geometry "
+    "of the inner ring — a SEPARATE axis from the ring count), `moat_present`, "
+    "ring radii and a `confidence`. Read its `source` field and honor it — this "
+    "is an interpretation of an image, valid at its `observation_time`, and "
     "`age_hours` tells you how stale it is.\n\n"
     "REASON LIKE A FORECASTER, FROM THOSE FIELDS:\n"
     "  STEERING AND TRACK. The steering flow is your window onto the "
@@ -1690,6 +1726,20 @@ _SYS = (
     "plainly, and give the ring radii. A single closed eyewall is evidence "
     "AGAINST a cycle being underway at that observation time, and worth "
     "stating as such when the intensity is otherwise wobbling.\n"
+    "    EYEWALL SHAPE IS A DIFFERENT PHENOMENON — do not confuse the two. "
+    "`eyewall_shape` describes the geometry of ONE ring; `eyewall_structure` "
+    "counts the rings. A polygonal eyewall — elliptical, triangular, square — "
+    "is the barotropic instability of a thin, intense vorticity ring breaking "
+    "down into mesovortices, where the reported wavenumber is the number of "
+    "sides. It is NOT an eyewall replacement cycle and must never be reported "
+    "as one, or as evidence for one. What it does tell you is that the core is "
+    "tight and strong, since a weak or ragged ring does not go unstable that "
+    "way, and that the mesovortices are mixing high-vorticity air into the eye "
+    "— which shows up as short-period intensity and pressure wobbles rather "
+    "than a trend. A polygonal eyewall on a cyclone whose RMW is steady or "
+    "contracting is a well-organized core, not a decaying one. Report it where "
+    "the data shows it, name the shape, and keep it distinct from the "
+    "replacement-cycle argument.\n"
     "    The indirect evidence is `core_structure`, and it is the whole story "
     "when no microwave pass is available. An eyewall replacement writes a "
     "signature there: `rmw_nm` jumps OUTWARD as the outer ring takes over, "
