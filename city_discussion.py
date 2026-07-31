@@ -1361,7 +1361,7 @@ def llm_discussion(payload, model_id=None, backend=None):
     res = fb_llm.complete(
         system=_SYS,
         user=("Write the discussion and X pack for this forecast:\n\n"
-              + json.dumps(payload, indent=1, default=str)),
+              + json.dumps(payload, indent=1, default=str, ensure_ascii=False)),
         schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id,
         backend=backend)
     if res is None:

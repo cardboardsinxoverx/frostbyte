@@ -1856,8 +1856,11 @@ def llm_discussion(data, model_id=None, backend=None):
     # left of the local context window when the local backend serves it.
     res = fb_llm.complete(
         system=_SYS,
+        # ensure_ascii=False so the payload's own prose — the reference notes,
+        # the JTWC warning excerpt — reaches the model as real punctuation
+        # rather than backslash-u escapes it can copy through into the card.
         user=("Write the forecast discussion from this guidance:\n\n"
-              + json.dumps(data, indent=1, default=str)),
+              + json.dumps(data, indent=1, default=str, ensure_ascii=False)),
         schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
@@ -2050,7 +2053,7 @@ def main(argv=None):
           flush=True)
     data = gather(storm, microwave=not args.no_microwave)
     if args.json:
-        print(json.dumps(data, indent=1, default=str))
+        print(json.dumps(data, indent=1, default=str, ensure_ascii=False))
         return 0
 
     if fb_llm is None or not fb_llm.available("text"):
