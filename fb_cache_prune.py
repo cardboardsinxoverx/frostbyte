@@ -21,6 +21,10 @@ Policy per file:
     once is not necessarily worth keeping on disk indefinitely.)
   * anything else older than 7 days               -> deleted
 
+forecast/ (raw NCSS + GRIB replies, fb_fcst_cache) needs no rule here: it
+prunes itself to 48 h on first write, since a superseded cycle is dead weight
+long before the 7-day sweep would notice. This stays its backstop.
+
 Call sites: frostbyte_gui.py startup (daemon thread) and watch_wpac.sh.
 Also runnable by hand:  .venv-1/bin/python fb_cache_prune.py [--dry-run]
 """
