@@ -66,4 +66,13 @@ if [ "$RC" -eq 0 ]; then
 else
     echo "  collect: no active storms / nothing banked (rc=$RC)" >> "$LOG"
 fi
+
+# --- best-track refresh: the piece `collect` structurally cannot do -------------
+# collect only walks discover_active(), so a storm's truth stops being re-pulled the
+# moment its a-deck goes stale -- yet that is exactly when NHC/JTWC begin revising the
+# best track, and the post-season final track is what we actually want to score
+# against. refresh walks the BANK instead, so finished storms keep their truth current.
+# One b-deck GET per banked storm, no model run, so it is cheap enough to ride along
+# on every cycle. Runs regardless of whether collect found anything.
+"$PY" fbyt_verify.py refresh >> "$LOG" 2>&1 || echo "  refresh: failed (non-fatal)" >> "$LOG"
 exit 0

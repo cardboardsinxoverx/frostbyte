@@ -63,6 +63,51 @@ STEER_WEIGHTS = {                                       # sums to 1.0 each
     'mid':    (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),     # 50-90 kt      : medium layer
     'deep':   (0.20, 0.21, 0.24, 0.15, 0.10, 0.10),     # vmax >  90 kt : deep layer
 }
+# --- regime-dependent steering depth (round 7, 2026-07-31 -- TESTED, NOT ADOPTED) -------
+# The class lookup above keys steering depth off vmax ALONE. The 9-storm verification bank
+# says that is not enough: the track error is nearly pure systematic bias whose SIGN flips
+# per storm (EP06 slow/right, -218/+332 nm at f120; EP07 fast/left, +45/-65 nm), which is
+# the signature of a depth that is wrong for the SYNOPTIC regime rather than for the vortex.
+# See _regime_depth_shift() for the predictor, which does order the storms by bias sign
+# (EP06 0.34, WP11 0.45, EP07 0.44, AL02 0.78 on the ring the integration samples).
+#
+# VERDICT: rejected, same failure as rounds 3 and 5. Hindcast over 4 storms / 71 cycles
+# (fbyt_replay ZRA..ZRK, envcache complete for EP06 30, AL02 22, WP11 12, EP07 28):
+#
+#   f072 track vs FBXC     EP06     AL02     WP11     EP07    pooled
+#   ZRD  (gain -1.5)      +3.0%   -20.4%    -4.0%    -5.6%    -4.2%
+#   ZRF  (mid := weak)    -2.9%   -20.8%    +0.8%    +5.6%    -3.9%
+#
+# Both land near -4% pooled, and they are ANTI-CORRELATED per storm: ZRD wins exactly where
+# ZRF loses (EP07) and loses exactly where ZRF wins (EP06). Two mechanisms cannot both be
+# the physics; a pooled gain that survives only because the per-storm signs cancel is bias
+# cancellation, which is what round 3 rejected ZC1 for and round 5 rejected the tight ring
+# for. AL02 carries most of both (it is the in-sample storm of the 2026-07-24 round).
+# Supporting scans, all negative: ZRA (gain +0.8) is uniformly WORSE (+12.7% at f048), which
+# does at least fix the sign; ZRG (-2.5) is no better than ZRD (-4.0% vs -4.2% at f072,
+# worse at f120), so the response saturates by -1.5; ZRE (-0.4) is too weak to matter;
+# ZRI/ZRJ/ZRK (asymmetric) collapse to the control on 3 of 4 storms -- see the note on
+# STEER_REGIME_SHALLOW_ONLY below, which is also where the annulus trap is recorded.
+# What would actually settle it: a storm whose regime CHANGES mid-forecast (recurvature),
+# which none of these four do. Until then the machinery stays wired and off.
+# GAIN = 0.0 (or STEER_REGIME = False) is an exact no-op -- verified byte-identical to the
+# pre-2026-07-31 model over all 59 cached cycles at the time of writing.
+STEER_REGIME      = False      # master switch for the regime-dependent depth
+STEER_REGIME_GAIN = 0.0        # depth units per unit of (r - ref); + = deeper when upper flow dominates
+STEER_REGIME_REF  = 0.50       # r at which the regime term vanishes (upper == lower speed)
+STEER_REGIME_MAX  = 0.50       # clamp on |shift| -- at most one class-width either way
+# Asymmetric gate: keep only the shallowing half of the response, decline to push deeper.
+# TESTED AND REJECTED 2026-07-31 (fbyt_replay ZRI/ZRJ/ZRK). The hypothesis was that the
+# 4-storm split ran along the shift's SIGN -- it does not. Measured on the ring the
+# integration actually samples, only AL02 has r > ref at all (100%); EP06/WP11/EP07 sit
+# below it, so the gate suppresses the shift entirely there and ZRI comes back BYTE-
+# IDENTICAL to the control on three of four storms, leaving only the in-sample storm moved.
+# That also settles which branch does the work: ZRD differs from control on EP07 while ZRI
+# (positive shifts zeroed) does not, so EP07's -6.5% at f072 came from the DEEPER branch,
+# not the shallower one. Symmetric ZRD stays the candidate. Kept as a knob because the
+# earlier probe that suggested otherwise sampled the stock (180,420) ring rather than the
+# class-conditional (120,330) one -- a trap worth leaving a marker on.
+STEER_REGIME_SHALLOW_ONLY = False
 ANNULUS_NM = (180.0, 420.0)    # steering annulus 3-7 deg -- outside the core, inside the env
 # Per-class annulus override {cls: (r_in, r_out)} (ADOPTED 2026-07-26): a strong RESOLVED
 # storm's own outer circulation contaminates the fixed ring (rotational flow aliases into
@@ -174,12 +219,57 @@ SHEAR_PENALTY_KT_PER_KT = 1.1  # (retired) old LINEAR target loss per kt of 850-
 # guidance envelope) while genuinely hostile shear (25-40 kt) still hard-caps to the floor. Bavi's
 # low-shear RI regime (<=8 kt -> ~1.0) is unchanged, and the weak-invest RI guard is the
 # independent SPINUP_* gate (low-shear case), not this brake -- so AL91 stays protected.
+# ROUND 8, 2026-07-31 -- the brake is STILL the binding term, and it is doing two jobs.
+# Decomposing v_tgt = MPI(sst-cool) * min(rhf,1) * shrF against best track (4 storms, 71
+# cycles) shows the weak bias is a CEILING problem, not an approach-rate one: V tracks
+# v_tgt faithfully, so no kappa/spinup/RI-cap tuning can reach it. Within the ceiling,
+# rhf is pinned at 1.02-1.04 (clipped) and cool is 0.03-0.28 kt on every storm -- both are
+# effectively dead. shrF carries the entire dynamic range (0.20-0.93) and collapses exactly
+# where the bias appears: EP06 shrF 0.50 at 27 kt shear while the real storm held 69 kt.
+# The bank agrees the bias is one-sided: FBYT intensity bias is -16.9 kt at f048 / -19.4 at
+# f072 over 69 forecasts, negative on 5 of 5 storms that reach f048.
+# BUT the brake is also the only ORGANIZATION limiter in the model. AL02 carries MPI 144
+# against an observed 41 kt, and shrF ~0.53 is all that holds it down -- so a global
+# loosening (XS5: SHEAR_MULT_MIN 0.65 + B 0.009) buys EP06 -35% at f048 and pays AL02 +65%.
+# XS8/XS9 separate the jobs by PIVOTING the multiplier about V=40 rather than lowering it:
+# A/B solved so V=40 keeps today's 1.15 exactly, slope tripled so relief arrives at 50-70 kt
+# where the under-forecast storms live, and weak systems get slightly MORE braking.
+# XS9 (pivot + floor 0.35) is the first change in this file to beat control at EVERY lead.
+# Pooled |int err| skill vs FBXC, 4 storms / 92 cycles, matched sample:
+#     f012   f024   f036   f048   f072   f096   f120
+#    -5.6%  -7.7% -10.4%  -6.5%  -5.7% -12.7% -14.3%
+# Per storm at f048 the trade is explicit: EP06 17.6 -> 12.0 kt, EP07 15.3 -> 15.7,
+# WP11 37.0 -> 36.4, and AL02 18.8 -> 22.1. AL02's cost is REAL -- an earlier read of this
+# file blamed it on a broken control; that was wrong and is corrected below.
+#
+# ON AL02 AND THE CONTROL (settled 2026-07-31). FBXC reads +16 kt bias at f048 where the
+# banked FBYT reads -10, which looked like the harness failing to reproduce the live model.
+# It is not. AL02 ran 2026-07-18..07-24, i.e. entirely BEFORE the 07-22 shear-cliff fix, the
+# 07-24 weak-class steering/beta round, the 07-26 class-conditional annulus and the 07-27
+# vortex guard -- so its banked rows are simply a DIFFERENT MODEL's output. Replaying it
+# under fbyt_replay's XPRE (the pre-07-22 physics) reproduces the live record closely:
+# bias -13.5 vs -10.2 at f048, track 146.0 vs 147.3 nm, against today's 71.1 nm. The
+# env_lag_h hypothesis was tested and REFUTED -- deriving each live run's actual GFS cycle
+# from snapshot mtime and replaying that (only AL02 has any lagged inits, 7 of 22) moved
+# f048 bias +10.0 -> +15.8, i.e. away from live, not toward it. That fidelity fix was kept
+# anyway since it is independently correct; fbyt_replay.PHYSICS_EPOCH now warns when a
+# storm's inits predate the current physics so this is not rediscovered a third time.
+# Consequence for the 2026-07-24 round: AL02 remains its in-sample storm and that caveat
+# stands, but the round's evidence is NOT additionally invalidated by a harness defect.
+# REMAINING BLOCKER for adopting XS9: WP11 barely moves (37.0 -> 36.4 at f048) and its
+# n is 5, EP07 is flat, so the pooled gain rests mostly on EP06 against AL02's give-back.
+# That is a 2-storm decision. Bank another under-forecast storm before flipping it on.
 SHEAR_KNEE_KT      = 8.0       # shear below this does ~nothing (was 4; 4-8 kt is benign)
 SHEAR_SCALE_KT     = 26.0      # nonlinear e-folding-ish scale (was 20; gentler in the mid-range)
 SHEAR_EXP          = 1.5       # >1 => concave: moderate/high shear bites progressively harder
 SHEAR_FACTOR_FLOOR = 0.15      # never zero the ceiling out entirely (was 0.12)
-SHEAR_WEAK_MULT_A  = 1.35      # weak-storm shear multiplier = clip(A - B*V, 0.85, A)
+SHEAR_WEAK_MULT_A  = 1.35      # weak-storm shear multiplier = clip(A - B*V, MULT_MIN, A)
 SHEAR_WEAK_MULT_B  = 0.005     # (was hardcoded in _shear_factor; knobs for replay tuning)
+SHEAR_MULT_MIN     = 0.85      # floor on that multiplier -- how much relief a MATURE core gets.
+                               # Broken out 2026-07-31 (was hardcoded): the intensity budget
+                               # decomposition shows shrF is the term that collapses under the
+                               # weak bias, and this floor is what stops a strong storm from
+                               # riding out shear the way real ones do. See the SHEAR block note.
 RH_REF = 50.0                  # rh factor = clip(0.6 + 0.008*RH, 0.70, 1.04); 1.0 at RH=50
 # --- dry-air-aware (FBY2) knobs: OFF by default so baseline FBYT is byte-identical ------
 # The moisture predictor blends the annulus mean with the driest/upshear quadrant, so an
@@ -194,6 +284,15 @@ DRY_VENT_MATERIAL_RH = 45.0  # ... and the RH below which that ramp is strong en
                               # (>=1 int-kt) move FBY2 off FBYT. The dry-air self-check keys off
                               # THIS, not the onset: just under the onset the ramp is ~0 and rounds
                               # away, so testing "should diverge" at the onset cried false wolf.
+# FBY2 is advertised as an INTENSITY variant, but both track terms (_steering_kt's
+# depth class, _beta_drift_kt's V scaling) key off the running vmax -- so a braked FBY2
+# silently picked a shallower steering layer and a smaller beta drift, moving the TRACK
+# too. Verified 2026-07-31 against the 9-storm bank: FBY2's position differed from FBYT
+# on 9.8% of the 2436 banked forecast points (218 of them on EP06 alone), which makes the
+# paired diff a two-variable experiment -- you cannot attribute a track change to dry air.
+# True = FBY2 steers on the BASELINE intensity trace, so the pair differs in intensity
+# only and the comparison is clean. Set False for the pre-2026-07-31 coupled behavior.
+FBY2_STEER_ON_BASELINE_V = True
 KAPPA_UP_PER_DAY = 0.55        # relaxation rate toward target when strengthening
 KAPPA_DOWN_PER_DAY = 0.90      # ... and when weakening (storms die faster than they build)
 # --- spin-up organization gate (the RI-on-a-weak-invest fix) --------------------------
@@ -543,11 +642,68 @@ def _guarded_annulus(env, t_h, la, lo, ann):
     return (r_in + w * (ANNULUS_NM[0] - r_in), r_out + w * (ANNULUS_NM[1] - r_out))
 
 
+_DEPTH_OF_CLASS = {'weak': 0.0, 'mid': 0.5, 'deep': 1.0}
+
+
+def _blend_weights(d):
+    """Column weights at a continuous steering depth d in [0,1], where 0/0.5/1 reproduce
+    the weak/mid/deep profiles EXACTLY. Linear between the neighbours, so the classes stay
+    the anchors and the regime term below just slides between them."""
+    d = float(np.clip(d, 0.0, 1.0))
+    if d <= 0.5:
+        a, b, f = STEER_WEIGHTS['weak'], STEER_WEIGHTS['mid'], d / 0.5
+    else:
+        a, b, f = STEER_WEIGHTS['mid'], STEER_WEIGHTS['deep'], (d - 0.5) / 0.5
+    return tuple(x + f * (y - x) for x, y in zip(a, b))
+
+
+def _regime_depth_shift(env, t_h, la, lo, ann):
+    """How much DEEPER (+) or SHALLOWER (-) than the intensity class this synoptic regime
+    wants, in units of the 0..1 depth coordinate.
+
+    The intensity class alone (Velden & Leslie) says how deep a vortex of a given strength
+    is steered, but not whether there is anything up there to steer it. The predictor is
+    the upper column's share of the total annulus flow:
+
+        r = |V(250,200)| / (|V(850,700)| + |V(250,200)|)
+
+    r near 0 is a storm under a ridge/col aloft -- the deep weights are then sampling a
+    near-calm layer and mostly inject noise, so pull shallower. r large is a jet/trough
+    interaction, where the upper flow genuinely does the steering, so push deeper.
+
+    Returns 0.0 when STEER_REGIME is off or the sample is unusable, which makes the whole
+    feature an exact no-op against the pre-2026-07-31 class lookup."""
+    if not STEER_REGIME:
+        return 0.0
+    try:
+        def _spd(levs):
+            u = sum(env.annulus_mean(env.u[l], t_h, la, lo, *ann) for l in levs)
+            v = sum(env.annulus_mean(env.v[l], t_h, la, lo, *ann) for l in levs)
+            return math.hypot(u, v) / len(levs)
+        lo_s, hi_s = _spd((850, 700)), _spd((250, 200))
+    except Exception:
+        return 0.0
+    if not (np.isfinite(lo_s) and np.isfinite(hi_s)) or (lo_s + hi_s) < 1e-6:
+        return 0.0
+    r = hi_s / (lo_s + hi_s)
+    shift = float(np.clip(STEER_REGIME_GAIN * (r - STEER_REGIME_REF),
+                          -STEER_REGIME_MAX, STEER_REGIME_MAX))
+    if STEER_REGIME_SHALLOW_ONLY and shift > 0.0:
+        return 0.0                  # regime says deeper -> decline, hold the class default
+    return shift
+
+
 def _steering_kt(env, t_h, la, lo, vmax_kt):
     cls_ = 'weak' if vmax_kt < 50 else ('mid' if vmax_kt <= 90 else 'deep')
-    w = STEER_WEIGHTS[cls_]
     ann = _guarded_annulus(env, t_h, la, lo,
                            (ANNULUS_NM_BY_CLASS or {}).get(cls_, ANNULUS_NM))
+    if STEER_REGIME:
+        # Annulus class stays intensity-keyed (that is a vortex-contamination question,
+        # not a steering-depth one); only the column weights follow the regime.
+        w = _blend_weights(_DEPTH_OF_CLASS[cls_]
+                           + _regime_depth_shift(env, t_h, la, lo, ann))
+    else:
+        w = STEER_WEIGHTS[cls_]
     us = vs = 0.0
     for wi, lev in zip(w, STEER_LEVELS):
         if wi <= 0:
@@ -655,7 +811,7 @@ def _shear_factor(shr_kt, v_kt):
     routine 15 kt of shear into an effective ~23 kt and drove the ceiling to the floor, killing
     development the rest of the guidance carried through. Now ~1.23x at 25 kt, ~0.95x at 120."""
     mult = float(np.clip(SHEAR_WEAK_MULT_A - SHEAR_WEAK_MULT_B * v_kt,
-                         0.85, SHEAR_WEAK_MULT_A))             # dflt: V=25->1.23, V=120->clip 0.85
+                         SHEAR_MULT_MIN, SHEAR_WEAK_MULT_A))   # dflt: V=25->1.23, V=120->clip 0.85
     se = max(shr_kt * mult - SHEAR_KNEE_KT, 0.0)
     return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, SHEAR_FACTOR_FLOOR, 1.0))
 
@@ -680,7 +836,7 @@ def _ah_mslp(v_kt):
 
 
 def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
-              env_lag_h=0.0):
+              env_lag_h=0.0, steer_v=None):
     """Integrate track + intensity. init = {'lat','lon','vmax'} (+optional 'mslp','dtg').
     Returns dict of 6-hourly arrays: fhr, lat, lon, vmax, mslp.
     dry_air_aware=True enables the FBY2 upgrade: the moisture predictor sees the
@@ -700,7 +856,13 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     stays opt-in until multi-storm evidence settles it. Pass 'auto' (or None) to derive
     the lag from env.cycle and init['dtg']; pass a number to force one. Sampling past
     the last frame clips to it -- with a 6-12 h lag the final taus reuse the f120
-    fields, a far smaller error than shifting every tau."""
+    fields, a far smaller error than shifting every tau.
+
+    steer_v: optional per-step intensity trace (kt, one entry per DT_H step) to drive the
+    TRACK terms -- the steering-depth class and the beta-drift V scaling -- instead of this
+    run's own vmax. The returned dict carries its own trace under '_vsteer', so passing a
+    baseline run's trace into a variant run (see FBY2_STEER_ON_BASELINE_V) holds the track
+    physics fixed and isolates the intensity change. None = self-consistent (legacy)."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
     lag = None if isinstance(env_lag_h, str) else env_lag_h
@@ -722,14 +884,22 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
               f"sampling fields at t+{lag:.0f} (time-aligned).")
     was_land = env.is_land(la, lo)
     out = {'fhr': [0], 'lat': [la], 'lon': [lo], 'vmax': [round(V)], 'mslp': [round(_ah_mslp(V))]}
+    vsteer = []            # this run's per-step steering intensity (see steer_v)
     t = 0.0
     while t < FCST_HOURS - 1e-6:
         # --- track: Heun / RK2 with steering + beta drift ------------------------
         # (env sampled at t+lag: fields at the wall-clock-correct valid time)
-        u1, v1 = _steering_kt(env, t + lag, la, lo, V)
-        bu, bv = _beta_drift_kt(la, V)
+        # Vs is the intensity the TRACK terms see: this run's own V normally, or the
+        # supplied baseline trace when a variant is being held to the same track physics.
+        if steer_v is None or not len(steer_v):
+            Vs = V
+        else:
+            Vs = float(steer_v[min(len(vsteer), len(steer_v) - 1)])
+        vsteer.append(V)
+        u1, v1 = _steering_kt(env, t + lag, la, lo, Vs)
+        bu, bv = _beta_drift_kt(la, Vs)
         la_p, lo_p = _advect(la, lo, u1 + bu, v1 + bv, DT_H)
-        u2, v2 = _steering_kt(env, t + lag + DT_H, la_p, lo_p, V)
+        u2, v2 = _steering_kt(env, t + lag + DT_H, la_p, lo_p, Vs)
         um, vm = 0.5 * (u1 + u2) + bu, 0.5 * (v1 + v2) + bv
         la_n, lo_n = _advect(la, lo, um, vm, DT_H)
         trans_kt = math.hypot(um, vm)
@@ -801,6 +971,7 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
             out['fhr'].append(int(round(t)))
             out['lat'].append(la); out['lon'].append(lo)
             out['vmax'].append(int(round(V))); out['mslp'].append(int(round(_ah_mslp(V))))
+    out['_vsteer'] = vsteer
     if verbose:
         print(f"[DEBUG] FBYT: integrated {len(out['fhr'])} taus; "
               f"end {out['lat'][-1]:.1f}N {_fmt_lon(out['lon'][-1])} {out['vmax'][-1]}kt.")
@@ -845,10 +1016,13 @@ def fetch_fbyt_atcf(storm_id, init, budget_s=90.0, include_fby2=True):
         rec = run_model(env, init, verbose=False, mpi_coeffs=_mpi)
         parts = [to_atcf(storm_id, dtg, rec, tech='FBYT')]
         if include_fby2:
-            # Run the dry-air-aware variant up front so the self-check below can compare the
-            # two ACTUAL tracks (does FBY2 diverge?), not just predict from the environment.
-            # It reads identical fields, so the second integration is nearly free.
-            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi)
+            # Run the dry-air-aware variant so the self-check below can compare the two
+            # ACTUAL intensity curves (did the brake bite?), not just predict from the
+            # environment. It reads identical fields, so the second integration is nearly
+            # free. Under FBY2_STEER_ON_BASELINE_V the two runs share a track by
+            # construction, so any divergence the check reports is purely the dry air.
+            rec2 = run_model(env, init, verbose=False, dry_air_aware=True, mpi_coeffs=_mpi,
+                             steer_v=(rec.get('_vsteer') if FBY2_STEER_ON_BASELINE_V else None))
             try:
                 _suv0 = _shear_vec_kt(env, 0.0, float(init['lat']), float(init['lon']))
                 _a0, _d0, _u0 = _rh_quadrant_min(env, env.rh600, 0.0, float(init['lat']),
