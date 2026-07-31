@@ -10511,6 +10511,16 @@ class WeatherLauncherApp(QMainWindow):
                 "Write the forecast reasoning behind this storm's cone — model "
                 "spread by tau, who's left/right of the official track, what the "
                 "intensity aids support. Uses your Anthropic API key."))
+            # Both satellite reads are vision calls, and vision is Claude-only.
+            # Without a key they are silent no-ops, so say that on the control
+            # rather than leaving two switches that appear to do something.
+            vis = bool(fb_llm and fb_llm.available("vision"))
+            for sw in (self.tcdisc_microwave, self.tcdisc_infrared):
+                sw.setEnabled(vis)
+                if not vis:
+                    sw.setToolTip(
+                        fb_llm.unavailable_reason("vision") if fb_llm else
+                        "AI features are unavailable in this install.")
         except Exception:
             pass
 
@@ -10991,6 +11001,33 @@ class WeatherLauncherApp(QMainWindow):
             "is made. Claude applies what the guidance supports and pushes back "
             "on what it doesn't. Off = straight to the image.")
         r.addWidget(self.tcdisc_review)
+        # The two satellite reads. Both cost an image fetch and a small Claude
+        # vision call each time, and on a weak or disorganized system there is
+        # no eyewall to find and little cloud-top structure worth the spend —
+        # hence switches rather than always-on. Default ON: for the intense
+        # storms this product is mostly used on, they are the best evidence in
+        # the payload. Both are greyed out without a key, because vision is
+        # Claude-only and no local model can read an image.
+        self.tcdisc_microwave = _switch("Microwave")
+        self.tcdisc_microwave.setChecked(True)
+        self.tcdisc_microwave.setToolTip(
+            "Read the newest 89/37 GHz overpass for eyewall structure — how "
+            "many eyewalls, whether there's a moat, and the eye's shape. The "
+            "only thing that sees the core through the cirrus, and the only "
+            "way to confirm an eyewall replacement cycle.\n"
+            "Turn OFF for weak or disorganized systems: with no eyewall to "
+            "find it costs a fetch and a vision call to learn nothing.")
+        r.addWidget(self.tcdisc_microwave)
+        self.tcdisc_infrared = _switch("Infrared")
+        self.tcdisc_infrared.setChecked(True)
+        self.tcdisc_infrared.setToolTip(
+            "Read two geostationary IR frames a few hours apart for cloud-top "
+            "structure and the convective trend — whether convection is "
+            "deepening or eroding right now. Always current, so it covers the "
+            "gap between microwave passes.\n"
+            "Worth keeping ON even for weak systems: pattern and trend still "
+            "read fine on a storm with no eyewall.")
+        r.addWidget(self.tcdisc_infrared)
         r.addStretch(1)
         self.tcdisc_run_btn = _btn("Generate", self.on_run_tc_discussion,
                                    width=60)
@@ -12211,12 +12248,21 @@ class WeatherLauncherApp(QMainWindow):
         # Engine pin applies to BOTH paths so a reviewed draft and an
         # unreviewed one come from the same model (same rule as City 7-Day).
         engine, model_id = _engine_choice(self.tcdisc_engine.currentText())
+        # Read the switches once and apply them to BOTH paths, same rule as the
+        # engine pin — a reviewed draft and an unreviewed one must be built from
+        # the same evidence or the review is reviewing something else.
+        want_mw = self.tcdisc_microwave.isChecked()
+        want_ir = self.tcdisc_infrared.isChecked()
         if not self.tcdisc_review.isChecked():
             cmd = [sys.executable, SCRIPT_FILES["tc_discussion"], storm]
             if engine:
                 cmd += ["--engine", engine]
             if model_id:
                 cmd += ["--model", model_id]
+            if not want_mw:
+                cmd += ["--no-microwave"]
+            if not want_ir:
+                cmd += ["--no-infrared"]
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
             return
 
@@ -12224,7 +12270,8 @@ class WeatherLauncherApp(QMainWindow):
 
         def _gather():
             s = TD.resolve_storm(storm)
-            return TD.gather(s) if s else None
+            return TD.gather(s, microwave=want_mw,
+                             infrared=want_ir) if s else None
 
         self._review_discussion(
             f"TC Discussion — {storm}", TD.SECTIONS,
