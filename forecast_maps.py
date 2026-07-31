@@ -4395,77 +4395,6 @@ def _feed_step(h):
     return 1                              # hrrr / nam3k: hourly
 
 
-_DISPATCH = None          # set by main(); what a frame worker renders
-
-
-def _frame_workers(n_jobs):
-    """How many frames to render at once.
-
-    Rendering IS the wall clock of a multi-hour run: ~8 s of the ~11 s per
-    frame is Agg rasterizing the vector basemap at 200 dpi — single-threaded,
-    and no caching removes it (cartopy already keeps its Natural Earth
-    geometries for the life of the process; the cost is the rasterizing, not
-    the reading). Frames don't depend on each other, so the way to make a loop
-    faster is to render several at once.
-
-    fork ONLY. A spawned child would re-import the world and lose the resolved
-    run and warmed caches, so Windows and macOS-spawn keep the sequential path
-    they have today. Capped well under the core count — every worker holds its
-    own figure and fields — and overridable with FROSTBYTE_FRAME_WORKERS."""
-    if n_jobs < 2:
-        return 1
-    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
-    if env:
-        try:
-            return max(1, min(int(env), n_jobs))
-        except ValueError:
-            pass
-    try:
-        import multiprocessing as mp
-        if 'fork' not in mp.get_all_start_methods():
-            return 1
-        cores = mp.cpu_count() or 1
-    except Exception:
-        return 1
-    return max(1, min(n_jobs, cores // 2, 6))
-
-
-def _render_one_hour(job):
-    """Render ONE forecast hour into its own directory — the unit of work the
-    frame pool hands out. Runs in a FORKED child, so it inherits the parent's
-    resolved cycle, warmed data caches and loaded basemap geometry and needs
-    nothing passed but the hour and where to put the file.
-
-    -> (index, hour, filenames, captured log). Output is captured rather than
-    printed: six workers writing to one terminal interleave into mush, and the
-    GUI parses these lines. The parent replays each frame's log whole."""
-    global FHR, VALID_DT
-    idx, h, out_dir = job
-    FHR = h
-    VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
-    os.makedirs(out_dir, exist_ok=True)
-    wm.OUTPUT_DIR = out_dir
-    cap = io.StringIO()
-    root = logging.getLogger()
-    saved_handlers, saved_stdout = root.handlers, sys.stdout
-    handler = logging.StreamHandler(cap)
-    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    root.handlers = [handler]
-    sys.stdout = cap
-    try:
-        _DISPATCH()
-    except Exception as e:
-        logging.error(f"F{h:03d} failed: {e}")
-    finally:
-        sys.stdout, root.handlers = saved_stdout, saved_handlers
-    try:
-        names = sorted(fn for fn in os.listdir(out_dir)
-                       if fn.lower().endswith('.png'))
-    except OSError:
-        names = []
-    return idx, h, names, cap.getvalue()
-
-
 def _preflight_hours(hours, command):
     """Snap the requested hours onto what the ACTIVE model's feed actually
     posts, and clamp them to the ACTIVE cycle's real horizon — ONCE, up
@@ -4881,122 +4810,51 @@ def main():
         wm.OUTPUT_DIR = stage_dir
 
     t_start = time.time()
-    empty_streak = 0
     # Frame 0 always renders HERE, in this process, whatever the worker count:
     # it proves the product actually works before six copies of it go out and
     # fail in parallel, and it warms every cache the workers then inherit for
     # free across the fork — the range fetch, the on-disk replies, cartopy's
     # Natural Earth geometry, the terrain DEM.
-    par_hours = []
-    seq_hours = hours
-    if _frame_workers(len(hours)) > 1:
-        seq_hours, par_hours = hours[:1], hours[1:]
-    for i, h in enumerate(seq_hours):
+    def _set_hour(h):
+        """Per-frame state, installed by the renderer in whichever process
+        draws the frame (this one, or a forked worker)."""
+        global FHR, VALID_DT
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
-        if len(hours) > 1:
-            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
-                  f"Rendering F{h:03d}...", flush=True)
-            print(f"\n===== {_md()['label']}  F{h:03d}"
-                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
-                  + " =====", flush=True)
-        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        try:
-            _dispatch()
-        except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}")
-        if animate:
-            # Everything in staging is OURS -- no shared-dir diff needed.
-            # MOVE, not copy: animation frames live only in the anim folder —
-            # the per-hour stills would otherwise pile up in output/ as
-            # duplicates of every frame.
-            got_here = 0
-            for fn in sorted(fn for fn in os.listdir(stage_dir)
-                             if fn.lower().endswith('.png')):
+        wm.FORECAST_HOUR = h    # analysis-only ICON tier stays out (see wm)
+
+    def _out_for(i):
+        # Frames render CONCURRENTLY, so each needs its own staging dir --
+        # one shared dir and the collector cannot tell whose PNG is whose.
+        return (os.path.join(frames_dir, f".stage-{i:03d}") if animate
+                else wm.OUTPUT_DIR)
+
+    def _valid_label(h):
+        v = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
+        return f"{_md()['label']}, valid {v:%a %d %b %HZ}" if v else None
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+
+    if animate:
+        # Assemble in HOUR order, never completion order. MOVE, not copy:
+        # animation frames live only in the anim folder — the per-hour stills
+        # would otherwise pile up in output/ as duplicates of every frame.
+        for i, h in enumerate(hours):
+            sdir = _out_for(i)
+            for fn in made.get(i, []):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.move(os.path.join(stage_dir, fn), dst)
+                shutil.move(os.path.join(sdir, fn), dst)
                 frames.append(dst)
-                got_here += 1
             # Sidecars (e.g. .geo.json click-inspect georefs) go where they
             # always landed: the real output dir.
-            for fn in os.listdir(stage_dir):
-                src = os.path.join(stage_dir, fn)
-                if os.path.isfile(src):
-                    os.replace(src, os.path.join(real_out, fn))
-            # If the run has produced NOTHING after several hours, the
-            # failure is structural (bad gate, absent field, dead feed) —
-            # every remaining frame would fail identically. Stop hammering
-            # the servers. Mid-run gaps (partially posted cycles) don't trip
-            # this: frames is non-empty by then.
-            empty_streak = 0 if got_here else empty_streak + 1
-            if not frames and empty_streak >= 4 and i + 1 < len(hours):
-                logging.error(f"First {empty_streak} frames produced nothing "
-                              f"— aborting the remaining "
-                              f"{len(hours) - i - 1} hours (see the errors "
-                              f"above; they would repeat identically).")
-                break
-
-    if par_hours:
-        # Frame 0 came back empty in an animation: the failure is structural
-        # and the pool would just reproduce it six at a time. Drop to one
-        # worker so the sequential early-abort above still governs.
-        go_par = (not animate) or bool(frames)
-        globals()['_DISPATCH'] = _dispatch
-        jobs = [(j, h, (os.path.join(frames_dir, f".stage-{j:03d}") if animate
-                        else wm.OUTPUT_DIR))
-                for j, h in enumerate(par_hours)]
-        n_w = _frame_workers(len(jobs)) if go_par else 1
-        per = (time.time() - t_start) / max(len(seq_hours), 1)
-        if n_w > 1:
-            logging.info(f"Rendering the remaining {len(jobs)} frames {n_w} "
-                         f"at a time (~{per:.0f} s each, and they don't "
-                         f"depend on each other).")
-        results = {}
-        done = 0
-
-        def _tally(res):
-            nonlocal done
-            idx, h, names, log = res
-            results[idx] = names
-            done += 1
-            print(f"PROGRESS "
-                  f"{0.02 + 0.90 * (len(seq_hours) + done) / len(hours):.3f} "
-                  f"Rendered F{h:03d} "
-                  f"({len(seq_hours) + done}/{len(hours)})...", flush=True)
-            print(f"\n===== {_md()['label']}  F{h:03d} =====", flush=True)
-            sys.stdout.write(log)
-            sys.stdout.flush()
-
-        if n_w > 1:
-            import multiprocessing as mp
-            with mp.get_context('fork').Pool(n_w) as pool:
-                for res in pool.imap_unordered(_render_one_hour, jobs):
-                    _tally(res)
-        else:
-            keep_out = wm.OUTPUT_DIR
-            for job in jobs:
-                _tally(_render_one_hour(job))
-                wm.OUTPUT_DIR = keep_out
-
-        # Assemble in HOUR order, never completion order — imap_unordered
-        # hands frames back as they finish, and an animation whose frames are
-        # in finishing order is just noise.
-        if animate:
-            for j, h in enumerate(par_hours):
-                src_dir = os.path.join(frames_dir, f".stage-{j:03d}")
-                for fn in results.get(j, []):
-                    dst = os.path.join(frames_dir,
-                                       f"frame_{len(frames):03d}.png")
-                    shutil.move(os.path.join(src_dir, fn), dst)
-                    frames.append(dst)
-                try:
-                    for fn in os.listdir(src_dir):       # sidecars
-                        src = os.path.join(src_dir, fn)
-                        if os.path.isfile(src):
-                            os.replace(src, os.path.join(real_out, fn))
-                    os.rmdir(src_dir)
-                except OSError:
-                    pass
+            try:
+                for fn in os.listdir(sdir):
+                    s = os.path.join(sdir, fn)
+                    if os.path.isfile(s):
+                        os.replace(s, os.path.join(real_out, fn))
+                os.rmdir(sdir)
+            except OSError:
+                pass
 
     if animate:
         wm.OUTPUT_DIR = real_out

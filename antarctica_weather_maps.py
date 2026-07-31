@@ -1681,39 +1681,51 @@ def main():
         os.makedirs(stage_dir, exist_ok=True)
         wm.OUTPUT_DIR = stage_dir
 
-    for i, h in enumerate(hours):
+    def _set_hour(h):
+        """Per-frame state, installed by the renderer in whichever process
+        draws the frame (this one, or a forked worker)."""
+        global FHR, VALID_DT
         FHR = h
+        # The ICON high-res tier is an ANALYSIS blend; a forecast frame
+        # stays single-model, or a chart titled 'GFS Fxxx Forecast'
+        # would be showing someone else's forecast.
+        wm.FORECAST_HOUR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
         wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
-        if len(hours) > 1:
-            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
-                  f"Rendering F{h:03d}...", flush=True)
-            print(f"\n===== F{h:03d}"
-                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
-                  + " =====", flush=True)
-        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        try:
-            _dispatch()
-        except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}")
-            continue
-        if animate:
-            # Everything in staging is OURS -- no shared-dir diff needed.
-            # Frame it, then park the still in the real output dir (same
-            # keep-the-stills behavior as before the staging guard).
-            for fn in sorted(fn for fn in os.listdir(stage_dir)
-                             if fn.lower().endswith('.png')):
+
+    def _out_for(i):
+        # Frames render CONCURRENTLY, so each needs its own staging dir --
+        # one shared dir and the collector cannot tell whose PNG is whose.
+        return os.path.join(frames_dir, f".stage-{i:03d}") if animate \
+            else wm.OUTPUT_DIR
+
+    def _valid_label(h):
+        v = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        return f"valid {v:%a %d %b %HZ}" if v else None
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+
+    if animate:
+        # Assemble in HOUR order, never completion order. Frame it, then park
+        # the still in the real output dir (same keep-the-stills behavior as
+        # before the staging guard).
+        for i, h in enumerate(hours):
+            sdir = _out_for(i)
+            for fn in made.get(i, []):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(stage_dir, fn), dst)
-                os.replace(os.path.join(stage_dir, fn),
-                           os.path.join(real_out, fn))
+                shutil.copy2(os.path.join(sdir, fn), dst)
+                os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
-            for fn in os.listdir(stage_dir):
-                src = os.path.join(stage_dir, fn)
-                if os.path.isfile(src):
-                    os.replace(src, os.path.join(real_out, fn))
+            try:
+                for fn in os.listdir(sdir):
+                    src = os.path.join(sdir, fn)
+                    if os.path.isfile(src):
+                        os.replace(src, os.path.join(real_out, fn))
+                os.rmdir(sdir)
+            except OSError:
+                pass
 
     if animate:
         wm.OUTPUT_DIR = real_out

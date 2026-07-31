@@ -485,6 +485,152 @@ def _crop_sides_and_rows(path):
 POST_SAVE_HOOK = _crop_sides
 
 
+# ====================================================================
+# MULTI-HOUR FRAME RENDERING
+# ====================================================================
+# Rendering IS the wall clock of a --fhr range. Profiled at ~11 s/frame on the
+# CONUS forecast suite, ~8 s of it savefig — Agg rasterizing the vector basemap
+# at 200 dpi, single-threaded — and the regional adapters are worse, because an
+# Atlantic or WPac box carries far more coastline than a sector does. That cost
+# is real work, not overhead: cartopy already caches its Natural Earth geometry
+# for the life of the process, and PNG encoding is a fifth of a second of it.
+#
+# Frames don't depend on each other, so the win is scheduling, not caching.
+# Shared here rather than per-adapter because all nine callers (the CONUS
+# forecast suite and the eight regional adapters) had byte-identical loops.
+_FRAME_SET_HOUR = None      # callback: install the caller's per-frame state
+_FRAME_DISPATCH = None      # callback: render the current product
+
+
+def frame_workers(n_jobs):
+    """How many frames to render at once.
+
+    fork ONLY. A spawned child would re-import the world and lose the resolved
+    cycle, the patched fetchers and every warmed cache, so Windows and
+    macOS-spawn keep the sequential path they have always had. Capped well
+    under the core count — each worker holds its own figure and fields — and
+    overridable with FROSTBYTE_FRAME_WORKERS."""
+    if n_jobs < 2:
+        return 1
+    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
+    if env:
+        try:
+            return max(1, min(int(env), n_jobs))
+        except ValueError:
+            pass
+    try:
+        import multiprocessing as mp
+        if 'fork' not in mp.get_all_start_methods():
+            return 1
+        cores = mp.cpu_count() or 1
+    except Exception:
+        return 1
+    return max(1, min(n_jobs, cores // 2, 6))
+
+
+def _render_frame_job(job):
+    """(index, hour, out_dir) -> (index, hour, [png names], captured log).
+
+    Runs in a FORKED child, so it inherits the caller's resolved run, patched
+    fetchers, warmed caches and loaded basemap geometry, and needs nothing
+    passed but the hour and where to put the file. Output is captured rather
+    than printed: six workers writing to one terminal interleave into mush,
+    and the GUI parses these lines. The parent replays each frame whole."""
+    global OUTPUT_DIR
+    idx, h, out_dir = job
+    _FRAME_SET_HOUR(h)
+    os.makedirs(out_dir, exist_ok=True)
+    OUTPUT_DIR = out_dir
+    cap = io.StringIO()
+    root = logging.getLogger()
+    saved_handlers, saved_stdout = root.handlers, sys.stdout
+    handler = logging.StreamHandler(cap)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+    root.handlers = [handler]
+    sys.stdout = cap
+    try:
+        _FRAME_DISPATCH()
+    except Exception as e:
+        logging.error(f"F{h:03d} failed: {e}")
+    finally:
+        sys.stdout, root.handlers = saved_stdout, saved_handlers
+    try:
+        names = sorted(fn for fn in os.listdir(out_dir)
+                       if fn.lower().endswith('.png'))
+    except OSError:
+        names = []
+    return idx, h, names, cap.getvalue()
+
+
+def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
+    """Render every hour in ``hours``, several at once where fork allows.
+
+    ``set_hour(h)`` installs the caller's per-frame state (its FHR/VALID_DT
+    globals, the ICON valid time); ``dispatch()`` renders the current product;
+    ``out_dir_for(index)`` says where that frame's PNG should land — give each
+    frame its own directory when they'd otherwise collide. ``valid_label(h)``
+    is an optional string for the frame header.
+
+    Returns {index: [png filenames]}, so the caller keeps its own collection
+    rules (the adapters park stills in the output dir; the CONUS suite moves
+    them into the animation folder).
+
+    Hour 0 always renders HERE, in this process, whatever the worker count: it
+    proves the product works before six copies of it go out and fail together,
+    and it warms every cache the workers then inherit free across the fork. If
+    it produces nothing the failure is structural — the pool would just
+    reproduce it six at a time — so the rest stays sequential and the caller's
+    own error handling governs."""
+    global _FRAME_SET_HOUR, _FRAME_DISPATCH, OUTPUT_DIR
+    _FRAME_SET_HOUR, _FRAME_DISPATCH = set_hour, dispatch
+    keep_out = OUTPUT_DIR
+    results, n = {}, len(hours)
+
+    def _emit(res):
+        idx, h, names, log = res
+        results[idx] = names
+        done = len(results)
+        if n > 1:
+            print(f"PROGRESS {0.02 + 0.90 * done / n:.3f} "
+                  f"Rendered F{h:03d} ({done}/{n})...", flush=True)
+            lab = valid_label(h) if valid_label else None
+            print(f"\n===== F{h:03d}" + (f"  ({lab})" if lab else "")
+                  + " =====", flush=True)
+        if log:
+            sys.stdout.write(log)
+            sys.stdout.flush()
+
+    try:
+        _emit(_render_frame_job((0, hours[0], out_dir_for(0))))
+        rest = [(i, h, out_dir_for(i)) for i, h in enumerate(hours) if i]
+        n_w = frame_workers(len(rest)) if results.get(0) else 1
+        if n_w > 1:
+            logging.info(f"Rendering the remaining {len(rest)} frames {n_w} "
+                         f"at a time (they don't depend on each other).")
+            import multiprocessing as mp
+            with mp.get_context('fork').Pool(n_w) as pool:
+                for res in pool.imap_unordered(_render_frame_job, rest):
+                    _emit(res)
+        else:
+            for job in rest:
+                _emit(_render_frame_job(job))
+                OUTPUT_DIR = keep_out
+                # Nothing has rendered AT ALL several hours in: the failure is
+                # structural (bad gate, absent field, dead feed) and every
+                # remaining hour would fail identically. Stop hammering the
+                # servers. A mid-run gap can't trip this — by then something
+                # has rendered.
+                if len(results) >= 4 and not any(results.values()):
+                    logging.error(f"The first {len(results)} frames produced "
+                                  f"nothing — skipping the remaining "
+                                  f"{n - len(results)} hours (the errors "
+                                  f"above would just repeat).")
+                    break
+    finally:
+        OUTPUT_DIR = keep_out
+    return results
+
+
 def save_map_buf(buf, out_path):
     """Write a rendered-map PNG buffer to disk, run the active POST_SAVE_HOOK
     (side/row crop), and emit the '✅ Saved: <path>' line the GUI watches. The
@@ -7074,6 +7220,13 @@ _ICON_EU_CYCLES = (0, 3, 6, 9, 12, 15, 18, 21)
 _ICON_MAX_FHR = 180
 _ICON_BLEND = True
 _ICON_VALID_DT = None        # forecast valid time (adapters set it); None = now
+# Forecast hour of the frame being rendered; the adapters set it per frame and
+# analysis renders leave it 0. The ICON tier is an ANALYSIS device: at F000 both
+# models are pinned to the same observations, so blending buys resolution for
+# free. A forecast is a different thing — two models diverge with lead time —
+# and a chart titled "GFS F096 Forecast" that is 97% ICON is simply mislabeled.
+# So the tier is analysis-only, and a forecast frame stays single-model.
+FORECAST_HOUR = 0
 # One-shot flag: blend_icon_surface sets this to 'GFS/ICON Blend' when the ICON
 # high-res SURFACE tier actually blended over GFS on the current render (global-
 # ICON boxes only — CONUS/EU are left as-is), and draw_glass_map_header consumes
@@ -7207,7 +7360,7 @@ def fetch_icon_upper(level_pa, extent):
     time, as scattered points in the fetch_upper_air_model dict shape. Uses
     ICON-EU (6.5 km) when the extent sits inside the Europe box, else the
     pole-safe ICON global (13 km). None on any failure (caller keeps GFS)."""
-    if not _ICON_BLEND:
+    if not _ICON_BLEND or FORECAST_HOUR > 0:      # analysis-only tier
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -7302,7 +7455,7 @@ def fetch_icon_surface(extent):
     chart time, as scattered points already in the adapter surface units
     (degF, knots, hPa). ICON-EU (6.5 km) over Europe, pole-safe ICON global
     (13 km) elsewhere. None on any failure so the caller keeps its GFS grids."""
-    if not _ICON_BLEND:
+    if not _ICON_BLEND or FORECAST_HOUR > 0:      # analysis-only tier
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -7886,6 +8039,13 @@ def blend_upper_air_models(level, extent):
     # adapters. Both return scattered points that _interp_upper_to_grid handles.
     if native:
         tier, tier_tag = fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'
+    elif FORECAST_HOUR > 0:
+        # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
+        # quiet: "why is this frame not blended" should be answerable from
+        # the log, and this is also most of a forecast frame's runtime back.
+        tier, tier_tag = None, None
+        logging.info(f"F{FORECAST_HOUR:03d} is a forecast frame — {base_tag} "
+                     f"only (the ICON tier blends analyses, not forecasts).")
     else:
         tier = fetch_icon_upper(level, extent)
         tier_tag = ('ICON-EU/GFS' if _extent_in_icon_eu(extent) else 'ICON/GFS')
