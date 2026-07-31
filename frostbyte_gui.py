@@ -9626,6 +9626,9 @@ class WeatherLauncherApp(QMainWindow):
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
+        # Which local model to serve when more than one is installed — a
+        # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
+        self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
         # Interactive-mode toggle survives relaunches. Without this the switch
         # silently reverts to static every restart, which reads as "the popup
@@ -9654,6 +9657,12 @@ class WeatherLauncherApp(QMainWindow):
         os.environ["FROSTBYTE_AI_MODEL"] = self.briefing_model
         # Spawned jobs (discussions, briefings) resolve their engine from this.
         os.environ["FROSTBYTE_AI_BACKEND"] = self.ai_backend
+        # Empty means "no preference" — unset rather than export "", which
+        # fb_llm would warn about as an unknown model name.
+        if self.local_model_name:
+            os.environ["FROSTBYTE_LLM_MODEL_NAME"] = self.local_model_name
+        else:
+            os.environ.pop("FROSTBYTE_LLM_MODEL_NAME", None)
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
@@ -10027,10 +10036,13 @@ class WeatherLauncherApp(QMainWindow):
             "Claude. Once it's downloaded, AI briefings, storm discussions, city "
             "discussions and Ctrl+K search all work with no key and no per-use "
             "cost.\n"
-            "  •  One-time 4.9 GB download; needs roughly 6 GB of free video "
-            "memory to run well\n"
+            "  •  Two to choose from: a small fast one (4.9 GB) that lives "
+            "entirely on the GPU, or a much smarter 30B mixture-of-experts "
+            "model (17.3 GB) that keeps its experts in system RAM — slower per "
+            "word, but far better reasoning. Both need ~6 GB of free video "
+            "memory; the big one also wants ~24 GB of free system RAM.\n"
             "  •  ✨ Explain still needs Claude — reading a map image is "
-            "something this text-only model can't do\n"
+            "something these text-only models can't do, whichever you pick\n"
             "  •  Quality is below Claude on long reasoning. If you have a key, "
             "leave the preference on Claude and keep this as the offline fallback.")
         ldesc.setObjectName("Muted")
@@ -10044,9 +10056,24 @@ class WeatherLauncherApp(QMainWindow):
         bhint.setObjectName("Muted"); lrow.addWidget(bhint)
         lrow.addStretch(1)
 
+        # Model picker. Two very different models can be installed at once —
+        # a small fully-GPU-resident one and a big MoE that keeps its experts
+        # in system RAM — so the download button acts on whichever is picked
+        # here rather than on a single hardcoded model.
+        mrow = _hrow(lv)
+        mlab = QLabel("Local model"); mlab.setFixedWidth(120); mrow.addWidget(mlab)
+        self._local_model_keys = list(fb_llm.LOCAL_MODELS) if fb_llm else []
+        self.local_model_combo = _combo(
+            [self._local_model_choice_text(k) for k in self._local_model_keys],
+            width=260)
+        mrow.addWidget(self.local_model_combo)
+        self.local_model_hint = QLabel(""); self.local_model_hint.setObjectName("Muted")
+        mrow.addWidget(self.local_model_hint)
+        mrow.addStretch(1)
+
         lbtns = _hrow(lv)
         self.local_model_btn = _btn("Download model", self._download_local_model,
-                                    width=160)
+                                    width=190)
         lbtns.addWidget(self.local_model_btn)
         lbtns.addWidget(_btn("Save", self._save_ai_backend, width=90))
         lbtns.addStretch(1)
@@ -10064,10 +10091,13 @@ class WeatherLauncherApp(QMainWindow):
             if val == getattr(self, "ai_backend", "auto"):
                 self.settings_backend_combo.setCurrentText(disp)
                 break
+        self._restore_local_model_combo()
         # Connected AFTER the restore above so init can't fire a save; from
         # here on, picking an engine applies + persists immediately.
         self.settings_backend_combo.currentTextChanged.connect(
             lambda _t: self._save_ai_backend(quiet=True))
+        self.local_model_combo.currentIndexChanged.connect(
+            lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
 
         # --- Satellite pre-fetch (background cache warming) -----------------
@@ -10173,6 +10203,21 @@ class WeatherLauncherApp(QMainWindow):
         busy = bool(getattr(self, "_local_dl_running", False))
         have_bin = bool(fb_llm.server_bin())
         mdl = fb_llm.model_path()
+        # The button acts on the PICKED model, which is not necessarily the one
+        # currently serving: picking the 30B on a box that only has the 8B is
+        # exactly how you get to "Download".
+        sel = self._selected_local_model()
+        sel_spec = fb_llm.LOCAL_MODELS.get(sel) if sel else None
+        sel_have = bool(sel_spec) and os.path.isfile(
+            os.path.join(fb_llm.MODEL_DIR, sel_spec["file"]))
+        if sel_spec:
+            self.local_model_hint.setText(sel_spec["blurb"])
+        # Keep the combo's "not installed" suffixes truthful after a download.
+        for i, k in enumerate(getattr(self, "_local_model_keys", [])):
+            txt = self._local_model_choice_text(k)
+            if self.local_model_combo.itemText(i) != txt:
+                self.local_model_combo.setItemText(i, txt)
+
         if busy:
             pass                                  # progress text owns the label
         elif not have_bin:
@@ -10183,18 +10228,27 @@ class WeatherLauncherApp(QMainWindow):
             gpu = next((f"{n} ({t} MiB)" for _i, n, t in fb_llm.list_devices()
                         if _i == fb_llm.pick_device()), "CPU")
             state = "loaded and ready" if fb_llm.server_healthy() else "not loaded"
+            extra = ""
+            if sel_spec and not sel_have:
+                extra = (f"\n{sel_spec['label']} is selected but not downloaded "
+                         f"— {os.path.basename(mdl)} answers until it is.")
             self.local_model_status.setText(
                 f"Installed: {os.path.basename(mdl)}  ·  {state}  ·  GPU: {gpu}\n"
-                f"Text features will use: {fb_llm.engine_label('text')}")
+                f"Text features will use: {fb_llm.engine_label('text')}{extra}")
         else:
             self.local_model_status.setText(
                 "Not installed. Download it to use the AI features without an "
                 "API key.")
+        # Frozen mid-download: the worker captured which model it is fetching,
+        # so letting the picker move would only desync the labels from it.
+        self.local_model_combo.setEnabled(not busy)
         self.local_model_btn.setEnabled(
-            not busy and have_bin and not mdl)
+            not busy and have_bin and not sel_have)
         self.local_model_btn.setText(
             "Downloading…" if busy else
-            ("Installed" if mdl else "Download model  (4.9 GB)"))
+            ("Installed" if sel_have else
+             "Download  ({:.1f} GB)".format(sel_spec["download_gb"])
+             if sel_spec else "Download model"))
 
     def _download_local_model(self):
         """Fetch the local weights on a worker thread, with progress."""
@@ -10211,19 +10265,31 @@ class WeatherLauncherApp(QMainWindow):
                 f"Downloading…  {pct:.1f}%   "
                 f"({done / 1e9:.2f} / {total / 1e9:.2f} GB)"))
 
+        key = self._selected_local_model()
+        spec = fb_llm.LOCAL_MODELS.get(key) if key else None
+
         def _work():
-            return fb_llm.fetch_model(progress=_progress)
+            return fb_llm.fetch_model(progress=_progress, name=key)
 
         def _done(path):
             self._local_dl_running = False
             if path:
                 self._refresh_local_ai_status()
+                # The MoE model is a different performance animal and saying so
+                # up front beats a support question about why it got slower.
+                slow = bool(spec and spec.get("args"))
                 self._info("Local AI model ready",
-                           "The local AI model is installed. AI features now "
-                           "work without an API key.\n\nThe first request takes "
-                           "a few seconds while the model loads onto the GPU; "
-                           "after that it stays resident and answers in about "
-                           "two seconds.")
+                           f"{spec['label'] if spec else 'The local AI model'} "
+                           "is installed. AI features now work without an API "
+                           "key.\n\n"
+                           + ("It keeps its experts in system RAM, so it is a "
+                              "good deal slower per word than the small model "
+                              "but reasons much better. Expect the first "
+                              "request to take a while as it loads."
+                              if slow else
+                              "The first request takes a few seconds while the "
+                              "model loads onto the GPU; after that it stays "
+                              "resident and answers in about two seconds."))
             else:
                 self.local_model_status.setText(
                     "Download failed — check your connection and try again.")
@@ -10231,6 +10297,51 @@ class WeatherLauncherApp(QMainWindow):
             self._refresh_ai_controls()
 
         self._run_ai(_work, _done)
+
+    def _local_model_choice_text(self, key):
+        """One combo line: label, download size, and whether it's here yet."""
+        spec = fb_llm.LOCAL_MODELS[key]
+        have = os.path.isfile(os.path.join(fb_llm.MODEL_DIR, spec["file"]))
+        return "{}  ({:.1f} GB{})".format(
+            spec["label"], spec["download_gb"],
+            "" if have else ", not installed")
+
+    def _selected_local_model(self):
+        """The LOCAL_MODELS key the combo is showing, or None."""
+        i = self.local_model_combo.currentIndex()
+        keys = getattr(self, "_local_model_keys", [])
+        return keys[i] if 0 <= i < len(keys) else None
+
+    def _restore_local_model_combo(self):
+        """Point the combo at the saved choice, or at whatever fb_llm would
+        pick on its own when nothing is saved — so the control always shows
+        the model that would actually answer."""
+        keys = getattr(self, "_local_model_keys", [])
+        if not keys:
+            return
+        want = getattr(self, "local_model_name", "") or fb_llm.local_model_key()
+        if want in keys:
+            self.local_model_combo.setCurrentIndex(keys.index(want))
+
+    def _save_local_model_name(self):
+        """Persist the local-model choice and apply it to spawned jobs.
+
+        Selecting a model that is not downloaded yet is allowed and is the
+        normal way to reach the Download button — fb_llm falls back to an
+        installed one until the weights land, and warns rather than failing.
+        """
+        key = self._selected_local_model()
+        if key is None:
+            return
+        self.local_model_name = key
+        os.environ["FROSTBYTE_LLM_MODEL_NAME"] = key
+        try:
+            self._update_config(local_model_name=key)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._refresh_local_ai_status()
+        self._refresh_ai_controls()
 
     def _save_ai_backend(self, _arg=None, quiet=False):
         """Persist the engine preference and apply it without a restart.
