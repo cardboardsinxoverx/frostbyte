@@ -1457,9 +1457,24 @@ def gather(storm, microwave=True):
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
            'movement_dir': storm.get('movement_dir'),
            'movement_kt': storm.get('movement_kt')}
-    fallback = _bdeck_current(b_rows) if b_rows else {}
-    for k, v in fallback.items():
-        if cur.get(k) is None:
+    bdeck_cur = _bdeck_current(b_rows) if b_rows else {}
+    # Which source is authoritative depends on the agency, and getting this
+    # backwards puts a different intensity in the card header than in the
+    # discussion body — the b-deck said 130 kt for DOLPHIN (matching JTWC's own
+    # warning) while the tcweb listing still said 135, and the header printed
+    # the 135 the text never mentioned.
+    #   NHC  — `storm` IS the advisory (CurrentStorms.json). It wins; the
+    #          b-deck only fills gaps.
+    #   JTWC — `storm` is NRL's tcweb active-storm listing, a convenience feed
+    #          that lags the warning. The b-deck BEST fix is the analysis of
+    #          record, so it wins and the listing fills gaps.
+    # `agency` is derived from the storm id above, so this holds even for a
+    # caller that hands us a bare dict with no agency key (the GUI does).
+    bdeck_wins = (agency == 'JTWC')
+    for k, v in bdeck_cur.items():
+        if v is None:
+            continue
+        if bdeck_wins or cur.get(k) is None:
             cur[k] = v
 
     return {
@@ -1574,11 +1589,28 @@ _SYS = (
     "synoptic pattern, and you may reason from it explicitly. Deep-layer "
     "flow toward the west or WNW at low latitude means the cyclone is on "
     "the equatorward side of a subtropical ridge, and the ridge lies "
-    "poleward of the track. A steering vector that backs toward the north "
-    "and weakens with time is the signature of a WEAKNESS or break in that "
-    "ridge — the classic recurvature setup — and the tau at which "
-    "`steering_toward` starts turning poleward is your best estimate of "
-    "when recurvature begins. A steering magnitude that collapses means the "
+    "poleward of the track.\n"
+    "    WHICH WAY THE VECTOR TURNS IS THE WHOLE ARGUMENT, so read it "
+    "carefully before naming a pattern. What matters is not that "
+    "`steering_toward` changes but WHICH WAY, and there are two opposite "
+    "cases:\n"
+    "      Turning POLEWARD — toward the north, i.e. W to WNW to NW to N — "
+    "and especially weakening as it does, is the signature of a WEAKNESS or "
+    "break in the ridge. That is the classic recurvature setup, and the tau "
+    "where the turn begins is your best estimate of when recurvature "
+    "starts.\n"
+    "      Turning EQUATORWARD — away from the north, i.e. NW to WNW to W — "
+    "is the OPPOSITE: the ridge is building or extending westward and "
+    "asserting itself, driving the cyclone farther west. This is a "
+    "STRENGTHENING ridge, NOT a weakness, and it argues AGAINST recurvature "
+    "in the forecast period.\n"
+    "    Do not name a weakness, a break, or recurvature merely because the "
+    "vector is rotating — a vector rotating toward the west means precisely "
+    "the reverse. State the direction it turns and the tau, then say which "
+    "of the two cases that is, and never pair 'weakness in the ridge' with "
+    "a forecast of more westward motion: those two statements contradict "
+    "each other.\n"
+    "    A steering magnitude that collapses means the "
     "cyclone is approaching a col or saddle between features, where track "
     "guidance always diverges and forecast skill falls off a cliff. Say "
     "which of these the numbers show, name the tau, and connect it to where "
