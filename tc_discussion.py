@@ -1286,12 +1286,222 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
     out['observation_time'] = f"{used[0].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1)
     out['products'] = labels
+    # State the currency IN THE DATA, not only in the prompt — the same trick
+    # observed_history uses for the RI threshold. Told in the section brief to
+    # age-qualify a stale pass, the model still wrote a 7.4-hour-old snapshot
+    # in the present tense and dropped the age; given a field that states the
+    # conclusion outright, it has nothing left to work out.
+    if age_h < 3.0:
+        out['currency'] = f"CURRENT — this pass is {age_h:.1f} h old."
+    else:
+        out['currency'] = (
+            f"STALE — this is a {age_h:.1f}-hour-old SNAPSHOT and NOT the "
+            f"current core state. Describe it in the past tense, give its "
+            f"age, and then use `infrared_structure` for what has happened "
+            f"since. Do not write it as the present configuration.")
     # Label the provenance in the payload itself. This is a model reading an
     # image, not an analyzed quantity like RMW, and the discussion has to be
     # able to tell the reader which one it is leaning on.
     out['source'] = ("AI reading of NRL passive-microwave imagery — an "
                      "interpretation of a picture, not an analyzed measurement, "
                      "and valid only for its observation time")
+    return out
+
+
+# ===========================================================================
+# INFRARED STRUCTURE (vision pre-pass, second instrument)
+# ===========================================================================
+# Microwave is the better instrument for the core and a far worse one for
+# CADENCE: passes come every 6-12 h, so between them the discussion is blind
+# exactly when it most wants to know what the core is doing. Geostationary IR
+# is every ten minutes and always there. The two answer different questions —
+# microwave says WHAT THE CORE IS, infrared says WHAT IT HAS BEEN DOING — and
+# the prompt keeps them apart, because an IR "eye" is a hole in the cloud top
+# and is not evidence of an eyewall.
+#
+# Two frames, not one. A single IR image says as little about trend as a single
+# b-deck fix, and trend is the whole reason to reach for this instrument. The
+# pair is pinned to ONE satellite: tcweb's offsets walk across platforms
+# (Himawari to GOES-18 partway down this storm's list), and comparing two
+# viewing geometries would read as a structure change that never happened.
+_GEO_PRODUCTS = ('IR-BD', 'Infrared', 'GeoColor')
+_GEO_BACK_OFFSET = 18                       # ~3 h at the 10-minute cadence
+
+_GEO_SYS = (
+    "You are reading geostationary infrared imagery of a tropical cyclone to "
+    "report its CLOUD-TOP structure and how it has changed. Report only what "
+    "the images show.\n\n"
+    "You are given two frames of the same storm from the SAME satellite, "
+    "oldest first, a few hours apart. Their exact times are in the user "
+    "message. Infrared maps cloud-top temperature: the coldest, highest tops "
+    "are the brightest or most saturated colors, and colder tops mean deeper, "
+    "more vigorous convection. The IR-BD enhancement is the Dvorak curve, "
+    "where each color step is a specific temperature band.\n\n"
+    "WHAT TO REPORT. The overall pattern: a central dense overcast is a solid "
+    "cold shield over the center with no eye; an eye pattern has a warm hole "
+    "in that shield; a curved band wraps only partway around; a shear pattern "
+    "has the low-level center displaced to the edge of, or outside, the cold "
+    "tops. Whether the cold shield is symmetric about the center or one-sided. "
+    "Whether the coldest tops have grown, held, or warmed between the frames — "
+    "this trend is the main thing these two images are for. Any dry slot or "
+    "notch cutting into the shield.\n\n"
+    "AN INFRARED EYE IS NOT AN EYEWALL. What you see is the cloud top. A warm "
+    "spot in the shield means the cirrus has cleared over the center, which "
+    "often accompanies a real eyewall but is not the same observation and is "
+    "not evidence of one — infrared cannot see through the canopy to the "
+    "convective rings beneath. Never report eyewall count, concentric "
+    "structure, a moat, or eyewall shape from these images; those are "
+    "microwave questions and another reading covers them. Describe the eye "
+    "you can see in the cloud top and stop there.\n\n"
+    "Do not forecast, do not estimate intensity, and do not infer anything the "
+    "images do not show. If the storm is off the limb of the disk, the frames "
+    "are at different zooms, or the structure is ambiguous, say "
+    "'indeterminate' and explain why — an honest non-answer is worth more "
+    "here than a guess."
+)
+
+_GEO_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "pattern": {
+            "type": "string",
+            "enum": ["eye pattern", "central dense overcast (no eye)",
+                     "curved band", "shear pattern (center displaced or "
+                     "exposed)", "disorganized", "indeterminate"]},
+        "ir_eye": {
+            "type": "string",
+            "enum": ["distinct warm eye", "ragged or partly filled eye",
+                     "cloud-filled eye", "no eye in the cloud top",
+                     "indeterminate"]},
+        "symmetry": {
+            "type": "string",
+            "enum": ["symmetric", "moderately asymmetric",
+                     "strongly one-sided", "indeterminate"]},
+        # Enum values stay plain ASCII, like the microwave schema's. The model
+        # has to reproduce one of these byte-for-byte under the json_schema
+        # constraint, and there is no reason to make that string harder than
+        # it needs to be — or to grep for later.
+        "convective_trend": {
+            "type": "string",
+            "enum": ["deepening (colder tops, expanding shield)",
+                     "steady", "warming (eroding or contracting shield)",
+                     "indeterminate"]},
+        "dry_slot_present": {"type": "boolean"},
+        "description": {"type": "string"},
+        "confidence": {"type": "string",
+                       "enum": ["high", "moderate", "low"]},
+    },
+    "required": ["pattern", "ir_eye", "symmetry", "convective_trend",
+                 "dry_slot_present", "description", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _geo_pair(tcw, tid, max_age_h):
+    """Two frames of one product from ONE satellite, oldest first, plus the
+    hours between them. Returns (records, age_h, gap_h) or (None, None, None).
+
+    A single frame is accepted (gap None) when no usable earlier one exists —
+    pattern and symmetry still read fine off it; only the trend is lost.
+    """
+    now = datetime.now(timezone.utc)
+
+    def _age(rec):
+        d = (rec or {}).get('product_date') or ''
+        try:
+            return (now - datetime.fromisoformat(d).replace(
+                tzinfo=timezone.utc)).total_seconds() / 3600.0
+        except ValueError:
+            return None
+
+    for prod in _GEO_PRODUCTS:
+        newest = tcw.latest_product(tid, prod)
+        age = _age(newest)
+        if age is None or age > max_age_h:
+            continue
+        newest = dict(newest, product=prod)
+        # Same platform, or the "before" frame is a different viewing angle
+        # and every apparent change is an artifact of the move.
+        older = tcw.latest_product(tid, prod, offset=_GEO_BACK_OFFSET,
+                                   platform=newest.get('platform'))
+        older_age = _age(older)
+        if older_age is not None and 1.0 <= (older_age - age) <= 8.0:
+            return ([dict(older, product=prod), newest], age, older_age - age)
+        return ([newest], age, None)
+    return None, None, None
+
+
+def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
+    """Read the newest geostationary IR frames for cloud-top structure, or None.
+
+    Same contract as microwave_structure: None on any missing piece, never
+    raises. `max_age_h` is deliberately tight — geo imagery arrives every ten
+    minutes, so anything hours old means the feed is broken, not that the storm
+    is between passes, and a stale frame is worse than no frame here.
+    """
+    if fb_llm is None or not fb_llm.available("vision"):
+        return None
+    try:
+        import sat_tcweb as tcw
+    except Exception as e:                                # noqa: BLE001
+        log.warning("infrared: sat_tcweb unavailable (%s: %s)",
+                    type(e).__name__, e)
+        return None
+
+    try:
+        st = tcw.resolve_storm(storm_id)
+        if not st:
+            log.info("infrared: %s is not on the tcweb active list", storm_id)
+            return None
+        recs, age_h, gap_h = _geo_pair(tcw, st['id'], max_age_h)
+        if not recs:
+            log.info("infrared: no frame newer than %d h for %s",
+                     max_age_h, storm_id)
+            return None
+        images, used = [], []
+        for rec in recs:
+            im = tcw.download_image(rec, timeout=timeout)
+            if im is None:
+                continue
+            images.append(_mw_encode(im))
+            used.append(rec)
+        if not images:
+            return None
+    except Exception as e:                                # noqa: BLE001
+        log.warning("infrared fetch failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    spec = tcw.PRODUCT_CATALOG.get(used[-1]['product'], {})
+    label = "{} from {}".format(
+        spec.get('label', used[-1]['product']),
+        tcw.PLATFORM_LABELS.get(used[-1].get('platform'),
+                                used[-1].get('platform')))
+    when = ", then ".join(f"{r.get('product_date')}Z" for r in used)
+    res = fb_llm.complete(
+        system=_GEO_SYS,
+        user=(f"{len(images)} frame(s): {label}, valid {when} (oldest first), "
+              f"centered on {st.get('name') or storm_id}. Report the cloud-top "
+              f"structure"
+              + (f" and the trend across the {gap_h:.1f} h between them."
+                 if len(images) > 1 else
+                 " — only one frame was available, so `convective_trend` must "
+                 "be `indeterminate`.")),
+        schema=_GEO_SCHEMA, max_tokens=2000, images=images, task="vision",
+        model_id=model_id)
+    if res is None:
+        return None
+
+    out = dict(res["data"])
+    out['observation_time'] = f"{used[-1].get('product_date')}Z"
+    out['age_hours'] = round(age_h, 1)
+    out['frames'] = len(images)
+    out['trend_window_hours'] = round(gap_h, 1) if gap_h else None
+    out['product'] = label
+    out['source'] = ("AI reading of geostationary infrared imagery — CLOUD-TOP "
+                     "structure only. Infrared cannot see through the cirrus "
+                     "canopy, so this says nothing about eyewall count, "
+                     "concentric structure or eyewall shape; only "
+                     "`microwave_structure` speaks to those.")
     return out
 
 
@@ -1452,7 +1662,7 @@ def _watches_warnings(advisory_text):
 # ===========================================================================
 # GATHER
 # ===========================================================================
-def gather(storm, microwave=True):
+def gather(storm, microwave=True, infrared=True):
     """Everything the discussion reasons over, for one storm."""
     sid = storm['id']
     a_txt, b_txt = fetch_adeck(sid), fetch_bdeck(sid)
@@ -1535,6 +1745,11 @@ def gather(storm, microwave=True):
         print("PROGRESS: 35 Checking microwave imagery for eyewall structure",
               flush=True)
         mw = microwave_structure(sid)
+    ir = None
+    if infrared:
+        print("PROGRESS: 40 Reading infrared imagery for the convective trend",
+              flush=True)
+        ir = infrared_structure(sid)
 
     cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
@@ -1599,8 +1814,14 @@ def gather(storm, microwave=True):
         #   microwave_structure  — a vision read of the newest 89/37 GHz
         #                          overpass. Claude-only, intermittent by
         #                          nature, and often several hours old.
+        #   infrared_structure   — a vision read of two geostationary IR
+        #                          frames. Claude-only, but always current;
+        #                          this is what covers the gap between
+        #                          microwave passes, and the only source of a
+        #                          convective TREND.
         'core_structure': struct,
         'microwave_structure': mw,
+        'infrared_structure': ir,
         'intensity_chips_ensemble': chips,
         'watches_warnings': _watches_warnings(adv),
         # For JTWC storms this excerpt IS the official current product —
@@ -1670,7 +1891,28 @@ _SYS = (
     "of the inner ring — a SEPARATE axis from the ring count), `moat_present`, "
     "ring radii and a `confidence`. Read its `source` field and honor it — this "
     "is an interpretation of an image, valid at its `observation_time`, and "
-    "`age_hours` tells you how stale it is.\n\n"
+    "`age_hours` tells you how stale it is. `currency` states outright whether "
+    "the pass is current or a stale snapshot — follow what it says.\n"
+    "  `infrared_structure` — a reading of two geostationary infrared frames "
+    "giving `pattern`, `ir_eye`, `symmetry`, `convective_trend`, "
+    "`dry_slot_present` and a `confidence`, with `trend_window_hours` for the "
+    "span the trend covers. This is CLOUD-TOP structure and it is nearly "
+    "always current, because geostationary imagery arrives every ten "
+    "minutes.\n\n"
+    "THE TWO SATELLITE READS ANSWER DIFFERENT QUESTIONS — do not merge them. "
+    "Microwave sees through the cirrus to the convective rings, so it and only "
+    "it can speak to eyewall count, concentric structure, a moat, or eyewall "
+    "shape. Infrared sees the top of the canopy, so `ir_eye` describes a warm "
+    "hole in the cloud shield and is NOT evidence of an eyewall, of a "
+    "replacement cycle, or of their absence — a storm can have a beautiful IR "
+    "eye and a double eyewall underneath at the same time. What infrared "
+    "uniquely gives you is RECENCY and TREND: it covers the hours since the "
+    "last microwave pass, and `convective_trend` is the only measure in the "
+    "whole payload of whether convection is deepening or eroding right now. "
+    "Use it that way. When the microwave read is hours old, say what the core "
+    "looked like then, then use the infrared to say what has happened since — "
+    "that pairing is the strongest structural statement you can make, and it "
+    "is the reason both blocks are here.\n\n"
     "REASON LIKE A FORECASTER, FROM THOSE FIELDS:\n"
     "  STEERING AND TRACK. The steering flow is your window onto the "
     "synoptic pattern, and you may reason from it explicitly. Deep-layer "
@@ -1809,7 +2051,12 @@ _SYS = (
     "meets rapid intensification or weakening, and — for an intense cyclone — "
     "what the core structure looks like: eyewall configuration from microwave "
     "if there is a recent pass, and whether the wind field is growing or "
-    "contracting. "
+    "contracting. When `microwave_structure` is more than about three hours "
+    "old, do not present it as the current state — say what the core looked "
+    "like at its `observation_time`, give the age, and then use "
+    "`infrared_structure` to say what has happened since. That sequence is the "
+    "point of carrying both instruments; a stale microwave read stated as "
+    "present tense is the error to avoid. "
     "track: LEAD WITH THE STEERING — what the deep-layer flow says is moving "
     "this cyclone, what that implies about the ridge or weakness governing "
     "it, and when that pattern changes. Then use the guidance spread as "
@@ -1981,6 +2228,11 @@ def main(argv=None):
                     help="skip the passive-microwave eyewall read (one image "
                          "fetch plus a small vision call; Claude-only, and "
                          "already skipped when no pass is recent enough)")
+    ap.add_argument("--no-infrared", action="store_true",
+                    help="skip the geostationary infrared read (two frames "
+                         "plus a small vision call; Claude-only). This is the "
+                         "convective trend and the cover between microwave "
+                         "passes, so expect a thinner discussion without it.")
     ap.add_argument("--json", action="store_true",
                     help="dump the gathered guidance as JSON and exit "
                          "(no API call — use to check the inputs)")
@@ -2051,7 +2303,8 @@ def main(argv=None):
 
     print(f"PROGRESS: 10 Gathering guidance for {storm['name']} ({storm['id']})",
           flush=True)
-    data = gather(storm, microwave=not args.no_microwave)
+    data = gather(storm, microwave=not args.no_microwave,
+                  infrared=not args.no_infrared)
     if args.json:
         print(json.dumps(data, indent=1, default=str, ensure_ascii=False))
         return 0
