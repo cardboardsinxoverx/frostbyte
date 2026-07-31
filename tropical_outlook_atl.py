@@ -41,6 +41,8 @@ import textwrap
 from matplotlib import patheffects
 import xml.etree.ElementTree as ET
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
+from fb_attribution import with_eumetsat_credit   # EUMETSAT licence para. 6
 from matplotlib.legend_handler import HandlerBase
 
 # Import Tropycal for active storm fetching
@@ -259,7 +261,8 @@ def fetch_composite_ir(extent, timeout=420):
                             json.dumps([lon0, lon1, lat0, lat1]), out_path],
                            cwd=proj_dir, timeout=timeout, capture_output=True, text=True)
         if r.returncode != 0:
-            logging.error(f"Composite IR subprocess failed: {r.stderr.strip()[-300:]}")
+            logging.error(f"The infrared composite step failed: "
+                          f"{r.stderr.strip()[-300:]}")
             if '403' in (r.stderr or ''):
                 try:
                     with open(_memo, 'w') as _mf:
@@ -437,6 +440,31 @@ def get_category_color(vmax_kt):
 def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
 
+# --- Storm labelling -------------------------------------------------------------
+# The ATCF id carries the number/basin tag ('AL072026' -> '07L') that NHC keeps
+# quoting alongside the name for the whole life of the system, so the map label
+# keeps it too instead of dropping it the moment the storm is named.
+_ATCF_BASIN_TAG = {'AL': 'L', 'EP': 'E', 'CP': 'C', 'WP': 'W', 'IO': 'W', 'SH': 'S'}
+
+def atcf_tag(atcf_id):
+    """'AL072026' -> '07L'. None when the id isn't a recognizable ATCF id."""
+    m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}$', str(atcf_id or '').strip())
+    if not m:
+        return None
+    tag = _ATCF_BASIN_TAG.get(m.group(1).upper())
+    return f"{m.group(2)}{tag}" if tag else None
+
+def storm_map_label(name, atcf_id):
+    """Marker label for a designated TC: 'ERIN (07L)'. An unnamed system falls back
+    to the bare tag, and a name that already IS the tag isn't doubled up."""
+    nm = str(name or '').strip()
+    tag = atcf_tag(atcf_id)
+    if not nm or nm.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        return tag or nm or str(atcf_id or '')
+    if tag and tag.upper() not in nm.upper():
+        return f"{nm} ({tag})"
+    return nm
+
 async def seven_day_outlook_ATL(output_path):
     try:
         out_dir = os.path.dirname(output_path)
@@ -498,6 +526,7 @@ async def seven_day_outlook_ATL(output_path):
             # Satellite background: composite IR (lon/lat grid, drawn natively) or
             # the GeoColor full-disk jpg (warped from its geostationary frame;
             # regrid_shape keeps the warp sharp on the now-PlateCarree axes).
+            used_seviri = False       # EUMETSAT pixels actually on the canvas?
             if comp_ir is not None:
                 try:
                     _clon, _clat, _cir = comp_ir[0], comp_ir[1], comp_ir[2]
@@ -507,6 +536,7 @@ async def seven_day_outlook_ATL(output_path):
                               extent=[_clon[0], _clon[-1], _clat[0], _clat[-1]],
                               transform=ccrs.PlateCarree(), cmap=_cmap, vmin=-90, vmax=35,
                               zorder=1, interpolation='bilinear', alpha=0.8)
+                    used_seviri = True
                 except Exception as e:
                     logging.error(f"Failed to plot composite IR background: {e}")
             elif img is not None:
@@ -676,8 +706,10 @@ async def seven_day_outlook_ATL(output_path):
                         color, marker = get_category_color(vmax)
                         ax.scatter(lon, lat, color=color, marker=marker, s=250, edgecolors='black', linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10)
                     
-                    # Add the storm label below it
-                    ax.text(lon, lat - 1.5, f"{storm.name}\n{vmax} kt", color='white', fontweight='bold', ha='center', path_effects=text_outline, transform=ccrs.PlateCarree(), zorder=11)
+                    # Add the storm label below it ('ERIN (07L)' -- name AND ATCF tag)
+                    _label = storm_map_label(getattr(storm, 'name', None),
+                                             getattr(storm, 'id', storm_id) or storm_id)
+                    ax.text(lon, lat - 1.5, f"{_label}\n{vmax} kt", color='white', fontweight='bold', ha='center', path_effects=text_outline, transform=ccrs.PlateCarree(), zorder=11)
                 except Exception as e:
                     logging.error(f"Could not plot active storm {storm_id}: {e}")
 
@@ -705,6 +737,7 @@ async def seven_day_outlook_ATL(output_path):
             plate_x = ax_x0 - 0.006
             plate_w = 0.40
             plate_h = 0.115
+            _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
             fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
                            boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                            facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -736,6 +769,9 @@ async def seven_day_outlook_ATL(output_path):
                 bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                         color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+            fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                            marker=_hdr_mark, byline=None)
+
             td_icon_path = os.path.join(icon_dir, 'tropical_depression.png')
             ts_icon_path = os.path.join(icon_dir, 'tropical_storm.png')
             hu_icon_path = os.path.join(icon_dir, 'hurricane.png')
@@ -758,8 +794,8 @@ async def seven_day_outlook_ATL(output_path):
             # Scaled down fontsize and padding to match the logo's height proportionally
             leg = ax.legend(handles=legend_elements,
                       labels=[h.get_label() if h not in legend_labels else legend_labels[h] for h in legend_elements],
-                      handler_map=handler_map, loc='lower right',
-                      bbox_to_anchor=(badge_left - 0.012, band_bottom), bbox_transform=fig.transFigure,
+                      handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
+                      bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                       fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                       fancybox=True, labelspacing=0.25, borderpad=0.6, handletextpad=0.4, handlelength=1.0)
             leg.get_frame().set_linewidth(1.6)
@@ -771,6 +807,19 @@ async def seven_day_outlook_ATL(output_path):
                 text.set_color('white')
                 text.set_fontweight('bold')
                 text.set_path_effects(legend_outline)
+
+            # Background credit, bottom LEFT (the right side of this layout is
+            # legend + creator credit). Names what actually drew, and carries the
+            # EUMETSAT licence para. 6 attribution whenever Meteosat pixels are in
+            # the frame -- the GeoColor fallback must not inherit that credit.
+            _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
+                   else 'NOAA/CIRA GeoColor' if img is not None else None)
+            if _bg:
+                _byline = f'Background: {_bg}'
+                if used_seviri:
+                    _byline = with_eumetsat_credit(_byline)
+                fig.text(ax_x0, 0.03 / fig_height, _byline,
+                         ha='left', va='bottom', fontsize=7.5, color='#9AA0A6')
 
             # Creator credit, bottom right: the badge-left slot the other
             # FrostByte charts use is occupied by the legend on this layout.
@@ -807,5 +856,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(seven_day_outlook_ATL(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)

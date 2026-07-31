@@ -33,10 +33,10 @@ the storms-refresh button to update the list) to auto-centre on it---plus toggle
 for the microwave birds, and an \emph{Animate} row for looped imagery.
 
 \begin{tipbox}
-\textbf{Reading Nighttime Microphysics.} The NT-Micro RGB is powerful but its colours take
-practice. A floating \uikey{NT-Micro guide} button on the \menu{Preview} opens an
-illustrated reading guide---what fog, low stratus, and deep convection look like, and the
-gotchas.
+\textbf{Reading the RGBs.} The multispectral recipes are powerful but their colours take
+practice. The \menu{Guides} tab holds an illustrated reading guide for each one---what
+fog, low stratus, dust, and deep convection look like, and the gotchas
+(Chapter~\ref{ch:settings}).
 \end{tipbox}
 
 \section{Radar}
@@ -45,17 +45,28 @@ gotchas.
 \textbf{Find it:} \menu{Regional Maps} tab \; $\rightarrow$ \; \menu{Radar} card.
 \end{findbox}
 
-FrostByte renders the NOAA MRMS mosaic itself, so the radar is distribution-clean and
-matches the house style. Pick a \textbf{region} (or click one on the map-picker), a
-\textbf{product}, and optionally tick \emph{Warnings} to overlay NWS watch/warning
-polygons, then \uikey{Generate}.
+The radar card now covers the whole planet. Its picker is a two-stage
+\textbf{continent~$\rightarrow$~sublocation} cascade: choose \menu{CONUS} and a U.S.\
+region for the NOAA MRMS mosaic---which FrostByte renders itself, so it is
+distribution-clean and matches the house style---or choose any other continent and a
+sublocation (Europe, Japan, India, Brazil, Australia, the global composite, and a
+couple of dozen more) for the worldwide composite. Pick a \textbf{product}, optionally
+tick \emph{Warnings} to overlay NWS watch/warning polygons, and \uikey{Generate}. The
+echoes draw over a terrain hillshade in both engines.
 
 \begin{optbox}[Radar products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Reflectivity} & Base reflectivity in dBZ (with an optional winter recolouring by precipitation type).\\
-\textbf{QPE 1-hr / 24-hr / 72-hr} & Multi-sensor quantitative precipitation estimate, in inches.\\
+\textbf{QPE 1-hr / 24-hr / 72-hr} & Multi-sensor quantitative precipitation estimate, in inches (CONUS/MRMS only).\\
 \end{tabularx}
 \end{optbox}
 
 \shot[0.72]{radar_mrms.png}{MRMS base reflectivity over CONUS, with cities and warning
 polygons. Tick \emph{Animate} and set a frame count for a radar loop.}{fig:radar}
+
+\begin{tipbox}
+\textbf{Worldwide coverage has different rules.} The international composite is
+reflectivity-only (no QPE), warnings are U.S.-only, and its archive keeps roughly the
+last two hours at a ten-minute cadence---so worldwide loops max out around thirteen
+frames. Everything else works the same, including animation to MP4.
+\end{tipbox}

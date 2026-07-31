@@ -62,6 +62,7 @@ except Exception:                                             # noqa: BLE001
     pass
 
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import xarray as xr
 import matplotlib
 matplotlib.use('Agg')
@@ -505,6 +506,22 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path, byline_below=Fal
     plate, left-aligned, and the emblem's top edge is flush with the plate's top
     (instead of the credit riding to the left of a centred emblem, which a wide
     plate can collide with). Used by the point-locator basemap."""
+    # Cyan FrostByte map frame (kept in both themes — it frames the data, not
+    # the header).
+    if fb_banner.banner_enabled():
+        mx0, mx1 = ax.get_xlim(); my0, my1 = ax.get_ylim()
+        ax.add_patch(Rectangle((mx0, my0), mx1 - mx0, my1 - my0, transform=ax.transData,
+                               fill=False, edgecolor=GLASS_ACCENT, linewidth=2.5,
+                               zorder=30, clip_on=False))
+        _bits = list(valid_bits)
+        _now, _now_utc = datetime.now(), datetime.now(timezone.utc)
+        _bits.append(f"Plotted {_now_utc:%d/%H%MZ} ({_now:%I:%M %p %a %b %d %Y})")
+        _lines = [l for l in str(title_main).split('\n') if l.strip()]
+        fb_banner.draw_top_banner(
+            fig, _lines[0] if _lines else str(title_main),
+            '   ·   '.join(_lines[1:] + _bits) or None, split=False)
+        return _save_finished(fig, ax, geom, output_path, mx0, mx1, my0, my1)
+
     # Cyan FrostByte map frame.
     mx0, mx1 = ax.get_xlim()
     my0, my1 = ax.get_ylim()
@@ -588,6 +605,12 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path, byline_below=Fal
                  "created by: Evan J. Lane", ha='right', va='center', fontsize=7,
                  color='#9AA0A6', zorder=13)
 
+    return _save_finished(fig, ax, geom, output_path, mx0, mx1, my0, my1)
+
+
+def _save_finished(fig, ax, geom, output_path, mx0, mx1, my0, my1):
+    """Watermark, timestamped save, geo sidecar, close — the tail both header
+    themes share, so the banner path can't drift from the legacy one."""
     if draw_map_watermark:
         try:
             draw_map_watermark(ax)
@@ -597,7 +620,7 @@ def _finish(fig, ax, geom, title_main, valid_bits, output_path, byline_below=Fal
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
     base, ext = os.path.splitext(output_path)
     ext = ext or '.png'
-    final = f"{base}_{now_utc:%Y_%m_%d_%H%MZ}{ext}"
+    final = f"{base}_{datetime.now(timezone.utc):%Y_%m_%d_%H%MZ}{ext}"
     plt.savefig(final, dpi=150, facecolor=fig.get_facecolor(), pad_inches=0)
     _write_geo_sidecar(final, geom, mx0, mx1, my0, my1)
     plt.close(fig)

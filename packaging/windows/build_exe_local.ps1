@@ -54,6 +54,11 @@ Write-Host "[*] Inno Setup: $Iscc"
 
 function Invoke-InEnv { & $Conda run -n $EnvName @args; if ($LASTEXITCODE) { throw "command failed in env: $args" } }
 
+# CRITICAL: keep the user's per-user site-packages out of every python/pip
+# below -- with user site visible, pip reports env-missing packages as
+# "already satisfied" and silently skips installing them INTO the env.
+$env:PYTHONNOUSERSITE = "1"
+
 # --- 1. env from environment.yml --------------------------------------------
 $envList = (& $Conda env list) -join "`n"
 $have = $envList -match "(?m)[\\/ ]$EnvName(\s|$|[\\/])"
@@ -62,7 +67,15 @@ if ($Recreate -and $have) {
     & $Conda env remove -n $EnvName -y 2>$null; $have = $false
 }
 if ($have) {
-    Write-Host "[1/5] reusing existing '$EnvName' env (use -Recreate to rebuild)"
+    # Do NOT blindly reuse: a stale env silently ships broken products. Sync it
+    # to the current environment.yml -- still fast when nothing changed.
+    Write-Host "[1/5] syncing existing '$EnvName' env to environment.yml (use -Recreate for a clean rebuild)..."
+    if ($Conda -eq "conda") { & conda env update -n $EnvName -f environment.yml }
+    else { & $Conda install -y -n $EnvName -f environment.yml }
+    if ($LASTEXITCODE) { throw "env sync failed" }
+    # The conda front-ends can skip the yml's pip: section on an existing env.
+    $pipReqs = Invoke-InEnv python packaging/env_pip_list.py
+    if ($pipReqs) { Invoke-InEnv python -s -m pip install -q @($pipReqs) }
 } else {
     Write-Host "[1/5] creating '$EnvName' env from environment.yml (one-time, a few GB)..."
     if ($Conda -eq "conda") { & conda env create -n $EnvName -f environment.yml }
@@ -74,7 +87,18 @@ if ($have) {
 Write-Host "[2/5] adding conda-pack + vendored wheels..."
 & $Conda install -n $EnvName -y conda-pack; if ($LASTEXITCODE) { throw "conda-pack install failed" }
 $wheels = Get-ChildItem "packaging\wheels\*.whl" -ErrorAction SilentlyContinue
-if ($wheels) { Invoke-InEnv python -m pip install --no-deps @($wheels.FullName) }
+if ($wheels) { Invoke-InEnv python -s -m pip install --no-deps @($wheels.FullName) }
+# QtWebEngine BINDINGS: --no-deps is load-bearing (with deps this wheel pulls
+# the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
+Invoke-InEnv python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
+if ($LASTEXITCODE) { throw "PyQt6-WebEngine install failed" }
+# Fail fast if the bindings can't load. The GUI's import is guarded (browser
+# fallback), so check_env_imports can NOT catch a broken WebEngine -- this
+# explicit import is the only gate (caught missing qt6-positioning on Linux).
+Invoke-InEnv python -s -c "import PyQt6.QtWebEngineWidgets"
+if ($LASTEXITCODE) { throw "PyQt6.QtWebEngineWidgets failed to import in the env" }
+# Fail fast if any product script imports something this env doesn't have.
+Invoke-InEnv python -s packaging/check_env_imports.py
 
 # --- 3. conda-pack ----------------------------------------------------------
 Write-Host "[3/5] packing the environment -> fb-env.tar ..."

@@ -6,17 +6,18 @@ regional maps cover continents, these are tuned to a single state---denser roads
 county lines, and local observations.
 
 \begin{findbox}
-\textbf{Find it:} \menu{State Maps} tab \; $\rightarrow$ \; three cards: \menu{States},
-\menu{NDFD Forecasts}, and \menu{State Specialty}.
+\textbf{Find it:} \menu{State Maps} tab \; $\rightarrow$ \; five cards: \menu{States},
+\menu{NDFD Forecasts}, \menu{State Specialty}, \menu{City 7-Day Poster}, and
+\menu{Daily Climate Report}.
 \end{findbox}
 
 \section{State surface maps}
 
-On the \menu{States} card, pick a state (Alabama, Florida, Georgia, Louisiana, or
-Mississippi) and press \uikey{Generate Map}. You get a detailed surface analysis with the
-state's mesonet and METAR observations, winterized radar, and local geography
-(Figure~\ref{fig:sample} on page~\pageref{fig:sample} is one of these). The map-picker
-button lets you click the state on a locator instead.
+On the \menu{States} card, pick a state (Alabama, Florida, Georgia, Louisiana,
+Mississippi, or Pennsylvania) and press \uikey{Generate Map}. You get a detailed surface
+analysis with the state's mesonet and METAR observations, winterized radar, and local
+geography (Figure~\ref{fig:sample} on page~\pageref{fig:sample} is one of these). The
+map-picker button lets you click the state on a locator instead.
 
 \section{NDFD forecasts}
 
@@ -24,22 +25,44 @@ The \menu{NDFD Forecasts} card draws the National Digital Forecast Database grid
 official NWS gridded forecast---for the selected state and element. This is the
 authoritative public forecast, rendered in FrostByte's style.
 
-\section{SPC outlooks and warnings}
+\section{SPC outlooks and hazards}
 
-The \menu{State Specialty} card carries two dropdown buttons:
+The \menu{State Specialty} card carries five dropdown buttons, each opening a state
+list:
 
 \begin{optbox}[State specialty products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{SPC Outlook} & The Storm Prediction Center convective outlook, clipped and centred on the chosen state.\\
-\uikey{WWA Alerts}  & Current NWS watches, warnings, and advisories for the state.\\
+\uikey{Convective}  & Tornado / severe watches and warnings, flash flood, and Special Weather Statements, plus SPC watch boxes.\\
+\uikey{Non-Convective} & Winter, flood, marine, and the other non-thunderstorm watches and warnings.\\
+\uikey{Advisories}  & The advisory tier---heat, fog, wind, air quality---on its own, uncluttered map.\\
+\uikey{Mesoscale Disc} & Active SPC Mesoscale Discussions and WPC Mesoscale Precipitation Discussions over the state.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
-Both are also reachable by clicking a state on the specialty map-picker, which then offers
-\emph{SPC Outlook} or \emph{WWA Alerts} for whichever state you clicked.
+All are also reachable by clicking a state on the specialty map-picker, which then
+offers the same menu for whichever state you clicked.
+
+\section{City 7-day posters}
+
+The \menu{City 7-Day Poster} card renders a broadcast-style seven-day forecast
+poster---day tiles with condition art, highs and lows, the dewpoint curve, moon badges,
+and an alert timeline---for a chosen city (Rome, Atlanta, and Savannah in Georgia;
+Jacksonville, Florida; Biloxi, Mississippi). Pick the city and press
+\uikey{Generate Poster}; the result is sized for sharing as-is.
+
+\section{Daily climate report}
+
+The \menu{Daily Climate Report} card turns yesterday's official NWS climate report
+(the \texttt{CLI} product) into a gauge-style poster: the high and low as dial gauges
+against the station's climatology---average, $\pm$1$\sigma$ band, and records---plus
+percent-of-normal rainfall. Unlike the state maps, this card is \textbf{nationwide}:
+pick any state, then either \emph{All stations} (one poster per reporting airport) or
+a single site.
 
 \begin{tipbox}
-\textbf{Only five states are wired up} in this build (AL, FL, GA, LA, MS). The state
-engine is shared, so more can be switched on as they are validated.
+\textbf{Six states are wired up} for the full state-map suites in this build (AL, FL,
+GA, LA, MS, PA). The state engine is shared, so more can be switched on as they are
+validated---and the climate-report card already covers every state.
 \end{tipbox}

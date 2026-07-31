@@ -45,6 +45,9 @@ jobs:
           QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" \
             python -c "import PyQt6.QtWidgets, frostbyte_gui; print('GUI imports OK')" \
             || echo "::warning::GUI import smoke test failed on headless Linux (env still packed)"
+          # Every product script's third-party imports must resolve (user-site
+          # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
+          python -s packaging/check_env_imports.py
 
       - name: Pack the environment
         run: conda-pack -p "$MAMBA_ROOT_PREFIX/envs/fb" -o fb-env.tar.gz --format tar.gz --ignore-missing-files --n-threads -1

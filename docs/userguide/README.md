@@ -1,6 +1,6 @@
 # FrostByte User Guide
 
-A ~32-page practical guide to the FrostByte app: a tour of the interface, then a
+A ~37-page practical guide to the FrostByte app: a tour of the interface, then a
 walkthrough of every product family, with real screenshots. Source-controlled and
 rebuildable (the old `FrostByte_User_Guide.pdf` at the repo root had no source and is
 superseded by this).
@@ -29,3 +29,16 @@ The app opens this guide and the math reference from the **Jobs** bar (visible o
 tab): **📕 User Guide** → `docs/userguide/frostbyte_userguide.pdf`, **📐 Theory & Math**
 → `docs/theory/frostbyte_theory.pdf`. Wiring is in `frostbyte_gui.py` (`_open_user_guide`
 / `_open_theory` / `_open_doc`, constants `USER_GUIDE_PDF` / `THEORY_PDF`).
+
+## The GUIDES/ link
+
+`GUIDES/frostbyte_userguide.pdf` is a convenience symlink back to this directory so the
+guide sits beside the reading guides. It is **untracked on purpose** (see `.gitignore`):
+git stores it as a symlink, and a Windows checkout without `core.symlinks` turns that
+into a 41-byte text file holding the target path — a stub that looks like a PDF and opens
+as garbage. This directory holds the only real copy, and it is what the app and the
+installer stage ship. Recreate the link locally with:
+
+```bash
+ln -sfn ../docs/userguide/frostbyte_userguide.pdf GUIDES/
+```

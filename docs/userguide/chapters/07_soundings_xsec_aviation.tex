@@ -10,10 +10,14 @@ cross-sections, and en-route aviation hazards.
 
 \section{Skew-\texorpdfstring{$T$}{T} soundings}
 
-The \menu{Skew-T} card draws a thermodynamic sounding for any station. Enter an ICAO
-identifier (or click one on the map-picker), choose whether you want observed or
-model-forecast data, and---for a forecast---the model and hour. The plot includes the
-parcel path, CAPE/CIN shading, and the derived indices in a sidebar.
+The \menu{Skew-T} card draws a thermodynamic sounding for any station. Set the type
+selector to \menu{Observed} or \menu{Forecast}, enter an ICAO identifier (or click one
+on the map-picker), and---for a forecast---pick the model (GFS, HRRR, NAM, NAM nest, or
+RAP) and hour. Forecast soundings come from the BUFKIT network of roughly 1{,}350
+model-output sites, so coverage is far denser than the balloon network; the map-picker
+follows the mode, showing radiosonde sites in \menu{Observed} and the full BUFKIT
+network in \menu{Forecast}. The plot includes the parcel path, CAPE/CIN shading, and
+the derived indices in a sidebar.
 
 \shot[0.6]{skewt.png}{An upper-air skew-$T$ with the environmental temperature and
 dewpoint, the parcel ascent, and a stability sidebar.}{fig:skewt}
@@ -39,6 +43,6 @@ type.}{fig:airmet}
 
 \begin{tipbox}
 \textbf{Soundings source.} Observed skew-Ts come from the SPC/IEM archive for U.S.\ sites and
-the Wyoming archive internationally; forecast soundings are extracted from the model grid at
-your chosen station, so you can get a skew-$T$ anywhere, not just where a balloon flew.
+the Wyoming archive internationally; forecast soundings come from the BUFKIT model-sounding
+network, so you can get a skew-$T$ at over a thousand sites, not just where a balloon flew.
 \end{tipbox}

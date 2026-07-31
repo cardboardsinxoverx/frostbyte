@@ -133,13 +133,20 @@ def list_watches():
 
 
 def _notify(title, body):
-    """Best-effort desktop notification (needs DISPLAY/DBUS in cron — the
-    watch_locations.sh wrapper exports them)."""
+    """Best-effort desktop notification, on whichever OS this is.
+
+    Was a bare notify-send call, which meant a Windows install ran the watch,
+    decided an alert had fired, and then told nobody. fb_platform picks the
+    right notifier (notify-send / osascript / PowerShell toast) and falls back
+    to stdout so a cron or Task Scheduler log still records the alert.
+
+    On Linux under cron this still needs DISPLAY/DBUS in the environment — the
+    watch_locations.sh wrapper exports them."""
     try:
-        subprocess.run(["notify-send", "-u", "normal", title, body],
-                       timeout=10, check=False)
+        import fb_platform
+        fb_platform.notify(title, body)
     except Exception:                                # noqa: BLE001
-        pass
+        print(f"[notify] {title}: {body}", flush=True)
 
 
 def _evaluate(watch, notify=False):

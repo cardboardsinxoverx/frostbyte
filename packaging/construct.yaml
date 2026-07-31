@@ -10,7 +10,7 @@
 # bundled wheels (packaging/wheels/), so the install stays fully offline.
 # ============================================================================
 name: FrostByte
-version: 0.2.9
+version: 0.3.0
 company: FrostByte
 
 channels:
@@ -77,6 +77,8 @@ specs:
   - fuzzywuzzy
   - python-levenshtein
   - pint
+  - qrcode                  # city 7-day posters (state maps/7dayrome.py + 7dayjax.py)
+  - airportsdata            # ICAO/IATA station lookups (frostbyte.py, astro.py, skew-T pickers)
   - setuptools <81          # pkg_resources for tropycal 1.4's version shim
   - pip                     # present so post_install can offline-install wheels
   # external CLI tools the app shells out to

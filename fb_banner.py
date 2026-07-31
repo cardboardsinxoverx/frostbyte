@@ -1,0 +1,635 @@
+"""FrostByte broadcast banner — the state maps' TV-style header, shared.
+
+The state maps (ga_wx_old.py and its ports) draw a two-tier broadcast banner:
+a glossy cyan title bar over a black gloss sub-bar, with a square emblem bezel
+butted against the banner's left edge and a small gel chip at the far right.
+This module is that header, generalized so the CONUS/OCONUS map family
+(weather_maps.draw_glass_map_header) and the Skew-T (skewt.draw_glass_header)
+can share ONE implementation instead of each growing a copy.
+
+Two things had to generalize. The state maps pin the banner to a fixed 16x16
+figure; here it anchors to whatever left/right edges the caller passes (a map's
+drawn frame, a Skew-T's bar span) and sizes itself in INCHES so it reads the
+same on any figure aspect. And the right-hand chip carries an OFFICIAL time
+(SPC/WPC issuance, a model run, a sounding's launch cycle) supplied by the
+caller as `stamp` — not the wall-clock time the image was made, which the
+sub-bar already shows. No stamp -> no chip.
+
+Opt in with FB_BANNER_THEME=1; every product that routes through the two
+headers above switches together.
+"""
+
+import os as _os
+import re
+
+import numpy as np
+import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
+from matplotlib.patches import FancyBboxPatch
+
+# House accent: FrostByte's GLASS_ACCENT deep-sky blue, NOT the state maps'
+# #00AEEF. The two render differently on purpose — #00AEEF hits the hand-tuned
+# preset below, whose gradient opens on a pale white-cyan highlight, while
+# #00BFFF takes the HSV ramp and stays saturated blue to the top edge. Evan
+# picked the bluer one off the Skew-T (which had been passing its own accent all
+# along) and asked for it everywhere.
+BANNER_ACCENT = '#00BFFF'
+STATE_MAP_ACCENT = '#00AEEF'   # the state maps' HEADER_ACCENT, still honored below
+
+# Bottom edge (figure fraction) of the most recently drawn banner. The banner
+# runs the full width of the figure, so a product's side-crop has to measure its
+# content BELOW this line — otherwise the banner alone would hold every column
+# "occupied" and a sector map would stop cropping to its frame.
+LAST_BOTTOM = None
+
+# The banner's height as a fraction of the figure's WIDTH. 1.52 in on the map
+# family's 18-inch figure is the reference look; keying off width (rather than a
+# fixed inch value) is what makes the 30-inch Skew-T canvas render the same
+# banner instead of one half the apparent size. Every dimension inside the
+# banner — type sizes, paddings, the bezel's inset — is then derived from the
+# banner's own height, so the whole header scales as one piece.
+H_PER_WIDTH = 1.52 / 18.0
+
+
+def default_h_in(fig):
+    """This figure's natural banner height in inches."""
+    return H_PER_WIDTH * fig.get_size_inches()[0]
+
+
+_EMBLEM = []          # one-slot cache; [] = not tried yet, [None] = unavailable
+
+
+def load_emblem():
+    """The FrostByte emblem for the bezel, loaded independently of any product
+    module. Every family already has its own rasterizer, but the specialty plots
+    shouldn't have to import a 14k-line map module just to fill the corner:
+    prefer the PNG shipped beside the SVG, fall back to cairosvg, else None (the
+    bezel then draws its text fallback)."""
+    if _EMBLEM:
+        return _EMBLEM[0]
+    arr = None
+    try:
+        import fb_paths
+        svg = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons',
+                            'frostbyte_metoc_icon.svg')
+        png = _os.path.splitext(svg)[0] + '.png'
+        from PIL import Image
+        if _os.path.exists(png):
+            arr = np.asarray(Image.open(png).convert('RGBA'))
+        else:
+            import io
+            import cairosvg
+            arr = np.asarray(Image.open(io.BytesIO(cairosvg.svg2png(
+                url=svg, output_width=512, output_height=512))).convert('RGBA'))
+        if arr is not None and np.issubdtype(arr.dtype, np.integer):
+            arr = arr.astype(np.float32) / 255.0
+    except Exception:
+        arr = None
+    _EMBLEM.append(arr)
+    return arr
+
+
+def banner_enabled():
+    """True unless FB_BANNER_THEME=0 turns the broadcast banner off. The banner
+    is now the house header for the whole map family, so it has to be the
+    DEFAULT: the GUI launches every product as a plain subprocess and would
+    otherwise keep rendering the old flat gel bar. Read live (not cached at
+    import) so a caller can flip it between figures."""
+    return _os.environ.get('FB_BANNER_THEME', '1') not in ('0', 'false', 'False')
+
+
+def _banner_gloss(base_color, n_points=256):
+    """The state maps' hand-tuned 'hard gel' stops (create_aggressive_gloss),
+    returned as an (n, 1, 3) image so imshow lays it down as horizontal bands.
+
+    The state-maps cyan and the black sub-bar keep their verbatim presets; every
+    other accent — including the house #00BFFF — derives its ramp in HSV, which
+    is what keeps the bar saturated blue instead of opening on the presets' pale
+    white-cyan highlight."""
+    if base_color == STATE_MAP_ACCENT:
+        stops = ((0.82, 0.97, 1.00), (0.00, 0.68, 0.94),
+                 (0.00, 0.39, 0.62), (0.13, 0.63, 0.88))
+    elif base_color in ('black', '#000000'):
+        stops = ((0.4, 0.4, 0.4), (0.1, 0.1, 0.1), (0.0, 0.0, 0.0), (0.15, 0.15, 0.15))
+    else:
+        import colorsys
+        rgb = mcolors.to_rgb(base_color)
+        h, s, v = colorsys.rgb_to_hsv(*rgb)
+        stops = (colorsys.hsv_to_rgb(h, max(0.0, s - 0.30), min(1.0, v * 1.5)),
+                 rgb,
+                 colorsys.hsv_to_rgb(h, min(1.0, s + 0.10), v * 0.70),
+                 colorsys.hsv_to_rgb(h, s, min(1.0, v * 1.10)))
+    c_top, c_mid_upper, c_mid_lower, c_bot = stops
+    half = n_points // 2
+    cols = [np.concatenate([np.linspace(c_top[i], c_mid_upper[i], half),
+                            np.linspace(c_mid_lower[i], c_bot[i], half)]) for i in range(3)]
+    return np.stack(cols, axis=-1).reshape(2 * half, 1, 3)
+
+
+def _bar(fig, x, y, w, h, base_color, shine_alpha=0.6, shine_y=0.97, zorder=30):
+    """One glossy banner bar: gradient fill plus the thin top shine line. Square
+    corners (the bars butt against each other), drawn in its own transparent
+    axes so the gradient can stretch to fill."""
+    axb = fig.add_axes([x, y, w, h], zorder=zorder)
+    axb.set_axis_off(); axb.set_xlim(0, 1); axb.set_ylim(0, 1)
+    axb.imshow(_banner_gloss(base_color), aspect='auto', extent=[0, 1, 0, 1], zorder=1)
+    axb.plot([0, 1], [shine_y, shine_y], color='white', alpha=shine_alpha,
+             lw=1.0, transform=axb.transAxes, zorder=3)
+    return axb
+
+
+def text_frac_w(fig, s, fs, weight='bold'):
+    """Width of `s` at `fs` points as a figure fraction, MEASURED with the
+    renderer rather than estimated. The per-character estimate used elsewhere
+    (~0.62 em) is tuned for mixed case and runs ~12% short on the banner's
+    all-caps titles, which lets the longest ones overflow the bar. Falls back to
+    a caps-tuned estimate if the backend can't hand out a renderer."""
+    t = fig.text(0.0, -1.0, s, fontsize=fs, fontweight=weight)
+    try:
+        w = t.get_window_extent(renderer=fig.canvas.get_renderer()).width
+        return w / (fig.get_size_inches()[0] * fig.dpi)
+    except Exception:
+        return (len(s) * fs * 0.72) / (fig.get_size_inches()[0] * 72.0)
+    finally:
+        t.remove()
+
+
+def _wrap_rows(fig, text, avail, sizes):
+    """Greedy two-row wrap: the largest size in `sizes` whose wrap fits `avail`
+    (figure fraction), measured per row. Falls back to the smallest size."""
+    for fs in sizes:
+        rows, cur = [], ''
+        for word in text.split(' '):
+            trial = (cur + ' ' + word).strip()
+            if not cur or text_frac_w(fig, trial, fs) <= avail:
+                cur = trial
+            else:
+                rows.append(cur); cur = word
+        if cur:
+            rows.append(cur)
+        if len(rows) <= 2 and max(text_frac_w(fig, r, fs) for r in rows) <= avail:
+            return rows, fs
+    return [text], sizes[-1]
+
+
+def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
+                accent=BANNER_ACCENT, map_top=None, top=0.995,
+                byline="created by: Evan J. Lane", h_in=None, min_in=0.95,
+                inner_left=None, inner_right=None):
+    """Draw the broadcast banner spanning `left`..`right` (figure fractions),
+    hanging from `top`.
+
+    title    -- uppercased into the cyan bar, auto-fit (wraps to two rows only
+                if it won't fit at the size floor).
+    sub_text -- the valid/generated time, in the black sub-bar.
+    stamp    -- OFFICIAL time for the right-hand chip (e.g. 'ISSUED 19Z',
+                'RAP RUN 21Z', 'OBS 12Z'). None -> no chip is drawn.
+    inner_left / inner_right
+             -- the SAFE box for everything drawn ON the banner (emblem, title,
+                time, chip, byline). The bars themselves still span left..right,
+                so the banner bleeds to the image edges while its contents stay
+                inside the region a product's side-crop keeps. Default: the bar
+                span, i.e. no distinction.
+    icon     -- pre-rasterized RGBA emblem for the bezel; None falls back to
+                drawn text so a missing emblem can't blank the corner.
+    map_top  -- top edge of the content below (a map's drawn y1). The banner
+                shrinks rather than overrunning it.
+
+    h_in     -- banner height. Default: H_PER_WIDTH of the figure's WIDTH, so a
+                30-inch Skew-T canvas gets the same-looking banner as an 18-inch
+                map instead of a ribbon half the size.
+
+    Two clamps keep the port honest on figures the state maps never see: the
+    bezel shrinks the banner rather than running off the figure's left edge,
+    and the banner shrinks rather than overrunning `map_top`."""
+    fw, fh = fig.get_size_inches()
+    if h_in is None:
+        h_in = default_h_in(fig)
+    if icon is None:
+        icon = load_emblem()
+
+    # --- Banner height: the state maps' proportions (tall title bar over a
+    #     shorter sub-bar), clamped so the square bezel fits the left margin
+    #     and the whole thing clears the content below. ---
+    # Only clamp to the left margin when the caller left room for an OUTSIDE
+    # bezel. A full-bleed banner (left == 0) always nests its bezel, so the
+    # margin says nothing about how tall the banner may be.
+    left_room_in = left * fw - 0.03
+    if left > 0.02 and left_room_in < h_in:
+        h_in = max(left_room_in, min_in)
+    if map_top is not None:
+        room_in = (top - (map_top + 0.004)) * fh
+        if room_in < h_in:
+            h_in = max(room_in, min_in)
+    banner_h = h_in / fh
+    title_h = banner_h * 0.62
+    sub_h = banner_h - title_h
+    sub_y = top - banner_h
+    title_y = sub_y + sub_h
+    bar_x0 = left
+    bar_w = max(right - left, 0.20)
+    in_l = bar_x0 if inner_left is None else inner_left
+    in_r = (bar_x0 + bar_w) if inner_right is None else inner_right
+
+    # --- Emblem bezel: square in inches, right edge flush at the safe box's
+    #     left. When the margin can't take it, it rides just OVER that edge (a
+    #     hair left of it, so no sliver of bar peeks out beside the rim) and the
+    #     title starts after it. ---
+    bez_w = (banner_h * fh) / fw
+    bez_x = in_l - bez_w
+    nested = bez_x < max(bar_x0, 0.0) + 0.002
+    if nested:
+        bez_x = max(bar_x0, in_l - 0.11 / fw, 0.0)
+    # Paddings in INCHES (scaled off the banner) rather than figure fractions —
+    # a fraction of a 30-inch canvas is nearly twice the gap it is on an 18-inch
+    # one, which is what made the wide products look differently proportioned.
+    gap_x = (0.12 * h_in) / fw
+    text_x = (bez_x + bez_w + gap_x) if nested else (in_l + gap_x)
+    # Two type scales. FULL is what this canvas's natural banner would carry
+    # (28 pt on the map family's 18-inch figure, proportionally more on the
+    # Skew-T's wide canvas); FIT is what the bar actually drawn can hold. Take
+    # the smaller: a banner squeezed for map clearance keeps filling its bar
+    # instead of rattling around in it, and a full-size banner never overfills.
+    pt = h_in * 72.0                      # this banner's height in points
+    full_pt = default_h_in(fig) * 72.0    # the canvas's natural banner height
+
+    # --- Title bar (cyan gloss) ---
+    _bar(fig, bar_x0, title_y, bar_w, title_h, accent, shine_alpha=0.60, shine_y=0.97)
+    main = (title or '').upper()
+    avail = (in_r - gap_x) - text_x
+    ts_full = max(9, int(round(min(0.41 * 0.62 * full_pt, 0.62 * title_h * fh * 72))))
+    ts = ts_full
+    while ts > max(9, int(ts_full * 0.45)) and text_frac_w(fig, main, ts) > avail:
+        ts -= 1
+    if text_frac_w(fig, main, ts) <= avail:
+        rows = [main]
+    else:
+        ladder = tuple(range(int(ts_full * 0.58), max(8, int(ts_full * 0.35)), -1))
+        rows, ts = _wrap_rows(fig, main, avail, ladder or (ts,))
+    step = title_h / len(rows)
+    for i, row in enumerate(rows):
+        fig.text(text_x, title_y + title_h - (i + 0.5) * step, row,
+                 color='white', fontsize=ts, fontweight='bold', ha='left', va='center',
+                 zorder=33, path_effects=[pe.withStroke(linewidth=max(2, ts / 14.0),
+                                                        foreground='black')])
+
+    # --- Sub-bar (black gloss): the valid/generated time, byline to the right ---
+    _bar(fig, bar_x0, sub_y, bar_w, sub_h, 'black', shine_alpha=0.30, shine_y=0.95)
+    sub_cy = sub_y + sub_h / 2
+    ss = max(8, int(round(min(0.34 * 0.38 * full_pt, 0.55 * sub_h * fh * 72))))
+
+    # --- Right chip: the OFFICIAL time and the DATA BEHIND THE CHART. Drawn
+    #     only when the caller knows one — an empty right end beats a chip that
+    #     says nothing. The chip and byline are placed BEFORE the sub-bar text so
+    #     that text can be fitted against them: the specialty plots hand over
+    #     long qualifier lines (the locator's 'click anywhere · → briefing ·
+    #     meteogram · ...') that otherwise run straight under the byline and off
+    #     the edge.
+    #
+    #     The chip used to carry one model run and nothing else, which under-sold
+    #     every blended product — a surface analysis that is RAP + HRRR + RTMA +
+    #     METAR + NDBC + WPC fronts said only 'RAP RUN 11Z'. It now carries the
+    #     whole source list (see note_source), so the type SHRINKS to fit rather
+    #     than the list being truncated: a six-source chip is wide and small, a
+    #     one-source chip looks exactly as it always did. ---
+    byline_x = in_r - gap_x
+    if stamp:
+        chip = str(stamp).upper()
+        cs = max(8, min(ss, int(round(0.29 * 0.38 * full_pt))))
+        pad_w = (0.16 * h_in) / fw
+        # A long source list may eat at most this much of the safe box; the
+        # sub-bar's own time text and the byline own the rest.
+        chip_max_w = 0.62 * max(in_r - text_x, 0.10)
+        while cs > 5 and text_frac_w(fig, chip, cs) + pad_w > chip_max_w:
+            cs -= 1
+        # Floor reached and still too wide (a narrow product with a long list):
+        # drop whole sources off the END rather than shrink into illegibility —
+        # the run that carries the field leads the list and survives.
+        while (' · ' in chip.rstrip('…')
+               and text_frac_w(fig, chip, cs) + pad_w > chip_max_w):
+            chip = chip.rstrip('…').rsplit(' · ', 1)[0] + ' …'
+        bw = text_frac_w(fig, chip, cs) + pad_w
+        bh = sub_h * 0.72
+        bx = in_r - bw - (0.09 * h_in) / fw
+        _bar(fig, bx, sub_cy - bh / 2, bw, bh, accent,
+             shine_alpha=0.55, shine_y=0.95, zorder=33)
+        fig.text(bx + bw / 2, sub_cy, chip, color='white', fontsize=cs, fontweight='bold',
+                 ha='center', va='center', zorder=34,
+                 path_effects=[pe.withStroke(linewidth=max(1.2, cs / 6.0), foreground='black')])
+        byline_x = bx - gap_x
+    sub_limit = byline_x - gap_x
+    if byline:
+        bys = max(7, min(int(round(ss * 0.7)), int(round(0.22 * 0.38 * full_pt))))
+        fig.text(byline_x, sub_cy, byline, color='#9AA0A6', fontsize=bys,
+                 ha='right', va='center', zorder=34)
+        sub_limit = byline_x - text_frac_w(fig, byline, bys, weight='normal') - gap_x
+
+    # --- Sub-bar text, fitted into whatever the chip and byline left ---
+    sub = (sub_text or '').upper()
+    avail_sub = max(sub_limit - text_x, 0.05)
+    while ss > 8 and text_frac_w(fig, sub, ss) > avail_sub:
+        ss -= 1
+    while len(sub) > 8 and text_frac_w(fig, sub, ss) > avail_sub:
+        sub = sub[:-2].rstrip(' ·-—|') + '…'
+    fig.text(text_x, sub_cy, sub, color='white', fontsize=ss,
+             fontweight='bold', ha='left', va='center', zorder=33)
+
+    # --- Emblem bezel (drawn last so its rim covers the bars' left edge) ---
+    fig.add_artist(FancyBboxPatch(
+        (bez_x, sub_y), bez_w, banner_h,
+        boxstyle=f"round,pad=0,rounding_size={(0.12 * h_in) / fw:.4f}",
+        facecolor='black', edgecolor=accent, linewidth=max(3, 3 * h_in / 1.52),
+        transform=fig.transFigure, zorder=35, mutation_aspect=1.0, clip_on=False))
+    global LAST_BOTTOM
+    LAST_BOTTOM = sub_y            # the side-crop reads this to skip banner rows
+    pad_in = 0.092 * h_in          # emblem inset, same share of the bezel as before
+    if icon is not None:
+        iax = fig.add_axes([bez_x + pad_in / fw, sub_y + pad_in / fh,
+                            bez_w - 2 * pad_in / fw, banner_h - 2 * pad_in / fh],
+                           zorder=36)
+        iax.imshow(icon, interpolation='antialiased')
+        iax.axis('off'); iax.patch.set_alpha(0.0)
+    else:
+        fig.text(bez_x + bez_w / 2, sub_y + banner_h / 2, "FROST\nBYTE", color='white',
+                 fontsize=max(9, int(round(0.19 * pt))), fontweight='bold',
+                 ha='center', va='center', zorder=36)
+
+
+def split_legacy_title(text):
+    """Split a one-line legacy title into (title, sub) for the two-tier banner.
+
+    The specialty plots grew up with a single title string that folds the
+    qualifier in behind a separator — 'MJO — OMI Phase Diagram   ·   last 40
+    days' or 'Meteogram for KATL (Generated at: ... UTC)'. The head becomes the
+    cyan bar, the tail the sub-bar. Anything without a separator stays whole."""
+    t = (text or '').strip()
+    m = re.match(r'^(.*?)\s*\((Generated[^)]*)\)\s*$', t, re.I)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    for sep in ('   ·   ', '  ·  ', ' · ', '  —  ', '  |  '):
+        if sep in t:
+            head, tail = t.split(sep, 1)
+            return head.strip(), tail.replace(sep, ' · ').strip()
+    return t, ''
+
+
+def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
+                    accent=BANNER_ACCENT, gap_in=0.14, split=True,
+                    byline="created by: Evan J. Lane"):
+    """Full-bleed banner across the top of a whole-figure product.
+
+    The generic entry point for the specialty plots (meteograms, tropical
+    tracks, hydrographs, astronomy, wind roses, ...): they all save the entire
+    figure, so the banner spans 0..1, sits flush with the top, and the FIGURE
+    grows when the content below would otherwise sit under it. Growing rather
+    than shrinking keeps hand-tuned panel grids intact.
+
+    `sub` defaults to the tail of a separator-style title (see
+    split_legacy_title), then to the generation time — the same thing the map
+    family's sub-bar carries."""
+    from datetime import datetime, timezone
+    if split and not sub:
+        title, sub = split_legacy_title(title)
+    if not sub:
+        sub = datetime.now(timezone.utc).strftime('%d %B %Y %H:%MZ')
+
+    h_in = min(default_h_in(fig), 0.22 * fig.get_size_inches()[1])
+    top_in = h_in + gap_in
+    try:
+        content_top = max((a.get_position().y1 for a in fig.axes), default=0.0)
+    except Exception:
+        content_top = 0.0
+    room_in = (1.0 - content_top) * fig.get_size_inches()[1]
+    if room_in < top_in:
+        try:
+            make_room_on_top(fig, top_in - room_in)
+        except Exception:
+            h_in = max(room_in - gap_in, 0.5)
+    draw_banner(fig, title, sub, 0.0, 1.0, top=1.0, stamp=stamp, icon=icon,
+                accent=accent, h_in=h_in, min_in=min(0.5, h_in), byline=byline)
+
+
+def mark(fig):
+    """Snapshot what's on the figure right now, so a legacy header block drawn
+    after this point can be lifted back off wholesale — see
+    replace_legacy_header. Returns None (a no-op marker) when the banner is off.
+
+    This is how the specialty plots convert without surgery: their headers build
+    the plate, fit the text, place the emblem and derive layout values that later
+    code uses (badge_left, credit_cy, ...). Letting that code run untouched and
+    then removing only what it DREW keeps every downstream calculation valid and
+    keeps FB_BANNER_THEME=0 rendering exactly as before."""
+    if not banner_enabled():
+        return None
+    return (len(fig.texts), len(fig.artists), len(fig.patches),
+            len(fig.lines), len(fig.axes))
+
+
+def replace_legacy_header(fig, title, sub=None, marker=None, stamp=None,
+                          split=False, byline="created by: Evan J. Lane"):
+    """Remove everything added since `marker` — the legacy title plate, its
+    text, the emblem badge, the byline — and draw the banner in its place.
+
+    Pass byline=None for the families that stamp their credit at the BOTTOM of
+    the chart (the tropical tracks, shear and outlook products): the banner
+    would otherwise put a second one in the sub-bar."""
+    if not banner_enabled():
+        return
+    if marker:
+        n_t, n_a, n_p, n_l, n_ax = marker
+        for coll, n in ((fig.texts, n_t), (fig.artists, n_a),
+                        (fig.patches, n_p), (fig.lines, n_l)):
+            for art in list(coll[n:]):
+                try:
+                    art.remove()
+                except Exception:
+                    pass
+        for extra in list(fig.axes[n_ax:]):
+            try:
+                extra.remove()
+            except Exception:
+                pass
+    draw_top_banner(fig, title, sub, stamp=stamp, split=split, byline=byline)
+
+
+def make_room_on_top(fig, h_in):
+    """Grow the figure by `h_in` inches at the TOP and slide every existing
+    artist down into the original area, leaving an empty band for the banner.
+
+    Used by figures whose content already reaches the canvas edge (the Skew-T,
+    once reframe_to_content has baked its tight bbox into [0,1]). Growing beats
+    shrinking the content: nothing is rescaled, so a laid-out panel grid keeps
+    its proportions and the banner can sit flush with the top of the product
+    without ever touching what's below it."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle, FancyBboxPatch as _FBP
+    from matplotlib.text import Text as _Text
+
+    w0, h0 = fig.get_size_inches()
+    new_h = h0 + h_in
+    f = h0 / new_h                       # old fraction -> new fraction (about y=0)
+
+    # One scale per TWIN GROUP, not per axes. Matplotlib's Axes._set_position
+    # writes through to every sibling in the twinned group, so an axes with a
+    # twinx()/twiny() partner would otherwise be scaled once for itself and
+    # again for its twin -- landing at f**2 while its untwinned neighbours (and
+    # any colorbar beside it) sit at f. That reads as one panel mysteriously
+    # shrinking and drifting out of alignment with the rest of the stack.
+    seen = set()
+    for ax in list(fig.axes):
+        try:
+            twinned = getattr(ax, '_twinned_axes', None)
+            group = tuple(twinned.get_siblings(ax)) if twinned is not None else (ax,)
+            key = min(id(a) for a in group)
+            if key in seen:
+                continue
+            seen.add(key)
+            pos = ax.get_position(original=ax.get_axes_locator() is not None)
+            ax.set_position([pos.x0, pos.y0 * f, pos.width, pos.height * f])
+        except Exception:
+            pass
+    for t in list(fig.texts):
+        try:
+            x, y = t.get_position(); t.set_position((x, y * f))
+        except Exception:
+            pass
+    for a in list(fig.artists) + list(fig.patches) + list(fig.lines):
+        try:
+            if isinstance(a, Line2D):
+                a.set_ydata([v * f for v in np.atleast_1d(a.get_ydata())])
+            elif isinstance(a, (_FBP, Rectangle)):
+                a.set_y(a.get_y() * f); a.set_height(a.get_height() * f)
+            elif isinstance(a, _Text):
+                x, y = a.get_position(); a.set_position((x, y * f))
+        except Exception:
+            pass
+    fig.set_size_inches(w0, new_h)
+    return f
+
+
+# ---------------------------------------------------------------------------
+# OFFICIAL-TIME STAMPS AND THE SOURCE LIST
+# The chip must carry a time the ISSUING CENTER owns, never the moment the
+# image was rendered (the sub-bar already shows that) — AND it must name every
+# dataset the chart was actually drawn from. A blended surface analysis is RAP
+# plus HRRR plus RTMA plus METAR plus NDBC plus the WPC front analysis; a chip
+# that says 'RAP RUN 11Z' is not wrong so much as incomplete.
+#
+# Three ways in, all ONE-SHOT (the banner consumes and clears them, so nothing
+# can leak onto the next figure):
+#   set_stamp()          — the issuing center's own time ('ISSUED 19Z').
+#   note_model_dataset() — free for every model chart, at the THREDDS chokepoint.
+#   note_source()        — everything else: obs networks, satellite, analyses,
+#                          hand-rolled model feeds (ICON, HRRR-on-S3).
+# Register at the point a fetch SUCCEEDS, and drop_source() in the failure path,
+# so the chip lists what drew rather than what was attempted.
+# ---------------------------------------------------------------------------
+_STAMP = None
+_SOURCES = []          # ordered, deduped; the chip is ' · '.join of these
+_SOURCE_USES = {}      # label -> how many fetches still claim it (see drop_source)
+
+
+def set_stamp(text):
+    """Set the official stamp for the NEXT banner (e.g. 'ISSUED 19Z')."""
+    global _STAMP
+    _STAMP = (str(text).strip() or None) if text else None
+
+
+def note_source(label):
+    """Record one dataset this figure is drawn from ('METAR', 'NDBC BUOY',
+    'GOES-19 CH9 WV', 'WPC FRONTS', 'HRRR RUN 12Z').
+
+    Order is fetch order, which is also reading order: the model that carries
+    the field comes first, the obs and analyses that refine it follow. The chip
+    lists each source ONCE no matter how many layers came from it."""
+    if not label:
+        return
+    text = ' '.join(str(label).split()).upper()
+    if not text:
+        return
+    if text not in _SOURCES:
+        _SOURCES.append(text)
+    _SOURCE_USES[text] = _SOURCE_USES.get(text, 0) + 1
+
+
+def drop_source(label):
+    """Un-register a source whose fetch failed after it was noted. The chip has
+    to be honest about the tier that actually drew: a THREDDS dataset resolves
+    (and registers) before its NCSS query runs, and that query can still come
+    back empty.
+
+    Reference-counted, because one run legitimately backs several layers — the
+    thickness chart pulls RAP heights AND a RAP precip rate. If the precip pull
+    alone dies, RAP still drew the chart and must stay on the chip; only the
+    LAST claim on a label takes it off."""
+    if not label:
+        return
+    text = ' '.join(str(label).split()).upper()
+    for i, s in enumerate(_SOURCES):
+        if s == text or s.startswith(text + ' '):
+            n = _SOURCE_USES.get(s, 1) - 1
+            if n > 0:
+                _SOURCE_USES[s] = n
+            else:
+                _SOURCE_USES.pop(s, None)
+                del _SOURCES[i]
+            return
+
+
+def note_model_dataset(url, ds_name=None, cycle=None):
+    """Record the model run behind this figure, from a THREDDS dataset name
+    ('RAP_CONUS_13km_20260728_2100.grib2') or an explicit cycle datetime.
+    Returns the label it registered (or None), so a caller can drop_source() it
+    if the fetch it opened goes on to fail.
+
+    EVERY tier registers, in fetch order. A tiered blend (HRRR>RAP>GFS) really
+    is drawn from all three, and the chip now says so instead of naming only
+    whichever one happened to be pulled first."""
+    # Model name from the catalog PATH (.../grib/NCEP/RAP/CONUS_13km/...) — the
+    # anchor is '/NCEP/', not 'grib', or every stamp reads 'NCEP'. The dataset
+    # NAME is only the fallback: UCAR files RAP under its internal 'RR' prefix
+    # ('RR_CONUS_13km_20260728_2000.grib2'), hence the alias map.
+    model, hh = None, None
+    m = re.search(r'/NCEP/([A-Za-z0-9\-]+)/', str(url) or '')
+    if m:
+        model = m.group(1).upper()
+    if ds_name:
+        d = re.search(r'_(\d{8})_(\d{2})(\d{2})', str(ds_name))
+        if d:
+            hh = d.group(2)
+        if not model:
+            n = re.match(r'([A-Za-z0-9]+)', str(ds_name))
+            model = {'RR': 'RAP'}.get((n.group(1).upper() if n else ''),
+                                      n.group(1).upper() if n else None)
+    model = model or 'MODEL'
+    if hh is None and cycle is not None:
+        hh = f"{cycle.hour:02d}"
+    if hh is None:
+        return None
+    label = f"{model} RUN {hh}Z"
+    note_source(label)
+    return label
+
+
+def take_stamp():
+    """Consume the pending chip text: the explicit stamp first (it names the
+    issuing center's own time), then every source noted, ' · ' separated.
+    Clears everything so nothing leaks to the next figure.
+
+    A source is dropped when the explicit stamp already speaks for it —
+    forecast_maps stamps 'GFS INIT 06Z' over the auto-captured 'GFS RUN 06Z',
+    and the chip should not carry both."""
+    global _STAMP, _SOURCES, _SOURCE_USES
+    parts = []
+    if _STAMP:
+        parts.append(_STAMP.upper())
+    head = parts[0] if parts else ''
+    for s in _SOURCES:
+        tok = s.split(' ', 1)[0]
+        if head and (s == head or tok in head.split()):
+            continue
+        parts.append(s)
+    _STAMP = None
+    _SOURCES = []
+    _SOURCE_USES = {}
+    return ' · '.join(parts) or None

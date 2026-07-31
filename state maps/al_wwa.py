@@ -32,6 +32,7 @@ import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 from datetime import datetime
 from shapely.geometry import Polygon as ShpPolygon
+from fb_legend import attach_legend   # single-draw legend attach
 
 # SPC watches (keyless, from IEM -- same host the METAR/radar feeds use):
 # parallelogram boxes. Mesoscale discussions (SPC MCDs / WPC MPDs) now live on
@@ -88,9 +89,9 @@ def _watch_style(props):
 FLOOD_STYLES = {
     "Flash Flood Warning": ("#00441B", "xxx"),  # darkest green, dense cross  (most urgent)
     "Flood Warning":       ("#006D2C", "///"),  # deep green,    dense diagonal
-    "Flash Flood Watch":   ("#238B45", "xx"),   # mid green,     sparse cross
-    "Flood Watch":         ("#41AB5D", "//"),   # lighter green, sparse diagonal
-    "Flood Advisory":      ("#74C476", ".."),   # pale green,    dots          (least urgent)
+    "Flash Flood Watch":   ("#238B45", None),   # mid green,     NO hatch (watch)
+    "Flood Watch":         ("#41AB5D", None),   # lighter green, NO hatch (watch)
+    "Flood Advisory":      ("#74C476", None),   # pale green,    NO hatch (advisory)
 }
 
 
@@ -107,8 +108,8 @@ def _flood_style(event):
     if "Warning" in event:
         return ("#006D2C", "///")
     if "Watch" in event:
-        return ("#41AB5D", "//")
-    return ("#74C476", "..")
+        return ("#41AB5D", None)
+    return ("#74C476", None)
 
 
 # Tropical-cyclone wind hazards (hurricane / tropical storm / storm surge) share
@@ -131,7 +132,7 @@ STATEMENT_COLORS = {
     "Special Weather Statement": "#7FFF00",   # chartreuse
     "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
 }
-STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+STATEMENT_HATCH = None          # no hatch: the dashed outline is the cue
 
 
 def _is_statement(event):
@@ -199,16 +200,12 @@ def _is_convective(alert):
 
 
 def _tier_hatch(event):
-    """Product-tier hatch shared by every non-flood event so the tier reads at a
-    glance: diagonal = Warning, cross = Watch, dots = Advisory, sparse = other."""
-    e = event or ""
-    if "Warning" in e:
-        return "///"
-    if "Watch" in e:
-        return "xxx"
-    if "Advisory" in e:
-        return ".."
-    return "||"
+    """Product-tier hatch: diagonal for a WARNING, nothing for anything else.
+    Texturing the other tiers made a county-wide watch or a state-sized advisory
+    read as loud as the storm-based warning inside it; colour and fill place
+    them, and a statement additionally draws dashed. Mirrors
+    wwa_overlay._tier_hatch."""
+    return "///" if "Warning" in (event or "") else None
 
 
 def _wwa_style(event, base_color):
@@ -308,8 +305,26 @@ def generate_al_wwa_map(kind='conv'):
               and _is_convective(a) is conv]
     print(f"  {len(alerts)} active {kind_label.lower()} polygon(s).")
 
+    # --- State outline + SPC watch boxes, fetched BEFORE the banner. A watch
+    #     that clips the state belongs in the headline even when the NWS feed
+    #     carries no county watch for it (an SPC box can overlap a state whose
+    #     counties aren't in the watch), and the drawing loops below reuse both
+    #     rather than fetching twice. ---
+    al_poly = get_alabama_polygon()
+    spc_watches = []
+    if conv:
+        print("• Fetching SPC watches...", flush=True)
+        spc_watches = fetch_spc_watches()
+    banner_alerts = list(alerts)
+    for _feat in spc_watches:
+        _wcolor, _wlabel = _watch_style(_feat.get('properties', {}) or {})
+        if any(_clip_polygon_to_al(_ring, al_poly)
+               for _ring in _geojson_rings(_feat.get('geometry'))):
+            banner_alerts.append({'event': 'Tornado Watch' if 'Tornado' in _wlabel
+                                   else 'Severe Thunderstorm Watch'})
+
     # --- Reactive banner (same logic the main map used to carry) ---
-    head_title, head_bg, head_text = determine_headline(alerts, None)
+    head_title, head_bg, head_text = determine_headline(banner_alerts, None)
     if head_bg == HEADER_ACCENT:   # default cyan / no priority event -> tier title
         head_title = {
             'conv': "Alabama · Convective Watches, Warnings & Statements",
@@ -342,7 +357,6 @@ def generate_al_wwa_map(kind='conv'):
     #     WWAs appear. Opacity is bumped vs. the old main-map overlay since alerts
     #     are the whole point of this map. ---
     print("• Plotting alert polygons (AL-clipped)...", flush=True)
-    al_poly = get_alabama_polygon()
     alert_handles = {}
     fl_alert_count = 0
     for alert in alerts:
@@ -376,6 +390,10 @@ def generate_al_wwa_map(kind='conv'):
                         p_hatch.set_clip_path(clip_patch)
                     drew_any = True
             if drew_any:
+                # The plate below the map lists what actually DREW -- an alert
+                # whose zones all fell outside the state resolves fine but has
+                # no business in this state's product list.
+                alert['_drew'] = True
                 fl_alert_count += 1
                 if event_name not in alert_handles:
                     alert_handles[event_name] = mpatches.Patch(
@@ -390,11 +408,8 @@ def generate_al_wwa_map(kind='conv'):
     #     already arrive via the NWS alerts feed above; this adds the
     #     SPC-issued watch OUTLINE, AL-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
-    # SPC watches are convective by definition -- convective map only.
-    spc_watches = []
-    if conv:
-        print("• Fetching SPC watches...", flush=True)
-        spc_watches = fetch_spc_watches()
+    # SPC watches are convective by definition -- convective map only. They were
+    # fetched above, before the banner, so the headline could see them.
 
     n_watch = 0
     for feat in spc_watches:
@@ -442,7 +457,7 @@ def generate_al_wwa_map(kind='conv'):
             t.set_color("black")
             t.set_fontweight("bold")
         outline_legend(leg, accent='red')
-        ax.add_artist(leg)
+        attach_legend(ax, leg)
     else:
         ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
                            'nonconv': "No Active Non-Convective\nWatches or Warnings",
@@ -453,10 +468,38 @@ def generate_al_wwa_map(kind='conv'):
                           edgecolor='white', linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
+    # Base-layer key on its own plate -- drawn in BOTH branches above
+    # (the all-clear banner path has no legend of its own). Anchored upper-LEFT
+    # for the same reason as the SPC map: the hazard legend owns the lower-right
+    # corner and the watermark owns the lower-left.
+    base.add_urban_area_legend(ax, loc='upper left', bbox_to_anchor=(0.02, 0.992))
+
+    # --- Hazard-list plate, composited BENEATH the map (state_hazard_panel):
+    #     the digest with full hazard wording on the convective chart, an index
+    #     by issuing office on the two synoptic ones. Best-effort -- the plate
+    #     can never cost the map its render. ---
+    try:
+        import state_hazard_panel as _hazard_panel
+        _watch_rows = []
+        for _feat in spc_watches:
+            _p = _feat.get('properties', {}) or {}
+            if any(_clip_polygon_to_al(_r, al_poly)
+                   for _r in _geojson_rings(_feat.get('geometry'))):
+                _watch_rows.append({'label': _watch_style(_p)[1],
+                                    'number': _p.get('number', ''),
+                                    'hazard': ''})
+        _panel_block = _hazard_panel.build_block(
+            [a for a in alerts if a.get('_drew')], kind=kind,
+                                                 watches=_watch_rows,
+                                                 state="Alabama")
+    except Exception as _e:
+        logging.warning(f"Hazard plate skipped: {_e}")
+        _panel_block = None
+
     print("• Saving...", flush=True)
     save_frostbyte_figure(fig, {'conv': "al_wwa_alerts",
                                 'nonconv': "al_wwanc_alerts",
-                                'advisory': "al_wwaadv_alerts"}[kind])
+                                'advisory': "al_wwaadv_alerts"}[kind], panel=_panel_block)
     print(f"✅ {kind_label.title()} map complete.\n")
 
 

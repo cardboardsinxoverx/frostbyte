@@ -73,6 +73,7 @@ from siphon.catalog import TDSCatalog
 
 import weather_maps as wm
 import arctic_weather_maps as arc   # reuse its PURE helpers + station list
+from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_map_watermark
 except Exception:
@@ -152,7 +153,9 @@ def _fetch_isobaric(lat_min, level, valid_dt=None, want_thermo=False):
     if key in _CACHE:
         return _CACHE[key]
     n, s, w, e = arc._clamped_box(_cap(lat_min))
-    ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+    # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
+    # banner's source list — the chip names every dataset a chart drew from.
+    ds = wm.latest_dataset(GFS_CATALOG).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
@@ -208,7 +211,9 @@ def _fetch_surface(lat_min, valid_dt=None):
     if key in _CACHE:
         return _CACHE[key]
     n, s, w, e = arc._clamped_box(_cap(lat_min))
-    ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+    # wm.latest_dataset (not a bare TDSCatalog) so the run lands on the
+    # banner's source list — the chip names every dataset a chart drew from.
+    ds = wm.latest_dataset(GFS_CATALOG).subset()
     q = ds.query()
     q.lonlat_box(north=n, south=s, east=e, west=w)
     q.accept('netcdf4'); q.add_lonlat(True)
@@ -512,7 +517,7 @@ def _shortwave_axes(ax, d, level, max_axes=9):
         return (0, 0)
 
 
-def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=5.5, zorder=2.5):
+def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=None, zorder=2.5):
     """Wind barbs with EVEN PROJECTED spacing: regrid_shape regrids the vectors
     onto the stereographic grid, so density is uniform across the disc — a naive
     lat/lon stride would bunch barbs absurdly toward the pole. Pass the RAW
@@ -520,11 +525,12 @@ def _barbs(ax, lon, lat, u_kt, v_kt, n=25, color='black', length=5.5, zorder=2.5
     flip_barb: SH convention, barbs point to the low-pressure side.
     Family styling: surface charts use length 5.5 / zorder 2.5, upper-air charts
     length 6 / zorder 4 (the engine's generate_upper_air_map values)."""
-    return ax.barbs(np.asarray(lon), np.asarray(lat),
-                    np.asarray(u_kt), np.asarray(v_kt),
-                    transform=ccrs.PlateCarree(), regrid_shape=n,
-                    length=length, linewidth=0.6, color=color,
-                    zorder=zorder)
+    return wm.barb_style(
+        ax.barbs(np.asarray(lon), np.asarray(lat),
+                 np.asarray(u_kt), np.asarray(v_kt),
+                 transform=ccrs.PlateCarree(), regrid_shape=n,
+                 length=wm.BARB_LEN if length is None else length,
+                 linewidth=wm.BARB_LW, color=color, zorder=zorder), color)
 
 
 # Per-station label nudges in POINTS (dx, dy from the dot). The Svalbard cluster
@@ -633,7 +639,7 @@ def _finish(fig, ax, cf, cbar_label, title, valid_dt, product, lat_min, src_line
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     tag = f"arc_polar_{product}" + (f"_f{_FHR:03d}" if _FHR > 0 else "")
     out = os.path.join(wm.OUTPUT_DIR, f"{tag}_{valid_dt.strftime('%Y%m%d_%H%MZ')}.png")
-    plt.savefig(out, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     logging.info(f"✅ Saved: {out}")
     print(f"✅ Saved: {out}", flush=True)
@@ -696,7 +702,7 @@ def render_z500(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon_c, lat_c, hgt_c / 10.0, np.arange(450, 601, 12))
     # Upper-air family barbs; vorticity charts run the denser engine spacing.
     _barbs(ax, d['lon'], d['lat'], np.asarray(u) * 1.94384, np.asarray(v) * 1.94384,
-           n=28, length=6, zorder=4)
+           n=28, zorder=4)
     # Vort-max markers (family styling: yellow X + value), detected on the
     # UNCLIPPED smoothed field (clipping makes tied plateaus that spray markers),
     # kept off the pole singularity zone AND off the rim (a half-clipped X with
@@ -845,16 +851,20 @@ def render_jet300(lat_min, lon0, valid_dt):
     # Family fill: levels from 20 kt with extend='both' so sub-20 air still
     # paints the base cyan — extend='max' from 30 once left calm zones as
     # bare-geography "blank spots" (unlike the CONUS 300 chart).
-    cf = _pcontourf(ax, proj, lon_c, lat_c, spd_c, levels=np.arange(20, 201, 10),
-                    cmap='cool', norm=mcolors.Normalize(20, 200), extend='both',
-                    alpha=0.85, zorder=1.5)
+    # Ceiling trimmed to the observed field (shared engine rule): an Arctic
+    # summer disc peaking near 70 kt spent the whole chart in the bottom
+    # quarter of a fixed 20-200 kt ramp and read as one flat cyan wash.
+    _wlv = wm.jet_fill_levels(spd_c, 200)
+    cf = _pcontourf(ax, proj, lon_c, lat_c, spd_c, levels=_wlv,
+                    cmap='cool', norm=mcolors.Normalize(_wlv[0], _wlv[-1]),
+                    extend='both', alpha=0.85, zorder=1.5)
     try:
         cf.set_edgecolor('face')
     except Exception:
         pass
     # Projected-coords house heights; 24-dam (vs the sector 4) suits the disc.
     _house_contours(ax, proj, lon_c, lat_c, hgt_c / 10.0, np.arange(780, 991, 24))
-    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, zorder=4)
 
     # ---- jet classification & axes (engine machinery, disc-adapted) ----
     jet_note = ''
@@ -870,7 +880,8 @@ def render_jet300(lat_min, lon0, valid_dt):
         cyc = wm.compute_cyclonic_curvature(u, v, lat, lon,
                                             smooth_sigma=1.0 * _sig,
                                             kappa_sigma=3.0 * _sig)
-        vortex_cell = tc_zone | ((cyc > 1.0 / 800e3) & (wind_kts >= 45))
+        vortex_cell = tc_zone | ((cyc > 1.0 / wm.TC_CURV_RADIUS_M) &
+                                 (wind_kts >= 45))
         gw = wm.gradient_wind_speed_factor(hgt, lon, lat, cyc, wind_kts)
         t500_c, cls = None, None
         if d5 and d5.get('temp') is not None \
@@ -886,9 +897,10 @@ def render_jet300(lat_min, lon0, valid_dt):
             streak_base = np.where(vortex_cell | easterly, np.nan, wind_kts)
             # Per-class isotach streak ladders (projected coords, cyclic seam).
             for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ):
-                lv = jp['streaks'][cid]
                 fld = np.where(cls == cid, streak_base, np.nan)
-                if not np.any(np.isfinite(fld) & (fld >= lv[0])):
+                lv = (wm.jet_streak_levels(30000, cid, np.nanmax(fld))
+                      if np.isfinite(fld).any() else [])
+                if not lv:
                     continue
                 lsc, ltc2, fldc = _cyclic(lon, lat, fld)
                 cs_st = _pcontour(ax, proj, lsc, ltc2, fldc, levels=lv,
@@ -908,16 +920,25 @@ def render_jet300(lat_min, lon0, valid_dt):
             core_thr = np.select(_sel, [float(jp['core'][wm.JET_AJ]),
                                         float(jp['core'][wm.JET_PFJ]),
                                         float(jp['core'][wm.JET_STJ])])
-            core_eff = core_thr * gw
-            jet_mask = wind_kts >= (mask_thr * gw)
-            trace_ok = (wind_kts >= mask_thr * np.minimum(gw, 1.0) * 0.85) & (~vortex_cell)
-            u_jet = np.where(trace_ok, u_kt_sm, np.nan)
-            v_jet = np.where(trace_ok, v_kt_sm, np.nan)
+            # Detection floors never pay the supergeostrophic ridge penalty —
+            # same clamp the trace floor already made, same reason.
+            _gw_gate = np.minimum(gw, 1.0)
+            core_eff = core_thr * _gw_gate
+            mask_eff = mask_thr * _gw_gate
+            jet_mask = wind_kts >= mask_eff
+            # Integrate on the FLOW (vortex firewall only); the speed floor is
+            # applied to the drawn line afterwards by wm.clip_jet_axis. A
+            # speed-NaN'd field kills the whole trajectory the first time the
+            # streamline crosses its own membership isotach — see the helper.
+            jet_grade = (wind_kts >= mask_eff * 0.85) & (~vortex_cell)
+            u_jet = np.where(~vortex_cell, u_kt_sm, np.nan)
+            v_jet = np.where(~vortex_cell, v_kt_sm, np.nan)
             color_field = np.select(_sel, [-40.0, -20.0, 0.0])
             ext = [-180.0, 180.0, float(lat_min), 90.0]
             cores = wm.select_jet_cores(lon, lat, wind_kts, u_kt_sm, v_kt_sm, cls,
                                         core_eff, vortex_cell, tc_centres, t500_c,
-                                        30000, extent=ext, gw_factor=gw)
+                                        30000, extent=ext, gw_factor=gw,
+                                        mask_thr_eff=mask_eff)
             for c in cores:
                 if c.get('superposed'):
                     _dl = (lon - c['lon']) * np.cos(np.deg2rad(lat))
@@ -934,12 +955,17 @@ def render_jet300(lat_min, lon0, valid_dt):
             # redo this per seed — ~20 seeds × a hemispheric regrid is what
             # once blew a 500 s render budget.
             from cartopy.vector_transform import vector_scalar_to_grid
-            xs, ys, uP, vP, cP, lwP = vector_scalar_to_grid(
+            # jet_grade rides along as a scalar so the post-trim happens on the
+            # same projected grid the streamlines were integrated on.
+            xs, ys, uP, vP, cP, lwP, gP = vector_scalar_to_grid(
                 ccrs.PlateCarree(), proj, 240, lon, lat, u_jet, v_jet,
-                color_field, lw_dyn)
+                color_field, lw_dyn, jet_grade.astype(float))
+            keepP = np.isfinite(gP) & (gP >= 0.5)
             x1p, y1p = xs[0, :], ys[:, 0]
             drawn_seeds = {cid: [] for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ)}
             for c in sorted(cores, key=lambda k: -k['kt']):
+                if not c.get('seed', True):
+                    continue          # secondary max: star only, no axis
                 near = [s for s in drawn_seeds[c['cls']]
                         if np.hypot((s[0] - c['lon']) * np.cos(np.deg2rad(c['lat'])),
                                     s[1] - c['lat']) < 2.0]
@@ -952,10 +978,13 @@ def render_jet300(lat_min, lon0, valid_dt):
                 if not (x1p[0] < px < x1p[-1] and y1p[0] < py < y1p[-1]):
                     continue
                 try:
-                    ax.streamplot(x1p, y1p, uP, vP, color=cP, cmap=cmap_jets,
-                                  norm=norm_jets, linewidth=lwP, arrowsize=3.0,
-                                  start_points=[(px, py)], density=2.0,
-                                  integration_direction='both', zorder=4.5)
+                    _strm = ax.streamplot(x1p, y1p, uP, vP, color=cP,
+                                          cmap=cmap_jets, norm=norm_jets,
+                                          linewidth=lwP, arrowsize=3.0,
+                                          start_points=[(px, py)], density=2.0,
+                                          integration_direction='both',
+                                          zorder=4.5)
+                    wm.clip_jet_axis(ax, _strm, xs, ys, keepP)
                     drawn_seeds[c['cls']].append((c['lon'], c['lat']))
                 except Exception as _se:
                     logging.warning(f"jet axis streamline skipped: {_se}")
@@ -998,7 +1027,7 @@ def render_jet300(lat_min, lon0, valid_dt):
                 leg.get_title().set_color('white')
                 leg.get_title().set_fontweight('bold')
                 wm.outline_legend(leg)
-                ax.add_artist(leg)
+                attach_legend(ax, leg)
             jet_note = ' · STJ/PFJ/AJ axes + ★ jet max'
     except Exception as e:
         logging.error(f"jet classification overlay failed (chart continues): {e}")
@@ -1007,7 +1036,7 @@ def render_jet300(lat_min, lon0, valid_dt):
             _fx('GFS Analysis — Arctic: 300 hPa Jet Stream, Streaks & Axes'),
             valid_dt, 'jet300', lat_min,
             'GFS 0.25° · fill: 300 hPa wind (kt) · white: height (dam)' + jet_note,
-            cbar_ticks=np.arange(20, 201, 20))
+            cbar_ticks=np.arange(_wlv[0], _wlv[-1] + 1, 20))
 
 
 def render_pwat(lat_min, lon0, valid_dt):
@@ -1144,7 +1173,7 @@ def render_t500(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon, lat, hgt / 10.0, np.arange(450, 601, 12))
     _barbs(ax, d['lon'], d['lat'],
            np.asarray(d['u']) * 1.94384, np.asarray(d['v']) * 1.94384,
-           length=6, zorder=4)
+           zorder=4)
     _shortwave_axes(ax, d, 50000)
     _finish(fig, ax, cf, '500 hPa Temperature (°C)',
             _fx('GFS Analysis — Arctic: 500 hPa Temperature & Heights'),
@@ -1172,7 +1201,7 @@ def render_wind500(lat_min, lon0, valid_dt):
     # 450-based ladder (not the engine's 480): keeps the whole disc on scale
     # from the NH polar-vortex 500-hPa lows to the sub-Arctic ridge.
     _house_contours(ax, proj, lon, lat, hgt_c / 10.0, np.arange(450, 601, 12))
-    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     _shortwave_axes(ax, d, 50000)
     _finish(fig, ax, cf, 'Wind Speed (knots)',
             _fx('GFS Analysis — Arctic: 500-hPa Wind Speeds and Heights'),
@@ -1218,7 +1247,7 @@ def render_wind850(lat_min, lon0, valid_dt):
     for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=8, fontsize=9):
         lb.set_fontweight('bold'); lb.set_color('white')
         lb.set_path_effects([pe.withStroke(linewidth=2.6, foreground='black'), pe.Normal()])
-    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     fig.text(0.045, 0.884, "Interior >1400 m masked — the 850 hPa surface is below the ice there",
              ha='left', va='bottom', fontsize=8.5, color='#ffd27f',
              path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
@@ -1255,7 +1284,7 @@ def render_rh700(lat_min, lon0, valid_dt):
     _house_contours(ax, proj, lon, lat, hgt_c / 10.0, np.arange(210, 347, 8))
     _barbs(ax, d['lon'], d['lat'],
            np.asarray(d['u']) * 1.94384, np.asarray(d['v']) * 1.94384,
-           length=6, zorder=4)
+           zorder=4)
     # engine must see the SAME masked heights the contours show —
     # unmasked, it happily finds 'valleys' in underground heights
     # over the >2800 m domes and draws axes the drawn field can't
@@ -1297,7 +1326,7 @@ def render_divcon300(lat_min, lon0, valid_dt):
     except Exception:
         pass
     _house_contours(ax, proj, lon_c, lat_c, np.asarray(hgt_c) / 10.0, np.arange(780, 991, 24))
-    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, length=6, zorder=4)
+    _barbs(ax, lon, lat, u * 1.94384, v * 1.94384, zorder=4)
     _finish(fig, ax, cf, 'Divergence ($10^{-5}$ s$^{-1}$)',
             _fx('GFS Analysis — Arctic: 300-hPa Divergence and Heights'),
             valid_dt, 'divcon300', lat_min,

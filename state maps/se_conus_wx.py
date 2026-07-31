@@ -92,6 +92,7 @@ import pickle
 import time
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
+from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
 
@@ -655,12 +656,12 @@ CITY_BADGE_STYLE = dict(boxstyle="square,pad=0.3", facecolor='black',
                         edgecolor='none', alpha=1.0) 
 # The "Data Box" style (White box, Cyan border, Square corners)
 DATA_BOX_STYLE = dict(boxstyle="square,pad=0.4", facecolor='white', 
-                      edgecolor='#00AEEF', linewidth=2, alpha=0.9)
+                      edgecolor='#00BFFF', linewidth=2, alpha=0.9)
 
 # Header Colors
 HEADER_MAIN_BG = 'white'
 HEADER_SUB_BG = 'black'
-HEADER_ACCENT = '#00AEEF' # Cyan/Blue
+HEADER_ACCENT = '#00BFFF' # Cyan/Blue (FrostByte GLASS_ACCENT)
 
 BBOX_STYLE = dict(boxstyle="round,pad=0.4", facecolor='white', alpha=0.85, edgecolor='black', linewidth=0.5)
 FONT_SIZE_CITY = 11
@@ -1913,6 +1914,22 @@ def load_nws_zone_lookup(state="GA"):
 
     return {}
 
+def _alert_identity(props):
+    """Identity + hazard fields for one raw NWS alert, via the shared
+    wwa_overlay parser. Returns {} if that module isn't importable, so a state
+    map still renders (just without the hazard-list detail)."""
+    try:
+        import sys as _sys, os as _os
+        _root = _os.path.abspath(_os.path.join(_os.path.dirname(
+            _os.path.abspath(__file__)), '..'))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        import wwa_overlay as _wwa
+        return _wwa.identity_fields(props)
+    except Exception:
+        return {}
+
+
 def get_nws_alerts(state, nws_zone_lookup):
     """
     Fetches active NWS alerts. 
@@ -1923,7 +1940,13 @@ def get_nws_alerts(state, nws_zone_lookup):
     
     # --- Helper to fetch missing zones on demand (With Retries) ---
     def fetch_single_zone(zone_id):
-        z_url = f"https://api.weather.gov/zones/forecast/{zone_id}"
+        # UGC 3rd char picks the endpoint: C -> county zone, Z -> forecast
+        # (public) zone. Asking /zones/forecast/ for a county id 404s, and the
+        # county-based products are exactly the ones that matter most here --
+        # Severe Thunderstorm and Tornado WATCHES are issued by county, so
+        # hardcoding 'forecast' silently dropped every watch from these maps.
+        z_type = "county" if len(zone_id) >= 3 and zone_id[2] == "C" else "forecast"
+        z_url = f"https://api.weather.gov/zones/{z_type}/{zone_id}"
         # Retry up to 3 times
         for attempt in range(1, 4):
             try:
@@ -2053,6 +2076,11 @@ def get_nws_alerts(state, nws_zone_lookup):
                     "headline": headline, "event": event, "severity": severity,
                     "polygons": polygons, "color": color,
                     "affected_areas": props.get("areaDesc", "Unknown Area").replace(';', ','),
+                    # Identity + hazard wording (VTEC id, issuing office, valid
+                    # window, the 'HAZARD.../* WHAT...' line) for the hazard-list
+                    # plate. Parsed by the shared wwa_overlay so a product reads
+                    # the same here as on the CONUS charts; {} when it's absent.
+                    **_alert_identity(props),
                     "storm_track": storm_track 
                 })
             
@@ -3776,7 +3804,7 @@ def generate_georgia_weather_map():
         leg_alerts.get_title().set_color("red") 
         leg_alerts.get_title().set_fontweight("bold")
         for t in leg_alerts.get_texts(): t.set_color("black")
-        ax.add_artist(leg_alerts)
+        attach_legend(ax, leg_alerts)
 
     legend_handles = [
         mlines.Line2D([], [], color='black', marker='*', ls='None', ms=9, mec='darkblue', label='City Dot'),
@@ -3824,8 +3852,8 @@ def generate_georgia_weather_map():
     leg_flight.get_title().set_path_effects(white_stroke)
     for text in leg_flight.get_texts(): text.set_color('black'); text.set_path_effects(white_stroke)
 
-    ax.add_artist(leg) 
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg)
+    attach_legend(ax, leg_flight)
 
     try: PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     except: PROJECT_ROOT = os.getcwd()

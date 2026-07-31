@@ -60,6 +60,7 @@ import matplotlib.colors as mcolors
 import colorsys
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import pandas as pd
 import pytz
 from timezonefinder import TimezoneFinder
@@ -229,6 +230,11 @@ def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
 def draw_glass_meteogram_header(fig, title, badge_text="FROSTBYTE", accent=GLASS_ACCENT,
                                 x0=0.05, width=0.90, by=0.958, bh=0.030):
     """TV-style glossy header bar (title left, gel badge right) for the meteogram."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     badge_w = 0.10
     gap = 0.010
     bar_w = max(width - badge_w - gap, 0.2)
@@ -341,21 +347,29 @@ def get_taf(icao):
     except (KeyError, IndexError, ValueError) as e:
         raise Exception(f"Error parsing TAF data for {icao} from AWC: {e}")
 
+# Change groups that begin a new block: FM<DDHHMM>, BECMG, TEMPO, and
+# PROB30/PROB40 -- the last of which can itself head a "PROB30 TEMPO" group.
+_TAF_GROUP = r'PROB\d\d(?:\s+TEMPO)?|TEMPO|BECMG|FM\d{6}'
+# The lookbehind sits ahead of the space so "PROB30 TEMPO" stays one group, and
+# splitting on a space keeps station ids that merely contain "FM" (KFMY, KFMH)
+# from being torn in half.
+_TAF_SPLIT = re.compile(r'(?<!PROB\d\d) (?=' + _TAF_GROUP + r')')
+_TAF_HEAD = re.compile(_TAF_GROUP)
+
 def run_taf(args):
     airport_code = args.airport_code.upper()
     try:
-        raw_taf = get_taf(airport_code)
-        taf_sections = re.split(r'(BECMG|FM)', raw_taf)
-        
+        raw_taf = " ".join(get_taf(airport_code).split())
+
         print(f"--- TAF for {airport_code} ---")
-        current_section_name = "Initial"
-        for i, section in enumerate(taf_sections):
-            if section.strip():
-                if section.startswith(('BECMG', 'FM')):
-                    current_section_name = section.strip()
-                else:
-                    print(f"\n--- {current_section_name} ---")
-                    print(f"{section.strip()}")
+        for group in _TAF_SPLIT.split(raw_taf):
+            if not group.strip():
+                continue
+            head = _TAF_HEAD.match(group)
+            print(f"\n--- {head.group(0) if head else 'Initial'} ---")
+            body = group[head.end():].strip() if head else group.strip()
+            if body:
+                print(body)
     except Exception as e:
         print(f"Sorry, there was an error fetching the TAF for {airport_code}: {e}")
 

@@ -37,6 +37,7 @@ import tempfile
 import aiohttp
 import requests
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 import matplotlib
 matplotlib.use('Agg')  # Headless backend
 import matplotlib.pyplot as plt
@@ -70,6 +71,10 @@ from tropical_outlook_atl import (
 # FrostByte emblem badge -- shared with the WPac outlook so every product
 # carries the identical brand mark.
 from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SIZE  # noqa: F401
+
+# EUMETSAT licence para. 6 attribution (mandatory on any published image that
+# contains Meteosat pixels).
+from fb_attribution import with_eumetsat_credit
 
 # Favorability bins (deep-layer shear, kt) -- single source of truth lives in
 # tc_diagnostics so the per-storm shear TREND and this basin shear MAP always
@@ -162,7 +167,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
                   - ds["v"].sel(isobaricInhPa=850).values).astype(np.float32)
             ds.close()
         except Exception as e:
-            logging.warning(f"GFS shear: {key} grib parse failed ({e}).")
+            logging.warning(f"Couldn't read the {key} GFS wind file ({e}); "
+                            f"trying an earlier run.")
             continue
         finally:
             try:
@@ -188,7 +194,8 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
         logging.info(f"GFS shear fetched (cycle {key}, grid {du.shape}).")
         return {'lon': lon, 'lat': lat, 'du': du, 'dv': dv, 'cycle': cyc}
 
-    logging.error("GFS shear: no f000 available in the last 5 synoptic cycles.")
+    logging.error("None of the last five GFS runs had usable wind data for "
+                  "the shear analysis; try again in a little while.")
     return None
 
 
@@ -255,6 +262,7 @@ async def shear_map_ATL(output_path):
     # Satellite background: composite IR (lon/lat grid, drawn natively) or the
     # GeoColor full-disk jpg (warped from its geostationary frame).
     sat_valid = None
+    used_seviri = False          # EUMETSAT pixels actually on the canvas?
     if comp_ir is not None:
         try:
             _clon, _clat, _cir, sat_valid = comp_ir
@@ -264,6 +272,7 @@ async def shear_map_ATL(output_path):
                       extent=[_clon[0], _clon[-1], _clat[0], _clat[-1]],
                       transform=ccrs.PlateCarree(), cmap=_cmap, vmin=-90, vmax=35,
                       zorder=1, interpolation='bilinear', alpha=0.8)
+            used_seviri = True
         except Exception as e:
             logging.error(f"Failed to plot composite IR background: {e}")
     elif img is not None:
@@ -416,6 +425,7 @@ async def shear_map_ATL(output_path):
     plate_x = ax_x0 - 0.006
     plate_w = 0.465
     plate_h = 0.115
+    _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
     fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
                    boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                    facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -445,6 +455,9 @@ async def shear_map_ATL(output_path):
         bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                 color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+    fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                    marker=_hdr_mark, byline=None)
+
     # --- LEGEND (NHC symbology; shear favorability lives on the colorbar) ---
     td_icon_path = os.path.join(icon_dir, 'tropical_depression.png')
     ts_icon_path = os.path.join(icon_dir, 'tropical_storm.png')
@@ -473,9 +486,9 @@ async def shear_map_ATL(output_path):
     leg = ax.legend(handles=legend_elements,
                     labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                             for h in legend_elements],
-                    handler_map=handler_map, loc='lower right',
-                    bbox_to_anchor=(badge_left - 0.012, band_bottom),
-                    bbox_transform=fig.transFigure,
+                    handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                     fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82,
                     edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.25,
                     borderpad=0.6, handletextpad=0.4, handlelength=1.0)
@@ -516,9 +529,15 @@ async def shear_map_ATL(output_path):
 
     # Data-credit byline, bottom right, with the creator credit stacked under
     # it (the badge-left slot the other charts use is occupied by the legend).
-    fig.text(ax_x0 + ax_w, 0.16 / fig_height,
-             'Shear: GFS 0.25° analysis  ·  Areas: NHC 7-day outlook  ·  '
-             'Background: GOES-East + Meteosat-0° IR composite',
+    # Background credit tracks what ACTUALLY drew: the cross-agency composite, or
+    # the NOAA/CIRA GeoColor jpg the fetcher falls back to. Crediting Meteosat for
+    # a frame it didn't contribute was both wrong and a licence-attribution miss.
+    _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
+           else 'NOAA/CIRA GeoColor' if img is not None else 'none')
+    _byline = f'Shear: GFS 0.25° analysis  ·  Areas: NHC 7-day outlook  ·  Background: {_bg}'
+    if used_seviri:
+        _byline = with_eumetsat_credit(_byline)
+    fig.text(ax_x0 + ax_w, 0.16 / fig_height, _byline,
              ha='right', va='bottom', fontsize=8.5, color=BYLINE_GRAY)
     fig.text(ax_x0 + ax_w, 0.03 / fig_height, 'created by: Evan J. Lane',
              ha='right', va='bottom', fontsize=7.5, color=BYLINE_GRAY)
@@ -547,6 +566,6 @@ if __name__ == "__main__":
     try:
         ok = asyncio.run(shear_map_ATL(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)
     sys.exit(0 if ok else 1)

@@ -1,0 +1,979 @@
+"""FrostByte — the LLM backend layer: a local model, Claude, or whichever is there.
+
+WHY THIS EXISTS. `fb_ai.py` was written bring-your-own-key: no ANTHROPIC_API_KEY
+meant no AI at all, and every control greyed out. That is the wrong deal for a
+shipped beta, where most users will never paste in a key. This module puts a
+second engine underneath the same features — a quantized open-weights model run
+locally by llama.cpp — so a keyless install still gets real AI, and a key
+becomes an upgrade rather than a prerequisite.
+
+TWO BACKENDS, ONE CALL.  Everything goes through `complete()`, which returns
+`{"data": <parsed JSON or text>, "engine": "<human label>"} ` or None. The
+None-on-any-failure contract from fb_ai is preserved end to end: callers still
+treat None as "not available" and fall back. Nothing here raises.
+
+WHICH BACKEND, AND WHY IT IS PER-TASK.  There is no single right answer, so the
+choice is made per task kind rather than globally:
+
+  * task="vision"  — Claude only. The local 8B is text-only; it cannot read a
+    rendered product PNG at all. `available("vision")` is honest about that so
+    the GUI can keep greying out the one control that genuinely needs a key.
+  * task="text"    — local preferred, Claude as fallback. Local is free,
+    offline and unmetered, which is what a per-cycle cron discussion wants.
+
+`FROSTBYTE_AI_BACKEND` = auto (default) | local | claude overrides the choice.
+Setting it to `claude` restores exactly the pre-local behavior.
+
+SERVER LIFECYCLE.  The local backend talks HTTP to `llama-server`, which this
+module starts on demand and reuses. It is deliberately NOT one process per
+call: loading 4.9 GB onto the GPU takes ~15 s, and a cron job that renders a
+dozen discussions must pay that once, not twelve times. A server already
+listening on the port is adopted as-is, so the GUI and a cron job share one
+copy of the weights instead of fighting over 8 GB of VRAM.
+
+GOTCHA — THINKING IS OFF, FOR TWO SEPARATE REASONS.  Qwen3 is a hybrid-reasoning
+model that opens with a <think> block.
+
+  * With a schema it is impossible. llama.cpp enforces a JSON schema by
+    compiling it to a GBNF grammar, and a grammar constrains generation from the
+    very first token — so the model is forced to emit `{` where it wanted to
+    emit `<think>`, and the output is garbage or empty.
+  * Without a schema it is merely a bad trade, and it fails SILENTLY. Measured
+    on Qwen3-8B: a 200-token budget was spent entirely inside <think>, the model
+    never reached an answer, and the caller got None. Prompt and response
+    already share one 8k window.
+
+So `enable_thinking` is false unless FROSTBYTE_LLM_THINK=1 is set on a free-text
+call, and an empty result with thinking on logs why.
+
+GOTCHA — KV CACHE SIZING IS WHAT PUTS YOU IN SWAP.  Qwen3-8B is 36 layers x 8
+KV heads x 128 dims, so f16 KV costs ~144 KB per token. The cache is therefore
+q8_0 by default (half that) via -fa/-ctk/-ctv, which is what makes a 16k window
+fit at all. Measured total card usage on the 8 GB RX 580, desktop included:
+8192 -> 6.42 GB, 16384 -> 7.00 GB, 20480 -> 7.33 GB. Past ~20k it spills into
+host RAM and the model crawls. Raise the context only with the VRAM to back it.
+
+GOTCHA — THE iGPU IS ALSO A VULKAN DEVICE.  A Ryzen desktop chip exposes its
+integrated graphics as a second Vulkan device advertising ~24 GB (it is
+reporting host RAM). Left alone, llama.cpp splits the model across both and
+runs half of it on shared memory at a fraction of the speed. `pick_device()`
+filters the iGPU out by name and pins the discrete card with -dev/-sm none.
+"""
+import os
+import re
+import json
+import time
+import atexit
+import shutil
+import signal
+import logging
+import subprocess
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("fb_llm")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Claude model id used when no explicit choice is made. Matches fb_ai's default
+# so switching a feature over to this module cannot silently change the model.
+DEFAULT_CLAUDE_MODEL = "claude-opus-5"
+
+# Where the fetch script puts things. Both are overridable because the packaged
+# build will land them somewhere else entirely (see the beta-packaging work).
+# Weights land here, and it must be USER-WRITABLE. It used to default to the
+# install directory, which is Program Files on Windows and /usr/lib on a .deb:
+# the installer elevates but the APP does not, so a runtime 4.9 GB download
+# there fails even for an administrator. A bundled llm/ next to the source is
+# still honoured when it exists (dev trees, and any build that does ship one).
+def _default_llm_dir():
+    bundled = os.path.join(HERE, "llm")
+    if os.path.isdir(bundled):
+        return bundled
+    try:
+        import fb_platform
+        return os.path.join(fb_platform.user_data_dir(), "llm")
+    except Exception:
+        return bundled
+
+
+LLM_DIR = os.environ.get("FROSTBYTE_LLM_DIR") or _default_llm_dir()
+BIN_DIR = os.path.join(LLM_DIR, "bin")
+MODEL_DIR = os.path.join(LLM_DIR, "models")
+
+# Loopback only. This server has no auth and must never be reachable off-box.
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("FROSTBYTE_LLM_PORT", "8177"))
+
+# Prompt and response share this window. 8192 is NOT enough for the discussion
+# products: a city 7-day payload alone is ~6.2k tokens, which left 1952 for a
+# six-section discussion plus X pack and truncated the JSON mid-string. Measured
+# on the 8 GB RX 580 (total card usage, desktop included): 8192 -> 6.42 GB,
+# 16384 -> 7.00 GB, 20480 -> 7.33 GB. 16384 is the pick — it doubles the output
+# room and still leaves ~1 GB for the desktop. See the KV-cache note in the
+# module docstring before raising it further.
+CTX = int(os.environ.get("FROSTBYTE_LLM_CTX", "16384"))
+
+# Cold start is dominated by moving 4.9 GB across PCIe to the card.
+SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "180"))
+REQUEST_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_TIMEOUT", "600"))
+
+_proc = None            # llama-server we started (None if adopted or not running)
+
+
+# ===========================================================================
+# Claude-side request tuning  (moved here from fb_ai so this module owns all
+# of the model plumbing; fb_ai re-exports both names for existing callers.)
+# ===========================================================================
+def tuning(model_id, effort=None):
+    """Per-model request kwargs for thinking/effort.
+
+    These parameters are NOT universal and getting them wrong is a hard 400,
+    not a soft degrade. Adaptive thinking and `output_config.effort` exist on
+    the current frontier models (Opus 5 / 4.8, Sonnet 5, Fable 5); Haiku 4.5 —
+    which is in FrostByte's model picker as the cheap option — accepts neither
+    and rejects the request outright. So anything not known to support them
+    gets a plain request with no thinking block and no effort hint.
+    """
+    mid = (model_id or "").lower()
+    modern = any(k in mid for k in ("opus-5", "opus-4-8", "opus-4-7",
+                                    "sonnet-5", "fable-5", "mythos-5"))
+    if not modern:
+        return {}
+    kw = {"thinking": {"type": "adaptive"}}
+    if effort:
+        kw["output_config"] = {"effort": effort}
+    return kw
+
+
+def _merge_output_config(kw, fmt):
+    """Fold a response-format spec into whatever output_config `tuning` built,
+    so the effort hint and the JSON schema can coexist in one parameter."""
+    cfg = dict(kw.pop("output_config", {}) or {})
+    cfg["format"] = fmt
+    kw["output_config"] = cfg
+    return kw
+
+
+# ===========================================================================
+# Discovery — what is actually installed
+# ===========================================================================
+def server_bin():
+    """Path to `llama-server`, or None. Checks the bundled copy first so a
+    FrostByte install is self-contained, then PATH for a system build."""
+    name = "llama-server"
+    try:
+        import fb_platform
+        name = fb_platform.exe(name)       # llama-server.exe on Windows
+    except Exception:
+        pass
+    local = os.path.join(BIN_DIR, name)
+    # os.access(X_OK) is meaningless on Windows (it reports True for any
+    # readable file), so only gate on it where it means something.
+    if os.path.isfile(local) and (os.name != "posix" or os.access(local, os.X_OK)):
+        return local
+    return shutil.which(name)
+
+
+def model_path():
+    """The .gguf to serve, or None.
+
+    An explicit FROSTBYTE_LLM_MODEL wins. Otherwise the newest .gguf in the
+    models dir — 'newest' rather than 'first' so that dropping in an upgraded
+    model picks it up without editing any config.
+    """
+    env = os.environ.get("FROSTBYTE_LLM_MODEL", "").strip()
+    if env:
+        return env if os.path.isfile(env) else None
+    try:
+        # Only finished files. An in-progress download lands as *.gguf.part and
+        # is renamed on completion, so a half-fetched 5 GB model is never
+        # reported as an installed backend (it would advertise itself as
+        # available and then fail to load).
+        ggufs = [os.path.join(MODEL_DIR, f) for f in os.listdir(MODEL_DIR)
+                 if f.endswith(".gguf")]
+    except OSError:
+        return None
+    if not ggufs:
+        return None
+    # Multi-part GGUFs (-00001-of-0000N) must be opened at part 1; llama.cpp
+    # pulls in the siblings itself. Picking a later shard fails to load.
+    parts = [p for p in ggufs if re.search(r"-0*1-of-\d+\.gguf$", p)]
+    if parts:
+        return max(parts, key=os.path.getmtime)
+    whole = [p for p in ggufs if not re.search(r"-\d+-of-\d+\.gguf$", p)]
+    return max(whole or ggufs, key=os.path.getmtime)
+
+
+def have_local():
+    """True when a local model could be served (binary + weights present)."""
+    return bool(server_bin()) and bool(model_path())
+
+
+def have_claude():
+    """True when the Anthropic path is usable (SDK importable + key set)."""
+    try:
+        import anthropic                                   # noqa: F401
+    except Exception:
+        return False
+    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+
+
+def backends():
+    return {"local": have_local(), "claude": have_claude()}
+
+
+def resolve_backend(task="text"):
+    """Which backend to use for this task kind, or None if none can serve it.
+
+    Vision is Claude-only because the local model is text-only — reporting a
+    local backend for it would produce a control that can only fail.
+    """
+    choice = (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto").strip().lower()
+    if task == "vision":
+        # An explicit `local` cannot be honored here; fall through to Claude
+        # rather than pretending, and let availability reporting say why.
+        return "claude" if have_claude() else None
+    if choice == "local":
+        return "local" if have_local() else None
+    if choice == "claude":
+        return "claude" if have_claude() else None
+    # auto: free/offline first, paid second.
+    if have_local():
+        return "local"
+    return "claude" if have_claude() else None
+
+
+def available(task="text"):
+    return resolve_backend(task) is not None
+
+
+def unavailable_reason(task="text"):
+    """Short, plain-English why-not for a disabled control's tooltip."""
+    if available(task):
+        return ""
+    if task == "vision":
+        return ("Reading a map image needs Claude — the built-in local model is "
+                "text-only. Add an Anthropic API key in Settings to turn this on.")
+    choice = (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto").strip().lower()
+    if choice == "local":
+        return ("The local AI model isn't installed. Download it from Settings, "
+                "or switch the AI backend to Claude and add an API key.")
+    if choice == "claude":
+        return ("Add your own Anthropic API key in Settings to turn this on. "
+                "It's optional — everything else in FrostByte works without it.")
+    return ("No AI engine is set up yet. Either download the built-in local "
+            "model from Settings, or add an Anthropic API key — both work, and "
+            "everything else in FrostByte runs fine without either.")
+
+
+def engine_label(task="text"):
+    """Human-readable name of the engine that would serve this task."""
+    be = resolve_backend(task)
+    if be == "local":
+        p = model_path()
+        return "Local ({})".format(os.path.basename(p).replace(".gguf", "")
+                                   if p else "llama.cpp")
+    if be == "claude":
+        return "Claude ({})".format(claude_model())
+    return "unavailable"
+
+
+def claude_model():
+    """The Claude model id every AI feature should use (user's Settings choice)."""
+    return (os.environ.get("FROSTBYTE_AI_MODEL")
+            or os.environ.get("FROSTBYTE_BRIEFING_MODEL")
+            or DEFAULT_CLAUDE_MODEL)
+
+
+# ===========================================================================
+# Local server lifecycle
+# ===========================================================================
+def _url(path):
+    return "http://{}:{}{}".format(HOST, PORT, path)
+
+
+def _get_json(path, timeout=2.0):
+    try:
+        with urllib.request.urlopen(_url(path), timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def server_healthy():
+    """True when a llama-server on our port is loaded and ready.
+
+    /health returns 503 while the model is still loading, which urllib raises
+    as HTTPError — so 'not yet' and 'not there' both land as False, which is
+    what callers want.
+    """
+    return (_get_json("/health") or {}).get("status") == "ok"
+
+
+# An integrated GPU shows up as a full Vulkan device with a huge "free" figure,
+# because it is reporting host RAM. llama.cpp names it after the CPU, which is
+# the tell. On this dev box the RX 580 is Vulkan0 (8 GB) and the 7600X's
+# Raphael iGPU is Vulkan1 (24 GB) — left to itself llama.cpp would split the
+# model across both and run half of it on the slower shared-memory device.
+_IGPU_MARKERS = ("processor", "raphael", "mendocino", "radeon graphics",
+                 "uhd graphics", "iris", "llvmpipe", "swiftshader")
+
+
+def list_devices():
+    """[(id, name, total_mib)] from llama.cpp, best-effort."""
+    binary = server_bin()
+    if not binary:
+        return []
+    try:
+        out = subprocess.run([binary, "--list-devices"], capture_output=True,
+                             text=True, timeout=30).stdout
+    except Exception:                                      # noqa: BLE001
+        return []
+    devs = []
+    for m in re.finditer(r"^\s*(\w+\d+):\s*(.+?)\s*\((\d+)\s*MiB", out,
+                         re.MULTILINE):
+        devs.append((m.group(1), m.group(2), int(m.group(3))))
+    return devs
+
+
+def pick_device():
+    """Device id to pin the model to, or None to let llama.cpp decide.
+
+    Prefers a discrete GPU; falls back to whatever is there. FROSTBYTE_LLM_DEVICE
+    overrides (set it to "none" to force CPU-only).
+    """
+    env = os.environ.get("FROSTBYTE_LLM_DEVICE", "").strip()
+    if env:
+        return env
+    devs = list_devices()
+    if not devs:
+        return None
+    discrete = [d for d in devs
+                if not any(k in d[1].lower() for k in _IGPU_MARKERS)]
+    if not discrete:
+        return None
+    # Largest VRAM among the real GPUs. Comparing across the iGPU would pick
+    # wrong, which is exactly why it was filtered out first.
+    return max(discrete, key=lambda d: d[2])[0]
+
+
+def _spawn_server():
+    """Start llama-server and block until it answers /health. Returns bool."""
+    global _proc
+    binary, mdl = server_bin(), model_path()
+    if not binary or not mdl:
+        return False
+
+    cmd = [
+        binary,
+        "-m", mdl,
+        "--host", HOST, "--port", str(PORT),
+        "--ctx-size", str(CTX),
+        # Offload every layer; the whole point of this build is the GPU. On a
+        # card too small for the model llama.cpp spills to host RAM by itself
+        # rather than failing, so this stays safe on smaller hardware.
+        "-ngl", "99",
+        # One slot. Concurrent requests would split the KV cache into
+        # per-slot shards, and half a context is not enough for a discussion.
+        "--parallel", "1",
+        # Keep the model resident between requests.
+        "--no-warmup",
+        # q8_0 KV halves the cache against the f16 default at no quality cost
+        # worth measuring, and on an 8 GB card that headroom is the difference
+        # between fitting and spilling into host RAM. Flash attention is what
+        # makes a quantized cache possible; 'auto' falls back on its own if
+        # the Vulkan driver cannot do it.
+        "-fa", "auto",
+        "-ctk", os.environ.get("FROSTBYTE_LLM_KV", "q8_0"),
+        "-ctv", os.environ.get("FROSTBYTE_LLM_KV", "q8_0"),
+    ]
+    dev = pick_device()
+    if dev:
+        # Pin to one real GPU. Without this llama.cpp offloads across every
+        # Vulkan device it can see, including the CPU's integrated one.
+        cmd += ["-dev", dev, "-sm", "none"]
+    extra = os.environ.get("FROSTBYTE_LLM_ARGS", "").split()
+    cmd.extend(extra)
+
+    log.info("starting llama-server: %s", " ".join(cmd))
+    try:
+        # Own process group, so killing the GUI's job group cannot take the
+        # shared server down under a cron run that is still using it. On
+        # Windows the equivalent is a new process group flag, and
+        # CREATE_NO_WINDOW keeps a console from flashing up on every spawn.
+        _kw = {}
+        if os.name == "posix":
+            _kw["start_new_session"] = True
+        else:
+            _kw["creationflags"] = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        _proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_kw)
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("could not start llama-server (%s: %s)", type(e).__name__, e)
+        _proc = None
+        return False
+
+    deadline = time.time() + SPAWN_TIMEOUT_S
+    while time.time() < deadline:
+        if server_healthy():
+            log.info("llama-server ready on %s:%s", HOST, PORT)
+            # Record ownership somewhere every process can see, so whoever
+            # happens to be last out can shut it down.
+            try:
+                with open(_pidfile_path(), "w") as f:
+                    f.write(str(_proc.pid))
+            except OSError:
+                pass
+            return True
+        if _proc.poll() is not None:
+            # Died during load — almost always out of VRAM or a corrupt gguf.
+            log.warning("llama-server exited during startup (rc=%s)",
+                        _proc.returncode)
+            _proc = None
+            return False
+        time.sleep(0.5)
+    log.warning("llama-server did not become ready within %.0fs", SPAWN_TIMEOUT_S)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Who is using the shared server.
+#
+# The server is deliberately shared: whoever needs it first starts it, everyone
+# else adopts it. That makes shutdown the hard part. FrostByte runs multiple
+# products in parallel, so "the process that started it kills it on exit" is
+# wrong — the first job to finish would tear the server down mid-request for
+# every sibling still talking to it, and the symptom (one product in a batch
+# failing, unreproducibly) is miserable to chase.
+#
+# So users register their PID in a small file and the last one out turns off
+# the lights. Stale entries from crashed processes are filtered with kill(0),
+# and the file is flock'd because two jobs starting together would otherwise
+# read-modify-write over each other.
+# ---------------------------------------------------------------------------
+def _registry_path():
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "fb_llm_users.{}".format(PORT))
+
+
+def _pidfile_path():
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "fb_llm_server.{}".format(PORT))
+
+
+def _server_pid():
+    """PID of a llama-server WE started, or None.
+
+    Ownership has to be transferable, not tied to whoever holds the Popen
+    handle: the starter often exits while siblings are still using the server,
+    and if ownership died with it nothing would ever reclaim the ~5.5 GB of
+    VRAM. So the PID goes in a file and the last user out does the shutdown.
+
+    The cmdline is re-checked before the PID is trusted — PIDs are recycled, and
+    a stale pidfile must never point the terminate at an unrelated process.
+    """
+    try:
+        with open(_pidfile_path()) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    # Validate that the pid is still OUR server and not a recycled number.
+    # /proc is Linux-only; psutil answers the same question anywhere and is
+    # already a dependency.
+    try:
+        import psutil
+        cmd = " ".join(psutil.Process(pid).cmdline())
+    except Exception:
+        try:
+            with open("/proc/{}/cmdline".format(pid), "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore")
+        except OSError:
+            return None
+    return pid if ("llama-server" in cmd and str(PORT) in cmd) else None
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (OSError, ProcessLookupError, PermissionError) as e:
+        # EPERM means it exists but is not ours — still alive.
+        return isinstance(e, PermissionError)
+    return True
+
+
+def _update_registry(add=None, drop=None):
+    """Rewrite the user list, dropping dead PIDs. Returns the live list."""
+    import fcntl
+    path = _registry_path()
+    try:
+        with open(path, "a+") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                pass                                   # no locking: still works
+            f.seek(0)
+            pids = set()
+            for line in f.read().split():
+                try:
+                    pids.add(int(line))
+                except ValueError:
+                    continue
+            pids = {p for p in pids if _alive(p)}
+            if add is not None:
+                pids.add(add)
+            if drop is not None:
+                pids.discard(drop)
+            f.seek(0)
+            f.truncate()
+            f.write("\n".join(str(p) for p in sorted(pids)))
+            return pids
+    except OSError:
+        # Registry unavailable (read-only tmp, etc.) — fall back to the old
+        # single-owner behavior rather than failing the completion.
+        return set()
+
+
+def ensure_server():
+    """Make sure a local server is up. Adopts one already listening."""
+    if not have_local():
+        return False
+    if server_healthy():
+        _update_registry(add=os.getpid())
+        return True
+    ok = _spawn_server()
+    # A lost spawn race (GUI and cron starting together) shows up as a dead
+    # child on a port that is now healthy. That is a success, not a failure.
+    ok = ok or server_healthy()
+    if ok:
+        _update_registry(add=os.getpid())
+    return ok
+
+
+def stop_server(force=False):
+    """Release our claim on the server, stopping it if we were the last user.
+
+    Any FrostByte process can do the shutdown, not just the one that spawned
+    it — ownership lives in a pidfile precisely so the server cannot outlive
+    every user and sit on the GPU forever. A server started outside FrostByte
+    (no pidfile of ours) is never touched.
+    """
+    global _proc
+    remaining = _update_registry(drop=os.getpid())
+    others = {p for p in remaining if p != os.getpid()}
+    if others and not force:
+        log.info("leaving llama-server up for %d other user(s)", len(others))
+        _proc = None
+        return
+
+    pid = _proc.pid if _proc is not None else _server_pid()
+    if pid is None:
+        return
+    try:
+        # SIGTERM/SIGKILL do not exist on Windows; psutil maps terminate()
+        # and kill() onto whatever the OS actually provides.
+        if os.name == "posix":
+            os.kill(pid, signal.SIGTERM)
+        else:
+            import psutil
+            psutil.Process(pid).terminate()
+        for _ in range(20):                                # up to 10 s
+            time.sleep(0.5)
+            if not _alive(pid):
+                break
+        else:
+            if os.name == "posix":
+                os.kill(pid, signal.SIGKILL)
+            else:
+                import psutil
+                psutil.Process(pid).kill()
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        os.unlink(_pidfile_path())
+    except OSError:
+        pass
+    _proc = None
+
+
+atexit.register(stop_server)
+
+
+# ===========================================================================
+# Completion
+# ===========================================================================
+def _post_json(path, payload, timeout):
+    req = urllib.request.Request(
+        _url(path), data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _strip_think(text):
+    """Drop any <think>...</think> preamble a reasoning model emits.
+
+    Schema calls disable thinking outright, but free-text calls leave it on
+    (it measurably helps the discussion prose), and the block is internal
+    scratch work that must never reach the product.
+    """
+    if not text:
+        return text
+    text = re.sub(r"(?s)<think>.*?</think>", "", text)
+    # An unterminated block means generation was cut off mid-thought; keeping
+    # the fragment would put raw reasoning in the output, so drop it entirely.
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    return text.strip()
+
+
+def _budget_local_tokens(system, user, max_tokens):
+    """Clamp max_tokens to what is left of the local context after the prompt.
+
+    Callers size max_tokens for Claude, where 32k output is ordinary. Here the
+    prompt and the response share one 8k window, so an unclamped request is
+    rejected outright by llama-server. ~3.5 chars/token is a deliberate
+    under-estimate of prompt length (it over-reserves rather than under-), and
+    128 tokens of slack covers the chat template's own wrapper.
+    """
+    approx_prompt = (len(system) + len(user)) / 3.5
+    room = int(CTX - approx_prompt - 128)
+    if room < 256:
+        log.warning("local context (%d) is nearly full from a %d-char prompt — "
+                    "the response will be truncated; raise FROSTBYTE_LLM_CTX",
+                    CTX, len(system) + len(user))
+        return max(room, 256)
+    return min(max_tokens, room)
+
+
+def _local_complete(system, user, schema, max_tokens, timeout):
+    if not ensure_server():
+        return None
+    max_tokens = _budget_local_tokens(system, user, max_tokens)
+    payload = {
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "max_tokens": max_tokens,
+        # Low but not zero: greedy decoding on a quantized model has a habit of
+        # locking into repetition loops mid-paragraph.
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "stream": False,
+    }
+    if schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "response", "strict": True,
+                            "schema": schema},
+        }
+
+    # Thinking is OFF by default, and a schema can never turn it on.
+    #
+    # For a schema call it is impossible: the grammar owns the first token (see
+    # the module docstring). For a free-text call it is merely a bad trade here,
+    # and the failure is silent — measured on Qwen3-8B, a 200-token budget was
+    # consumed entirely inside <think>, so the model never reached an answer and
+    # the caller got None with nothing in the log to explain it. Prompt and
+    # response already share one 8k window; spending most of it on reasoning the
+    # user never sees is not worth an unbounded truncation risk. Opt back in with
+    # FROSTBYTE_LLM_THINK=1 and a generous max_tokens.
+    think = (schema is None
+             and os.environ.get("FROSTBYTE_LLM_THINK", "").strip().lower()
+             in ("1", "true", "yes"))
+    payload["chat_template_kwargs"] = {"enable_thinking": think}
+
+    try:
+        resp = _post_json("/v1/chat/completions", payload, timeout)
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("local completion failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    try:
+        choice = resp["choices"][0]
+        text = choice["message"]["content"]
+        if choice.get("finish_reason") == "length":
+            log.warning("local completion hit max_tokens (%d) — output is "
+                        "truncated; raise max_tokens", max_tokens)
+    except Exception:                                      # noqa: BLE001
+        log.warning("local completion returned an unexpected shape")
+        return None
+
+    text = _strip_think(text)
+    if not text:
+        # Almost always the budget being eaten by reasoning the caller never
+        # sees. Say so, rather than returning a bare None.
+        if think:
+            log.warning("local completion was empty — thinking consumed the "
+                        "%d-token budget before an answer; raise max_tokens or "
+                        "unset FROSTBYTE_LLM_THINK", max_tokens)
+        return None
+    if schema is None:
+        return text
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        log.warning("local completion was not valid JSON (%s)", e)
+        return None
+
+
+def _claude_complete(system, user, schema, max_tokens, effort, images, model_id,
+                     timeout, cache_system=False):
+    try:
+        import anthropic
+        client = anthropic.Anthropic()
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("anthropic init failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    mid = model_id or claude_model()
+    kw = tuning(mid, effort=effort)
+    if schema is not None:
+        kw = _merge_output_config(kw, {"type": "json_schema", "schema": schema})
+
+    content = []
+    for img in (images or []):
+        content.append({"type": "image",
+                        "source": {"type": "base64",
+                                   "media_type": img["media_type"],
+                                   "data": img["data"]}})
+    content.append({"type": "text", "text": user})
+
+    # A system prompt that is stable across a session (a product catalog, a
+    # station list) is worth a cache breakpoint: the first call pays for it and
+    # every later one reads it back at ~10% of input price.
+    sys_arg = ([{"type": "text", "text": system,
+                 "cache_control": {"type": "ephemeral"}}]
+               if cache_system else system)
+
+    try:
+        # Stream rather than a plain create: a long discussion with thinking
+        # enabled can exceed the SDK's non-streaming request ceiling, which is
+        # a hard error rather than a slow response.
+        with client.messages.stream(model=mid, max_tokens=max_tokens,
+                                    system=sys_arg, **kw,
+                                    messages=[{"role": "user",
+                                               "content": content}]) as s:
+            resp = s.get_final_message()
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("claude completion failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    # Always check stop_reason BEFORE reading content: on a refusal `content`
+    # is empty or partial, so indexing it blows up.
+    if getattr(resp, "stop_reason", None) == "refusal":
+        log.warning("claude declined the request")
+        return None
+    if getattr(resp, "stop_reason", None) == "max_tokens":
+        log.warning("claude hit max_tokens (%d) — output may be truncated",
+                    max_tokens)
+    # Thinking blocks precede the answer, so pick by block type rather than
+    # indexing content[0].
+    text = next((b.text for b in resp.content if b.type == "text"), None)
+    if not text:
+        return None
+    if schema is None:
+        return text
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        log.warning("claude response was not valid JSON (%s)", e)
+        return None
+
+
+def complete(system, user, schema=None, max_tokens=4096, effort=None,
+             images=None, task=None, backend=None, model_id=None, timeout=None,
+             cache_system=False):
+    """Run one completion on whichever backend fits.
+
+    system/user  — prompt strings.
+    schema       — JSON Schema. When given, the result's "data" is the parsed
+                   object; otherwise it is the raw text.
+    images       — [{"media_type", "data"(b64)}]. Forces the vision task kind.
+    task         — "text" | "vision". Inferred from `images` when omitted.
+    backend      — force "local" or "claude", bypassing resolution.
+    cache_system — mark the system prompt cacheable (Claude). Ignored locally,
+                   where llama-server already reuses a common prompt prefix
+                   from its own KV cache without being asked.
+
+    Returns {"data": ..., "engine": "<label>"} or None on any failure. Never
+    raises. A local attempt that fails falls through to Claude when Claude is
+    configured, so a crashed server degrades instead of going dark.
+    """
+    task = task or ("vision" if images else "text")
+    tmo = timeout or REQUEST_TIMEOUT_S
+    chosen = backend or resolve_backend(task)
+    if chosen is None:
+        return None
+
+    order = [chosen]
+    # Fallback only makes sense in auto mode: an explicit backend choice is an
+    # instruction, not a preference.
+    if not backend and (os.environ.get("FROSTBYTE_AI_BACKEND") or "auto"
+                        ).strip().lower() == "auto":
+        if chosen == "local" and have_claude() and not images:
+            order.append("claude")
+
+    for be in order:
+        if be == "local":
+            if images:                     # text-only model; never attempt it
+                continue
+            data = _local_complete(system, user, schema, max_tokens, tmo)
+            if data is not None:
+                p = model_path()
+                name = os.path.basename(p).replace(".gguf", "") if p else "local"
+                return {"data": data, "engine": "Local ({})".format(name)}
+            log.info("local backend failed; trying next")
+        elif be == "claude":
+            data = _claude_complete(system, user, schema, max_tokens, effort,
+                                    images, model_id, tmo,
+                                    cache_system=cache_system)
+            if data is not None:
+                return {"data": data,
+                        "engine": "Claude ({})".format(model_id or claude_model())}
+    return None
+
+
+# ===========================================================================
+# Install — fetching the local engine
+# ===========================================================================
+# Default weights. Q4_K_M is the quality/size knee for an 8 GB card: ~4.9 GB
+# leaves room for the KV cache, where Q5+ does not.
+DEFAULT_MODEL_URL = ("https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/"
+                     "Qwen3-8B-Q4_K_M.gguf")
+
+
+def fetch_model(url=None, progress=None):
+    """Download the local model. Returns the path, or None.
+
+    Downloads to `<name>.part` and renames only on success, so an interrupted
+    fetch can never look like an installed model. Resumes with a Range request
+    when a partial file is already there.
+    """
+    url = url or os.environ.get("FROSTBYTE_LLM_MODEL_URL") or DEFAULT_MODEL_URL
+    name = url.split("/")[-1].split("?")[0]
+    if not name.endswith(".gguf"):
+        name += ".gguf"
+    try:
+        os.makedirs(MODEL_DIR, exist_ok=True)
+    except OSError as e:
+        log.warning("cannot create %s (%s)", MODEL_DIR, e)
+        return None
+    final = os.path.join(MODEL_DIR, name)
+    part = final + ".part"
+    if os.path.isfile(final):
+        return final
+
+    have = os.path.getsize(part) if os.path.isfile(part) else 0
+    req = urllib.request.Request(url)
+    if have:
+        req.add_header("Range", "bytes={}-".format(have))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            # A server that ignores Range answers 200 and restarts the body, so
+            # appending would corrupt the file. Trust the status, not the ask.
+            if have and r.status != 206:
+                have = 0
+            total = int(r.headers.get("Content-Length") or 0) + have
+            mode = "ab" if have else "wb"
+            done = have
+            with open(part, mode) as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress and total:
+                        progress(done, total)
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("model download failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    # A truncated GGUF loads as far as the header and then dies inside the
+    # server, minutes later and with a useless error. Check the magic here.
+    try:
+        with open(part, "rb") as f:
+            if f.read(4) != b"GGUF":
+                log.warning("downloaded file is not a GGUF model")
+                return None
+    except OSError:
+        return None
+    try:
+        os.replace(part, final)
+    except OSError as e:
+        log.warning("could not finalize download (%s)", e)
+        return None
+    return final
+
+
+# ===========================================================================
+# CLI — status and a smoke test, so this is debuggable without the GUI
+# ===========================================================================
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="FrostByte LLM backend status/test")
+    p.add_argument("--status", action="store_true", help="what is installed")
+    p.add_argument("--ask", metavar="TEXT", help="one-shot prompt (smoke test)")
+    p.add_argument("--backend", choices=("local", "claude"), help="force one")
+    p.add_argument("--json", action="store_true", help="ask for JSON output")
+    p.add_argument("--stop", action="store_true", help="stop the local server")
+    p.add_argument("--fetch", action="store_true",
+                   help="download the local model (~4.9 GB)")
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    if a.fetch:
+        def _bar(done, total):
+            pct = 100.0 * done / total
+            print("\r  {:5.1f}%  {:.2f} / {:.2f} GB".format(
+                pct, done / 1e9, total / 1e9), end="", flush=True)
+        print("Downloading local model...")
+        got = fetch_model(progress=_bar)
+        print()
+        if not got:
+            print("FAILED")
+            return 1
+        print("Installed: {}".format(got))
+        return 0
+
+    if a.stop:
+        if server_healthy():
+            stop_server(force=True)
+            print("stopped" if not server_healthy() else
+                  "still running (started outside FrostByte?)")
+        else:
+            print("not running")
+        return 0
+
+    if a.status or not a.ask:
+        b = backends()
+        print("local backend : {}".format("yes" if b["local"] else "no"))
+        print("  server bin  : {}".format(server_bin() or "-- not found --"))
+        print("  model       : {}".format(model_path() or "-- not found --"))
+        print("  running     : {}".format("yes" if server_healthy() else "no"))
+        print("claude backend: {}".format("yes" if b["claude"] else "no"))
+        print("  model       : {}".format(claude_model()))
+        print("resolved text : {}".format(resolve_backend("text") or "none"))
+        print("resolved vision: {}".format(resolve_backend("vision") or "none"))
+        if not a.ask:
+            return 0
+
+    schema = ({"type": "object",
+               "properties": {"answer": {"type": "string"}},
+               "required": ["answer"], "additionalProperties": False}
+              if a.json else None)
+    t0 = time.time()
+    out = complete(
+        system="You are a concise, accurate operational meteorologist.",
+        user=a.ask, schema=schema, max_tokens=2048, backend=a.backend)
+    if out is None:
+        print("FAILED — no backend produced a response")
+        return 1
+    print("\n--- {} ({:.1f}s) ---".format(out["engine"], time.time() - t0))
+    print(json.dumps(out["data"], indent=2) if schema else out["data"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,6 +15,10 @@ Policy per file:
   * modified within the last hour                 -> kept (in-flight writes)
   * sector_maps/ basemaps older than 30 days      -> deleted (long leash:
     tiny on disk but slow to rebuild)
+  * bathy/ DEM responses older than 30 days       -> deleted (same leash, for a
+    different reason: the seabed does not change, so a 7-day TTL would refetch
+    identical bytes forever. Not KEEP_NAMES, because the box a user asked for
+    once is not necessarily worth keeping on disk indefinitely.)
   * anything else older than 7 days               -> deleted
 
 Call sites: frostbyte_gui.py startup (daemon thread) and watch_wpac.sh.
@@ -43,12 +47,21 @@ KEEP_NAMES = {
 
 
 def _boot_id():
-    """Kernel boot UUID; changes only on reboot. None on non-Linux -> no-op."""
+    """A marker that changes on reboot and not otherwise, on any OS.
+
+    Read /proc directly, which meant this returned None on Windows and the
+    once-per-boot prune silently never ran there. fb_platform derives it from
+    psutil.boot_time() (already a dependency), which satisfies the same
+    requirement everywhere and replaces the /proc read on Linux too."""
     try:
-        with open('/proc/sys/kernel/random/boot_id') as f:
-            return f.read().strip()
-    except OSError:
-        return None
+        import fb_platform
+        return fb_platform.boot_id()
+    except Exception:                                # noqa: BLE001
+        try:
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                return f.read().strip()
+        except OSError:
+            return None
 
 
 def prune_cache_once_per_boot(dry_run=False, log=print):
@@ -67,7 +80,8 @@ def prune_cache_once_per_boot(dry_run=False, log=print):
     now = time.time()
     for root, _dirs, files in os.walk(CACHE_DIR):
         rel_parts = os.path.relpath(root, CACHE_DIR).split(os.sep)
-        ttl_secs = (SECTOR_MAX_AGE_DAYS if 'sector_maps' in rel_parts
+        ttl_secs = (SECTOR_MAX_AGE_DAYS
+                    if ('sector_maps' in rel_parts or 'bathy' in rel_parts)
                     else MAX_AGE_DAYS) * 86400.0
         for fn in files:
             if fn.startswith('.') or fn in KEEP_NAMES:

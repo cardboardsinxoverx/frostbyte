@@ -18,6 +18,14 @@ import fb_paths
 # --- end FrostByte paths ---
 import sys
 import logging
+import socket
+# tropycal calls urllib.request.urlopen() with no timeout, so a stalled mirror
+# blocks forever and the jtwc -> ucar fallback below never gets its turn (seen
+# 2026-07-29: yankton.rap.ucar.edu accepted the connection and sent nothing, an
+# 8-minute hang on 3s of CPU). This is a per-read deadline, not a whole-transfer
+# one — frame downloads are unaffected, since any healthy transfer sends data far
+# more often than this.
+socket.setdefaulttimeout(45)
 from datetime import datetime as dt, timedelta, timezone
 import shutil
 import subprocess
@@ -76,8 +84,8 @@ try:
     S3FS_AVAILABLE = True
 except ImportError:
     S3FS_AVAILABLE = False
-    logging.warning("s3fs library not found. Himawari S3 data will be unavailable.")
-    logging.warning("Install it with: pip install s3fs")
+    logging.warning("The s3fs package is missing from this install, so "
+                    "Himawari imagery is unavailable (pip install s3fs).")
 
 # --- APPLYING FROSTBYTE THEME GLOBALS ---
 plt.rcParams['font.family'] = 'DejaVu Sans'
@@ -346,13 +354,88 @@ def _dedupe_gridliner_labels(gl):
     return gl
 
 
-def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE"):
+import fb_banner                       # broadcast banner (shared with the maps)
+from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
+
+# Margins, in inches, between the map axes and the edges of the SAVED image.
+# The banner and every save site read the same numbers, so the banner always
+# lands flush with the finished product's top and side edges instead of
+# floating inside them.
+FROST_PAD_L_IN = 0.6
+FROST_PAD_R_IN = 0.3
+FROST_BANNER_GAP_IN = 0.14      # clear air between the banner and the map
+
+
+def frost_header_top_in(fig):
+    """Height (inches) of the band above the map that the header occupies. The
+    save sites crop here, so this is what makes the banner flush with the top of
+    the image. Scales with the figure like every other banner."""
+    if not fb_banner.banner_enabled():
+        return 1.15                 # the legacy glass header's hand-tuned band
+    return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
+
+
+def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
+    """Broadcast banner for the sat/radar family — same header the map family
+    carries, framed to THIS product's image box.
+
+    `box` is (left, right) in figure fractions for products whose save crops to
+    a custom bbox (sat.py's engines); the radar/microwave products save the whole
+    figure, so they leave it None and the banner bleeds 0..1. Either way the
+    banner hangs from the top of the image and keeps FROST_BANNER_GAP_IN of clear
+    air above the map — growing the FIGURE when the top margin is too thin,
+    because these layouts place their colorbars off the map's box and can't have
+    it shrink underneath them."""
+    fig = ax.figure
+    fw, fh = fig.get_size_inches()
+    h_in = fb_banner.default_h_in(fig)
+    top_in = h_in + FROST_BANNER_GAP_IN
+
+    pos = ax.get_position()
+    room_in = (1.0 - pos.y1) * fh
+    if room_in < top_in:
+        try:
+            fb_banner.make_room_on_top(fig, top_in - room_in)
+            fw, fh = fig.get_size_inches()
+            pos = ax.get_position()
+        except Exception as e:
+            logging.warning(f"Banner clearance grow failed: {e}")
+            h_in = max((1.0 - pos.y1) * fh - FROST_BANNER_GAP_IN, 0.55)
+            top_in = h_in + FROST_BANNER_GAP_IN
+
+    if box is None:
+        left, right = 0.0, 1.0
+    else:
+        left, right = box
+    top = min(1.0, (pos.y1 * fh + top_in) / fh)
+    fb_banner.draw_banner(fig, title_top, title_bottom or '', left, right,
+                          top=top, stamp=stamp, icon=load_badge_icon(),
+                          h_in=h_in, min_in=min(0.55, h_in))
+
+
+def frost_image_box(ax):
+    """(left, right) figure fractions of a sat.py engine's saved image — the map
+    plus FROST_PAD_L_IN / FROST_PAD_R_IN. Passed to the header so the banner
+    spans exactly the image the custom save bbox will crop."""
+    fig = ax.figure
+    fw, _ = fig.get_size_inches()
+    pos = ax.get_position()
+    return ((pos.x0 * fw - FROST_PAD_L_IN) / fw,
+            (pos.x1 * fw + FROST_PAD_R_IN) / fw)
+
+
+def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
+                        stamp=None, box=None, attribution=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
     top is aligned to the emblem's top. Everything is placed in figure
     coordinates derived from the settled map position, so it lines up regardless
-    of cartopy's aspect adjustment."""
+    of cartopy's aspect adjustment.
+
+    `attribution`: provider credit required by licence (see fb_attribution) --
+    drawn in the map's bottom-left corner. Pass it ONLY when that provider's
+    pixels are actually in the frame; it rides both header styles."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
@@ -369,6 +452,22 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE"):
         draw_map_watermark(ax)
     except Exception:
         pass
+
+    # Provider attribution (EUMETSAT licence para. 6 and friends): in-map corner,
+    # ahead of the banner branch so it survives either header style.
+    if attribution:
+        try:
+            ax.text(0.005, 0.006, attribution, transform=ax.transAxes, fontsize=6.5,
+                    color='#D8DCE0', ha='left', va='bottom', zorder=26,
+                    path_effects=TEXT_OUTLINE)
+        except Exception:
+            pass
+
+    if fb_banner.banner_enabled():
+        # House header for the whole family (FB_BANNER_THEME=0 opts back out).
+        _frost_banner_header(ax, title_top, title_bottom, stamp=stamp, box=box)
+        return
+
     fw, fh = fig.get_size_inches()
     map_left, map_right, map_top = pos.x0, pos.x1, pos.y1
 
@@ -1307,13 +1406,16 @@ def draw_interstate_shields(ax, extent, avoid_boxes=None, z_lift=0.0):
                                             foreground=meta['num_outline'])])
 
 
-def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0):
+def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0,
+                     shields=True):
     """Draw the shared US reference layer -- primary roads, population-decluttered
     city dots+labels, and Interstate shields -- onto `ax`, all self-filtered to
     `bounds` (lon_min, lon_max, lat_min, lat_max). This is the one place the
     satellite maps and radar_mrms both call so the two carry an IDENTICAL overlay.
-    `roads` gates the (heavy) TIGER primary-roads lines; cities and shields already
-    thin themselves by zoom. No-ops cleanly wherever the geometries are missing.
+    `roads` gates the (heavy) TIGER primary-roads lines and `shields` the
+    Interstate markers; cities always draw, and both already thin themselves by
+    zoom. Callers turning the road overlay off want BOTH cleared -- a shield
+    floating with no road under it reads as a bug. No-ops cleanly wherever the geometries are missing.
 
     `z_lift` raises the POINT reference (city dots -> shields -> names, normally
     the 11.2/11.5/12 band) by a constant, for callers that paint hazard polygons
@@ -1366,7 +1468,7 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0):
         for c in vis:
             w = _city_label_width(c['name'], span_x)
             avoid_boxes.append((c['lon'] + 0.45 * w, c['lat'], 0.65 * w + m_x, half_h))
-    if GLOBAL_ROAD_GEOMS:
+    if shields and GLOBAL_ROAD_GEOMS:
         try:
             draw_interstate_shields(ax, bounds, avoid_boxes=avoid_boxes, z_lift=z_lift)
         except Exception as _se:
@@ -2440,8 +2542,10 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                                  dtend=aged_end).first()
         if aged is None or str(aged) == str(product):
             raise RuntimeError(_NRT_403_MSG) from None
-        logging.warning(f"EUMETSAT refused the {date:%H:%M} slot (HTTP 403, NRT licence "
-                        f"gate); falling back to the newest unrestricted slot: {aged}")
+        logging.warning(f"EUMETSAT won't serve the {date:%H:%M} image to this "
+                        f"account (the newest images need a paid near-real-"
+                        f"time licence); using the newest one it will "
+                        f"serve instead: {aged}")
         _ledger_append("nrt_fallback", channel=channel, product=str(aged)[-44:])
         try:
             local_filename = _tailor_to_disk(aged)
@@ -2872,9 +2976,11 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
 
     title_top = f"{sat_name} {region_display} | {nice_channel}"
     title_bottom = timestamp_str if timestamp_str else ""
-    
+
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    # Every plot_seviri frame IS EUMETSAT imagery -> licence para. 6 attribution.
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
+                        attribution=eumetsat_credit())
     
     fig.canvas.draw()
     pos = ax.get_position()
@@ -2905,10 +3011,10 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     from matplotlib.transforms import Bbox
     fw, fh = fig.get_size_inches()
     custom_bbox = Bbox.from_extents(
-        (pos.x0 * fw) - 0.6,
+        (pos.x0 * fw) - FROST_PAD_L_IN,
         ((pos.y0 - 0.06 - _rgb_extra * 0.025) * fh) - 0.5,
-        (pos.x1 * fw) + 0.3,
-        (pos.y1 * fh) + 1.15
+        (pos.x1 * fw) + FROST_PAD_R_IN,
+        (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
     logging.info(f"Saving preview image to: {output_path_preview}")
@@ -3090,11 +3196,13 @@ def get_latest_goes_file(satellite_name, scan_area, product_name, channel, offse
             latest_file_ds = datasets[-1 - offset]
             return latest_file_ds.access_urls['OPeNDAP']
         except Exception as e:
-            logging.warning(f"Failed to access catalog (Attempt {attempt + 1}/{max_attempts}): {e}")
+            logging.warning(f"Couldn't reach the image server "
+                            f"(try {attempt + 1} of {max_attempts}): {e}")
             if attempt < max_attempts - 1:
                 time.sleep(5) 
             else:
-                logging.error(f"Failed to access current catalog or find file: {e}")
+                logging.error(f"Couldn't reach the image server or find "
+                              f"the latest image: {e}")
                 raise RuntimeError(f"Failed to find latest file in current catalog at {current_catalog_url}: {e}")
 
 def get_latest_goes_fd_file(satellite_name, channel_str, max_attempts=18, offset=0):
@@ -3114,7 +3222,8 @@ def get_latest_glm_file(satellite_name, region_type, max_attempts=18):
         logging.warning(f"GLM is only available for GOES satellites, not {satellite_name}")
         return None
     if not S3FS_AVAILABLE:
-        logging.warning("s3fs library not found. GLM S3 data unavailable.")
+        logging.warning("The s3fs package is missing from this install, so "
+                        "lightning data is unavailable (pip install s3fs).")
         return None
     if 'east' in satellite_name.lower():
         bucket = 'noaa-goes19'
@@ -3175,7 +3284,8 @@ def get_glm_files_window(satellite_name, end_dt, window_seconds=GLM_WINDOW_SEC):
         logging.warning(f"GLM is only available for GOES satellites, not {satellite_name}")
         return []
     if not S3FS_AVAILABLE:
-        logging.warning("s3fs library not found. GLM S3 data unavailable.")
+        logging.warning("The s3fs package is missing from this install, so "
+                        "lightning data is unavailable (pip install s3fs).")
         return []
 
     fs = s3fs.S3FileSystem(anon=True)
@@ -3342,7 +3452,145 @@ def get_latest_himawari_isatss_tiles(product_code, max_retries=18, offset=0):
     return urls, t
 
 
-def _isatss_mosaic_from_urls(urls, tile_stride=1):
+# --- ISatSS tile geometry ------------------------------------------------------
+# The full-disk tile grid is fixed: 1100 km tiles on a 10x10 layout with the 12
+# off-disk corners never published -> 88 tiles, spanning the whole disk limb to
+# limb (~11,000 km, +/-8.8 deg sweep). It is identical GEOGRAPHICALLY for every
+# band; only pixel density differs, so a 0.5 km B03 tile carries 16x the pixels of
+# the 2 km tile covering the same ground. That means a floater spanning a handful
+# of tiles never needs the other ~80: for 48 frames of a 2-channel RGB it is the
+# difference between ~15.5 GB and ~1.6 GB, and the output is pixel-identical
+# because these are the same tiles that used to be mosaicked then cropped away.
+#
+# Extents are LEARNED from tiles as the mosaic opens them (free -- it opens them
+# anyway) and persisted. A tile whose extent isn't known yet is always kept, so an
+# empty or partial map degrades to the old fetch-everything behaviour instead of
+# silently dropping data.
+_ISATSS_PPH = 35785831.0          # perspective_point_height (m); rad*PPH -> metres
+_ISATSS_TILE_MAP_PATH = _os.path.join(fb_paths.CACHE_DIR, "isatss_tile_extents.json")
+_ISATSS_TILE_MAP = None           # {"HFD-020/T001": [xmin, xmax, ymin, ymax], ...}
+_ISATSS_TILE_MAP_DIRTY = False
+
+
+def _isatss_tile_key(url):
+    """'..._HFD-020-B12-M1C13-T001_GH9_s...nc' -> 'HFD-020/T001', else None."""
+    import re as _re
+    m = _re.search(r'(HFD-\d+)-\w+-M1C\d+-T(\d+)_', url)
+    return f"{m.group(1)}/T{m.group(2)}" if m else None
+
+
+def _isatss_tile_map():
+    global _ISATSS_TILE_MAP
+    if _ISATSS_TILE_MAP is None:
+        import json as _json
+        try:
+            with open(_ISATSS_TILE_MAP_PATH) as f:
+                _ISATSS_TILE_MAP = _json.load(f)
+        except Exception:
+            _ISATSS_TILE_MAP = {}
+    return _ISATSS_TILE_MAP
+
+
+def _isatss_tile_map_note(url, xmin, xmax, ymin, ymax):
+    """Record one tile's projection-metre extent (in memory; _flush persists)."""
+    global _ISATSS_TILE_MAP_DIRTY
+    k = _isatss_tile_key(url)
+    if not k:
+        return
+    m = _isatss_tile_map()
+    if k not in m:
+        m[k] = [float(xmin), float(xmax), float(ymin), float(ymax)]
+        _ISATSS_TILE_MAP_DIRTY = True
+
+
+def _isatss_tile_map_flush():
+    """Persist newly learned extents. Best-effort: a failure just means the map is
+    relearned next run. Atomic publish so concurrent workers can't read a partial."""
+    global _ISATSS_TILE_MAP_DIRTY
+    if not _ISATSS_TILE_MAP_DIRTY:
+        return
+    import json as _json
+    tmp = f"{_ISATSS_TILE_MAP_PATH}.part-{os.getpid()}"
+    try:
+        os.makedirs(os.path.dirname(_ISATSS_TILE_MAP_PATH), exist_ok=True)
+        with open(tmp, 'w') as f:
+            _json.dump(_isatss_tile_map(), f)
+        os.replace(tmp, _ISATSS_TILE_MAP_PATH)
+        _ISATSS_TILE_MAP_DIRTY = False
+    except Exception as e:
+        logging.debug(f"ISatSS tile map not persisted: {e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _lonlat_box_to_geos_xy(extent_deg, samples=41):
+    """[lon_min, lon_max, lat_min, lat_max] deg -> (xmin, xmax, ymin, ymax) in AHI
+    geostationary projection metres, or None if the box misses the disk entirely.
+    A lat/lon box maps to a CURVED region in this projection, so sample the whole
+    perimeter instead of transforming four corners (corners alone under-cover)."""
+    try:
+        import pyproj
+    except ImportError:
+        return None
+    lo0, lo1, la0, la1 = [float(v) for v in extent_deg]
+    try:
+        tr = pyproj.Transformer.from_crs(
+            "EPSG:4326",
+            f"+proj=geos +lon_0={HIMAWARI_LON} +h={_ISATSS_PPH} +sweep=y "
+            f"+ellps=GRS80 +units=m +no_defs", always_xy=True)
+        lons = np.linspace(lo0, lo1, samples)
+        lats = np.linspace(la0, la1, samples)
+        px = np.concatenate([lons, lons, np.full(samples, lo0), np.full(samples, lo1)])
+        py = np.concatenate([np.full(samples, la0), np.full(samples, la1), lats, lats])
+        xs, ys = tr.transform(px, py)
+        xs = np.asarray(xs, dtype='float64')
+        ys = np.asarray(ys, dtype='float64')
+        ok = np.isfinite(xs) & np.isfinite(ys)
+        if not ok.any():
+            return None
+        return (float(xs[ok].min()), float(xs[ok].max()),
+                float(ys[ok].min()), float(ys[ok].max()))
+    except Exception as e:
+        logging.debug(f"ISatSS extent transform failed: {e}")
+        return None
+
+
+def _isatss_select_tiles(urls, extent_deg, margin_km=300.0):
+    """Keep only the tiles overlapping `extent_deg`, plus a margin. The perimeter
+    sampling in _lonlat_box_to_geos_xy makes the projected bbox accurate even where
+    a lat/lon box bows toward the limb, so margin 0 already covers the crop; 300 km
+    (150 px at 2 km) is slack for regrid/interpolation at the mosaic edge. Verified
+    against every margin from 0 to 1200 km: the tile union always contains the box.
+    Returns (urls, note). Falls back to ALL urls whenever anything is uncertain, so
+    this can only ever fetch a superset of what the render needs."""
+    if not urls or not extent_deg:
+        return urls, None
+    box = _lonlat_box_to_geos_xy(extent_deg)
+    if box is None:
+        return urls, "extent off disk -- keeping all tiles"
+    pad = float(margin_km) * 1000.0
+    bx0, bx1, by0, by1 = box[0] - pad, box[1] + pad, box[2] - pad, box[3] + pad
+    m = _isatss_tile_map()
+    keep, unknown = [], 0
+    for u in urls:
+        k = _isatss_tile_key(u)
+        e = m.get(k) if k else None
+        if e is None:                      # never seen -> keep (learn it this run)
+            keep.append(u)
+            unknown += 1
+        elif e[0] <= bx1 and e[1] >= bx0 and e[2] <= by1 and e[3] >= by0:
+            keep.append(u)
+    if not keep:                           # nothing matched: trust the old path
+        return urls, "no tile overlap -- keeping all tiles"
+    note = f"{len(keep)}/{len(urls)} tiles overlap the crop"
+    if unknown:
+        note += f" ({unknown} extent unknown, kept)"
+    return keep, note
+
+
+def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
     """Download + mosaic ONE ISatSS channel's tiles -> (raw_mosaic, x_m, y_m).
     Values keep the file's native units (TOA reflectance 0-1 for B01-B06, BT
     Kelvin otherwise); fill/space is left untouched -- callers mask. x_m/y_m are
@@ -3352,28 +3600,100 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
 
     Tiles download CONCURRENTLY (S3 GETs are I/O-bound) but parse on the main
     thread as they arrive -- h5netcdf isn't reliably thread-safe for concurrent
-    opens, and freeing each tile's bytes right away keeps peak RAM low."""
+    opens, and freeing each tile's bytes right away keeps peak RAM low. Tiles also
+    go through fb_goes_cache, so a slot fetched once is read off disk thereafter.
+
+    `crop_extent` [lon_min, lon_max, lat_min, lat_max] restricts the fetch to the
+    tiles that actually overlap it (see _isatss_select_tiles) -- the returned mosaic
+    then covers only those tiles, which is all a cropped render ever reads."""
     fs = s3fs.S3FileSystem(anon=True)
     H = 35785831.0                       # perspective_point_height (m); rad*H -> metres
 
+    # Fetch only the tiles the crop needs. Conservative by construction: anything
+    # uncertain (no extent given, box off-disk, unlearned tile) keeps the tile.
+    urls, _sel_note = _isatss_select_tiles(urls, crop_extent)
+    if _sel_note:
+        logging.info(f"ISatSS tile select: {_sel_note}")
+
+    # Tile-level progress. 88 tiles x 2 channels per frame used to run silent for
+    # minutes, which on a slow link is indistinguishable from a hang. Throttled to
+    # roughly one line per 15s per channel so 12 workers don't flood the terminal,
+    # and cache hits are counted separately -- a warm re-run should look obviously
+    # different from a cold one. Never allowed to raise: progress must not be able
+    # to break a render.
+    import re as _re
+    import threading as _threading
+    _m = _re.search(r'(M1C\d+)', urls[0]) if urls else None
+    _lbl = _m.group(1) if _m else 'ISatSS'
+    _tot = len(urls)
+    _prog = {'hit': 0, 'net': 0, 'mb': 0.0, 't0': time.monotonic(), 'last': 0.0}
+    _plock = _threading.Lock()
+
+    def _note(payload, was_cached):
+        try:
+            with _plock:
+                _prog['hit' if was_cached else 'net'] += 1
+                try:
+                    _prog['mb'] += (os.path.getsize(payload) if isinstance(payload, str)
+                                    else len(payload)) / 1048576.0
+                except OSError:
+                    pass
+                n = _prog['hit'] + _prog['net']
+                now = time.monotonic()
+                if n >= _tot or now - _prog['last'] >= 15.0:
+                    _prog['last'] = now
+                    logging.info(
+                        f"ISatSS {_lbl}: {n}/{_tot} tiles ({_prog['hit']} cached, "
+                        f"{_prog['net']} fetched, {_prog['mb']:.0f} MB, "
+                        f"{now - _prog['t0']:.0f}s)")
+        except Exception:
+            pass
+
     def _fetch(u):
-        return fs.cat_file(u)
+        """Cached local path when fb_goes_cache can supply one, else raw bytes off
+        S3. That module keys on the S3 object path and is satellite-agnostic, so
+        ISatSS tiles ride the same on-disk mirror GOES frames use -- and an N-frame
+        animation walking back through the same 10-min slots stops re-downloading
+        the same ~88 tiles per channel every run. Degrades to the live read on any
+        miss or failure, so a broken cache costs speed and never a render."""
+        if _goes_cache is not None:
+            try:
+                was_cached = _goes_cache.lookup(u) is not None
+                p = _goes_cache.store(u, fs=fs, min_bytes=1024)
+                if p:
+                    _note(p, was_cached)
+                    return p
+            except Exception:
+                pass
+        b = fs.cat_file(u)
+        _note(b, False)
+        return b
 
     s = max(1, int(tile_stride))
     tiles = []
     xs_all, ys_all = [], []              # collect coord vectors per tile
     with ThreadPoolExecutor(max_workers=min(12, len(urls) or 1)) as _ex:
-        for b in _ex.map(_fetch, urls):  # yields in URL order; downloads run ahead
-            ds = xr.open_dataset(io.BytesIO(b), engine='h5netcdf')
+        # zip against urls so each tile's own extent can be learned for the tile map
+        # (_ex.map yields in URL order, so the pairing holds).
+        for u, b in zip(urls, _ex.map(_fetch, urls)):
+            # str -> cached file (h5netcdf reads it in place, no RAM copy of the
+            # whole tile); bytes -> live S3 read, exactly as before.
+            ds = xr.open_dataset(b if isinstance(b, str) else io.BytesIO(b),
+                                 engine='h5netcdf')
             cmi = ds['Sectorized_CMI']
             # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
-            xr_ = ds['x'].values[::s].astype('float64') * 1e-6 * H
-            yr_ = ds['y'].values[::s].astype('float64') * 1e-6 * H
+            _xf = ds['x'].values.astype('float64') * 1e-6 * H
+            _yf = ds['y'].values.astype('float64') * 1e-6 * H
+            # Learn the FULL (unstrided) extent so the map is stride-independent.
+            _isatss_tile_map_note(u, _xf.min(), _xf.max(), _yf.min(), _yf.max())
+            xr_ = _xf[::s]
+            yr_ = _yf[::s]
             data = cmi.values[::s, ::s].astype('float32')
             tiles.append((xr_, yr_, data))
             xs_all.append(xr_); ys_all.append(yr_)
             ds.close()
             del b
+    _isatss_tile_map_flush()
 
     # Build the union grid from the tiles' own coordinate vectors (they're on a common
     # fixed grid, so unique-sorting the coords reconstructs the full mosaic axes).
@@ -3404,13 +3724,15 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1):
     return mosaic, x_full, y_full
 
 
-def load_himawari_isatss(product_code, offset=0):
+def load_himawari_isatss(product_code, offset=0, crop_extent=None):
     """Mosaic the tiled ISatSS channel into (arr_degC[y,x], extent_xy_m, timeslot_dt).
     extent_xy_m is the geostationary [xmin,xmax,ymin,ymax] in PROJECTION METRES for a
     ccrs.Geostationary(central_longitude=140.7, sweep_axis='y'). arr is deg C (NaN space)
-    for emissive bands, TOA reflectance for the reflective ones (2/5/6)."""
+    for emissive bands, TOA reflectance for the reflective ones (2/5/6).
+    crop_extent [lon_min, lon_max, lat_min, lat_max] limits the fetch to the tiles
+    overlapping that box; the returned mosaic then spans only those tiles."""
     urls, tslot = get_latest_himawari_isatss_tiles(product_code, offset=offset)
-    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls)
+    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls, crop_extent=crop_extent)
 
     if product_code in HIMAWARI_ISATSS_REFLECTIVE:
         # Reflective band: TOA reflectance (0-1), not brightness temp: mask fill, keep as-is.
@@ -3489,7 +3811,8 @@ def _isatss_rgb_slot_tiles(chan_tokens, max_retries=18, offset=0):
     return per, t
 
 
-def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None):
+def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
+                             crop_extent=None):
     """Build a multi-band RGB composite from ISatSS tiles: mosaic each recipe
     channel (fine channels tile-strided toward 2 km), nearest-regrid everything
     onto the coarsest channel's grid, then apply the AHI recipe. Returns
@@ -3504,7 +3827,8 @@ def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None)
     for k, ch in enumerate(chans):
         progress(0.25 + 0.35 * k / len(chans), f"Mosaicking {ch} ({k + 1}/{len(chans)})...")
         stride = _ISATSS_TILE_STRIDE.get(ch, 1)
-        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride)
+        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride,
+                                                          crop_extent=crop_extent)
         if ch in _ISATSS_REFL_TOKENS:
             mosaic[mosaic < -0.01] = np.nan          # fill -> NaN, keep reflectance 0-1
         else:
@@ -4185,7 +4509,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         title_bottom = f"{title_bottom} | {_rtag}" if title_bottom else _rtag
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -4248,10 +4572,10 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     fw, fh = fig.get_size_inches()
     _cbar_y = pos.y0 - (0.145 if _radar_stacked else 0.06) - _rgb_extra * 0.025
     custom_bbox = Bbox.from_extents(
-        (pos.x0 * fw) - 0.6,
+        (pos.x0 * fw) - FROST_PAD_L_IN,
         (_cbar_y * fh) - 0.5,
-        (pos.x1 * fw) + 0.3,
-        (pos.y1 * fh) + 1.15
+        (pos.x1 * fw) + FROST_PAD_R_IN,
+        (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
     progress(0.90, "Saving image...")
@@ -4912,11 +5236,30 @@ def _resample_geos_to_lonlat(x_m, y_m, values, proj, tgt_lon1d, tgt_lat1d):
                                                         tgt_lon1d, tgt_lat1d))
 
 
+def _goes_scan_start(path):
+    """Scan-start time from an ABI filename's `_sYYYYDDDHHMMSSm` token, as a
+    tz-aware UTC datetime. None if the token is missing/unparseable."""
+    import re
+    m = re.search(r'_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})', os.path.basename(str(path)))
+    if not m:
+        return None
+    y, doy, hh, mm, ss = (int(g) for g in m.groups())
+    try:
+        return (dt(y, 1, 1, tzinfo=timezone.utc)
+                + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss))
+    except ValueError:
+        return None
+
+
 def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
-                          extent=None, offset=0, skip=2):
+                          extent=None, offset=0, skip=2, target_time=None):
     """Newest GOES imagery for one satellite side, decimated by `skip`. scan_area
     is 'CONUS' or 'FullDisk' (full disk index-cropped to `extent` in geostationary
     space before load so only that slice is read).
+
+    `target_time` (tz-aware UTC) selects the scan NEAREST that time instead of the
+    newest one -- used by the cross-agency composites so the GOES pane is aged to
+    match whatever slot the Meteosat pane landed on (see build_composite_grid).
 
     channel_str a STRING ('14') -> single-channel CMIP file; returns
         (x_m, y_m, proj, values2d, timestamp_str, channel_num)
@@ -4938,6 +5281,10 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
     _side = 'east' if any(sat_id == s for _, s in GOES_BUCKET_CHAIN['east']) else 'west'
     _chain = [(bucket, sat_id)] + [p for p in GOES_BUCKET_CHAIN[_side] if p[1] != sat_id]
     now_utc = dt.now(timezone.utc)
+    # Walk hour-directories back from the target slot (+30 min so the nearest scan
+    # AFTER it is in reach) rather than from now, or an hour-old target falls off
+    # the end of the lookback window.
+    anchor = (target_time + timedelta(minutes=30)) if target_time else now_utc
     lookback = max(12, (offset + 2) * 2)
     url = None
     for _k, (_bkt, _sid) in enumerate(_chain):
@@ -4946,7 +5293,7 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
                   else f"OR_{product}-M6C{channel_str}_G{_sid}_")
         seen, files = set(), []
         for attempt in range(lookback):
-            t = now_utc - timedelta(minutes=attempt * 10)
+            t = anchor - timedelta(minutes=attempt * 10)
             d = f"{base}/{t.year}/{t.timetuple().tm_yday:03d}/{t.hour:02d}/"
             if d in seen:
                 continue
@@ -4956,11 +5303,23 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
             except Exception:
                 pass
         files = sorted(set(files), reverse=True)
-        if offset < len(files):
+        sel = None
+        if target_time is not None:
+            dated = [(f, _goes_scan_start(f)) for f in files]
+            dated = [(f, s) for f, s in dated if s is not None]
+            if dated:
+                sel, _sstart = min(dated, key=lambda fs:
+                                   abs((fs[1] - target_time).total_seconds()))
+                logging.info(f"Composite: G{_sid} {scan_area} time-matched to "
+                             f"{target_time:%H:%M}Z -> scan {_sstart:%H:%M}Z "
+                             f"({(_sstart - target_time).total_seconds() / 60:+.0f} min).")
+        if sel is None and offset < len(files):
+            sel = files[offset]
+        if sel is not None:
             if _k > 0:
                 logging.warning(f"Composite fallback: G{sat_id} had no {scan_area} data; "
                                 f"serving side from STANDBY G{_sid} ({_bkt}).")
-            url = f"s3://{files[offset]}"
+            url = f"s3://{sel}"
             bucket, sat_id = _bkt, _sid
             break
     if url is None:
@@ -5130,19 +5489,43 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     # covers the WEST side of the seam, bird 2 the EAST side.
     birds = cfg.get('birds', ('goes_west', 'goes_east'))
 
-    def _fetch_bird(bird_key):
+    def _fetch_bird(bird_key, target_time=None):
         b = COMPOSITE_BIRDS[bird_key]
         if b['kind'] == 'goes':
             return _composite_fetch_side(b['sat_id'], b['bucket'], channel_str,
-                                         scan, ext, offset, skip)
+                                         scan, ext, offset, skip,
+                                         target_time=target_time)
         if b['kind'] == 'seviri':
             return _composite_fetch_seviri(product_code, offset)
         raise ValueError(f"Unknown composite bird kind '{b['kind']}'")
 
-    progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
-    wx, wy, wproj, wval, wts, chn = _fetch_bird(birds[0])
-    progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
-    ex, ey, eproj, eval_, ets, _ = _fetch_bird(birds[1])
+    # Cross-agency pairs: EUMETSAT's NRT licence gate 403s anything under an hour
+    # old, so fetch_seviri's aged-slot fallback routinely hands back a scene ~65 min
+    # in the past. Blending that against a live GOES pane walks convection across
+    # the seam. Fetch the Meteosat side FIRST and age the GOES side to whatever slot
+    # it landed on -- one coherent scene, an hour old, with an honest timestamp.
+    # GOES-GOES sectors are unaffected (both sides stay at `offset`).
+    sev_idx = next((i for i, b in enumerate(birds)
+                    if COMPOSITE_BIRDS[b]['kind'] == 'seviri'), None)
+    sides = [None, None]
+    if sev_idx is None:
+        progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
+        sides[0] = _fetch_bird(birds[0])
+        progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
+        sides[1] = _fetch_bird(birds[1])
+    else:
+        other = 1 - sev_idx
+        progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[sev_idx]]['short']} data...")
+        sides[sev_idx] = _fetch_bird(birds[sev_idx])
+        _sev_t = _parse_ts_dt(sides[sev_idx][4])
+        if _sev_t is None:
+            logging.warning("Composite: Meteosat slot time unparseable; taking the "
+                            "latest GOES scan (panes may be up to an hour apart).")
+        progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[other]]['short']} data...")
+        sides[other] = _fetch_bird(birds[other], target_time=_sev_t)
+
+    wx, wy, wproj, wval, wts, chn = sides[0]
+    ex, ey, eproj, eval_, ets, _ = sides[1]
 
     progress(0.55, "Resampling to common grid...")
     tgt_lon = np.arange(lon0, lon1, res)
@@ -5486,7 +5869,11 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         title_bottom += f"  |  {_gtag}"
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> licence para. 6.
+    # GOES-GOES sectors carry no EUMETSAT pixels and must not claim the credit.
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
+                        attribution=(eumetsat_credit() if any(
+                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -5527,9 +5914,10 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
 
     from matplotlib.transforms import Bbox
     fw, fh = fig.get_size_inches()
-    custom_bbox = Bbox.from_extents((pos.x0 * fw) - 0.6,
+    custom_bbox = Bbox.from_extents((pos.x0 * fw) - FROST_PAD_L_IN,
                                     ((pos.y0 - 0.06 - _rgb_extra * 0.025) * fh) - 0.5,
-                                    (pos.x1 * fw) + 0.3, (pos.y1 * fh) + 1.15)
+                                    (pos.x1 * fw) + FROST_PAD_R_IN,
+                                    (pos.y1 * fh) + frost_header_top_in(fig))
     progress(0.90, "Saving image...")
     logging.info(f"Saving composite preview to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
@@ -5946,7 +6334,7 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         if _gtag:
             title_bottom = f"{title_bottom} | {_gtag}" if title_bottom else _gtag
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     from matplotlib.transforms import Bbox
     fig.canvas.draw()
@@ -5964,8 +6352,9 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
 
     pos = ax.get_position()
     fw, fh = fig.get_size_inches()
-    custom_bbox = Bbox.from_extents((pos.x0 * fw) - 0.5, (pos.y0 * fh) - 0.4,
-                                    (pos.x1 * fw) + 0.3, (pos.y1 * fh) + 1.15)
+    custom_bbox = Bbox.from_extents((pos.x0 * fw) - FROST_PAD_L_IN, (pos.y0 * fh) - 0.4,
+                                    (pos.x1 * fw) + FROST_PAD_R_IN,
+                                    (pos.y1 * fh) + frost_header_top_in(fig))
 
     logging.info(f"Saving preview image to: {output_path_preview}")
     fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
@@ -6493,6 +6882,9 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             # himawari_floater reaches here only for the raw-band products (GeoColor
             # returned above); it shares the raw-floater crop path.
             _raw_floater_storm = None
+            # None for whole-disk/sector regions -> the loaders fetch all 88 tiles as
+            # before. Only a floater box narrows the fetch.
+            _floater_extent = None
             if region in ("himawari_raw_floater", "himawari_floater"):
                 _raw_floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                     storm_id, storm_lat, storm_lon, basin)
@@ -6511,7 +6903,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     _recipe = AHI_RGB_RECIPES[int(product_code)]
                     progress(0.15, f"Locating Himawari multi-band slot ({_recipe['label']})...")
                     _rgb_img, _ext_m, _tslot = load_himawari_isatss_rgb(
-                        product_code, offset=frame_offset, progress=progress)
+                        product_code, offset=frame_offset, progress=progress,
+                        crop_extent=_floater_extent)
                     _rgb_caption = _recipe.get('caption')
                     _rgb_recipe = _recipe
                     import warnings as _warnings
@@ -6524,7 +6917,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     var_name = _recipe['label']
                     units_str = "RGB"
                 else:
-                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset)
+                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset,
+                                                                 crop_extent=_floater_extent)
                     ds, arr = isatss_to_dataarray(_arr_c, _ext_m, tslot=_tslot)
                     timestamp_str = _tslot.strftime("%Y-%m-%d %H:%M:%S UTC")
                     if product_code == 2:
@@ -7002,6 +7396,20 @@ def _anim_pool_init():
     try:
         os.nice(5)
     except (AttributeError, OSError):
+        pass
+    # Die with the driver. A worker blocked in an S3 read never notices the parent
+    # is gone -- it finishes its ~176 tiles, keeps its ~10 sockets, and starves the
+    # NEXT run of bandwidth. Orphans used to pile up for a whole session and only
+    # cleared on reboot. PR_SET_PDEATHSIG (1) is delivered when the thread that
+    # spawned us exits, which for a ProcessPoolExecutor submit is the driver's own
+    # thread -- so it covers SIGKILL too, which no atexit/finally can.
+    try:
+        if os.getppid() == 1:               # parent died before we got here
+            os._exit(0)
+        import ctypes
+        import signal as _signal
+        ctypes.CDLL("libc.so.6").prctl(1, _signal.SIGTERM)
+    except Exception:
         pass
 
 
@@ -7529,6 +7937,9 @@ if __name__ == "__main__":
     # ATMS-only system has no 37 GHz, an ASCAT-less one has no windspeed. The GUI
     # runs this to gray out products it can't render for the selected cyclone.
     # machine-readable: MWPROD <product>|<platform>|<sensor>|<count>|<latest>
+    # plus MWDESC <product>|<label>|<desc> so the GUI can tooltip each product in
+    # plain English without importing sat_tcweb (which forces matplotlib's Agg
+    # backend and would fight the GUI's own Qt canvases).
     if args.mw_availability:
         import sat_tcweb
         if not args.storm:
@@ -7543,6 +7954,9 @@ if __name__ == "__main__":
         for r in rows:
             print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"
                   f"{r.get('count') or 0}|{r.get('latest') or ''}", flush=True)
+        for prod, meta in sat_tcweb.PRODUCT_CATALOG.items():
+            desc = str(meta.get("desc") or "").replace("|", "/").replace("\n", " ")
+            print(f"MWDESC {prod}|{meta.get('label') or prod}|{desc}", flush=True)
         print(f"Found {len(rows)} product record(s) for {st['id']}.")
         sys.exit(0)
 
@@ -7621,8 +8035,9 @@ if __name__ == "__main__":
              print(f"EUMETSAT SERVER FAILURE: {e}")
              sys.exit(1)
         elif "Failed to find latest file" in str(e):
-             logging.critical(f"THREDDS CATALOG FAILURE: {e}")
-             print(f"THREDDS CATALOG FAILURE: {e}")
+             logging.critical(f"Couldn't find the latest image on the data "
+                              f"server: {e}")
+             print(f"Couldn't find the latest image on the data server: {e}")
              sys.exit(1)
         elif "Failed to find any Himawari data" in str(e):
              logging.critical(f"HIMAWARI S3 FAILURE: {e}")

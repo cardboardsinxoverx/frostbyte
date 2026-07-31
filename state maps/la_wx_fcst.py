@@ -138,6 +138,7 @@ from cartopy.mpl.path import shapely_to_path
 import pickle
 import time
 from xarray.backends import NetCDF4DataStore
+from fb_legend import attach_legend   # single-draw legend attach
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -227,14 +228,14 @@ FONT_SIZE_LEGEND = 10
 # Header Colors
 HEADER_MAIN_BG = 'white'
 HEADER_SUB_BG = 'black'
-HEADER_ACCENT = '#00AEEF' # Cyan/Blue
+HEADER_ACCENT = '#00BFFF' # Cyan/Blue (FrostByte GLASS_ACCENT)
 
 # The "City Badge" style (Black box, White text, Square corners)
 CITY_BADGE_STYLE = dict(boxstyle="square,pad=0.3", facecolor='black', 
                         edgecolor='none', alpha=1.0) 
 # The "Data Box" style (White box, Cyan border, Square corners)
 DATA_BOX_STYLE = dict(boxstyle="square,pad=0.4", facecolor='white', 
-                      edgecolor='#00AEEF', linewidth=2, alpha=0.9)
+                      edgecolor='#00BFFF', linewidth=2, alpha=0.9)
 
 # --- AVIATION FLIGHT RULES COLORS ---
 FLIGHT_CATEGORY_COLORS = {
@@ -714,7 +715,8 @@ def fetch_ndfd_data():
     def safe_get(var, target, tol):
         short = var.split("_")[0]
         if var not in datasets:
-            logging.warning(f"[NDFD] {short}: NOT in datasets (download returned nothing)")
+            logging.warning(f"The {short} forecast grid didn't download, so that "
+                                f"field will be blank on the map.")
             return None
         da = datasets[var][var]
         res = get_closest_time(da, target, tol)
@@ -722,14 +724,19 @@ def fetch_ndfd_data():
             try:
                 times = da.metpy.time.values
                 diffs = np.abs((times - np.datetime64(target)).astype("timedelta64[h]")).astype(float)
-                logging.warning(f"[NDFD] {short}: TIME MISS -> closest {diffs.min():.1f}h away, "
-                                f"tol={tol}h, n_times={len(times)}")
+                logging.warning(f"No {short} forecast is available within {tol} h of "
+                                f"the time being mapped (the closest is "
+                                f"{diffs.min():.1f} h away, out of "
+                                f"{len(times)} times), so that field will "
+                                f"be blank.")
             except Exception as e:
-                logging.warning(f"[NDFD] {short}: returned None ({e})")
+                logging.warning(f"Couldn't match a forecast time for {short} "
+                                f"({e}), so that field will be blank.")
             return None
         try:
             if float(np.isnan(np.asarray(res.values)).mean()) > 0.99:
-                logging.warning(f"[NDFD] {short}: grid is ALL-NaN at this time")
+                logging.warning(f"The {short} forecast grid has no values at this "
+                                f"time, so that field will be blank.")
         except Exception:
             pass
         return res
@@ -799,7 +806,7 @@ def create_aggressive_gloss(base_color, n_points=256):
         c_bot        = (0.85, 0.85, 0.85) # Reflective Grey
 
     # 1b. FrostByte cyan (the DEFAULT title bar) — glossy "icy glass" look.
-    elif base_color == HEADER_ACCENT or base_color == '#00AEEF':
+    elif base_color == '#00AEEF':      # legacy state-maps cyan only
         c_top        = (0.82, 0.97, 1.00)  # icy white-cyan highlight
         c_mid_upper  = (0.00, 0.68, 0.94)  # HEADER_ACCENT cyan
         c_mid_lower  = (0.00, 0.39, 0.62)  # deep cyan (horizon)
@@ -2637,12 +2644,20 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     try: ax.add_feature(USCOUNTIES.with_scale('20m'), edgecolor=COUNTY_BORDER_COLOR, linewidth=0.8, linestyle='-.', zorder=2.5, alpha=0.8).set_clip_path(clip_patch)
     except: pass
     try:
-        roads = shpreader.Reader(shpreader.natural_earth('10m', 'cultural', 'roads'))
-        for r in roads.records():
-            if r.attributes['type'] in ['Major Highway', 'Secondary Highway']:
-                c = MAJOR_ROAD_COLOR if r.attributes['type'] == 'Major Highway' else SECONDARY_ROAD_COLOR
-                ax.add_geometries([r.geometry], ccrs.PlateCarree(), facecolor='none', edgecolor=c, linewidth=0.5, zorder=3).set_clip_path(clip_patch)
-    except: pass
+        # The road net has to be the SAME geometry draw_interstate_shields
+        # marks, or the two disagree. Natural Earth's 10m net is Interstates
+        # plus a scattering of arterials -- it does not carry the US routes,
+        # so every US shield this map placed off the TIGER index was landing
+        # on blank ground. draw_road_net draws the per-state TIGER
+        # primary+secondary tier where that state's file is installed, and
+        # falls back to the same Natural Earth roads where one isn't.
+        import fb_shields as _fb_shields
+        _fb_shields.draw_road_net(ax, MAP_EXTENT, MAJOR_ROAD_COLOR,
+                                  SECONDARY_ROAD_COLOR, zorder=3,
+                                  major_lw=0.5, secondary_lw=0.5,
+                                  clip_patch=clip_patch, casing_extra=0.5)
+    except Exception:
+        pass
     draw_interstate_shields(ax)
     
     wpc_day_offset = determine_wpc_day_offset(target_dt)
@@ -2834,13 +2849,13 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     leg_flight.get_title().set_fontweight('bold')
     leg_flight.get_title().set_path_effects(text_outline)
     for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg_flight)
 
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)])]
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
     leg = ax.legend(handles=legend_handles, loc='upper right', fontsize=10.5, bbox_to_anchor=(0.99, 0.98), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.8, handletextpad=0.4, borderpad=0.4)
     leg.set_zorder(100)
     for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     # FrostByte watermark: bottom-right here -- the Station Flight Rules
     # legend owns this map's bottom-left corner.

@@ -24,6 +24,20 @@ dependencies:
   # the conda env on Windows; matplotlib drives its qtagg backend through pyqt6.)
   - matplotlib-base=3.11.*
   - pyqt6
+  # QWebEngineView: in-app HTML/JS panes (Weather School, interactive
+  # regional/specialty products). conda-forge has NO PyQt6 webengine BINDINGS
+  # (pyqt6-webengine does not exist there; pyqtwebengine is Qt5-only), so the
+  # recipe is: qt6-webengine here (Chromium libs + QtWebEngineProcess +
+  # resources, matches qt6-main), and the tiny pip BINDINGS wheel installed
+  # `--no-deps` by the build scripts (NOT in the pip: list below -- with deps
+  # it would drag in the pip PyQt6-Qt6 stack and recreate the Windows DLL
+  # conflict). frostbyte_gui.py points QTWEBENGINE*_PATH at the conda layout
+  # at startup; without any of this the GUI just falls back to the browser.
+  - qt6-webengine
+  - qt6-positioning       # pip QtWebEngineCore bindings link libQt6Positioning;
+                          # a fresh solve pulls it transitively but an
+                          # incremental env sync does NOT (shipped broken in
+                          # the first 0.2.9 build) -- declare it explicitly.
   - cartopy=0.25.*
   - cmocean
   - pillow
@@ -91,6 +105,11 @@ dependencies:
       - cdsapi==0.7.7
       - airportsdata==20260315
       - unlzw3==0.2.3
+      # auto_briefing.py's LLM path. Optional at runtime -- the import is lazy
+      # inside llm_briefing() and the product falls back to a template briefing
+      # without it (or without ANTHROPIC_API_KEY), but ship it so the packaged
+      # app can do the real thing.
+      - anthropic==0.118.0
       # --- vendored / editable: uncomment for the real build (paths/URLs resolve then) ---
       # - ./SHARPpy
       # - git+https://github.com/Unidata/python-awips.git@25935de9947ce827b19d9dd6e8845eb75454f681

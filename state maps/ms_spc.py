@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Standalone Mississippi SPC Outlook map (Day-1 Convective + Fire Weather).
+"""Standalone Mississippi SPC Outlook map (Day 1/2/3 Convective + Fire Weather).
 
 Split out of ms_wx.py so the main MS surface map isn't overloaded. Reuses
 the exact FrostByte MS base map (terrain, counties, roads, interstate shields,
@@ -23,6 +23,7 @@ from ms_wx import (build_ms_base_map, fetch_and_plot_spc_outlooks,
 import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
 from datetime import datetime
+from fb_legend import attach_legend   # single-draw legend attach
 
 # SPC category -> (legend label, edge color, line width). Mirrors the SPC_COLORS
 # used inside fetch_and_plot_spc_outlooks so the legend swatches match the map.
@@ -41,21 +42,33 @@ _SPC_LEGEND = [
 ]
 
 
-def generate_ms_spc_map():
+def _day_from_argv(argv):
+    """--day N | -d N | a bare trailing 1/2/3; defaults to Day 1."""
+    for i, a in enumerate(argv):
+        if a in ("--day", "-d") and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--day="):
+            return a.split("=", 1)[1]
+    bare = [a for a in argv if not a.startswith("-")]
+    return bare[0] if bare else 1
+
+
+def generate_ms_spc_map(day=1):
+    day = int(day) if str(day) in ('1','2','3') else 1
     print("\n" + "=" * 40)
-    print(" 🌩  MISSISSIPPI SPC OUTLOOK MAP ")
+    print(f" 🌩  MISSISSIPPI SPC OUTLOOK MAP -- DAY {day} ")
     print("=" * 40)
 
     now = datetime.now().strftime('%Y-%m-%d %I:%M %p')
     print("• Building FrostByte MS base map...", flush=True)
     fig, ax, clip_patch = build_ms_base_map(
         "Mississippi · SPC Outlook",
-        f"Day 1 Convective & Fire Weather · Generated: {now}",
+        f"Day {day} Convective & Fire Weather · Generated: {now}",
         right_badge="SPC")
 
     print("• Fetching + plotting SPC outlooks...", flush=True)
     try:
-        active = fetch_and_plot_spc_outlooks(ax, clip_patch)
+        active = fetch_and_plot_spc_outlooks(ax, clip_patch, day=day)
     except Exception as e:
         logging.warning(f"SPC fetch failed: {e}")
         active = set()
@@ -73,7 +86,7 @@ def generate_ms_spc_map():
                                       label='No active SPC outlooks'))
 
     leg = ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(0.02, 0.98),
-                    title="SPC Risk Categories", fontsize=11, facecolor='white',
+                    title=f"SPC Risk Categories · Day {day}", fontsize=11, facecolor='white',
                     framealpha=0.92, edgecolor=HEADER_ACCENT, fancybox=True, ncol=1)
     leg.set_zorder(100)
     leg.get_title().set_fontweight('bold')
@@ -81,16 +94,19 @@ def generate_ms_spc_map():
     for t in leg.get_texts():
         t.set_fontweight('bold')
     outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
+
+    # Base-layer key on its own plate (see add_urban_area_legend).
+    base.add_urban_area_legend(ax)
 
     print("• Saving...", flush=True)
-    save_frostbyte_figure(fig, "ms_spc_outlook")
+    save_frostbyte_figure(fig, f"ms_spc_outlook_day{day}")
     print("✅ SPC map complete.\n")
 
 
 if __name__ == "__main__":
     try:
-        generate_ms_spc_map()
+        generate_ms_spc_map(_day_from_argv(sys.argv[1:]))
     except KeyboardInterrupt:
         logging.info("SPC map cancelled by user.")
     except Exception as e:

@@ -92,6 +92,7 @@ from siphon.catalog import TDSCatalog
 
 # Import your CONUS engine untouched; we only override region + data sources.
 import weather_maps as wm
+from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -356,7 +357,7 @@ def fetch_gfs_upper(level):
     try:
         north, south, west, east = _clamped_box(ANT_EXTENT)
 
-        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        ds = wm.latest_dataset(GFS_CATALOG).subset()
         query = ds.query()
         query.lonlat_box(north=north, south=south, east=east, west=west)
         query.accept('netcdf4')
@@ -425,7 +426,7 @@ def fetch_gfs_surface(extent):
     try:
         north, south, west, east = _clamped_box(extent)
 
-        ds = TDSCatalog(GFS_CATALOG).datasets[0].subset()
+        ds = wm.latest_dataset(GFS_CATALOG).subset()
         avail = set(ds.variables)
 
         t_var = _find_var(avail, ['Temperature_height_above_ground'])
@@ -785,7 +786,7 @@ def draw_shortwave_axes_sh(ax, grid_x, grid_y, u, v, hgt, level, variable,
     leg_waves.get_title().set_color('white')
     leg_waves.get_title().set_fontweight('bold')
     wm.outline_legend(leg_waves)
-    ax.add_artist(leg_waves)
+    attach_legend(ax, leg_waves)
 
     return trough_count, ridge_count
 
@@ -896,7 +897,7 @@ def run_wind300():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 30000, 'wind_speed', 'cool',
         _fx_title(f'GFS Analysis \u2014 {DOMAIN_NAME}: 300-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 201, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 200), temp_500=temp_500)
     if buf:
         fn = f"ant_{DOMAIN_CODE.lower()}_wind_speed{_fhr_tag()}_300mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
         wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))
@@ -915,7 +916,7 @@ def run_wind200():
     buf = wm.generate_upper_air_map(
         gx, gy, hgt, u, v, temp, rh, run_date, 20000, 'wind_speed', 'cool',
         _fx_title(f'GFS Analysis — {DOMAIN_NAME}: 200-hPa Jet Stream, Streaks & Axes'),
-        'Wind Speed (knots)', np.arange(20, 231, 10), temp_500=temp_500)
+        'Wind Speed (knots)', wm.jet_fill_levels(wm.compute_wind_speed(u, v), 230), temp_500=temp_500)
     if buf:
         fn = f"ant_{DOMAIN_CODE.lower()}_wind_speed{_fhr_tag()}_200mb_{run_date.strftime('%Y%m%d_%H%MZ')}.png"
         wm.save_map_buf(buf, os.path.join(wm.OUTPUT_DIR, fn))
@@ -1182,10 +1183,10 @@ def run_mslp():
     if g_u is not None and g_v is not None:
         # ~28 barbs across regardless of domain width (0.1 deg grid cells).
         skip = max(6, int(round(lon_span / 2.8)))
-        ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
-                 g_u[::skip, ::skip], g_v[::skip, ::skip],
-                 transform=ccrs.PlateCarree(), length=5.5, color='black', zorder=2.5,
-                 flip_barb=True)   # SH convention: barbs point to the LOW side
+        wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
+                               g_u[::skip, ::skip], g_v[::skip, ::skip],
+                               transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5,
+                               flip_barb=True), 'black')   # SH convention: barbs point to the LOW side
 
     draw_antarctic_stations(ax)
 
@@ -1254,7 +1255,7 @@ def run_mslp():
     leg.get_title().set_color('white')
     leg.get_title().set_fontweight('bold')
     wm.outline_legend(leg)
-    ax.add_artist(leg)
+    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, (f"{DOMAIN_NAME} Surface Analysis \u2014 MSLP, Temperature & Winds (GFS)"
@@ -1271,7 +1272,7 @@ def run_mslp():
         f"ant_{DOMAIN_CODE.lower()}_mslp_temp{_fhr_tag()}_{run_date.strftime('%Y%m%d_%H%M')}.png")
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
-    plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
+    plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
     # Trim the dark figure-background side-bands the near-square PH/city domains
     # leave when cartopy centres them in the 18x11 figure \u2014 exactly what
@@ -1544,6 +1545,8 @@ def main():
     #   antarctica_weather_maps.py <subcommand> --domain <code>
     # (flag after the subcommand), which a main-parser argument can't see.
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--no-roads', action='store_true',
+                       help='skip the major-highway overlay')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1619,6 +1622,9 @@ def main():
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
 
+    if getattr(args, 'no_roads', False):
+        wm.SHOW_ROADS = False
+
     code = str(getattr(args, "domain", "AP")).upper()
     if code not in DOMAINS:
         logging.warning(f"Unknown domain '{code}'; falling back to AP. "
@@ -1666,6 +1672,14 @@ def main():
             wm.OUTPUT_DIR, f"anim_ant_{code.lower()}_{args.command}_"
             f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
         os.makedirs(frames_dir, exist_ok=True)
+        # Concurrent-loop guard: render every frame into a PRIVATE staging
+        # dir. The old scheme diffed the SHARED output dir by name+mtime, so
+        # two animations running at once stole each other's freshly written
+        # PNGs -- whichever loop collected first swallowed the other's frame.
+        real_out = wm.OUTPUT_DIR
+        stage_dir = os.path.join(frames_dir, ".stage")
+        os.makedirs(stage_dir, exist_ok=True)
+        wm.OUTPUT_DIR = stage_dir
 
     for i, h in enumerate(hours):
         FHR = h
@@ -1678,36 +1692,35 @@ def main():
                   + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
                   + " =====", flush=True)
         os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        # Snapshot NAME + MTIME: product filenames are valid-time stamped and
-        # deterministic per cycle, so re-running the same cycle OVERWRITES
-        # them. A pure name-diff then sees "nothing new" and collects zero
-        # frames; the mtime comparison catches overwrites too.
-        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                   for fn in os.listdir(wm.OUTPUT_DIR)}
-                  if animate else None)
         try:
             _dispatch()
         except Exception as e:
             logging.error(f"F{h:03d} failed: {e}")
             continue
         if animate:
-            # Everything the product wrote this hour becomes the next frame(s):
-            # new names OR refreshed mtimes (overwritten repeats of a cycle).
-            def _is_new(fn):
-                if not fn.lower().endswith('.png'):
-                    return False
-                try:
-                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                except OSError:
-                    return False
-                return fn not in before or m > before[fn] + 0.5
-            new = sorted(fn for fn in os.listdir(wm.OUTPUT_DIR) if _is_new(fn))
-            for fn in new:
+            # Everything in staging is OURS -- no shared-dir diff needed.
+            # Frame it, then park the still in the real output dir (same
+            # keep-the-stills behavior as before the staging guard).
+            for fn in sorted(fn for fn in os.listdir(stage_dir)
+                             if fn.lower().endswith('.png')):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                shutil.copy2(os.path.join(stage_dir, fn), dst)
+                os.replace(os.path.join(stage_dir, fn),
+                           os.path.join(real_out, fn))
                 frames.append(dst)
+            # Sidecars (e.g. .geo.json click-inspect georefs) follow their
+            # parked stills into the real output dir.
+            for fn in os.listdir(stage_dir):
+                src = os.path.join(stage_dir, fn)
+                if os.path.isfile(src):
+                    os.replace(src, os.path.join(real_out, fn))
 
     if animate:
+        wm.OUTPUT_DIR = real_out
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
             _finish_animation(frames_dir, frames, fps)

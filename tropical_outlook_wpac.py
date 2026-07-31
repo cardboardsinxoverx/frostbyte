@@ -41,6 +41,7 @@ import matplotlib.image as mpimg
 import math
 from matplotlib import patheffects
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 from matplotlib.legend_handler import HandlerBase
 import matplotlib.ticker as mticker
 from PIL import Image as PILImage
@@ -467,6 +468,35 @@ def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
 
 
+# --- Storm labelling -------------------------------------------------------------
+# The ATCF id carries the number/basin tag ('WP092026' -> '09W') that JTWC keeps
+# quoting alongside the name for the whole life of the system, so the map label
+# keeps it too instead of dropping it the moment the storm is named.
+_ATCF_BASIN_TAG = {'WP': 'W', 'IO': 'W', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
+
+
+def atcf_tag(atcf_id):
+    """'WP092026' -> '09W'. None when the id isn't a recognizable ATCF id."""
+    m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}$', str(atcf_id or '').strip())
+    if not m:
+        return None
+    tag = _ATCF_BASIN_TAG.get(m.group(1).upper())
+    return f"{m.group(2)}{tag}" if tag else None
+
+
+def storm_map_label(name, atcf_id):
+    """Marker label for a designated TC: 'HALONG (09W)'. A bare TD -- which the
+    realtime feed hands back as INVEST/UNNAMED/a spelled-out number -- falls back to
+    the tag alone, and a name that already IS the tag isn't doubled up."""
+    nm = str(name or '').strip()
+    tag = atcf_tag(atcf_id)
+    if not nm or nm.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        return tag or nm or str(atcf_id or '')
+    if tag and tag.upper() not in nm.upper():
+        return f"{nm} ({tag})"
+    return nm
+
+
 def _last_finite(seq):
     """Return the last finite value in a Tropycal track array. Realtime feeds
     often carry a NaN placeholder at the newest synoptic slot, so a bare [-1]
@@ -693,17 +723,11 @@ async def tropical_outlook_WPAC(output_path):
                     lat = _last_finite(getattr(storm, 'lat', None))
                     lon = _last_finite(getattr(storm, 'lon', None))
                     vmax = _last_finite(getattr(storm, 'vmax', None))
-                    name = getattr(storm, 'name', None) or storm_id
-                    # A bare TD often comes back as INVEST/UNNAMED/a spelled-out
-                    # number; prefer a clean "09W"-style tag built from the ATCF id
-                    # (e.g. WP092026 -> 09W) so the label reads like the JTWC product.
-                    if not name or str(name).upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
-                        m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}', atcf_id)
-                        if m:
-                            basin_tag = {'WP': 'W', 'IO': 'W', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}.get(m.group(1).upper(), 'W')
-                            name = f"{m.group(2)}{basin_tag}"
-                        else:
-                            name = str(storm_id)
+                    # Label reads like the JTWC product: 'HALONG (09W)' once named, and
+                    # the bare "09W" tag while the system is still an unnamed TD (the
+                    # realtime feed hands those back as INVEST/UNNAMED/a spelled-out
+                    # number).
+                    name = storm_map_label(getattr(storm, 'name', None), atcf_id) or str(storm_id)
 
                     if lat is None or lon is None:
                         logging.warning(f"{storm_id}: no finite position from Tropycal; skipping.")
@@ -810,6 +834,7 @@ async def tropical_outlook_WPAC(output_path):
 
             # FROSTBYTE emblem badge (right edge flush with the map). Falls back to
             # the drawn gradient banner if the emblem can't be rasterized.
+            _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
             badge_left = draw_frostbyte_icon(fig, right_edge, band_bottom, BADGE_SIZE)
             if badge_left is None:
                 banner_w, banner_h = 0.115, 0.052
@@ -835,10 +860,14 @@ async def tropical_outlook_WPAC(output_path):
                            boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                            facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
                            zorder=8, mutation_aspect=0.5))
+
             fig.text(ax_x0 + 0.005, plate_cy + 0.026, title_main, fontsize=14, fontweight='bold',
                      color='white', va='center', ha='left', path_effects=text_outline, zorder=9)
             fig.text(ax_x0 + 0.005, plate_cy - 0.034, valid_str, fontsize=11.5, fontweight='bold',
                      color=GLASS_ACCENT, va='center', ha='left', path_effects=text_outline, zorder=9)
+
+            fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                            marker=_hdr_mark, byline=None)
 
             # --- LEGEND (mid-right), TOP-aligned with the title plate / badge ---
             # It used to hang off the band's bottom baseline and grow upward, which
@@ -872,8 +901,8 @@ async def tropical_outlook_WPAC(output_path):
 
             def _build_legend(fontsize):
                 l = ax.legend(handles=legend_elements, labels=legend_labels_final,
-                              handler_map=handler_map, loc='upper right',
-                              bbox_to_anchor=(badge_left - 0.015, band_top), bbox_transform=fig.transFigure,
+                              handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
+                              bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.015, band_top)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                               fontsize=fontsize, facecolor=GLASS_FILL, framealpha=0.82,
                               edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.6,
                               borderpad=0.8, handletextpad=0.5, handlelength=1.4,
@@ -943,5 +972,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(tropical_outlook_WPAC(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)

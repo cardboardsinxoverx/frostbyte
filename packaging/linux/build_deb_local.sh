@@ -18,6 +18,12 @@
 # ============================================================================
 set -euo pipefail
 
+# CRITICAL: keep ~/.local out of every python/pip below. With user site
+# visible, pip reports env-missing packages as "already satisfied" (it can see
+# the dev box's ~/.local copy) and silently skips installing them INTO the env
+# -- the exact airportsdata gap that shipped in the 0.2.9 .deb.
+export PYTHONNOUSERSITE=1
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"      # packaging/linux
 REPO="$(cd "$HERE/../.." && pwd)"
 cd "$REPO"
@@ -62,7 +68,20 @@ if [ "$RECREATE" = 1 ] && env_exists; then
     "$CONDA" env remove -n "$ENV_NAME" -y 2>/dev/null || "$CONDA" remove -n "$ENV_NAME" --all -y
 fi
 if env_exists; then
-    echo "[1/5] reusing existing '$ENV_NAME' env (pass --recreate to rebuild)"
+    # Do NOT blindly reuse: a stale env silently ships broken products (the
+    # 2026-07 .deb was missing airportsdata/qrcode this way). Sync it to the
+    # current environment.yml -- still fast when nothing changed.
+    echo "[1/5] syncing existing '$ENV_NAME' env to environment.yml (pass --recreate for a clean rebuild)..."
+    if [ "$CONDA" = micromamba ]; then
+        micromamba install -y -n "$ENV_NAME" -f environment.yml
+    else
+        "$CONDA" env update -n "$ENV_NAME" -f environment.yml
+    fi
+    # The conda front-ends can skip the yml's pip: section on an existing env.
+    PIP_REQS="$(run python packaging/env_pip_list.py)"
+    if [ -n "$PIP_REQS" ]; then
+        run python -s -m pip install -q $PIP_REQS
+    fi
 else
     echo "[1/5] creating '$ENV_NAME' env from environment.yml (one-time, a few GB)..."
     if [ "$CONDA" = conda ]; then
@@ -77,8 +96,19 @@ echo "[2/5] adding conda-pack + vendored wheels..."
 if [ "$CONDA" = conda ]; then conda install -n "$ENV_NAME" -y conda-pack
 else "$CONDA" install -n "$ENV_NAME" -y conda-pack; fi
 if compgen -G "packaging/wheels/*.whl" >/dev/null; then
-    run python -m pip install --no-deps packaging/wheels/*.whl
+    run python -s -m pip install --no-deps packaging/wheels/*.whl
 fi
+# QtWebEngine BINDINGS: --no-deps is load-bearing (with deps this wheel pulls
+# the whole pip PyQt6-Qt6 stack over the conda Qt). See environment.yml.
+run python -s -m pip install -q --no-deps "PyQt6-WebEngine==6.11.0"
+# Fail fast if the bindings can't load. The GUI's import is guarded (it falls
+# back to the browser), so check_env_imports can NOT catch a broken WebEngine
+# -- this explicit import is the only gate (caught missing qt6-positioning).
+run python -s -c "import PyQt6.QtWebEngineWidgets" \
+    || { echo "[!] PyQt6.QtWebEngineWidgets failed to import in the env"; exit 1; }
+# Fail fast if any product script imports something this env doesn't have --
+# far better than shipping a "package missing from the environment" dialog.
+run python -s packaging/check_env_imports.py
 
 # --- 3. conda-pack ----------------------------------------------------------
 echo "[3/5] packing the environment -> fb-env.tar.gz ..."

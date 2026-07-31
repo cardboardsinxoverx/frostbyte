@@ -124,6 +124,7 @@ import zipfile
 from scipy.interpolate import NearestNDInterpolator
 
 from smart_placement import resolve_label_placement, place_city_labels
+from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
 
@@ -323,12 +324,12 @@ CITY_BADGE_STYLE = dict(boxstyle="square,pad=0.3", facecolor='black',
                         edgecolor='none', alpha=1.0) 
 # The "Data Box" style (White box, Cyan border, Square corners)
 DATA_BOX_STYLE = dict(boxstyle="square,pad=0.4", facecolor='white', 
-                      edgecolor='#00AEEF', linewidth=2, alpha=0.9)
+                      edgecolor='#00BFFF', linewidth=2, alpha=0.9)
 
 # Header Colors
 HEADER_MAIN_BG = 'white'
 HEADER_SUB_BG = 'black'
-HEADER_ACCENT = '#00AEEF' # Cyan/Blue
+HEADER_ACCENT = '#00BFFF' # Cyan/Blue (FrostByte GLASS_ACCENT)
 
 # ---------------------------------------------------------------------------
 # FROSTBYTE "BLUE-LINE" OUTLINE HELPERS
@@ -811,7 +812,7 @@ def create_aggressive_gloss(base_color, n_points=256):
     #     bright near-white highlight up top, the HEADER_ACCENT cyan through the
     #     body, a deep-cyan horizon line, then a reflective cyan bottom, so it
     #     reads as polished glass rather than a flat fill.
-    elif base_color == HEADER_ACCENT or base_color == '#00AEEF':
+    elif base_color == '#00AEEF':      # legacy state-maps cyan only
         c_top        = (0.82, 0.97, 1.00)  # icy white-cyan highlight
         c_mid_upper  = (0.00, 0.68, 0.94)  # HEADER_ACCENT cyan
         c_mid_lower  = (0.00, 0.39, 0.62)  # deep cyan (horizon)
@@ -1792,6 +1793,22 @@ def load_nws_zone_lookup(state="LA"):
         logging.error(f"Failed to fetch NWS API zones: {e}")
 
     return {}
+def _alert_identity(props):
+    """Identity + hazard fields for one raw NWS alert, via the shared
+    wwa_overlay parser. Returns {} if that module isn't importable, so a state
+    map still renders (just without the hazard-list detail)."""
+    try:
+        import sys as _sys, os as _os
+        _root = _os.path.abspath(_os.path.join(_os.path.dirname(
+            _os.path.abspath(__file__)), '..'))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        import wwa_overlay as _wwa
+        return _wwa.identity_fields(props)
+    except Exception:
+        return {}
+
+
 def get_nws_alerts(state, nws_zone_lookup):
     """
     Fetches active NWS alerts. 
@@ -1802,7 +1819,13 @@ def get_nws_alerts(state, nws_zone_lookup):
     
     # --- Helper to fetch missing zones on demand (With Retries) ---
     def fetch_single_zone(zone_id):
-        z_url = f"https://api.weather.gov/zones/forecast/{zone_id}"
+        # UGC 3rd char picks the endpoint: C -> county zone, Z -> forecast
+        # (public) zone. Asking /zones/forecast/ for a county id 404s, and the
+        # county-based products are exactly the ones that matter most here --
+        # Severe Thunderstorm and Tornado WATCHES are issued by county, so
+        # hardcoding 'forecast' silently dropped every watch from these maps.
+        z_type = "county" if len(zone_id) >= 3 and zone_id[2] == "C" else "forecast"
+        z_url = f"https://api.weather.gov/zones/{z_type}/{zone_id}"
         # Retry up to 3 times
         for attempt in range(1, 4):
             try:
@@ -1922,6 +1945,11 @@ def get_nws_alerts(state, nws_zone_lookup):
                     "headline": headline, "event": event, "severity": severity,
                     "polygons": polygons, "color": color,
                     "affected_areas": props.get("areaDesc", "Unknown Area").replace(';', ','),
+                    # Identity + hazard wording (VTEC id, issuing office, valid
+                    # window, the 'HAZARD.../* WHAT...' line) for the hazard-list
+                    # plate. Parsed by the shared wwa_overlay so a product reads
+                    # the same here as on the CONUS charts; {} when it's absent.
+                    **_alert_identity(props),
                     # True when the product shipped NO polygon and was resolved
                     # through the UGC zone lookup above. The WWA maps need this
                     # to tell a storm-based (convective) Special Weather
@@ -1941,7 +1969,15 @@ def get_nws_alerts(state, nws_zone_lookup):
         logging.error(f"Error fetching NWS alerts: {e}")
         return []
 
-def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
+# SPC day -> (wind/RH categorical layer, dry-thunderstorm layer) on the
+# fire_weather/SPC_firewx MapServer. NOTE Day 3 INVERTS the pair: its layers are
+# 7 = "Day 3 Dry Thunderstorm" and 8 = "Day 3 Winds and Low Humidity", where
+# Days 1-2 run categorical-then-dry (1/2 and 4/5). Verified against the service
+# layer list 2026-07-27.
+_SPC_FIRE_LAYERS = {1: (1, 2), 2: (4, 5), 3: (8, 7)}
+
+
+def fetch_and_plot_spc_outlooks(ax, clip_patch=None, day=1):
     """Fetch SPC Day-1 Convective and Fire Weather outlooks and paint them as
     translucent, color-SHADED risk areas (not hatching).
 
@@ -1951,7 +1987,7 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
     category and cut every higher category out of the lower ones -- producing
     exclusive bands -- then fill each band with its color at a fixed alpha plus a
     solid rim for definition."""
-    logging.info("Fetching SPC Outlooks (Convective & Fire)...")
+    logging.info(f"Fetching SPC Day-{day} Outlooks (Convective & Fire)...")
 
     active_labels = set()
 
@@ -1978,11 +2014,13 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
     _SPC_FIREWX = ("https://mapservices.weather.noaa.gov/vector/rest/services/"
                    "fire_weather/SPC_firewx/MapServer/{layer}/query"
                    "?where=1%3D1&outFields=*&outSR=4326&f=geojson")
+    day = int(day) if day in (1, 2, 3, '1', '2', '3') else 1
+    _fw_cat, _fw_dry = _SPC_FIRE_LAYERS[day]
     endpoints = [
-        ("https://www.spc.noaa.gov/products/outlook/day1otlk_cat.lyr.geojson",
+        (f"https://www.spc.noaa.gov/products/outlook/day{day}otlk_cat.lyr.geojson",
          "Convective", None),
-        (_SPC_FIREWX.format(layer=1), "Fire", {5: 'ELEV', 8: 'CRIT', 10: 'EXT'}),
-        (_SPC_FIREWX.format(layer=2), "Fire (dry t-storm)", {5: 'IDRT', 8: 'SDRT'}),
+        (_SPC_FIREWX.format(layer=_fw_cat), "Fire", {5: 'ELEV', 8: 'CRIT', 10: 'EXT'}),
+        (_SPC_FIREWX.format(layer=_fw_dry), "Fire (dry t-storm)", {5: 'IDRT', 8: 'SDRT'}),
     ]
 
     # Legend honesty: report back only categories whose bands actually enter
@@ -3894,10 +3932,63 @@ def build_la_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
     return fig, ax, clip_patch
 
 
-def save_frostbyte_figure(fig, stem, dpi=300):
+def add_urban_area_legend(ax, loc='lower right', bbox_to_anchor=(0.995, 0.02)):
+    """Standalone one-swatch legend naming the urban-area tint, for the
+    single-purpose maps (SPC / WWA / MD). Those maps inherit the tint from the
+    shared base builder, but their own legends are strictly data-driven, so an
+    'Urban Area' patch sitting among risk categories or active hazards would
+    read as another category. Hence its own plate.
+
+    Anchored bottom-right on purpose: the FrostByte watermark owns bottom-left
+    (fb_watermark defaults to corner='bl'), the hazard/risk legends own the top
+    corners, and the winterized-radar colorbars live in the figure's left
+    margin outside the axes -- bottom-right is the one clear corner on all
+    three map families.
+
+    Order-independent: it is a standalone artist, not ax.legend_, so it neither
+    evicts nor is evicted by the caller's own legend (the dual-legend behaviour
+    noted at the top of this file).
+
+    Swatch is drawn denser than the map (alpha 0.55 vs 0.35) so it still reads
+    as a dark footprint against the white legend plate. Never raises.
+    """
+    try:
+        from matplotlib.legend import Legend as _MplLegend
+        handle = mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6,
+                                alpha=0.55, label='Urban Area')
+        # Built directly rather than via ax.legend(): that setter would re-point
+        # ax.legend_ (evicting whatever the caller made) AND, once add_artist'd,
+        # draw the plate twice -- compositing framealpha/alpha over itself, so a
+        # 0.85 plate renders nearer opaque. As a plain artist it draws once and
+        # is immune to any later ax.legend() call.
+        leg = _MplLegend(ax, [handle], ['Urban Area'], loc=loc,
+                         bbox_to_anchor=bbox_to_anchor,
+                         fontsize=9, facecolor='white', framealpha=0.85,
+                         edgecolor=HEADER_ACCENT, fancybox=True,
+                         handletextpad=0.5, borderpad=0.35, handlelength=1.4)
+        leg.set_zorder(100)
+        for t in leg.get_texts():
+            t.set_color(HEADER_ACCENT)
+            t.set_fontweight('bold')
+            t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'),
+                                pe.Normal()])
+        outline_legend(leg)
+        attach_legend(ax, leg)
+        return leg
+    except Exception as e:
+        logging.warning(f"urban-area legend skipped: {e}")
+        return None
+
+
+def save_frostbyte_figure(fig, stem, dpi=300, panel=None):
     """Dual-save a finished figure the way the main map does: a timestamped copy
     under <project>/output/<stem>_<ts>.png and a stable <project>/<stem>.png.
-    Closes the figure."""
+    Closes the figure.
+
+    `panel` is an optional hazard-list block (state_hazard_panel.build_block):
+    its plate is rendered as a strip and concatenated BELOW the map before both
+    files are written, so the map's own layout is untouched. Best-effort -- a
+    plate failure can never cost the map its render."""
     try:
         root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
     except Exception:
@@ -3920,13 +4011,20 @@ def save_frostbyte_figure(fig, stem, dpi=300):
         draw_dynamic_background(fig, panels=None)
     buf = io.BytesIO()
     fig.savefig(buf, format='png', facecolor=fig.get_facecolor(), dpi=dpi)
-    buf.seek(0)
+    png = buf.getvalue()
+    if panel is not None:
+        try:
+            import state_hazard_panel as _panel
+            png = _panel.compose(png, panel, dpi=dpi,
+                                 facecolor=fig.get_facecolor(),
+                                 width_in=fig.get_size_inches()[0])
+        except Exception as _e:
+            logging.warning(f"Hazard plate skipped: {_e}")
     with open(os.path.join(outdir, f"{stem}_{ts}.png"), 'wb') as f:
-        f.write(buf.getbuffer())
-    buf.seek(0)
+        f.write(png)
     stable = os.path.join(fb_paths.OUTPUT_DIR, f"{stem}.png")
     with open(stable, 'wb') as f:
-        f.write(buf.getbuffer())
+        f.write(png)
     plt.close(fig)
     print(f"✅ Saved: {stable}", flush=True)
     logging.info(f"Saved {stable} (+ {stem}_{ts}.png)")
@@ -4568,7 +4666,7 @@ def generate_louisiana_weather_map():
 
     glossy_icon_cache = {}
     MESO_ICON_SIZE_PX = 24  
-    MESO_ZOOM = 0.30        
+    MESO_ZOOM = 0.235        
 
     for station in valid_mesonet_for_plot:
         lat, lon = station['lat'], station['lon']
@@ -4576,7 +4674,7 @@ def generate_louisiana_weather_map():
         temp_int = int(round(temp))
         
         # Reduced linewidth to 0.4 for a cleaner look
-        ax.scatter(lon, lat, s=120, c="#1900FF", marker='s', 
+        ax.scatter(lon, lat, s=73, c="#1900FF", marker='s', 
                    edgecolors='black', linewidth=0.4, 
                    transform=ccrs.PlateCarree(), zorder=9.5)
 
@@ -4594,11 +4692,11 @@ def generate_louisiana_weather_map():
         ax.add_artist(ab)
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
-                          fontsize=4.5, fontweight='bold', color='white',
+                          fontsize=3.5, fontweight='bold', color='white',
                           ha='center', va='center', 
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke as well
-        t_label.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
+        t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
     print("Done. ✅")
 
     # ==========================================
@@ -4608,7 +4706,7 @@ def generate_louisiana_weather_map():
     
     marble_icon_cache = {}
     MARBLE_SIZE_PX = 24
-    MARBLE_ZOOM = 0.30
+    MARBLE_ZOOM = 0.235
 
     for station in valid_gdot_for_plot:
         lat, lon = station['lat'], station['lon']
@@ -4619,7 +4717,7 @@ def generate_louisiana_weather_map():
         temp_int = int(round(temp))
         
         # Reduced linewidth to 0.4
-        ax.scatter(lon, lat, s=120, c="#9C00A1", marker='o', 
+        ax.scatter(lon, lat, s=73, c="#9C00A1", marker='o', 
                    edgecolors='black', linewidth=0.4, 
                    transform=ccrs.PlateCarree(), zorder=9.5)
         
@@ -4637,11 +4735,11 @@ def generate_louisiana_weather_map():
         ax.add_artist(ab)
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
-                          fontsize=4.5, fontweight='bold', color='white',
+                          fontsize=3.5, fontweight='bold', color='white',
                           ha='center', va='center', 
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke
-        t_label.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
+        t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
     print("Done. ✅")
 
     # ==========================================
@@ -4846,6 +4944,12 @@ def generate_louisiana_weather_map():
         mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='Isobar (RAP Model)'),
         mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
+        # Base-geography swatch for the GDOT/Census urban-area footprint that
+        # tints the terrain under the cities (zorder 0.6). Drawn here a touch
+        # denser than on the map (0.55 vs 0.35) so it still reads as a dark
+        # footprint against the white legend plate instead of washing out.
+        mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55,
+                       label='Urban Area'),
         
         mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]),
         mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]),
@@ -4906,8 +5010,8 @@ def generate_louisiana_weather_map():
     outline_legend(leg)
     outline_legend(leg_flight)
 
-    ax.add_artist(leg) 
-    ax.add_artist(leg_flight)
+    attach_legend(ax, leg)
+    attach_legend(ax, leg_flight)
 
     # Both legends now exist: register them as fixed obstacles and run the
     # bounded placer so no city card lands under a legend, and dense clusters

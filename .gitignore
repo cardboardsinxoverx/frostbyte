@@ -30,9 +30,18 @@ venv/
 bot/
 /frostbyte/
 
+# --- Local LLM engine (fb_llm) ---
+# The llama.cpp binaries and the ~4.7 GB of model weights. Downloaded on
+# demand from Settings, never committed — the whole point is that the repo
+# stays source-only and the weights are fetched per install.
+llm/
+*.gguf
+*.gguf.part
+
 # --- Runtime output & caches (unanchored: also catches "state maps/.wx_cache") ---
 output/
 outputs/
+.skewt_guide_build/
 output_sat/
 cache/
 .wx_cache/
@@ -95,3 +104,25 @@ Thumbs.db
 !/icons/app/
 !/icons/*.png
 .claude/
+
+# Third-party reference material dropped in GUIDES/ -- the OpenStax calculus
+# text the Weather School math track links out to. Not ours to ship, and it is
+# a large binary; the guides we DO ship are tracked individually.
+/GUIDES/CalculusVolume1-OP.pdf
+
+# Convenience link so the user guide shows up beside the other guides locally.
+# Deliberately NOT tracked: git only stores it as a symlink, and a Windows
+# checkout without core.symlinks materialises that as a 41-byte text file
+# holding the target path -- a stub that looks like a PDF and opens as garbage.
+# The real copy is docs/userguide/frostbyte_userguide.pdf, which is what
+# frostbyte_gui.py opens (USER_GUIDE_PDF) and what the app stage ships.
+# Recreate locally with:
+#   ln -sfn ../docs/userguide/frostbyte_userguide.pdf GUIDES/
+/GUIDES/frostbyte_userguide.pdf
+
+# --- shrink_shapefiles.py working dirs ---
+# Staging for the shrunk copies, and the safety backup of the originals that
+# --apply moves aside. Neither belongs in the repo; --revert consumes the
+# backup, and you delete it once a render has been verified.
+.shapefile_shrink/
+.shapefile_originals/

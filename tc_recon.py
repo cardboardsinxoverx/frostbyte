@@ -57,6 +57,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_banner        # broadcast banner (shared house header)
 # --- end FrostByte paths ---
 import re
 import sys
@@ -1335,6 +1336,13 @@ def _tcpod_summary_lines(tc, basins, current_names=None):
 def frost_header(fig, title, x0=0.06, x1=0.94, band_bottom=0.945,
                  plate_h=0.046, badge_ratio=1.22):
     """Title plate + emblem + byline (tc_diagnostics' header, verbatim logic)."""
+    if fb_banner.banner_enabled():
+        # House header: full-bleed banner across the top of the product.
+        # The legacy plate/emblem geometry args no longer apply — the
+        # banner spans the image and sizes itself off the figure.
+        fb_banner.draw_top_banner(fig, title)
+        return
+
     fig_w, fig_h = fig.get_size_inches()
     badge_h = plate_h * badge_ratio
     badge_w = badge_h * fig_h / fig_w
@@ -1737,8 +1745,8 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
                               markerfacecolor="#FFD700", markeredgecolor="black",
                               markersize=11, label=f"Home base ({base['icao']})"))
     leg = ax.legend(handles=handles, loc="upper right",
-                    bbox_to_anchor=(badge_left - 0.010, plate_top),
-                    bbox_transform=fig.transFigure, fontsize=8,
+                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.010, plate_top)),
+                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure), fontsize=8,
                     facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                     fancybox=True, labelspacing=0.55, borderpad=0.55,
                     handletextpad=0.5, handlelength=1.1)

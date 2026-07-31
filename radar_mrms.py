@@ -56,6 +56,7 @@ except Exception:
 from matplotlib.colors import (ListedColormap, BoundaryNorm,
                                LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
+from fb_legend import attach_legend   # single-draw legend attach
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 log = logging.getLogger('radar_mrms')
@@ -192,9 +193,31 @@ REGIONS = {
     "north_ga_al": (-89.00, -81.50, 32.20, 35.60, ""),
     # OCONUS mosaics (separate MRMS domains, still no API key)
     "alaska": (-172.0, -129.0, 51.0, 72.0, "ALASKA"),
+    # Alaska sub-sectors. The full-state box spans 43 deg of longitude, which
+    # shrinks a real echo cluster to a few pixels -- these cut it into the five
+    # areas the state's WSR-88Ds actually cover, so a storm near one of them
+    # fills the frame the way an SPC sector does on CONUS:
+    #   southcentral  Kenai/Anchorage (PAHG) + Middleton Is (PAIH)
+    #   interior      Fairbanks / Pedro Dome (PAPD)
+    #   southeast     the panhandle, Sitka / Biorka Is (PACG)
+    #   southwest     Bethel (PABC) + King Salmon (PAKC)
+    #   west          Nome / Seward Peninsula (PAEC)
+    # All sit inside the parent ALASKA mosaic, so they share its domain.
+    "ak_southcentral": (-155.0, -143.0, 58.5, 63.5, "ALASKA"),
+    "ak_interior":     (-153.0, -141.0, 62.5, 68.0, "ALASKA"),
+    "ak_southeast":    (-140.0, -129.5, 54.5, 60.5, "ALASKA"),
+    "ak_southwest":    (-166.0, -153.0, 55.5, 62.5, "ALASKA"),
+    "ak_west":         (-170.0, -158.0, 62.0, 67.5, "ALASKA"),
     "hawaii": (-161.0, -154.0, 18.4, 22.6, "HAWAII"),
     "pr":     (-68.0, -64.5, 17.3, 19.0, "CARIB"),    # Puerto Rico + USVI
-    "guam":   (144.0, 146.4, 12.8, 15.6, "GUAM"),     # Guam + Marianas
+    # Guam + the Marianas. The old 2.4 x 2.8 deg box was both mis-shaped (taller
+    # than wide -- the only portrait product in the suite) and too tight: it cut
+    # off most of the PGUA umbrella. PGUA sits at 13.45N 144.81E with ~230 km
+    # range (~2.1 deg), so the useful area is ~142.7-146.9 / 11.4-15.6, and the
+    # GUAM mosaic itself carries 140-150 / 9-18. This box covers the whole
+    # umbrella plus the full island chain (Guam, Rota, Tinian, Saipan) and
+    # lands at a normal 1.36 landscape aspect.
+    "guam":   (141.6, 148.4, 10.9, 15.9, "GUAM"),
 }
 
 
@@ -202,6 +225,11 @@ REGIONS = {
 # missing falls back to region.upper() (CONUS, SE, GL... already read fine).
 REGION_TITLES = {
     "north_ga_al": "North Georgia & North Alabama",
+    "ak_southcentral": "Alaska - Southcentral",
+    "ak_interior":     "Alaska - Interior",
+    "ak_southeast":    "Alaska - Southeast",
+    "ak_southwest":    "Alaska - Southwest",
+    "ak_west":         "Alaska - West",
 }
 
 
@@ -887,7 +915,7 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                           title='Precip type', framealpha=0.82, facecolor='#0b1016',
                           edgecolor=GLASS_ACCENT, labelcolor='white')
         if prev_leg is not None:
-            ax.add_artist(prev_leg)
+            attach_legend(ax, prev_leg)
         if ptleg:
             ptleg.set_zorder(51)
             ptleg.get_title().set_color('white')

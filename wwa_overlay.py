@@ -28,10 +28,18 @@ thunderstorm warning, and they group with the WATCH/WARNING tier (a strong-storm
 SPS is the rung right below a Severe Thunderstorm Warning). Toggle with
 statements=False.
 
+Every alert also carries its IDENTITY and hazard wording -- the issuing office,
+the VTEC event number ('KTAE MA.W #0233'), its valid window, the areas named and
+the NWS 'HAZARD.../WHAT...' line -- so a chart can print WHICH products it drew
+and WHAT they warn about, not just where (alert_summaries /
+print_alert_summaries; the SPC watch counterpart is draw_spc_watches'
+'watches_info' + print_watch_summaries).
+
 Entry points:
     alerts, valid = fetch_active_alerts(extent)      # network
     n = draw_alerts(ax, alerts, extent)              # pure draw (no network)
     n, valid = draw_wwa_overlay(ax, extent)          # fetch + draw convenience
+    rows = alert_summaries(alerts)                   # ids + hazard text (pure)
 """
 
 import os
@@ -45,7 +53,7 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
 import cartopy.crs as ccrs
-from shapely.geometry import Polygon as ShpPolygon
+from shapely.geometry import Polygon as ShpPolygon, Point as ShpPoint
 from shapely.ops import unary_union
 
 log = logging.getLogger("wwa_overlay")
@@ -247,7 +255,7 @@ STATEMENT_COLORS = {
     "Special Weather Statement": "#7FFF00",   # chartreuse
     "Marine Weather Statement":  "#00FF7F",   # spring green (marine sibling)
 }
-STATEMENT_HATCH = "||"          # non-triad hatch: neither warning nor advisory
+STATEMENT_HATCH = None          # no hatch: the dashed outline is the cue
 STATEMENT_DASH = (0, (6, 3))    # dashed outline = informational, sub-warning
 
 
@@ -360,12 +368,17 @@ def decide_alert_color(event, severity, headline="", description=""):
 #   * Everything else -> its decide_alert_color hue + a Warning/Watch/Advisory
 #     tier hatch (diagonal / cross / dots) so the tier reads at a glance.
 # ---------------------------------------------------------------------------
+# Only WARNINGS carry a hatch (2026-07-28) -- a warning is the thing in effect
+# right now, and texturing the other tiers made a county-wide watch or a
+# state-sized advisory read as loud as the storm-based warning sitting inside
+# it. Watches, advisories and statements keep their colour and translucent fill
+# (and the statements their dashed outline); the hatch is what says "warning".
 FLOOD_STYLES = {
     "Flash Flood Warning": ("#00441B", "xxx"),
     "Flood Warning":       ("#006D2C", "///"),
-    "Flash Flood Watch":   ("#238B45", "xx"),
-    "Flood Watch":         ("#41AB5D", "//"),
-    "Flood Advisory":      ("#74C476", ".."),
+    "Flash Flood Watch":   ("#238B45", None),
+    "Flood Watch":         ("#41AB5D", None),
+    "Flood Advisory":      ("#74C476", None),
 }
 TROPICAL_COLOR = "#FF00FF"
 
@@ -380,20 +393,15 @@ def _flood_style(event):
     if "Warning" in event:
         return ("#006D2C", "///")
     if "Watch" in event:
-        return ("#41AB5D", "//")
-    return ("#74C476", "..")
+        return ("#41AB5D", None)
+    return ("#74C476", None)
 
 
 def _tier_hatch(event):
-    """Product-tier hatch: diagonal = Warning, cross = Watch, dots = Advisory."""
-    e = event or ""
-    if "Warning" in e:
-        return "///"
-    if "Watch" in e:
-        return "xxx"
-    if "Advisory" in e:
-        return ".."
-    return "||"
+    """Product-tier hatch: diagonal for a WARNING, nothing for anything else
+    (see FLOOD_STYLES). Colour and fill place the other tiers, and a statement
+    additionally draws dashed."""
+    return "///" if "Warning" in (event or "") else None
 
 
 def wwa_style(event, base_color):
@@ -423,6 +431,13 @@ def wwa_style(event, base_color):
 SPC_MCD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/spc_mcd.geojson"
 SPC_WATCH_URL = "https://mesonet.agron.iastate.edu/json/spcwatch.py"
 MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
+
+# STAMPS -- the 'MD ###' / 'MPD ###' / 'WW ###' numbers and the storm-tag chips
+# -- draw ABOVE the reference layers. The number IS the product's name, and the
+# host charts put roads at zorder 10-11 and city labels at 12, which crossed
+# straight through a stamp and made it unreadable. Still below the legends (50).
+# Callers with a different stack pass their own tag_zorder.
+TAG_ZORDER = 13.0
 
 # WPC Mesoscale Precipitation Discussions -- the heavy-rain / flash-flood
 # counterpart to the SPC MCDs, from the same IEM host. Drawn as dashed teal
@@ -484,6 +499,66 @@ def _watch_style(props):
     if "SEVERE" in blob or "SVR" in blob:
         return "#FF9900", "Svr T-storm Watch (SPC)"
     return "#FF8C00", "SPC Watch"
+
+
+def _watch_hazard(props):
+    """The watch's own maximum-parameter line ('2.00" hail, 70 kt gusts') from
+    the SPC watch probabilities, or '' when the feed carries none."""
+    bits = []
+    try:
+        hail = float(props.get("max_hail_size") or 0)
+        if hail > 0:
+            bits.append(f'{hail:.2f}" hail')
+    except Exception:
+        pass
+    try:
+        gust = float(props.get("max_wind_gust_knots") or 0)
+        if gust > 0:
+            bits.append(f"{gust:.0f} kt gusts")
+    except Exception:
+        pass
+    return ", ".join(bits)
+
+
+def _watch_record(props):
+    """Identity + text fields for one SPC watch, for the chart panel / terminal
+    listing (the drawn parallelogram itself carries no number)."""
+    color, label = _watch_style(props)
+    return {
+        "number": props.get("number", ""),
+        "type": str(props.get("type", "")).upper(),
+        "label": label, "color": color,
+        "is_pds": bool(props.get("is_pds")),
+        "issued": _fmt_z(props.get("issue")),
+        "expires": _fmt_z(props.get("expire")),
+        "hazard": _watch_hazard(props),
+        "url": props.get("spcurl", "") or "",
+    }
+
+
+def _watch_tag_point(rings, extent):
+    """(lon, lat) for a watch's 'WW ###' tag: high in its largest piece, out of
+    the way of the warning boxes that fill the middle of a watch, but still
+    INSIDE the parallelogram (a watch box is slanted, so the point straight up
+    from the centroid can fall clear of it -- back off toward the centroid until
+    it lands in). Clamped just inside `extent` so a box hanging off the map still
+    gets tagged."""
+    big = max(rings, key=lambda r: ShpPolygon(r).area)
+    poly = ShpPolygon(big)
+    cen = poly.centroid
+    lat_top = max(p[1] for p in big)
+    lon, lat = cen.x, cen.y
+    for f in (0.78, 0.6, 0.45, 0.3, 0.0):
+        cand = cen.y + f * (lat_top - cen.y)
+        if f == 0.0 or poly.contains(ShpPoint(cen.x, cand)):
+            lat = cand
+            break
+    if extent:
+        lon_min, lon_max, lat_min, lat_max = extent
+        pad_x, pad_y = 0.04 * (lon_max - lon_min), 0.04 * (lat_max - lat_min)
+        lon = min(max(lon, lon_min + pad_x), lon_max - pad_x)
+        lat = min(max(lat, lat_min + pad_y), lat_max - pad_y)
+    return lon, lat
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +647,181 @@ def _keep_statement(event, statements):
     return statements == "all"
 
 
+# ---------------------------------------------------------------------------
+# Product IDENTITY + hazard text. A drawn polygon says WHERE; these say WHICH
+# product and WHAT it warns about, so a chart can print the same identifiers a
+# forecaster would quote.
+#
+# The identifier is the VTEC event: /O.NEW.KTAE.MA.W.0233.260728T0437Z-.../
+# -> office KTAE, phenomenon MA (marine), significance W (warning), event
+# tracking number 0233. That ETN is the number that ties a warning to its
+# follow-up statements (and an SV.A watch's ETN IS the SPC watch number), so it's
+# the one worth printing. Products issued without VTEC -- the Special Weather
+# Statement, Air Quality Alert -- fall back to their AWIPS id (SPSTAE), which is
+# still a real, quotable product identifier.
+# ---------------------------------------------------------------------------
+_VTEC_SIG = {"W": "Warning", "A": "Watch", "Y": "Advisory", "S": "Statement",
+             "F": "Forecast", "O": "Outlook", "N": "Synopsis"}
+
+
+def _fmt_z(iso):
+    """'HH:MMZ' from an ISO8601 timestamp (any offset), or '' if unparseable."""
+    if not iso:
+        return ""
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        return datetime.fromisoformat(s).astimezone(timezone.utc).strftime("%H:%MZ")
+    except Exception:
+        return ""
+
+
+def _parse_vtec(props):
+    """{office, phenom, sig, etn, action} from an alert's P-VTEC string, or {}.
+
+    P-VTEC: /k.aaa.cccc.pp.s.####.yymmddThhmmZ-yymmddThhmmZ/ where k is the
+    product class, aaa the action (NEW / CON / EXT / EXA / EXB / CAN / EXP),
+    cccc the issuing office, pp.s the phenomenon + significance and #### the
+    event tracking number."""
+    raw = _first_param((props or {}).get("parameters", {}).get("VTEC"))
+    if not raw:
+        return {}
+    bits = raw.strip("/ ").split(".")
+    if len(bits) < 6:
+        return {}
+    return {"action": bits[1], "office": bits[2], "phenom": bits[3],
+            "sig": bits[4], "etn": bits[5]}
+
+
+def _alert_id(props):
+    """Short quotable product id: 'KTAE MA.W #0233' from VTEC, else the AWIPS id
+    ('SPSTAE') for the VTEC-less products, else ''."""
+    v = _parse_vtec(props)
+    if v:
+        return f"{v['office']} {v['phenom']}.{v['sig']} #{v['etn']}"
+    return _first_param((props or {}).get("parameters", {}).get(
+        "AWIPSidentifier")).strip()
+
+
+def _office(props):
+    """Issuing WFO id (KTAE). From VTEC, else the WMO heading, else ''."""
+    v = _parse_vtec(props)
+    if v:
+        return v["office"]
+    # WMOidentifier: 'WWUS83 KTOP 280439' -> KTOP
+    wmo = _first_param((props or {}).get("parameters", {}).get("WMOidentifier")).split()
+    return wmo[1] if len(wmo) > 1 else ""
+
+
+def _sub_paragraph(text, pattern):
+    """Whitespace-collapsed body of an NWS description sub-paragraph, or ''.
+    Stops at a blank line or the next ALL-CAPS '...'/'* ' heading."""
+    if not text:
+        return ""
+    import re
+    m = re.search(pattern, text, re.S | re.I)
+    return " ".join(m.group(1).split()) if m else ""
+
+
+def _hazard_text(props):
+    """One-line "what it warns about" for an alert, in NWS's own words.
+
+    The narrative carries it in one of two shapes: the short-fused convective
+    products (warnings, SPS, special marine) use a 'HAZARD...' line -- '60 mph
+    wind gusts and half dollar size hail.' -- while the zone products (winter,
+    heat, wind, marine, flood) use the bulleted '* WHAT...' -- 'Dangerously hot
+    conditions with heat index values up to 111.' Falls back to the office's
+    NWSheadline (the only text an Air Quality Alert ships), then to the storm
+    tag, then to the alert headline. '' when the product carries none."""
+    p = props or {}
+    desc = p.get("description") or ""
+    txt = (_sub_paragraph(desc, r"HAZARD\.\.\.(.*?)(?:\n\s*\n|[A-Z][A-Z ]{2,}\.\.\.)")
+           or _sub_paragraph(desc, r"\*\s*WHAT\.\.\.(.*?)(?:\n\s*\n|\*\s*[A-Z])"))
+    if txt:
+        return txt
+    head = _first_param(p.get("parameters", {}).get("NWSheadline")).strip()
+    if head:
+        # NWSheadline is ALL CAPS; sentence-case it so it doesn't shout on a map.
+        return head.capitalize()
+    tag = _alert_tag(p)
+    if tag:
+        return tag
+    # Last resort: the alert headline -- but NOT when it's the boilerplate
+    # "<Event> issued July 28 at 1:08AM EDT by NWS Tampa Bay", which says
+    # nothing the id row hasn't already said.
+    line = " ".join((p.get("headline") or "").split())
+    event = p.get("event") or ""
+    if line and event and line.startswith(event) and " issued " in line:
+        return ""
+    return line
+
+
+def _threat_flags(props):
+    """Extra NWS threat parameters worth calling out ('TORNADO: OBSERVED',
+    'DAMAGE THREAT: CONSIDERABLE'), as a compact list. These are the tags that
+    escalate an otherwise ordinary warning."""
+    params = (props or {}).get("parameters") or {}
+    out = []
+    # flashFloodDetection is deliberately absent: 'RADAR AND GAUGE INDICATED' is
+    # a detection SOURCE, not a threat level, and it's too long to earn the space
+    # next to the damage threat that actually escalates the warning.
+    # Labels stay SHORT -- the event name sits right beside the tag, so
+    # 'flash flood damage considerable' on a Flash Flood Warning is just
+    # '[damage considerable]'.
+    for key, label in (("tornadoDetection", "tornado"),
+                       ("waterspoutDetection", "waterspout"),
+                       ("thunderstormDamageThreat", "damage"),
+                       ("tornadoDamageThreat", "tornado damage"),
+                       ("flashFloodDamageThreat", "damage")):
+        v = _first_param(params.get(key)).strip()
+        if v:
+            out.append(f"{label} {v.lower()}")
+    return out
+
+
+def identity_fields(p):
+    """The identity + narrative fields for one raw NWS alert `properties` block:
+    id / office / etn / action / sender / onset / expires / areas / hazard /
+    threats / tag (see _alert_id, _hazard_text). Pure -- no network.
+
+    Public because the standalone STATE maps build their own alert dicts from the
+    same feed and need the same fields; sharing this keeps a warning's identifier
+    and wording identical whichever chart it lands on."""
+    p = p or {}
+    v = _parse_vtec(p)
+    return {
+        "id": _alert_id(p),
+        "office": _office(p),
+        "etn": v.get("etn", ""),
+        "action": v.get("action", ""),
+        "sender": p.get("senderName", "") or "",
+        "onset": _fmt_z(p.get("onset") or p.get("effective")),
+        "expires": _fmt_z(p.get("ends") or p.get("expires")),
+        "areas": " ".join((p.get("areaDesc") or "").split()),
+        "hazard": _hazard_text(p),
+        "threats": _threat_flags(p),
+        "tag": _alert_tag(p),
+    }
+
+
+def _alert_record(p, rings, zone=False):
+    """The per-alert dict every draw/summary path consumes: geometry + styling
+    (event / severity / color / rank / rings) alongside the identity and text
+    fields a chart panel or terminal summary prints (see identity_fields).
+    Pure -- no network."""
+    event = p.get("event", "") or ""
+    return {
+        "event": event,
+        "severity": p.get("severity", "") or "",
+        "headline": p.get("headline", "") or "",
+        "color": decide_alert_color(event, p.get("severity", ""),
+                                    p.get("headline", ""), p.get("description", "")),
+        "rank": _SEVERITY_RANK.get(event, 10),
+        "rings": rings,
+        "zone": zone,
+        **identity_fields(p),
+    }
+
+
 def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
                           convective=None):
     """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
@@ -599,16 +849,7 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
         rings = [ring for ring in rings if _ring_hits_extent(ring, extent)]
         if not rings:
             continue
-        alerts.append({
-            "event": event,
-            "severity": p.get("severity", "") or "",
-            "headline": p.get("headline", "") or "",
-            "color": decide_alert_color(event, p.get("severity", ""),
-                                        p.get("headline", ""), p.get("description", "")),
-            "rank": _SEVERITY_RANK.get(event, 10),
-            "tag": _alert_tag(p),
-            "rings": rings,
-        })
+        alerts.append(_alert_record(p, rings))
     alerts.sort(key=lambda a: a["rank"])           # low rank first -> severe on top
     return alerts
 
@@ -764,15 +1005,7 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
         rings = [rr for rr in rings if _ring_hits_extent(rr, extent)]
         if not rings:
             continue
-        event = p.get("event", "") or ""
-        alerts.append({
-            "event": event, "severity": p.get("severity", "") or "",
-            "headline": p.get("headline", "") or "",
-            "color": decide_alert_color(event, p.get("severity", ""),
-                                        p.get("headline", ""), p.get("description", "")),
-            "rank": _SEVERITY_RANK.get(event, 10), "tag": _alert_tag(p),
-            "rings": rings, "zone": True,
-        })
+        alerts.append(_alert_record(p, rings, zone=True))
     return alerts
 
 
@@ -870,7 +1103,8 @@ def _tag_polygon(ax, alert, color, extent, zorder):
 
 
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
-                accent="#00BFFF", label_statements=True):
+                accent="#00BFFF", label_statements=True,
+                tag_zorder=TAG_ZORDER):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
@@ -904,7 +1138,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
         if label_statements and is_stmt and a.get("tag"):
-            _tag_polygon(ax, a, color, extent, zorder + 0.06)
+            _tag_polygon(ax, a, color, extent, tag_zorder)
 
     if legend and seen:
         handles, extra = alert_legend_handles(alerts)
@@ -951,20 +1185,40 @@ def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
 # MCDs + WPC MPDs) are drawn on the dedicated Mesoscale Discussions chart instead
 # (draw_spc_mcds + draw_wpc_mpds) so the hazard maps stay uncluttered.
 # ---------------------------------------------------------------------------
-def draw_spc_watches(ax, extent, *, watch_zorder=6.2):
+def watch_records_in_view(extent, feats=None):
+    """Records (see _watch_record) for the active SPC watches whose box touches
+    `extent`, WITHOUT drawing -- so a caller that must size a chart panel before
+    it has an axis can list the watches first. Pass `feats` (from
+    fetch_spc_watches) to reuse one download for both this and the draw."""
+    out = []
+    for feat in (fetch_spc_watches() if feats is None else feats):
+        rings = _geojson_rings(feat.get("geometry"))
+        if any(len(r) >= 3 and _ring_hits_extent(r, extent) for r in rings):
+            out.append(_watch_record(feat.get("properties", {}) or {}))
+    return out
+
+
+def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
+                     feats=None, tag_zorder=TAG_ZORDER):
     """Fetch + draw active SPC watches (parallelogram outlines) onto PlateCarree
     axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
-    clipped -- a box that touches the view is drawn whole. Returns
-    {'watches': n, 'handles': [Patch, ...]} so the caller can fold the legend
-    entries into a combined 'Active Hazards' legend. Never raises: on any failure
-    it logs and returns what it managed to draw."""
+    clipped -- a box that touches the view is drawn whole. With `label_watches`
+    each box carries its 'WW ###' number near its top edge -- the number the
+    watch is referred to by, and the same ETN the county-based SV.A/TO.A alerts
+    inside it carry. Returns {'watches': n, 'handles': [Patch, ...],
+    'watches_info': [record, ...]} so the caller can fold the legend entries into
+    a combined 'Active Hazards' legend and list the numbers (see _watch_record).
+    `feats` reuses an already-fetched feature list (watch_records_in_view) rather
+    than pulling the IEM feed twice.
+    Never raises: on any failure it logs and returns what it managed to draw."""
     stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
     handles = {}                                    # label -> Patch (dedup)
+    info = []
     n_watch = 0
-    for feat in fetch_spc_watches():
+    for feat in (fetch_spc_watches() if feats is None else feats):
         props = feat.get("properties", {}) or {}
         color, label = _watch_style(props)
-        drew = False
+        drawn_rings = []
         for ring in _geojson_rings(feat.get("geometry")):
             if len(ring) < 3 or not _ring_hits_extent(ring, extent):
                 continue
@@ -977,17 +1231,36 @@ def draw_spc_watches(ax, extent, *, watch_zorder=6.2):
                 transform=ccrs.PlateCarree())
             box.set_path_effects(stroke)
             ax.add_patch(box)
-            drew = True
-        if drew:
-            n_watch += 1
-            handles.setdefault(label, mpatches.Patch(
-                facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
-                linewidth=2.2, label=label))
+            drawn_rings.append(ring)
+        if not drawn_rings:
+            continue
+        n_watch += 1
+        rec = _watch_record(props)
+        info.append(rec)
+        handles.setdefault(label, mpatches.Patch(
+            facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
+            linewidth=2.2, label=label))
+        # One 'WW ###' tag per watch, near the top edge of its largest piece.
+        if label_watches and rec["number"] != "":
+            try:
+                lon, lat = _watch_tag_point(drawn_rings, extent)
+                txt = f"WW {rec['number']}" + (" PDS" if rec["is_pds"] else "")
+                ax.text(lon, lat, txt, ha="center", va="center", fontsize=8,
+                        fontweight="bold", color="white",
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor=color,
+                                  edgecolor="white", linewidth=0.8, alpha=0.9),
+                        path_effects=[pe.withStroke(linewidth=1.5,
+                                                    foreground="black")])
+            except Exception:
+                pass
     log.info("SPC watches: %d in view.", n_watch)
-    return {"watches": n_watch, "handles": list(handles.values())}
+    return {"watches": n_watch, "handles": list(handles.values()),
+            "watches_info": info}
 
 
-def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
+def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True,
+                  tag_zorder=TAG_ZORDER):
     """Fetch + draw active SPC Mesoscale Discussions (dashed violet polygons with
     'MD ###' tags) onto PlateCarree axis `ax`, filtered to `extent` but NOT
     clipped. The severe-convective counterpart to the teal WPC MPDs; both are the
@@ -1019,7 +1292,7 @@ def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
                 cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
                 ax.text(cen.x, cen.y, f"MD {num}", ha="center", va="center",
                         fontsize=8, fontweight="bold", color="white",
-                        zorder=md_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
                         bbox=dict(boxstyle="round,pad=0.2", facecolor=MD_COLOR,
                                   edgecolor="white", linewidth=0.8, alpha=0.9),
                         path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
@@ -1033,7 +1306,8 @@ def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True):
     return {"mds": n_md, "handles": list(handles.values())}
 
 
-def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
+def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True,
+                  tag_zorder=TAG_ZORDER):
     """Fetch + draw active WPC Mesoscale Precipitation Discussions (dashed teal
     polygons with 'MPD ###' tags) onto PlateCarree axis `ax`, filtered to `extent`
     (lon_min, lon_max, lat_min, lat_max) but NOT clipped -- a polygon that touches
@@ -1067,7 +1341,7 @@ def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
                 cen = ShpPolygon(max(rings, key=lambda r: ShpPolygon(r).area)).centroid
                 ax.text(cen.x, cen.y, f"MPD {num}", ha="center", va="center",
                         fontsize=8, fontweight="bold", color="white",
-                        zorder=mpd_zorder + 0.1, transform=ccrs.PlateCarree(),
+                        zorder=tag_zorder, transform=ccrs.PlateCarree(),
                         bbox=dict(boxstyle="round,pad=0.2", facecolor=MPD_COLOR,
                                   edgecolor="white", linewidth=0.8, alpha=0.9),
                         path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
@@ -1080,6 +1354,182 @@ def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True):
 
     log.info("WPC MPD overlay: %d mesoscale precip discussion(s) in view.", n_mpd)
     return {"mpds": n_mpd, "handles": list(handles.values())}
+
+
+# ---------------------------------------------------------------------------
+# Alert TEXT -- the identity + hazard wording that rides alongside the polygons,
+# so a chart (or the terminal) can name the products it just drew: which office
+# issued it, its VTEC event number, when it lapses, and what it warns about.
+# Everything here is PURE over already-fetched alerts -- no network.
+# ---------------------------------------------------------------------------
+def alert_summaries(alerts, limit=None):
+    """Drawn `alerts` ordered most-severe-first (the reverse of draw order), for
+    a chart panel or terminal listing. Optionally capped at `limit`. The dicts
+    are the same records draw_alerts consumes (see _alert_record)."""
+    ordered = sorted(alerts or [], key=lambda a: (-a.get("rank", 10), a.get("event", "")))
+    return ordered[:limit] if limit else ordered
+
+
+def _clip(text, n):
+    """`text` trimmed to n chars with an ellipsis, or '' if empty."""
+    t = " ".join((text or "").split())
+    return (t[: n - 1] + "…") if len(t) > n else t
+
+
+def alert_id_line(a, *, with_office=False):
+    """Headline row for one alert: event, product id and expiry --
+    'Severe Thunderstorm Warning  KTWC SV.W #0070  til 05:15Z'."""
+    bits = [a.get("event", "")]
+    if a.get("id"):
+        bits.append(a["id"])
+    if with_office and a.get("sender"):
+        bits.append(a["sender"])
+    if a.get("expires"):
+        bits.append(f"til {a['expires']}")
+    return "  ·  ".join(b for b in bits if b)
+
+
+def _extra_threats(a):
+    """The alert's threat tags MINUS the ones its hazard wording already says --
+    a Special Marine Warning for 'Waterspouts and wind gusts...' doesn't need a
+    '[waterspout possible]' tag bolted on. An escalation (OBSERVED, CONSIDERABLE,
+    CATASTROPHIC) is always kept: that's the part the prose usually buries."""
+    haz = (a.get("hazard") or "").lower()
+    keep = []
+    for t in a.get("threats") or []:
+        word, _, level = t.partition(" ")
+        if level.strip() == "possible" and word.rstrip("s") in haz:
+            continue
+        keep.append(t)
+    return keep
+
+
+def alert_hazard_line(a, *, max_chars=None):
+    """Detail row for one alert: the areas it covers and the hazard wording (plus
+    any threat tag the wording doesn't already carry). '' when the product
+    carries neither.
+
+    `max_chars=None` (the default) returns the FULL text -- the chart panel wraps
+    it to its column rather than truncating, so no warning reads as a stub. Pass
+    a width for a single-line context, where the prose is protected: a long tag
+    string must never squeeze the hazard down to 'Li… [damage considerable]'."""
+    haz = a.get("hazard") or ""
+    extra = _extra_threats(a)
+    if extra:
+        tags = f"[{', '.join(extra)}]"
+        if max_chars:
+            tags = _clip(tags, 34)
+            room = max(int(max_chars * 0.6), max_chars - len(tags) - 1)
+            haz = f"{_clip(haz, room)} {tags}" if haz else tags
+        else:
+            haz = f"{haz} {tags}" if haz else tags
+    # HAZARD first, areas after: a zone product can name thirty counties, and
+    # the wording is what the reader is after -- leading with the enumeration
+    # buries it (and pushes it off the end of a single-line context).
+    bits = []
+    if haz:
+        bits.append(_clip(haz, max_chars) if max_chars else haz)
+    if a.get("areas"):
+        bits.append(_clip(a["areas"], 30) if max_chars else a["areas"])
+    return "  ·  ".join(bits)
+
+
+def alert_short_id(a):
+    """'KLZK #0013' -- issuing office + VTEC event number only, for a roll-up
+    where the event name is already the group label. Falls back to the AWIPS id
+    ('SPSTAE') for the VTEC-less products."""
+    if a.get("office") and a.get("etn"):
+        return f"{a['office']} #{a['etn']}"
+    return a.get("id") or a.get("office") or "(no id)"
+
+
+def group_alert_ids(alerts):
+    """[(event, [short id, ...]), ...], most-severe-first -- the roll-up that
+    lets a chart NAME every product it had no room to detail. A busy CONUS
+    afternoon posts 150 alerts against the handful a panel can spell out; their
+    counties are hopeless (thousands of names, and the polygons already say
+    where), but their identifiers are not -- at ~11 characters each the whole
+    field fits in a few lines.
+
+    Ids are DEDUPED inside their group: one VTEC event is often filed as several
+    alerts (an office splits its zones across segments), and 'KTAE #0010' three
+    times running reads as an error rather than as coverage."""
+    groups = {}
+    for a in alert_summaries(alerts):        # severity order -> group order
+        ids = groups.setdefault(a["event"], [])
+        sid = alert_short_id(a)
+        if sid not in ids:
+            ids.append(sid)
+    return list(groups.items())
+
+
+def rollup_text(alerts, watches=(), *, prefix="also active"):
+    """One flowed string naming every alert in `alerts` (and SPC watch in
+    `watches`) by event group: 'also active -- Heat Advisory (15): KLZK #0013,
+    KBMX #0006, ...  ·  Flood Advisory (9): ...'. '' when there's nothing."""
+    bits = [f"{ev} ({len(ids)}): {', '.join(ids)}"
+            for ev, ids in group_alert_ids(alerts)]
+    ws = watch_summaries(watches)
+    if ws:
+        bits.append(f"SPC watches ({len(ws)}): "
+                    + ", ".join(f"WW #{w['number']}" for w in ws))
+    return f"{prefix} — " + "   ·   ".join(bits) if bits else ""
+
+
+def print_alert_summaries(alerts, *, printer=print, limit=None):
+    """Print a terminal block for the drawn alerts -- product id, issuing office,
+    valid window and the full hazard wording, most severe first. Returns the
+    number printed. Never raises."""
+    try:
+        items = alert_summaries(alerts, limit)
+    except Exception as e:
+        log.warning("Alert summary skipped (%s)", e)
+        return 0
+    if not items:
+        printer("  (no active watches/warnings in view)")
+        return 0
+    for a in items:
+        pid = a.get("id") or "(no VTEC id)"
+        win = f"{a.get('onset', '')} - {a.get('expires', '')}".strip(" -")
+        printer(f"  ▶ {a['event']}   {pid}"
+                + (f"   [{a['action']}]" if a.get("action") else ""))
+        printer(f"      {a.get('sender', '')}"
+                + (f"   valid {win}" if win else ""))
+        if a.get("areas"):
+            printer(f"      Area: {_clip(a['areas'], 150)}")
+        if a.get("hazard"):
+            printer(f"      Hazard: {_clip(a['hazard'], 220)}")
+        if a.get("threats"):
+            printer(f"      Tags: {', '.join(a['threats'])}")
+    extra = len(alerts) - len(items)
+    if extra > 0:
+        printer(f"  … +{extra} more not listed")
+    return len(items)
+
+
+def watch_summaries(watches):
+    """SPC watch dicts (from draw_spc_watches' 'watches_info') ordered
+    tornado-first, then by number."""
+    return sorted(watches or [], key=lambda w: (w.get("type") != "TOR",
+                                                w.get("number") or 0))
+
+
+def print_watch_summaries(watches, *, printer=print):
+    """Print a terminal block for the in-view SPC watches -- number, type, valid
+    window and the watch's own max hail/gust parameters. Returns the count."""
+    items = watch_summaries(watches)
+    if not items:
+        return 0
+    for w in items:
+        printer(f"  ▶ {w['label']}   WW #{w['number']}"
+                + ("   PDS" if w.get("is_pds") else ""))
+        win = f"{w.get('issued', '')} - {w.get('expires', '')}".strip(" -")
+        printer(f"      valid {win}" if win else "      (no valid window)")
+        if w.get("hazard"):
+            printer(f"      Hazard: {w['hazard']}")
+        if w.get("url"):
+            printer(f"      {w['url']}")
+    return len(items)
 
 
 # ---------------------------------------------------------------------------
@@ -1130,17 +1580,6 @@ def _extract_summary(text):
     return " ".join(m.group(1).split())
 
 
-def _fmt_z(iso):
-    """'HH:MMZ' from an ISO8601 UTC timestamp, or '' if unparseable."""
-    if not iso:
-        return ""
-    try:
-        s = str(iso).replace("Z", "+00:00")
-        return datetime.fromisoformat(s).astimezone(timezone.utc).strftime("%H:%MZ")
-    except Exception:
-        return ""
-
-
 def discussion_summaries(extent, *, fetch_text=True):
     """Active SPC MCDs + WPC MPDs intersecting `extent`, as compact summary dicts
     (ordered SPC then WPC) for the terminal / a chart panel:
@@ -1171,11 +1610,16 @@ def discussion_summaries(extent, *, fetch_text=True):
     return out
 
 
-def print_discussion_summaries(extent, *, printer=print, fetch_text=True):
+def print_discussion_summaries(extent, *, printer=print, fetch_text=True,
+                               items=None):
     """Print a compact terminal summary block for every active SPC MCD / WPC MPD
-    intersecting `extent`. Returns the number printed. Never raises."""
+    intersecting `extent`. Pass `items` (from discussion_summaries) to reuse an
+    already-fetched list -- the narrative costs one GET per discussion, so a
+    caller that already has them shouldn't pay twice. Returns the number
+    printed. Never raises."""
     try:
-        items = discussion_summaries(extent, fetch_text=fetch_text)
+        if items is None:
+            items = discussion_summaries(extent, fetch_text=fetch_text)
     except Exception as e:
         log.warning("Discussion summary skipped (%s)", e)
         return 0

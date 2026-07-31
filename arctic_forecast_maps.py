@@ -32,9 +32,10 @@ do is:
 GLOBAL MODELS ONLY
 ------------------
 Only ``gfs`` (default) and ``ecmwf`` are offered: NAM / HRRR / NAM-3km / RAP are
-CONUS-gridded and have no Arctic data. The convective / CONUS-radar products
-(refc, simsat, simwv, cprecip, smoke, haboob) are hrrr/nam3k-gated and are
-skipped by ``all``; you can still request them individually (they'll no-op).
+CONUS-gridded and have no Arctic data. The CAM-imagery / HRRR-tracer products
+(refc, simsat, simwv, smoke, smokecol) are hrrr/nam3k-gated and are skipped by
+``all``; you can still request them individually (they'll no-op). cprecip and
+haboob DO run on gfs, so ``all`` includes them.
 
 SAME ARCTIC CAVEATS AS THE ANALYSIS ADAPTER
 -------------------------------------------
@@ -72,10 +73,12 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # Global-coverage models only (polar data). fm's other keys are CONUS grids.
 GLOBAL_MODELS = ('gfs', 'ecmwf')
 
-# CONUS-radar / convective-only products (hrrr/nam3k-gated) — no Arctic data.
-# Skipped by `all`; still reachable individually so the CLI never lies about
-# what exists, they just fall through fm's own model gating.
-POLAR_DEAD = {'refc', 'simsat', 'simwv', 'smoke', 'smokecol', 'cprecip', 'haboob'}
+# CAM-imagery / HRRR-tracer products (hrrr/nam3k-gated in fm) — no Arctic
+# data. Skipped by `all`; still reachable individually so the CLI never lies
+# about what exists, they just fall through fm's own model gating. cprecip
+# and haboob are NOT here: both run on the default gfs (ACPCP / gust+dryness
+# gates are global fields), so `all` renders them over the Arctic box.
+POLAR_DEAD = {'refc', 'simsat', 'simwv', 'smoke', 'smokecol'}
 
 OUTPUT_BASE = os.path.join(os.getcwd(), 'output', 'arctic')
 
@@ -161,15 +164,29 @@ def main():
         try:
             fm.RUN_PIN = datetime.strptime(run_spec, '%Y%m%d%H').replace(tzinfo=timezone.utc)
         except ValueError:
-            logging.error(f"--run wants YYYYMMDDHH (got '{run_spec}').")
+            logging.error(f"--run needs a date and hour like 2026072812 (got '{run_spec}').")
             sys.exit(2)
 
     hours = fm._parse_fhr_spec(args.fhr, fm.MODELS[model]['max_fhr'])
     try:
         fm._resolve_run()
     except Exception as e:
-        logging.error(f"Could not resolve a {fm._md()['label']} cycle: {e}")
+        logging.error(f"Couldn't work out which {fm._md()['label']} run to use: {e}")
         sys.exit(1)
+
+    # Same one-shot preflights as fm.main(): snap hours onto what the feed
+    # posts (off-cadence GFS/ECMWF hours would render mislabeled neighbors)
+    # and explain the p6/p12/p24 window floor ONCE instead of skipping every
+    # frame with an INFO note and exiting 0 with no output.
+    hours = fm._preflight_hours(hours, args.command)
+    if not hours:
+        fm._explain_no_hours(args.command)
+        sys.exit(1)
+    if args.command in fm._WINDOW_FLOOR:
+        need, menu = fm._WINDOW_FLOOR[args.command]
+        if max(hours) < need or need > fm._cycle_max_fhr():
+            fm._explain_window_floor(need, menu)
+            sys.exit(1)
 
     # Multi-hour THREDDS politeness: declare the whole valid-time window so the
     # fetchers pull each level's range in one request (same trick as fm.main).
@@ -180,8 +197,9 @@ def main():
 
     def _dispatch(cmd):
         if cmd == 'all':
+            skip = POLAR_DEAD | fm._unsupported_products()
             for name, fn in fm.COMMANDS.items():
-                if name in POLAR_DEAD:
+                if name in skip:
                     continue
                 try:
                     fn()
@@ -201,15 +219,25 @@ def main():
     if animate:
         if args.command == 'all':
             logging.error("--animate needs a single product, not 'all'.")
-            return
+            sys.exit(2)
         if len(hours) < 2:
             logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
-            return
+            sys.exit(2)
         frames_dir = os.path.join(
             wm.OUTPUT_DIR, f"anim_arcfcst_{model}_{args.command}_"
             f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
         os.makedirs(frames_dir, exist_ok=True)
+        # Concurrent-loop guard: render every frame into a PRIVATE staging
+        # dir. The old scheme diffed the SHARED output dir by name+mtime, so
+        # two animations running at once stole each other's freshly written
+        # PNGs -- whichever loop collected first swallowed the other's frame.
+        real_out = wm.OUTPUT_DIR
+        stage_dir = os.path.join(frames_dir, ".stage")
+        os.makedirs(stage_dir, exist_ok=True)
+        wm.OUTPUT_DIR = stage_dir
 
+    import time as _time
+    t_start = _time.time()
     for i, h in enumerate(hours):
         fm.FHR = h
         fm.VALID_DT = (fm.RUN_DT + timedelta(hours=h)) if fm.RUN_DT else None
@@ -220,33 +248,55 @@ def main():
                   + (f"  (valid {fm.VALID_DT:%a %d %b %HZ})" if fm.VALID_DT else "")
                   + " =====", flush=True)
         os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        before = ({fn: os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                   for fn in os.listdir(wm.OUTPUT_DIR)} if animate else None)
         try:
             _dispatch(args.command)
         except Exception as e:
             logging.error(f"F{h:03d} failed: {e}")
             continue
         if animate:
-            def _is_new(fn):
-                if not fn.lower().endswith('.png'):
-                    return False
-                try:
-                    m = os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
-                except OSError:
-                    return False
-                return fn not in before or m > before[fn] + 0.5
-            for fn in sorted(f for f in os.listdir(wm.OUTPUT_DIR) if _is_new(f)):
+            # Everything in staging is OURS -- no shared-dir diff needed.
+            # Frame it, then park the still in the real output dir.
+            for fn in sorted(f for f in os.listdir(stage_dir)
+                             if f.lower().endswith('.png')):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
+                shutil.copy2(os.path.join(stage_dir, fn), dst)
+                os.replace(os.path.join(stage_dir, fn),
+                           os.path.join(real_out, fn))
                 frames.append(dst)
+            # Sidecars (e.g. .geo.json click-inspect georefs) follow their
+            # parked stills into the real output dir.
+            for fn in os.listdir(stage_dir):
+                src = os.path.join(stage_dir, fn)
+                if os.path.isfile(src):
+                    os.replace(src, os.path.join(real_out, fn))
 
     if animate:
+        wm.OUTPUT_DIR = real_out
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
             arc._finish_animation(frames_dir, frames, fps)   # reuse the AU/ARC encoder
         else:
             logging.error("Animation produced fewer than 2 frames; nothing to play.")
+            sys.exit(1)
+    else:
+        # Honest exit status (same rule as fm.main): no chart on disk = the
+        # run failed, and the GUI's 'Success.' banner keys off the exit code.
+        try:
+            produced = any(
+                fn.lower().endswith('.png')
+                and os.path.getmtime(os.path.join(wm.OUTPUT_DIR, fn))
+                >= t_start - 1.0
+                for fn in os.listdir(wm.OUTPUT_DIR))
+        except OSError:
+            produced = False
+        if not produced:
+            logging.error("No charts were produced — every requested "
+                          "product/frame failed (see the errors above).")
+            sys.exit(1)
 
 
 if __name__ == "__main__":

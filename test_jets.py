@@ -28,10 +28,11 @@ exec(re.search(r'^JET_AJ, JET_PFJ, JET_STJ = .*$', src, re.M).group(0), ns)
 for c in ['G', 'OMEGA', 'EARTH_RADIUS', 'JET_CLASS_NAMES', 'JET_CLASS_COLORS',
           'JET_SUP_COLOR', 'STJ_T500_MAX_C', 'AJ_T500_MAX_C',
           'STJ_LAT_MAX_DEG', 'AJ_LAT_MIN_DEG',
-          'STJ_CYC_DEMOTE_RADIUS_M', 'AJ_ANT_DEMOTE_RADIUS_M']:
+          'STJ_CYC_DEMOTE_RADIUS_M', 'AJ_ANT_DEMOTE_RADIUS_M',
+          'TC_CURV_RADIUS_M', 'JET_STAR_MIN_SEP_DEG']:
     grab_const(c)
 grab_block('JET_CLASS_PARAMS')
-for f in ['compute_cyclonic_curvature', 'classify_jet_airmass',
+for f in ['compute_cyclonic_curvature', 'classify_jet_airmass', 'jet_streak_levels', 'jet_fill_levels',
           'gradient_wind_speed_factor', 'select_jet_cores']:
     grab_def(f)
 
@@ -294,6 +295,103 @@ check('SH: 110-kt STJ max at 30S -> 1 STJ core',
 cores, _ = run_cores(20.0 + bump(120, -55, 50), CLS_S)
 check('SH: 70-kt AJ max at 55S -> seeded',
       len(cores) == 1 and cores[0]['cls'] == AJ)
+
+# ============ T5: regime trimming + the 2026-07-29 truncation ==========
+# These guard the failure mode where a summer chart rendered as a flat cyan
+# wash with no streak contours, no axis past 6 deg, and one lone star.
+streak_levels = ns['jet_streak_levels']
+fill_levels = ns['jet_fill_levels']
+
+# The bottom rung is the class MEMBERSHIP floor (what the legend advertises),
+# not the core floor -- a 70-kt field used to clear NO rung at all and the
+# whole ladder was skipped.
+lv = streak_levels(30000, PFJ, 70.3)
+check('weak regime (70 kt peak) -> PFJ ladder is non-empty',
+      len(lv) >= 1, f"got {lv}")
+check('weak-regime ladder starts at the PFJ membership floor (60 kt)',
+      lv and lv[0] == 60.0, f"got {lv}")
+check('weak-regime ladder subdivides so it is not one lonely ring',
+      len(lv) >= 2, f"got {lv}")
+check('every rung sits at or below the observed peak',
+      all(r <= 70.3 for r in lv), f"got {lv}")
+check('field below the class floor -> no ladder at all (honest empty)',
+      streak_levels(30000, PFJ, 45.0) == [], f"got {streak_levels(30000, PFJ, 45.0)}")
+strong = streak_levels(30000, PFJ, 175.0)
+check('strong regime keeps the full designed ladder',
+      all(r in strong for r in (80.0, 100.0, 120.0, 140.0, 160.0)), f"got {strong}")
+
+# Fill ceiling follows the regime; a January field still gets the full ramp.
+f_weak = fill_levels(np.array([[20.0, 70.3]]), 200)
+check('weak regime trims the fill ceiling below the 200-kt design max',
+      f_weak[-1] < 200, f"got top {f_weak[-1]}")
+check('weak-regime fill still spans the observed peak',
+      f_weak[-1] >= 70.3, f"got top {f_weak[-1]}")
+f_str = fill_levels(np.array([[20.0, 195.0]]), 200)
+check('strong regime keeps the full 200-kt ramp',
+      f_str[-1] == 200, f"got top {f_str[-1]}")
+check('fill ceiling never collapses on a calm field',
+      fill_levels(np.array([[10.0, 22.0]]), 200)[-1] >= 80, "min_ceiling breached")
+
+# The turning-radius retune must not weaken TC rejection. Rankine vortex,
+# 100 kt at RMW 50 km -- the thing the test exists to reject.
+LOt, LAt = np.meshgrid(np.arange(-70, -50, 0.1), np.arange(10, 30, 0.1))
+dxt = (LOt + 60.0) * 111.32 * np.cos(np.deg2rad(LAt))
+dyt = (LAt - 20.0) * 111.32
+rt = np.hypot(dxt, dyt)
+vt = 100.0 * np.where(rt < 50, rt / 50.0, (50.0 / np.maximum(rt, 1)) ** 0.5)
+cyc_tc = ns['compute_cyclonic_curvature'](
+    -vt * dyt / np.maximum(rt, 1e-6) / 1.94384,
+    vt * dxt / np.maximum(rt, 1e-6) / 1.94384, LAt, LOt)
+ring = (rt >= 40) & (rt <= 300) & (vt >= 45)
+flagged = ((cyc_tc > 1.0 / ns['TC_CURV_RADIUS_M']) & (vt >= 45) & ring)
+check('retuned turning-radius bar still flags the whole TC ring',
+      flagged.sum() == ring.sum(),
+      f"{100.0*flagged.sum()/ring.sum():.1f}% flagged")
+check('turning-radius bar is tight enough to spare a curved jet',
+      ns['TC_CURV_RADIUS_M'] <= 500e3, f"got {ns['TC_CURV_RADIUS_M']}")
+
+# Secondary maxima along one jet keep a star but never a second axis.
+GX3, GY3 = grid(20, 50, -125, -66)
+EXT = [-125, -66, 20, 50]
+CLS = np.full(GX3.shape, PFJ, dtype=np.uint8)
+# ~5.6 deg apart: inside the 6-deg same-class merge (so the weaker one is
+# folded and never seeds a second axis) but outside JET_STAR_MIN_SEP_DEG
+# (so it still earns a star). This is the upstream/downstream streak pair.
+wind_two = 20.0 + bump(-92, 37, 65) + bump(-85, 37, 68)
+cores, _ = run_cores(wind_two, CLS)
+seeds = [c for c in cores if c.get('seed', True)]
+stars = [c for c in cores if not c.get('seed', True)]
+check('two maxima on one jet -> both keep a star',
+      len(cores) == 2, f"got {len(cores)}")
+check('...but only one of them seeds an axis',
+      len(seeds) == 1 and len(stars) == 1,
+      f"{len(seeds)} seeds / {len(stars)} stars")
+check('a secondary star never lands on top of the seeded core',
+      all(np.hypot((s['lon'] - k['lon']) * np.cos(np.deg2rad(s['lat'])),
+                   s['lat'] - k['lat']) >= ns['JET_STAR_MIN_SEP_DEG']
+          for s in stars for k in seeds))
+
+# Weak-regime core fallback: nothing clears the core floor, but jet-grade
+# flow is plainly there -> label it rather than show an empty chart.
+wind_weak = 20.0 + bump(-90, 38, 48)          # peaks ~68 kt, PFJ floor is 80
+cores_no, _ = run_cores(wind_weak, CLS)
+core_thr_w = np.full(GX3.shape, 80.0)
+mask_thr_w = np.full(GX3.shape, 60.0)
+u_w = gaussian_filter(np.full(GX3.shape, 60.0), 1.0)
+v_w = gaussian_filter(np.zeros(GX3.shape), 1.0)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cores_fb = select_cores(GX3, GY3, wind_weak, u_w, v_w, CLS, core_thr_w,
+                            np.zeros(GX3.shape, bool), [], None, 30000,
+                            extent=EXT, mask_thr_eff=mask_thr_w)
+check('no fallback offered -> weak regime still yields no core',
+      len(cores_no) == 0, f"got {len(cores_no)}")
+check('fallback offered -> the jet that is there gets labelled',
+      len(cores_fb) >= 1, f"got {len(cores_fb)}")
+check('fallback still refuses flow below the membership floor',
+      len(select_cores(GX3, GY3, 20.0 + bump(-90, 38, 25), u_w, v_w, CLS,
+                       core_thr_w, np.zeros(GX3.shape, bool), [], None,
+                       30000, extent=EXT, mask_thr_eff=mask_thr_w)) == 0)
 
 print()
 print(f"{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")

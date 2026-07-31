@@ -18,8 +18,12 @@
 \setmonofont{texgyrecursor-regular.otf}[BoldFont=texgyrecursor-bold.otf, Scale=0.90]
 \setmathfont{texgyrepagella-math.otf}
 
+% headheight must cover the tallest header line plus the rule; fancyhdr asks for
+% 21.3pt and warns on EVERY page below that. The head box grows UPWARD into the
+% top margin (top= fixes the body, headsep fixes the gap), so raising it moves
+% nothing visible -- the rule and the running head stay exactly where they were.
 \usepackage[a4paper,inner=1.05in,outer=1.0in,top=1.1in,bottom=1.05in,
-            headheight=15pt]{geometry}
+            headheight=22pt]{geometry}
 \usepackage{microtype}
 \emergencystretch=3.2em
 \usepackage[english]{babel}
@@ -44,6 +48,14 @@
 \usetikzlibrary{arrows.meta,calc,positioning,shapes.geometric,backgrounds,fadings,shadows.blur}
 \usepackage{booktabs}
 \usepackage{tabularx}
+% The X columns are narrow enough that TeX cannot always justify a line without
+% stretching it, so every option table reported an underfull \hbox -- permanent
+% noise that buried the warnings worth reading. Raise the threshold INSIDE
+% tabularx only (output is byte-identical; nothing is being fixed by hiding it)
+% and leave the rest of the document reporting normally. The alternative is
+% ragged-right X columns, which removes the cause but restyles every table.
+\usepackage{etoolbox}
+\AtBeginEnvironment{tabularx}{\hbadness=10000\relax}
 \usepackage{array}
 \usepackage{enumitem}
 \setlist{itemsep=2pt,topsep=3pt,parsep=0pt}
@@ -125,6 +137,12 @@
 \newcommand{\uikey}[1]{\tikz[baseline=(k.base)]{\node[draw=frostrule,fill=frostmist,
   rounded corners=2pt,inner sep=2pt,font=\footnotesize\sffamily] (k) {#1};}}
 \newcommand{\menu}[1]{\textsf{\textbf{#1}}}   % menu/tab names
+
+% Screenshot-heavy chapters cannot always fill a page to the last line, and
+% book's default \flushbottom answers that by stretching the gaps between
+% paragraphs and figures (silently, and warning about the underfull \vbox).
+% End such pages a little short instead -- steadier spacing, no warning.
+\raggedbottom
 
 %======================================================================
 \begin{document}

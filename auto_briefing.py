@@ -40,6 +40,10 @@ except Exception:
 
 log = logging.getLogger("auto_briefing")
 try:
+    import fb_llm
+except Exception:
+    fb_llm = None
+try:
     import fb_paths
     OUTPUT_DIR = fb_paths.OUTPUT_DIR
 except Exception:
@@ -210,12 +214,14 @@ _SYS = (
 
 
 def llm_briefing(d, model=DEFAULT_MODEL):
-    """Claude-written AFD-style briefing, or None if the SDK/key is unavailable or
-    the call fails (caller falls back to the template)."""
-    try:
-        import anthropic
-    except ImportError:
-        log.info("anthropic SDK not installed — template briefing only")
+    """AFD-style briefing from whichever AI engine is configured, or None when
+    none is (the caller falls back to the template).
+
+    Unlike the other two discussion scripts this one has a real template path,
+    so None here is a soft degrade rather than a failure.
+    """
+    if fb_llm is None:
+        log.info("fb_llm unavailable — template briefing only")
         return None
     payload = {
         'location': d['place'], 'nws_office': d['office'],
@@ -227,27 +233,18 @@ def llm_briefing(d, model=DEFAULT_MODEL):
              'short': p['shortForecast'], 'detailed': p['detailedForecast']}
             for p in d['periods']],
     }
-    try:
-        client = anthropic.Anthropic()
-        resp = client.messages.create(
-            model=model, max_tokens=4000,
-            thinking={"type": "adaptive"},
-            system=_SYS,
-            output_config={"format": {"type": "json_schema", "schema": _SCHEMA}},
-            messages=[{"role": "user", "content":
-                       "Write the briefing from this data:\n\n"
-                       + json.dumps(payload, indent=1)}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), None)
-        if not text:
-            return None
-        out = json.loads(text)
-        out['engine'] = f"Claude ({model})"
-        return out
-    except Exception as e:                           # noqa: BLE001
-        log.warning("LLM briefing failed (%s: %s) — falling back to template",
-                    type(e).__name__, e)
+    # This used to hardcode thinking/output_config, which is a hard 400 on
+    # Haiku 4.5 — a model that IS in FrostByte's picker. fb_llm.tuning gates
+    # both on what the chosen model actually accepts.
+    res = fb_llm.complete(
+        system=_SYS,
+        user="Write the briefing from this data:\n\n" + json.dumps(payload, indent=1),
+        schema=_SCHEMA, max_tokens=4000, task="text", model_id=model)
+    if res is None:
         return None
+    out = res["data"]
+    out['engine'] = res["engine"]
+    return out
 
 
 # ===========================================================================

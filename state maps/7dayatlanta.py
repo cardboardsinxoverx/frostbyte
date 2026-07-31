@@ -9,7 +9,9 @@ import os
 import runpy
 import sys
 
-sys.argv = [sys.argv[0], "--city", "atlanta"]
+# Forward any extra flags (e.g. --discussion, --card) to the engine —
+# replacing argv outright would silently swallow them.
+sys.argv = [sys.argv[0], "--city", "atlanta"] + sys.argv[1:]
 runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "7dayrome.py"),
     run_name="__main__",

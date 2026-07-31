@@ -54,6 +54,7 @@ from PIL import Image as PILImage
 import math
 from matplotlib import patheffects
 import numpy as np
+import fb_banner        # broadcast banner (shared house header)
 from matplotlib.legend_handler import HandlerBase
 
 # Import Tropycal for active storm fetching
@@ -287,7 +288,8 @@ def fetch_composite_ir(extent, timeout=420):
             # Last non-empty stderr line: a fixed tail slice starts mid-traceback on
             # 3.12's caret lines and reads as garbage.
             _tail = [ln for ln in (r.stderr or '').strip().splitlines() if ln.strip()]
-            logging.error(f"Composite IR subprocess failed: {_tail[-1] if _tail else 'no stderr'}")
+            logging.error(f"The infrared composite step failed: "
+                          f"{_tail[-1] if _tail else 'no details reported'}")
             return None
         d = np.load(out_path)
         lon, lat, ir, ts = d['lon'].copy(), d['lat'].copy(), d['ir'].copy(), str(d['ts'])
@@ -473,6 +475,34 @@ def get_category_color(vmax_kt):
 
 def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
+
+
+# --- Storm labelling -------------------------------------------------------------
+# The ATCF id carries the number/basin tag ('EP072026' -> '07E') that NHC/CPHC keep
+# quoting alongside the name for the whole life of the system, so the map label
+# keeps it too instead of dropping it the moment the storm is named.
+_ATCF_BASIN_TAG = {'AL': 'L', 'EP': 'E', 'CP': 'C', 'WP': 'W', 'IO': 'W', 'SH': 'S'}
+
+
+def atcf_tag(atcf_id):
+    """'EP072026' -> '07E'. None when the id isn't a recognizable ATCF id."""
+    m = re.match(r'([A-Za-z]{2})(\d{2})\d{4}$', str(atcf_id or '').strip())
+    if not m:
+        return None
+    tag = _ATCF_BASIN_TAG.get(m.group(1).upper())
+    return f"{m.group(2)}{tag}" if tag else None
+
+
+def storm_map_label(name, atcf_id):
+    """Marker label for a designated TC: 'GENEVIEVE (07E)'. An unnamed system falls
+    back to the bare tag, and a name that already IS the tag isn't doubled up."""
+    nm = str(name or '').strip()
+    tag = atcf_tag(atcf_id)
+    if not nm or nm.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        return tag or nm or str(atcf_id or '')
+    if tag and tag.upper() not in nm.upper():
+        return f"{nm} ({tag})"
+    return nm
 
 
 def _make_label_placer(min_dx=5.0, min_dy=1.9, step=2.0, tries=6):
@@ -766,8 +796,10 @@ async def seven_day_outlook_EPAC(output_path):
                         ax.scatter(lon, lat, color=color, marker=marker, s=250, edgecolors='black',
                                    linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10)
 
-                    # Add the storm label below it
-                    ax.text(lon, lat - 1.5, f"{storm.name}\n{vmax} kt", color='white',
+                    # Add the storm label below it ('GENEVIEVE (07E)' -- name AND ATCF tag)
+                    _label = storm_map_label(getattr(storm, 'name', None),
+                                             getattr(storm, 'id', storm_id) or storm_id)
+                    ax.text(lon, lat - 1.5, f"{_label}\n{vmax} kt", color='white',
                             fontweight='bold', ha='center', path_effects=text_outline,
                             transform=ccrs.PlateCarree(), zorder=11)
                 except Exception as e:
@@ -804,6 +836,7 @@ async def seven_day_outlook_EPAC(output_path):
             plate_x = ax_x0 - 0.006
             plate_w = 0.40
             plate_h = 0.115
+            _hdr_mark = fb_banner.mark(fig)   # legacy header below is swapped for the banner
             fig.add_artist(FancyBboxPatch((plate_x, title_y - plate_h / 2), plate_w, plate_h,
                            boxstyle="round,pad=0,rounding_size=0.012", transform=fig.transFigure,
                            facecolor=GLASS_FILL, alpha=0.72, edgecolor=GLASS_ACCENT, linewidth=2.0,
@@ -835,6 +868,9 @@ async def seven_day_outlook_EPAC(output_path):
                 bx.text(0.5, 0.5, "FROSTBYTE", transform=bx.transAxes, ha='center', va='center',
                         color='white', fontsize=13, fontweight='bold', path_effects=text_outline)
 
+            fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
+                                            marker=_hdr_mark, byline=None)
+
             td_icon_path = os.path.join(icon_dir, 'tropical_depression.png')
             ts_icon_path = os.path.join(icon_dir, 'tropical_storm.png')
             hu_icon_path = os.path.join(icon_dir, 'hurricane.png')
@@ -863,8 +899,8 @@ async def seven_day_outlook_EPAC(output_path):
             leg = ax.legend(handles=legend_elements,
                       labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                               for h in legend_elements],
-                      handler_map=handler_map, loc='lower right',
-                      bbox_to_anchor=(badge_left - 0.012, band_bottom), bbox_transform=fig.transFigure,
+                      handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
+                      bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
                       fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                       fancybox=True, labelspacing=0.25, borderpad=0.6, handletextpad=0.4,
                       handlelength=1.0)
@@ -915,5 +951,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(seven_day_outlook_EPAC(output))
     except Exception as e:
-        logging.error(f"Fatal script execution error: {e}")
+        logging.error(f"The script hit an unexpected error and stopped: {e}")
         sys.exit(1)

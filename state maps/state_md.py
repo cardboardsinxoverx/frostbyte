@@ -33,15 +33,19 @@ import cartopy.crs as ccrs
 from shapely.geometry import Polygon as ShpPolygon
 
 import wwa_overlay as _wwa
+from fb_legend import attach_legend   # single-draw legend attach
 
 # state code -> (base module, base-map builder, state-polygon getter, full name)
 _STATES = {
-    "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",      "Georgia"),
-    "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",      "Alabama"),
-    "fl": ("fl_wx",     "build_fl_base_map", "get_florida_polygon",      "Florida"),
-    "la": ("la_wx",     "build_la_base_map", "get_louisiana_polygon",    "Louisiana"),
-    "ms": ("ms_wx",     "build_ms_base_map", "get_mississippi_polygon",  "Mississippi"),
-    "pa": ("pa_wx",     "build_pa_base_map", "get_pennsylvania_polygon", "Pennsylvania"),
+    "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",        "Georgia"),
+    "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",        "Alabama"),
+    "fl": ("fl_wx",     "build_fl_base_map", "get_florida_polygon",        "Florida"),
+    "la": ("la_wx",     "build_la_base_map", "get_louisiana_polygon",      "Louisiana"),
+    "ms": ("ms_wx",     "build_ms_base_map", "get_mississippi_polygon",    "Mississippi"),
+    "pa": ("pa_wx",     "build_pa_base_map", "get_pennsylvania_polygon",   "Pennsylvania"),
+    "tn": ("tn_wx",     "build_tn_base_map", "get_tennessee_polygon",      "Tennessee"),
+    "sc": ("sc_wx",     "build_sc_base_map", "get_south_carolina_polygon", "South Carolina"),
+    "nc": ("nc_wx",     "build_nc_base_map", "get_north_carolina_polygon", "North Carolina"),
 }
 
 
@@ -72,12 +76,17 @@ def _clip_to_state(poly_coords, state_poly):
 # The state base maps dim everything OUTSIDE the state with a "spotlight" veil at
 # zorder 6.5 (add_non_<st>_veil). To make the out-of-state extent read, the whole
 # discussion is drawn ABOVE that veil (else it's washed out and looks clipped to
-# the state); reference cities/labels sit at zorder 20+, so these stay under them.
+# the state).
+#
+# The 'MD ###' STAMP is the exception: it goes above the reference layers too
+# (city dots 20, city labels 21), because the number is the product's name and a
+# road or town label crossing it makes it unreadable. It stays under the urban
+# key (26) and the map legend (101).
 _TINT_Z = 6.58          # faint whole-polygon tint (out-of-state reads dimly)
 _IN_FILL_Z = 6.72       # opaque in-state fill
 _IN_HATCH_Z = 6.73      # in-state hatch
 _LINE_Z = 6.75          # the TRUE discussion boundary (dashed)
-_TAG_Z = 6.80
+_TAG_Z = 25.0           # the 'MD ###' stamp -- see below
 _HATCH = "///"          # in-state emphasis texture
 
 
@@ -211,10 +220,21 @@ def generate_state_md(state):
                 label="WPC Mesoscale Precip Disc."))
     print(f"  {n_mcd} SPC MCD(s), {n_mpd} WPC MPD(s) touching {state.upper()}.")
 
-    # Full discussion narrative -> terminal (the multi-paragraph SUMMARY home).
+    # Discussion narrative: onto the plate BELOW the map (each discussion's
+    # number, valid window, 'Concerning' and its full SUMMARY paragraph) and,
+    # unabridged, to the terminal. Fetched ONCE and shared -- the narrative
+    # costs a GET per discussion.
     print("• Active discussions (summary):", flush=True)
+    md_panel = None
     try:
-        _wwa.print_discussion_summaries(extent)
+        md_items = _wwa.discussion_summaries(extent, fetch_text=True)
+        _wwa.print_discussion_summaries(extent, items=md_items)
+        try:
+            import state_hazard_panel as _hazard_panel
+            md_panel = _hazard_panel.build_md_block(md_items,
+                                                    state=state.upper())
+        except Exception as _e:
+            logging.warning(f"Discussion plate skipped: {_e}")
     except Exception as e:
         logging.warning(f"discussion summary skipped: {e}")
 
@@ -233,7 +253,7 @@ def generate_state_md(state):
             t.set_fontweight("bold")
         if outline_legend:
             outline_legend(leg, accent="#B026FF")
-        ax.add_artist(leg)
+        attach_legend(ax, leg)
     else:
         ax.text(0.5, 0.5, "No Active Mesoscale\nDiscussions", transform=ax.transAxes,
                 ha="center", va="center", fontsize=20, fontweight="bold", color="white",
@@ -241,8 +261,14 @@ def generate_state_md(state):
                                       edgecolor="white", linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground="black")])
 
+    # Base-layer key on its own plate; getattr-guarded like the other
+    # optional base hooks so an un-ported state module can't break the map.
+    _urban_legend = getattr(base, "add_urban_area_legend", None)
+    if _urban_legend:
+        _urban_legend(ax)
+
     print("• Saving...", flush=True)
-    save_fig(fig, f"{state}_md")
+    save_fig(fig, f"{state}_md", panel=md_panel)
     print("✅ MD map complete.\n")
 
 
