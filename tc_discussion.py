@@ -824,10 +824,16 @@ _ENV_UV_LEVS = (200, 300, 500, 850)
 _ENV_RH_LEVS = (500, 700)
 
 
-def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
+def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
     """One GFS forecast subset around (clat, clon) at hour `fhr`: u/v at
     200/300/500/850, RH at 700/500, skin temperature + land mask. Returns
-    {lat, lon, u{lev}, v{lev}, rh{lev}, sst_k, lsm} or None."""
+    {lat, lon, u{lev}, v{lev}, rh{lev}, sst_k, lsm} or None.
+
+    Every failure is non-fatal by design — a tau NOMADS has not posted yet is
+    routine. But the reason is appended to `errs` when one is given, because
+    "returned None" covers both that routine gap and a broken install, and the
+    caller is the only place with enough context to tell them apart.
+    """
     half = 8.0
     lev_q = "".join(f"&lev_{l}_mb=on" for l in
                     sorted(set(_ENV_UV_LEVS) | set(_ENV_RH_LEVS)))
@@ -840,12 +846,18 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
            f"&toplat={la1:.2f}&bottomlat={la0:.2f}")
     q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
          f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{fhr:03d}{var_q}{lev_q}{box}")
+    def _fail(msg):
+        if errs is not None:
+            errs.append(msg)
+        log.debug("env box f%03d: %s", fhr, msg)
+        return None
+
     try:
         r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
-    except Exception:
-        return None
+    except Exception as e:                                # noqa: BLE001
+        return _fail(f"fetch: {type(e).__name__}: {e}")
     if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
-        return None
+        return _fail(f"fetch: HTTP {r.status_code}, {len(r.content)} bytes")
     import tempfile
     import xarray as xr
     tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
@@ -874,8 +886,12 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
             sst_k, lsm = sst_k[::-1], lsm[::-1]
         out = {"lat": lat, "lon": lon, "u": u, "v": v, "rh": rh,
                "sst_k": sst_k, "lsm": lsm}
-    except Exception:
-        out = None
+    except Exception as e:                                # noqa: BLE001
+        # This is where a missing cfgrib lands, and it looked identical to a
+        # NOMADS gap until the reason was carried out of here: xarray raises
+        # ValueError("unrecognized engine 'cfgrib'") from open_dataset rather
+        # than ImportError at import time, so nothing upstream notices.
+        out = _fail(f"decode: {type(e).__name__}: {e}")
     finally:
         try:
             os.unlink(tf.name)
@@ -915,15 +931,22 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     magnitude + heading, 700-500 RH, water-only SST within ~150 nm, and the
     850/500/300 steering flow. All means over the 3-7 degree annulus except
     SST (10-150 nm disc, land masked). Non-fatal: None when fewer than three
-    taus could be sampled (NOMADS holds ~10 days of GFS)."""
+    taus could be sampled (NOMADS holds ~10 days of GFS).
+
+    Requires cfgrib in the running interpreter — FrostByte's own .venv has it,
+    but a bare `python3 tc_discussion.py` on a system Python may not, and the
+    symptom is this returning None with every environmental field missing from
+    the discussion. That case now logs the cause at warning level instead of
+    reading as "NOMADS had nothing".
+    """
     if not ofcl:
         return None
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
                              "sst_c", "steering_kt", "steering_toward")}
-    taus = []
+    taus, errs = [], []
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
-        box = _gfs_env_box(la, lo, cycle, tau)
+        box = _gfs_env_box(la, lo, cycle, tau, errs=errs)
         if box is None:
             continue
         if progress:
@@ -949,6 +972,18 @@ def fetch_env_derived(ofcl, cycle, progress=None):
             diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
         taus.append(tau)
     if len(taus) < 3:
+        # Losing the whole environment block is the single most damaging silent
+        # failure in this module — the discussion still writes, it just argues
+        # without any physics and says the fields were unavailable. Name the
+        # cause loudly enough to be actionable. One line per distinct reason:
+        # every tau failing identically is a configuration problem, a scatter
+        # of different ones is genuinely missing data.
+        if errs:
+            uniq = sorted(set(errs))
+            log.warning("derived environment unavailable — %d of %d taus "
+                        "sampled. Cause: %s%s", len(taus), len(ofcl), uniq[0],
+                        "" if len(uniq) == 1
+                        else f" (+{len(uniq) - 1} other reason(s))")
         return None
     return {
         "cycle": cycle.strftime("%Y-%m-%d %HZ"),
