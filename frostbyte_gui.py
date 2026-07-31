@@ -4497,6 +4497,17 @@ class WeatherLauncherApp(QMainWindow):
         """Logical name of main tab `i` (un-escapes the && ampersand)."""
         return self.tabs.tabText(i).replace("&&", "&")
 
+    @staticmethod
+    def _sub_tab_name(sub, i=None):
+        """Logical name of a SUB-tab, un-escaped the same way `_tab_name` does
+        for the main strip. The sub-strips escape "&" on the way in (see
+        setup_specialty_plots_tab), so every read back through here."""
+        if sub is None:
+            return ""
+        if i is None:
+            i = sub.currentIndex()
+        return sub.tabText(i).replace("&&", "&")
+
     def _goto_tab(self, name):
         for i in range(self.tabs.count()):
             if self._tab_name(i) == name:
@@ -4942,13 +4953,13 @@ class WeatherLauncherApp(QMainWindow):
                    "overseas region. Pick a category, then a product.")
         elif tab == "Specialty Plots":
             sub = getattr(self, "specialty_subtabs", None)
-            name = sub.tabText(sub.currentIndex()) if sub is not None else ""
+            name = self._sub_tab_name(sub)
             msg = SPECIALTY_SUBTAB_HINTS.get(
                 name, "Specialty Plots — soundings, meteograms, tropical, climate, "
                       "hydrology, snow and space-weather plots.")
         elif tab == "Satellite & Radar":
             sub = getattr(self, "satrad_subtabs", None)
-            name = sub.tabText(sub.currentIndex()) if sub is not None else ""
+            name = self._sub_tab_name(sub)
             msg = SATRAD_SUBTAB_HINTS.get(name, TAB_HINTS.get(tab, ""))
         else:
             msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
@@ -10356,7 +10367,7 @@ class WeatherLauncherApp(QMainWindow):
         if sub is None:
             return
         for i in range(sub.count()):
-            if sub.tabText(i) == tab_name:
+            if self._sub_tab_name(sub, i) == tab_name:
                 sub.setCurrentIndex(i)
                 return
 
@@ -10368,7 +10379,7 @@ class WeatherLauncherApp(QMainWindow):
         sub = getattr(self, "specialty_subtabs", None)
         if view is None or sub is None:
             return
-        name = sub.tabText(sub.currentIndex())
+        name = self._sub_tab_name(sub)
         view.page().runJavaScript(f"setMode({json.dumps(name)})")
 
     # Combos the hub's "set" payloads may aim, and line-edits its "point"
@@ -10473,7 +10484,12 @@ class WeatherLauncherApp(QMainWindow):
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
             spl.setAlignment(Qt.AlignmentFlag.AlignTop)
-            sub.addTab(sp, name)
+            # Escape "&" the way the main strip does. Qt reads a lone "&" as an
+            # Alt-mnemonic marker and hides it, underlining the NEXT character
+            # -- and here that next character is a space, so "Space & Astro"
+            # came out drawn as "Space_Astro". _sub_tab_name() un-escapes on the
+            # way back out, so the dict keys below stay the logical names.
+            sub.addTab(sp, name.replace("&", "&&"))
             sub_pages[name] = spl
 
         # --- Aviation: Skew-T + Cross-section ---
