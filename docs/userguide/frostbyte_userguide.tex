@@ -22,7 +22,7 @@
 % 21.3pt and warns on EVERY page below that. The head box grows UPWARD into the
 % top margin (top= fixes the body, headsep fixes the gap), so raising it moves
 % nothing visible -- the rule and the running head stay exactly where they were.
-\usepackage[a4paper,inner=1.05in,outer=1.0in,top=1.1in,bottom=1.05in,
+\usepackage[a4paper,landscape,inner=1.05in,outer=1.0in,top=1.1in,bottom=1.05in,
             headheight=22pt]{geometry}
 \usepackage{microtype}
 \emergencystretch=3.2em
@@ -63,10 +63,14 @@
 \tcbuselibrary{skins,breakable}
 
 %---- Screenshot helper: framed figure ----
-\newcommand{\shot}[4][0.9]{%
+% The optional width fraction is accepted (old call sites pass it) but ignored:
+% in landscape every shot renders as large as the page allows -- full text
+% width, capped only so the frame plus caption still fits a page.
+\newcommand{\shot}[4][1.0]{%
   \begin{figure}[htbp]\centering
     \setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.7pt}%
-    {\color{frostrule}\fbox{\includegraphics[width=#1\textwidth]{#2}}}%
+    {\color{frostrule}\fbox{\includegraphics[width=\dimexpr\textwidth-1.4pt\relax,
+      height=0.82\textheight,keepaspectratio]{#2}}}%
     \caption{#3}\label{#4}%
   \end{figure}}
 
