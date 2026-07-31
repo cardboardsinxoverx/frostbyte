@@ -10,12 +10,16 @@
 # so running this on ONE machine captures the complete verification record.
 #
 # Recommended crontab (10 min after each 6-hourly synoptic cycle posts):
-#   10 1,7,13,19 * * *  /media/evan/Main/frostbyte/frostbyte_project/collect_fbyt_verify.sh >> /media/evan/Main/frostbyte/frostbyte_project/fbyt_verify.log 2>&1
+#   10 1,7,13,19 * * *  /mnt/fast/frostbyte_project/collect_fbyt_verify.sh >> /mnt/fast/frostbyte_project/fbyt_verify.log 2>&1
 # Safe to run by hand too:  ./collect_fbyt_verify.sh          (auto-discover)
 #                           ./collect_fbyt_verify.sh AL092026 (explicit ids)
 set -uo pipefail
 
-PROJ="/media/evan/Main/frostbyte/frostbyte_project"
+# Self-locating, same idiom as the .deb launcher: resolve through any symlink to
+# the real checkout. Hardcoding a path meant cron silently depended on whatever
+# that path happened to point at. Override with FROSTBYTE_PROJ if you ever want
+# to drive a different checkout.
+PROJ="${FROSTBYTE_PROJ:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)}"
 PY="$PROJ/.venv-1/bin/python3"
 LOG="$PROJ/fbyt_verify.log"
 

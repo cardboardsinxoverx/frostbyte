@@ -9,9 +9,13 @@
 # Installed via crontab (every 30 min). Safe to run by hand too:  ./watch_wpac.sh
 set -uo pipefail
 
-PROJ="/media/evan/Main/frostbyte/frostbyte_project"
+# Self-locating, same idiom as the .deb launcher: resolve through any symlink to
+# the real checkout. Hardcoding a path meant cron silently depended on whatever
+# that path happened to point at. Override with FROSTBYTE_PROJ if you ever want
+# to drive a different checkout.
+PROJ="${FROSTBYTE_PROJ:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)}"
 PY="$PROJ/.venv-1/bin/python3"
-OUT="$PROJ/output"              # where tropical_wpac.py drops <ID>_*.png plots
+OUT="$PROJ/output"              # NRL microwave frames go to $OUT/mw (sat_tcweb --out-dir)
 LOG="$PROJ/watch_wpac.log"
 STATE="$PROJ/watch_state"       # per-cycle "already plotted" markers live here
 # NRL passive-microwave products to auto-grab per storm (override via env).
@@ -46,6 +50,16 @@ fi
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
 # current synoptic cycle (floor to 6h) → dedup key: replot on fresh guidance, not every 30 min
 H=$(date -u +%H); CYC=$(printf '%s%02d' "$(date -u +%Y%m%d)" $(( 10#$H / 6 * 6 )))
+
+# --- where the plot suite actually lands -------------------------------------
+# b26806a nested product output under <root>/<tool>/<YYYYMMDD>/, so tropical_wpac.py
+# writes via fb_paths.output_dir() -- NOT the flat output/ this script used to scan.
+# Ask fb_paths for the root rather than rebuilding the path here, so FROSTBYTE_OUTPUT
+# and the installed-app layout are both honoured. Fall back to the old flat dir if
+# the import fails (bad venv) -- worst case we're no worse off than before.
+PLOTROOT="$("$PY" -c 'import fb_paths; print(fb_paths.OUTPUT_DIR)' 2>/dev/null)" || PLOTROOT=""
+[ -n "$PLOTROOT" ] || PLOTROOT="$OUT"
+PLOTDIR="$PLOTROOT/tropical_wpac"
 
 echo "==== $STAMP  cycle=$CYC  watch=[${WATCH[*]}] ====" >> "$LOG"
 
@@ -97,8 +111,11 @@ for SID in "${WATCH[@]}"; do
     REF="$(mktemp)"     # timestamp reference; find -newer is reliable here, -newermt is not
     "${CAP[@]}" "$PY" tropical_wpac.py spaghetti_wpac "$SID" false true >> "$LOG" 2>&1
     # The plotter prints "Success." even on failure, so verify by the PNGs it actually
-    # dropped into output/ (named <ID>_*.png) rather than trusting its exit text.
-    mapfile -t NEWPNGS < <(find "$OUT" -maxdepth 1 -name "${SID}_*.png" -newer "$REF" \
+    # dropped (named <ID>_*.png) rather than trusting its exit text. Recurse instead of
+    # -maxdepth 1: the files sit one level down in a <YYYYMMDD>/ dir, and recursing also
+    # catches a render that crosses local midnight into the next day's folder. -newer
+    # scopes this to the run we just made, so the pre-b26806a files can never match.
+    mapfile -t NEWPNGS < <(find "$PLOTDIR" -type f -name "${SID}_*.png" -newer "$REF" \
                                 -printf '%f\n' 2>/dev/null | sort)
     rm -f "$REF"
 
@@ -106,8 +123,8 @@ for SID in "${WATCH[@]}"; do
         touch "$MARK"
         MAIN=$(printf '%s\n' "${NEWPNGS[@]}" | grep -m1 'model_track_guidance' \
                || printf '%s' "${NEWPNGS[0]}")
-        echo "  $SID: DONE → ${#NEWPNGS[@]} plots in output/ (map: $MAIN)" >> "$LOG"
-        notify "FrostByte: $SID plotted" "${#NEWPNGS[@]} plots in output/ — $MAIN"
+        echo "  $SID: DONE → ${#NEWPNGS[@]} plots in ${PLOTDIR#"$PROJ/"}/ (map: $MAIN)" >> "$LOG"
+        notify "FrostByte: $SID plotted" "${#NEWPNGS[@]} plots — $MAIN"
     else
         echo "  $SID: a-deck present but plot produced no PNG (parser found nothing usable)" >> "$LOG"
         notify "FrostByte: $SID has data" "a-deck posted but no plot yet — worth a manual look"
