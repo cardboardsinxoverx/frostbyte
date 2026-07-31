@@ -21,13 +21,19 @@ only restate numbers you can already read off the cone.
 
 DATA (all public, no credentials):
   * NHC CurrentStorms.json  — the active-storm list (Atlantic / EPac / CPac)
-  * ATCF b-deck             — observed track: past positions, intensity, motion
+  * ATCF b-deck             — observed track: past positions, intensity, motion,
+                              and the core's size (RMW, eye, wind radii)
   * ATCF a-deck             — model guidance + the official (OFCL) forecast
   * NHC public advisory     — watches/warnings text
+  * NRL tcweb (sat_tcweb)   — passive-microwave imagery, read by a small vision
+                              call for eyewall structure. Optional in every
+                              sense: Claude-only, intermittent, and skipped
+                              entirely with --no-microwave.
 
 USAGE:
   python3 tc_discussion.py --list
   python3 tc_discussion.py <storm-id|name> [out.png] [--model ID] [--json]
+  python3 tc_discussion.py <storm-id|name> --no-microwave
 """
 import os
 import re
@@ -36,6 +42,7 @@ import math
 import gzip
 import json
 import html
+import base64
 import textwrap
 import logging
 import argparse
@@ -311,9 +318,23 @@ def _coord(tok):
     return -v if tok[-1].upper() in ('S', 'W') else v
 
 
+def _col(f, i):
+    """Column `i` as a positive number, or None. ATCF pads unanalyzed numeric
+    fields with 0, so a zero here means "not measured", not "zero nautical
+    miles" — collapsing both to None keeps a missing radius out of the trends."""
+    return (_num(f[i]) or None) if len(f) > i else None
+
+
 def parse_atcf(text):
     """ATCF rows -> dicts. Only the leading fixed columns are read, because the
-    trailing ones drift between producers and we don't need them."""
+    trailing ones drift between producers and we don't need them.
+
+    The one exception is the structure block (wind radii, radius of maximum
+    wind, eye diameter). Those DO sit past the stable prefix, so every one is
+    best-effort and may come back None — but NHC and JTWC agree on their
+    placement in a b-deck BEST line, and they are the only public record of how
+    big the core is. Without them there is no way to see an eyewall replacement.
+    """
     rows = []
     for line in (text or "").splitlines():
         f = [x.strip() for x in line.split(',')]
@@ -331,6 +352,12 @@ def parse_atcf(text):
             'lat': lat, 'lon': lon, 'vmax': _num(f[8]),
             'mslp': _num(f[9]) if len(f) > 9 else None,
             'type': f[10] if len(f) > 10 else '',
+            # Structure. `rad` is which wind threshold this row's quadrant radii
+            # describe (34 / 50 / 64 kt) — the reason a b-deck repeats each fix.
+            'rad': _col(f, 11),
+            'quads': [_col(f, i) for i in (13, 14, 15, 16)] if len(f) > 16 else [],
+            'rmw': _col(f, 19),
+            'eye': _col(f, 21),
         })
     return rows
 
@@ -426,6 +453,102 @@ def observed_history(bdeck_rows, hours=48):
         out['motion'] = {'toward': _compass(brg), 'bearing_deg': round(brg),
                          'speed_kt': round(d_nm / dt_h, 1)}
     return out
+
+
+def core_structure(bdeck_rows, hours=36):
+    """How the core's SIZE has evolved — the b-deck's record of storm structure.
+
+    Intensity alone cannot distinguish an eyewall replacement from plain
+    environmental weakening: both show a falling peak wind. The difference is in
+    the size fields, and an eyewall replacement writes a specific fingerprint
+    across them — the radius of maximum wind jumps outward as an outer
+    convective ring takes over from the collapsing inner eyewall, the peak wind
+    falls while the 34- and 50-kt radii EXPAND (the wind field broadens even as
+    it flattens), and the peak recovers once the new eyewall contracts. Ordinary
+    shear- or SST-driven weakening decays the wind field instead of growing it.
+
+    Returns None when the deck carries no structure at all, which is normal for
+    a weak or newly numbered system.
+    """
+    # One fix per cycle per wind threshold. RMW and eye repeat identically on
+    # all three rows of a fix; the quadrant radii are what differ.
+    fixes = {}
+    for r in bdeck_rows:
+        if r['tech'] not in ('BEST', 'CARQ') or r['tau'] != 0:
+            continue
+        fx = fixes.setdefault(r['cycle'], {'vmax': r['vmax'], 'rmw': None,
+                                           'eye': None, 'rad': {}})
+        fx['rmw'] = fx['rmw'] or r.get('rmw')
+        fx['eye'] = fx['eye'] or r.get('eye')
+        quads = [q for q in (r.get('quads') or [])]
+        if r.get('rad') in (34, 50, 64) and any(q for q in quads):
+            # Mean over all four quadrants is the conventional "mean radius" —
+            # a quadrant with no winds at this threshold is a real zero, not a
+            # gap, so it belongs in the average. Max carries the asymmetry.
+            vals = [q or 0 for q in quads]
+            fx['rad'][r['rad']] = {'mean': round(sum(vals) / 4.0),
+                                   'max': max(vals)}
+
+    if not fixes:
+        return None
+    times = sorted(fixes)
+    cutoff = times[-1] - timedelta(hours=hours)
+    recent = [t for t in times if t >= cutoff]
+
+    def _snap(t):
+        fx = fixes[t]
+        out = {'time': t.strftime("%d/%H%MZ"), 'vmax_kt': fx['vmax'],
+               'rmw_nm': fx['rmw'], 'eye_diameter_nm': fx['eye']}
+        for thr in (34, 50, 64):
+            got = fx['rad'].get(thr)
+            out[f'r{thr}_mean_nm'] = got['mean'] if got else None
+            out[f'r{thr}_max_nm'] = got['max'] if got else None
+        return out
+
+    series = [_snap(t) for t in recent]
+    if not any(s['rmw_nm'] or s['r34_mean_nm'] for s in series):
+        return None
+
+    def _delta(back_h):
+        """Change from the fix nearest `back_h` hours ago to the newest one."""
+        target = times[-1] - timedelta(hours=back_h)
+        prior = [t for t in times if t <= target]
+        if not prior:
+            return None
+        a, b = _snap(prior[-1]), series[-1]
+        keys = ('vmax_kt', 'rmw_nm', 'r34_mean_nm', 'r50_mean_nm', 'r64_mean_nm')
+        d = {k: (b[k] - a[k]) for k in keys
+             if a.get(k) is not None and b.get(k) is not None}
+        return {'from': a['time'], **d} if len(d) > 1 else None
+
+    vmaxes = [s['vmax_kt'] for s in series if s['vmax_kt'] is not None]
+    return {
+        'fixes': series,
+        'change_12h': _delta(12),
+        'change_24h': _delta(24),
+        'peak_vmax_kt_in_window': max(vmaxes) if vmaxes else None,
+        'window_hours': hours,
+        # Reference facts, stated rather than left to recall — the same reason
+        # observed_history ships the RI threshold in the payload. These are
+        # inputs to an inference, NOT a finding: nothing here says a cycle is
+        # underway, only what the literature says the numbers would look like.
+        'structure_reference': {
+            'rmw_nm': "radius of maximum wind — the distance from the center to "
+                      "the eyewall. Analyzed, often from aircraft or microwave; "
+                      "absent when nobody measured it.",
+            'eye_diameter_nm': "analyzed eye diameter. Rarely populated in a "
+                               "b-deck — treat its absence as no information.",
+            'r34_r50_r64_nm': "mean and maximum radius of 34-, 50- and 64-kt "
+                              "winds — the size of the wind field, independent "
+                              "of the peak wind at the center.",
+            'eyewall_replacement_climatology': (
+                "Concentric eyewall cycles are essentially confined to intense "
+                "cyclones: they are rare below about 100 kt and most common "
+                "above 115 kt. A cycle typically runs 12-36 h and costs 10-25 kt "
+                "at the peak while broadening the wind field, and the storm "
+                "often re-intensifies afterward with a larger eye."),
+        },
+    }
 
 
 def official_forecast(adeck_rows, cycle):
@@ -840,6 +963,184 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     }
 
 
+# ===========================================================================
+# MICROWAVE STRUCTURE (vision pre-pass)
+# ===========================================================================
+# The b-deck says how big the core is; only passive microwave says how many
+# eyewalls it has. 85-91 GHz sees the ice scattering of the eyewall THROUGH the
+# cirrus canopy that blinds infrared, so a concentric pair — inner ring, clear
+# moat, outer ring — is directly visible where IR shows one featureless shield.
+#
+# This is deliberately a SEPARATE, small call rather than an image attached to
+# the discussion itself. Vision is Claude-only (the bundled local model is
+# text-only), and folding the image into the main request would force the whole
+# discussion onto Claude on installs that run local-first. Instead the image is
+# read here, and its finding enters the discussion as one more data field that
+# either backend can reason over — absent, like SHIPS or the derived fields,
+# whenever it cannot be had.
+_MW_HIGH = ('color89', 'color91', '89pct', '91pct')     # eyewall detector
+_MW_LOW = ('color37', '37pct')                          # low-level ring
+
+_MW_SYS = (
+    "You are reading a passive-microwave image of a tropical cyclone to report "
+    "its CONVECTIVE STRUCTURE. Report only what the image shows.\n\n"
+    "The 85-99 GHz products (89 GHz, 91 GHz, PCT) map ice scattering: deep "
+    "convection is the red/orange, and an eyewall appears as a ring of it "
+    "around a warm (cyan/blue) eye. The 37 GHz color product maps low-level "
+    "liquid water, where a closed cyan ring marks a consolidated inner core.\n\n"
+    "What matters most: how many convective rings are there? ONE ring around "
+    "the eye is a single eyewall. TWO roughly concentric rings separated by a "
+    "gap of suppressed convection — a moat — is a concentric (double) eyewall, "
+    "the structure of an eyewall replacement cycle. An outer band that spirals "
+    "rather than closes is NOT a concentric eyewall; say so if that is what you "
+    "see. Use the latitude/longitude grid drawn on the image to estimate radii "
+    "in nautical miles (1 degree of latitude = 60 nm).\n\n"
+    "Do not forecast, do not estimate intensity, and do not infer anything the "
+    "image does not show. If the pass clips the center, the swath edge cuts the "
+    "core, or the structure is genuinely ambiguous, say 'indeterminate' and "
+    "explain why — an honest non-answer is worth more here than a guess."
+)
+
+_MW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "eyewall_structure": {
+            "type": "string",
+            "enum": ["single closed eyewall", "concentric (double) eyewall",
+                     "open or partial eyewall", "no eyewall", "indeterminate"]},
+        "moat_present": {"type": "boolean"},
+        "inner_eyewall_radius_nm": {"type": "string"},
+        "outer_ring_radius_nm": {"type": "string"},
+        "description": {"type": "string"},
+        "confidence": {"type": "string",
+                       "enum": ["high", "moderate", "low"]},
+    },
+    "required": ["eyewall_structure", "moat_present", "inner_eyewall_radius_nm",
+                 "outer_ring_radius_nm", "description", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _mw_encode(pil_img, max_px=1024):
+    """PIL image -> {'media_type','data'} for fb_llm, downscaled. Full-size NRL
+    frames are ~1500 px square; past ~1024 the extra pixels cost tokens without
+    resolving anything a ring-versus-no-ring read needs."""
+    im = pil_img
+    if max(im.size) > max_px:
+        scale = max_px / float(max(im.size))
+        im = im.resize((max(1, int(im.size[0] * scale)),
+                        max(1, int(im.size[1] * scale))))
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return {"media_type": "image/jpeg",
+            "data": base64.b64encode(buf.getvalue()).decode("ascii")}
+
+
+def _mw_pick(tcw, tid, max_age_h):
+    """Freshest usable microwave pass: the best high-frequency frame, plus the
+    37 GHz frame from the SAME overpass when there is one. Returns
+    (records, age_hours) or (None, None)."""
+    now = datetime.now(timezone.utc)
+
+    def _age(rec):
+        d = (rec or {}).get('product_date') or ''
+        try:
+            return (now - datetime.fromisoformat(d).replace(
+                tzinfo=timezone.utc)).total_seconds() / 3600.0
+        except ValueError:
+            return None
+
+    best, best_age = None, None
+    for prod in _MW_HIGH:
+        rec = tcw.latest_product(tid, prod)
+        age = _age(rec)
+        if age is None or age > max_age_h:
+            continue
+        if best_age is None or age < best_age:
+            best, best_age = dict(rec, product=prod), age
+    if best is None:
+        return None, None
+
+    recs = [best]
+    # A 37 GHz frame from the same overpass is worth the second image: the two
+    # frequencies disagree in a diagnostic way during a replacement, with the
+    # outer ring often closing at 37 GHz before it does at 89.
+    for prod in _MW_LOW:
+        rec = tcw.latest_product(tid, prod, platform=best.get('platform'))
+        age = _age(rec)
+        if age is not None and abs(age - best_age) < 0.5:
+            recs.append(dict(rec, product=prod))
+            break
+    return recs, best_age
+
+
+def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
+    """Read the newest microwave overpass for eyewall structure, or None.
+
+    None whenever anything is missing — no vision engine, no recent pass, the
+    image will not download, the model declines. Every one of those is a normal
+    outcome (microwave passes are intermittent, and a storm can go 12 h between
+    them), so this never raises and the discussion simply proceeds without it.
+    """
+    if fb_llm is None or not fb_llm.available("vision"):
+        return None
+    try:
+        import sat_tcweb as tcw
+    except Exception as e:                                # noqa: BLE001
+        log.warning("microwave: sat_tcweb unavailable (%s: %s)",
+                    type(e).__name__, e)
+        return None
+
+    try:
+        st = tcw.resolve_storm(storm_id)
+        if not st:
+            log.info("microwave: %s is not on the tcweb active list", storm_id)
+            return None
+        recs, age_h = _mw_pick(tcw, st['id'], max_age_h)
+        if not recs:
+            log.info("microwave: no pass newer than %d h for %s",
+                     max_age_h, storm_id)
+            return None
+        images, used = [], []
+        for rec in recs:
+            im = tcw.download_image(rec, timeout=timeout)
+            if im is None:
+                continue
+            images.append(_mw_encode(im))
+            used.append(rec)
+        if not images:
+            return None
+    except Exception as e:                                # noqa: BLE001
+        log.warning("microwave fetch failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    labels = ", ".join(
+        f"{tcw.PRODUCT_CATALOG.get(r['product'], {}).get('label', r['product'])}"
+        f" from {tcw.PLATFORM_LABELS.get(r.get('platform'), r.get('platform'))}"
+        for r in used)
+    res = fb_llm.complete(
+        system=_MW_SYS,
+        user=(f"Image(s): {labels}, valid {used[0].get('product_date')}Z, "
+              f"centered on {st.get('name') or storm_id}. Report the "
+              f"convective structure."),
+        schema=_MW_SCHEMA, max_tokens=2000, images=images, task="vision",
+        model_id=model_id)
+    if res is None:
+        return None
+
+    out = dict(res["data"])
+    out['observation_time'] = f"{used[0].get('product_date')}Z"
+    out['age_hours'] = round(age_h, 1)
+    out['products'] = labels
+    # Label the provenance in the payload itself. This is a model reading an
+    # image, not an analyzed quantity like RMW, and the discussion has to be
+    # able to tell the reader which one it is leaning on.
+    out['source'] = ("AI reading of NRL passive-microwave imagery — an "
+                     "interpretation of a picture, not an analyzed measurement, "
+                     "and valid only for its observation time")
+    return out
+
+
 def fetch_advisory_text(url, timeout=20):
     """Public-advisory text (watches/warnings + hazards), tags stripped."""
     if not url:
@@ -997,7 +1298,7 @@ def _watches_warnings(advisory_text):
 # ===========================================================================
 # GATHER
 # ===========================================================================
-def gather(storm):
+def gather(storm, microwave=True):
     """Everything the discussion reasons over, for one storm."""
     sid = storm['id']
     a_txt, b_txt = fetch_adeck(sid), fetch_bdeck(sid)
@@ -1072,6 +1373,15 @@ def gather(storm):
           flush=True)
     env = fetch_env_derived(ofcl, cycle)
 
+    # Core structure. The b-deck half is free and always attempted; the
+    # microwave half costs a fetch and a vision call, so it is skippable.
+    struct = core_structure(b_rows) if b_rows else None
+    mw = None
+    if microwave:
+        print("PROGRESS: 35 Checking microwave imagery for eyewall structure",
+              flush=True)
+        mw = microwave_structure(sid)
+
     cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
            'movement_dir': storm.get('movement_dir'),
@@ -1113,6 +1423,15 @@ def gather(storm):
         #             adds steering flow everywhere.
         'environment_ships': _trim_ships(ships, TAUS),
         'environment_derived': env,
+        # Core structure — how big the inner core is and how many eyewalls it
+        # has. Two sources again, both non-fatal when absent:
+        #   core_structure       — b-deck RMW / eye / wind radii and their
+        #                          trends. Every basin, no extra fetch.
+        #   microwave_structure  — a vision read of the newest 89/37 GHz
+        #                          overpass. Claude-only, intermittent by
+        #                          nature, and often several hours old.
+        'core_structure': struct,
+        'microwave_structure': mw,
         'intensity_chips_ensemble': chips,
         'watches_warnings': _watches_warnings(adv),
         # For JTWC storms this excerpt IS the official current product —
@@ -1165,7 +1484,20 @@ _SYS = (
     "150 nm). Available in EVERY basin.\n"
     "  `environment_ships` — NHC's SHIPS text, NHC basins only. Adds ocean "
     "heat content, potential intensity (the thermodynamic ceiling), "
-    "upper-level divergence and distance to land.\n\n"
+    "upper-level divergence and distance to land.\n"
+    "  `core_structure` — the b-deck's record of the core's SIZE: `rmw_nm` "
+    "(radius of maximum wind, i.e. where the eyewall is), `eye_diameter_nm`, "
+    "and the mean/maximum radius of 34-, 50- and 64-kt winds, per fix, with "
+    "12- and 24-hour changes. Any field may be null where nobody analyzed it. "
+    "`structure_reference` inside it states what each field is and the "
+    "published climatology — those are inputs to your reasoning, not "
+    "findings.\n"
+    "  `microwave_structure` — present only when a recent passive-microwave "
+    "overpass existed: a reading of the 89/91 GHz (and sometimes 37 GHz) image "
+    "giving `eyewall_structure`, `moat_present`, ring radii and a "
+    "`confidence`. Read its `source` field and honor it — this is an "
+    "interpretation of an image, valid at its `observation_time`, and "
+    "`age_hours` tells you how stale it is.\n\n"
     "REASON LIKE A FORECASTER, FROM THOSE FIELDS:\n"
     "  STEERING AND TRACK. The steering flow is your window onto the "
     "synoptic pattern, and you may reason from it explicitly. Deep-layer "
@@ -1192,6 +1524,40 @@ _SYS = (
     "and dry air plus shear is a far more damaging combination than either "
     "alone. Warm water (`sst_c` at or above 28 C) sustains a mature "
     "cyclone; below about 26 C the heat flux no longer supports one.\n"
+    "  INNER-CORE STRUCTURE AND EYEWALL REPLACEMENT. A cyclone's peak wind is "
+    "set as much by the geometry of its core as by its environment, and you are "
+    "given enough to reason about that geometry — so do. The question worth "
+    "asking of any intense cyclone is whether an EYEWALL REPLACEMENT CYCLE is "
+    "underway, because it changes the intensity forecast in a way no "
+    "environmental field predicts: the storm weakens while the environment "
+    "stays favorable, and it does so temporarily.\n"
+    "    The direct evidence is `microwave_structure`. Two concentric "
+    "convective rings separated by a moat IS a concentric eyewall — say so "
+    "plainly, and give the ring radii. A single closed eyewall is evidence "
+    "AGAINST a cycle being underway at that observation time, and worth "
+    "stating as such when the intensity is otherwise wobbling.\n"
+    "    The indirect evidence is `core_structure`, and it is the whole story "
+    "when no microwave pass is available. An eyewall replacement writes a "
+    "signature there: `rmw_nm` jumps OUTWARD as the outer ring takes over, "
+    "while the peak wind falls and the 34- and 50-kt radii EXPAND. That "
+    "combination — weakening at the center, growing at the edges — is the "
+    "discriminator. Environmental weakening from shear, dry air or cool water "
+    "does the opposite: the wind field decays with the peak. So when vmax is "
+    "falling and the wind radii are broadening over warm water in low shear, "
+    "the structural explanation is the better one, and when vmax is falling "
+    "while the wind field shrinks, it is not — say which, and say why.\n"
+    "    DISCIPLINE ON THIS POINT. Name the numbers you are reasoning from: the "
+    "RMW change, the wind-radii change, the intensity in the window. Respect "
+    "the climatology in `structure_reference` — a cycle in a 70-kt storm is not "
+    "a reasonable inference no matter what the radii do, and you should reach "
+    "for a structural explanation only when the intensity supports one. Match "
+    "your language to your evidence: microwave showing concentric rings lets "
+    "you state it; the b-deck signature alone supports 'consistent with' or "
+    "'the structural evidence suggests', not a declaration. If neither block "
+    "shows anything, do not raise the subject — silence is the correct output "
+    "when there is no evidence, and an eyewall replacement invented to explain "
+    "an intensity wobble is exactly the storytelling this product must not "
+    "do.\n"
     "  THE INTENSITY ARGUMENT. Build it from the fields, then check the "
     "aids against it: potential intensity below the current wind caps the "
     "storm regardless of everything else; falling ocean heat content or SST "
@@ -1221,10 +1587,10 @@ _SYS = (
     "DISCIPLINE — this is what separates reasoning from storytelling. Every "
     "mechanism you assert must be traceable to a supplied number, and you "
     "should name that number when you assert it. You may infer a ridge, a "
-    "weakness, a col, recurvature timing, or a downshear convective "
-    "asymmetry FROM the steering and shear fields, because those fields are "
-    "the evidence for them. You may NOT invent a trough interaction, an "
-    "eyewall replacement cycle, a dry-air intrusion, a binary interaction "
+    "weakness, a col, recurvature timing, a downshear convective asymmetry, or "
+    "an eyewall replacement cycle FROM the steering, shear and structure "
+    "fields, because those fields are the evidence for them. You may NOT "
+    "invent a trough interaction, a dry-air intrusion, a binary interaction "
     "or an outflow channel that no supplied field shows. If both diagnostic "
     "blocks are absent, say the environmental fields were unavailable, keep "
     "the reasoning to what the aids and the observed trend show, and name "
@@ -1236,17 +1602,25 @@ _SYS = (
     "headline: one sentence — the storm, its current intensity, and the single "
     "most consequential thing about the forecast. "
     "current_state: intensity, motion and the recent trend, including whether it "
-    "meets rapid intensification or weakening. "
+    "meets rapid intensification or weakening, and — for an intense cyclone — "
+    "what the core structure looks like: eyewall configuration from microwave "
+    "if there is a recent pass, and whether the wind field is growing or "
+    "contracting. "
     "track: LEAD WITH THE STEERING — what the deep-layer flow says is moving "
     "this cyclone, what that implies about the ridge or weakness governing "
     "it, and when that pattern changes. Then use the guidance spread as "
     "evidence: who is left or right of the official track, by how far, and "
     "whether the environment explains the split. "
     "intensity: LEAD WITH THE ENVIRONMENT — shear magnitude and trend, "
-    "moisture, ocean, and any thermodynamic ceiling — then say what the "
+    "moisture, ocean, and any thermodynamic ceiling — then the core structure "
+    "where the storm is strong enough for it to matter, including an eyewall "
+    "replacement cycle where the evidence supports one and what it implies for "
+    "the timing of the next intensity change. Then say what the "
     "aids support and whether the environment backs the official forecast "
     "or argues against it. "
     "hazards: land threats implied by the track and any watches/warnings given. "
+    "A broadening wind field matters here even when the peak wind falls — it "
+    "widens the footprint of damaging wind and surge. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
     "change it."
@@ -1382,6 +1756,10 @@ def main(argv=None):
     ap.add_argument("--engine", default=None, choices=("local", "claude"),
                     help="pin the drafting engine (auto prefers the local "
                          "model whenever it is installed)")
+    ap.add_argument("--no-microwave", action="store_true",
+                    help="skip the passive-microwave eyewall read (one image "
+                         "fetch plus a small vision call; Claude-only, and "
+                         "already skipped when no pass is recent enough)")
     ap.add_argument("--json", action="store_true",
                     help="dump the gathered guidance as JSON and exit "
                          "(no API call — use to check the inputs)")
@@ -1429,7 +1807,7 @@ def main(argv=None):
 
     print(f"PROGRESS: 10 Gathering guidance for {storm['name']} ({storm['id']})",
           flush=True)
-    data = gather(storm)
+    data = gather(storm, microwave=not args.no_microwave)
     if args.json:
         print(json.dumps(data, indent=1, default=str))
         return 0
