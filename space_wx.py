@@ -82,7 +82,7 @@ GRID_COLOR = '#555555'
 BYLINE_GRAY = '#9AA0A6'
 _PE = wm.TEXT_OUTLINE                   # [Stroke(2.5, black), Normal()]
 
-CACHE_DIR = os.path.join(os.getcwd(), 'cache')
+CACHE_DIR = fb_paths.CACHE_DIR          # cwd is the read-only app dir when installed
 OVATION_CACHE = os.path.join(CACHE_DIR, 'ovation_latest.json')
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached grid at most this long
 

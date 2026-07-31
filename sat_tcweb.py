@@ -7,7 +7,7 @@ analysis, pulled from the U.S. Naval Research Laboratory's public GeoIPS tcweb4
 JSON API. These are the products that see convective structure *through* the
 cirrus canopy that blinds the GOES/Himawari/SEVIRI imagery already in ``sat.py``
 (89/91 GHz ice scattering, the 37 GHz rapid-intensification ring, ATMS/MHS
-water-vapour sounding, ASCAT surface winds, IMERG/AMSU rain).
+water-vapor sounding, ASCAT surface winds, IMERG/AMSU rain).
 
 This module is deliberately *attached to* ``sat.py`` rather than folded into it:
 ``sat.py`` imports it lazily and calls :func:`render` / :func:`predict_overpasses`,
@@ -134,21 +134,21 @@ PRODUCT_CATALOG = {
                 desc="37 GHz Polarization-Corrected Temperature -- surface-suppressed low-level rain signal."),
     "color37": dict(group="mw_imager", label="37 GHz color composite", freq="37 GHz",
                 desc="The famous cyan/green '37 GHz ring' -- a closed warm ring is a documented RI precursor (Kieper & Jiang 2012)."),
-    # --- Microwave sounders (water-vapour / temperature sounding) --------------
+    # --- Microwave sounders (water-vapor / temperature sounding) --------------
     "150H": dict(group="mw_sounder", label="150 GHz H", freq="150 GHz",
                 desc="Window-ish high-freq sounding channel; ice scattering, fills gaps between imager passes."),
     "157V": dict(group="mw_sounder", label="157 GHz V (MHS)", freq="157 GHz",
                 desc="MHS 157 GHz channel -- upper-level moisture / ice, convective structure."),
     "165H": dict(group="mw_sounder", label="165 GHz H", freq="165 GHz",
-                desc="High-frequency sounding channel sensitive to ice and upper-tropospheric water vapour."),
+                desc="High-frequency sounding channel sensitive to ice and upper-tropospheric water vapor."),
     "183H": dict(group="mw_sounder", label="183 GHz H", freq="183 GHz",
-                desc="On the 183 GHz water-vapour line -- mid/upper-tropospheric moisture and convection."),
+                desc="On the 183 GHz water-vapor line -- mid/upper-tropospheric moisture and convection."),
     "183-1H": dict(group="mw_sounder", label="183±1 GHz H", freq="183 GHz",
-                desc="183±1 GHz: highest peaking -- upper-tropospheric water vapour / deep convective ice."),
+                desc="183±1 GHz: highest peaking -- upper-tropospheric water vapor / deep convective ice."),
     "183-3H": dict(group="mw_sounder", label="183±3 GHz H", freq="183 GHz",
                 desc="183±3 GHz: peaks a bit lower than ±1 -- mid/upper-level moisture structure."),
     "190V": dict(group="mw_sounder", label="190 GHz V", freq="190 GHz",
-                desc="190 GHz water-vapour channel -- moisture and convective ice; frequent (many sounders carry it)."),
+                desc="190 GHz water-vapor channel -- moisture and convective ice; frequent (many sounders carry it)."),
     "TB50": dict(group="mw_sounder", label="50-60 GHz Tb", freq="50-60 GHz",
                 desc="Oxygen-band temperature sounding -- warm-core detection."),
     "TB89": dict(group="mw_sounder", label="89 GHz Tb (MWI/AWS)", freq="89 GHz",
@@ -156,9 +156,9 @@ PRODUCT_CATALOG = {
     "TB165": dict(group="mw_sounder", label="165 GHz Tb", freq="165 GHz",
                 desc="Brightness-temperature 165 GHz sounding channel (newer birds)."),
     "TB180": dict(group="mw_sounder", label="180 GHz Tb", freq="180 GHz",
-                desc="Brightness-temperature ~180 GHz water-vapour channel (newer birds)."),
+                desc="Brightness-temperature ~180 GHz water-vapor channel (newer birds)."),
     "TB325-1": dict(group="mw_sounder", label="325±1 GHz Tb", freq="325 GHz",
-                desc="Sub-mm 325 GHz water-vapour sounding -- cloud ice microphysics (newest imagers)."),
+                desc="Sub-mm 325 GHz water-vapor sounding -- cloud ice microphysics (newest imagers)."),
     # --- Scatterometer / L-band surface winds ---------------------------------
     "windspeed": dict(group="scat", label="Surface wind speed", freq="C/Ku/L-band",
                 desc="Retrieved surface wind field -- gale radii, wind asymmetry, LLC position (ASCAT/SMAP/SMOS/AMSR2)."),
@@ -181,11 +181,11 @@ PRODUCT_CATALOG = {
     "Visible": dict(group="geo", label="Visible", freq="ABI/AHI ~0.64 µm",
                 desc="Daytime visible reflectance -- fine low-cloud / LLC detail (daylight only)."),
     "WV": dict(group="geo", label="Water vapor (mid)", freq="ABI/AHI ~6.9 µm",
-                desc="Mid-level water-vapour channel -- moisture, dry-air intrusion, upper-level flow."),
+                desc="Mid-level water-vapor channel -- moisture, dry-air intrusion, upper-level flow."),
     "WV-Upper": dict(group="geo", label="Water vapor (upper)", freq="ABI/AHI ~6.2 µm",
-                desc="Upper-level water-vapour channel."),
+                desc="Upper-level water-vapor channel."),
     "WV-Lower": dict(group="geo", label="Water vapor (lower)", freq="ABI/AHI ~7.3 µm",
-                desc="Lower-level water-vapour channel."),
+                desc="Lower-level water-vapor channel."),
     "Overshooting-Top": dict(group="geo", label="Overshooting tops", freq="ABI/AHI",
                 desc="Highlights overshooting convective tops -- vigorous updrafts / intensification."),
     "TrueColor": dict(group="geo", label="True color", freq="ABI/AHI",

@@ -59,7 +59,12 @@ import cartopy.crs as ccrs
 BLOCKS = ('01', '04', '20', '21', '70', '71')
 OGIMET_URL = ('https://www.ogimet.com/cgi-bin/getsynop'
               '?block={block}&begin={begin}&end={end}')
-CACHE_DIR = os.path.join(os.getcwd(), 'cache')
+# cwd is the read-only app dir when installed -- ask fb_paths for the writable
+# cache tree instead. Resolves in-tree on a dev checkout, so nothing moves.
+try:
+    from fb_paths import CACHE_DIR
+except Exception:                                   # standalone/dev fallback
+    CACHE_DIR = os.path.join(os.getcwd(), 'cache')
 OBS_COLOR = '#FFC24B'          # gold — obs pop against the white/blue model layers
 MAX_AGE_H = 6.0                # ignore reports older than this
 DIM_AGE_H = 4.0                # older than this draws dimmed
@@ -134,7 +139,10 @@ def fetch_synop(hours_back=6):
     UTC hour. Returns the combined text or None (never raises)."""
     import time
     now = datetime.now(timezone.utc)
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+    except OSError:
+        pass                    # unwritable cache costs speed, not the chart
     cache = os.path.join(CACHE_DIR, f"synop_arctic_{now:%Y%m%d%H}.txt")
     if os.path.exists(cache):
         try:

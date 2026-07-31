@@ -23,10 +23,18 @@ import glob as _glob
 import logging
 
 # Cache root: alongside the existing `cache/` tree by default; override for a
-# bigger disk via FROSTBYTE_GOES_CACHE.
-CACHE_ROOT = os.environ.get(
-    "FROSTBYTE_GOES_CACHE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "goes_s3"))
+# bigger disk via FROSTBYTE_GOES_CACHE. Ask fb_paths where that tree IS rather
+# than assuming it sits next to this file -- in the installed app the app dir is
+# root-owned, so a __file__-relative root is /opt/frostbyte/app/cache/goes_s3 and
+# every store() dies on EACCES (the render still works, but re-downloads every
+# frame). fb_paths resolves in-tree on a dev checkout, so nothing moves here.
+try:
+    from fb_paths import CACHE_DIR as _CACHE_DIR
+except Exception:                                   # standalone/dev fallback
+    _CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+
+CACHE_ROOT = os.environ.get("FROSTBYTE_GOES_CACHE",
+                            os.path.join(_CACHE_DIR, "goes_s3"))
 
 
 def key_of(url):

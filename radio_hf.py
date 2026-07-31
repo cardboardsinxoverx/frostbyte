@@ -19,7 +19,7 @@ Products
     drap      D-RAP — D-Region Absorption Prediction: the sunlit HF
               radio-blackout footprint after a flare / proton event
               (Highest Affected Frequency, MHz).
-    greyline  Day/night terminator with the twilight greyline band where
+    grayline  Day/night terminator with the twilight gray-line band where
               low-band (160/80/40 m) long-path DX peaks.
 
 DATA (all keyless, verified 2026-07)
@@ -28,14 +28,14 @@ DATA (all keyless, verified 2026-07)
               assimilated into IRI-2020). No embedded grid — the filled
               field is reconstructed from the contour vertices.
     drap      services.swpc.noaa.gov/text/drap_global_frequencies.txt
-    greyline  self-computed solar geometry (no fetch).
+    grayline  self-computed solar geometry (no fetch).
 
 USAGE
 -----
     python radio_hf.py muf
     python radio_hf.py fof2
     python radio_hf.py drap
-    python radio_hf.py greyline
+    python radio_hf.py grayline
 """
 
 import os
@@ -83,7 +83,7 @@ KC2G_URL = 'https://prop.kc2g.com/renders/current/{stem}-normal-now.geojson'
 DRAP_URL = 'https://services.swpc.noaa.gov/text/drap_global_frequencies.txt'
 
 OUTPUT_DIR = fb_paths.output_dir()
-CACHE_DIR = os.path.join(os.getcwd(), 'cache')
+CACHE_DIR = fb_paths.CACHE_DIR          # cwd is the read-only app dir when installed
 CACHE_MAX_AGE_S = 3 * 3600     # reuse a cached feed at most this long
 
 # The whole globe — these are inherently world nowcasts.
@@ -300,8 +300,8 @@ def get_drap_cmap():
 # ====================================================================
 def _draw_terminator(ax, when, full=False):
     """Overlay the day/night terminator. `full` shades the night side in
-    twilight bands (the greyline product); otherwise just the terminator
-    line + a thin greyline band for day/night context on a data map."""
+    twilight bands (the gray-line product); otherwise just the terminator
+    line + a thin gray-line band for day/night context on a data map."""
     lon = np.arange(-180.0, 180.1, 1.0)
     lat = np.arange(-90.0, 90.1, 1.0)
     gx, gy = np.meshgrid(lon, lat)
@@ -311,7 +311,7 @@ def _draw_terminator(ax, when, full=False):
                     colors=[(0, 0, 0.02, 0.62), (0, 0, 0.03, 0.50),
                             (0, 0.01, 0.05, 0.36), (0.01, 0.02, 0.08, 0.20)],
                     transform=ccrs.PlateCarree(), zorder=3.0)
-        # Greyline enhancement band (civil twilight, sun -6..+6°).
+        # Gray-line enhancement band (civil twilight, sun -6..+6°).
         ax.contourf(gx, gy, alt, levels=[-6.0, 6.0],
                     colors=[(1.0, 0.75, 0.35, 0.22)],
                     transform=ccrs.PlateCarree(), zorder=3.1)
@@ -491,7 +491,7 @@ def render_drap():
                "gold dash: day/night terminator (absorption is a dayside effect)")
 
 
-def render_greyline():
+def render_grayline():
     now = datetime.now(timezone.utc)
     slon, slat = _subsolar(now)
     print("PROGRESS 0.40 Computing terminator...", flush=True)
@@ -501,13 +501,13 @@ def render_greyline():
     dummy = np.full(gx.shape, np.nan)
     return _render_global(
         gx, gy, dummy, cmap=None, levels=None, label=None,
-        title='Greyline / Terminator — HF DX Enhancement Band',
+        title='Gray Line / Terminator — HF DX Enhancement Band',
         subtitle=now.strftime('%d %B %Y %H:%MZ') + ' — nowcast',
-        file_tag='greyline', when=now, terminator=True, night=True,
-        legend='amber band: greyline (civil twilight) — low-band DX peaks here',
+        file_tag='grayline', when=now, terminator=True, night=True,
+        legend='amber band: gray line (civil twilight) — low-band DX peaks here',
         note=f"sub-solar point {abs(slat):.0f}°{'N' if slat >= 0 else 'S'}  "
              f"{abs(slon):.0f}°{'E' if slon >= 0 else 'W'}",
-        footer="Greyline: the dawn/dusk band where D-region absorption fades "
+        footer="Gray line: the dawn/dusk band where D-region absorption fades "
                "but the F-layer persists — 160/80/40 m long-path DX window.")
 
 
@@ -515,17 +515,22 @@ PRODUCTS = {
     'muf': lambda: render_kc2g('muf'),
     'fof2': lambda: render_kc2g('fof2'),
     'drap': render_drap,
-    'greyline': render_greyline,
+    'grayline': render_grayline,
 }
+
+# The product was spelled the British way until 2026-07. Saved GUI state, cron
+# lines and shell history still carry it, so it resolves rather than errors.
+ALIASES = {'greyline': 'grayline'}
 
 
 def main():
     p = argparse.ArgumentParser(
         description="FROSTBYTE HF radio propagation (global nowcast maps)")
     p.add_argument('product', nargs='?', default='muf',
-                   choices=list(PRODUCTS.keys()),
-                   help="muf | fof2 | drap | greyline")
+                   choices=list(PRODUCTS.keys()) + list(ALIASES),
+                   help="muf | fof2 | drap | grayline")
     args = p.parse_args()
+    args.product = ALIASES.get(args.product, args.product)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     print("PROGRESS 0.03 Starting...", flush=True)
     try:

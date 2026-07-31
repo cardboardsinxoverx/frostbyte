@@ -14,7 +14,7 @@ parcel integrals on top of it.
 
 Moist air is treated as an ideal gas mixture. With dry-air gas constant
 $R_d=287.04\ \si{\joule\per\kg\per\kelvin}$ and $\varepsilon=R_d/R_v=0.622$, the
-water-vapour mixing ratio $r$ and vapour pressure $e$ are related to total
+water-vapor mixing ratio $r$ and vapor pressure $e$ are related to total
 pressure $p$ by
 \begin{equation}
   r \;=\; \varepsilon\,\frac{e}{p-e},
@@ -26,13 +26,13 @@ The engine clamps the denominator $p-e$ to a floor of \SI{1}{\pascal} to remain
 finite in saturated, low-pressure air. Both forms of \eqref{eq:mixratio} appear
 verbatim in \texttt{\_mix\_ratio} and \texttt{\_dewpoint\_from\_r\_K}.
 
-\section{Saturation vapour pressure}
+\section{Saturation vapor pressure}
 
-The saturation vapour pressure over liquid water is the anchor of the moist
+The saturation vapor pressure over liquid water is the anchor of the moist
 thermodynamics. FrostByte uses Bolton's fit \citep[eq.~10]{bolton1980}, accurate to
 better than \SI{0.3}{\percent} over $-35$ to $+35\,\degC$:
 
-\begin{modelbox}[Model — saturation vapour pressure (\texttt{\_svp\_pa})]
+\begin{modelbox}[Model — saturation vapor pressure (\texttt{\_svp\_pa})]
 \begin{equation}
   e_s(T) \;=\; 611.2\;
   \exp\!\left(\frac{17.67\,T_{\!c}}{T_{\!c}+243.5}\right)\ \si{\pascal},
@@ -71,7 +71,7 @@ Tetens $17.27/237.3$ nor the Magnus--Alduchov values.
     {$e_s=6.112\,e^{17.67 T_c/(T_c+243.5)}$};
 \end{axis}
 \end{tikzpicture}
-\caption{The Bolton (1980) saturation-vapour-pressure curve, Eq.~\eqref{eq:svp}.
+\caption{The Bolton (1980) saturation-vapor-pressure curve, Eq.~\eqref{eq:svp}.
 The near-exponential rise with temperature (a discretized Clausius--Clapeyron
 relation) is the physical origin of the strong temperature sensitivity of
 convective available potential energy.}
@@ -80,7 +80,7 @@ convective available potential energy.}
 
 \section{Virtual temperature and buoyancy}
 
-Because water vapour is lighter than dry air, a moist parcel is buoyant relative to
+Because water vapor is lighter than dry air, a moist parcel is buoyant relative to
 a dry parcel of the same temperature. FrostByte carries this through the
 \citet{doswell1994} virtual-temperature convention, using the specific-humidity
 form
@@ -161,14 +161,14 @@ level of maximum $\theta_e$ in the lowest \SI{300}{\hecto\pascal}.
 \section{Dewpoint and relative humidity}
 
 Two inversions of the saturation relation are used. Inverting \eqref{eq:svp} for the
-temperature at which a given vapour pressure saturates gives the dewpoint
+temperature at which a given vapor pressure saturates gives the dewpoint
 \begin{equation}
   T_d \;=\; \frac{243.5\,\Lambda}{17.67-\Lambda}+273.15,
   \qquad \Lambda=\ln\!\frac{e}{611.2},
   \label{eq:dewpoint}
 \end{equation}
 with $e=\tfrac{\mathrm{RH}}{100}e_s(T)$ (relative humidity clamped to $[0.5,100]\%$).
-An equivalent Magnus pairing is used where a two-metre RH is reconstructed from
+An equivalent Magnus pairing is used where a two-meter RH is reconstructed from
 temperature and dewpoint,
 \begin{equation}
   \mathrm{RH}=100\,\exp\!\bigl[\gamma(T_d)-\gamma(T)\bigr],

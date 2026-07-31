@@ -487,7 +487,7 @@ def _airport_meta(icao):
 
 # --- PUBLIC ENTRY POINTS ------------------------------------------------------
 def create_windrose(icao, start_date, end_date, bin_width=3, wind='sustained'):
-    """Observed ASOS rose (original behaviour)."""
+    """Observed ASOS rose (original behavior)."""
     try:
         icao = icao.upper()
         dt_start = parse_date(start_date); dt_end = parse_date(end_date)

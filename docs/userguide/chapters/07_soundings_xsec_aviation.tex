@@ -16,11 +16,27 @@ on the map-picker), and---for a forecast---pick the model (GFS, HRRR, NAM, NAM n
 RAP) and hour. Forecast soundings come from the BUFKIT network of roughly 1{,}350
 model-output sites, so coverage is far denser than the balloon network; the map-picker
 follows the mode, showing radiosonde sites in \menu{Observed} and the full BUFKIT
-network in \menu{Forecast}. The plot includes the parcel path, CAPE/CIN shading, and
-the derived indices in a sidebar.
+network in \menu{Forecast}. The output is a full analyst sheet, not just the diagram:
+the skew-$T$ itself with the surface, mixed-layer, and most-unstable parcel paths; a
+hodograph with storm-relative helicity, shear, and storm-motion tables (Bunkers left
+and right movers, Corfidi vectors); wind and temperature-advection strips; storm-relative
+wind, storm-slinky, and theta-e profiles; SARS sounding analogs for supercells
+and significant hail; and a parameter wall of the thermodynamic, kinematic, and
+composite indices with a thermodynamic precipitation type and an overall storm-hazard
+call.
 
-\shot[0.6]{skewt.png}{An upper-air skew-$T$ with the environmental temperature and
-dewpoint, the parcel ascent, and a stability sidebar.}{fig:skewt}
+In \menu{Observed} the picker also follows the \emph{hour}. The U.S.\ upper-air network
+is no longer uniformly 00Z/12Z---Glasgow, Spokane and Great Falls launch at 06Z and 18Z,
+a western tier runs 00Z/18Z, and one or two sites fly once a day---so the map checks
+which stations actually have a sounding at the cycle you have selected and dims the rest.
+A dimmed dot is still clickable (you get that site's most recent balloon instead), and
+hovering it tells you when that station does go up.
+
+\shot[0.6]{skewt.png}{An observed sounding as the full analyst sheet: skew-$T$ and
+parcel paths on the left, hodograph and motion tables on the right, and the
+storm-scale panels and parameter wall along the bottom. The header names the launch
+site itself---Peachtree City for FFC, not the Atlanta airport that lends it a model
+profile.}{fig:skewt}
 
 \section{Vertical cross-sections}
 

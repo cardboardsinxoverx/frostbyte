@@ -9,7 +9,7 @@ a set of ingested ionospheric products. This chapter is explicit about which is 
 \label{sec:ducting}
 
 Radio waves bend toward higher refractivity. The atmospheric radio refractivity, in
-$N$-units, combines a dry (density) term and a wet (vapour) term
+$N$-units, combines a dry (density) term and a wet (vapor) term
 \citep{beandutton1966}:
 
 \begin{modelbox}[Model — radio refractivity (\texttt{compute\_ducting\_index})]
@@ -20,11 +20,11 @@ $N$-units, combines a dry (density) term and a wet (vapour) term
 \end{modelbox}
 
 \noindent
-with $p$ and vapour pressure $e$ in hectopascals and $T$ in kelvin; $e$ comes from the
+with $p$ and vapor pressure $e$ in hectopascals and $T$ in kelvin; $e$ comes from the
 Bolton saturation pressure and the relative humidity. Because the Earth curves, the
 propagation-relevant quantity is the \emph{modified} refractivity
 \begin{equation}
-  M = N + \frac{h}{a}\times10^{6} = N + 0.157\,h\quad(h\ \text{in metres}),
+  M = N + \frac{h}{a}\times10^{6} = N + 0.157\,h\quad(h\ \text{in meters}),
   \label{eq:modrefract}
 \end{equation}
 and a trapping duct forms wherever $M$ decreases with height, i.e.\ where the
@@ -41,7 +41,7 @@ $157$.
 
 \section{Solar geometry}
 
-Both the greyline and terminator products, and the satellite reflectance correction of
+Both the grayline and terminator products, and the satellite reflectance correction of
 \S\ref{sec:solzen}, share the \citet{spencer1971} Fourier series for the Sun's
 position. With fractional year angle $\gamma=\tfrac{2\pi}{365}(d_{\text{yr}}-1+
 \tfrac{h-12}{24})$, the declination and equation of time are
@@ -59,7 +59,7 @@ $H=\text{tst}/4-180\degree$, the solar altitude follows from
   \label{eq:solalt}
 \end{equation}
 Night shading is banded on $\alpha$ at $0/-6/-12/-18\degree$ (civil, nautical,
-astronomical twilight); the greyline enhancement is the civil band
+astronomical twilight); the grayline enhancement is the civil band
 $-6\le\alpha\le+6\degree$.
 
 \section{Ionospheric products (ingested)}
@@ -79,7 +79,7 @@ upsampled; the viewline is drawn at the $10\%$ contour. No $K_p$-to-latitude rel
 used.
 \end{itemize}
 The dashboard's only computed classifiers are the GOES X-ray flare class
-($X{=}F/10^{-4}$, $M{=}F/10^{-5}$, $\dots$) and the NOAA scale colour bins.
+($X{=}F/10^{-4}$, $M{=}F/10^{-5}$, $\dots$) and the NOAA scale color bins.
 
 \begin{constbox}[Constants — radio meteorology]
 \centering\small
@@ -88,14 +88,14 @@ The dashboard's only computed classifiers are the GOES X-ray flare class
 Refractivity & $77.6\,p/T + 3.73\times10^{5}\,e/T^{2}$ \\
 Modified refractivity & $M=N+0.157\,h$ \\
 Ducting bands & superrefraction $79$, trapping $157\ N/\si{\kilo\meter}$ \\
-Twilight & $0/-6/-12/-18\degree$; greyline $-6$ to $+6\degree$ \\
+Twilight & $0/-6/-12/-18\degree$; grayline $-6$ to $+6\degree$ \\
 \bottomrule
 \end{tabular}
 \end{constbox}
 
 \begin{prodbox}
 \textbf{Products.} The tropospheric-ducting maps (\texttt{compute\_ducting\_index} in
-\texttt{weather\_maps.py}, wired region-wide), the HF MUF/foF2/DRAP/greyline nowcasts
+\texttt{weather\_maps.py}, wired region-wide), the HF MUF/foF2/DRAP/grayline nowcasts
 (\texttt{radio\_hf.py}), and the space-weather dashboard, aurora oval, and band
 openings (\texttt{space\_wx.py}).
 \end{prodbox}

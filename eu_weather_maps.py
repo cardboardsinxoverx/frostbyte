@@ -185,7 +185,7 @@ def _fx_title(title):
 
 def _stamp_date():
     """Header/filename timestamp: the forecast VALID time when FHR > 0
-    (run + FHR), otherwise now (analysis, original behaviour)."""
+    (run + FHR), otherwise now (analysis, original behavior)."""
     if FHR > 0 and VALID_DT is not None:
         return VALID_DT
     return datetime.now(timezone.utc)
@@ -1315,7 +1315,7 @@ def main():
     common.add_argument('--fhr', default='0', metavar='SPEC',
                         help="forecast hour(s) 0-384 off the latest GFS run: "
                              "'24', '0,24,48', or '0-120/24' (range step defaults "
-                             "to 6). 0 = analysis (default, original behaviour).")
+                             "to 6). 0 = analysis (default, original behavior).")
 
     common.add_argument('--animate', action='store_true',
                         help="render the --fhr range as animation frames and "

@@ -942,7 +942,7 @@ def render_point(lat, lon, hours='0-120/6', output=None):
     axd.set_yticks([])
     axd.set_ylabel('Swell\ndirection', color=GLASS_ACCENT, fontsize=10, fontweight='bold',
                    path_effects=_TEXT_OUTLINE)
-    axd.text(0.995, 0.86, 'arrow = travel dir · colour = period',
+    axd.text(0.995, 0.86, 'arrow = travel dir · color = period',
              transform=axd.transAxes, ha='right', va='top', color='#9AA0A6', fontsize=8)
     axd.xaxis.set_major_formatter(mdates.DateFormatter('%a\n%d/%HZ'))
     axd.xaxis.set_major_locator(mdates.AutoDateLocator())

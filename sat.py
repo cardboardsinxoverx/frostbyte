@@ -355,7 +355,7 @@ def _dedupe_gridliner_labels(gl):
 
 
 import fb_banner                       # broadcast banner (shared with the maps)
-from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
+from fb_attribution import eumetsat_credit   # EUMETSAT license para. 6 attribution
 
 # Margins, in inches, between the map axes and the edges of the SAVED image.
 # The banner and every save site read the same numbers, so the banner always
@@ -433,7 +433,7 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     coordinates derived from the settled map position, so it lines up regardless
     of cartopy's aspect adjustment.
 
-    `attribution`: provider credit required by licence (see fb_attribution) --
+    `attribution`: provider credit required by license (see fb_attribution) --
     drawn in the map's bottom-left corner. Pass it ONLY when that provider's
     pixels are actually in the frame; it rides both header styles."""
     fig = ax.figure
@@ -453,7 +453,7 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     except Exception:
         pass
 
-    # Provider attribution (EUMETSAT licence para. 6 and friends): in-map corner,
+    # Provider attribution (EUMETSAT license para. 6 and friends): in-map corner,
     # ahead of the banner branch so it survives either header style.
     if attribution:
         try:
@@ -2238,12 +2238,12 @@ IODC_REGIONS = ['iodc', 'iodc_fd', 'madagascar', 'middle_east',
 
 # --- EUMETSAT download ledger -------------------------------------------------
 # Usage gauge plus 403 history. NOTE (diagnosed 2026-07-15): download 403s are
-# NOT usage throttling -- they're the near-real-time licence gate on <1 h-old
+# NOT usage throttling -- they're the near-real-time license gate on <1 h-old
 # imagery (EUMETSAT's documented rate throttle answers 429 at 30 req/s /
 # 5 TB/day, unreachable here). See _NRT_403_MSG in fetch_seviri. The ledger
 # still earns its keep: every Data Tailor download, cache hit, 403, and NRT
 # fallback appends one JSON line, and any fetch about to SPEND logs a summary
-# first, so both volume and licence-gate weather stay visible. Persistent
+# first, so both volume and license-gate weather stay visible. Persistent
 # (~/.config, not /tmp); shared by every process automatically -- all SEVIRI
 # traffic funnels through fetch_seviri, including the composite subprocesses.
 # Entries flagged "backfill": true were reconstructed after the fact and are
@@ -2337,7 +2337,7 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
     Fetch SEVIRI Level1.5 data via EUMETSAT Data Store and Data Tailor API.
     Replaces the permanently deprecated THREDDS server.
 
-    nrt_fallback: when EUMETSAT's near-real-time licence gate 403s a <1 h-old
+    nrt_fallback: when EUMETSAT's near-real-time license gate 403s a <1 h-old
     slot (see _NRT_403_MSG below), retry once with the newest unrestricted
     (>=65 min old) slot; the returned valid date is then THAT product's sensing
     time, so map headers and solar-geometry corrections stay honest.
@@ -2380,21 +2380,21 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
     temp_dir = tempfile.gettempdir()
 
     class _NrtRefused(Exception):
-        """The Data Store 403'd a product download (near-real-time licence gate)."""
+        """The Data Store 403'd a product download (near-real-time license gate)."""
 
-    # A download 403 here is EUMETSAT's near-real-time licence gate, NOT rate
+    # A download 403 here is EUMETSAT's near-real-time license gate, NOT rate
     # throttling (the documented throttle answers 429 and allows 30 req/s /
     # 5 TB/day): products under ~1 h old are only served while the account's
-    # 'Meteosat < 1 hr latency' licence entitlement checks out, and that check
-    # can fail on EUMETSAT's side even with the licence active on the portal.
+    # 'Meteosat < 1 hr latency' license entitlement checks out, and that check
+    # can fail on EUMETSAT's side even with the license active on the portal.
     # Diagnosed 2026-07-15: <1 h-old products 403'd while the same collection
     # at >=61 min old downloaded fine on the same token, in the same minute.
     _NRT_403_MSG = (
         "EUMETSAT Data Store refused the download (HTTP 403). This is the "
-        "near-real-time licence gate, not rate throttling: imagery under ~1 h old "
-        "is only served while the account's 'Meteosat < 1 hr latency' licence "
+        "near-real-time license gate, not rate throttling: imagery under ~1 h old "
+        "is only served while the account's 'Meteosat < 1 hr latency' license "
         "entitlement checks out, and that check can fail on EUMETSAT's side even "
-        "while the licence shows active under My Data Licenses on "
+        "while the license shows active under My Data Licenses on "
         "user.eumetsat.int. Log out and back in to the user portal (entitlement "
         "sync can take up to 1 h) or mail ops@eumetsat.int if it persists. "
         "Imagery older than 1 h is unrestricted and unaffected.")
@@ -2490,7 +2490,7 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                 log_text = job.logfile
             except Exception as e:
                 log_text = f"Could not retrieve log: {e}"
-            # A 403 on the WORKER's Data Store download = the NRT licence gate
+            # A 403 on the WORKER's Data Store download = the NRT license gate
             # (catalog search stays authorized while product downloads 403).
             _lt = str(log_text)
             if '403' in _lt and 'download' in _lt.lower():
@@ -2544,7 +2544,7 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
             raise RuntimeError(_NRT_403_MSG) from None
         logging.warning(f"EUMETSAT won't serve the {date:%H:%M} image to this "
                         f"account (the newest images need a paid near-real-"
-                        f"time licence); using the newest one it will "
+                        f"time license); using the newest one it will "
                         f"serve instead: {aged}")
         _ledger_append("nrt_fallback", channel=channel, product=str(aged)[-44:])
         try:
@@ -2554,7 +2554,7 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                 "EUMETSAT Data Store refused BOTH the requested slot and an aged "
                 "(>1 h old) fallback slot with HTTP 403. Aged data is normally "
                 "unrestricted, so this looks like an account- or service-level "
-                "problem rather than the NRT licence gate -- check My Data Licenses "
+                "problem rather than the NRT license gate -- check My Data Licenses "
                 "on user.eumetsat.int and the EUMETSAT service status, or mail "
                 "ops@eumetsat.int.") from None
         # Honest valid time downstream (map header + solar-zenith correction).
@@ -2978,7 +2978,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     title_bottom = timestamp_str if timestamp_str else ""
 
     _style_map_frame(ax)
-    # Every plot_seviri frame IS EUMETSAT imagery -> licence para. 6 attribution.
+    # Every plot_seviri frame IS EUMETSAT imagery -> license para. 6 attribution.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
                         attribution=eumetsat_credit())
     
@@ -5499,7 +5499,7 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
             return _composite_fetch_seviri(product_code, offset)
         raise ValueError(f"Unknown composite bird kind '{b['kind']}'")
 
-    # Cross-agency pairs: EUMETSAT's NRT licence gate 403s anything under an hour
+    # Cross-agency pairs: EUMETSAT's NRT license gate 403s anything under an hour
     # old, so fetch_seviri's aged-slot fallback routinely hands back a scene ~65 min
     # in the past. Blending that against a live GOES pane walks convection across
     # the seam. Fetch the Meteosat side FIRST and age the GOES side to whatever slot
@@ -5869,7 +5869,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         title_bottom += f"  |  {_gtag}"
 
     _style_map_frame(ax)
-    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> licence para. 6.
+    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> license para. 6.
     # GOES-GOES sectors carry no EUMETSAT pixels and must not claim the credit.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
                         attribution=(eumetsat_credit() if any(
@@ -7544,7 +7544,7 @@ def _prefetch_seviri_slots(plan):
     processes, and each frame's SEVIRI fetch tried to spin up its OWN
     customisation -- so 9+ instantly 500'd ("exceeding your maximum number 3"),
     workers deleted each other's in-flight jobs ("invalid parameter" /
-    "impossible to delete"), and download 403s piled on top (the NRT licence
+    "impossible to delete"), and download 403s piled on top (the NRT license
     gate; see fetch_seviri -- misdiagnosed as a fair-use throttle at the time).
     Most frames produced no image. Converting each distinct 15-min slot once, up
     front and rate-limited to the 3-job ceiling, sidesteps all of it; the render
@@ -7601,7 +7601,7 @@ def _prefetch_seviri_slots(plan):
     if errors:
         logging.warning(f"SEVIRI pre-fetch: {errors}/{total} slot(s) did not convert "
                         "(EUMETSAT refusal or Data Tailor failure -- see the NRT "
-                        "licence-gate note in fetch_seviri); those frames will try "
+                        "license-gate note in fetch_seviri); those frames will try "
                         "a live fetch and may fail individually.")
     else:
         logging.info(f"SEVIRI pre-fetch complete: {total} slot(s) cached locally.")

@@ -54,7 +54,14 @@ S3_BASE = "https://noaa-gefs-pds.s3.amazonaws.com"
 MEMBERS = ["gec00"] + [f"gep{i:02d}" for i in range(1, 31)]
 MIN_MEMBERS = 12          # below this an ensemble probability is meaningless
 MAX_MISSING_STEPS = 4     # a member may lose this many frames before it's dropped
-CACHE_ROOT = os.path.join(os.getcwd(), "cache", "gefs_severe")
+# cwd is the read-only app dir when installed -- ask fb_paths for the writable
+# cache tree instead. Resolves in-tree on a dev checkout, so nothing moves.
+try:
+    from fb_paths import CACHE_DIR as _CACHE_DIR
+except Exception:                                   # standalone/dev fallback
+    _CACHE_DIR = os.path.join(os.getcwd(), "cache")
+
+CACHE_ROOT = os.path.join(_CACHE_DIR, "gefs_severe")
 KEEP_CYCLES = 2           # cache prune depth (never prune the cycle in use)
 
 # 0.5-deg global grid facts (pgrb2a): lat 90..-90 step -0.5, lon 0..359.5.
@@ -666,7 +673,7 @@ def hazard_probs(cycle, ndays=14, members=None, smooth_sigma=0.6,
     day_idx = [[i for i, v in enumerate(valid)
                 if w["start"] < v <= w["end"]] for w in windows]
     if radius and not _footprints(radius):
-        log.warning("neighbourhood %.0f km reaches no adjacent grid point "
+        log.warning("neighborhood %.0f km reaches no adjacent grid point "
                     "(0.5 deg is %.0f km in latitude) - no dilation applied",
                     radius, 111.32 * abs(float(LATS[1] - LATS[0])))
 

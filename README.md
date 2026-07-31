@@ -4,7 +4,7 @@
 
 # FrostByte
 
-**Weather Visualization Suite — v0.3.0 (Beta)**
+**Weather Visualization Suite — v0.3.1 (Beta)**
 
 A desktop app that renders live meteorological, oceanic, tropical-cyclone,
 aviation, radar/satellite, and space-weather graphics from official public
@@ -33,7 +33,7 @@ illustrated, step-by-step version.
 
 ### Windows 10/11 (64-bit)
 
-1. Download **`FrostByte-0.3.0-Setup.exe`**.
+1. Download **`FrostByte-0.3.1-Setup.exe`**.
 2. Double-click. This beta is **not code-signed**, so Windows SmartScreen shows
    *"Windows protected your PC"* — click **More info → Run anyway** (expected;
    your antivirus may flag it for the same reason — see
@@ -44,7 +44,7 @@ illustrated, step-by-step version.
 ### Linux (64-bit, Debian/Ubuntu family)
 
 ```bash
-sudo dpkg -i frostbyte_0.3.0_amd64.deb
+sudo dpkg -i frostbyte_0.3.1_amd64.deb
 ```
 
 Then launch **FrostByte** from your applications menu, or run `frostbyte`.
@@ -73,7 +73,7 @@ folder icon in the Jobs panel) jumps straight there.
   and may delete the app after install. FrostByte is not malware. To recover:
   **restore it from your antivirus's quarantine**, then **add an exclusion** for
   the install folder — `C:\Users\<you>\AppData\Local\FrostByte\` — and for the
-  `FrostByte-0.3.0-Setup.exe` installer, and reinstall if needed. Signing the
+  `FrostByte-0.3.1-Setup.exe` installer, and reinstall if needed. Signing the
   installer (which removes these warnings) is planned for a later release.
 - **The Preview tab is buggy in this build** — the in-app flashing/animation
   preview does not display correctly yet. Your renders are unaffected: they're

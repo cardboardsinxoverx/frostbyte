@@ -28,8 +28,16 @@ import os
 import sys
 import time
 
-PROJ = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(PROJ, 'cache')
+# Sweep the cache tree fb_paths actually hands the products, not a
+# __file__-relative guess: installed, the app dir is root-owned, so the guess
+# points at an unwritable /opt path the products never wrote to -- the sweep
+# would find nothing there while the real cache grew forever. Resolves in-tree
+# on a dev checkout, so the sweep covers the same files as before.
+try:
+    from fb_paths import CACHE_DIR
+except Exception:                                   # standalone/dev fallback
+    CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cache')
+
 MARKER = os.path.join(CACHE_DIR, '.prune_boot_id')
 
 MAX_AGE_DAYS = 7.0

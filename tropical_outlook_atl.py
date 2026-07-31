@@ -42,7 +42,7 @@ from matplotlib import patheffects
 import xml.etree.ElementTree as ET
 import numpy as np
 import fb_banner        # broadcast banner (shared house header)
-from fb_attribution import with_eumetsat_credit   # EUMETSAT licence para. 6
+from fb_attribution import with_eumetsat_credit   # EUMETSAT license para. 6
 from matplotlib.legend_handler import HandlerBase
 
 # Import Tropycal for active storm fetching
@@ -220,13 +220,13 @@ def fetch_composite_ir(extent, timeout=420):
         return None
 
     temp_dir = tempfile.gettempdir()
-    # 403 memo (shared with tropical_atl): after an NRT licence-gate 403 (see
+    # 403 memo (shared with tropical_atl): after an NRT license-gate 403 (see
     # sat.py fetch_seviri) survives even the aged-slot fallback, skip straight
     # to GeoColor for 15 min instead of burning a doomed DT job per render.
     _memo = os.path.join(temp_dir, "fb_comp_ir_throttled")
     try:
         if os.path.exists(_memo) and (_time.time() - os.path.getmtime(_memo) < 15 * 60):
-            logging.info("Composite IR: EUMETSAT 403 memo fresh (NRT licence gate); keeping GeoColor.")
+            logging.info("Composite IR: EUMETSAT 403 memo fresh (NRT license gate); keeping GeoColor.")
             return None
     except OSError:
         pass
@@ -810,7 +810,7 @@ async def seven_day_outlook_ATL(output_path):
 
             # Background credit, bottom LEFT (the right side of this layout is
             # legend + creator credit). Names what actually drew, and carries the
-            # EUMETSAT licence para. 6 attribution whenever Meteosat pixels are in
+            # EUMETSAT license para. 6 attribution whenever Meteosat pixels are in
             # the frame -- the GeoColor fallback must not inherit that credit.
             _bg = ('GOES-East + Meteosat-0° IR composite' if used_seviri
                    else 'NOAA/CIRA GeoColor' if img is not None else None)

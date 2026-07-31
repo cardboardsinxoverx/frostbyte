@@ -5016,7 +5016,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _half = 0.5 * (_elon1 - _elon0)
         _proj_extent = [-_half, _half, extent_list[2], extent_list[3]]
         print(f"[DEBUG] {ensemble_name or title_suffix}: window crosses antimeridian "
-              f"({_elon0:.1f}..{_elon1:.1f}) -> projection re-centred on {_proj_clon:.1f}.")
+              f"({_elon0:.1f}..{_elon1:.1f}) -> projection re-centered on {_proj_clon:.1f}.")
     else:
         _map_proj_local = map_proj
         _proj_extent = None

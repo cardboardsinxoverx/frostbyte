@@ -4,7 +4,7 @@
 A geostationary imager scans in angular coordinates fixed to the satellite; turning
 those scan angles into Earth latitude/longitude requires intersecting the line of
 sight with the reference ellipsoid. FrostByte hand-codes this inversion for the
-water-vapour retrieval path and delegates the forward projection to \textsc{pyproj}
+water-vapor retrieval path and delegates the forward projection to \textsc{pyproj}
 elsewhere.
 
 \section{The fixed-grid coordinate system}
@@ -69,7 +69,7 @@ Everywhere except the retrieval path, the ellipsoid mathematics is delegated to 
 \texttt{proj=geos} projection (via \textsc{pyproj}/\textsc{Cartopy}), parameterized
 from the file's own projection metadata: the perspective height
 $h_{\text{pph}}=35\,785\,831\,\si{\meter}$, the sub-point longitude, and the sweep
-axis (\texttt{x} for GOES ABI, \texttt{y} for Himawari/Meteosat). A nearest-neighbour
+axis (\texttt{x} for GOES ABI, \texttt{y} for Himawari/Meteosat). A nearest-neighbor
 resampler computes the pixel indices once and reuses them across channels.
 
 \section{Anti-streak rendering}
@@ -77,7 +77,7 @@ resampler computes the pixel indices once and reuses them across channels.
 Plotting a curved geostationary grid with per-cell quadrilaterals
 (\texttt{pcolormesh}) smears the limb into horizontal streaks. FrostByte instead
 blits regular fixed grids with a single \texttt{imshow} under the geostationary
-transform---an inverse warp---using nearest-neighbour interpolation and the correct
+transform---an inverse warp---using nearest-neighbor interpolation and the correct
 row origin, reserving \texttt{pcolormesh} only for genuinely irregular
 latitude/longitude grids. RGB cubes always take the raster path.
 

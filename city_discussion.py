@@ -1194,7 +1194,7 @@ _SYS = (
     "  headline — one sentence: the single thing that matters this week.\n"
     "  headline_focus — the part of that sentence carrying it, copied "
     "character-for-character out of `headline` (a phrase, not the whole "
-    "sentence). The card prints it in colour, so it must appear verbatim.\n"
+    "sentence). The card prints it in color, so it must appear verbatim.\n"
     "  synopsis — the shape of the week and what drives it. near_term — today "
     "and tonight in detail, and ONLY those two periods. extended — TOMORROW "
     "THROUGH DAY 7, every remaining day, focused on trends and the days that "
@@ -1874,7 +1874,7 @@ def _header(c, payload, disc):
 
     alerts = payload.get('active_alerts') or []
     issued = _parse_z(payload.get('generated_utc'))
-    # (text, colour, glyph, border, drop_order) — drop_order is the sequence the
+    # (text, color, glyph, border, drop_order) — drop_order is the sequence the
     # row sheds chips in when it will not fit. The station and the alert count
     # are never dropped; the engine name and the product label are the first to
     # go, because neither changes what the reader does next.

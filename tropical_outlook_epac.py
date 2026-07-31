@@ -402,7 +402,7 @@ async def fetch_shapefile_data(session):
                 center_lon = sum(c[0] for c in coords) / len(coords)
                 center_lat = sum(c[1] for c in coords) / len(coords)
                 if not is_within_extent(center_lon, center_lat):
-                    logging.info(f"GTWO Pacific area centred {center_lon:.1f},{center_lat:.1f} "
+                    logging.info(f"GTWO Pacific area centered {center_lon:.1f},{center_lat:.1f} "
                                  "is outside the map window; skipped.")
                     continue
 

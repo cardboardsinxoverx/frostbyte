@@ -377,7 +377,7 @@ async def fetch_abpw_disturbances(session):
             if dead or promoted:
                 mdead = re.search(r'INVEST\s+(\d{2}\s*[WCE])', it)
                 tag = ' ' + mdead.group(1).replace(' ', '') if mdead else ''
-                logging.info(f"ABPW: skipping {'promoted' if promoted else 'dissipated/cancelled'}"
+                logging.info(f"ABPW: skipping {'promoted' if promoted else 'dissipated/canceled'}"
                              f" disturbance{tag}.")
                 continue
 
