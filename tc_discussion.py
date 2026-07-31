@@ -960,6 +960,35 @@ def _annulus_mean(fld, box, la, lo, r0_nm=180.0, r1_nm=420.0):
     return float(np.nanmean(_bilin(fld, box["lat"], box["lon"], las, los)))
 
 
+def _dist_to_land_nm(box, la, lo):
+    """Great-circle distance from (la, lo) to the nearest land in the box, or
+    None when the box is all water.
+
+    The land mask is already downloaded for the SST calculation, so this costs
+    nothing extra. It is genuinely the nearest LAND POINT, not a coastline
+    lookup — good to a GFS grid cell (0.25 deg, ~15 nm) and blind to anything
+    outside the +/-8 degree sampling box, which is why the caller publishes
+    that search radius alongside the number. Without it the discussion has no
+    land information at all in the JTWC basins and will reach for longitude as
+    a stand-in.
+    """
+    land = np.asarray(box["lsm"]) >= 0.5
+    if not land.any():
+        return None
+    la_g = np.asarray(box["lat"], dtype=float)
+    lo_g = np.asarray(box["lon"], dtype=float)
+    LA, LO = np.meshgrid(la_g, lo_g, indexing="ij")
+    dlat = np.radians(LA - la)
+    # Both sides are on the 0-360 grid the GRIB subset uses; wrap the
+    # difference so a box straddling the prime meridian cannot read as 350 deg.
+    dlon = np.radians((LO - (lo % 360.0) + 180.0) % 360.0 - 180.0)
+    a = (np.sin(dlat / 2) ** 2
+         + np.cos(np.radians(la)) * np.cos(np.radians(LA))
+         * np.sin(dlon / 2) ** 2)
+    d = 2 * np.arcsin(np.minimum(1.0, np.sqrt(a))) * 3440.065
+    return round(float(d[land].min()))
+
+
 def fetch_env_derived(ofcl, cycle, progress=None):
     """FrostByte-derived environmental diagnostics along the official track.
 
@@ -978,7 +1007,8 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     if not ofcl:
         return None
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
-                             "sst_c", "steering_kt", "steering_toward")}
+                             "sst_c", "steering_kt", "steering_toward",
+                             "dist_to_land_nm")}
     taus, errs = [], []
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
@@ -1006,6 +1036,9 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         wet = _bilin(box["lsm"], box["lat"], box["lon"], las, los) < 0.5
         if wet.sum() >= 8:
             diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
+        dtl = _dist_to_land_nm(box, la, lo)
+        if dtl is not None:
+            diags["dist_to_land_nm"][tau] = dtl
         taus.append(tau)
     if len(taus) < 3:
         # Losing the whole environment block is the single most damaging silent
@@ -1030,6 +1063,21 @@ def fetch_env_derived(ofcl, cycle, progress=None):
                    "(the vortex itself is largely excluded); steering is the "
                    "mean 850/500/300 flow and its heading; SST is water-only "
                    "skin temperature within 150 nm."),
+        # State the search limit, because the absence of a number here is a
+        # real statement ("nothing within ~450 nm") and must not be mistaken
+        # for a missing field.
+        "dist_to_land_note": (
+            "dist_to_land_nm is the great-circle distance to the nearest GFS "
+            "land grid point, searched only within the +/-8 degree sampling "
+            "box around each track position — roughly 450-480 nm depending on "
+            "latitude. A tau with NO entry means no CONTINENTAL-SCALE land was "
+            "found inside that box. Resolution is one 0.25-degree grid cell "
+            "(~15 nm), and that cuts both ways: small islands and atolls are "
+            "SMALLER THAN ONE GRID CELL and are simply absent from the mask, "
+            "so an open-ocean reading in the Pacific does not rule out a "
+            "nearby island. Treat this as an approach distance to a coastline, "
+            "never as a landfall forecast, and never as proof that nothing is "
+            "in the way."),
         "diagnostics": diags,
     }
 
@@ -1566,8 +1614,11 @@ _SYS = (
     "mean 850-500-300 hPa flow through a 3-7 degree annulus — the deep-layer "
     "current the vortex is embedded in), `shear_kt` and `shear_dir_deg` "
     "(200-850 hPa, direction the shear vector points TOWARD), "
-    "`midlevel_rh_pct` (700-500 hPa), and `sst_c` (water-only, within "
-    "150 nm). Available in EVERY basin.\n"
+    "`midlevel_rh_pct` (700-500 hPa), `sst_c` (water-only, within "
+    "150 nm), and `dist_to_land_nm` (nearest land, searched within ~450 nm — "
+    "read `dist_to_land_note`, because a tau with no entry means no land was "
+    "found in range, which is information, not a gap). Available in EVERY "
+    "basin.\n"
     "  `environment_ships` — NHC's SHIPS text, NHC basins only. Adds ocean "
     "heat content, potential intensity (the thermodynamic ceiling), "
     "upper-level divergence and distance to land.\n"
@@ -1724,6 +1775,16 @@ _SYS = (
     "hazards: land threats implied by the track and any watches/warnings given. "
     "A broadening wind field matters here even when the peak wind falls — it "
     "widens the footprint of damaging wind and surge. "
+    "Quantify land proximity with `dist_to_land_nm` where it exists, and where "
+    "it is absent say the cyclone stays beyond that search radius rather than "
+    "implying a specific approach. Each entry belongs to ITS OWN tau — a "
+    "distance listed at 120 h describes where the track is at 120 h, never "
+    "where the cyclone is now, so quote it with its tau attached. You have NO "
+    "coastline geometry and NO place "
+    "names beyond what the data hands you: never convert a latitude or "
+    "longitude into a distance from land, a landfall point or a 'closest "
+    "approach', and never name a country, island or coastline the data has not "
+    "named. A forecast position is a position, not a proximity. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
     "change it."
