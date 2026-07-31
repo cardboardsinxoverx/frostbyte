@@ -2673,12 +2673,20 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     try: ax.add_feature(USCOUNTIES.with_scale('20m'), edgecolor=COUNTY_BORDER_COLOR, linewidth=0.8, linestyle='-.', zorder=2.5, alpha=0.8).set_clip_path(clip_patch)
     except: pass
     try:
-        roads = shpreader.Reader(shpreader.natural_earth('10m', 'cultural', 'roads'))
-        for r in roads.records():
-            if r.attributes['type'] in ['Major Highway', 'Secondary Highway']:
-                c = MAJOR_ROAD_COLOR if r.attributes['type'] == 'Major Highway' else SECONDARY_ROAD_COLOR
-                ax.add_geometries([r.geometry], ccrs.PlateCarree(), facecolor='none', edgecolor=c, linewidth=0.5, zorder=3).set_clip_path(clip_patch)
-    except: pass
+        # The road net has to be the SAME geometry draw_interstate_shields
+        # marks, or the two disagree. Natural Earth's 10m net is Interstates
+        # plus a scattering of arterials -- it does not carry the US routes,
+        # so every US shield this map placed off the TIGER index was landing
+        # on blank ground. draw_road_net draws the per-state TIGER
+        # primary+secondary tier where that state's file is installed, and
+        # falls back to the same Natural Earth roads where one isn't.
+        import fb_shields as _fb_shields
+        _fb_shields.draw_road_net(ax, MAP_EXTENT, MAJOR_ROAD_COLOR,
+                                  SECONDARY_ROAD_COLOR, zorder=3,
+                                  major_lw=0.5, secondary_lw=0.5,
+                                  clip_patch=clip_patch, casing_extra=0.5)
+    except Exception:
+        pass
     draw_interstate_shields(ax)
     
     wpc_day_offset = determine_wpc_day_offset(target_dt)

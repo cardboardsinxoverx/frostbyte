@@ -94,7 +94,7 @@ KIND_LIMITS = {
 # and because the markers come off the same geometry the map draws, a shield
 # still lands exactly on its line. Nothing to configure -- discovery is by
 # filename, and the bbox comes free out of the .shp header.
-DETAIL_MAX_SPAN = 8.0   # same gate as the US tier: state box / sub-sector
+DETAIL_MAX_SPAN = 10.0  # same gate as the US tier: state box / sub-sector
 
 _STATE_FILES = None     # [(path, (x0, y0, x1, y1)), ...]
 _DETAIL = {}            # path -> {'geoms': {...}, 'routes': {kind: {...}}}
@@ -147,6 +147,10 @@ def _detail(path):
             # with a state that has no detail file read as a data error rather
             # than a change of scale. US routes alone come out about as dense as
             # the Natural Earth net that fills in around them.
+            #
+            # Only the S1200 half of a US route is here; its freeway-grade
+            # stretches are S1100 and come out of the national file instead
+            # (see draw_road_net), so neither tier is drawn twice.
             if secondary and rttyp == 'U':
                 geoms.append((g, g.bounds))
             name = rec.attributes.get('FULLNAME') or ''
@@ -459,13 +463,31 @@ def draw_road_net(ax, extent, major_color, secondary_color, zorder=3.0,
             continue                    # TIGER is drawing this stretch already
         (major if t == 'Major Highway' else minor).append(g)
 
+    def _in_view(num_lines):
+        return [g for g in num_lines
+                if not (g.bounds[2] < lon_min or g.bounds[0] > lon_max
+                        or g.bounds[3] < lat_min or g.bounds[1] > lat_max)]
+
     if sources:
         # The primary tier for a detail view comes from the national file the
         # whole suite already draws -- one source of truth for the Interstates.
         for num_lines in routes('interstate').values():
-            major.extend(g for g in num_lines
-                         if not (g.bounds[2] < lon_min or g.bounds[0] > lon_max
-                                 or g.bounds[3] < lat_min or g.bounds[1] > lat_max))
+            major.extend(_in_view(num_lines))
+
+    # The national file's US routes, on any view tight enough that the placer
+    # will be marking them. It carries the freeway-grade half of a route and the
+    # per-state detail carries the surface half, because a US route changes
+    # design class along its length -- US 41 is a surface arterial through most
+    # of Georgia and freeway-grade near Valdosta. Drawing only the detail tier
+    # leaves those stretches as gaps in a road that still gets a shield; and
+    # where a view spills into a state with no detail file (a Pennsylvania map
+    # reaching into Maryland) the route vanishes entirely from under its own
+    # marker, which is the exact case a reference layer exists to prevent. The
+    # index the placer reads is national, so the net it's checked against has to
+    # be too.
+    if (lon_max - lon_min) <= US_MAX_SPAN:
+        for num_lines in routes('us').values():
+            minor.extend(_in_view(num_lines))
 
     # Two batched calls, not one per record: projecting thousands of segments
     # one artist at a time is what dominates the render.
@@ -528,11 +550,19 @@ def default_nudges(sep):
 # The U.S.-route tier is a ZOOM-GATED addition, not a second permanent layer.
 # Ungated it doubles the marker count on a national chart and the reference net
 # starts competing with the weather for attention, which is the opposite of what
-# a reference layer is for. 8 deg of longitude is about a state box or an SPC
+# a reference layer is for. 10 deg of longitude is about a state box or an SPC
 # sub-sector -- the zoom where "which highway is that" is a question worth
 # answering. Interstates are always placed FIRST, so a US marker only ever takes
 # space the Interstate net didn't want.
-US_MAX_SPAN = 8.0
+#
+# It was 8, which is a Georgia or an Alabama but NOT a Florida (8.4), a
+# Tennessee (9.55) or a North Carolina (9.6) -- those three states' own maps
+# fell the wrong side of their own gate and got neither the US net nor its
+# markers, purely for being wide. 10 covers a state box whatever its shape, and
+# costs about 3000 extra line segments and a tenth of a second, the same as the
+# states that already qualified. It stays well under a regional view like
+# se_conus (21.5 deg), where the US tier really would be noise.
+US_MAX_SPAN = 10.0
 
 
 def place_shields(extent, sep, avoid_boxes=None, fallback_locs=None,
