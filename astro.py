@@ -332,9 +332,17 @@ def _gel_bar(fig, x, y, w, h, base_color, accent, rim_color):
 
 
 def _frost_legend(leg, alpha=0.85):
-    """Apply the frosted-glass frame look to an existing legend."""
+    """Apply the frosted-glass frame look to an existing legend, with entry
+    labels in the house cyan-in-black (legend entries are words, and words
+    wear GLASS_ACCENT across the suite; numbers stay white)."""
     if leg is None:
         return
+    try:
+        for _t in leg.get_texts():
+            _t.set_color(GLASS_ACCENT)
+            _t.set_path_effects(TEXT_OUTLINE)
+    except Exception:
+        pass
     fr = leg.get_frame()
     fr.set_facecolor(GLASS_FILL)
     fr.set_edgecolor(GLASS_ACCENT)
@@ -2236,7 +2244,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         xl, yl = _dome_xy(az_c, -3)
         _lab_col = (_AXIS_N_COL if lab == "N" else
                     _AXIS_E_COL if lab == "E" else
-                    "white" if _main else "#C6D3EC")
+                    GLASS_ACCENT if _main else "#C6D3EC")
         ax.text(xl * 1.05, yl * 1.05, f"{lab}\n{az_c}\u00b0",
                 color=_lab_col, fontsize=fs,
                 fontweight="bold", ha="center", va="center", zorder=5,
@@ -2301,13 +2309,18 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                alpha=moon_alpha)
     except Exception:
         pass
+    # TEXT RIDES ON TOP. The Sun/Moon glyphs sit at zorder 6, and every text
+    # chip used to sit at or below that -- so a setting eclipse swallowed its
+    # own hour stamps and the "high" boxes vanished under the disc. All chip/
+    # label text now lives in the 7.x band: markers stay under the glyphs,
+    # words never do.
     # Parity-stagger the clock labels: alternate ones are pushed further off the
     # track so the marks that bunch near the horizon don't pile into each other.
     for _i, (az, alt, txt) in enumerate(labels or []):
         x, y = _dome_xy(az, alt)
         _dy = 0.0 if _i % 2 == 0 else 0.030
         ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="bottom",
-                color="white", weight="bold", zorder=5, path_effects=TEXT_OUTLINE,
+                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
                 bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
                           ec=GLASS_ACCENT, alpha=0.85))
     # Moon-path clock labels: same idea as the Sun's, but tagged with a pale
@@ -2316,33 +2329,35 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         x, y = _dome_xy(az, alt)
         _dy = -0.018 if _i % 2 == 0 else -0.048
         ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="top",
-                color="white", weight="bold", zorder=5, path_effects=TEXT_OUTLINE,
+                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
                 bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
                           ec="#CFE8FF", alpha=0.85))
     for _i, (az, alt, txt, col) in enumerate(highs or []):
         x, y = _dome_xy(az, alt)
         ax.scatter([x], [y], s=80, color=col, edgecolors="white", marker="^",
-                   zorder=6)
-        # Stagger the two "high" boxes: first above its marker, second below, so
-        # they separate when the Sun and Moon culminate near the same spot.
+                   zorder=6.2)
+        # Stagger the two "high" boxes: first above its marker, second below,
+        # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
+        # -- Sun and Moon culminating on the same spot -- the pair frames the
+        # glyph instead of lying across the corona.
         if _i % 2 == 0:
-            ax.text(x, y + 0.02, txt, fontsize=7, ha="center", va="bottom",
-                    color="white", weight="bold", zorder=6,
+            ax.text(x, y + 0.065, txt, fontsize=7, ha="center", va="bottom",
+                    color="white", weight="bold", zorder=7.2,
                     path_effects=TEXT_OUTLINE,
                     bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
                               alpha=0.9))
         else:
-            ax.text(x, y - 0.02, txt, fontsize=7, ha="center", va="top",
-                    color="white", weight="bold", zorder=6,
+            ax.text(x, y - 0.065, txt, fontsize=7, ha="center", va="top",
+                    color="white", weight="bold", zorder=7.2,
                     path_effects=TEXT_OUTLINE,
                     bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
                               alpha=0.9))
     for az, alt, txt, col, marker in (extra_markers or []):
         x, y = _dome_xy(az, alt)
         ax.scatter([x], [y], marker=marker, s=130, color=col, edgecolors="black",
-                   zorder=6, path_effects=TEXT_OUTLINE)
+                   zorder=6.1, path_effects=TEXT_OUTLINE)
         ax.text(x, y + 0.02, txt, fontsize=8.5, ha="center", va="bottom",
-                color=col, weight="bold", zorder=6, path_effects=TEXT_OUTLINE)
+                color=col, weight="bold", zorder=7.1, path_effects=TEXT_OUTLINE)
     # --- Planets visible from here: colour from the system plots, size by the
     #     planet's apparent angular diameter, a shine in the planet's OWN colour
     #     when it's up, and a dimmed/ghosted look when it's below the horizon
@@ -2366,7 +2381,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                    alpha=a_main, zorder=5.6)
         ax.text(x, y + 0.022, pname, fontsize=6.6, ha="center", va="bottom",
                 color=pcol, weight="bold", alpha=1.0 if up else 0.5,
-                zorder=5.7, path_effects=TEXT_OUTLINE)
+                zorder=7.0, path_effects=TEXT_OUTLINE)
     # --- Satellites: geostationary birds are FIXED aim points (no tracks);
     #     a LEO point (ISS) is a single snapshot. People aim dishes at these. ---
     for sname, saz, salt, scol, skind in (satellites or []):
@@ -2375,7 +2390,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         ax.scatter([x], [y], marker=mk, s=72, color=scol, edgecolors="black",
                    linewidths=0.6, zorder=5.8, path_effects=TEXT_OUTLINE)
         ax.text(x, y - 0.028, sname, fontsize=6.0, ha="center", va="top",
-                color=scol, weight="bold", zorder=5.9, path_effects=TEXT_OUTLINE)
+                color=scol, weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE)
     # --- Starlink: terminals auto-track, so show the clear-sky aim cone (the
     #     region a dish needs unobstructed) rather than the moving sats. ---
     if starlink_zone is not None:
@@ -2386,7 +2401,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                                 alpha=0.07, ec="#9AB7FF", lw=1.1, ls=(0, (4, 3)),
                                 zorder=1.2))
             ax.text(cx, cy + rad + 0.012, "Starlink aim cone", fontsize=7,
-                    ha="center", va="bottom", color="#9AB7FF", alpha=0.9,
+                    ha="center", va="bottom", color=GLASS_ACCENT, alpha=0.9,
                     zorder=1.3, path_effects=TEXT_OUTLINE)
         except Exception:
             pass
@@ -3227,7 +3242,7 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             az, alt, _ = pos[label_star]
             px, py = XY(az, alt)
             dy = 0.02 if project is not None else 2.0
-            ax.text(px, py + dy, cname, color=above_c,
+            ax.text(px, py + dy, cname, color=GLASS_ACCENT,
                     fontsize=6.2 if project is not None else 7, ha='center',
                     va='bottom', alpha=0.5 + 0.4 * nf, zorder=1.8,
                     path_effects=TEXT_OUTLINE)
@@ -4989,17 +5004,29 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                     tax.set_facecolor('none')
                     for _sp in tax.spines.values():
                         _sp.set_visible(False)
-                    # Column split at 0.42 (not 0.50): the left column's lines
-                    # are short (location/time/rise-set) while the right column
-                    # carries the long ones (twilight timestamps, the geo-sats
-                    # readout). An even split in this narrower panel ran the
-                    # right column's text past the cyan border.
-                    tax.text(0.015, 0.93, _colL, fontsize=9.0, weight="bold",
-                             va="top", ha="left", color="white",
-                             transform=tax.transAxes, path_effects=TEXT_OUTLINE)
-                    tax.text(0.42, 0.93, _colR, fontsize=9.0, weight="bold",
-                             va="top", ha="left", color="white",
-                             transform=tax.transAxes, path_effects=TEXT_OUTLINE)
+                    # Column split at 0.465 with fontsize 8.5: the tab has to
+                    # clear the LONGEST left-column line (a KDFW-length
+                    # "Location: ..." runs ~0.28 of the figure; 0.42 rammed it
+                    # into "Civil Twilight End"), while the right column's
+                    # twilight/geo-sat lines still finish inside the border.
+                    # Labels wear the house cyan-in-black; values stay white-
+                    # in-black. One colour per artist, so each column is drawn
+                    # twice: the full text in white, then ONLY the "Label:"
+                    # prefixes overlaid in cyan -- identical glyphs at the
+                    # same anchor overlay exactly, so no measuring needed.
+                    def _label_lines(txt):
+                        return "\n".join(
+                            (l.split(":", 1)[0] + ":") if ":" in l else ""
+                            for l in txt.split("\n"))
+                    for _cx, _ct in ((0.015, _colL), (0.465, _colR)):
+                        tax.text(_cx, 0.93, _ct, fontsize=8.5, weight="bold",
+                                 va="top", ha="left", color="white",
+                                 transform=tax.transAxes,
+                                 path_effects=TEXT_OUTLINE)
+                        tax.text(_cx, 0.93, _label_lines(_ct), fontsize=8.5,
+                                 weight="bold", va="top", ha="left",
+                                 color=GLASS_ACCENT, transform=tax.transAxes,
+                                 path_effects=TEXT_OUTLINE)
                 except Exception:
                     pass
                 # Moon-phase panel in the empty lower-right corner. Kept low
@@ -5022,9 +5049,16 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                                           xycoords=_mx.transAxes, frameon=False,
                                           box_alignment=(0.5, 0.5), zorder=7)
                     _mx.add_artist(_mab)
-                    _mx.text(0.5, 0.245,
-                             f"{_moon_phase_name(moon_phase, moon_is_waning)} — {moon_phase:.0f}%",
-                             ha='center', va='center', fontsize=9, weight='bold',
+                    # Phase name in house cyan, percentage in white: one text
+                    # artist is one colour, so anchor the two halves against a
+                    # shared split point instead of centring one string.
+                    _mx.text(0.53, 0.245,
+                             f"{_moon_phase_name(moon_phase, moon_is_waning)} ",
+                             ha='right', va='center', fontsize=9, weight='bold',
+                             color=GLASS_ACCENT, transform=_mx.transAxes,
+                             path_effects=TEXT_OUTLINE)
+                    _mx.text(0.53, 0.245, f"— {moon_phase:.0f}%",
+                             ha='left', va='center', fontsize=9, weight='bold',
                              color='white', transform=_mx.transAxes,
                              path_effects=TEXT_OUTLINE)
                     _mx.text(0.5, 0.09,
