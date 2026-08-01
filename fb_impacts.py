@@ -29,7 +29,7 @@ AVIATION   -- terminal-area ops at the meteogram's field
   WIND  gusts 20 -> 35 kt (sus 18->30)  SNOW  0.05 -> 0.50 in/hr (deice/braking)
   ICING cloud >= 60% and -12..+2 C and moist -> amber; freezing precip -> red
 
-POWER & INFRA  -- the civilian add: grid, lines, low-lying roads
+UTILITIES  -- the civilian add: the grid, the lines, low-lying roads
   WIND  gusts 35 -> 55 kt               ICE   6-hr accretion 0.10 -> 0.40 in
   TSTM  thunder prob 20 -> 70 %         FLOOD 6-hr QPF 1.5 -> 3.0 in
   HEAT  heat index 98 -> 112 F (capped amber: strain, not failure)
@@ -368,9 +368,10 @@ def compute_impact_rows(df, taf=None):
         ('SNOW',  _ramp(snow, 0.05, 0.50)),
     ])
 
-    # Two-line name: as a single line this tick label is the widest text on
-    # the figure's left margin and shoves the Impacts ylabel off the canvas.
-    infra = _category('Power &\nInfra', [
+    # "Utilities", not "Power & Infra": a forecaster read "Infra" as infrared,
+    # and next to satellite products that ambiguity is real. Also no wider
+    # than "Logistics", so the left margin holds without a two-line wrap.
+    infra = _category('Utilities', [
         ('WIND',  _ramp(gst, 35, 55)),
         ('ICE',   _ramp(ice6, 0.10, 0.40)),
         ('TSTM',  np.maximum(_ramp(pot, 20, 70), wx['thunder'] * 0.85)),
