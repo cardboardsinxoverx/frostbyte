@@ -179,6 +179,7 @@ def list_active_storms(timeout=20):
                 'last_update': s.get('lastUpdate', ''),
                 'advisory': (s.get('publicAdvisory') or {}).get('advNum', ''),
                 'advisory_url': (s.get('publicAdvisory') or {}).get('url', ''),
+                'discussion_url': (s.get('forecastDiscussion') or {}).get('url', ''),
             })
         except Exception:
             continue
@@ -215,7 +216,7 @@ def list_active_storms_worldwide(timeout=20):
                 'vmax_kt': _num(s.get('vmax')), 'mslp_mb': None,
                 'movement_dir': None, 'movement_kt': None,
                 'last_update': '', 'advisory': '', 'advisory_url': '',
-                'agency': 'JTWC',
+                'discussion_url': '', 'agency': 'JTWC',
             })
     except Exception as e:                            # noqa: BLE001
         log.warning("worldwide storm list: tcweb feed failed (%s: %s)",
@@ -1309,6 +1310,20 @@ _MW_SYS = (
     "the swath. Near the edge of the scan the geometry stretches and a circular "
     "eye can look elongated; a small eye a few pixels across cannot support a "
     "shape call at all. Answer `indeterminate` in those cases.\n"
+    "WHEN YOU ARE GIVEN TWO PASSES, THE CHANGE BETWEEN THEM IS THE MOST "
+    "IMPORTANT THING IN THE IMAGES. They are the same storm at two times, "
+    "oldest first, hours apart — the user message gives both times. Describe "
+    "`eyewall_structure`, `eyewall_shape`, the radii and the moat from the "
+    "NEWEST frame, and use `change_since_previous` for what moved between "
+    "them.\n"
+    "  An eyewall replacement is a PROCESS and neither frame shows it alone. "
+    "What identifies one is an inner eyewall losing its convection while a "
+    "ring outside it closes up and brightens — the inner ring fading, the "
+    "outer one consolidating, across the two images. If instead an outer ring "
+    "has appeared but the inner eyewall is still solid, the cycle is beginning "
+    "rather than underway. Say which. On a single frame, or when the two are "
+    "not comparable, `change_since_previous` is `indeterminate` — do not infer "
+    "a trend from one picture.\n"
     "  READ THE COLORED SWATH ONLY. These frames are composites: the colored "
     "region is the microwave overpass, and the GRAYSCALE area around it is "
     "geostationary infrared filling the rest of the scene. Infrared shows cloud "
@@ -1343,13 +1358,24 @@ _MW_SCHEMA = {
         "moat_present": {"type": "boolean"},
         "inner_eyewall_radius_nm": {"type": "string"},
         "outer_ring_radius_nm": {"type": "string"},
+        # What CHANGED between the passes. A replacement is a process, so this
+        # is the field that actually diagnoses one; the others describe a
+        # moment. "indeterminate" is correct and expected on a single frame.
+        "change_since_previous": {
+            "type": "string",
+            "enum": ["inner eyewall eroding while an outer ring consolidates",
+                     "an outer ring has formed outside an intact inner eyewall",
+                     "the eyewall has contracted or tightened",
+                     "the eyewall has broadened, opened or decayed",
+                     "little or no structural change",
+                     "indeterminate"]},
         "description": {"type": "string"},
         "confidence": {"type": "string",
                        "enum": ["high", "moderate", "low"]},
     },
     "required": ["eyewall_structure", "eyewall_shape", "moat_present",
-                 "inner_eyewall_radius_nm",
-                 "outer_ring_radius_nm", "description", "confidence"],
+                 "inner_eyewall_radius_nm", "outer_ring_radius_nm",
+                 "change_since_previous", "description", "confidence"],
     "additionalProperties": False,
 }
 
@@ -1369,10 +1395,26 @@ def _mw_encode(pil_img, max_px=1024):
             "data": base64.b64encode(buf.getvalue()).decode("ascii")}
 
 
-def _mw_pick(tcw, tid, max_age_h):
-    """Freshest usable microwave pass: the best high-frequency frame, plus the
-    37 GHz frame from the SAME overpass when there is one. Returns
-    (records, age_hours) or (None, None)."""
+def _mw_pick(tcw, tid, max_age_h, back=6):
+    """The two most recent DISTINCT high-frequency overpasses, oldest first.
+    Returns (records, newest_age_h, gap_h) — gap None when only one was found.
+
+    TWO PASSES, NOT ONE, AND THIS IS THE WHOLE POINT. An eyewall replacement is
+    a process, and neither frame of it is diagnostic alone: what identifies one
+    is the inner eyewall eroding WHILE an outer ring consolidates. JTWC called
+    Dolphin's replacement off exactly this comparison — 91 GHz at 311931Z
+    against 312118Z — and both of those passes were sitting in tcweb while this
+    function was handing the model a single frame and getting "indeterminate".
+
+    Distinct is doing work: the same overpass is published under several
+    product names (color89, 89pct, ...), so passes are deduplicated on their
+    timestamp before the newest two are taken.
+
+    Freshest is also not the same as best. The newest pass may clip the core —
+    Dolphin's did — and a clipped frame alone yields nothing. Carrying the
+    previous pass alongside it means a bad newest frame degrades the answer
+    instead of destroying it.
+    """
     now = datetime.now(timezone.utc)
 
     def _age(rec):
@@ -1383,28 +1425,39 @@ def _mw_pick(tcw, tid, max_age_h):
         except ValueError:
             return None
 
-    best, best_age = None, None
+    # Sweep offsets across every high-frequency product; keep one record per
+    # timestamp, preferring the earlier product name in _MW_HIGH.
+    by_time = {}
     for prod in _MW_HIGH:
-        rec = tcw.latest_product(tid, prod)
-        age = _age(rec)
-        if age is None or age > max_age_h:
-            continue
-        if best_age is None or age < best_age:
-            best, best_age = dict(rec, product=prod), age
-    if best is None:
-        return None, None
+        for off in range(back):
+            rec = tcw.latest_product(tid, prod, offset=off)
+            age = _age(rec)
+            if age is None or age > max_age_h:
+                break                      # older still, no point walking on
+            by_time.setdefault(rec['product_date'], dict(rec, product=prod,
+                                                         _age=age))
+    if not by_time:
+        return None, None, None
+    passes = sorted(by_time.values(), key=lambda r: r['_age'])
+    newest = passes[0]
 
-    recs = [best]
-    # A 37 GHz frame from the same overpass is worth the second image: the two
-    # frequencies disagree in a diagnostic way during a replacement, with the
-    # outer ring often closing at 37 GHz before it does at 89.
+    # The previous pass, if one is far enough back to show change but close
+    # enough to be the same storm — an eyewall replacement runs 12-36 h.
+    prev = next((p for p in passes[1:] if 0.5 <= p['_age'] - newest['_age'] <= 14.0),
+                None)
+    if prev is not None:
+        return [prev, newest], newest['_age'], prev['_age'] - newest['_age']
+
+    # Only one pass. Fall back to the old behavior and pair it with 37 GHz from
+    # the same overpass, where the outer ring often closes before it does at 89.
+    recs = [newest]
     for prod in _MW_LOW:
-        rec = tcw.latest_product(tid, prod, platform=best.get('platform'))
+        rec = tcw.latest_product(tid, prod, platform=newest.get('platform'))
         age = _age(rec)
-        if age is not None and abs(age - best_age) < 0.5:
+        if age is not None and abs(age - newest['_age']) < 0.5:
             recs.append(dict(rec, product=prod))
             break
-    return recs, best_age
+    return recs, newest['_age'], None
 
 
 def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
@@ -1429,7 +1482,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
         if not st:
             log.info("microwave: %s is not on the tcweb active list", storm_id)
             return None
-        recs, age_h = _mw_pick(tcw, st['id'], max_age_h)
+        recs, age_h, gap_h = _mw_pick(tcw, st['id'], max_age_h)
         if not recs:
             log.info("microwave: no pass newer than %d h for %s",
                      max_age_h, storm_id)
@@ -1451,19 +1504,27 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
         f"{tcw.PRODUCT_CATALOG.get(r['product'], {}).get('label', r['product'])}"
         f" from {tcw.PLATFORM_LABELS.get(r.get('platform'), r.get('platform'))}"
         for r in used)
+    pair = gap_h is not None and len(used) > 1
+    when = ", then ".join(f"{r.get('product_date')}Z" for r in used)
     res = fb_llm.complete(
         system=_MW_SYS,
-        user=(f"Image(s): {labels}, valid {used[0].get('product_date')}Z, "
-              f"centered on {st.get('name') or storm_id}. Report the "
-              f"convective structure."),
+        user=(f"{len(images)} image(s): {labels}, valid {when}"
+              + (f" (OLDEST FIRST, {gap_h:.1f} h apart — report structure from "
+                 f"the newest and the change between them)" if pair else
+                 " — a single overpass, so `change_since_previous` must be "
+                 "`indeterminate`")
+              + f", centered on {st.get('name') or storm_id}. Report the "
+                f"convective structure."),
         schema=_MW_SCHEMA, max_tokens=2000, images=images, task="vision",
         model_id=model_id)
     if res is None:
         return None
 
     out = dict(res["data"])
-    out['observation_time'] = f"{used[0].get('product_date')}Z"
+    out['observation_time'] = f"{used[-1].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1)
+    out['passes'] = len(used) if pair else 1
+    out['trend_window_hours'] = round(gap_h, 1) if pair else None
     out['products'] = labels
     # State the currency IN THE DATA, not only in the prompt — the same trick
     # observed_history uses for the RI threshold. Told in the section brief to
@@ -1718,6 +1779,38 @@ def fetch_jtwc_warning(storm_id, timeout=20):
     return ""
 
 
+def fetch_official_reasoning(storm_id, agency, storm=None, timeout=20):
+    """The warning agency's own reasoning product, or "".
+
+    JTWC's Prognostic Reasoning (WDPN) and NHC's Forecast Discussion (TCD) are
+    the same thing under different names: the meteorologist's argument behind
+    the numbers. Both are US Government works and carry no copyright, so this
+    is a question of product integrity rather than permission — see the rules
+    in the system prompt, which allow the OBSERVATIONS these carry and forbid
+    adopting their conclusions.
+
+    They earn their place by holding things FrostByte cannot compute at all:
+    agency Dvorak fixes, CIMSS SATCON and ADT, ocean heat content (there is no
+    public STIPS for the JTWC basins), scatterometer and SAR wind retrievals,
+    and named synoptic features.
+    """
+    if agency == 'NHC':
+        return fetch_advisory_text(
+            ((storm or {}).get('discussion_url') or ""), timeout=timeout)
+    p = _split_id(storm_id)
+    if not p:
+        return ""
+    b, n, y = p
+    u = f"https://www.metoc.navy.mil/jtwc/products/{b}{n}{y[2:]}prog.txt"
+    try:
+        r = requests.get(u, headers=_HDRS, verify=False, timeout=timeout)
+        if r.status_code == 200 and 'PROGNOSTIC REASONING' in r.text.upper():
+            return re.sub(r'\n{3,}', '\n\n', r.text).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def parse_jtwc_forecast(warning_text, basin='WP'):
     """JTWC warning text -> (base_dtg 'DDHHMM' or None, OFCL-shaped list).
 
@@ -1872,6 +1965,10 @@ def gather(storm, microwave=True, infrared=True):
     adv = ("" if agency == 'JTWC'
            else fetch_advisory_text(storm.get('advisory_url', '')))
     jtwc_txt = fetch_jtwc_warning(sid) if agency == 'JTWC' else ""
+    # The warning agency's own reasoning. Read for the OBSERVATIONS it carries
+    # that FrostByte cannot compute — agency Dvorak, CIMSS, ocean heat content,
+    # scatterometer and SAR — never for its conclusions. Rules are in _SYS.
+    official = fetch_official_reasoning(sid, agency, storm)
 
     # No OFCL in a JTWC deck — the official forecast lives in the warning
     # prose. Parse it and re-base it onto the guidance cycle's valid times so
@@ -2006,6 +2103,10 @@ def gather(storm, microwave=True, infrared=True):
         # For JTWC storms this excerpt IS the official current product —
         # warning position, motion, intensity, seas and the forecast table.
         'jtwc_warning': jtwc_txt[:1800],
+        'official_reasoning': official[:4000] or None,
+        **({'official_reasoning_source': (
+            "JTWC Prognostic Reasoning (WDPN)" if agency == 'JTWC'
+            else "NHC Forecast Discussion (TCD)")} if official else {}),
         **({'official_forecast_note': ofcl_note} if ofcl_note else {}),
         **({'intensity_guidance_note': intens_note} if intens_note else {}),
     }
@@ -2083,6 +2184,36 @@ _SYS = (
     "span the trend covers. This is CLOUD-TOP structure and it is nearly "
     "always current, because geostationary imagery arrives every ten "
     "minutes.\n\n"
+    "  `official_reasoning` — the warning agency's own reasoning product, "
+    "named in `official_reasoning_source`: JTWC's Prognostic Reasoning or "
+    "NHC's Forecast Discussion. It is here for one purpose, and the rules "
+    "around it are strict.\n"
+    "    WHAT IT IS FOR. It carries OBSERVATIONS this app cannot make at all: "
+    "agency Dvorak fixes and their T-numbers, CIMSS SATCON and ADT estimates, "
+    "ocean heat content (there is no public STIPS for the JTWC basins), "
+    "scatterometer and SAR wind retrievals, significant wave height, and named "
+    "synoptic features. Take those freely and USE them — they are the best "
+    "data in the payload for what they cover, and several of them close gaps "
+    "the discipline rules above would otherwise force you to leave open.\n"
+    "    ATTRIBUTE EVERY ONE. Any fact you take from it must be marked as "
+    "theirs in the sentence that uses it — 'JTWC's agency Dvorak fixes are "
+    "T6.5', 'NHC notes ocean heat content of', 'a scatterometer pass they cite "
+    "at'. A reader must never be unable to tell which observations are "
+    "FrostByte's and which are the agency's.\n"
+    "    DO NOT ADOPT THEIR ARGUMENT. This product exists to reason "
+    "independently from the guidance, and a paraphrase of the official "
+    "discussion is worth nothing. Never restate their conclusions as your own "
+    "reasoning, never reuse their structure, and never let their forecast "
+    "replace the argument you build from the data. When they have concluded "
+    "something you could not — an eyewall replacement they diagnosed from "
+    "imagery you were not given, a synoptic feature you cannot see — you may "
+    "report it, attributed and as THEIR assessment, and then say what your own "
+    "fields show and whether the two agree. 'JTWC assesses X; the b-deck here "
+    "shows Y' is honest and useful. Silently arriving at X is not.\n"
+    "    WHERE YOU DISAGREE, SAY SO PLAINLY and give your reason from the "
+    "data. They are the official forecast and you are not, so a disagreement "
+    "is worth flagging rather than hiding — but flag it as a disagreement with "
+    "the official product, not as a correction of it.\n\n"
     "THE TWO SATELLITE READS ANSWER DIFFERENT QUESTIONS — do not merge them. "
     "Microwave sees through the cirrus to the convective rings, so it and only "
     "it can speak to eyewall count, concentric structure, a moat, or eyewall "
