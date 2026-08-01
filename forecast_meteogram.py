@@ -123,6 +123,12 @@ try:
     import fb_taf
 except Exception:                                        # noqa: BLE001
     fb_taf = None
+# ECMWF IFS open-data point backend: fills the same hourly frame for points
+# outside NDFD coverage (overseas fields). Guarded: no module, no fallback.
+try:
+    import fb_ecmwf_point
+except Exception:                                        # noqa: BLE001
+    fb_ecmwf_point = None
 
 
 def _icon_looks_valid(arr):
@@ -522,6 +528,13 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     else:
         master_df['weather'] = None
 
+    return finalize_forecast_frame(master_df)
+
+
+def finalize_forecast_frame(master_df):
+    """Fills, sentinels, unit conversions and derived indices -- shared by the
+    NWS grid path and the ECMWF open-data fallback, so both backends hand the
+    plot and the impacts band an identical frame."""
     if 'windGust' in master_df.columns:
         master_df['windGust'] = master_df['windGust'].fillna(0)
     for zvar in ('quantitativePrecipitation', 'snowfallAmount', 'iceAccumulation',
@@ -576,7 +589,8 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     
     return master_df
 
-def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
+def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
+                                model_tag=None):
     utc_time = datetime.now(timezone.utc)
     
     max_temp = df['tempF'].max()
@@ -660,6 +674,17 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
     if fbm:
         fbm.annotate_extremes(axs[0], df['time'], df['tempF'], color='#FF6B6B',
                               fmt='{:.0f}°F', text_outline=TEXT_OUTLINE)
+        # The apparent-temperature traces get their own high/low callouts --
+        # the number a briefer actually reads off this panel in a heat or cold
+        # regime. Guarded: the series are all-NaN outside their regimes.
+        if not df['heat_index'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['heat_index'],
+                                  color='#C780FA', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
+        if not df['wind_chill'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['wind_chill'],
+                                  color='cyan', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
         # Only worth the ink when the period actually goes near freezing.
         if np.nanmin(df['tempF'].values) <= 45 and np.nanmax(df['tempF'].values) >= 20:
             fbm.freezing_line(axs[0], text_outline=TEXT_OUTLINE)
@@ -948,6 +973,10 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
         header_title = (f'Forecast Meteogram for Lat: {lat}, Lon: {lon} - '
                         f'Next {hours_forward} Hours')
         header_sub = f'Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")}'
+    if model_tag:
+        # The reader must know which model is talking (NDFD is the silent
+        # default; the overseas fallback says so).
+        header_sub += f'   ·   {model_tag}'
     draw_frostbyte_header(
         fig, header_title, sub=header_sub,
         x1=axs[0].get_position().x1
@@ -1014,8 +1043,21 @@ def main():
             return
 
     try:
-        df = fetch_nws_forecast(lat, lon, args.hoursforward)
-        generate_forecast_meteogram(df, lat, lon, args.hoursforward, place=place)
+        model_tag = None
+        try:
+            df = fetch_nws_forecast(lat, lon, args.hoursforward)
+        except ValueError as e:
+            # Outside NDFD coverage -> the ECMWF IFS open-data fallback fills
+            # the same frame. Any other failure keeps its original message.
+            if 'NWS API returned 404' not in str(e) or fb_ecmwf_point is None:
+                raise
+            logging.info("Outside NDFD coverage; falling back to ECMWF IFS open data...")
+            raw, run = fb_ecmwf_point.fetch_ecmwf_point_frame(lat, lon,
+                                                              args.hoursforward)
+            df = finalize_forecast_frame(raw)
+            model_tag = f'ECMWF IFS {run:%d/%HZ} run'
+        generate_forecast_meteogram(df, lat, lon, args.hoursforward, place=place,
+                                    model_tag=model_tag)
     except Exception as e:
         logging.error(f"Error generating forecast meteogram: {e}", exc_info=True)
 
