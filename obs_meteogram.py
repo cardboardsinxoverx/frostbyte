@@ -1159,6 +1159,13 @@ def generate_meteogram(icao, hoursback):
                 precip_text += (f"Observation gaps:  {len(gaps)} "
                                 f"(hatched on the panels)\n")
 
+            # Sun/moon rise-set and lunar illumination, lifted from astro.py's
+            # ephemeris: the night-ops line on a mission forecast.
+            if fbm and stn_lat is not None:
+                astro = fbm.astro_line(stn_lat, stn_lon, tz=tz)
+                if astro:
+                    precip_text += astro + "\n"
+
             if fbm:
                 fbm.summary_panel(summary_ax, precip_text, accent=GLASS_ACCENT,
                                   fill=GLASS_FILL, text_outline=TEXT_OUTLINE)
@@ -1176,7 +1183,12 @@ def generate_meteogram(icao, hoursback):
         # Night / civil-twilight shading and the outage hatching go on before
         # the axis chrome so the panel rims and grid stay on top of them.
         if fbm and not df.empty:
-            night_axes = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+            # The ribbon's background IS the sky (astro.py's twilight
+            # gradient); the flat night shading covers the data panels only.
+            if stn_lat is not None:
+                fbm.twilight_ribbon(ribbon_ax, df['time'].min(), df['time'].max(),
+                                    stn_lat, stn_lon)
+            night_axes = ([impacts_ax] if impacts_ax is not None else []) + axs
             fbm.shade_night(night_axes, df['time'].min(), df['time'].max(),
                             stn_lat, stn_lon)
             fbm.mark_gaps(axs, gaps, label_ax=axs[0], text_outline=TEXT_OUTLINE)

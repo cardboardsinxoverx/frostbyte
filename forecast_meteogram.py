@@ -873,6 +873,13 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
             
         precip_text += f"\nAverage RH:  {avg_rh:.1f}%\n"
 
+        # Sun/moon rise-set and lunar illumination, lifted from astro.py's
+        # ephemeris: the night-ops line on a mission forecast.
+        if fbm:
+            astro = fbm.astro_line(lat, lon, tz=tz)
+            if astro:
+                precip_text += astro + "\n"
+
         if fbm:
             fbm.summary_panel(summary_ax, precip_text, accent=GLASS_ACCENT,
                               fill=GLASS_FILL, text_outline=TEXT_OUTLINE)
@@ -890,7 +897,11 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # Night / civil-twilight shading goes on before the axis chrome so the
     # panel rims and grid stay on top of it.
     if fbm and not df.empty:
-        night_axes = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+        # The ribbon's background IS the sky (astro.py's twilight gradient);
+        # the flat night shading covers the data panels only.
+        fbm.twilight_ribbon(ribbon_ax, df['time'].min(), df['time'].max(),
+                            lat, lon)
+        night_axes = ([impacts_ax] if impacts_ax is not None else []) + axs
         fbm.shade_night(night_axes, df['time'].min(), df['time'].max(),
                         lat, lon)
 
