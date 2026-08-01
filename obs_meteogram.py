@@ -120,6 +120,13 @@ try:
 except Exception:                                        # noqa: BLE001
     fb_wxicons = None
 
+# Stoplight operational-impacts band (personnel / logistics / aviation /
+# power & infra) -- see fb_impacts.py. Guarded: no module, no band.
+try:
+    import fb_impacts
+except Exception:                                        # noqa: BLE001
+    fb_impacts = None
+
 
 def _icon_looks_valid(arr):
     """Reject a degenerate rasterization (the 'black circle' a weak SVG renderer
@@ -441,8 +448,8 @@ def extract_present_weather(metar):
     """
     groups = []
     for token in metar.split():
-        if token == 'RMK':
-            break                                     # remarks aren't weather
+        if token in ('RMK', 'TEMPO', 'BECMG', 'NOSIG', 'INTER'):
+            break             # remarks and trend forecasts aren't observations
         body = token
         if body.startswith(('+', '-')):
             body = body[1:]
@@ -457,13 +464,151 @@ def extract_present_weather(metar):
     return groups
 
 
+def extract_visibility(metar):
+    """Prevailing visibility in statute miles, or NaN.
+
+    Handles the US statute-mile forms (10SM, 1 1/2SM, M1/4SM, P6SM) and the
+    international 4-digit meters group (9999 means 10 km or better). Remarks
+    and trend groups are cut first so a TEMPO/BECMG visibility can't
+    masquerade as the observed one. CAVOK reads as unrestricted.
+    """
+    body = re.split(r'\s(?:RMK|TEMPO|BECMG|NOSIG|INTER)(?:\s|$)', metar)[0]
+    if 'CAVOK' in body.split():
+        return 10.0
+    m = re.search(r'(?:^|\s)[MP]?(?:(\d{1,2})\s+)?(\d{1,2}(?:/\d{1,2})?)SM(?=\s|$)', body)
+    if m:
+        frac = m.group(2)
+        if '/' in frac:
+            num, den = frac.split('/')
+            val = float(num) / float(den)
+        else:
+            val = float(frac)
+        return val + (float(m.group(1)) if m.group(1) else 0.0)
+    # International meters group: a bare 4-digit token in the body. Every
+    # other 4-digit number in a METAR body wears a prefix or suffix (Q/A
+    # altimeter, Z time, KT wind, R.../ RVR), so bare digits are visibility.
+    m = re.search(r'(?:^|\s)(\d{4})(?:NDV)?(?=\s|$)', body)
+    if m:
+        meters = int(m.group(1))
+        return 10.0 if meters >= 9999 else meters / 1609.344
+    return np.nan
+
+
+# --- Observed -> fb_impacts column mapping ----------------------------------
+# fb_impacts scores the NWS gridded column names (tempF, wind_chill,
+# heat_index, wind_speed/wind_gusts in kt, precip_in, vis_sm, ceiling_ft,
+# skyCover, relativeHumidity, weather). METARs carry real visibility and
+# ceilings, so unlike the forecast side there is no unserved-grid sentinel to
+# launder -- but the present-weather flags (thunder / fog / freezing) have to
+# be rebuilt from the coded groups, and the irregular observation times have
+# to be bucketed onto the true hourly grid the band is drawn on.
+
+# METAR cover -> approximate percent for the scorer's skyCover column (okta
+# midpoints; a VV obscured sky is total cover).
+_COVER_PCT = {'FEW': 19, 'SCT': 44, 'BKN': 75, 'OVC': 100}
+
+
+def _ceiling_ft(cloud_layers, vert_vis):
+    """Ceiling in feet: lowest broken/overcast base, else the vertical
+    visibility for an obscured sky, else NaN (unlimited)."""
+    bases = [alt for cover, alt in (cloud_layers or [])
+             if cover in ('BKN', 'OVC')]
+    if pd.notna(vert_vis):
+        bases.append(vert_vis)
+    return float(min(bases)) if bases else np.nan
+
+
+def _sky_cover_pct(cloud_layers, vert_vis):
+    covers = [_COVER_PCT.get(cover, 0) for cover, _alt in (cloud_layers or [])]
+    if pd.notna(vert_vis):
+        covers.append(100)
+    return float(max(covers)) if covers else 0.0
+
+
+def _nws_weather_from_metar(wx_groups):
+    """METAR present-weather groups -> the NWS-style [{'weather', 'coverage'}]
+    blocks fb_impacts._wx_features scores. An observed phenomenon is
+    'definite'; a VC prefix (vicinity: 5-10 SM out, not at the field) derates
+    to 'isolated'. BR/HZ deliberately map to nothing -- the parsed visibility
+    already carries the restriction, and a mist flag would claim a fog floor
+    the vis never reported."""
+    out = []
+    for tok in wx_groups or []:
+        body = tok.lstrip('+-')
+        cov = 'definite'
+        if body.startswith('VC'):
+            body, cov = body[2:], 'isolated'
+        pairs = {body[i:i + 2] for i in range(0, len(body), 2)}
+        if 'TS' in pairs:
+            out.append({'weather': 'thunderstorms', 'coverage': cov})
+        for code, kind in (('RA', 'rain'), ('DZ', 'drizzle'), ('SN', 'snow'),
+                           ('SG', 'snow'), ('PL', 'ice_pellets'),
+                           ('GS', 'ice_pellets'), ('FG', 'fog')):
+            if code not in pairs:
+                continue
+            if 'FZ' in pairs:
+                kind = 'freezing_' + kind
+            elif 'SH' in pairs and kind in ('rain', 'snow'):
+                kind += '_showers'
+            out.append({'weather': kind, 'coverage': cov})
+    return out
+
+
+def _hourly_impacts_frame(df):
+    """Worst-case-per-hour copy of the observation frame on a complete hourly
+    grid, shaped for fb_impacts.compute_impact_rows.
+
+    Two jobs. The impact strips are drawn on a uniform grid and the 6-hr
+    rolling rules (ice accretion, flood) count rows, so specials and
+    half-hourly stations must be bucketed to true hours or the band shears
+    off the panels below and the windows shrink. And within each hour the
+    stoplight should answer for the worst the station reported, not whichever
+    report happened to land on the hour. An outage hour scores clean --
+    missing data is never an impact -- and the gap hatching says why."""
+    d = df.reset_index(drop=True)
+    src = pd.DataFrame({
+        'time': d['time'].dt.floor('h'),
+        'tempF': d['tempF'], 'wind_chill': d['wind_chill'],
+        'heat_index': d['heat_index'], 'wind_speed': d['wind_speed'],
+        'wind_gusts': d['wind_gusts'],
+        'precip_in': d['hourly_precipitation_in'],
+        'vis_sm': d['vis_sm'],
+        'ceiling_ft': [_ceiling_ft(cl, vv) for cl, vv in
+                       zip(d['cloud_layers'], d['vertical_visibility'])],
+        'skyCover': [_sky_cover_pct(cl, vv) for cl, vv in
+                     zip(d['cloud_layers'], d['vertical_visibility'])],
+        'relativeHumidity': d['relative_humidity'],
+        'temperature': d['temperature'],           # degC, for the icing band
+        'wet_bulb': d['wet_bulb'],
+        'weather': [_nws_weather_from_metar(g) for g in d['wx_groups']],
+    })
+    # Worst of the hour, in each variable's own bad direction. The P-group is
+    # a running hour total, so its max IS the hour's amount.
+    worst = {'tempF': 'min', 'wind_chill': 'min', 'vis_sm': 'min',
+             'ceiling_ft': 'min', 'wet_bulb': 'min', 'heat_index': 'max',
+             'wind_speed': 'max', 'wind_gusts': 'max', 'precip_in': 'max',
+             'skyCover': 'max', 'relativeHumidity': 'max',
+             'temperature': 'mean'}
+    rows = []
+    for hour, g in src.groupby('time', sort=True):
+        row = {'time': hour}
+        for col, how in worst.items():
+            row[col] = getattr(g[col], how)()
+        row['weather'] = [w for lst in g['weather'] for w in lst]
+        rows.append(row)
+    out = pd.DataFrame(rows).set_index('time')
+    out = out.reindex(pd.date_range(out.index[0], out.index[-1], freq='h'))
+    out['weather'] = [w if isinstance(w, list) else [] for w in out['weather']]
+    return out.reset_index().rename(columns={'index': 'time'})
+
+
 def process_metar_data(metar_list):
     data = {
         "time": [], "temperature": [], "dewpoint": [], "wind_direction": [],
         "wind_speed": [], "wind_gusts": [], "pressure": [], "low_clouds": [],
         "mid_clouds": [], "high_clouds": [], "vertical_visibility": [],
         "present_weather_codes": [], "hourly_precipitation_in": [],
-        "cloud_layers": [], "wx_groups": []
+        "cloud_layers": [], "wx_groups": [], "vis_sm": []
     }
     _list_cols = ("present_weather_codes", "cloud_layers", "wx_groups")
     now_utc = datetime.now(timezone.utc)
@@ -522,10 +667,21 @@ def process_metar_data(metar_list):
         data["wind_speed"].append(speed)
         data["wind_gusts"].append(gusts)
 
-        pressure_match = re.search(r'A(\d{4})', metar)
-        pressure_inhg = float(pressure_match.group(1)) / 100 if pressure_match else np.nan
-        pressure_hpa = pressure_inhg * 33.8639 if not np.isnan(pressure_inhg) else np.nan
+        # Altimeter: the US A-group is inHg x 100; most of the world issues a
+        # Q-group already in hPa. Prefer Q when a report carries both -- it
+        # needs no unit conversion. Both are matched as standalone tokens so
+        # a stray A/Q + digits inside another group can't masquerade as QNH.
+        q_match = re.search(r'(?:^|\s)Q(\d{4})(?=\s|$)', metar)
+        a_match = re.search(r'(?:^|\s)A(\d{4})(?=\s|$)', metar)
+        if q_match:
+            pressure_hpa = float(q_match.group(1))
+        elif a_match:
+            pressure_hpa = float(a_match.group(1)) / 100 * 33.8639
+        else:
+            pressure_hpa = np.nan
         data["pressure"].append(pressure_hpa)
+
+        data["vis_sm"].append(extract_visibility(metar))
 
         cloud_info = extract_cloud_info(metar)
         # Keep the cover codes themselves (FEW/SCT/BKN/OVC), not just the bases:
@@ -718,21 +874,34 @@ def generate_meteogram(icao, hoursback):
         fig = plt.figure(figsize=(20, 20))
         fig.set_facecolor(FIG_BG_COLOR)
 
-        # Row 0 is the slim Sky & Weather ribbon, the six data panels follow,
-        # and the last row belongs to the summary block (its own row so a longer
-        # summary can't walk into the tick labels). Single column since the wind
-        # colorbar was retired -- the panels get that width back.
-        gs = fig.add_gridspec(8, 1,
-                              height_ratios=[0.40] + [1] * 6 + [0.55])
+        # Row 0 is the slim Sky & Weather ribbon, the stoplight impacts band
+        # sits directly under it (the "so what" before the data), the six data
+        # panels follow, and the last row belongs to the summary block (its own
+        # row so a longer summary can't walk into the tick labels). Single
+        # column since the wind colorbar was retired -- the panels get that
+        # width back.
+        have_impacts = fb_impacts is not None and not df.empty
+        n_rows = 9 if have_impacts else 8
+        ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [0.55]
+        gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
+        first_panel = 2 if have_impacts else 1
         axs = []
         for i in range(6):
-            ax = fig.add_subplot(gs[i + 1, 0])
+            ax = fig.add_subplot(gs[i + first_panel, 0])
             if i > 0: ax.sharex(axs[0])
             ax.set_facecolor(AXES_BG_COLOR)
             axs.append(ax)
         ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
         ribbon_ax.set_facecolor(AXES_BG_COLOR)
-        summary_ax = fig.add_subplot(gs[7, 0])
+        impacts_ax = None
+        if have_impacts:
+            impacts_ax = fig.add_subplot(gs[1, 0], sharex=axs[0])
+            impacts_ax.set_facecolor(AXES_BG_COLOR)
+            # The strips span exactly the observed hours; keep the panels'
+            # normal x margins instead of letting the image snap every shared
+            # axis tight.
+            impacts_ax.use_sticky_edges = False
+        summary_ax = fig.add_subplot(gs[n_rows - 1, 0])
 
         # 0. Temperature Plots
         if not df[['tempF', 'dewF']].isnull().all().any():
@@ -919,6 +1088,33 @@ def generate_meteogram(icao, hoursback):
             axs[5].axhline(0, color='white')
             axs[5].set_ylabel('Relative Humidity (%)', color=GLASS_ACCENT, weight='bold', path_effects=TEXT_OUTLINE)
 
+        # Operational impacts band: each category scored 0..1 per hour, drawn
+        # as a green->amber->red gradient strip so the color shifts with the
+        # timing of the impact; the winning driver (HEAT, TSTM, IFR...) is
+        # stamped on runs. No TAF here: this band describes observed history,
+        # so the tags are synthesized from the observations themselves.
+        if impacts_ax is not None:
+            try:
+                idf = _hourly_impacts_frame(df)
+                impact_rows = fb_impacts.compute_impact_rows(idf, taf=None)
+                handles, labels = fb_impacts.draw_impacts_panel(
+                    impacts_ax, idf['time'], impact_rows,
+                    accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
+                if fbm:
+                    fbm.caption_legend(impacts_ax, handles, labels,
+                                       text_outline=TEXT_OUTLINE)
+                else:
+                    # Anchor in the gutter above the band (where caption_legend
+                    # would sit) so the box never covers the strips themselves.
+                    style_legend(impacts_ax.legend(
+                        handles, labels, loc='lower left',
+                        bbox_to_anchor=(0.0, 1.02), ncol=len(handles),
+                        fontsize=9, frameon=True))
+            except Exception as e:                       # noqa: BLE001
+                logging.warning(f"Impacts band unavailable: {e}")
+                impacts_ax.axis('off')
+                impacts_ax = None
+
         # Summary Text Box
         if not df.empty:
             # Helper function to cleanly handle missing values (N/A) for HI/WC
@@ -967,9 +1163,14 @@ def generate_meteogram(icao, hoursback):
         # Night / civil-twilight shading and the outage hatching go on before
         # the axis chrome so the panel rims and grid stay on top of them.
         if fbm and not df.empty:
-            fbm.shade_night([ribbon_ax] + axs, df['time'].min(), df['time'].max(),
+            night_axes = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+            fbm.shade_night(night_axes, df['time'].min(), df['time'].max(),
                             stn_lat, stn_lon)
             fbm.mark_gaps(axs, gaps, label_ax=axs[0], text_outline=TEXT_OUTLINE)
+            if impacts_ax is not None:
+                # Outage hours score clean green on the strips; the hatch has
+                # to ride above their imshow (zorder 2) to say why.
+                fbm.mark_gaps([impacts_ax], gaps, zorder=3.5)
 
         # Final Formatting
         for ax in axs:
@@ -1015,6 +1216,15 @@ def generate_meteogram(icao, hoursback):
         for spine in ribbon_ax.spines.values():
             spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
+        # Impacts band chrome: category names are its y ticks (set by the
+        # draw), date labels stay with the data panels, same cyan rim as the
+        # rest of the stack.
+        if impacts_ax is not None:
+            impacts_ax.set_ylabel('Impacts', color=GLASS_ACCENT, weight='bold',
+                                  fontsize=10, path_effects=TEXT_OUTLINE)
+            for spine in impacts_ax.spines.values():
+                spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+
         # Roomier gutters than the old layout: they now carry both the caption
         # legends above each panel and that panel's own time labels.
         gs.update(hspace=0.62, left=0.05, right=0.95, top=0.95, bottom=0.045)
@@ -1045,7 +1255,8 @@ def generate_meteogram(icao, hoursback):
         # Anti-tamper texture, same as the forecast meteogram (this chart was
         # the odd one out in the family).
         if draw_dynamic_background:
-            draw_dynamic_background(fig, panels=[ribbon_ax] + axs)
+            bg_panels = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+            draw_dynamic_background(fig, panels=bg_panels)
         # FrostByte watermark, bottom-left of the panel stack's lowest panel.
         if draw_map_watermark:
             draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
