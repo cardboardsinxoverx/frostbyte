@@ -45,6 +45,7 @@ import os
 import re
 import sys
 import math
+import time
 import gzip
 import json
 import html
@@ -894,10 +895,27 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
         log.debug("env box f%03d: %s", fhr, msg)
         return None
 
-    try:
-        r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
-    except Exception as e:                                # noqa: BLE001
-        return _fail(f"fetch: {type(e).__name__}: {e}")
+    # NOMADS throttles. fetch_env_derived fires one of these per tau back to
+    # back, and a burst of eight can come back 302 — a redirect requests will
+    # not follow because the throttler sends no Location — or 429/5xx. All of
+    # those are "come back in a moment", not "this tau does not exist", and
+    # losing three of them costs the whole environment block. Observed live:
+    # 5 of 7 taus lost to HTTP 302 on a single run.
+    r = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1.5 * attempt)                     # 1.5 s, then 3 s
+        try:
+            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
+        except Exception as e:                            # noqa: BLE001
+            _fail(f"fetch: {type(e).__name__}: {e} (attempt {attempt + 1})")
+            continue
+        if r.status_code in (302, 429, 500, 502, 503, 504):
+            _fail(f"fetch: HTTP {r.status_code} (attempt {attempt + 1})")
+            continue
+        break
+    if r is None:
+        return _fail("fetch: no response after 3 attempts")
     if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
         return _fail(f"fetch: HTTP {r.status_code}, {len(r.content)} bytes")
     import tempfile
