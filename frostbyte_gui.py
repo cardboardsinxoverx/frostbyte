@@ -11248,7 +11248,7 @@ class WeatherLauncherApp(QMainWindow):
         self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
         r.addWidget(self.gefs_plume_loc, 1)
         _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
-        self.gefs_plume_hours = _entry("fhr spec (def: 0-240/6)", width=140)
+        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
         r.addWidget(self.gefs_plume_hours)
         gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
