@@ -1441,8 +1441,28 @@ def _mw_pick(tcw, tid, max_age_h, back=6):
     passes = sorted(by_time.values(), key=lambda r: r['_age'])
     newest = passes[0]
 
-    # The previous pass, if one is far enough back to show change but close
-    # enough to be the same storm — an eyewall replacement runs 12-36 h.
+    def _fam(rec):
+        return '91' if '91' in rec['product'] else '89'
+
+    # SAME FREQUENCY FIRST, and accept an older pair to get it. 89 GHz (AMSR2,
+    # GMI) and 91 GHz (SSMIS) render the same storm differently enough that a
+    # cross-frequency pair reads as structural change that never happened —
+    # tried it on Dolphin and the model correctly refused to compare them.
+    # JTWC's own call used two SSMIS 91 GHz passes 1h47m apart.
+    #
+    # Recency loses here on purpose. The newest pass is often the clipped one,
+    # and for core geometry a clean matched pair beats a fresh unreadable
+    # frame; `currency` still flags the age, and the infrared read is what
+    # covers the hours since. This is what "prefer usable over fresh" means.
+    for i, newer in enumerate(passes):
+        for older in passes[i + 1:]:
+            gap = older['_age'] - newer['_age']
+            if gap > 8.0:
+                break                      # sorted, so nothing closer follows
+            if _fam(older) == _fam(newer) and gap >= 0.5:
+                return [older, newer], newer['_age'], gap
+
+    # No matched pair. Any two passes still beat one, if they are close enough.
     prev = next((p for p in passes[1:] if 0.5 <= p['_age'] - newest['_age'] <= 14.0),
                 None)
     if prev is not None:
@@ -1811,6 +1831,29 @@ def fetch_official_reasoning(storm_id, agency, storm=None, timeout=20):
     return ""
 
 
+def _product_age_h(text):
+    """Hours since a WMO-headed text product was issued, or None.
+
+    Both agencies stamp the header the same way — 'WDPN31 PGTW 010300',
+    'WTPZ42 KNHC 011455' — day, hour, minute in UTC after the originator.
+    Worth extracting because a reasoning product is a snapshot like everything
+    else here, and a six-hour-old discussion can be behind FrostByte's own
+    satellite reads rather than ahead of them.
+    """
+    m = re.search(r'\b[A-Z]{4}\s+(\d{2})(\d{2})(\d{2})\b', (text or "")[:300])
+    if not m:
+        return None
+    dd, hh, mm = (int(x) for x in m.groups())
+    now = datetime.now(timezone.utc)
+    try:
+        t = now.replace(day=dd, hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        return None
+    if t > now + timedelta(hours=6):        # stamped last month, not next
+        t -= timedelta(days=28)
+    return round((now - t).total_seconds() / 3600.0, 1)
+
+
 def parse_jtwc_forecast(warning_text, basin='WP'):
     """JTWC warning text -> (base_dtg 'DDHHMM' or None, OFCL-shaped list).
 
@@ -2106,7 +2149,21 @@ def gather(storm, microwave=True, infrared=True):
         'official_reasoning': official[:4000] or None,
         **({'official_reasoning_source': (
             "JTWC Prognostic Reasoning (WDPN)" if agency == 'JTWC'
-            else "NHC Forecast Discussion (TCD)")} if official else {}),
+            else "NHC Forecast Discussion (TCD)"),
+            'official_reasoning_age_hours': _product_age_h(official),
+            # Same discipline the microwave block carries: a reasoning product
+            # is a snapshot, and this app's satellite reads are often NEWER
+            # than it. Say so rather than letting it read as the current word.
+            'official_reasoning_currency': (
+                "This discussion was issued {} h ago. Anything in it about the "
+                "storm's CURRENT structure describes that moment, not now — "
+                "`infrared_structure`, and often `microwave_structure`, are "
+                "more recent. Where they disagree with it, the newer "
+                "observation is newer, and say which you are quoting."
+                .format(_product_age_h(official))
+                if (_product_age_h(official) or 0) >= 3 else
+                "Issued {} h ago — current.".format(_product_age_h(official))),
+            } if official else {}),
         **({'official_forecast_note': ofcl_note} if ofcl_note else {}),
         **({'intensity_guidance_note': intens_note} if intens_note else {}),
     }
