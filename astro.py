@@ -925,23 +925,27 @@ SUN_MAP_ROT_DEG = 0.0
 _SUN_MAP_CACHE = None
 
 # Optional REAL solar corona for totality (e.g. a white-light total-eclipse
-# photo, or a coronagraph/special-camera image): a SQUARE image centred on the
-# disc, pearly streamers radiating outward on a black background. When present it
-# REPLACES the procedural streamer corona during a total solar eclipse (the only
-# time the corona is actually visible). CORONA_MAP_DISC_FRAC says how big the
-# photosphere/Moon disc is in the source photo, as a fraction of the image's
-# half-width, so the photo is scaled to sit exactly on the glyph's unit disc --
-# tune it if the corona looks too big or too small around the black Moon. A
-# missing file silently falls back to the procedural corona.
+# photo, or a coronagraph/special-camera image): pearly streamers radiating
+# from the eclipsed disc on a dark background. When present it REPLACES the
+# procedural streamer corona during a total solar eclipse (the only time the
+# corona is actually visible). The loader AUTO-CALIBRATES the photo -- it
+# finds the Moon disc's centre and limb radius from the image itself (bright-
+# pixel centroid, then the steepest brightening on the radial luminance
+# profile), so a swapped-in photo of any framing just works. The photo's own
+# earthshine-lit Moon face is also sampled into the glyph's silhouette.
+# CORONA_MAP_DISC_FRAC is the FALLBACK scale (disc radius / image half-width,
+# centred) used only if calibration fails; a missing file falls back to the
+# procedural corona.
 try:
     CORONA_TEXTURE_MAP = _os.path.join(fb_paths.BASE_DIR, 'icons', 'corona.png')
 except Exception:
     CORONA_TEXTURE_MAP = "corona.png"
-CORONA_MAP_DISC_FRAC = 0.17    # disc radius / image half-width in the source photo
+CORONA_MAP_DISC_FRAC = 0.17    # FALLBACK disc radius / image half-width
 CORONA_MAP_REACH = 2.2         # how far out (in disc radii) the corona fades to 0
 CORONA_MAP_BG = 0.16           # background level subtracted when no alpha channel
 CORONA_MAP_BRIGHTNESS = 1.10   # overall corona gain
 CORONA_MAP_GAMMA = 0.85        # <1 lifts the faint outer streamers
+CORONA_MAP_STORE_LIMB = 320.0  # prefilter: downscale so the limb is ~this many px
 _CORONA_MAP_CACHE = None
 
 _SUN_RNG = np.random.default_rng(1859)
@@ -1025,61 +1029,135 @@ def _sun_map_texture(X, Y):
     return (1.0 - SUN_MAP_BLEND) + SUN_MAP_BLEND * mult
 
 
+def _calibrate_corona_photo(lum):
+    """Locate the eclipsed disc in a totality photo: (cx, cy, limb_px) or None.
+    The brightest pixels in such a photo hug the inner-corona ring, so fit a
+    CIRCLE through them (Kasa least-squares) with two outlier-trim passes to
+    shed streamer tips. A brightness-weighted centroid + radial-profile
+    approach was tried first and REMOVED: asymmetric inner-corona lobes drag
+    the centroid off-centre, and the profile then measures centroid-to-
+    nearest-limb instead of the radius (~30% small on the shipped photo).
+    The fit is sanity-checked so a photo this logic doesn't suit falls back
+    to the configured constants."""
+    H, W = lum.shape
+    half = min(W, H) / 2.0
+
+    def _fit(xs, ys):
+        A = np.column_stack([xs, ys, np.ones_like(xs)])
+        sol, *_ = np.linalg.lstsq(A, xs * xs + ys * ys, rcond=None)
+        cx, cy = sol[0] / 2.0, sol[1] / 2.0
+        return cx, cy, np.sqrt(max(sol[2] + cx * cx + cy * cy, 0.0))
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    sel = lum >= np.quantile(lum, 0.995)
+    if sel.sum() < 50:
+        return None
+    xs, ys = xx[sel].astype(float), yy[sel].astype(float)
+    try:
+        cx, cy, r = _fit(xs, ys)
+        for _ in range(2):                     # trim streamer tips, refit
+            res = np.abs(np.hypot(xs - cx, ys - cy) - r)
+            keep = res < 3.0 * max(np.median(res), 1.0)
+            if keep.sum() < 50:
+                return None
+            xs, ys = xs[keep], ys[keep]
+            cx, cy, r = _fit(xs, ys)
+    except Exception:
+        return None
+    if not (0.1 * W < cx < 0.9 * W and 0.1 * H < cy < 0.9 * H):
+        return None
+    if not (0.05 * half < r < 0.9 * half):
+        return None
+    return float(cx), float(cy), float(r)
+
+
 def _load_corona_map():
-    """Lazy-load CORONA_TEXTURE_MAP as an (H,W,3) RGB array in [0,1], or None.
-    Only a successful load is cached, so a missing file keeps retrying instead of
-    pinning the procedural fallback on an early run."""
+    """Lazy-load CORONA_TEXTURE_MAP, auto-calibrate the disc (see
+    _calibrate_corona_photo) and prefilter-downscale so the limb is
+    ~CORONA_MAP_STORE_LIMB px (cheap to hold, and LANCZOS averaging beats the
+    aliasing a raw nearest-pixel gather made of the fine streamers). Returns
+    (rgba float32, cx, cy, limb_px) with the calib fields None when
+    calibration failed. Only a successful load is cached, so a missing file
+    keeps retrying instead of pinning the procedural fallback on an early
+    run."""
     global _CORONA_MAP_CACHE
-    if isinstance(_CORONA_MAP_CACHE, np.ndarray):
+    if isinstance(_CORONA_MAP_CACHE, tuple):
         return _CORONA_MAP_CACHE
     if not CORONA_TEXTURE_MAP:
         return None
     try:
-        try:
-            from PIL import Image
-            arr = np.asarray(Image.open(CORONA_TEXTURE_MAP).convert('RGBA'),
-                             dtype=float) / 255.0
-        except Exception:
-            import matplotlib.image as mpimg
-            a = np.asarray(mpimg.imread(CORONA_TEXTURE_MAP), dtype=float)
-            if a.ndim == 2:
-                a = np.repeat(a[..., None], 3, -1)
-            if a.max() > 1.0:
-                a = a / 255.0
-            arr = a
-        _CORONA_MAP_CACHE = arr
-        logging.info(f"🌑 Corona texture loaded: {CORONA_TEXTURE_MAP}")
-        return arr
+        from PIL import Image
+        im = Image.open(CORONA_TEXTURE_MAP).convert('RGBA')
+        W, H = im.size
+        # Calibrate on a bounded probe so 4k+ photos stay quick.
+        pf = min(1.0, 1000.0 / max(W, H))
+        probe = np.asarray(
+            im.resize((max(int(W * pf), 8), max(int(H * pf), 8)),
+                      Image.LANCZOS).convert('L'), dtype=float) / 255.0
+        calib = _calibrate_corona_photo(probe)
+        cx = cy = limb = None
+        sf = 1.0
+        if calib is not None:
+            cx, cy, limb = (v / pf for v in calib)     # full-res coordinates
+            sf = min(1.0, CORONA_MAP_STORE_LIMB / limb)
+        if sf < 1.0:
+            im = im.resize((int(W * sf), int(H * sf)), Image.LANCZOS)
+            cx, cy, limb = cx * sf, cy * sf, limb * sf
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        _CORONA_MAP_CACHE = (arr, cx, cy, limb)
+        if limb:
+            logging.info(f"🌑 Corona texture loaded: {CORONA_TEXTURE_MAP} "
+                         f"(disc auto-calibrated: centre {cx:.0f},{cy:.0f}, "
+                         f"limb {limb:.0f}px)")
+        else:
+            logging.info(f"🌑 Corona texture loaded: {CORONA_TEXTURE_MAP} "
+                         f"(calibration failed; using CORONA_MAP_DISC_FRAC)")
+        return _CORONA_MAP_CACHE
     except Exception as e:
         logging.warning(f"Corona texture not loaded ({CORONA_TEXTURE_MAP}): {e} "
                         f"-- using procedural corona.")
         return None
 
 
+def _bilinear_sample(arr, row, col):
+    """Bilinear gather from arr (H,W,C) at fractional (row, col) grids."""
+    H, W = arr.shape[:2]
+    r = np.clip(row, 0.0, H - 1.001)
+    c = np.clip(col, 0.0, W - 1.001)
+    r0 = r.astype(int); c0 = c.astype(int)
+    fr = (r - r0)[..., None]; fc = (c - c0)[..., None]
+    return (arr[r0, c0] * (1 - fr) * (1 - fc) + arr[r0, c0 + 1] * (1 - fr) * fc
+            + arr[r0 + 1, c0] * fr * (1 - fc) + arr[r0 + 1, c0 + 1] * fr * fc)
+
+
 def _corona_map(X, Y, rm):
-    """Sample a real corona photo into the glyph frame for totality. The source
-    disc is scaled to the glyph's unit disc (CORONA_MAP_DISC_FRAC) and the corona
-    radiates outward, wrapped in a ROUND radial envelope that fades to 0 by
-    CORONA_MAP_REACH -- so it's a circular glow tied to the (apsis-scaled) disc,
-    never the source image's square frame. Transparency comes from the photo's
-    own alpha if it has one, else from background-subtracted luminance so a flat
-    sky drops out. Returns (rgb, alpha); pixels inside the Moon (R < rm) and
-    beyond the photo are zero. None when no corona map is configured/loadable."""
-    cmap = _load_corona_map()
-    if cmap is None:
+    """Sample a real corona photo into the glyph frame for totality. The photo's
+    auto-calibrated disc (centre + limb radius) is mapped to the glyph's unit
+    disc -- falling back to a centred CORONA_MAP_DISC_FRAC scale if calibration
+    failed -- and the corona radiates outward, wrapped in a ROUND radial
+    envelope that fades to 0 by CORONA_MAP_REACH, so it's a circular glow tied
+    to the (apsis-scaled) disc, never the source image's frame. Transparency
+    comes from the photo's own alpha if it has one, else from background-
+    subtracted luminance so a flat sky drops out. Returns (rgb, alpha); pixels
+    inside the Moon (R < rm) and beyond the photo are zero. None when no
+    corona map is configured/loadable."""
+    cm = _load_corona_map()
+    if cm is None:
         return None
+    cmap, ccx, ccy, limb = cm
     H, W = cmap.shape[:2]
-    half = min(W, H) / 2.0
-    scale = max(CORONA_MAP_DISC_FRAC, 1e-3) * half      # source px per glyph-unit
-    col = W / 2.0 + X * scale
-    row = H / 2.0 - Y * scale
+    if limb:
+        scale, cx0, cy0 = limb, ccx, ccy
+    else:
+        scale = max(CORONA_MAP_DISC_FRAC, 1e-3) * min(W, H) / 2.0
+        cx0, cy0 = W / 2.0, H / 2.0
+    col = cx0 + X * scale
+    row = cy0 - Y * scale
     inb = (col >= 0) & (col < W) & (row >= 0) & (row < H)
-    ci = np.clip(col, 0, W - 1).astype(int)
-    ri = np.clip(row, 0, H - 1).astype(int)
-    samp = cmap[ri, ci]
+    samp = _bilinear_sample(cmap, row, col)
     rgb = samp[..., :3]
-    if samp.shape[-1] == 4:                              # photo carries its own alpha
-        a = samp[..., 3].copy()
+    if samp.shape[-1] == 4 and float(samp[..., 3].min()) < 0.999:
+        a = samp[..., 3].copy()                          # photo's own alpha
     else:                                                # derive from luminance,
         lum = rgb.max(-1)                                # dropping a flat background
         a = np.clip((lum - CORONA_MAP_BG) / max(1.0 - CORONA_MAP_BG, 1e-3),
@@ -1095,6 +1173,22 @@ def _corona_map(X, Y, rm):
                 0.0, 1.0)
     rgb = np.clip(rgb * CORONA_MAP_BRIGHTNESS, 0.0, 1.0)
     return rgb, a
+
+
+def _corona_moon_face(Xn, Yn):
+    """Sample the corona photo's OWN Moon face (earthshine-lit maria) for the
+    glyph's totality silhouette. (Xn, Yn) are coordinates normalised to the
+    glyph Moon's unit disc; they are mapped into the photo's calibrated disc.
+    Returns an (..,3) RGB array, or None when there's no calibrated photo."""
+    cm = _load_corona_map()
+    if cm is None:
+        return None
+    cmap, ccx, ccy, limb = cm
+    if not limb:
+        return None
+    s = limb * 0.985                       # stay just inside the bright ring
+    return np.clip(_bilinear_sample(cmap, ccy - Yn * s, ccx + Xn * s)[..., :3],
+                   0.0, 1.0)
 
 
 # Atmospheric reddening near the horizon: low in the sky, the Sun/Moon's light
@@ -1467,6 +1561,7 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
     disc_mask = R <= 1.0
     moon_dark = np.array([0.05, 0.05, 0.07])
     silhouette = np.zeros_like(disc_mask)      # Moon pixels drawn as silhouette
+    earthshine = False                         # photo Moon face applied (totality)
 
     # Moon geometry (for an eclipse).
     moon_mask = np.zeros_like(disc_mask)
@@ -1542,6 +1637,14 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         img[moon_mask, :3] = moon_dark
         img[moon_mask, 3] = 1.0
         silhouette = moon_mask
+        # The photo's own earthshine Moon face -- maria faintly lit by
+        # earthlight, exactly what a real totality shows -- instead of a flat
+        # dark disc. Mapped through the same calibration as the corona.
+        if cm is not None:
+            _face = _corona_moon_face((X - ox) / rm, (Y - oy) / rm)
+            if _face is not None:
+                img[moon_mask, :3] = _face[moon_mask]
+                earthshine = True
 
     if alt_deg is not None:
         # Redden disc + halo together when the Sun is low (more air to shine
@@ -1561,7 +1664,9 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         # darkened a second time. The veil fades with eclipse depth (see
         # _airlight_moon_color): a deep eclipse darkens the very air in front
         # of the silhouette, so it stays black instead of going haze-brown.
-        if eclipse and silhouette.any():
+        # An earthshine face keeps its texture (the tint above already
+        # reddened it) rather than being flattened.
+        if eclipse and silhouette.any() and not earthshine:
             _cover = float(np.clip((1.0 + rm - float(np.hypot(ox, oy))) / 2.0,
                                    0.0, 1.0))
             img[silhouette, :3] = _airlight_moon_color(alt_deg,
