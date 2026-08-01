@@ -1394,7 +1394,7 @@ def main():
         ('temp500', '500 hPa temperature'),
         ('temp700', '700 hPa temperature'),
         ('temp850', '850 hPa temperature'),
-        ('500wv', '500mb vorticity over simulated WV'),
+        ('500wv', '500mb vorticity over Himawari-9 WV'),
         ('thickness', 'MSLP & 1000-500 hPa thickness'),
         ('vort500', '500 hPa relative vorticity'),
         ('rh925', '925 hPa relative humidity'),
