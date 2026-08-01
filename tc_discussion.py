@@ -1310,6 +1310,9 @@ _MW_SYS = (
     "the swath. Near the edge of the scan the geometry stretches and a circular "
     "eye can look elongated; a small eye a few pixels across cannot support a "
     "shape call at all. Answer `indeterminate` in those cases.\n"
+    "BOTH PASSES ARE THE SAME SCALE — storm-centered at one fixed resolution "
+    "— so a size difference between them is real and not a rescaling artifact. "
+    "The geography underneath shifts because the frame follows the cyclone.\n"
     "WHEN YOU ARE GIVEN TWO PASSES, THE CHANGE BETWEEN THEM IS THE MOST "
     "IMPORTANT THING IN THE IMAGES. They are the same storm at two times, "
     "oldest first, hours apart — the user message gives both times. Describe "
@@ -1454,13 +1457,29 @@ def _mw_pick(tcw, tid, max_age_h, back=6):
     # and for core geometry a clean matched pair beats a fresh unreadable
     # frame; `currency` still flags the age, and the infrared read is what
     # covers the hours since. This is what "prefer usable over fresh" means.
-    for i, newer in enumerate(passes):
-        for older in passes[i + 1:]:
-            gap = older['_age'] - newer['_age']
-            if gap > 8.0:
-                break                      # sorted, so nothing closer follows
-            if _fam(older) == _fam(newer) and gap >= 0.5:
-                return [older, newer], newer['_age'], gap
+    # `coverage` is the share of the storm-centered domain the swath actually
+    # fills, and it is the clipped-pass detector I thought could not exist
+    # before reading the image. Dolphin's unusable 0319Z AMSR2 frame — the one
+    # that returned indeterminate on every field — is coverage 47; the clean
+    # F17 pass JTWC used is 99. Prefer well-covered passes, then relax, because
+    # a clipped pair is still better than one frame.
+    def _cov(r):
+        try:
+            return float(r.get('coverage') or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    for min_cov in (70.0, 0.0):
+        for i, newer in enumerate(passes):
+            if _cov(newer) < min_cov:
+                continue
+            for older in passes[i + 1:]:
+                gap = older['_age'] - newer['_age']
+                if gap > 8.0:
+                    break                  # sorted, so nothing closer follows
+                if (_fam(older) == _fam(newer) and gap >= 0.5
+                        and _cov(older) >= min_cov):
+                    return [older, newer], newer['_age'], gap
 
     # No matched pair. Any two passes still beat one, if they are close enough.
     prev = next((p for p in passes[1:] if 0.5 <= p['_age'] - newest['_age'] <= 14.0),
@@ -1544,6 +1563,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
     out['observation_time'] = f"{used[-1].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1)
     out['passes'] = len(used) if pair else 1
+    out['swath_coverage_pct'] = [r.get('coverage') for r in used]
     out['trend_window_hours'] = round(gap_h, 1) if pair else None
     out['products'] = labels
     # State the currency IN THE DATA, not only in the prompt — the same trick
@@ -1613,6 +1633,15 @@ _GEO_SYS = (
     "Whether the coldest tops have grown, held, or warmed between the frames — "
     "this trend is the main thing these two images are for. Any dry slot or "
     "notch cutting into the shield.\n\n"
+    "THE FRAMES ARE THE SAME SCALE. Every frame here is storm-centered at one "
+    "fixed resolution and identical pixel dimensions, so an apparent change in "
+    "the size of the eye or the cold shield between them is a REAL change and "
+    "you should report it as one. Do not discount a size difference as a zoom "
+    "or rescaling artifact; there is none. What does move between frames is "
+    "the geography underneath, because the frame follows the cyclone — so the "
+    "latitude and longitude labels shift, and more of one direction comes into "
+    "view as the storm travels. Compare the storm to itself, not to the "
+    "coordinate grid.\n\n"
     "THE LAST FRAME, WHEN THERE ARE THREE, IS WATER VAPOR — a different "
     "channel answering a different question, and its time is in the user "
     "message. Around 6.9 micrometers the image is mid-level MOISTURE rather "
