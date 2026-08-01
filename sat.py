@@ -2068,9 +2068,65 @@ def _crop_goes_to_extent(ds, extent, pad_deg=1.0):
 # s3fs default cache is 'readahead' (over-reads for scattered HDF5 chunk access);
 # 'blockcache' is a better fit for the S3 fallback's random reads.
 GOES_S3_CACHE_TYPE = 'blockcache'
+
+# Ceiling on SELF-WARMING the on-disk cache (see _goes_open_local_first). A
+# cropped read off a full-disk object streams only the HDF5 chunks the crop
+# touches, so mirroring the whole object to warm the cache can cost several
+# hundred MB the first frame never needed. Anything at or under this streams
+# AND stores; anything over it streams only and is left to goes_prefetch.py,
+# whose cron already carries the full-disk sectors. CONUS CMIPC (~20 MB) and
+# MCMIPC (~70 MB) sit far under; FD band 2 (~500 MB) sits over.
+GOES_CACHE_MAX_STORE_MB = float(os.environ.get("FROSTBYTE_GOES_CACHE_MAX_MB", "192"))
+
 THREDDS_BASE = "https://thredds.ucar.edu/thredds"
 _THREDDS_SECTOR = {"CONUS": "CONUS", "FullDisk": "FullDisk",
                    "Mesoscale-1": "Mesoscale1", "Mesoscale-2": "Mesoscale2"}
+
+
+def _goes_open_local_first(url, fs=None, what="GOES"):
+    """Open a GOES S3 object preferring the on-disk mirror, and WARM that mirror
+    on a miss so the next run reads it off disk. Returns a file object the caller
+    uses exactly as it used the raw s3fs handle before.
+
+    Three outcomes:
+      * hit                       -> plain disk read, no network.
+      * miss, object small enough -> download once into the cache (atomically,
+                                     via fb_goes_cache.store) and read the copy.
+      * miss and too big, or ANY cache failure -> unchanged live S3 stream.
+
+    The store-on-miss is the point. goes_prefetch.py only mirrors the sectors its
+    cron names, so a render of anything else could HIT the cache but never FILL
+    it -- re-running the same loop at a different fps re-downloaded every frame.
+    Storing here makes the second run free for whatever the cron doesn't cover.
+    See GOES_CACHE_MAX_STORE_MB for why full-disk objects are left to the cron.
+    """
+    if _goes_cache is not None:
+        try:
+            p = _goes_cache.lookup(url)
+            if p:
+                logging.info(f"{what} from cache: {p}")
+                return open(p, 'rb')
+        except Exception as e:
+            logging.warning(f"{what}: cache lookup failed ({type(e).__name__}: {e})")
+    if fs is None:
+        fs = s3fs.S3FileSystem(anon=True)
+    if _goes_cache is not None:
+        try:
+            nbytes = int(fs.info(url)['size'])
+            if nbytes <= GOES_CACHE_MAX_STORE_MB * 1048576:
+                # min_bytes against the object's OWN size, so a short read is
+                # rejected outright instead of publishing a truncated mirror.
+                p = _goes_cache.store(url, fs=fs, min_bytes=max(2048, int(nbytes * 0.99)))
+                if p:
+                    logging.info(f"{what}: cached {nbytes / 1048576:.0f} MB -> {p}")
+                    return open(p, 'rb')
+            else:
+                logging.info(f"{what}: {nbytes / 1048576:.0f} MB is over the "
+                             f"{GOES_CACHE_MAX_STORE_MB:.0f} MB self-warm cap; streaming.")
+        except Exception as e:
+            logging.warning(f"{what}: cache warm skipped ({type(e).__name__}: {e})")
+    logging.info(f"{what} S3: {url}")
+    return fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
 
 
 def _goes_side(sat_id):
@@ -5157,15 +5213,9 @@ def _fetch_goes_mcmip_rgb(satellite_name, scan_area, region, product_code,
     fs = s3fs.S3FileSystem(anon=True)
     # Local-first: RGB loops read one whole MCMIP object per frame -- exactly
     # what goes_prefetch mirrors (fd_rgb / conus_rgb / meso*_rgb sectors). Hit
-    # -> plain disk read; miss -> unchanged S3 stream (same contract as the
-    # single-band and composite fetches).
-    _cached = _goes_cache.lookup(url) if _goes_cache else None
-    if _cached:
-        logging.info(f"Opening GOES MCMIP from cache: {_cached}")
-        _fh = open(_cached, 'rb')
-    else:
-        logging.info(f"Opening GOES MCMIP S3: {url}")
-        _fh = fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
+    # -> plain disk read; miss -> stream it AND mirror it, so a re-run of the
+    # same loop is a hit even for a sector the cron doesn't cover.
+    _fh = _goes_open_local_first(url, fs=fs, what="GOES MCMIP")
 
     progress(0.30, f"Downloading {scan_area} multi-band data...")
     with _fh as f:
@@ -5328,15 +5378,9 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
                            f"(operational + on-orbit standby).")
     # Local-first: composite CONUS reads the same per-side CMIPC objects the
     # single-bird path does, so a prefetched frame is a straight cache hit here
-    # too. Miss -> unchanged S3 stream. (The glob above still runs to pick the
-    # newest url; only the multi-MB download is skipped.)
-    _cached = _goes_cache.lookup(url) if _goes_cache else None
-    if _cached:
-        logging.info(f"Composite: G{sat_id} {scan_area} from cache {_cached}")
-        _fh = open(_cached, 'rb')
-    else:
-        logging.info(f"Composite: G{sat_id} {scan_area} file {url}")
-        _fh = fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
+    # too, and a miss mirrors the object for the next run. (The glob above still
+    # runs to pick the newest url; only the multi-MB download is skipped.)
+    _fh = _goes_open_local_first(url, fs=fs, what=f"Composite G{sat_id} {scan_area}")
     with _fh as f:
         ds = xr.open_dataset(f, engine='h5netcdf')
         ds = ds.drop_vars(['x_image', 'y_image'], errors='ignore').metpy.parse_cf()
@@ -7107,18 +7151,12 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             elif _via_opendap:
                 pass  # arr / ds / var_name already set from the OPeNDAP subset
             elif scan_area in ("FullDisk", "CONUS"):
-                # Local-first: if goes_prefetch.py already mirrored this exact S3
-                # object to the on-disk cache, read it straight from disk and skip
-                # the per-frame download. Cache miss -> unchanged S3 stream; a
+                # Local-first: if this exact S3 object is already mirrored on
+                # disk (by goes_prefetch.py's cron, or by an earlier render),
+                # read it straight from disk and skip the per-frame download.
+                # Miss -> stream it and mirror it for next time; a
                 # missing/partial cache entry simply isn't returned by lookup().
-                _cached = _goes_cache.lookup(latest_file_url) if _goes_cache else None
-                if _cached:
-                    logging.info(f"Opening GOES from cache: {_cached}")
-                    _fh = open(_cached, 'rb')
-                else:
-                    logging.info(f"Opening GOES S3: {latest_file_url}")
-                    _fh = s3fs.S3FileSystem(anon=True).open(
-                        latest_file_url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
+                _fh = _goes_open_local_first(latest_file_url, what="GOES")
                 with _fh as f:
                     ds = xr.open_dataset(f, engine='h5netcdf')
                     

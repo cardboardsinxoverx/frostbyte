@@ -1,12 +1,13 @@
 """Persistent on-disk cache of raw GOES ABI netCDF files from NOAA's anonymous
-S3, SHARED by goes_prefetch.py (writer, on a cron) and sat.py (reader, at render
-time). Keyed by the exact S3 object path, so a frame the pre-fetcher warmed is
-found by the render's own S3 lookup -- no separate index to keep in sync.
+S3, SHARED by goes_prefetch.py (a cron writer, ahead of time) and sat.py (reader
+AND writer, at render time). Keyed by the exact S3 object path, so a frame the
+pre-fetcher warmed is found by the render's own S3 lookup -- no separate index
+to keep in sync, and a sector the cron doesn't cover warms itself on first use.
 
 Design notes:
   * Whole-file mirrors: xr.open_dataset reads a cached file directly, so the
     render skips the per-frame S3 download entirely (that download is the
-    dominant per-frame cost -- the live path streams every frame fresh because
+    dominant per-frame cost -- an uncached frame streams fresh every run, since
     sat.py's S3 cache_type='blockcache' is in-RAM/per-process, non-persistent).
   * Atomic publish: download to a `.part-<pid>` temp then os.replace(), so a
     half-downloaded file is NEVER visible to a concurrent reader.
