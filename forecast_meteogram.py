@@ -449,7 +449,9 @@ def _station_label(entry, icao):
     """'City, State (ICAO)' from an airportsdata record, degrading through
     airport name and bare ICAO as fields go missing."""
     city = entry.get('city') or entry.get('name') or icao
-    subd = entry.get('subd') or ''
+    # Territories (Guam, ...) carry no subdivision; the ISO country code keeps
+    # the place anchored ("Yigo, GU") instead of a bare city name.
+    subd = entry.get('subd') or entry.get('country') or ''
     return f"{city}, {subd} ({icao})" if subd else f"{city} ({icao})"
 
 
@@ -478,7 +480,11 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     response = requests.get(points_url, headers=headers, timeout=10)
     
     if response.status_code == 404:
-        raise ValueError(f"NWS API returned 404. Coordinates {lat}, {lon} are likely outside the US. Did you forget a negative sign for longitude?")
+        raise ValueError(
+            f"NWS API returned 404 for {lat}, {lon}. The gridded forecast only "
+            f"covers US states and territories -- an overseas field (Japan, "
+            f"Europe, ...) has no NDFD grid. Guam and the other territories do. "
+            f"(If this was a typed lat/lon, also check the longitude sign.)")
     response.raise_for_status()
     
     points_data = response.json()
