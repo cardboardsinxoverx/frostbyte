@@ -1692,11 +1692,14 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         if cm is not None:
             _face = _corona_moon_face((X - ox) / rm, (Y - oy) / rm)
             if _face is not None:
-                # Feather the face into the dark limb over the outer few
-                # percent of the disc, so any residual photo-limb glare fades
-                # instead of ringing the silhouette with a bright sliver.
+                # At the photo's own exposure the face read as a big grey
+                # ball; to the eye the totality disc is essentially BLACK
+                # with only a ghost of maria, so keep ~30% of the photo's
+                # face over the dark base. Feather it into the dark limb over
+                # the outer few percent of the disc, so any residual photo-
+                # limb glare fades instead of ringing the silhouette.
                 _w = np.clip((0.965 - Rm / max(rm, 1e-6)) / 0.05,
-                             0.0, 1.0)[..., None]
+                             0.0, 1.0)[..., None] * 0.30
                 img[moon_mask, :3] = (_face * _w
                                       + moon_dark * (1.0 - _w))[moon_mask]
                 earthshine = True
