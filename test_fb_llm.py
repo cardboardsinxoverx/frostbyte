@@ -180,19 +180,28 @@ def test_device_pinning():
 
 
 def test_token_budget():
-    """Callers size max_tokens for Claude (32k). The local model shares one 8k
-    window between prompt and response, so an unclamped request is rejected."""
+    """Callers size max_tokens for Claude (32k). A local model shares one much
+    smaller window between prompt and response, so an unclamped request is
+    rejected outright by llama-server.
+
+    Measured against model_ctx(), NOT the module's CTX fallback: whichever
+    local model is installed sets the real window, and a box with the 32k MoE
+    model installed would fail a test that assumed 16k.
+    """
     print("\n_budget_local_tokens() clamping")
-    ctx = fb_llm.CTX
+    ctx = fb_llm.model_ctx()
     small = fb_llm._budget_local_tokens("sys", "hi", 32000)
-    check("a 32k ask is clamped under the context",
-          small < ctx, f"{small} < {ctx}")
-    check("clamp leaves headroom for the template",
-          small <= ctx - 128)
+    check("an ask never exceeds the window",
+          small <= ctx - 128, f"{small} <= {ctx} - 128")
     check("a small ask is not inflated",
           fb_llm._budget_local_tokens("sys", "hi", 256) == 256)
 
-    huge = "x" * int(ctx * 3.5)
+    # A prompt that fills the window must still clamp, whatever the window is.
+    filling = "x" * int(ctx * 3.5)
+    check("a window-filling prompt forces a clamp",
+          fb_llm._budget_local_tokens("", filling, 32000) < 32000)
+
+    huge = "x" * int(ctx * 7)
     floored = fb_llm._budget_local_tokens("", huge, 32000)
     check("an over-long prompt still returns a usable floor",
           floored >= 256, f"got {floored}")
@@ -232,6 +241,90 @@ def test_model_path_ignores_partial():
                       fb_llm.model_path() == os.path.join(d, "m.gguf"))
         finally:
             fb_llm.MODEL_DIR = old
+
+
+def test_model_registry():
+    """Selecting between two installable local models.
+
+    Every branch here is a silent failure if it goes wrong: the wrong model
+    answers, or the right one is served with the other's context window and
+    server flags. Nothing raises either way.
+    """
+    print("\nlocal model registry / selection")
+    import tempfile
+    keys = list(fb_llm.LOCAL_MODELS)
+    big = max(keys, key=lambda k: fb_llm.LOCAL_MODELS[k]["download_gb"])
+    small = min(keys, key=lambda k: fb_llm.LOCAL_MODELS[k]["download_gb"])
+    check("registry holds more than one model", len(keys) > 1)
+    check("every entry carries what the server needs",
+          all(all(f in s for f in ("file", "url", "ctx", "args", "label"))
+              for s in fb_llm.LOCAL_MODELS.values()))
+
+    def _install(d, key):
+        open(os.path.join(d, fb_llm.LOCAL_MODELS[key]["file"]), "wb").close()
+
+    with tempfile.TemporaryDirectory() as d:
+        old, warned = fb_llm.MODEL_DIR, set(fb_llm._WARNED)
+        try:
+            fb_llm.MODEL_DIR = d
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=None,
+                      FROSTBYTE_LLM_CTX=None):
+                check("nothing installed -> no selection",
+                      fb_llm.local_model_key() is None)
+                check("and no model path", fb_llm.model_path() is None)
+                check("unknown model falls back to the module default ctx",
+                      fb_llm.model_ctx() == fb_llm.CTX)
+
+                _install(d, small)
+                check("the only installed model is selected",
+                      fb_llm.local_model_key() == small)
+                check("it brings its own context window",
+                      fb_llm.model_ctx() == fb_llm.LOCAL_MODELS[small]["ctx"])
+
+                _install(d, big)
+                check("with both installed the larger one wins",
+                      fb_llm.local_model_key() == big,
+                      "nobody downloads 17 GB in order not to use it")
+                check("and its server flags come with it",
+                      fb_llm.model_args() == fb_llm.LOCAL_MODELS[big]["args"])
+                check("installed_models lists both, largest first",
+                      fb_llm.installed_models() == [big, small])
+
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=small,
+                      FROSTBYTE_LLM_CTX=None):
+                check("an explicit pin overrides largest-wins",
+                      fb_llm.local_model_key() == small)
+                check("the pinned model's ctx is used",
+                      fb_llm.model_ctx() == fb_llm.LOCAL_MODELS[small]["ctx"])
+                with _Env(FROSTBYTE_LLM_CTX="4096"):
+                    check("FROSTBYTE_LLM_CTX still overrides the registry",
+                          fb_llm.model_ctx() == 4096)
+
+            with _Env(FROSTBYTE_LLM_MODEL=None,
+                      FROSTBYTE_LLM_MODEL_NAME="not-a-real-model",
+                      FROSTBYTE_LLM_CTX=None):
+                check("a bogus pin falls back instead of failing",
+                      fb_llm.local_model_key() == big)
+
+            # A pin for something not downloaded must degrade, not go dark —
+            # this is the state the GUI is in between picking and downloading.
+            os.unlink(os.path.join(d, fb_llm.LOCAL_MODELS[big]["file"]))
+            with _Env(FROSTBYTE_LLM_MODEL=None, FROSTBYTE_LLM_MODEL_NAME=big,
+                      FROSTBYTE_LLM_CTX=None):
+                check("pinning an uninstalled model falls back to an installed one",
+                      fb_llm.local_model_key() == small)
+                check("and the served path is the one that exists",
+                      fb_llm.model_path()
+                      == os.path.join(d, fb_llm.LOCAL_MODELS[small]["file"]))
+        finally:
+            fb_llm.MODEL_DIR = old
+            fb_llm._WARNED.clear()
+            fb_llm._WARNED.update(warned)
+
+    check("fetch_model rejects an unknown name",
+          fb_llm.fetch_model(name="not-a-real-model") is None)
+    check("loaded_model_path is None with no server up",
+          fb_llm.loaded_model_path() is None or fb_llm.server_healthy())
 
 
 def test_fb_ai_surface():
@@ -362,6 +455,7 @@ def main():
     test_token_budget()
     test_strip_think()
     test_model_path_ignores_partial()
+    test_model_registry()
     test_fb_ai_surface()
     test_user_registry()
     test_complete_returns_none_without_backend()

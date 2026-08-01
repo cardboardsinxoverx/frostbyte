@@ -13,7 +13,10 @@ WHY THIS EXISTS
       2. The official a-deck   — OFCL + every guidance model (a<sid>.dat). The peer
          benchmark: "is FBYT beating OFCL / the consensus at 48 h?"
       3. The b-deck / best track (b<sid>.dat) — the ground truth we score against.
-         It gets revised for weeks and finalized post-season, so we keep refetching.
+         It gets revised for weeks and finalized post-season, LONG after the a-deck
+         freezes and `collect`'s staleness gate stops seeing the storm. `refresh`
+         (below) is what re-pulls it; `collect` alone would leave every finished
+         storm scored against its operational fixes forever.
 
     A-decks, b-decks and FBYT for a given storm+cycle are all DETERMINISTIC functions
     of public data (NHC/JTWC decks + the GFS run), so one machine running this against
@@ -36,6 +39,8 @@ USAGE
     python3 fbyt_verify.py collect                 # auto-discover active storms, all basins
     python3 fbyt_verify.py collect AL092026 EP062026   # explicit ids
     python3 fbyt_verify.py collect --no-fbyt       # archive decks only (skip the GFS/model run)
+    python3 fbyt_verify.py refresh                 # re-pull best track for EVERY banked storm
+    python3 fbyt_verify.py refresh EP062026        # ...or just one
     python3 fbyt_verify.py report                  # score everything collected so far
     python3 fbyt_verify.py report AL092026 --csv errors.csv --plot errors.png
     python3 fbyt_verify.py report AL092026 --tc-only   # NHC-style: TC-state fixes only
@@ -544,6 +549,103 @@ def collect_storm(sid, stamp, do_fbyt=True, include_fby2=True, fbyt_budget=90.0)
     return summ
 
 
+def _banked_storms():
+    """Every storm id with anything in the bank, live or long dead. This is the set
+    `refresh` walks -- deliberately NOT discover_active(), which is the whole point:
+    a storm's best track keeps getting revised for weeks AFTER its a-deck freezes and
+    discover_active drops it."""
+    ids = set()
+    for sub in ("bdeck", "adeck", "fbyt"):
+        d = os.path.join(VERIFY_DIR, sub)
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if re.fullmatch(r'[A-Z]{2}\d{6}', name) and os.path.isdir(os.path.join(d, name)):
+                ids.add(name)
+    return sorted(ids)
+
+
+def refresh_storm(sid, stamp):
+    """Re-pull ONE storm's b-deck and re-bank it if NHC/JTWC has revised it.
+
+    Truth only -- no a-deck, no FBYT model run. The a-deck is a record of what the
+    guidance said at the time and is immutable once the storm ends; the b-deck is the
+    only thing that still changes, so this is a cheap single fetch per storm.
+
+    A stamped snapshot is written only when the content actually moved, so refreshing
+    a dead storm nightly costs one HTTP GET and zero disk until the revision lands."""
+    sid = sid.upper()
+    low = sid.lower()
+    summ = {'storm': sid, 'stamp': stamp, 'op': 'refresh',
+            'bdeck': None, 'changed': False}
+
+    b_url, b_txt = fetch_deck(sid, 'b')
+    if not b_txt:
+        print(f"  [{sid}] b-deck  -> unavailable (mirror dropped it?) — banked copy kept")
+        summ['bdeck'] = {'status': 'unavailable'}
+        _manifest(summ)
+        return summ
+
+    latest_p = os.path.join(VERIFY_DIR, "bdeck", sid, f"b{low}.latest.dat")
+    old = ''
+    if os.path.exists(latest_p):
+        with open(latest_p, 'r', errors='ignore') as fh:
+            old = fh.read()
+
+    best = parse_best(b_txt)
+    n_old = len(parse_best(old)) if old else 0
+    changed = b_txt.strip() != old.strip()
+    summ['bdeck'] = {'url': b_url, 'fixes': len(best), 'fixes_before': n_old}
+    summ['changed'] = changed
+
+    if not changed:
+        print(f"  [{sid}] b-deck  -> unchanged ({len(best)} fixes)")
+        _manifest(summ)
+        return summ
+
+    # Revised. Keep the superseded copy under its own stamp so a re-score can be
+    # explained ("the truth moved"), then promote the new text to latest.
+    _atomic_write(os.path.join(VERIFY_DIR, "bdeck", sid, f"b{low}.{stamp}.dat"), b_txt)
+    _atomic_write(latest_p, b_txt)
+    d = len(best) - n_old
+    print(f"  [{sid}] b-deck  -> REVISED: {n_old} -> {len(best)} fixes "
+          f"({d:+d}); re-score this storm")
+    _manifest(summ)
+    return summ
+
+
+def cmd_refresh(args):
+    os.makedirs(VERIFY_DIR, exist_ok=True)
+    _now = datetime.now(timezone.utc)
+    _cyc = _now.replace(hour=(_now.hour // 6) * 6, minute=0, second=0, microsecond=0)
+    stamp = f"{_cyc:%Y%m%d%H}"
+
+    ids = [a.upper() for a in args.storms] or _banked_storms()
+    if not ids:
+        print("[fbyt_verify] nothing banked yet — nothing to refresh.")
+        return 1
+    if args.basins:
+        keep = {b.upper() for b in args.basins}
+        ids = [s for s in ids if s[:2] in keep]
+    print(f"[fbyt_verify] refreshing best track for {len(ids)} banked storm(s): "
+          f"{', '.join(ids)}")
+
+    changed = []
+    for sid in ids:
+        try:
+            s = refresh_storm(sid, stamp)
+            if s.get('changed'):
+                changed.append(sid)
+        except Exception as e:
+            print(f"  [{sid}] FAILED: {type(e).__name__}: {e}")
+    if changed:
+        print(f"[fbyt_verify] {len(changed)} best track(s) revised: {', '.join(changed)}")
+        print("[fbyt_verify] re-run `report` for those storms — their scores have moved.")
+    else:
+        print("[fbyt_verify] no best track revisions this pass.")
+    return 0
+
+
 def cmd_collect(args):
     os.makedirs(VERIFY_DIR, exist_ok=True)
     # Snapshot filenames key off the SYNOPTIC CYCLE (6-h floor), not wall-clock, so
@@ -1009,6 +1111,11 @@ def main():
                    help="NHC convention: only score forecasts whose init AND valid "
                         "times fall on TC-state best-track fixes (drops genesis/remnant)")
     r.set_defaults(func=cmd_report)
+
+    f = sub.add_parser('refresh', help="re-pull best track for banked storms (incl. dead ones)")
+    f.add_argument('storms', nargs='*', help="storm ids (default: everything in the bank)")
+    f.add_argument('--basins', nargs='*', help="limit to these (AL EP CP WP IO SH)")
+    f.set_defaults(func=cmd_refresh)
 
     l = sub.add_parser('list', help="show active storms (no writes)")
     l.add_argument('--basins', nargs='*', help="limit to these basins")

@@ -15,21 +15,30 @@ treat None as "not available" and fall back. Nothing here raises.
 WHICH BACKEND, AND WHY IT IS PER-TASK.  There is no single right answer, so the
 choice is made per task kind rather than globally:
 
-  * task="vision"  — Claude only. The local 8B is text-only; it cannot read a
-    rendered product PNG at all. `available("vision")` is honest about that so
-    the GUI can keep greying out the one control that genuinely needs a key.
+  * task="vision"  — Claude only. EVERY local model here is text-only; none of
+    them can read a rendered product PNG, and no amount of RAM changes that.
+    `available("vision")` is honest about it so the GUI can keep greying out
+    the one control that genuinely needs a key.
   * task="text"    — local preferred, Claude as fallback. Local is free,
     offline and unmetered, which is what a per-cycle cron discussion wants.
 
 `FROSTBYTE_AI_BACKEND` = auto (default) | local | claude overrides the choice.
 Setting it to `claude` restores exactly the pre-local behavior.
 
+WHICH LOCAL MODEL.  `LOCAL_MODELS` is the registry of installable weights, and
+more than one may be installed at once — see `--models`. The largest installed
+model wins by default; `FROSTBYTE_LLM_MODEL_NAME` pins one by key. Each entry
+carries its own context window and server flags, because the small dense model
+and the big MoE one do not want the same ones.
+
 SERVER LIFECYCLE.  The local backend talks HTTP to `llama-server`, which this
 module starts on demand and reuses. It is deliberately NOT one process per
 call: loading 4.9 GB onto the GPU takes ~15 s, and a cron job that renders a
 dozen discussions must pay that once, not twelve times. A server already
-listening on the port is adopted as-is, so the GUI and a cron job share one
-copy of the weights instead of fighting over 8 GB of VRAM.
+listening on the port is adopted — but only when it has the model we want
+loaded, checked via /props. Adopting blindly was safe with one installable
+model and is a silent correctness bug with two: the reply comes back
+well-formed from the wrong model. A mismatch forces a restart.
 
 GOTCHA — THINKING IS OFF, FOR TWO SEPARATE REASONS.  Qwen3 is a hybrid-reasoning
 model that opens with a <think> block.
@@ -112,13 +121,90 @@ PORT = int(os.environ.get("FROSTBYTE_LLM_PORT", "8177"))
 # 16384 -> 7.00 GB, 20480 -> 7.33 GB. 16384 is the pick — it doubles the output
 # room and still leaves ~1 GB for the desktop. See the KV-cache note in the
 # module docstring before raising it further.
+#
+# This is the FALLBACK window, used for a model that is not in LOCAL_MODELS.
+# A known model carries its own `ctx`; FROSTBYTE_LLM_CTX overrides either.
 CTX = int(os.environ.get("FROSTBYTE_LLM_CTX", "16384"))
 
-# Cold start is dominated by moving 4.9 GB across PCIe to the card.
-SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "180"))
+# ===========================================================================
+# The local models FrostByte knows how to install and serve.
+#
+# WHY A REGISTRY AND NOT ONE CONSTANT.  The two models want different server
+# flags, different context windows and different hardware, so "the model" can
+# no longer be a single path plus a single URL. Everything model-specific
+# lives here; the rest of the module asks this table rather than hardcoding.
+#
+# WHY A 30B FITS AN 8 GB CARD AT ALL.  Qwen3-30B-A3B is Mixture-of-Experts:
+# 30B total parameters but only ~3.3B active per token, spread over 128
+# experts of which 8 fire. `-cmoe` parks the expert FFN tensors in host RAM
+# and keeps attention, embeddings and the KV cache on the GPU. Per token the
+# CPU therefore streams a couple of experts, not the whole model, so host
+# memory bandwidth stops being the wall it is for a dense model split across
+# the same two devices. The cost is real but bounded — expect single-digit-to-
+# low-double-digit tokens/s against the 8B's fully-resident speed.
+#
+# PROVENANCE NOTE.  Qwen ships first-party GGUFs for 8B but never published
+# one for the 2507 refresh of 30B-A3B, so that entry is Unsloth's quant of
+# Qwen's weights. Instruct-2507 is the deliberate pick over the original
+# hybrid-reasoning 30B-A3B: it does not emit <think> at all, which is exactly
+# the failure mode the module docstring warns about.
+LOCAL_MODELS = {
+    "qwen3-8b": dict(
+        label="Qwen3-8B",
+        file="Qwen3-8B-Q4_K_M.gguf",
+        url=("https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/"
+             "Qwen3-8B-Q4_K_M.gguf"),
+        download_gb=4.9,
+        ctx=16384,
+        args=[],
+        vram_gb=8, ram_gb=4,
+        blurb=("Small and fully GPU-resident — the fast one. Fits an 8 GB "
+               "card with room to spare and answers in a couple of seconds."),
+    ),
+    "qwen3-30b-a3b": dict(
+        label="Qwen3-30B-A3B-Instruct",
+        file="Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf",
+        url=("https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF"
+             "/resolve/main/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf"),
+        download_gb=17.3,
+        # Measured on the 8 GB RX 580 + 7600X at this window: 3.72 GB of VRAM
+        # and ~17 GB of resident RAM, generating at ~19 tok/s. That leaves
+        # plenty of card, so 32k is a real upgrade on the 8B's 16k rather than
+        # a squeeze — the big TC payloads were the thing crowding it.
+        ctx=32768,
+        # -cmoe puts every expert tensor in host RAM and keeps attention,
+        # embeddings and the KV cache on the GPU.
+        #
+        # --no-mmap is NOT optional here, and llama.cpp says so itself
+        # ("tensor overrides to CPU are used with mmap enabled - consider
+        # using --no-mmap"). Left mmap'd, the experts are paged off the SSD
+        # instead of loaded into RAM: measured 1.09 GB VRAM / 12 GB RAM, which
+        # LOOKS cheaper and benchmarks fine only while the page cache happens
+        # to be warm. Cold, it faults 16 GB back off disk mid-generation.
+        # Paying the RAM up front is what makes the speed predictable.
+        #
+        # Speed knob: lower `-ncmoe N` (N < 48) via FROSTBYTE_LLM_ARGS to pull
+        # expert layers back onto the card while VRAM lasts.
+        args=["-cmoe", "--no-mmap"],
+        vram_gb=8, ram_gb=24,
+        blurb=("Far better reasoning — 30B total, ~3.3B active per token, with "
+               "the experts in system RAM. Much slower per token, and wants "
+               "~24 GB of free RAM."),
+    ),
+}
+DEFAULT_LOCAL_MODEL = "qwen3-8b"
+
+# Kept as a name for back-compat: fetch_model(url=...) callers and anything
+# reading the old constant still work.
+DEFAULT_MODEL_URL = LOCAL_MODELS[DEFAULT_LOCAL_MODEL]["url"]
+
+# Cold start is dominated by moving the weights across PCIe to the card. The
+# MoE model loads far more than that from disk, so the ceiling is generous.
+SPAWN_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_SPAWN_TIMEOUT", "300"))
 REQUEST_TIMEOUT_S = float(os.environ.get("FROSTBYTE_LLM_TIMEOUT", "600"))
 
 _proc = None            # llama-server we started (None if adopted or not running)
+_WARNED = set()         # one-shot config warnings, so hot paths don't spam
 
 
 # ===========================================================================
@@ -175,16 +261,80 @@ def server_bin():
     return shutil.which(name)
 
 
+def installed_models():
+    """Registry keys whose weights are actually present, largest model first."""
+    out = []
+    for key, spec in LOCAL_MODELS.items():
+        if os.path.isfile(os.path.join(MODEL_DIR, spec["file"])):
+            out.append(key)
+    return sorted(out, key=lambda k: LOCAL_MODELS[k]["download_gb"], reverse=True)
+
+
+def local_model_key():
+    """Which registry model to use, or None when none of them is installed.
+
+    FROSTBYTE_LLM_MODEL_NAME pins one by key. Otherwise the largest INSTALLED
+    model wins, on the theory that nobody downloads 17 GB in order not to use
+    it — and 'largest' rather than 'newest file' so the choice is stable across
+    a re-download instead of flipping on an mtime.
+    """
+    want = os.environ.get("FROSTBYTE_LLM_MODEL_NAME", "").strip().lower()
+    have = installed_models()
+    if want:
+        if want in have:
+            return want
+        # Warn once per reason, not once per caller: model_ctx(), model_args()
+        # and model_path() all land here on every single completion, and three
+        # identical lines per request buries a cron log.
+        if want not in LOCAL_MODELS:
+            msg = ("FROSTBYTE_LLM_MODEL_NAME={!r} is not a known model ({})"
+                   .format(want, ", ".join(LOCAL_MODELS)))
+        else:
+            msg = ("{} is selected but not installed — falling back"
+                   .format(LOCAL_MODELS[want]["label"]))
+        if msg not in _WARNED:
+            _WARNED.add(msg)
+            log.warning("%s", msg)
+    return have[0] if have else None
+
+
+def local_model():
+    """The selected model's registry entry, or None for an unknown .gguf."""
+    key = local_model_key()
+    return LOCAL_MODELS[key] if key else None
+
+
+def model_ctx():
+    """Context window for the selected model. Prompt and response share it."""
+    env = os.environ.get("FROSTBYTE_LLM_CTX", "").strip()
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    spec = local_model()
+    return int(spec["ctx"]) if spec else CTX
+
+
+def model_args():
+    """Server flags the selected model needs (MoE offload and the like)."""
+    spec = local_model()
+    return list(spec["args"]) if spec else []
+
+
 def model_path():
     """The .gguf to serve, or None.
 
-    An explicit FROSTBYTE_LLM_MODEL wins. Otherwise the newest .gguf in the
-    models dir — 'newest' rather than 'first' so that dropping in an upgraded
-    model picks it up without editing any config.
+    An explicit FROSTBYTE_LLM_MODEL path wins, then whichever registry model
+    local_model_key() picked. The old 'newest .gguf in the dir' rule survives
+    as the last resort so a hand-dropped model nobody told us about still runs.
     """
     env = os.environ.get("FROSTBYTE_LLM_MODEL", "").strip()
     if env:
         return env if os.path.isfile(env) else None
+    key = local_model_key()
+    if key:
+        return os.path.join(MODEL_DIR, LOCAL_MODELS[key]["file"])
     try:
         # Only finished files. An in-progress download lands as *.gguf.part and
         # is renamed on completion, so a half-fetched 5 GB model is never
@@ -267,13 +417,25 @@ def unavailable_reason(task="text"):
             "everything else in FrostByte runs fine without either.")
 
 
+def engine_label_local():
+    """Name of the local model, for a footer or a status line.
+
+    A known model gets its registry label; an unknown hand-dropped .gguf falls
+    back to its filename, which is all we can honestly say about it.
+    """
+    spec = local_model()
+    if spec:
+        return "Local ({})".format(spec["label"])
+    p = model_path()
+    return "Local ({})".format(os.path.basename(p).replace(".gguf", "")
+                               if p else "llama.cpp")
+
+
 def engine_label(task="text"):
     """Human-readable name of the engine that would serve this task."""
     be = resolve_backend(task)
     if be == "local":
-        p = model_path()
-        return "Local ({})".format(os.path.basename(p).replace(".gguf", "")
-                                   if p else "llama.cpp")
+        return engine_label_local()
     if be == "claude":
         return "Claude ({})".format(claude_model())
     return "unavailable"
@@ -369,7 +531,7 @@ def _spawn_server():
         binary,
         "-m", mdl,
         "--host", HOST, "--port", str(PORT),
-        "--ctx-size", str(CTX),
+        "--ctx-size", str(model_ctx()),
         # Offload every layer; the whole point of this build is the GPU. On a
         # card too small for the model llama.cpp spills to host RAM by itself
         # rather than failing, so this stays safe on smaller hardware.
@@ -393,6 +555,9 @@ def _spawn_server():
         # Pin to one real GPU. Without this llama.cpp offloads across every
         # Vulkan device it can see, including the CPU's integrated one.
         cmd += ["-dev", dev, "-sm", "none"]
+    # Model-specific flags (MoE expert offload) before the user's, so
+    # FROSTBYTE_LLM_ARGS can still override them — that is the -ncmoe knob.
+    cmd.extend(model_args())
     extra = os.environ.get("FROSTBYTE_LLM_ARGS", "").split()
     cmd.extend(extra)
 
@@ -535,17 +700,57 @@ def _update_registry(add=None, drop=None):
         return set()
 
 
+def loaded_model_path():
+    """The .gguf a live server actually has loaded, or None if nothing is up."""
+    return (_get_json("/props") or {}).get("model_path")
+
+
 def ensure_server():
-    """Make sure a local server is up. Adopts one already listening."""
+    """Make sure a local server is up, serving the model we actually want.
+
+    Adopts one already listening — but only after checking WHICH model it has.
+    With two installable models the adopt-anything rule silently answers a
+    30B request from a running 8B, and the caller cannot tell: the reply is
+    well-formed, just from the wrong (and much weaker) model. So a mismatch
+    forces a restart, even though that costs a cold load.
+
+    Restarting is rude to a sibling job mid-request, which is the price of
+    getting the right model. Batches that mix models will thrash; pin one with
+    FROSTBYTE_LLM_MODEL_NAME for the run if that ever bites.
+    """
     if not have_local():
         return False
+
+    def _mismatch():
+        """The live server is serving something other than what we want."""
+        want, got = model_path(), loaded_model_path()
+        return bool(want and got
+                    and os.path.abspath(want) != os.path.abspath(got))
+
     if server_healthy():
-        _update_registry(add=os.getpid())
-        return True
+        if not _mismatch():
+            _update_registry(add=os.getpid())
+            return True
+        log.info("restarting llama-server: have %s, want %s",
+                 os.path.basename(loaded_model_path() or "?"),
+                 os.path.basename(model_path() or "?"))
+        stop_server(force=True)
     ok = _spawn_server()
     # A lost spawn race (GUI and cron starting together) shows up as a dead
     # child on a port that is now healthy. That is a success, not a failure.
     ok = ok or server_healthy()
+    if ok and _mismatch():
+        # We could not get our model onto the port. The usual cause is a
+        # llama-server started outside FrostByte, which stop_server will not
+        # kill — so the restart above was a no-op and the port still belongs to
+        # someone else's model. Serving it silently is the one outcome worth
+        # refusing: the caller would get fluent output from the wrong model.
+        log.warning("port %s is serving %s, not %s — refusing to answer from "
+                    "the wrong model. Stop that server (fb_llm.py --stop) or "
+                    "set FROSTBYTE_LLM_PORT.", PORT,
+                    os.path.basename(loaded_model_path() or "?"),
+                    os.path.basename(model_path() or "?"))
+        return False
     if ok:
         _update_registry(add=os.getpid())
     return ok
@@ -638,11 +843,12 @@ def _budget_local_tokens(system, user, max_tokens):
     128 tokens of slack covers the chat template's own wrapper.
     """
     approx_prompt = (len(system) + len(user)) / 3.5
-    room = int(CTX - approx_prompt - 128)
+    ctx = model_ctx()
+    room = int(ctx - approx_prompt - 128)
     if room < 256:
         log.warning("local context (%d) is nearly full from a %d-char prompt — "
                     "the response will be truncated; raise FROSTBYTE_LLM_CTX",
-                    CTX, len(system) + len(user))
+                    ctx, len(system) + len(user))
         return max(room, 256)
     return min(max_tokens, room)
 
@@ -836,9 +1042,9 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
                 continue
             data = _local_complete(system, user, schema, max_tokens, tmo)
             if data is not None:
-                p = model_path()
-                name = os.path.basename(p).replace(".gguf", "") if p else "local"
-                return {"data": data, "engine": "Local ({})".format(name)}
+                # Same naming as engine_label(), so the card footer and the
+                # Settings line cannot disagree about which model wrote this.
+                return {"data": data, "engine": engine_label_local()}
             log.info("local backend failed; trying next")
         elif be == "claude":
             data = _claude_complete(system, user, schema, max_tokens, effort,
@@ -855,17 +1061,23 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
 # ===========================================================================
 # Default weights. Q4_K_M is the quality/size knee for an 8 GB card: ~4.9 GB
 # leaves room for the KV cache, where Q5+ does not.
-DEFAULT_MODEL_URL = ("https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/"
-                     "Qwen3-8B-Q4_K_M.gguf")
+def fetch_model(url=None, progress=None, name=None):
+    """Download a local model. Returns the path, or None.
 
-
-def fetch_model(url=None, progress=None):
-    """Download the local model. Returns the path, or None.
+    `name` is a LOCAL_MODELS key ("qwen3-30b-a3b"); `url` is a direct override
+    for anything not in the registry. With neither, the default model.
 
     Downloads to `<name>.part` and renames only on success, so an interrupted
     fetch can never look like an installed model. Resumes with a Range request
     when a partial file is already there.
     """
+    if url is None and name:
+        spec = LOCAL_MODELS.get(str(name).strip().lower())
+        if spec is None:
+            log.warning("unknown model %r (known: %s)", name,
+                        ", ".join(LOCAL_MODELS))
+            return None
+        url = spec["url"]
     url = url or os.environ.get("FROSTBYTE_LLM_MODEL_URL") or DEFAULT_MODEL_URL
     name = url.split("/")[-1].split("?")[0]
     if not name.endswith(".gguf"):
@@ -934,18 +1146,52 @@ def main(argv=None):
     p.add_argument("--backend", choices=("local", "claude"), help="force one")
     p.add_argument("--json", action="store_true", help="ask for JSON output")
     p.add_argument("--stop", action="store_true", help="stop the local server")
-    p.add_argument("--fetch", action="store_true",
-                   help="download the local model (~4.9 GB)")
+    p.add_argument("--models", action="store_true",
+                   help="list the local models and which are installed")
+    p.add_argument("--fetch", nargs="?", const=DEFAULT_LOCAL_MODEL,
+                   metavar="MODEL",
+                   help="download a local model by name (default: {}). "
+                        "See --models.".format(DEFAULT_LOCAL_MODEL))
+    p.add_argument("--model-name", metavar="MODEL",
+                   help="use this local model for --ask (see --models)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
+    if a.model_name:
+        os.environ["FROSTBYTE_LLM_MODEL_NAME"] = a.model_name
+
+    if a.models:
+        have, sel = set(installed_models()), local_model_key()
+        for key, spec in LOCAL_MODELS.items():
+            mark = ("* " if key == sel else
+                    "  " if key in have else "  ")
+            print("{}{:<16} {:<26} {:>6.1f} GB  {}".format(
+                mark, key, spec["label"], spec["download_gb"],
+                "installed" + (" (selected)" if key == sel else "")
+                if key in have else "not installed"))
+            print("      {}".format(spec["blurb"]))
+            print("      ctx {}  |  needs ~{} GB RAM{}".format(
+                spec["ctx"], spec["ram_gb"],
+                "  |  server args: " + " ".join(spec["args"])
+                if spec["args"] else ""))
+        print("\nInstall one with:  python3 fb_llm.py --fetch <name>")
+        print("Pin one with:      FROSTBYTE_LLM_MODEL_NAME=<name>")
+        return 0
+
     if a.fetch:
+        spec = LOCAL_MODELS.get(str(a.fetch).strip().lower())
+        if spec is None:
+            print("Unknown model {!r}. Known: {}".format(
+                a.fetch, ", ".join(LOCAL_MODELS)))
+            return 2
+
         def _bar(done, total):
             pct = 100.0 * done / total
             print("\r  {:5.1f}%  {:.2f} / {:.2f} GB".format(
                 pct, done / 1e9, total / 1e9), end="", flush=True)
-        print("Downloading local model...")
-        got = fetch_model(progress=_bar)
+        print("Downloading {} (~{:.1f} GB)...".format(
+            spec["label"], spec["download_gb"]))
+        got = fetch_model(progress=_bar, name=a.fetch)
         print()
         if not got:
             print("FAILED")
@@ -967,7 +1213,18 @@ def main(argv=None):
         print("local backend : {}".format("yes" if b["local"] else "no"))
         print("  server bin  : {}".format(server_bin() or "-- not found --"))
         print("  model       : {}".format(model_path() or "-- not found --"))
+        spec, others = local_model(), installed_models()
+        if spec:
+            print("  selected    : {} (ctx {}{})".format(
+                spec["label"], model_ctx(),
+                ", " + " ".join(model_args()) if model_args() else ""))
+        if len(others) > 1:
+            print("  also have   : {}".format(", ".join(
+                k for k in others if k != local_model_key())))
         print("  running     : {}".format("yes" if server_healthy() else "no"))
+        if server_healthy():
+            print("  loaded      : {}".format(
+                os.path.basename(loaded_model_path() or "?")))
         print("claude backend: {}".format("yes" if b["claude"] else "no"))
         print("  model       : {}".format(claude_model()))
         print("resolved text : {}".format(resolve_backend("text") or "none"))

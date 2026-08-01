@@ -2504,6 +2504,18 @@ def _airport_items():
     return [f"{c}  {n}" for c, n in zip(codes, names)]
 
 
+def _world_airport_items():
+    """Worldwide ICAO catalog for the Astro field. astro.py resolves any ICAO
+    on the planet via airportsdata, so validating this field against the US/CA
+    METAR catalog flashed red on every foreign code (LEPA, YSSY, EGLL, ...)
+    that the product itself was perfectly happy to render."""
+    import airportsdata
+    apts = airportsdata.load("ICAO")
+    return [f"{code}  {a.get('name', '')} — {a.get('city', '')}, "
+            f"{a.get('country', '')}"
+            for code, a in sorted(apts.items())]
+
+
 def _sounding_items():
     """Radiosonde sites + the ~1300 BUFKIT forecast sites from
     skewt_raob_sites.py / skewt_fcst_sites.py, radiosonde tagged (with the
@@ -3418,7 +3430,17 @@ class WeatherLauncherApp(QMainWindow):
         # Anthropic bring-your-own-key (optional) for AI weather briefings.
         self.anthropic_key = ""
         self.briefing_model = "claude-opus-5"
+        # Background satellite pre-fetch. OFF by default: it is real background
+        # bandwidth on someone else's connection, so it stays a deliberate
+        # opt-in rather than something an install turns on for you.
+        self.goes_prefetch_enabled = False
+        self._prefetch_stop = threading.Event()
         self._load_settings()
+        # Resume warming if the user opted in on a previous run. Daemon thread,
+        # no Qt calls, so it can start before the window is up without blocking
+        # the UI coming together.
+        if self.goes_prefetch_enabled:
+            self._start_prefetch_worker()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -9613,8 +9635,12 @@ class WeatherLauncherApp(QMainWindow):
         self.eumetsat_secret = str(data.get("eumetsat_secret", "") or "")
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
+        self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
+        # Which local model to serve when more than one is installed — a
+        # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
+        self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
         # Interactive-mode toggle survives relaunches. Without this the switch
         # silently reverts to static every restart, which reads as "the popup
@@ -9643,6 +9669,12 @@ class WeatherLauncherApp(QMainWindow):
         os.environ["FROSTBYTE_AI_MODEL"] = self.briefing_model
         # Spawned jobs (discussions, briefings) resolve their engine from this.
         os.environ["FROSTBYTE_AI_BACKEND"] = self.ai_backend
+        # Empty means "no preference" — unset rather than export "", which
+        # fb_llm would warn about as an unknown model name.
+        if self.local_model_name:
+            os.environ["FROSTBYTE_LLM_MODEL_NAME"] = self.local_model_name
+        else:
+            os.environ.pop("FROSTBYTE_LLM_MODEL_NAME", None)
 
     def _has_eumetsat_creds(self):
         return bool(self.eumetsat_key and self.eumetsat_secret)
@@ -10016,10 +10048,13 @@ class WeatherLauncherApp(QMainWindow):
             "Claude. Once it's downloaded, AI briefings, storm discussions, city "
             "discussions and Ctrl+K search all work with no key and no per-use "
             "cost.\n"
-            "  •  One-time 4.9 GB download; needs roughly 6 GB of free video "
-            "memory to run well\n"
+            "  •  Two to choose from: a small fast one (4.9 GB) that lives "
+            "entirely on the GPU, or a much smarter 30B mixture-of-experts "
+            "model (17.3 GB) that keeps its experts in system RAM — slower per "
+            "word, but far better reasoning. Both need ~6 GB of free video "
+            "memory; the big one also wants ~24 GB of free system RAM.\n"
             "  •  ✨ Explain still needs Claude — reading a map image is "
-            "something this text-only model can't do\n"
+            "something these text-only models can't do, whichever you pick\n"
             "  •  Quality is below Claude on long reasoning. If you have a key, "
             "leave the preference on Claude and keep this as the offline fallback.")
         ldesc.setObjectName("Muted")
@@ -10033,9 +10068,24 @@ class WeatherLauncherApp(QMainWindow):
         bhint.setObjectName("Muted"); lrow.addWidget(bhint)
         lrow.addStretch(1)
 
+        # Model picker. Two very different models can be installed at once —
+        # a small fully-GPU-resident one and a big MoE that keeps its experts
+        # in system RAM — so the download button acts on whichever is picked
+        # here rather than on a single hardcoded model.
+        mrow = _hrow(lv)
+        mlab = QLabel("Local model"); mlab.setFixedWidth(120); mrow.addWidget(mlab)
+        self._local_model_keys = list(fb_llm.LOCAL_MODELS) if fb_llm else []
+        self.local_model_combo = _combo(
+            [self._local_model_choice_text(k) for k in self._local_model_keys],
+            width=260)
+        mrow.addWidget(self.local_model_combo)
+        self.local_model_hint = QLabel(""); self.local_model_hint.setObjectName("Muted")
+        mrow.addWidget(self.local_model_hint)
+        mrow.addStretch(1)
+
         lbtns = _hrow(lv)
         self.local_model_btn = _btn("Download model", self._download_local_model,
-                                    width=160)
+                                    width=190)
         lbtns.addWidget(self.local_model_btn)
         lbtns.addWidget(_btn("Save", self._save_ai_backend, width=90))
         lbtns.addStretch(1)
@@ -10053,11 +10103,51 @@ class WeatherLauncherApp(QMainWindow):
             if val == getattr(self, "ai_backend", "auto"):
                 self.settings_backend_combo.setCurrentText(disp)
                 break
+        self._restore_local_model_combo()
         # Connected AFTER the restore above so init can't fire a save; from
         # here on, picking an engine applies + persists immediately.
         self.settings_backend_combo.currentTextChanged.connect(
             lambda _t: self._save_ai_backend(quiet=True))
+        self.local_model_combo.currentIndexChanged.connect(
+            lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
+
+        # --- Satellite pre-fetch (background cache warming) -----------------
+        pframe = QFrame(); pframe.setObjectName("Surface")
+        pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        pv = QVBoxLayout(pframe); pv.setContentsMargins(12, 12, 12, 12)
+        ptitle = QLabel("Satellite pre-fetch  —  faster animations, more data use")
+        ptitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        pv.addWidget(ptitle)
+        pdesc = QLabel(
+            "Satellite animations download one file per frame from NOAA's public "
+            "archive. Keeping the newest scans on disk ahead of time is what makes "
+            "a loop build in seconds instead of minutes.\n"
+            "  •  Runs only while FrostByte is open, roughly every 10 minutes\n"
+            "  •  About 70 MB to fill initially, then around 150 MB per hour to "
+            "stay current; anything older than 6 hours is deleted automatically\n"
+            "  •  Covers the CONUS view from both GOES satellites, water vapor "
+            "and clean infrared. Other sectors and bands still download as you "
+            "render them\n"
+            "  •  Leave this off on a metered, mobile or satellite connection")
+        pdesc.setObjectName("Muted")
+        pv.addWidget(pdesc)
+
+        self.prefetch_switch = _switch("Pre-fetch satellite imagery in the background")
+        self.prefetch_switch.setChecked(self.goes_prefetch_enabled)
+        pv.addWidget(self.prefetch_switch)
+        self.prefetch_status = QLabel("")
+        pv.addWidget(self.prefetch_status)
+        pfooter = QLabel("Cached scans live in the app's cache folder and are pruned "
+                         "as they age. Turning this off stops the next sweep; it never "
+                         "deletes what you've already rendered.")
+        pfooter.setObjectName("Faint")
+        pv.addWidget(pfooter)
+        lay.addWidget(pframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.prefetch_switch.toggled.connect(self._save_prefetch_pref)
+        self._refresh_prefetch_status()
 
         lay.addStretch(1)
 
@@ -10125,6 +10215,21 @@ class WeatherLauncherApp(QMainWindow):
         busy = bool(getattr(self, "_local_dl_running", False))
         have_bin = bool(fb_llm.server_bin())
         mdl = fb_llm.model_path()
+        # The button acts on the PICKED model, which is not necessarily the one
+        # currently serving: picking the 30B on a box that only has the 8B is
+        # exactly how you get to "Download".
+        sel = self._selected_local_model()
+        sel_spec = fb_llm.LOCAL_MODELS.get(sel) if sel else None
+        sel_have = bool(sel_spec) and os.path.isfile(
+            os.path.join(fb_llm.MODEL_DIR, sel_spec["file"]))
+        if sel_spec:
+            self.local_model_hint.setText(sel_spec["blurb"])
+        # Keep the combo's "not installed" suffixes truthful after a download.
+        for i, k in enumerate(getattr(self, "_local_model_keys", [])):
+            txt = self._local_model_choice_text(k)
+            if self.local_model_combo.itemText(i) != txt:
+                self.local_model_combo.setItemText(i, txt)
+
         if busy:
             pass                                  # progress text owns the label
         elif not have_bin:
@@ -10135,18 +10240,27 @@ class WeatherLauncherApp(QMainWindow):
             gpu = next((f"{n} ({t} MiB)" for _i, n, t in fb_llm.list_devices()
                         if _i == fb_llm.pick_device()), "CPU")
             state = "loaded and ready" if fb_llm.server_healthy() else "not loaded"
+            extra = ""
+            if sel_spec and not sel_have:
+                extra = (f"\n{sel_spec['label']} is selected but not downloaded "
+                         f"— {os.path.basename(mdl)} answers until it is.")
             self.local_model_status.setText(
                 f"Installed: {os.path.basename(mdl)}  ·  {state}  ·  GPU: {gpu}\n"
-                f"Text features will use: {fb_llm.engine_label('text')}")
+                f"Text features will use: {fb_llm.engine_label('text')}{extra}")
         else:
             self.local_model_status.setText(
                 "Not installed. Download it to use the AI features without an "
                 "API key.")
+        # Frozen mid-download: the worker captured which model it is fetching,
+        # so letting the picker move would only desync the labels from it.
+        self.local_model_combo.setEnabled(not busy)
         self.local_model_btn.setEnabled(
-            not busy and have_bin and not mdl)
+            not busy and have_bin and not sel_have)
         self.local_model_btn.setText(
             "Downloading…" if busy else
-            ("Installed" if mdl else "Download model  (4.9 GB)"))
+            ("Installed" if sel_have else
+             "Download  ({:.1f} GB)".format(sel_spec["download_gb"])
+             if sel_spec else "Download model"))
 
     def _download_local_model(self):
         """Fetch the local weights on a worker thread, with progress."""
@@ -10163,19 +10277,31 @@ class WeatherLauncherApp(QMainWindow):
                 f"Downloading…  {pct:.1f}%   "
                 f"({done / 1e9:.2f} / {total / 1e9:.2f} GB)"))
 
+        key = self._selected_local_model()
+        spec = fb_llm.LOCAL_MODELS.get(key) if key else None
+
         def _work():
-            return fb_llm.fetch_model(progress=_progress)
+            return fb_llm.fetch_model(progress=_progress, name=key)
 
         def _done(path):
             self._local_dl_running = False
             if path:
                 self._refresh_local_ai_status()
+                # The MoE model is a different performance animal and saying so
+                # up front beats a support question about why it got slower.
+                slow = bool(spec and spec.get("args"))
                 self._info("Local AI model ready",
-                           "The local AI model is installed. AI features now "
-                           "work without an API key.\n\nThe first request takes "
-                           "a few seconds while the model loads onto the GPU; "
-                           "after that it stays resident and answers in about "
-                           "two seconds.")
+                           f"{spec['label'] if spec else 'The local AI model'} "
+                           "is installed. AI features now work without an API "
+                           "key.\n\n"
+                           + ("It keeps its experts in system RAM, so it is a "
+                              "good deal slower per word than the small model "
+                              "but reasons much better. Expect the first "
+                              "request to take a while as it loads."
+                              if slow else
+                              "The first request takes a few seconds while the "
+                              "model loads onto the GPU; after that it stays "
+                              "resident and answers in about two seconds."))
             else:
                 self.local_model_status.setText(
                     "Download failed — check your connection and try again.")
@@ -10183,6 +10309,51 @@ class WeatherLauncherApp(QMainWindow):
             self._refresh_ai_controls()
 
         self._run_ai(_work, _done)
+
+    def _local_model_choice_text(self, key):
+        """One combo line: label, download size, and whether it's here yet."""
+        spec = fb_llm.LOCAL_MODELS[key]
+        have = os.path.isfile(os.path.join(fb_llm.MODEL_DIR, spec["file"]))
+        return "{}  ({:.1f} GB{})".format(
+            spec["label"], spec["download_gb"],
+            "" if have else ", not installed")
+
+    def _selected_local_model(self):
+        """The LOCAL_MODELS key the combo is showing, or None."""
+        i = self.local_model_combo.currentIndex()
+        keys = getattr(self, "_local_model_keys", [])
+        return keys[i] if 0 <= i < len(keys) else None
+
+    def _restore_local_model_combo(self):
+        """Point the combo at the saved choice, or at whatever fb_llm would
+        pick on its own when nothing is saved — so the control always shows
+        the model that would actually answer."""
+        keys = getattr(self, "_local_model_keys", [])
+        if not keys:
+            return
+        want = getattr(self, "local_model_name", "") or fb_llm.local_model_key()
+        if want in keys:
+            self.local_model_combo.setCurrentIndex(keys.index(want))
+
+    def _save_local_model_name(self):
+        """Persist the local-model choice and apply it to spawned jobs.
+
+        Selecting a model that is not downloaded yet is allowed and is the
+        normal way to reach the Download button — fb_llm falls back to an
+        installed one until the weights land, and warns rather than failing.
+        """
+        key = self._selected_local_model()
+        if key is None:
+            return
+        self.local_model_name = key
+        os.environ["FROSTBYTE_LLM_MODEL_NAME"] = key
+        try:
+            self._update_config(local_model_name=key)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._refresh_local_ai_status()
+        self._refresh_ai_controls()
 
     def _save_ai_backend(self, _arg=None, quiet=False):
         """Persist the engine preference and apply it without a restart.
@@ -10204,6 +10375,88 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_ai_controls()
         if not quiet:
             self._info("AI engine updated", f"AI engine preference saved: {disp}")
+
+    def _save_prefetch_pref(self, on):
+        """Persist the pre-fetch toggle and start/stop the worker immediately.
+
+        Turning it ON starts a sweep right away rather than waiting out the
+        first interval, so the checkbox visibly does something. Turning it OFF
+        sets the stop flag, which the worker polls between files -- an in-flight
+        sweep abandons its remaining downloads instead of running to completion
+        on a connection the user just said not to use."""
+        on = bool(on)
+        self.goes_prefetch_enabled = on
+        try:
+            self._update_config(goes_prefetch_enabled=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        if on:
+            self._start_prefetch_worker()
+        else:
+            self._prefetch_stop.set()
+        self._refresh_prefetch_status()
+
+    def _refresh_prefetch_status(self):
+        lbl = getattr(self, "prefetch_status", None)
+        if lbl is None:
+            return
+        if not self.goes_prefetch_enabled:
+            lbl.setText("Off — satellite frames download as you render them.")
+            return
+        try:
+            import fb_goes_cache
+            n = fb_goes_cache.cache_size_bytes()
+            sz = f"{n/1e9:.1f} GB" if n >= 1e9 else f"{n/1e6:.0f} MB"
+            lbl.setText(f"On — warming in the background. Cache holds {sz}.")
+        except Exception:                                 # noqa: BLE001
+            lbl.setText("On — warming in the background.")
+
+    def _start_prefetch_worker(self):
+        """Background cache warmer: one sweep now, then every 10 minutes.
+
+        The installed app ships goes_prefetch.py but no cron to drive it, so
+        without this the GOES half of the cache is read-only there and every
+        installed render streams each frame live (the dev box gets its speedup
+        from a crontab that only exists on the dev box). A daemon thread here
+        gives installed users the same warm cache on every platform, which a
+        systemd timer could not do for Windows.
+
+        Deliberately leaner than the dev crontab: CONUS only, no --rgb, 6
+        frames, and WV + clean IR only. The heavy full-disk + RGB profile the
+        cron runs is ~1.5 GB/h per bird, which is not a reasonable default to
+        put on someone else's connection -- the CLI still takes the full flag
+        set for anyone who wants it.
+
+        C02 is left out for the same reason FD_BANDS omits it: visible is 0.5 km
+        where the IR bands are 2 km, so it dominates the bill. Measured on a
+        real sweep, 6 CONUS C02 frames are 282 MB against ~18 MB for C09 --
+        including it would put this near 1 GB/h and make the number quoted in
+        Settings a lie."""
+        if getattr(self, "_prefetch_thread", None) and self._prefetch_thread.is_alive():
+            return                        # already running; toggle is idempotent
+        self._prefetch_stop.clear()
+
+        def _work():
+            import logging as _lg
+            while not self._prefetch_stop.is_set():
+                try:
+                    from goes_prefetch import prefetch_once
+                    prefetch_once(sides='east,west', sectors='conus',
+                                  bands='09,14', frames=6, window_hours=2,
+                                  prune_hours=6.0, rgb=False,
+                                  should_stop=self._prefetch_stop.is_set)
+                except Exception as e:                    # noqa: BLE001
+                    # Never let a warm failure surface as a dialog or kill the
+                    # thread -- the cache is an optimization, and the render
+                    # path falls back to live S3 on every miss.
+                    _lg.warning(f"satellite pre-fetch sweep skipped: {e}")
+                # Interruptible sleep: Event.wait returns as soon as the user
+                # unticks the box, so shutdown is immediate, not up to 10 min.
+                self._prefetch_stop.wait(600)
+
+        self._prefetch_thread = threading.Thread(target=_work, daemon=True)
+        self._prefetch_thread.start()
 
     def _has_anthropic_key(self):
         return bool(self.anthropic_key)
@@ -10270,6 +10523,16 @@ class WeatherLauncherApp(QMainWindow):
                 "Write the forecast reasoning behind this storm's cone — model "
                 "spread by tau, who's left/right of the official track, what the "
                 "intensity aids support. Uses your Anthropic API key."))
+            # Both satellite reads are vision calls, and vision is Claude-only.
+            # Without a key they are silent no-ops, so say that on the control
+            # rather than leaving two switches that appear to do something.
+            vis = bool(fb_llm and fb_llm.available("vision"))
+            for sw in (self.tcdisc_microwave, self.tcdisc_infrared):
+                sw.setEnabled(vis)
+                if not vis:
+                    sw.setToolTip(
+                        fb_llm.unavailable_reason("vision") if fb_llm else
+                        "AI features are unavailable in this install.")
         except Exception:
             pass
 
@@ -10750,6 +11013,33 @@ class WeatherLauncherApp(QMainWindow):
             "is made. Claude applies what the guidance supports and pushes back "
             "on what it doesn't. Off = straight to the image.")
         r.addWidget(self.tcdisc_review)
+        # The two satellite reads. Both cost an image fetch and a small Claude
+        # vision call each time, and on a weak or disorganized system there is
+        # no eyewall to find and little cloud-top structure worth the spend —
+        # hence switches rather than always-on. Default ON: for the intense
+        # storms this product is mostly used on, they are the best evidence in
+        # the payload. Both are greyed out without a key, because vision is
+        # Claude-only and no local model can read an image.
+        self.tcdisc_microwave = _switch("Microwave")
+        self.tcdisc_microwave.setChecked(True)
+        self.tcdisc_microwave.setToolTip(
+            "Read the newest 89/37 GHz overpass for eyewall structure — how "
+            "many eyewalls, whether there's a moat, and the eye's shape. The "
+            "only thing that sees the core through the cirrus, and the only "
+            "way to confirm an eyewall replacement cycle.\n"
+            "Turn OFF for weak or disorganized systems: with no eyewall to "
+            "find it costs a fetch and a vision call to learn nothing.")
+        r.addWidget(self.tcdisc_microwave)
+        self.tcdisc_infrared = _switch("Infrared")
+        self.tcdisc_infrared.setChecked(True)
+        self.tcdisc_infrared.setToolTip(
+            "Read two geostationary IR frames a few hours apart for cloud-top "
+            "structure and the convective trend — whether convection is "
+            "deepening or eroding right now. Always current, so it covers the "
+            "gap between microwave passes.\n"
+            "Worth keeping ON even for weak systems: pattern and trend still "
+            "read fine on a storm with no eyewall.")
+        r.addWidget(self.tcdisc_infrared)
         r.addStretch(1)
         self.tcdisc_run_btn = _btn("Generate", self.on_run_tc_discussion,
                                    width=60)
@@ -10958,7 +11248,7 @@ class WeatherLauncherApp(QMainWindow):
         self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
         r.addWidget(self.gefs_plume_loc, 1)
         _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
-        self.gefs_plume_hours = _entry("fhr spec (def: 0-240/6)", width=140)
+        self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
         r.addWidget(self.gefs_plume_hours)
         gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
@@ -11006,7 +11296,7 @@ class WeatherLauncherApp(QMainWindow):
         r = _hrow(spacewx)
         r.addWidget(_bold("Astro"))
         self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc, 1)
-        _LazyCompleter(self.astro_loc, _airport_items, self)
+        _LazyCompleter(self.astro_loc, _world_airport_items, self)
         self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))
@@ -11970,12 +12260,21 @@ class WeatherLauncherApp(QMainWindow):
         # Engine pin applies to BOTH paths so a reviewed draft and an
         # unreviewed one come from the same model (same rule as City 7-Day).
         engine, model_id = _engine_choice(self.tcdisc_engine.currentText())
+        # Read the switches once and apply them to BOTH paths, same rule as the
+        # engine pin — a reviewed draft and an unreviewed one must be built from
+        # the same evidence or the review is reviewing something else.
+        want_mw = self.tcdisc_microwave.isChecked()
+        want_ir = self.tcdisc_infrared.isChecked()
         if not self.tcdisc_review.isChecked():
             cmd = [sys.executable, SCRIPT_FILES["tc_discussion"], storm]
             if engine:
                 cmd += ["--engine", engine]
             if model_id:
                 cmd += ["--model", model_id]
+            if not want_mw:
+                cmd += ["--no-microwave"]
+            if not want_ir:
+                cmd += ["--no-infrared"]
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
             return
 
@@ -11983,7 +12282,8 @@ class WeatherLauncherApp(QMainWindow):
 
         def _gather():
             s = TD.resolve_storm(storm)
-            return TD.gather(s) if s else None
+            return TD.gather(s, microwave=want_mw,
+                             infrared=want_ir) if s else None
 
         self._review_discussion(
             f"TC Discussion — {storm}", TD.SECTIONS,

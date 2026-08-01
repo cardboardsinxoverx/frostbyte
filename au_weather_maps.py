@@ -40,9 +40,11 @@ NEGATIVE. Two things must flip relative to the NH engine:
      below simply runs on -v, which restores the NH logic verbatim.
 
 Everything else follows the WPac adapter: region EXTENT mutated in place,
-RAP/HRRR/RTMA -> GFS 0.25 deg, GOES-East WV -> the RH-simulated fallback
-(Himawari GeoColor could be dropped in later exactly as noted in the WPac
-file), US interstates / WPC fronts disabled, US cities -> AU/NZ cities.
+RAP/HRRR/RTMA -> GFS 0.25 deg, GOES-East WV -> real Himawari-9 6.9 um WV off
+sat.py's ISatSS loader (140.7 deg E sits right over the box; the RH-simulated
+shading stays as the forecast-hour / fetch-failure fallback -- see
+fetch_himawari_wv), US interstates / WPC fronts disabled, US cities -> AU/NZ
+cities.
 
 USAGE
 -----
@@ -490,6 +492,58 @@ def _no_op(*args, **kwargs):
     return None
 
 
+def fetch_himawari_wv():
+    """Real Himawari-9 mid-level water vapor (6.9 µm) for the 500wv background.
+
+    Drop-in replacement for the CONUS engine's ``fetch_goes_ch9`` — returns the
+    same ``(sat_ds, sat_var)`` contract ``generate_upper_air_map`` consumes: a
+    CF-tagged, metpy-parsed dataset whose CMI DataArray carries the geostationary
+    CRS (140.7°E, sweep y) and brightness temperatures. Same sat.py ISatSS path
+    the WPac adapter uses (``load_himawari_isatss(9)`` mosaics the newest 10-min
+    slot's M1C09 tiles, ``isatss_to_dataarray`` wraps it like a GOES CMIP array,
+    units already °C). Himawari-9 is parked at 140.7°E — almost exactly over the
+    AU/NZ box — so every domain here sits well inside the disk, most of it far
+    closer to nadir than the WPac gets.
+
+    Unlike the WPac call we pass ``crop_extent``: the source is the FULL DISK
+    (AHI-L2-FLDK-ISatSS, ~88 tiles), and a state domain like Darwin or Tasmania
+    reads a small corner of it. ``_isatss_select_tiles`` keeps only the tiles
+    overlapping the box (plus margin) and is conservative by construction — an
+    unlearned tile extent or an off-disk box keeps everything — so this can only
+    ever shrink the fetch, never the coverage.
+
+    Only fired at analysis time (FHR == 0): the imagery is *observed now*, so
+    pairing it with a forecast-hour vorticity field would be misleading. At
+    FHR > 0 we return ``(None, None)`` and the engine falls back to its
+    RH-simulated WV, keeping forecast maps self-consistent. Any fetch failure
+    (network, no s3fs, empty slot) also degrades to that fallback rather than
+    aborting the map."""
+    if FHR > 0:
+        logging.info("500wv at F%03d: using RH-simulated WV (Himawari is "
+                     "observed-only, not valid at forecast hours).", FHR)
+        return None, None
+    try:
+        import sat
+    except Exception as e:
+        logging.warning("Could not import sat.py for Himawari WV (%s); "
+                        "falling back to RH-simulated WV.", e)
+        return None, None
+    try:
+        logging.info("Fetching real Himawari-9 6.9µm WV (ISatSS M1C09) for "
+                     "the %s background overlay...", DOMAIN_NAME)
+        arr_c, extent_m, tslot = sat.load_himawari_isatss(
+            9, crop_extent=list(AUNZ_EXTENT))
+        ds, var = sat.isatss_to_dataarray(arr_c, extent_m, tslot=tslot)
+        logging.info("✅ Himawari-9 WV fetched (@ %s).",
+                     tslot.strftime('%Y-%m-%d %H%MZ'))
+        wm.fb_banner.note_source('HIMAWARI-9 WV')
+        return ds, var
+    except Exception as e:
+        logging.warning("Himawari WV fetch failed (%s); falling back to "
+                        "RH-simulated WV.", e)
+        return None, None
+
+
 def draw_shortwave_axes_sh(ax, grid_x, grid_y, u, v, hgt, level, variable,
                            # --- Westerly wave belt / jet coupling ---
                            u_min_ms=0.0, min_jet_wind=25.0, jet_search_deg=6.0,
@@ -772,10 +826,18 @@ def _apply_region_patches(domain_code):
     wm.fetch_precip_rate = lambda extent: wm._fetch_precip_rate_ncss(
         GFS_CATALOG, extent, _apply_fhr)
 
-    # No GOES-East down here: force the RH-simulated water-vapor fallback.
-    # (Real Himawari-9 covers Australia — port the CIRA SLIDER tiling from
-    # tropical_outlook_wpac.py later if you want true WV imagery.)
-    wm.fetch_goes_ch9 = lambda: (None, None)
+    # No GOES-East down here, but Himawari-9 sits at 140.7°E — right over the
+    # box. Use its real 6.9µm WV at analysis time, and degrade to the
+    # RH-simulated fallback at forecast hours / on any fetch failure.
+    # See fetch_himawari_wv.
+    wm.fetch_goes_ch9 = fetch_himawari_wv
+
+    # Disable the engine's GOES East+West composite, which run_upper_air_pipeline
+    # tries BEFORE fetch_goes_ch9 and which neither bird can fill over the
+    # Australian sector — leaving it in place would hijack the Himawari fetch
+    # above with an empty grid. (The engine's _finish_composite rejects an
+    # all-NaN grid anyway; this skips the doomed subprocess.)
+    wm.fetch_composite_wv = lambda *a, **k: None
 
     # Drop CONUS-only vector overlays; swap in AU/NZ city labels.
     wm.draw_interstates_from_shapefile = _no_op
@@ -897,10 +959,15 @@ def run_vort500():
 
 
 def run_500wv():
-    """500 hPa cyclonic vorticity over a water-vapor-style background (the
-    RH-simulated fallback; see the Himawari note in _apply_region_patches)."""
+    """500 hPa cyclonic vorticity over a water-vapor background. At analysis time
+    (FHR 0) that background is *real* Himawari-9 6.9\u00b5m WV, fetched from sat.py's
+    ISatSS loader via the patched wm.fetch_goes_ch9 (see fetch_himawari_wv). At
+    forecast hours \u2014 or if the Himawari fetch fails \u2014 generate_upper_air_map
+    degrades to its RH-simulated WV shading. The title follows suit so the source
+    is honest."""
+    wv_src = 'Simulated WV' if FHR > 0 else 'Himawari-9 WV (6.9\u00b5m)'
     _pipe(50000, 'vorticity', 'RdBu_r',
-          'GFS 500mb Analysis \u2014 {dom}: Simulated WV / Heights / Vort Max',
+          f'GFS 500mb Analysis \u2014 {{dom}}: {wv_src} / Heights / Vort Max',
           'Cyclonic Vorticity (10\u207b\u2075 s\u207b\u00b9, SH: \u2212\u03b6)',
           np.linspace(-25, 25, 51),
           wv_background=True, plot_vort_max=True,
@@ -1402,7 +1469,7 @@ def main():
         ('temp500', '500 hPa temperature'),
         ('temp700', '700 hPa temperature'),
         ('temp850', '850 hPa temperature'),
-        ('500wv', '500mb cyclonic vorticity over simulated WV'),
+        ('500wv', '500mb cyclonic vorticity over Himawari-9 WV'),
         ('thickness', 'MSLP & 1000-500 hPa thickness'),
         ('vort500', '500 hPa cyclonic relative vorticity'),
         ('rh925', '925 hPa relative humidity'),
@@ -1498,39 +1565,51 @@ def main():
         os.makedirs(stage_dir, exist_ok=True)
         wm.OUTPUT_DIR = stage_dir
 
-    for i, h in enumerate(hours):
+    def _set_hour(h):
+        """Per-frame state, installed by the renderer in whichever process
+        draws the frame (this one, or a forked worker)."""
+        global FHR, VALID_DT
         FHR = h
+        # The ICON high-res tier is an ANALYSIS blend; a forecast frame
+        # stays single-model, or a chart titled 'GFS Fxxx Forecast'
+        # would be showing someone else's forecast.
+        wm.FORECAST_HOUR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
         wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
-        if len(hours) > 1:
-            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
-                  f"Rendering F{h:03d}...", flush=True)
-            print(f"\n===== F{h:03d}"
-                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
-                  + " =====", flush=True)
-        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        try:
-            _dispatch()
-        except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}")
-            continue
-        if animate:
-            # Everything in staging is OURS -- no shared-dir diff needed.
-            # Frame it, then park the still in the real output dir (same
-            # keep-the-stills behavior as before the staging guard).
-            for fn in sorted(fn for fn in os.listdir(stage_dir)
-                             if fn.lower().endswith('.png')):
+
+    def _out_for(i):
+        # Frames render CONCURRENTLY, so each needs its own staging dir --
+        # one shared dir and the collector cannot tell whose PNG is whose.
+        return os.path.join(frames_dir, f".stage-{i:03d}") if animate \
+            else wm.OUTPUT_DIR
+
+    def _valid_label(h):
+        v = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        return f"valid {v:%a %d %b %HZ}" if v else None
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+
+    if animate:
+        # Assemble in HOUR order, never completion order. Frame it, then park
+        # the still in the real output dir (same keep-the-stills behavior as
+        # before the staging guard).
+        for i, h in enumerate(hours):
+            sdir = _out_for(i)
+            for fn in made.get(i, []):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(stage_dir, fn), dst)
-                os.replace(os.path.join(stage_dir, fn),
-                           os.path.join(real_out, fn))
+                shutil.copy2(os.path.join(sdir, fn), dst)
+                os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
-            for fn in os.listdir(stage_dir):
-                src = os.path.join(stage_dir, fn)
-                if os.path.isfile(src):
-                    os.replace(src, os.path.join(real_out, fn))
+            try:
+                for fn in os.listdir(sdir):
+                    src = os.path.join(sdir, fn)
+                    if os.path.isfile(src):
+                        os.replace(src, os.path.join(real_out, fn))
+                os.rmdir(sdir)
+            except OSError:
+                pass
 
     if animate:
         wm.OUTPUT_DIR = real_out

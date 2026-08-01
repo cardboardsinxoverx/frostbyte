@@ -172,6 +172,10 @@ def fetch_plume(lat, lon, hours="0-240/6", members=None, cycle=None,
     cycle = cycle or resolve_cycle()
     members = members or MEMBERS
     fhrs = _parse_hours(hours)
+    if len(fhrs) < 2:
+        raise ValueError(
+            f"--hours {hours!r} resolves to {fhrs or 'no'} forecast hour(s); a plume "
+            "needs at least two. Use a horizon ('120') or a range ('0-240/6').")
 
     os.makedirs(CACHE_DIR, exist_ok=True)
     ckey = f"{cycle:%Y%m%d%H}_{lat:.3f}_{lon:.3f}_{fhrs[0]}-{fhrs[-1]}_{len(members)}"
@@ -227,9 +231,17 @@ def fetch_plume(lat, lon, hours="0-240/6", members=None, cycle=None,
 
 
 def _parse_hours(spec, cap=384):
-    """'0-240/6' | '0,24,48' | '48' -> sorted fhr list. f000 kept (thermo only)."""
+    """'0-240/6' | '0,24,48' | '120' -> sorted fhr list. f000 kept (thermo only).
+
+    A lone number is a HORIZON, not a single step: '120' == '0-120/6'. A plume is
+    a time series, and one isolated forecast hour draws no line at all — every
+    panel comes back blank with a singleton x-axis that matplotlib expands into
+    a multi-year span."""
+    spec = str(spec).strip()
+    if spec.lstrip('+').isdigit():
+        spec = f"0-{int(spec)}/6"
     out = set()
-    for part in str(spec).split(','):
+    for part in spec.split(','):
         part = part.strip()
         if not part:
             continue

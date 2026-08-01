@@ -111,6 +111,25 @@ try:
 except Exception:                                        # noqa: BLE001
     fb_wxicons = None
 
+# Stoplight operational-impacts band (personnel / logistics / aviation /
+# power & infra) -- see fb_impacts.py. Guarded: no module, no band.
+try:
+    import fb_impacts
+except Exception:                                        # noqa: BLE001
+    fb_impacts = None
+# Nearest-active-TAF decode: the band's tags carry the issued TAF codes inside
+# the TAF window. Guarded twice -- module here, network at call time.
+try:
+    import fb_taf
+except Exception:                                        # noqa: BLE001
+    fb_taf = None
+# ECMWF IFS open-data point backend: fills the same hourly frame for points
+# outside NDFD coverage (overseas fields). Guarded: no module, no fallback.
+try:
+    import fb_ecmwf_point
+except Exception:                                        # noqa: BLE001
+    fb_ecmwf_point = None
+
 
 def _icon_looks_valid(arr):
     """Reject a degenerate rasterization (the 'black circle' a weak SVG renderer
@@ -285,7 +304,7 @@ def draw_title_plate(fig, x0, y0, h, main_text, accent_text=None,
 
 def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
                           plate_h=0.030, badge_size=0.042, badge_align='bottom',
-                          main_fontsize=None):
+                          main_fontsize=None, sub=None):
     """Tropical_wpac-style header band: blue-glass title plate (left) + FrostByte
     emblem badge with byline (right). `badge_align` controls the emblem's
     vertical placement relative to the title plate: 'bottom' (default, shares the
@@ -298,7 +317,9 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
         # House header: full-bleed banner across the top of the product.
         # x0/x1/plate_h/badge_* describe the legacy plate + emblem band and
         # no longer apply — the banner spans the image and sizes itself.
-        fb_banner.draw_top_banner(fig, title)
+        # `sub` (small second line) falls back to the banner's own default
+        # (legacy title tail, then the generation time) when not given.
+        fb_banner.draw_top_banner(fig, title, sub=sub)
         return
 
     badge_bottom = band_bottom
@@ -312,8 +333,9 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
     n = len(title)
     ts = main_fontsize if main_fontsize is not None else \
         (18 if n <= 60 else (16 if n <= 80 else (14 if n <= 100 else 12)))
-    draw_title_plate(fig, x0, band_bottom, plate_h, title, None,
-                     main_fontsize=ts, max_w=icon_left - x0 - 0.012)
+    draw_title_plate(fig, x0, band_bottom, plate_h, title, sub,
+                     main_fontsize=ts, accent_fontsize=8.5,
+                     max_w=icon_left - x0 - 0.012)
 # ====================================================================
 
 
@@ -372,6 +394,11 @@ def parse_iso_duration(duration_str):
     if match_hours: hours = int(match_hours.group(1))
     return max(1, (days * 24) + hours)
 
+# Gridpoint variables served as block accumulations rather than instantaneous
+# values; a multi-hour block is spread as an hourly rate.
+ACCUMULATION_VARS = {'quantitativePrecipitation', 'snowfallAmount', 'iceAccumulation'}
+
+
 def get_var_df(grid_props, var_name):
     data = grid_props.get(var_name, {}).get('values', [])
     records = []
@@ -384,9 +411,9 @@ def get_var_df(grid_props, var_name):
             hours = parse_iso_duration(dur_str)
             
             # --- FIXED ACCUMULATION LOGIC ---
-            # If the variable is an accumulation (QPF) and the block is longer than 1 hour,
-            # divide the total value by the number of hours to get an hourly rate.
-            if var_name == 'quantitativePrecipitation' and hours > 0 and not np.isnan(val):
+            # If the variable is an accumulation (QPF, snow, ice) and the block is
+            # longer than 1 hour, divide the total by the hours for an hourly rate.
+            if var_name in ACCUMULATION_VARS and hours > 0 and not np.isnan(val):
                 val = val / hours
             # --------------------------------
                 
@@ -424,6 +451,33 @@ def get_weather_df(grid_props):
     return df
 
 
+def _station_label(entry, icao):
+    """'City, State (ICAO)' from an airportsdata record, degrading through
+    airport name and bare ICAO as fields go missing."""
+    city = entry.get('city') or entry.get('name') or icao
+    # Territories (Guam, ...) carry no subdivision; the ISO country code keeps
+    # the place anchored ("Yigo, GU") instead of a bare city name.
+    subd = entry.get('subd') or entry.get('country') or ''
+    return f"{city}, {subd} ({icao})" if subd else f"{city} ({icao})"
+
+
+def _nearest_station(lat, lon, max_deg=1.0):
+    """Place label for the closest airport to a bare lat/lon, or None when
+    nothing is within `max_deg` (open water, deep wilderness)."""
+    try:
+        import math
+        airports = airportsdata.load('ICAO')
+        coslat2 = math.cos(math.radians(lat)) ** 2
+        best, best_d = None, max_deg ** 2
+        for icao, e in airports.items():
+            d = (e['lat'] - lat) ** 2 + (e['lon'] - lon) ** 2 * coslat2
+            if d < best_d:
+                best, best_d = (e, icao), d
+        return _station_label(*best) if best else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def fetch_nws_forecast(lat, lon, hours_forward):
     headers = {'User-Agent': 'FrostbyteForecastTool/1.0'}
     
@@ -432,7 +486,11 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     response = requests.get(points_url, headers=headers, timeout=10)
     
     if response.status_code == 404:
-        raise ValueError(f"NWS API returned 404. Coordinates {lat}, {lon} are likely outside the US. Did you forget a negative sign for longitude?")
+        raise ValueError(
+            f"NWS API returned 404 for {lat}, {lon}. The gridded forecast only "
+            f"covers US states and territories -- an overseas field (Japan, "
+            f"Europe, ...) has no NDFD grid. Guam and the other territories do. "
+            f"(If this was a typed lat/lon, also check the longitude sign.)")
     response.raise_for_status()
     
     points_data = response.json()
@@ -444,8 +502,12 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     grid_props = grid_response.json()['properties']
     
     variables = [
-        'temperature', 'dewpoint', 'relativeHumidity', 'windDirection', 
-        'windSpeed', 'windGust', 'probabilityOfPrecipitation', 'skyCover', 'quantitativePrecipitation'
+        'temperature', 'dewpoint', 'relativeHumidity', 'windDirection',
+        'windSpeed', 'windGust', 'probabilityOfPrecipitation', 'skyCover', 'quantitativePrecipitation',
+        # Impact-band drivers. Population varies by WFO (visibility is often
+        # empty outside events); every one degrades to "no impact" when absent.
+        'visibility', 'ceilingHeight', 'snowfallAmount', 'iceAccumulation',
+        'probabilityOfThunder'
     ]
     
     now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
@@ -466,10 +528,28 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     else:
         master_df['weather'] = None
 
+    return finalize_forecast_frame(master_df)
+
+
+def finalize_forecast_frame(master_df):
+    """Fills, sentinels, unit conversions and derived indices -- shared by the
+    NWS grid path and the ECMWF open-data fallback, so both backends hand the
+    plot and the impacts band an identical frame."""
     if 'windGust' in master_df.columns:
         master_df['windGust'] = master_df['windGust'].fillna(0)
-    if 'quantitativePrecipitation' in master_df.columns:
-        master_df['quantitativePrecipitation'] = master_df['quantitativePrecipitation'].fillna(0)
+    for zvar in ('quantitativePrecipitation', 'snowfallAmount', 'iceAccumulation',
+                 'probabilityOfThunder'):
+        if zvar in master_df.columns:
+            master_df[zvar] = master_df[zvar].fillna(0)
+
+    # Ceiling / visibility semantics: a served block whose value is None (or the
+    # negative NDFD sentinel) means "no ceiling", and many WFOs leave visibility
+    # unpopulated outside events. Both read as unrestricted, and must be pinned
+    # BEFORE the global ffill so a real ceiling from an earlier block can't
+    # bleed forward across clear hours.
+    master_df['ceilingHeight'] = master_df['ceilingHeight'].mask(
+        master_df['ceilingHeight'] <= 0).fillna(12192.0)      # 40,000 ft in m
+    master_df['visibility'] = master_df['visibility'].fillna(16093.44)  # 10 SM in m
 
     master_df.ffill(inplace=True)
     
@@ -481,7 +561,12 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     master_df['wind_gusts'] = master_df['windGust'] / 1.852
     
     master_df['precip_in'] = master_df['quantitativePrecipitation'] / 25.4
-    
+    master_df['snow_in'] = master_df['snowfallAmount'] / 25.4
+    master_df['ice_in'] = master_df['iceAccumulation'] / 25.4
+    master_df['vis_sm'] = master_df['visibility'] / 1609.344
+    master_df['ceiling_ft'] = master_df['ceilingHeight'] * 3.28084
+    master_df['thunder_prob'] = master_df['probabilityOfThunder']
+
     master_df['heat_index'] = to_heat_index(master_df['tempF'].values, master_df['dewF'].values)
     master_df['wind_chill'] = to_wind_chill(master_df['tempF'].values, master_df['wind_speed'].values)
     master_df.loc[(master_df['wind_speed'] <= 5) | (master_df['tempF'] > 50), 'wind_chill'] = np.nan
@@ -504,7 +589,8 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     
     return master_df
 
-def generate_forecast_meteogram(df, lat, lon, hours_forward):
+def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
+                                model_tag=None):
     utc_time = datetime.now(timezone.utc)
     
     max_temp = df['tempF'].max()
@@ -549,23 +635,47 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     # Point time zone drives the local-time axis and the night shading.
     tz = fbm.local_tz(lat, lon) if fbm else timezone.utc
 
+    # Nearest active TAF: codes the impacts band inside its validity and
+    # scopes the precip panel's P/6-group stamps. Guarded -- no TAF, no stamps.
+    taf = None
+    if fb_taf is not None:
+        try:
+            taf = fb_taf.fetch_nearest_taf(lat, lon)
+        except Exception as e:                           # noqa: BLE001
+            logging.info(f"No active TAF for impact codes: {e}")
+
     fig = plt.figure(figsize=(20, 20))
     fig.set_facecolor(FIG_BG_COLOR)
 
-    # Row 0 is the slim Sky & Weather ribbon, the six data panels follow, and
-    # the last row belongs to the summary block (its own row so a longer
-    # summary can't walk into the tick labels).
-    gs = fig.add_gridspec(8, 1,
-                          height_ratios=[0.40] + [1] * 6 + [0.55])
+    # Row 0 is the slim Sky & Weather ribbon, the stoplight impacts band sits
+    # directly under it (the "so what" before the data), the six data panels
+    # follow, and the last row belongs to the summary block (its own row so a
+    # longer summary can't walk into the tick labels).
+    have_impacts = fb_impacts is not None and not df.empty
+    n_rows = 9 if have_impacts else 8
+    # 1.35 summary row: the box pins to the canvas bottom and grows upward,
+    # so the row must be tall enough that a nine-line block tops out BELOW
+    # the UTC label row hanging in the gutter above -- rim visible all
+    # around, nothing overlapped.
+    ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [1.35]
+    gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
+    first_panel = 2 if have_impacts else 1
     axs = []
     for i in range(6):
-        ax = fig.add_subplot(gs[i + 1, 0])
+        ax = fig.add_subplot(gs[i + first_panel, 0])
         if i > 0: ax.sharex(axs[0])
         ax.set_facecolor(AXES_BG_COLOR)
         axs.append(ax)
     ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
     ribbon_ax.set_facecolor(AXES_BG_COLOR)
-    summary_ax = fig.add_subplot(gs[7, 0])
+    impacts_ax = None
+    if have_impacts:
+        impacts_ax = fig.add_subplot(gs[1, 0], sharex=axs[0])
+        impacts_ax.set_facecolor(AXES_BG_COLOR)
+        # The strips span exactly the forecast hours; keep the panels' normal
+        # x margins instead of letting the image snap every shared axis tight.
+        impacts_ax.use_sticky_edges = False
+    summary_ax = fig.add_subplot(gs[n_rows - 1, 0])
 
     # 0. Temperature Plots
     axs[0].plot(df['time'], df['tempF'], label='Temperature', linewidth=3, color='#FF6B6B')
@@ -577,6 +687,17 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     if fbm:
         fbm.annotate_extremes(axs[0], df['time'], df['tempF'], color='#FF6B6B',
                               fmt='{:.0f}°F', text_outline=TEXT_OUTLINE)
+        # The apparent-temperature traces get their own high/low callouts --
+        # the number a briefer actually reads off this panel in a heat or cold
+        # regime. Guarded: the series are all-NaN outside their regimes.
+        if not df['heat_index'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['heat_index'],
+                                  color='#C780FA', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
+        if not df['wind_chill'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['wind_chill'],
+                                  color='cyan', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
         # Only worth the ink when the period actually goes near freezing.
         if np.nanmin(df['tempF'].values) <= 45 and np.nanmax(df['tempF'].values) >= 20:
             fbm.freezing_line(axs[0], text_outline=TEXT_OUTLINE)
@@ -691,6 +812,42 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
                                       box_alignment=(0.5, 0.0), zorder=5))
                 last_t = row['time']
 
+        # METAR P/6-group logic on the bars, regular digits, TAF-scoped: the
+        # hourly amounts wear the intensity sign (- light / + heavy at the
+        # 0.10 / 0.30 in/hr coding breaks) and the synoptic hours carry their
+        # 6-group total. Outside the TAF validity nothing is stamped -- the
+        # panel keeps its everyday look, and the coding ends where the
+        # processable TAF ends.
+        if taf is not None:
+            tv0, tv1 = taf['valid']
+            y_top2 = axs[4].get_ylim()[1] or 1.0
+            for _, row in df.iterrows():
+                t, amt = row['time'], row['precip_in']
+                if pd.isna(amt) or amt < 0.05 or not (tv0 <= t < tv1):
+                    continue
+                sign = '+' if amt > 0.30 else ('-' if amt < 0.10 else '')
+                axs[4].text(mdates.date2num(t), 0.02 * y_top2,
+                            f"{sign}{amt:.2f}", rotation=90, ha='center',
+                            va='bottom', fontsize=7, color='white',
+                            fontweight='bold', path_effects=TEXT_OUTLINE,
+                            zorder=6, clip_on=True)
+            for t in df['time']:
+                if t.hour % 6 != 0 or not (tv0 < t <= tv1):
+                    continue
+                window = df[(df['time'] > t - timedelta(hours=6)) &
+                            (df['time'] <= t)]
+                tot = window['precip_in'].sum()
+                if tot >= 0.01:
+                    # Below the panel, under its tick labels: the top band
+                    # already carries the caption legend, the precip icons
+                    # and the accumulation line.
+                    axs[4].text(mdates.date2num(t), -0.34, f'6h {tot:.2f}"',
+                                transform=axs[4].get_xaxis_transform(),
+                                ha='center', va='top', fontsize=8,
+                                color='#9FE8FF', fontweight='bold',
+                                path_effects=TEXT_OUTLINE, zorder=6,
+                                clip_on=False)
+
     # 5. Relative Humidity
     if not df['relativeHumidity'].isnull().all():
         rh_array = df['relativeHumidity'].values
@@ -702,6 +859,35 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
         if not fbm:
             style_legend(axs[5].legend(loc='upper left', fontsize=10, frameon=True))
         axs[5].set_ylim(0, 100)
+
+    # Operational impacts band: each category scored 0..1 per hour, drawn as a
+    # green->amber->red gradient strip so the color shifts with the timing of
+    # the impact; the winning driver (HEAT, TSTM, IFR...) is stamped on runs.
+    if impacts_ax is not None:
+        try:
+            impact_rows = fb_impacts.compute_impact_rows(df, taf=taf)
+            handles, labels = fb_impacts.draw_impacts_panel(
+                impacts_ax, df['time'], impact_rows,
+                accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
+            if taf:
+                # Provenance rides the caption row: a blank swatch, just text.
+                handles.append(Patch(facecolor='none', edgecolor='none'))
+                labels.append(f"Codes: {taf['station']} TAF")
+            # The band is a short axes and the caption offset is an axes
+            # fraction, so it needs a higher anchor than the tall panels to
+            # end up with the same absolute daylight above the rim.
+            if fbm:
+                fbm.caption_legend(impacts_ax, handles, labels,
+                                   text_outline=TEXT_OUTLINE, y=1.15)
+            else:
+                style_legend(impacts_ax.legend(handles, labels, loc='lower left',
+                                               bbox_to_anchor=(0.0, 1.15),
+                                               ncol=len(handles), fontsize=9,
+                                               frameon=True))
+        except Exception as e:                           # noqa: BLE001
+            logging.warning(f"Impacts band unavailable: {e}")
+            impacts_ax.axis('off')
+            impacts_ax = None
 
     # Summary Text Box
     if not df.empty:
@@ -730,6 +916,13 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
             
         precip_text += f"\nAverage RH:  {avg_rh:.1f}%\n"
 
+        # Sun/moon rise-set and lunar illumination, lifted from astro.py's
+        # ephemeris: the night-ops line on a mission forecast.
+        if fbm:
+            astro = fbm.astro_line(lat, lon, tz=tz)
+            if astro:
+                precip_text += astro + "\n"
+
         if fbm:
             fbm.summary_panel(summary_ax, precip_text, accent=GLASS_ACCENT,
                               fill=GLASS_FILL, text_outline=TEXT_OUTLINE)
@@ -747,7 +940,12 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     # Night / civil-twilight shading goes on before the axis chrome so the
     # panel rims and grid stay on top of it.
     if fbm and not df.empty:
-        fbm.shade_night([ribbon_ax] + axs, df['time'].min(), df['time'].max(),
+        # The ribbon's background IS the sky (astro.py's twilight gradient);
+        # the flat night shading covers the data panels only.
+        fbm.twilight_ribbon(ribbon_ax, df['time'].min(), df['time'].max(),
+                            lat, lon)
+        night_axes = ([impacts_ax] if impacts_ax is not None else []) + axs
+        fbm.shade_night(night_axes, df['time'].min(), df['time'].max(),
                         lat, lon)
 
     # Final Formatting
@@ -794,6 +992,14 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     for spine in ribbon_ax.spines.values():
         spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
+    # Impacts band chrome: category names are its y ticks (set by the draw),
+    # date labels stay with the data panels, same cyan rim as the stack.
+    if impacts_ax is not None:
+        impacts_ax.set_ylabel('Impacts', color=GLASS_ACCENT, weight='bold',
+                              fontsize=10, path_effects=TEXT_OUTLINE)
+        for spine in impacts_ax.spines.values():
+            spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+
     # Roomier gutters than the old layout: they now carry both the caption
     # legends above each panel and that panel's own time labels.
     gs.update(hspace=0.62, left=0.05, right=0.95, top=0.95, bottom=0.045)
@@ -811,9 +1017,22 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     # Drawn AFTER gs.update so the emblem's right edge can be pinned to the panels'
     # true right border (read from the repositioned axes) rather than the colorbar's
     # right edge at 0.95.
+    # The place reads first; the numbers ride the small line under it. Without
+    # a resolvable place (mid-ocean lat/lon), the coordinates stay the title.
+    if place:
+        header_title = f'Forecast Meteogram for {place} - Next {hours_forward} Hours'
+        header_sub = (f'({lat}, {lon})   ·   '
+                      f'Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")}')
+    else:
+        header_title = (f'Forecast Meteogram for Lat: {lat}, Lon: {lon} - '
+                        f'Next {hours_forward} Hours')
+        header_sub = f'Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")}'
+    if model_tag:
+        # The reader must know which model is talking (NDFD is the silent
+        # default; the overseas fallback says so).
+        header_sub += f'   ·   {model_tag}'
     draw_frostbyte_header(
-        fig,
-        f'Forecast Meteogram for Lat: {lat}, Lon: {lon} - Next {hours_forward} Hours  (Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")})',
+        fig, header_title, sub=header_sub,
         x1=axs[0].get_position().x1
     )
 
@@ -822,17 +1041,19 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
     
     if draw_dynamic_background:
-        draw_dynamic_background(fig, panels=[ribbon_ax] + axs)  # graph → texture panels
+        bg_panels = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+        draw_dynamic_background(fig, panels=bg_panels)  # graph → texture panels
     # FrostByte watermark, bottom-left of the panel stack's lowest panel.
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
 
-    # pad_inches=0 crops flush to the full-figure dynamic-background axes so the
-    # anti-tamper texture reaches every edge (no un-textured pad ring). facecolor
-    # inherits the navy retone that draw_dynamic_background applies, blending any
-    # residual sliver instead of exposing a solid gray eyedropper target.
-    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(),
-                bbox_inches='tight', pad_inches=0)
+    # Save the figure at its natural extent: bbox_inches='tight' let any label
+    # that pokes past the figure edge WIDEN the canvas, leaving a dark gutter
+    # the full-bleed banner and background texture never reach (the banner was
+    # narrower than the product image). The figure already sizes itself -- the
+    # banner grows the canvas on top -- so the plain save is the flush crop.
+    # facecolor inherits the navy retone that draw_dynamic_background applies.
+    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor())
     logging.info(f"✅ Generated {out_path}")
     plt.close(fig)
 
@@ -853,18 +1074,20 @@ def main():
         except ValueError:
             logging.error("Invalid location format. Please use 'lat/lon' format (e.g., 34.1652/-84.7954).")
             return
-            
+        place = _nearest_station(lat, lon)
+
     # 2. If it's not a Lat/Lon, assume it's an ICAO code
     else:
         icao = loc_input.upper()
-        if len(icao) == 3: 
+        if len(icao) == 3:
             icao = 'K' + icao  # Assume US if only 3 letters are provided (e.g., "ATL" -> "KATL")
-            
+
         try:
             airports = airportsdata.load('ICAO')
             if icao in airports:
                 lat = round(airports[icao]['lat'], 4)
                 lon = round(airports[icao]['lon'], 4)
+                place = _station_label(airports[icao], icao)
                 logging.info(f"Translated {icao} to Lat: {lat}, Lon: {lon}")
             else:
                 logging.error(f"Could not find ICAO code: {icao}")
@@ -874,8 +1097,21 @@ def main():
             return
 
     try:
-        df = fetch_nws_forecast(lat, lon, args.hoursforward)
-        generate_forecast_meteogram(df, lat, lon, args.hoursforward)
+        model_tag = None
+        try:
+            df = fetch_nws_forecast(lat, lon, args.hoursforward)
+        except ValueError as e:
+            # Outside NDFD coverage -> the ECMWF IFS open-data fallback fills
+            # the same frame. Any other failure keeps its original message.
+            if 'NWS API returned 404' not in str(e) or fb_ecmwf_point is None:
+                raise
+            logging.info("Outside NDFD coverage; falling back to ECMWF IFS open data...")
+            raw, run = fb_ecmwf_point.fetch_ecmwf_point_frame(lat, lon,
+                                                              args.hoursforward)
+            df = finalize_forecast_frame(raw)
+            model_tag = f'ECMWF IFS {run:%d/%HZ} run'
+        generate_forecast_meteogram(df, lat, lon, args.hoursforward, place=place,
+                                    model_tag=model_tag)
     except Exception as e:
         logging.error(f"Error generating forecast meteogram: {e}", exc_info=True)
 

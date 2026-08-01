@@ -24,9 +24,21 @@ HOW IT WORKS
                   ./.venv-1/bin/python3 fbyt_verify.py report AL022026 \
                         --techs FBYT,FBXC,XB26,OFCL,CLP5,SHF5
 
-              FBXC vs banked FBYT sanity-checks the harness (same code, same cycles;
-              differences = init-fix/HAFS-RH parity, expected small). Variant vs FBXC
-              is the clean apples-to-apples physics comparison.
+              Variant vs FBXC is the clean apples-to-apples physics comparison.
+
+    FBXC vs banked FBYT IS NOT A HARNESS CHECK -- corrected 2026-07-31. The banked rows
+    were produced by whatever fbyt.py was installed on the day the forecast ran, so for
+    any storm predating a physics change the two differ by the CHANGE, not by harness
+    error. AL02 made this concrete: its control read +10.0 kt bias at f048 against a
+    banked -10.2, a 20-kt sign flip that looked like a broken harness. It was not. AL02
+    ran 2026-07-18..07-24, entirely before the 07-22 shear-cliff fix, the 07-24 weak-class
+    steering/beta round, the 07-26 class-conditional annulus and the 07-27 vortex guard.
+    Replaying it under XPRE (the pre-07-22 model) reproduces the live record closely --
+    bias -13.5 vs -10.2 at f048, track 146.0 vs 147.3 nm -- while today's physics does not.
+    So FBXC was correct all along and the banked rows are simply a different model.
+    PHYSICS_EPOCH below makes cmd_run say so out loud instead of leaving it to be
+    rediscovered. Compare variants to FBXC; compare FBXC to banked FBYT only for storms
+    that ran entirely after the last physics change.
 
     Init fixes come from the banked FBYT tau-0 rows (fbyt.dat + the render-time
     fb_adeck_archive snapshots), NOT from today's revised b-deck -- so replays start
@@ -43,13 +55,21 @@ import sys
 import glob
 import time
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import numpy as np
 
 import fbyt
 from fbyt import Environment, run_model, to_atcf, STEER_LEVELS, mpi_coeffs_for_basin
 import fbyt_verify as fv
+
+
+# Date of the newest change to fbyt.py's forecast physics, UTC. Banked FBYT rows from
+# inits BEFORE this were produced by a different model, so FBXC cannot reproduce them and
+# a disagreement is expected, not a bug. Bump this whenever run_model or any constant it
+# reads changes behavior (a no-op refactor does not count). Kept as a literal rather than
+# read from git so it still holds in an installed tree with no repo.
+PHYSICS_EPOCH = '2026072700'      # 686323a, vortex-separation guard
 
 
 # ============================== experiment grid =================================
@@ -62,6 +82,20 @@ VARIANTS = {
     'XOLD': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
              'ANNULUS_NM_BY_CLASS': None,   # pre-2026-07-26 fixed annulus
              'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
+             'STEER_WEIGHTS': {
+                 'weak': (0.36, 0.30, 0.24, 0.10, 0.00, 0.00),
+                 'mid':  (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),
+                 'deep': (0.20, 0.21, 0.24, 0.15, 0.10, 0.10)}},
+    # XPRE: the model as it stood BEFORE 2026-07-22, i.e. what the AL02/AL91 live runs
+    # actually executed. XOLD only backs out the 07-24 round; XPRE additionally restores the
+    # pre-07-22 shear cliff (knee 4 / scale 20 / floor 0.12 with the old 1.7-0.007V weak
+    # multiplier) and pins the 07-27 vortex guard off. Used to test whether the AL02 control
+    # gap is a PHYSICS-VINTAGE artifact rather than an environment one.
+    'XPRE': {'BETA_MIN_FRAC': 1.0, 'RI_CAP_MAX_KT_D': None,
+             'ANNULUS_NM_BY_CLASS': None, 'VORTEX_GUARD': False,
+             'RI_CAP_BASE_KT_D': 12.0, 'RI_CAP_SLOPE_PER_KT': 0.75,
+             'SHEAR_KNEE_KT': 4.0, 'SHEAR_SCALE_KT': 20.0, 'SHEAR_FACTOR_FLOOR': 0.12,
+             'SHEAR_WEAK_MULT_A': 1.7, 'SHEAR_WEAK_MULT_B': 0.007,
              'STEER_WEIGHTS': {
                  'weak': (0.36, 0.30, 0.24, 0.10, 0.00, 0.00),
                  'mid':  (0.26, 0.25, 0.24, 0.14, 0.06, 0.05),
@@ -204,13 +238,138 @@ VARIANTS = {
     # (live). ZGOF pins it OFF so the pair isolates the guard's cost on the storms the
     # tight ring was adopted for -- if the WP11/EP06 gains survive, the guard is free.
     'ZGOF': {'VORTEX_GUARD': False},
+
+    # --- round 7: regime-dependent steering depth ----------------------------------
+    # Every round so far tuned a GLOBAL constant and every one was rejected for the same
+    # reason: the cross-track bias sign flips per storm, so no constant can fix it. The
+    # 9-storm verification bank (2026-07-31) sharpens that -- the error is nearly PURE
+    # systematic bias (EP06 f120: -218 nm along / +332 cross out of 415 total), i.e. a
+    # steering depth that is wrong for the REGIME, not a random walk.
+    # The predictor is the upper column's share of the annulus flow,
+    #     r = |V(250,200)| / (|V(850,700)| + |V(250,200)|),
+    # measured over the cached environments as: EP06 0.40, WP11 0.50, AL02 0.84 (pooled
+    # p10-p90 0.29-0.88). That ORDERS the storms by their bias sign -- the two right-biased
+    # storms sit low, the left-biased one sits high -- which is exactly the per-storm
+    # discriminator every previous round lacked. REF = 0.50 sits on the pooled median.
+    # Sign convention: GAIN > 0 = deeper when the upper flow dominates.
+    'ZRA': {'STEER_REGIME': True, 'STEER_REGIME_GAIN':  0.8},   # deeper when upper flow leads
+    'ZRB': {'STEER_REGIME': True, 'STEER_REGIME_GAIN':  1.5},   # ...twice as hard
+    'ZRC': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -0.8},   # shallower when upper flow leads
+    'ZRD': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -1.5},   # ...twice as hard
+    'ZRE': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -0.4},   # gentle, for curvature near 0
+    'ZRG': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -2.5},   # past ZRD: does the trend hold?
+    'ZRH': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -1.5,    # ZRD with a wider clamp
+            'STEER_REGIME_MAX': 0.75},
+    # Asymmetric: shallowing half only. Storms with r < ref (EP06) fall back to the class
+    # default exactly, so ZRI should reproduce FBXC there and keep ZRD's gains elsewhere.
+    'ZRI': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -1.5,
+            'STEER_REGIME_SHALLOW_ONLY': True},
+    'ZRJ': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -2.5,
+            'STEER_REGIME_SHALLOW_ONLY': True},
+    'ZRK': {'STEER_REGIME': True, 'STEER_REGIME_GAIN': -2.5,    # ...and let it reach deeper
+            'STEER_REGIME_MAX': 0.75, 'STEER_REGIME_SHALLOW_ONLY': True},
+
+    # --- round 8: the intensity weak bias -------------------------------------------
+    # The bank says intensity, not track, is where FBYT has no skill (14.4 kt vs SHF5's
+    # 13.8 over 323 forecasts). Decomposing the target budget v_tgt = MPI(sst-cool) *
+    # min(rhf,1) * shrF against best track (scratch intdiag) localizes it precisely:
+    #
+    #   storm  tau48   obs   v_tgt   MPI    rhf    shrF    shear   verdict
+    #   EP06     51.2  68.9   36.9   66.0  1.029  0.498   27.0 kt  ceiling 32 kt BELOW obs
+    #   WP11     39.0  76.0   61.6  120.7  1.040  0.511   21.7 kt  ceiling collapses mid-run
+    #   EP07     89.3 102.0   84.2   93.1  1.040  0.877   13.4 kt  ok early, MPI-limited late
+    #   AL02     50.8  40.7   77.5  144.1  1.028  0.530   20.9 kt  ceiling 37 kt ABOVE obs
+    #
+    # Two facts fall out. (1) The approach rate is NOT the problem -- V tracks v_tgt fine;
+    # the CEILING is wrong, so kappa/spinup/RI-cap tuning cannot fix this. (2) rhf is pinned
+    # at 1.02-1.04 (clipped) and cool is 0.03-0.28 kt on every storm -- both are effectively
+    # dead terms. shrF is the whole dynamic range, swinging 0.20-0.93, and it collapses
+    # exactly where the weak bias appears (EP06/WP11 at 21-27 kt shear, where real storms
+    # held hurricane intensity).
+    # CAUTION, and the reason this is a sweep and not a patch: AL02 over-intensifies with
+    # MPI 144 vs obs 41, and shrF=0.53 is the ONLY thing holding it down. The brake is doing
+    # double duty as an organization limiter, so loosening it globally should blow AL02 up.
+    # XS4/XS5 target the mature-core relief specifically (SHEAR_MULT_MIN) to separate the two
+    # jobs; if only the global looseners win, this is another bias-cancelling dead end.
+    'XS1': {'SHEAR_SCALE_KT': 34.0},                       # gentler mid-range brake
+    'XS2': {'SHEAR_EXP': 1.2},                             # less concave at high shear
+    'XS3': {'SHEAR_FACTOR_FLOOR': 0.35},                   # don't floor the ceiling so hard
+    'XS4': {'SHEAR_MULT_MIN': 0.65},                       # mature cores shrug off more shear
+    'XS5': {'SHEAR_MULT_MIN': 0.65, 'SHEAR_WEAK_MULT_B': 0.009},   # ...reached sooner with V
+    'XS6': {'SHEAR_SCALE_KT': 34.0, 'SHEAR_MULT_MIN': 0.65},
+    'XS7': {'SHEAR_SCALE_KT': 34.0, 'SHEAR_EXP': 1.2, 'SHEAR_FACTOR_FLOOR': 0.35},
+    # XS5 confirmed the mechanism (EP06 -35% at f048) and its cost (AL02 +65%): it relaxed
+    # the brake at V=40 too (mult 1.15 -> 0.99), and the brake is the only organization
+    # limiter AL02 has. XS8 pivots the multiplier about V=40 instead of lowering it --
+    # A - B*V solved so V=40 keeps today's 1.15 exactly, while the slope triples so relief
+    # arrives between 50 and 70 kt where EP06/WP11 actually live. Weak systems get slightly
+    # MORE braking (V=25: 1.33 vs 1.23), which is the direction AL02 wants.
+    'XS8': {'SHEAR_WEAK_MULT_A': 1.63, 'SHEAR_WEAK_MULT_B': 0.012, 'SHEAR_MULT_MIN': 0.65},
+    'XS9': {'SHEAR_WEAK_MULT_A': 1.63, 'SHEAR_WEAK_MULT_B': 0.012, 'SHEAR_MULT_MIN': 0.65,
+            'SHEAR_FACTOR_FLOOR': 0.35},                   # ...stacked with the XS3 floor
+    # ZRF isolates the confound: ZRD's win on AL02 is mostly "storms that reached the mid
+    # class get steered on the weak profile" (AL02 r=0.84 -> shift clamps to -0.5, and
+    # d_base 0.5 - 0.5 = 0.0 == the weak row exactly). If a flat mid->weak demotion scores
+    # the same, the regime predictor is doing no work and this is round 4 all over again.
+    'ZRF': {'STEER_WEIGHTS': {
+        'weak': (0.30, 0.27, 0.25, 0.13, 0.05, 0.00),
+        'mid':  (0.30, 0.27, 0.25, 0.13, 0.05, 0.00),           # mid := weak, flat
+        'deep': (0.20, 0.21, 0.24, 0.15, 0.10, 0.10)}},
 }
 
 
 # ============================== init harvesting =================================
+def _live_env_cycles(sid):
+    """{init dtg: (env cycle dtg, provenance)} -- which GFS cycle the LIVE run integrated.
+
+    THIS IS THE CONTROL'S WHOLE POINT and it was missing until 2026-07-31. Environment.
+    from_gfs(cycle=None) picks floor6(wall_clock - 4h), so the env cycle depends on WHEN
+    the run fired, not on the init:
+
+      cron  -- collect_fbyt_verify.sh fires at HH:01 past 01/07/13/19 local, i.e. 05:00/
+               11:01/17:01/23:01Z. now-4h always floors to the init's OWN cycle, so cron
+               rows are deterministically lag 0 and the naive replay reproduces them.
+      render -- fb_adeck_archive snapshots are written whenever the USER ran the app, at
+               arbitrary times, so ~half carry a +6 h lag (init 6 h ahead of the env).
+               run_model's default env_lag_h=0 means those runs applied a 6-h-stale
+               atmosphere as if it were valid at init -- and the replay, pinning the exact
+               init cycle, silently gave them a fresher one.
+
+    Measured 2026-07-31: AL02 has 7 of 22 inits lagged and its ENTIRE f048+ sample is
+    render rows, which is why it was the only storm whose control disagreed with live
+    (+20.2 kt at f048). EP06/EP07/WP11 are 100% cron -> 0 lagged -> already faithful.
+    Derived from snapshot mtime rather than stored because the snapshots predate any
+    provenance field; cron rows win ties since they are deterministic."""
+    sid = sid.upper()
+    out = {}
+    fpath = os.path.join(fv.VERIFY_DIR, 'fbyt', sid, 'fbyt.dat')
+    if os.path.exists(fpath):
+        with open(fpath, 'r', errors='ignore') as fh:
+            for _tech, init in fv.parse_forecasts(fh.read(), techs={'FBYT'}):
+                out[f"{init:%Y%m%d%H}"] = (f"{init:%Y%m%d%H}", 'cron')
+    for p in fv._archive_snapshot_files(sid):
+        try:
+            mt = datetime.fromtimestamp(os.path.getmtime(p), tz=timezone.utc)
+            with open(p, 'r', errors='ignore') as fh:
+                fc = fv.parse_forecasts(fh.read(), techs={'FBYT'})
+        except OSError:
+            continue
+        cyc = (mt - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
+        cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
+        for _tech, init in fc:
+            k = f"{init:%Y%m%d%H}"
+            if k not in out:
+                out[k] = (f"{cyc:%Y%m%d%H}", 'render')
+    return out
+
+
 def harvest_inits(sid):
     """{dtg: init-dict} from the banked FBYT tau-0 rows -- the live runs' own initial
-    conditions (b-deck fix as captured then, NOT today's revised best track)."""
+    conditions (b-deck fix as captured then, NOT today's revised best track).
+
+    Each init also carries 'env_dtg' (the GFS cycle the live run actually integrated, see
+    _live_env_cycles) and 'env_src'. cmd_run loads THAT cycle so the control reproduces
+    live rather than quietly upgrading lagged runs to a fresher atmosphere."""
     sid = sid.upper()
     fc = {}
     fpath = os.path.join(fv.VERIFY_DIR, 'fbyt', sid, 'fbyt.dat')
@@ -226,14 +385,17 @@ def harvest_inits(sid):
             continue
     for txt in texts:
         fv._merge_forecasts(fc, fv.parse_forecasts(txt, techs={'FBYT'}))
+    envmap = _live_env_cycles(sid)
     inits = {}
     for (_tech, init), taus in fc.items():
         if 0 not in taus:
             continue
         la, lo, vv = taus[0]
         dtg = f"{init:%Y%m%d%H}"
+        env_dtg, src = envmap.get(dtg, (dtg, 'assumed'))
         inits[dtg] = {'dtg': dtg, 'lat': float(la), 'lon': float(lo),
-                      'vmax': float(vv) if np.isfinite(vv) and vv > 0 else 25.0}
+                      'vmax': float(vv) if np.isfinite(vv) and vv > 0 else 25.0,
+                      'env_dtg': env_dtg, 'env_src': src}
     return dict(sorted(inits.items()))
 
 
@@ -291,8 +453,17 @@ def cmd_fetch(args):
         return 1
     # Reproducible pure-GFS environments: no HAFS moisture sharpening in replay.
     Environment.USE_HAFS_MOISTURE = False
-    n_ok = n_skip = n_fail = 0
+    # Fetch the cycles the LIVE runs used, not the init cycles -- for lagged render-time
+    # rows those differ, and the init cycle is the one thing the control must NOT use.
+    want = {}
     for dtg, init in inits.items():
+        want.setdefault(init.get('env_dtg', dtg), init)
+    n_lag = sum(1 for d, i in inits.items() if i.get('env_dtg', d) != d)
+    if n_lag:
+        print(f"[replay] {sid}: {n_lag}/{len(inits)} init(s) ran on a LAGGED environment; "
+              f"fetching {len(want)} distinct cycle(s).")
+    n_ok = n_skip = n_fail = 0
+    for dtg, init in sorted(want.items()):
         path = _env_path(sid, dtg, args.cache_dir)
         if os.path.exists(path):
             n_skip += 1
@@ -325,13 +496,34 @@ def cmd_run(args):
         return 2
     inits = harvest_inits(sid)
     mpi = mpi_coeffs_for_basin(sid)
-    lines, n_env = [], 0
+    stale = [d for d in inits if d < PHYSICS_EPOCH]
+    if stale:
+        print(f"[replay] NOTE: {len(stale)}/{len(inits)} init(s) predate PHYSICS_EPOCH "
+              f"{PHYSICS_EPOCH} ({stale[0]}..{stale[-1]}). Their banked FBYT rows came from "
+              f"an older model, so FBXC will NOT match them and the gap is not harness "
+              f"error. Score variants against FBXC, not against FBYT.")
+
+    lines, n_env, n_lag = [], 0, 0
     t0 = time.monotonic()
     for dtg, init in inits.items():
-        path = _env_path(sid, dtg, args.cache_dir)
+        # Reproduce the environment the live run integrated. Pinning the init cycle
+        # (--pin-init-cycle) is the pre-2026-07-31 behavior and silently hands lagged
+        # render-time rows a fresher atmosphere than they actually had -- which is what
+        # broke AL02's control by +20.2 kt at f048.
+        env_dtg = dtg if args.pin_init_cycle else init.get('env_dtg', dtg)
+        path = _env_path(sid, env_dtg, args.cache_dir)
+        if not os.path.exists(path) and env_dtg != dtg:
+            alt = _env_path(sid, dtg, args.cache_dir)
+            if os.path.exists(alt):
+                print(f"[replay] {dtg}: live env {env_dtg} not cached "
+                      f"(aged off NOMADS?) -- falling back to the init cycle; "
+                      f"this cycle is NOT a faithful control.")
+                path, env_dtg = alt, dtg
         if not os.path.exists(path):
             print(f"[replay] {dtg}: no cached env (run `fetch` first); skipping cycle.")
             continue
+        if env_dtg != dtg:
+            n_lag += 1
         env = load_env(path)
         n_env += 1
         for tech in names:
@@ -352,7 +544,7 @@ def cmd_run(args):
     out = os.path.join(fv.VERIFY_DIR, 'fbyt', sid, 'replay.dat')
     fv._atomic_write(out, "\n".join(lines))
     print(f"[replay] wrote {sum(len(l.splitlines()) for l in lines)} ATCF rows "
-          f"({n_env} cycles x {len(names)} variants) -> {out} "
+          f"({n_env} cycles x {len(names)} variants, {n_lag} on a lagged live env) -> {out} "
           f"[{time.monotonic() - t0:.0f}s]")
     print(f"[replay] score with:  ./.venv-1/bin/python3 fbyt_verify.py report {sid} "
           f"--techs FBYT,{','.join(names)},OFCL,CLP5,SHF5")
@@ -423,6 +615,11 @@ def main():
                            help="seconds between cycle fetches (NOMADS-polite)")
         if name in ('run', 'score'):
             p.add_argument('--variants', help=f"comma list (default all: {','.join(VARIANTS)})")
+        if name == 'run':
+            p.add_argument('--pin-init-cycle', action='store_true',
+                           help="pre-2026-07-31 behavior: integrate the env cycle matching "
+                                "the init instead of the one the live run actually used. "
+                                "Only for reproducing old results -- it is not a control.")
         p.set_defaults(func=fn)
     args = ap.parse_args()
     if not getattr(args, 'func', None):

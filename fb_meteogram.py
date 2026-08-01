@@ -82,13 +82,19 @@ def _as_utc(t):
 # ====================================================================
 def caption_legend(ax, handles=None, labels=None, *, ncol=None, fontsize=9,
                    accent=GLASS_ACCENT, fill=GLASS_FILL, text_outline=None,
-                   y=1.02, loc='lower left', x=0.0):
+                   y=1.09, loc='lower left', x=0.0):
     """A single-row frosted legend parked in the gutter above `ax`.
 
     The panels are stacked tight and every series in this family starts at the
     left edge, so an in-axes legend -- at any corner -- lands on data. Anchoring
     the box just outside the top of the axes puts it in space that was empty
     anyway and costs no plot width.
+
+    `y` must out-run the frame chrome: the frosted box's round-pad and border
+    extend ~7 px below the anchored layout box, so an anchor a mere 2% above a
+    meteogram-height panel lands the frame ON the panel rim. 1.09 leaves clear
+    daylight at this family's panel heights; shorter axes need more (the
+    offset is an axes fraction, the chrome is fixed points).
 
     Panels with one series should skip this entirely: the y label already names
     the trace, and a one-entry legend is pure furniture.
@@ -568,6 +574,105 @@ def annotate_extremes(ax, times, values, *, color='#FF6B6B', fmt='{:.0f}°',
         pass
 
 
+def twilight_ribbon(ax, t0, t1, lat, lon, *, alpha=0.9, zorder=0.05):
+    """Paint the Sky & Weather ribbon's background as the sky itself: a
+    horizontal gradient keyed to solar altitude, astro.py's twilight logic
+    (altitude-anchored stops, linearly interpolated) with a palette strong
+    enough to read as a strip -- steel-blue day, amber horizon light, the
+    violet blue hour, deep night. The caller should leave the ribbon out of
+    shade_night: this replaces it there. Returns the column count (0 = drew
+    nothing; missing fb_wxicons or matplotlib trouble never raises)."""
+    try:
+        if fb_wxicons is None:
+            return 0
+        import matplotlib.colors as mcolors
+        import matplotlib.dates as mdates
+        stops = [(10.0, '#33506E'),   # day: muted steel-blue sky
+                 (0.0,  '#7A5240'),   # sun on the horizon: warm amber
+                 (-6.0, '#3A3355'),   # civil -> nautical: the blue hour
+                 (-12.0, '#141A33'),  # astronomical: deep indigo
+                 (-18.0, '#0A0E1E')]  # night
+        alts = [s[0] for s in stops]
+        rgbs = np.array([mcolors.to_rgb(s[1]) for s in stops])
+
+        def sky_rgb(alt):
+            if alt >= alts[0]:
+                return rgbs[0]
+            if alt <= alts[-1]:
+                return rgbs[-1]
+            for (a0, c0), (a1, c1) in zip(zip(alts, rgbs), zip(alts[1:], rgbs[1:])):
+                if a1 <= alt <= a0:
+                    t = (alt - a0) / (a1 - a0)
+                    return c0 + t * (c1 - c0)
+            return rgbs[-1]
+
+        t0 = _as_utc(t0)
+        t1 = _as_utc(t1)
+        span_min = max(10.0, (t1 - t0).total_seconds() / 60.0)
+        n = int(span_min // 10) + 1
+        cols = np.empty((1, n, 3))
+        for i in range(n):
+            when = t0 + timedelta(minutes=10 * i)
+            cols[0, i] = sky_rgb(fb_wxicons.solar_elevation(lat, lon, when))
+        ax.imshow(cols, aspect='auto', interpolation='bilinear', alpha=alpha,
+                  extent=[mdates.date2num(t0), mdates.date2num(t1), 0.0, 1.0],
+                  transform=ax.get_xaxis_transform(), zorder=zorder)
+        return n
+    except Exception:                                    # noqa: BLE001
+        return 0
+
+
+def astro_line(lat, lon, tz=None, when=None):
+    """One summary line of sun/moon data for the point: next rise/set in
+    local time, lunar phase and illumination -- the night-ops numbers on any
+    military mission brief (NVG windows key off lunar illum). Same ephem
+    approach and phase naming as astro.py's full product. Guarded: no ephem,
+    no line -- never costs a meteogram. Returns the string or None."""
+    try:
+        import ephem
+        from datetime import timezone as _tz
+        when = when or datetime.now(_tz.utc)
+        obs = ephem.Observer()
+        obs.lat, obs.lon = str(lat), str(lon)
+        obs.date = when
+        sun, moon = ephem.Sun(), ephem.Moon()
+
+        def _next(fn, body):
+            try:
+                return fn(body)
+            except Exception:                            # noqa: BLE001
+                return None                  # circumpolar: never rises / sets
+
+        def _fmt(t):
+            if t is None:
+                return '--:--'
+            dt = t.datetime().replace(tzinfo=_tz.utc)
+            return (dt.astimezone(tz).strftime('%H:%M') if tz
+                    else dt.strftime('%H:%MZ'))
+
+        sr, ss = _next(obs.next_rising, sun), _next(obs.next_setting, sun)
+        mr, ms = _next(obs.next_rising, moon), _next(obs.next_setting, moon)
+        moon.compute(when)
+        illum = float(moon.phase)
+        later = ephem.Moon()
+        later.compute(ephem.Date(obs.date + 0.25))       # six hours on
+        waning = float(later.phase) < illum
+        if illum < 2:
+            name = 'New Moon'
+        elif illum > 98:
+            name = 'Full Moon'
+        elif 45 <= illum <= 55:
+            name = 'Last Quarter' if waning else 'First Quarter'
+        else:
+            side = 'Waning' if waning else 'Waxing'
+            name = f'{side} Gibbous' if illum > 55 else f'{side} Crescent'
+        return (f"Sun: rise {_fmt(sr)} / set {_fmt(ss)}  |  "
+                f"Moon: rise {_fmt(mr)} / set {_fmt(ms)}  |  "
+                f"{name} {illum:.0f}% illum")
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
                   text_outline=None, fontsize=11):
     """Render the run summary into its own gridspec row.
@@ -582,10 +687,15 @@ def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
         ax.set_yticks([])
         for spine in ax.spines.values():
             spine.set_visible(False)
-        ax.text(0.5, 0.66, text, transform=ax.transAxes, fontsize=fontsize,
-                ha='center', va='top', color='white', weight='bold',
-                bbox=dict(boxstyle='round,pad=0.6', facecolor=fill, alpha=0.88,
-                          edgecolor=accent, linewidth=2.0),
-                path_effects=text_outline, zorder=5)
+        # Anchored to the FIGURE bottom, not the axes: the block is taller
+        # than its row whenever it grows a line (heat index, astro data), and
+        # the natural-extent save clips at the canvas edge -- so the bottom
+        # rim pins just above that edge and the box grows upward only as far
+        # as it needs, using the row and its gutter as headroom.
+        ax.figure.text(0.5, 0.012, text, fontsize=fontsize,
+                       ha='center', va='bottom', color='white', weight='bold',
+                       bbox=dict(boxstyle='round,pad=0.6', facecolor=fill,
+                                 alpha=0.88, edgecolor=accent, linewidth=2.0),
+                       path_effects=text_outline, zorder=5)
     except Exception:                                    # noqa: BLE001
         pass

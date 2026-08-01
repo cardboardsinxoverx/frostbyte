@@ -167,7 +167,7 @@ def explain_map(png_path, meta=None, model_id=None, max_px=None):
     prompt = ("Explain this FrostByte weather product.\n\n"
               "What the app knows about it (use to identify the chart; the image "
               "is still your only source for what is ON it):\n"
-              + json.dumps(ctx, indent=1, default=str))
+              + json.dumps(ctx, indent=1, default=str, ensure_ascii=False))
 
     res = fb_llm.complete(
         system=_EXPLAIN_SYS, user=prompt, schema=_EXPLAIN_SCHEMA,
@@ -373,10 +373,17 @@ def revise(base_system, base_schema, payload, current, note, model_id=None,
     """
     if not fb_llm.available("text") or not (note or "").strip():
         return None
+    # ensure_ascii=False, and it matters most HERE. json.dumps escapes every
+    # non-ASCII character by default, so the draft below — the model's own
+    # prose, full of em-dashes — reached it as six-character backslash-u
+    # escapes, which it then copied through into the revision verbatim and
+    # shipped to the card. The tell was one card whose freshly written
+    # sentences had real em-dashes while its rewritten ones showed the escape.
     body = (f"THE {data_label.upper()} (unchanged — judge the request against "
-            f"this):\n\n{json.dumps(payload, indent=1, default=str)}\n\n"
+            f"this):\n\n"
+            f"{json.dumps(payload, indent=1, default=str, ensure_ascii=False)}\n\n"
             f"YOUR CURRENT DRAFT:\n\n"
-            f"{json.dumps({k: v for k, v in current.items() if k not in ('engine', 'verdict', 'response')}, indent=1, default=str)}\n\n"
+            f"{json.dumps({k: v for k, v in current.items() if k not in ('engine', 'verdict', 'response')}, indent=1, default=str, ensure_ascii=False)}\n\n"
             f"REQUESTED CHANGE:\n\n{str(note).strip()}")
     res = fb_llm.complete(
         system=base_system + REVIEW_PROTOCOL, user=body,

@@ -4,13 +4,18 @@ One poster per NWS CLI (CLImate report) site: high/low temperature gauges set
 against the site's own period-of-record climatology (avg, +/-sigma bands,
 median, 10th-90th percentiles, records) plus percent-of-normal precipitation
 bars for the day / month / year — the same read as IEM autoplot #218, restyled
-for the FrostByte suite and selectable BY STATE instead of by WFO.
+for the FrostByte suite and selectable BY STATE instead of by WFO. Under the
+precip bars, min/max/mean strips for relative humidity and dew point.
 
 Data:
   * Observations / normals / records — the NWS CLI text product, parsed by the
     IEM (mesonet.agron.iastate.edu/geojson/cli.py) — keyless.
   * Sigma bands / median / percentiles — ACIS (data.rcc-acis.org) period-of-
     record daily highs/lows for the site, cached ~3 weeks per station.
+  * Relative humidity — the CLI text's own RELATIVE HUMIDITY block when the
+    office reports one (most do), else derived from the hourly obs.
+  * Dew point — IEM's ASOS archive, hourly obs over the site's local calendar
+    day (the CLI carries no dew point of its own).
 
 CLI:
   python climate_report.py --state GA                 # every CLI site in GA
@@ -27,14 +32,17 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
-from matplotlib.patches import Wedge, Arc, FancyBboxPatch
+from matplotlib.patches import Wedge, Arc, FancyBboxPatch, Rectangle
 import matplotlib.colors as mcolors
 import numpy as np
 import requests
 import argparse
+import csv
+import io
 import json
 import math
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, date as _date
@@ -77,6 +85,8 @@ except Exception:
     fb_banner = None
 
 IEM_CLI_URL = "https://mesonet.agron.iastate.edu/geojson/cli.py"
+IEM_TEXT_URL = "https://mesonet.agron.iastate.edu/api/1/nwstext/"
+IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 ACIS_URL = "https://data.rcc-acis.org/StnData"
 UA = {"User-Agent": "FrostByte METOC (climate_report.py)"}
 
@@ -85,6 +95,19 @@ ACCENT_CYAN = '#00BFFF'
 TXT_DIM = '#9AA0A6'
 # Gauge band colors, cold -> hot (mirrors the classic climate-gauge read).
 BAND_COLS = ['#20303f', '#1565C0', '#9CCC65', '#EF8C00', '#C62828']
+
+# The humidity strips reuse that same ramp, read as moisture instead of heat.
+# Dew point runs dry -> oppressive, so the ramp keeps its direction and the
+# green middle lands exactly on the comfortable range (upper bound, color,
+# label).
+DWP_BANDS = [(40, BAND_COLS[0], 'ARID'), (55, BAND_COLS[1], 'DRY'),
+             (65, BAND_COLS[2], 'COMF'), (72, BAND_COLS[3], 'HUMID'),
+             (200, BAND_COLS[4], 'OPPRESS')]
+# Relative humidity runs the other way: it is the DRY end that burns (red-flag
+# territory below ~15%) and the wet end that fogs in.
+RH_BANDS = [(15, BAND_COLS[4], 'CRIT'), (30, BAND_COLS[3], 'DRY'),
+            (60, BAND_COLS[2], 'MOD'), (85, BAND_COLS[1], 'MOIST'),
+            (101, BAND_COLS[0], 'SAT')]
 
 ICON_DIR = os.path.join(fb_paths.ICONS_DIR, "new icons")
 LOGO_PATH = os.path.join(ICON_DIR, "frostbyte_metoc_icon.png")
@@ -352,6 +375,199 @@ def day_climatology(acis, month, dom):
 
 
 # ---------------------------------------------------------------------------
+# Humidity / dew point
+#
+# The CLI carries a RELATIVE HUMIDITY block (highest/lowest/average, usually
+# with times) that the IEM's GeoJSON parse throws away, and no dew point at
+# all. So: scrape the RH straight out of the product text, and build the dew
+# point from the site's own hourly obs for the same local day.
+# ---------------------------------------------------------------------------
+_LAST_IEM = [0.0]
+_IEM_GAP = 1.1          # seconds between hits on an IEM archive service
+
+
+def _iem_get(url, params=None, timeout=60, tries=3):
+    """GET an IEM archive endpoint, paced and 429-aware.
+
+    A whole-state run fires one of these per site, and the archive services
+    answer a shoulder-to-shoulder burst with 429s — so space the calls out and
+    back off when one lands anyway.
+    """
+    resp = None
+    for attempt in range(tries):
+        gap = _IEM_GAP - (time.time() - _LAST_IEM[0])
+        if gap > 0:
+            time.sleep(gap)
+        _LAST_IEM[0] = time.time()
+        resp = requests.get(url, params=params, headers=UA, timeout=timeout)
+        if resp.status_code != 429:
+            break
+        time.sleep(4.0 * (attempt + 1))
+    resp.raise_for_status()
+    return resp
+
+
+def fetch_cli_text(product):
+    """Raw NWS text for a CLI product id, cached forever (it never changes)."""
+    if not product:
+        return None
+    cache_dir = os.path.join(fb_paths.CACHE_DIR, "climate_report")
+    os.makedirs(cache_dir, exist_ok=True)
+    cpath = os.path.join(cache_dir, f"text_{product}.txt")
+    try:
+        if os.path.isfile(cpath):
+            with open(cpath) as f:
+                return f.read()
+    except Exception:
+        pass
+    try:
+        txt = _iem_get(IEM_TEXT_URL + product, timeout=45).text
+    except Exception as e:
+        print(f"[WARN] CLI text fetch failed for {product}: {e}")
+        return None
+    try:
+        with open(cpath, "w") as f:
+            f.write(txt)
+    except Exception:
+        pass
+    return txt
+
+
+def parse_cli_humidity(text):
+    """RELATIVE HUMIDITY block of a CLI text -> min/max/avg (+ times).
+
+    Offices format the block two ways — with a time column and without — and a
+    fair number of sites omit it entirely, which is a None here, not an error.
+    """
+    if not text:
+        return None
+    i = text.upper().find("RELATIVE HUMIDITY")
+    if i < 0:
+        return None
+    keys = {'HIGHEST': 'max', 'LOWEST': 'min', 'AVERAGE': 'avg'}
+    out = {}
+    for line in text[i:].splitlines()[1:9]:
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith('.') or s.startswith('$'):
+            break
+        m = re.match(r'^(HIGHEST|LOWEST|AVERAGE)\s+(-?\d+)\s*(.*)$', s.upper())
+        if not m:
+            continue
+        k = keys[m.group(1)]
+        out[k] = float(m.group(2))
+        t = _fmt_clock(m.group(3).strip())
+        if t:
+            out[k + '_time'] = t
+    return out if ('max' in out or 'min' in out) else None
+
+
+_TZ_FINDER = None
+
+
+def _station_tz(props):
+    """IANA zone name for the site (the ASOS archive slices days by it)."""
+    global _TZ_FINDER
+    try:
+        from timezonefinder import TimezoneFinder
+        if _TZ_FINDER is None:
+            _TZ_FINDER = TimezoneFinder()
+        name = _TZ_FINDER.timezone_at(lat=float(props['lat']),
+                                      lng=float(props['lon']))
+        if name:
+            return name
+    except Exception:
+        pass
+    return None
+
+
+def _ob_stats(pairs):
+    """[(value, 'h:mm AM'), ...] -> min/max/mean dict, or None if too thin.
+
+    Six obs is the floor: a site that only squeaked out a couple of specials
+    has no honest daily extreme to report.
+    """
+    if len(pairs) < 6:
+        return None
+    lo = min(pairs, key=lambda p: p[0])
+    hi = max(pairs, key=lambda p: p[0])
+    return {"min": lo[0], "min_time": lo[1], "max": hi[0], "max_time": hi[1],
+            "avg": float(np.mean([v for v, _t in pairs])), "n": len(pairs)}
+
+
+def fetch_asos_humidity(props, day):
+    """Dew point + RH stats from the site's hourly obs on its LOCAL `day`.
+
+    Returns {'dwp': {...} or None, 'rh': {...} or None}; cached per site-day,
+    misses included, so a non-ASOS CLI site costs one request ever.
+    """
+    sid = props['station']
+    cache_dir = os.path.join(fb_paths.CACHE_DIR, "climate_report")
+    os.makedirs(cache_dir, exist_ok=True)
+    cpath = os.path.join(cache_dir, f"asos_{sid}_{day.strftime('%Y%m%d')}.json")
+    try:
+        if os.path.isfile(cpath):
+            with open(cpath) as f:
+                return json.load(f)
+    except Exception:
+        pass
+
+    params = {"station": sid, "data": ["dwpf", "relh"],
+              "year1": day.year, "month1": day.month, "day1": day.day,
+              "year2": day.year, "month2": day.month, "day2": day.day,
+              "tz": _station_tz(props) or "Etc/UTC", "format": "onlycomma",
+              "latlon": "no", "missing": "M", "trace": "T", "direct": "no",
+              "report_type": "3"}
+    out = {"dwp": None, "rh": None}
+    try:
+        r = _iem_get(IEM_ASOS_URL, params)
+        dwp, rh = [], []
+        for row in csv.DictReader(io.StringIO(r.text)):
+            try:
+                stamp = datetime.strptime(row['valid'], "%Y-%m-%d %H:%M")
+            except (KeyError, TypeError, ValueError):
+                continue
+            clock = stamp.strftime("%I:%M %p").lstrip('0')
+            for col, bucket in (('dwpf', dwp), ('relh', rh)):
+                v = _num(row.get(col))
+                if v is not None:
+                    bucket.append((v, clock))
+        out = {"dwp": _ob_stats(dwp), "rh": _ob_stats(rh)}
+    except Exception as e:
+        # A transport failure is not an answer — leave the cache empty so the
+        # next run asks again instead of remembering the outage forever.
+        print(f"[WARN] ASOS humidity fetch failed for {sid}: {e}")
+        return out
+    try:
+        with open(cpath, "w") as f:
+            json.dump(out, f)
+    except Exception:
+        pass
+    return out
+
+
+def humidity_summary(props, day):
+    """RH + dew point for the poster's third panel, or None if neither exists.
+
+    RH prefers the CLI's own numbers — they are what the product published,
+    and the office's "average" is the midpoint of the day's extremes, not a
+    mean of the obs — and falls back to the hourly obs when the office skips
+    the block.
+    """
+    hum = {"rh": None, "dwp": None, "rh_src": None, "dwp_src": None}
+    rh = parse_cli_humidity(fetch_cli_text(props.get('product')))
+    if rh:
+        hum["rh"], hum["rh_src"] = rh, "CLI"
+    obs = fetch_asos_humidity(props, day) or {}
+    if obs.get("dwp"):
+        hum["dwp"], hum["dwp_src"] = obs["dwp"], "ASOS"
+    if hum["rh"] is None and obs.get("rh"):
+        hum["rh"], hum["rh_src"] = obs["rh"], "ASOS"
+    return hum if (hum["rh"] or hum["dwp"]) else None
+
+
+# ---------------------------------------------------------------------------
 # Gauge renderer
 # ---------------------------------------------------------------------------
 def _draw_gauge(ax, ob, ob_time, depart, center, sd, marks,
@@ -567,6 +783,125 @@ def _draw_precip(ax, p):
 
 
 
+# ---------------------------------------------------------------------------
+# Humidity / dew point panel
+# ---------------------------------------------------------------------------
+def _draw_humidity(ax, hum):
+    """RH + dew point strips — the temperature gauge's instrument face, laid
+    out flat.
+
+    Same grammar as the arcs: dim comfort bands make the track, the day's
+    min->max span lights them up in the live colors, white ticks pin the
+    extremes and the yellow cursor rides the mean.
+    """
+    ax.set_facecolor('none')
+    for s in ax.spines.values():
+        s.set_visible(False)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+
+    rows = []
+    if hum.get('rh'):
+        rows.append(("Relative Humidity", "{:.0f}%", hum['rh'], RH_BANDS,
+                     (0.0, 100.0)))
+    dwp = hum.get('dwp')
+    if dwp:
+        # Dew point has no natural end stops the way RH does, so the scale
+        # frames the day with a few degrees of air on either side, snapped to
+        # 5°F and widened SYMMETRICALLY — pushing only the top end would slide
+        # a flat day off to one side of its own strip.
+        seen = [v for v in (dwp.get('min'), dwp.get('max'), dwp.get('avg'))
+                if v is not None]
+        lo = math.floor((min(seen) - 6) / 5.0) * 5.0
+        hi = math.ceil((max(seen) + 6) / 5.0) * 5.0
+        while hi - lo < 20:
+            lo, hi = lo - 5, hi + 5
+        rows.append(("Dew Point", "{:.0f}°F", dwp, DWP_BANDS, (lo, hi)))
+    if not rows:
+        return
+
+    # Row height is FIXED, not a share of the panel: a site that reports only
+    # humidity gets one normal-sized strip centered in the space, not one
+    # bloated strip stretched over the whole panel.
+    xl, xr = 0.045, 0.955
+    hgt = 0.5
+    top = 0.5 + len(rows) * hgt / 2.0
+    for i, (title, fmt, st, bands, (lo, hi)) in enumerate(rows):
+        yb = top - (i + 1) * hgt
+        ty = yb + 0.42 * hgt                 # track bottom
+        th = 0.30 * hgt                      # track height
+
+        def _x(v, _lo=lo, _hi=hi):
+            return xl + (float(np.clip(v, _lo, _hi)) - _lo) / (_hi - _lo) \
+                * (xr - xl)
+
+        vmin, vmax = st.get('min'), st.get('max')
+        prev = lo
+        for ub, col, lab in bands:
+            b0, b1 = max(prev, lo), min(float(ub), hi)
+            prev = float(ub)
+            if b1 <= b0:
+                continue
+            ax.add_patch(Rectangle((_x(b0), ty), _x(b1) - _x(b0), th,
+                                   facecolor=_dim(col, 0.18), edgecolor='none',
+                                   zorder=3))
+            lit = False
+            if vmin is not None and vmax is not None:
+                f0, f1 = max(b0, vmin), min(b1, vmax)
+                lit = f1 > f0
+                if lit:
+                    ax.add_patch(Rectangle((_x(f0), ty), _x(f1) - _x(f0), th,
+                                           facecolor=col, edgecolor='none',
+                                           zorder=3.5))
+            if lab and _x(b1) - _x(b0) > 0.055:
+                # A band the day never reached keeps its name, quietly — the
+                # lit ones carry the poster's white-on-cyan voice.
+                ax.text((_x(b0) + _x(b1)) / 2, ty + th / 2, lab, ha='center',
+                        va='center', fontsize=7, style='italic', zorder=4,
+                        color='white' if lit else '#78909C',
+                        path_effects=_OUTLINE_THIN if lit else _OUTLINE_FINE)
+
+        # Segment gaps + rim: the same digital-cluster finish as the arcs.
+        for k in range(1, 30):
+            xv = xl + (xr - xl) * k / 30.0
+            ax.plot([xv, xv], [ty, ty + th], color=FIG_BG, lw=1.2, zorder=3.7,
+                    solid_capstyle='butt')
+        ax.add_patch(Rectangle((xl, ty), xr - xl, th, facecolor='none',
+                               edgecolor='#455A64', lw=1.0, zorder=3.8))
+
+        ax.text(0.0, yb + 0.90 * hgt, title.upper(), ha='left', va='center',
+                fontsize=9.5, fontweight='bold', color='white',
+                path_effects=_OUTLINE_THIN)
+
+        avg = st.get('avg')
+        if avg is not None:
+            ax.text(1.0, yb + 0.90 * hgt, f"Mean {fmt.format(avg)}", ha='right',
+                    va='center', fontsize=9.5, fontweight='bold',
+                    color='#FFE24A', path_effects=_OUTLINE_DARK)
+            xa = _x(avg)
+            for lw, alpha in ((9, 0.10), (5.5, 0.25), (2.6, 1.0)):
+                ax.plot([xa, xa], [ty - 0.06 * hgt, ty + th + 0.06 * hgt],
+                        color='#FFE24A', lw=lw, alpha=alpha, zorder=7,
+                        solid_capstyle='round')
+
+        # Extremes: a white tick on the track where each end fell, the reading
+        # itself anchored to the panel edge on that end's side so a narrow
+        # day's two labels can never collide.
+        for v, tm, lab, ha, xt in ((vmin, st.get('min_time'), 'Min', 'left', 0.0),
+                                   (vmax, st.get('max_time'), 'Max', 'right', 1.0)):
+            if v is None:
+                continue
+            ax.plot([_x(v), _x(v)], [ty - 0.05 * hgt, ty + th], color='white',
+                    lw=1.6, zorder=6, solid_capstyle='butt')
+            s = f"{lab} {fmt.format(v)}"
+            if tm:
+                s += f"  ·  {tm}"
+            ax.text(xt, ty - 0.11 * hgt, s, ha=ha, va='top', fontsize=8.5,
+                    color='#CFD8DC', path_effects=_OUTLINE_DARK)
+
+
 def _misc_lines(p):
     """Snow + wind/sky one-liners for the poster footer (only what exists)."""
     lines = []
@@ -699,8 +1034,19 @@ def render_station(props, day):
     rec_s = ("Daily record: Missing" if rec in (None, 'M') else
              f"Daily record: {_fmt_in(rec)} ({_years_str(rec_y)})")
     _glass_plate(fig, 0.56, top_y, 0.41, plate_h, "Precipitation", rec_s)
-    ax_p = fig.add_axes([0.56, 0.30, 0.41, 0.50])
+
+    # Humidity + dew point share the right column when the site has either;
+    # the precip bars give up the bottom third to make room and take it back
+    # at sites that report neither.
+    hum = humidity_summary(props, day)
+    ax_p = fig.add_axes([0.56, 0.475, 0.41, 0.345] if hum else
+                        [0.56, 0.30, 0.41, 0.50])
     _draw_precip(ax_p, props)
+    if hum:
+        # No readout chip on this plate: the means already ride their own
+        # strips, and repeating one of them would just pick a favorite.
+        _glass_plate(fig, 0.56, 0.355, 0.41, plate_h, "Humidity & Dew Point")
+        _draw_humidity(fig.add_axes([0.56, 0.145, 0.41, 0.20]), hum)
 
     for i, line in enumerate(_misc_lines(props)):
         fig.text(0.765, 0.115 - 0.038 * i, line, fontsize=9.5, color='#CFD8DC',
@@ -715,15 +1061,21 @@ def render_station(props, day):
     fig.text(0.01, 0.008,
              "Gauge marks:  cyan = avg  ·  red = median  ·  white = 10th–"
              "90th %ile  ·  bands = ±1σ / ±2σ  ·  "
-             "fill + yellow cursor = observed", ha='left', va='bottom',
+             "fill + yellow cursor = observed"
+             + ("  ·  strips: white = min/max, yellow = mean" if hum else ""),
+             ha='left', va='bottom',
              fontsize=8, color=TXT_DIM, path_effects=_OUTLINE_FINE)
     fig.text(0.99, 0.056, f"Based on text: {props.get('product', '?')}",
              ha='right', va='bottom', fontsize=7, color='#607D8B',
              path_effects=_OUTLINE_FINE)
     from datetime import timezone as _tz
+    extra = ""
+    if hum and (hum['dwp'] or hum['rh_src'] == 'ASOS'):
+        extra = "  ·  " + ("Dew point" if hum['rh_src'] == 'CLI'
+                           else "Humidity") + ": IEM ASOS hourly"
     fig.text(0.99, 0.032, f"Generated {datetime.now(_tz.utc):%Y-%m-%d %H:%MZ}"
-             "  ·  Data: NWS CLI via IEM  ·  Climatology: ACIS", ha='right',
-             va='bottom', fontsize=7, color='#607D8B',
+             "  ·  Data: NWS CLI via IEM  ·  Climatology: ACIS" + extra,
+             ha='right', va='bottom', fontsize=7, color='#607D8B',
              path_effects=_OUTLINE_FINE)
     if wm is None:
         # Glass header carries the byline; only the fallback header needs one.

@@ -158,8 +158,30 @@ def fetch_afd(lat, lon, timeout=20):
         if not items:
             return None
         prod = _json(items[0]["@id"], timeout)
-        return {"office": cwa, "issued": prod.get("issuanceTime", ""),
-                "text": (prod.get("productText") or "").strip()[:6000]}
+        issued = prod.get("issuanceTime", "")
+        out = {"office": cwa, "issued": issued,
+               "text": (prod.get("productText") or "").strip()[:6000]}
+        # AGE IT. Routine AFDs go out about twice a day, so this is the
+        # SLOWEST feed in the payload while the gridded periods and the SPC
+        # outlook beside it are hours fresher. A 13-hour-old discussion
+        # planning for "this evening's convection" is describing weather that
+        # has already happened, and the model has no way to know that from the
+        # prose alone — the text reads present-tense either way.
+        try:
+            t = datetime.fromisoformat(issued)
+            age = (datetime.now(t.tzinfo) - t).total_seconds() / 3600.0
+            out["age_hours"] = round(age, 1)
+            out["currency"] = (
+                f"Issued {age:.1f} h ago — current."
+                if age < 6 else
+                f"Issued {age:.1f} h ago. Its timing words — tonight, this "
+                f"afternoon, later today — are anchored to THAT issuance, not "
+                f"to now, so re-anchor anything you carry across against the "
+                f"gridded periods and say when the office wrote it. Where it "
+                f"disagrees with a newer feed, the newer feed is newer.")
+        except Exception:                             # noqa: BLE001
+            pass
+        return out
     except Exception as e:                            # noqa: BLE001
         log.info("AFD unavailable (%s: %s)", type(e).__name__, e)
         return None
@@ -1093,6 +1115,14 @@ _SYS = (
     "use its reasoning, attribute it ('the local forecast office is watching "
     "for...'). Use it as evidence, not as text to paraphrase wholesale — the "
     "day-by-day numbers still come from the gridded periods.\n"
+    "    CHECK ITS `currency` BEFORE YOU TRUST ITS TIMING. Routine AFDs are "
+    "issued about twice a day, so this is the slowest feed you have while the "
+    "gridded periods beside it are hours fresher. Its 'tonight' and 'this "
+    "afternoon' are anchored to when the forecaster wrote it, not to now, and "
+    "the prose reads present-tense whether it is one hour old or thirteen. "
+    "Re-anchor any timing you carry across against the gridded periods, and "
+    "where an older discussion disagrees with a newer feed, the newer feed is "
+    "newer — say which one you are quoting.\n"
     "    IT IS WRITTEN FOR A WHOLE FORECAST AREA, THIS CARD IS FOR ONE CITY. An "
     "AFD covers dozens of counties and spends much of its length on conditions "
     "somewhere other than here. Before you carry anything across, ask whether it "
@@ -1361,7 +1391,7 @@ def llm_discussion(payload, model_id=None, backend=None):
     res = fb_llm.complete(
         system=_SYS,
         user=("Write the discussion and X pack for this forecast:\n\n"
-              + json.dumps(payload, indent=1, default=str)),
+              + json.dumps(payload, indent=1, default=str, ensure_ascii=False)),
         schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id,
         backend=backend)
     if res is None:

@@ -50,6 +50,8 @@ hrrr/
 data/
 watch_state/
 *.log
+# bibtex's run log: the *.log rule misses it by extension
+*.blg
 .watch_*.lock
 .collect_fbyt_verify.lock
 

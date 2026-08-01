@@ -21,21 +21,35 @@ only restate numbers you can already read off the cone.
 
 DATA (all public, no credentials):
   * NHC CurrentStorms.json  — the active-storm list (Atlantic / EPac / CPac)
-  * ATCF b-deck             — observed track: past positions, intensity, motion
+  * ATCF b-deck             — observed track: past positions, intensity, motion,
+                              and the core's size (RMW, eye, wind radii)
   * ATCF a-deck             — model guidance + the official (OFCL) forecast
   * NHC public advisory     — watches/warnings text
+  * NRL tcweb (sat_tcweb)   — passive-microwave imagery, read by a small vision
+                              call for eyewall structure. Optional in every
+                              sense: Claude-only, intermittent, and skipped
+                              entirely with --no-microwave.
 
 USAGE:
   python3 tc_discussion.py --list
   python3 tc_discussion.py <storm-id|name> [out.png] [--model ID] [--json]
+  python3 tc_discussion.py <storm-id|name> --no-microwave
+  python3 tc_discussion.py --preflight     # can this interpreter decode GRIB?
+
+INTERPRETER: the environmental diagnostics decode GFS GRIB through cfgrib, so
+run this with FrostByte's own venv (./.venv-1/bin/python3), not a bare system
+python. `--preflight` answers that question in a second and exits 0/1; a normal
+run warns up front and then proceeds without those fields.
 """
 import os
 import re
 import sys
 import math
+import time
 import gzip
 import json
 import html
+import base64
 import textwrap
 import logging
 import argparse
@@ -131,6 +145,12 @@ SECTIONS = [
     ("confidence", "Confidence and Key Uncertainties"),
 ]
 
+# The copy-paste post pack that ships beside the card, same shape city_discussion
+# writes. NOT part of SECTIONS: those drive the card layout and the GUI review
+# dialog, and the pack is neither — it is a separate .txt next to the PNG.
+X_POST_CHARS = 280
+X_ALT_CHARS = 1000
+
 
 # ===========================================================================
 # ACTIVE STORMS
@@ -159,6 +179,7 @@ def list_active_storms(timeout=20):
                 'last_update': s.get('lastUpdate', ''),
                 'advisory': (s.get('publicAdvisory') or {}).get('advNum', ''),
                 'advisory_url': (s.get('publicAdvisory') or {}).get('url', ''),
+                'discussion_url': (s.get('forecastDiscussion') or {}).get('url', ''),
             })
         except Exception:
             continue
@@ -195,7 +216,7 @@ def list_active_storms_worldwide(timeout=20):
                 'vmax_kt': _num(s.get('vmax')), 'mslp_mb': None,
                 'movement_dir': None, 'movement_kt': None,
                 'last_update': '', 'advisory': '', 'advisory_url': '',
-                'agency': 'JTWC',
+                'discussion_url': '', 'agency': 'JTWC',
             })
     except Exception as e:                            # noqa: BLE001
         log.warning("worldwide storm list: tcweb feed failed (%s: %s)",
@@ -311,9 +332,23 @@ def _coord(tok):
     return -v if tok[-1].upper() in ('S', 'W') else v
 
 
+def _col(f, i):
+    """Column `i` as a positive number, or None. ATCF pads unanalyzed numeric
+    fields with 0, so a zero here means "not measured", not "zero nautical
+    miles" — collapsing both to None keeps a missing radius out of the trends."""
+    return (_num(f[i]) or None) if len(f) > i else None
+
+
 def parse_atcf(text):
     """ATCF rows -> dicts. Only the leading fixed columns are read, because the
-    trailing ones drift between producers and we don't need them."""
+    trailing ones drift between producers and we don't need them.
+
+    The one exception is the structure block (wind radii, radius of maximum
+    wind, eye diameter). Those DO sit past the stable prefix, so every one is
+    best-effort and may come back None — but NHC and JTWC agree on their
+    placement in a b-deck BEST line, and they are the only public record of how
+    big the core is. Without them there is no way to see an eyewall replacement.
+    """
     rows = []
     for line in (text or "").splitlines():
         f = [x.strip() for x in line.split(',')]
@@ -331,6 +366,12 @@ def parse_atcf(text):
             'lat': lat, 'lon': lon, 'vmax': _num(f[8]),
             'mslp': _num(f[9]) if len(f) > 9 else None,
             'type': f[10] if len(f) > 10 else '',
+            # Structure. `rad` is which wind threshold this row's quadrant radii
+            # describe (34 / 50 / 64 kt) — the reason a b-deck repeats each fix.
+            'rad': _col(f, 11),
+            'quads': [_col(f, i) for i in (13, 14, 15, 16)] if len(f) > 16 else [],
+            'rmw': _col(f, 19),
+            'eye': _col(f, 21),
         })
     return rows
 
@@ -426,6 +467,102 @@ def observed_history(bdeck_rows, hours=48):
         out['motion'] = {'toward': _compass(brg), 'bearing_deg': round(brg),
                          'speed_kt': round(d_nm / dt_h, 1)}
     return out
+
+
+def core_structure(bdeck_rows, hours=36):
+    """How the core's SIZE has evolved — the b-deck's record of storm structure.
+
+    Intensity alone cannot distinguish an eyewall replacement from plain
+    environmental weakening: both show a falling peak wind. The difference is in
+    the size fields, and an eyewall replacement writes a specific fingerprint
+    across them — the radius of maximum wind jumps outward as an outer
+    convective ring takes over from the collapsing inner eyewall, the peak wind
+    falls while the 34- and 50-kt radii EXPAND (the wind field broadens even as
+    it flattens), and the peak recovers once the new eyewall contracts. Ordinary
+    shear- or SST-driven weakening decays the wind field instead of growing it.
+
+    Returns None when the deck carries no structure at all, which is normal for
+    a weak or newly numbered system.
+    """
+    # One fix per cycle per wind threshold. RMW and eye repeat identically on
+    # all three rows of a fix; the quadrant radii are what differ.
+    fixes = {}
+    for r in bdeck_rows:
+        if r['tech'] not in ('BEST', 'CARQ') or r['tau'] != 0:
+            continue
+        fx = fixes.setdefault(r['cycle'], {'vmax': r['vmax'], 'rmw': None,
+                                           'eye': None, 'rad': {}})
+        fx['rmw'] = fx['rmw'] or r.get('rmw')
+        fx['eye'] = fx['eye'] or r.get('eye')
+        quads = [q for q in (r.get('quads') or [])]
+        if r.get('rad') in (34, 50, 64) and any(q for q in quads):
+            # Mean over all four quadrants is the conventional "mean radius" —
+            # a quadrant with no winds at this threshold is a real zero, not a
+            # gap, so it belongs in the average. Max carries the asymmetry.
+            vals = [q or 0 for q in quads]
+            fx['rad'][r['rad']] = {'mean': round(sum(vals) / 4.0),
+                                   'max': max(vals)}
+
+    if not fixes:
+        return None
+    times = sorted(fixes)
+    cutoff = times[-1] - timedelta(hours=hours)
+    recent = [t for t in times if t >= cutoff]
+
+    def _snap(t):
+        fx = fixes[t]
+        out = {'time': t.strftime("%d/%H%MZ"), 'vmax_kt': fx['vmax'],
+               'rmw_nm': fx['rmw'], 'eye_diameter_nm': fx['eye']}
+        for thr in (34, 50, 64):
+            got = fx['rad'].get(thr)
+            out[f'r{thr}_mean_nm'] = got['mean'] if got else None
+            out[f'r{thr}_max_nm'] = got['max'] if got else None
+        return out
+
+    series = [_snap(t) for t in recent]
+    if not any(s['rmw_nm'] or s['r34_mean_nm'] for s in series):
+        return None
+
+    def _delta(back_h):
+        """Change from the fix nearest `back_h` hours ago to the newest one."""
+        target = times[-1] - timedelta(hours=back_h)
+        prior = [t for t in times if t <= target]
+        if not prior:
+            return None
+        a, b = _snap(prior[-1]), series[-1]
+        keys = ('vmax_kt', 'rmw_nm', 'r34_mean_nm', 'r50_mean_nm', 'r64_mean_nm')
+        d = {k: (b[k] - a[k]) for k in keys
+             if a.get(k) is not None and b.get(k) is not None}
+        return {'from': a['time'], **d} if len(d) > 1 else None
+
+    vmaxes = [s['vmax_kt'] for s in series if s['vmax_kt'] is not None]
+    return {
+        'fixes': series,
+        'change_12h': _delta(12),
+        'change_24h': _delta(24),
+        'peak_vmax_kt_in_window': max(vmaxes) if vmaxes else None,
+        'window_hours': hours,
+        # Reference facts, stated rather than left to recall — the same reason
+        # observed_history ships the RI threshold in the payload. These are
+        # inputs to an inference, NOT a finding: nothing here says a cycle is
+        # underway, only what the literature says the numbers would look like.
+        'structure_reference': {
+            'rmw_nm': "radius of maximum wind — the distance from the center to "
+                      "the eyewall. Analyzed, often from aircraft or microwave; "
+                      "absent when nobody measured it.",
+            'eye_diameter_nm': "analyzed eye diameter. Rarely populated in a "
+                               "b-deck — treat its absence as no information.",
+            'r34_r50_r64_nm': "mean and maximum radius of 34-, 50- and 64-kt "
+                              "winds — the size of the wind field, independent "
+                              "of the peak wind at the center.",
+            'eyewall_replacement_climatology': (
+                "Concentric eyewall cycles are essentially confined to intense "
+                "cyclones: they are rare below about 100 kt and most common "
+                "above 115 kt. A cycle typically runs 12-36 h and costs 10-25 kt "
+                "at the peak while broadening the wind field, and the storm "
+                "often re-intensifies afterward with a larger eye."),
+        },
+    }
 
 
 def official_forecast(adeck_rows, cycle):
@@ -701,10 +838,46 @@ _ENV_UV_LEVS = (200, 300, 500, 850)
 _ENV_RH_LEVS = (500, 700)
 
 
-def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
+def env_preflight():
+    """(ok, why-not) for the derived-environment path's dependencies.
+
+    Checked the way it actually fails: xarray resolves `engine="cfgrib"`
+    through its plugin registry at open_dataset time, so a missing cfgrib is a
+    ValueError deep inside the sampling loop rather than an ImportError this
+    module would notice. Asking the registry directly is the same question
+    _gfs_env_box asks, just early and without a 113 KB download first.
+
+    Deliberately NOT fatal anywhere it is used. A discussion without the
+    environment is degraded, not wrong — it reasons from the guidance and the
+    b-deck and says the fields were unavailable. This exists so that a
+    two-minute run tells you at the start, not at the end.
+    """
+    try:
+        import xarray
+    except Exception as e:                                # noqa: BLE001
+        return False, f"xarray is not available ({type(e).__name__}: {e})"
+    try:
+        if "cfgrib" in set(xarray.backends.list_engines()):
+            return True, ""
+    except Exception:                                     # noqa: BLE001
+        pass                                  # fall through to the import test
+    try:
+        import cfgrib                                     # noqa: F401
+    except Exception as e:                                # noqa: BLE001
+        return False, f"cfgrib is not available ({type(e).__name__}: {e})"
+    return False, "cfgrib is installed but xarray has not registered its engine"
+
+
+def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
     """One GFS forecast subset around (clat, clon) at hour `fhr`: u/v at
     200/300/500/850, RH at 700/500, skin temperature + land mask. Returns
-    {lat, lon, u{lev}, v{lev}, rh{lev}, sst_k, lsm} or None."""
+    {lat, lon, u{lev}, v{lev}, rh{lev}, sst_k, lsm} or None.
+
+    Every failure is non-fatal by design — a tau NOMADS has not posted yet is
+    routine. But the reason is appended to `errs` when one is given, because
+    "returned None" covers both that routine gap and a broken install, and the
+    caller is the only place with enough context to tell them apart.
+    """
     half = 8.0
     lev_q = "".join(f"&lev_{l}_mb=on" for l in
                     sorted(set(_ENV_UV_LEVS) | set(_ENV_RH_LEVS)))
@@ -717,12 +890,35 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
            f"&toplat={la1:.2f}&bottomlat={la0:.2f}")
     q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
          f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{fhr:03d}{var_q}{lev_q}{box}")
-    try:
-        r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
-    except Exception:
+    def _fail(msg):
+        if errs is not None:
+            errs.append(msg)
+        log.debug("env box f%03d: %s", fhr, msg)
         return None
+
+    # NOMADS throttles. fetch_env_derived fires one of these per tau back to
+    # back, and a burst of eight can come back 302 — a redirect requests will
+    # not follow because the throttler sends no Location — or 429/5xx. All of
+    # those are "come back in a moment", not "this tau does not exist", and
+    # losing three of them costs the whole environment block. Observed live:
+    # 5 of 7 taus lost to HTTP 302 on a single run.
+    r = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1.5 * attempt)                     # 1.5 s, then 3 s
+        try:
+            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
+        except Exception as e:                            # noqa: BLE001
+            _fail(f"fetch: {type(e).__name__}: {e} (attempt {attempt + 1})")
+            continue
+        if r.status_code in (302, 429, 500, 502, 503, 504):
+            _fail(f"fetch: HTTP {r.status_code} (attempt {attempt + 1})")
+            continue
+        break
+    if r is None:
+        return _fail("fetch: no response after 3 attempts")
     if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
-        return None
+        return _fail(f"fetch: HTTP {r.status_code}, {len(r.content)} bytes")
     import tempfile
     import xarray as xr
     tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
@@ -751,8 +947,12 @@ def _gfs_env_box(clat, clon, cyc, fhr, timeout=60):
             sst_k, lsm = sst_k[::-1], lsm[::-1]
         out = {"lat": lat, "lon": lon, "u": u, "v": v, "rh": rh,
                "sst_k": sst_k, "lsm": lsm}
-    except Exception:
-        out = None
+    except Exception as e:                                # noqa: BLE001
+        # This is where a missing cfgrib lands, and it looked identical to a
+        # NOMADS gap until the reason was carried out of here: xarray raises
+        # ValueError("unrecognized engine 'cfgrib'") from open_dataset rather
+        # than ImportError at import time, so nothing upstream notices.
+        out = _fail(f"decode: {type(e).__name__}: {e}")
     finally:
         try:
             os.unlink(tf.name)
@@ -785,6 +985,179 @@ def _annulus_mean(fld, box, la, lo, r0_nm=180.0, r1_nm=420.0):
     return float(np.nanmean(_bilin(fld, box["lat"], box["lon"], las, los)))
 
 
+# Natural Earth 10m land, loaded once. cartopy caches the download, so the
+# first call may fetch and every later one is local.
+_LAND_TREE = None
+
+
+def _land_tree():
+    """(STRtree, polygons) over Natural Earth 10m land, or (None, None).
+
+    WHY VECTOR COASTLINE AND NOT THE GFS MASK. The mask was already in hand —
+    _gfs_env_box downloads it to mask SST — but a 0.25-degree cell is ~750
+    square miles, so every small island in the Pacific is invisible to it.
+    Marcus Island sat 343 nm from Typhoon Dolphin and the mask returned open
+    water. Natural Earth 10m carries Marcus as its own 0.000117 deg^2 polygon
+    (about 1.4 km^2, against its true 1.5), and 6,837 polygons index into an
+    STRtree that answers a query in about a millisecond.
+    """
+    global _LAND_TREE
+    if _LAND_TREE is not None:
+        return _LAND_TREE
+    _LAND_TREE = (None, None)
+    try:
+        import warnings
+        import cartopy.io.shapereader as shpreader
+        from shapely import STRtree
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # cartopy's first-run DownloadWarning
+            path = shpreader.natural_earth(resolution='10m',
+                                           category='physical', name='land')
+        # The layer is a handful of MultiPolygons; the tree wants the parts.
+        polys = [q for g in shpreader.Reader(path).geometries()
+                 for q in (g.geoms if g.geom_type == 'MultiPolygon' else [g])]
+        if polys:
+            _LAND_TREE = (STRtree(polys), polys)
+    except Exception as e:                                # noqa: BLE001
+        log.warning("Natural Earth land unavailable, falling back to the GFS "
+                    "mask (%s: %s)", type(e).__name__, e)
+    return _LAND_TREE
+
+
+_LAND_NAMES = None
+
+
+def _land_names():
+    """[(geometry, name)] for ISLAND-SCALE named features, or [].
+
+    Natural Earth's land layer carries no names at all, and the layer that does
+    is NESTED — island, island group and region all sit in it together. Around
+    Hawaii it offers Hawai'i (0.9 deg^2), HAWAIIAN ISLANDS (72) and POLYNESIA
+    (2907); around Luzon, LUZON (8.7), PHILIPPINES (98) and MALAY ARCHIPELAGO
+    (318). Everything is kept here and the choice is made at match time, because
+    no fixed area cap can both admit LUZON and exclude PHILIPPINES.
+    """
+    global _LAND_NAMES
+    if _LAND_NAMES is not None:
+        return _LAND_NAMES
+    _LAND_NAMES = []
+    try:
+        import warnings
+        import cartopy.io.shapereader as shpreader
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for layer, field in (('geography_regions_polys', 'NAME'),
+                                 ('geography_regions_points', 'name')):
+                path = shpreader.natural_earth(resolution='10m',
+                                               category='physical', name=layer)
+                for r in shpreader.Reader(path).records():
+                    nm = (r.attributes.get(field) or "").strip()
+                    g = r.geometry
+                    if not nm or g is None or g.is_empty:
+                        continue
+                    _LAND_NAMES.append((g, nm))
+    except Exception as e:                                # noqa: BLE001
+        log.warning("Natural Earth island names unavailable (%s: %s)",
+                    type(e).__name__, e)
+    return _LAND_NAMES
+
+
+def _name_for_land(poly):
+    """What the nearest-land polygon is called, or None.
+
+    Two steps, because the name layer is nested. First take the MOST SPECIFIC
+    name in range — the smallest-area feature — which picks Hawai'i over
+    HAWAIIAN ISLANDS and LUZON over PHILIPPINES. Then sanity-check even that
+    against the island it claims to name, because sometimes the most specific
+    name available is still an archipelago: the only thing Natural Earth offers
+    for Minami-Iwo Jima is NAMPO-SHOTO, 21.8 deg^2 of Nanpo island chain
+    against a 0.000194 deg^2 island, and a hazards line naming that would be
+    700 nm wrong.
+
+    None is a normal and frequent answer, and it must stay None rather than
+    degrade to the archipelago — the discussion is told never to name a
+    landmass the data has not named, and this is that rule enforced in code.
+    """
+    cands = []
+    for g, nm in _land_names():
+        try:
+            if g.distance(poly) < 0.15:    # ~9 nm: the name must be OF this land
+                cands.append((g.area, nm))
+        except Exception:                                 # noqa: BLE001
+            continue
+    if not cands:
+        return None
+    area, nm = min(cands)                  # most specific name in range
+    # A name may be generous about its island's extent — Natural Earth draws
+    # "Iwo Jima" ~10x the island — but not thousands of times. The floor keeps
+    # tiny islands from being rejected by their own smallness.
+    return nm if area <= max(0.02, poly.area * 50.0) else None
+
+
+def _dist_to_land_nm(la, lo, box=None):
+    """(nautical miles to the nearest land, source) — (None, None) if neither
+    source works.
+
+    Natural Earth first: a true global nearest-coastline distance with no
+    search radius and islands down to about a square kilometer. The GFS mask
+    is the fallback, and it is a much weaker answer — 0.25-degree resolution,
+    and only inside the +/-8 degree box the subset covers — so the source is
+    returned alongside the number and published in the payload.
+    """
+    tree, polys = _land_tree()
+    if tree is not None:
+        from shapely.geometry import Point
+        from shapely.ops import nearest_points
+        lon = ((lo + 180.0) % 360.0) - 180.0          # NE land is -180..180
+
+        def _true_nm(poly, pt):
+            q = nearest_points(poly, pt)[0]
+            return _haversine_nm(la, lo, q.y, q.x)
+
+        best, best_poly = None, None
+        # Evaluate the point shifted a full turn either way as well, so a
+        # cyclone at 179E and an island at 179.5W are 1.5 degrees apart rather
+        # than 358.5 — the planar index knows nothing about the antimeridian.
+        for shift in (0.0, -360.0, 360.0):
+            pt = Point(lon + shift, la)
+            try:
+                cand = polys[tree.nearest(pt)]
+            except Exception:                         # noqa: BLE001
+                continue
+            d, dp = _true_nm(cand, pt), cand
+            # The index is planar and the answer is geodesic, so re-check every
+            # polygon inside a generous ring around the planar winner.
+            deg = max(0.5, (d / 60.0) * 1.3)
+            for i in tree.query(pt.buffer(deg)):
+                dq = _true_nm(polys[i], pt)
+                if dq < d:
+                    d, dp = dq, polys[i]
+            if best is None or d < best:
+                best, best_poly = d, dp
+        if best is not None:
+            return (round(best), "Natural Earth 10m coastline",
+                    _name_for_land(best_poly))
+
+    if box is None:
+        return None, None, None
+    land = np.asarray(box["lsm"]) >= 0.5
+    if not land.any():
+        return None, None, None
+    la_g = np.asarray(box["lat"], dtype=float)
+    lo_g = np.asarray(box["lon"], dtype=float)
+    LA, LO = np.meshgrid(la_g, lo_g, indexing="ij")
+    dlat = np.radians(LA - la)
+    # Both sides are on the 0-360 grid the GRIB subset uses; wrap the
+    # difference so a box straddling the prime meridian cannot read as 350 deg.
+    dlon = np.radians((LO - (lo % 360.0) + 180.0) % 360.0 - 180.0)
+    a = (np.sin(dlat / 2) ** 2
+         + np.cos(np.radians(la)) * np.cos(np.radians(LA))
+         * np.sin(dlon / 2) ** 2)
+    d = 2 * np.arcsin(np.minimum(1.0, np.sqrt(a))) * 3440.065
+    # The fallback mask is a grid, not geometry — there is nothing to name.
+    return round(float(d[land].min())), "GFS 0.25-degree land mask", None
+
+
 def fetch_env_derived(ofcl, cycle, progress=None):
     """FrostByte-derived environmental diagnostics along the official track.
 
@@ -792,15 +1165,23 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     magnitude + heading, 700-500 RH, water-only SST within ~150 nm, and the
     850/500/300 steering flow. All means over the 3-7 degree annulus except
     SST (10-150 nm disc, land masked). Non-fatal: None when fewer than three
-    taus could be sampled (NOMADS holds ~10 days of GFS)."""
+    taus could be sampled (NOMADS holds ~10 days of GFS).
+
+    Requires cfgrib in the running interpreter — FrostByte's own .venv has it,
+    but a bare `python3 tc_discussion.py` on a system Python may not, and the
+    symptom is this returning None with every environmental field missing from
+    the discussion. That case now logs the cause at warning level instead of
+    reading as "NOMADS had nothing".
+    """
     if not ofcl:
         return None
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
-                             "sst_c", "steering_kt", "steering_toward")}
-    taus = []
+                             "sst_c", "steering_kt", "steering_toward",
+                             "dist_to_land_nm", "nearest_land_name")}
+    taus, errs, land_src = [], [], None
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
-        box = _gfs_env_box(la, lo, cycle, tau)
+        box = _gfs_env_box(la, lo, cycle, tau, errs=errs)
         if box is None:
             continue
         if progress:
@@ -824,8 +1205,26 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         wet = _bilin(box["lsm"], box["lat"], box["lon"], las, los) < 0.5
         if wet.sum() >= 8:
             diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
+        dtl, dtl_src, dtl_name = _dist_to_land_nm(la, lo, box=box)
+        if dtl is not None:
+            diags["dist_to_land_nm"][tau] = dtl
+            land_src = dtl_src
+            if dtl_name:
+                diags["nearest_land_name"][tau] = dtl_name
         taus.append(tau)
     if len(taus) < 3:
+        # Losing the whole environment block is the single most damaging silent
+        # failure in this module — the discussion still writes, it just argues
+        # without any physics and says the fields were unavailable. Name the
+        # cause loudly enough to be actionable. One line per distinct reason:
+        # every tau failing identically is a configuration problem, a scatter
+        # of different ones is genuinely missing data.
+        if errs:
+            uniq = sorted(set(errs))
+            log.warning("derived environment unavailable — %d of %d taus "
+                        "sampled. Cause: %s%s", len(taus), len(ofcl), uniq[0],
+                        "" if len(uniq) == 1
+                        else f" (+{len(uniq) - 1} other reason(s))")
         return None
     return {
         "cycle": cycle.strftime("%Y-%m-%d %HZ"),
@@ -836,8 +1235,638 @@ def fetch_env_derived(ofcl, cycle, progress=None):
                    "(the vortex itself is largely excluded); steering is the "
                    "mean 850/500/300 flow and its heading; SST is water-only "
                    "skin temperature within 150 nm."),
+        # State the search limit, because the absence of a number here is a
+        # real statement ("nothing within ~450 nm") and must not be mistaken
+        # for a missing field.
+        "dist_to_land_note": (
+            "dist_to_land_nm is the great-circle distance from each forecast "
+            "position to the nearest land, measured against the "
+            f"{land_src or 'unavailable'} — see `dist_to_land_source`. "
+            + ("With the Natural Earth coastline there is NO search radius: "
+               "the value is a true global nearest-land distance, and islands "
+               "down to about a square kilometer are included, so a large "
+               "number really does mean open ocean. Resolution is the "
+               "coastline itself, not a grid. "
+               if land_src and land_src.startswith("Natural Earth") else
+               "This is the GFS fallback: 0.25-degree resolution, searched "
+               "only inside the +/-8 degree box around each position (roughly "
+               "450-480 nm). Small islands and atolls are smaller than one "
+               "grid cell and are ABSENT from it, so an open-ocean reading "
+               "does not rule out a nearby island, and a tau with no entry "
+               "only means nothing was found inside that box. ")
+            + "Each value belongs to the forecast position at ITS OWN tau. "
+              "Treat it as an approach distance to a coastline, never as a "
+              "landfall forecast."),
+        "dist_to_land_source": land_src,
         "diagnostics": diags,
     }
+
+
+# ===========================================================================
+# MICROWAVE STRUCTURE (vision pre-pass)
+# ===========================================================================
+# The b-deck says how big the core is; only passive microwave says how many
+# eyewalls it has. 85-91 GHz sees the ice scattering of the eyewall THROUGH the
+# cirrus canopy that blinds infrared, so a concentric pair — inner ring, clear
+# moat, outer ring — is directly visible where IR shows one featureless shield.
+#
+# This is deliberately a SEPARATE, small call rather than an image attached to
+# the discussion itself. Vision is Claude-only (the bundled local model is
+# text-only), and folding the image into the main request would force the whole
+# discussion onto Claude on installs that run local-first. Instead the image is
+# read here, and its finding enters the discussion as one more data field that
+# either backend can reason over — absent, like SHIPS or the derived fields,
+# whenever it cannot be had.
+_MW_HIGH = ('color89', 'color91', '89pct', '91pct')     # eyewall detector
+_MW_LOW = ('color37', '37pct')                          # low-level ring
+
+_MW_SYS = (
+    "You are reading a passive-microwave image of a tropical cyclone to report "
+    "its CONVECTIVE STRUCTURE. Report only what the image shows.\n\n"
+    "The 85-99 GHz products (89 GHz, 91 GHz, PCT) map ice scattering: deep "
+    "convection is the red/orange, and an eyewall appears as a ring of it "
+    "around a warm (cyan/blue) eye. The 37 GHz color product maps low-level "
+    "liquid water, where a closed cyan ring marks a consolidated inner core.\n\n"
+    "What matters most: how many convective rings are there? ONE ring around "
+    "the eye is a single eyewall. TWO roughly concentric rings separated by a "
+    "gap of suppressed convection — a moat — is a concentric (double) eyewall, "
+    "the structure of an eyewall replacement cycle. An outer band that spirals "
+    "rather than closes is NOT a concentric eyewall; say so if that is what you "
+    "see. Use the latitude/longitude grid drawn on the image to estimate radii "
+    "in nautical miles (1 degree of latitude = 60 nm).\n\n"
+    "SECOND AND SEPARATE QUESTION: what SHAPE is the eyewall? Count the rings "
+    "first, then judge the shape of the innermost one — these are independent "
+    "axes and answering one does not answer the other. A ring can be circular, "
+    "stretched into an ellipse, or drawn out into straight segments meeting at "
+    "corners, which is a POLYGONAL eyewall: three segments is triangular, four "
+    "is square, and five or six sided cases occur. Report the shape of the "
+    "inner eyewall, not of the outer ring or the overall cloud pattern.\n"
+    "  A polygonal eyewall is NOT a concentric eyewall and is NOT evidence of "
+    "an eyewall replacement cycle — it is a single ring with a non-circular "
+    "shape. Do not let straight edges or corners push you toward reporting two "
+    "rings. Only report `concentric (double) eyewall` when you can actually see "
+    "two separate rings with a gap between them.\n"
+    "  Judge shape only when the eye is clearly resolved and near the middle of "
+    "the swath. Near the edge of the scan the geometry stretches and a circular "
+    "eye can look elongated; a small eye a few pixels across cannot support a "
+    "shape call at all. Answer `indeterminate` in those cases.\n"
+    "BOTH PASSES ARE THE SAME SCALE — storm-centered at one fixed resolution "
+    "— so a size difference between them is real and not a rescaling artifact. "
+    "The geography underneath shifts because the frame follows the cyclone.\n"
+    "WHEN YOU ARE GIVEN TWO PASSES, THE CHANGE BETWEEN THEM IS THE MOST "
+    "IMPORTANT THING IN THE IMAGES. They are the same storm at two times, "
+    "oldest first, hours apart — the user message gives both times. Describe "
+    "`eyewall_structure`, `eyewall_shape`, the radii and the moat from the "
+    "NEWEST frame, and use `change_since_previous` for what moved between "
+    "them.\n"
+    "  An eyewall replacement is a PROCESS and neither frame shows it alone. "
+    "What identifies one is an inner eyewall losing its convection while a "
+    "ring outside it closes up and brightens — the inner ring fading, the "
+    "outer one consolidating, across the two images. If instead an outer ring "
+    "has appeared but the inner eyewall is still solid, the cycle is beginning "
+    "rather than underway. Say which. On a single frame, or when the two are "
+    "not comparable, `change_since_previous` is `indeterminate` — do not infer "
+    "a trend from one picture.\n"
+    "  READ THE COLORED SWATH ONLY. These frames are composites: the colored "
+    "region is the microwave overpass, and the GRAYSCALE area around it is "
+    "geostationary infrared filling the rest of the scene. Infrared shows cloud "
+    "TOPS, not the eyewall, so an apparent eye or ring in the gray area is a "
+    "cirrus feature and cannot support any of your answers. If the center falls "
+    "outside the colored swath, every field here is `indeterminate` — that is "
+    "the correct answer for a pass that missed, not a reason to fall back on "
+    "the infrared.\n\n"
+    "Do not forecast, do not estimate intensity, and do not infer anything the "
+    "image does not show. If the pass clips the center, the swath edge cuts the "
+    "core, or the structure is genuinely ambiguous, say 'indeterminate' and "
+    "explain why — an honest non-answer is worth more here than a guess."
+)
+
+_MW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "eyewall_structure": {
+            "type": "string",
+            "enum": ["single closed eyewall", "concentric (double) eyewall",
+                     "open or partial eyewall", "no eyewall", "indeterminate"]},
+        # Shape is a SEPARATE axis from ring count, and the enum labels carry
+        # the azimuthal wavenumber because that is the physical quantity — a
+        # polygonal eyewall is the wavenumber-N breakdown of the vorticity ring.
+        "eyewall_shape": {
+            "type": "string",
+            "enum": ["circular", "elliptical (wavenumber 2)",
+                     "triangular (wavenumber 3)",
+                     "square or higher-order polygonal (wavenumber 4+)",
+                     "irregular or asymmetric", "no closed eyewall",
+                     "indeterminate"]},
+        "moat_present": {"type": "boolean"},
+        "inner_eyewall_radius_nm": {"type": "string"},
+        "outer_ring_radius_nm": {"type": "string"},
+        # What CHANGED between the passes. A replacement is a process, so this
+        # is the field that actually diagnoses one; the others describe a
+        # moment. "indeterminate" is correct and expected on a single frame.
+        "change_since_previous": {
+            "type": "string",
+            "enum": ["inner eyewall eroding while an outer ring consolidates",
+                     "an outer ring has formed outside an intact inner eyewall",
+                     "the eyewall has contracted or tightened",
+                     "the eyewall has broadened, opened or decayed",
+                     "little or no structural change",
+                     "indeterminate"]},
+        "description": {"type": "string"},
+        "confidence": {"type": "string",
+                       "enum": ["high", "moderate", "low"]},
+    },
+    "required": ["eyewall_structure", "eyewall_shape", "moat_present",
+                 "inner_eyewall_radius_nm", "outer_ring_radius_nm",
+                 "change_since_previous", "description", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _mw_encode(pil_img, max_px=1024):
+    """PIL image -> {'media_type','data'} for fb_llm, downscaled. Full-size NRL
+    frames are ~1500 px square; past ~1024 the extra pixels cost tokens without
+    resolving anything a ring-versus-no-ring read needs."""
+    im = pil_img
+    if max(im.size) > max_px:
+        scale = max_px / float(max(im.size))
+        im = im.resize((max(1, int(im.size[0] * scale)),
+                        max(1, int(im.size[1] * scale))))
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return {"media_type": "image/jpeg",
+            "data": base64.b64encode(buf.getvalue()).decode("ascii")}
+
+
+def _mw_pick(tcw, tid, max_age_h, back=6):
+    """The two most recent DISTINCT high-frequency overpasses, oldest first.
+    Returns (records, newest_age_h, gap_h) — gap None when only one was found.
+
+    TWO PASSES, NOT ONE, AND THIS IS THE WHOLE POINT. An eyewall replacement is
+    a process, and neither frame of it is diagnostic alone: what identifies one
+    is the inner eyewall eroding WHILE an outer ring consolidates. JTWC called
+    Dolphin's replacement off exactly this comparison — 91 GHz at 311931Z
+    against 312118Z — and both of those passes were sitting in tcweb while this
+    function was handing the model a single frame and getting "indeterminate".
+
+    Distinct is doing work: the same overpass is published under several
+    product names (color89, 89pct, ...), so passes are deduplicated on their
+    timestamp before the newest two are taken.
+
+    Freshest is also not the same as best. The newest pass may clip the core —
+    Dolphin's did — and a clipped frame alone yields nothing. Carrying the
+    previous pass alongside it means a bad newest frame degrades the answer
+    instead of destroying it.
+    """
+    now = datetime.now(timezone.utc)
+
+    def _age(rec):
+        d = (rec or {}).get('product_date') or ''
+        try:
+            return (now - datetime.fromisoformat(d).replace(
+                tzinfo=timezone.utc)).total_seconds() / 3600.0
+        except ValueError:
+            return None
+
+    # Sweep offsets across every high-frequency product; keep one record per
+    # timestamp, preferring the earlier product name in _MW_HIGH.
+    by_time = {}
+    for prod in _MW_HIGH:
+        for off in range(back):
+            rec = tcw.latest_product(tid, prod, offset=off)
+            age = _age(rec)
+            if age is None or age > max_age_h:
+                break                      # older still, no point walking on
+            by_time.setdefault(rec['product_date'], dict(rec, product=prod,
+                                                         _age=age))
+    if not by_time:
+        return None, None, None
+    passes = sorted(by_time.values(), key=lambda r: r['_age'])
+    newest = passes[0]
+
+    def _fam(rec):
+        return '91' if '91' in rec['product'] else '89'
+
+    # SAME FREQUENCY FIRST, and accept an older pair to get it. 89 GHz (AMSR2,
+    # GMI) and 91 GHz (SSMIS) render the same storm differently enough that a
+    # cross-frequency pair reads as structural change that never happened —
+    # tried it on Dolphin and the model correctly refused to compare them.
+    # JTWC's own call used two SSMIS 91 GHz passes 1h47m apart.
+    #
+    # Recency loses here on purpose. The newest pass is often the clipped one,
+    # and for core geometry a clean matched pair beats a fresh unreadable
+    # frame; `currency` still flags the age, and the infrared read is what
+    # covers the hours since. This is what "prefer usable over fresh" means.
+    # `coverage` is the share of the storm-centered domain the swath actually
+    # fills, and it is the clipped-pass detector I thought could not exist
+    # before reading the image. Dolphin's unusable 0319Z AMSR2 frame — the one
+    # that returned indeterminate on every field — is coverage 47; the clean
+    # F17 pass JTWC used is 99. Prefer well-covered passes, then relax, because
+    # a clipped pair is still better than one frame.
+    def _cov(r):
+        try:
+            return float(r.get('coverage') or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    for min_cov in (70.0, 0.0):
+        for i, newer in enumerate(passes):
+            if _cov(newer) < min_cov:
+                continue
+            for older in passes[i + 1:]:
+                gap = older['_age'] - newer['_age']
+                if gap > 8.0:
+                    break                  # sorted, so nothing closer follows
+                if (_fam(older) == _fam(newer) and gap >= 0.5
+                        and _cov(older) >= min_cov):
+                    return [older, newer], newer['_age'], gap
+
+    # No matched pair. Any two passes still beat one, if they are close enough.
+    prev = next((p for p in passes[1:] if 0.5 <= p['_age'] - newest['_age'] <= 14.0),
+                None)
+    if prev is not None:
+        return [prev, newest], newest['_age'], prev['_age'] - newest['_age']
+
+    # Only one pass. Fall back to the old behavior and pair it with 37 GHz from
+    # the same overpass, where the outer ring often closes before it does at 89.
+    recs = [newest]
+    for prod in _MW_LOW:
+        rec = tcw.latest_product(tid, prod, platform=newest.get('platform'))
+        age = _age(rec)
+        if age is not None and abs(age - newest['_age']) < 0.5:
+            recs.append(dict(rec, product=prod))
+            break
+    return recs, newest['_age'], None
+
+
+def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
+    """Read the newest microwave overpass for eyewall structure, or None.
+
+    None whenever anything is missing — no vision engine, no recent pass, the
+    image will not download, the model declines. Every one of those is a normal
+    outcome (microwave passes are intermittent, and a storm can go 12 h between
+    them), so this never raises and the discussion simply proceeds without it.
+    """
+    if fb_llm is None or not fb_llm.available("vision"):
+        return None
+    try:
+        import sat_tcweb as tcw
+    except Exception as e:                                # noqa: BLE001
+        log.warning("microwave: sat_tcweb unavailable (%s: %s)",
+                    type(e).__name__, e)
+        return None
+
+    try:
+        st = tcw.resolve_storm(storm_id)
+        if not st:
+            log.info("microwave: %s is not on the tcweb active list", storm_id)
+            return None
+        recs, age_h, gap_h = _mw_pick(tcw, st['id'], max_age_h)
+        if not recs:
+            log.info("microwave: no pass newer than %d h for %s",
+                     max_age_h, storm_id)
+            return None
+        images, used = [], []
+        for rec in recs:
+            im = tcw.download_image(rec, timeout=timeout)
+            if im is None:
+                continue
+            images.append(_mw_encode(im))
+            used.append(rec)
+        if not images:
+            return None
+    except Exception as e:                                # noqa: BLE001
+        log.warning("microwave fetch failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    labels = ", ".join(
+        f"{tcw.PRODUCT_CATALOG.get(r['product'], {}).get('label', r['product'])}"
+        f" from {tcw.PLATFORM_LABELS.get(r.get('platform'), r.get('platform'))}"
+        for r in used)
+    pair = gap_h is not None and len(used) > 1
+    when = ", then ".join(f"{r.get('product_date')}Z" for r in used)
+    res = fb_llm.complete(
+        system=_MW_SYS,
+        user=(f"{len(images)} image(s): {labels}, valid {when}"
+              + (f" (OLDEST FIRST, {gap_h:.1f} h apart — report structure from "
+                 f"the newest and the change between them)" if pair else
+                 " — a single overpass, so `change_since_previous` must be "
+                 "`indeterminate`")
+              + f", centered on {st.get('name') or storm_id}. Report the "
+                f"convective structure."),
+        schema=_MW_SCHEMA, max_tokens=4000, images=images, task="vision",
+        model_id=model_id)
+    if res is None:
+        return None
+
+    out = dict(res["data"])
+    out['observation_time'] = f"{used[-1].get('product_date')}Z"
+    out['age_hours'] = round(age_h, 1)
+    out['passes'] = len(used) if pair else 1
+    out['swath_coverage_pct'] = [r.get('coverage') for r in used]
+    out['trend_window_hours'] = round(gap_h, 1) if pair else None
+    out['products'] = labels
+    # State the currency IN THE DATA, not only in the prompt — the same trick
+    # observed_history uses for the RI threshold. Told in the section brief to
+    # age-qualify a stale pass, the model still wrote a 7.4-hour-old snapshot
+    # in the present tense and dropped the age; given a field that states the
+    # conclusion outright, it has nothing left to work out.
+    if age_h < 3.0:
+        out['currency'] = f"CURRENT — this pass is {age_h:.1f} h old."
+    else:
+        out['currency'] = (
+            f"STALE — this is a {age_h:.1f}-hour-old SNAPSHOT and NOT the "
+            f"current core state. Describe it in the past tense, give its "
+            f"age, and then use `infrared_structure` for what has happened "
+            f"since. Do not write it as the present configuration.")
+    # Label the provenance in the payload itself. This is a model reading an
+    # image, not an analyzed quantity like RMW, and the discussion has to be
+    # able to tell the reader which one it is leaning on.
+    out['source'] = ("AI reading of NRL passive-microwave imagery — an "
+                     "interpretation of a picture, not an analyzed measurement, "
+                     "and valid only for its observation time")
+    return out
+
+
+# ===========================================================================
+# INFRARED STRUCTURE (vision pre-pass, second instrument)
+# ===========================================================================
+# Microwave is the better instrument for the core and a far worse one for
+# CADENCE: passes come every 6-12 h, so between them the discussion is blind
+# exactly when it most wants to know what the core is doing. Geostationary IR
+# is every ten minutes and always there. The two answer different questions —
+# microwave says WHAT THE CORE IS, infrared says WHAT IT HAS BEEN DOING — and
+# the prompt keeps them apart, because an IR "eye" is a hole in the cloud top
+# and is not evidence of an eyewall.
+#
+# Two frames, not one. A single IR image says as little about trend as a single
+# b-deck fix, and trend is the whole reason to reach for this instrument. The
+# pair is pinned to ONE satellite: tcweb's offsets walk across platforms
+# (Himawari to GOES-18 partway down this storm's list), and comparing two
+# viewing geometries would read as a structure change that never happened.
+_GEO_PRODUCTS = ('IR-BD', 'Infrared', 'GeoColor')
+_GEO_BACK_OFFSET = 18                       # ~3 h at the 10-minute cadence
+# Water vapor, added because the window channels above cannot answer the
+# question they kept being asked. A warm gap in an IR shield looks the same
+# whether it is dry air or the moat of an eyewall replacement, and on Dolphin
+# this module called a moat "mid-level dry air entrainment" off exactly that
+# ambiguity. 6.9 um images the mid-level moisture directly, so a real
+# intrusion shows as a warm, dry region continuous with the environment rather
+# than as a hole beside the eyewall.
+_GEO_WV = ('WV', 'WV-Lower', 'WV-Upper')
+
+_GEO_SYS = (
+    "You are reading geostationary infrared imagery of a tropical cyclone to "
+    "report its CLOUD-TOP structure and how it has changed. Report only what "
+    "the images show.\n\n"
+    "You are given two frames of the same storm from the SAME satellite, "
+    "oldest first, a few hours apart. Their exact times are in the user "
+    "message. Infrared maps cloud-top temperature: the coldest, highest tops "
+    "are the brightest or most saturated colors, and colder tops mean deeper, "
+    "more vigorous convection. The IR-BD enhancement is the Dvorak curve, "
+    "where each color step is a specific temperature band.\n\n"
+    "WHAT TO REPORT. The overall pattern: a central dense overcast is a solid "
+    "cold shield over the center with no eye; an eye pattern has a warm hole "
+    "in that shield; a curved band wraps only partway around; a shear pattern "
+    "has the low-level center displaced to the edge of, or outside, the cold "
+    "tops. Whether the cold shield is symmetric about the center or one-sided. "
+    "Whether the coldest tops have grown, held, or warmed between the frames — "
+    "this trend is the main thing these two images are for. Any dry slot or "
+    "notch cutting into the shield.\n\n"
+    "THE FRAMES ARE THE SAME SCALE. Every frame here is storm-centered at one "
+    "fixed resolution and identical pixel dimensions, so an apparent change in "
+    "the size of the eye or the cold shield between them is a REAL change and "
+    "you should report it as one. Do not discount a size difference as a zoom "
+    "or rescaling artifact; there is none. What does move between frames is "
+    "the geography underneath, because the frame follows the cyclone — so the "
+    "latitude and longitude labels shift, and more of one direction comes into "
+    "view as the storm travels. Compare the storm to itself, not to the "
+    "coordinate grid.\n\n"
+    "THE LAST FRAME, WHEN THERE ARE THREE, IS WATER VAPOR — a different "
+    "channel answering a different question, and its time is in the user "
+    "message. Around 6.9 micrometers the image is mid-level MOISTURE rather "
+    "than cloud top: warm tones are dry, subsiding air and cool tones are "
+    "moist. Use it, and only it, for `dry_air`.\n"
+    "  A DRY INTRUSION IS NOT A GAP IN THE CLOUD SHIELD. Real dry air appears "
+    "in water vapor as a broad warm, dry region that is CONTINUOUS with the "
+    "drier environment outside the storm and spirals inward from it. If the "
+    "warm feature does not connect outward to environmental dry air, it is not "
+    "an intrusion, whatever it looks like in infrared. Report `dry air in the "
+    "surrounding environment, not reaching the core` when the dry air is "
+    "clearly there but held at a distance — that is the common case and it is "
+    "a different forecast from an intrusion.\n"
+    "  A WARM GAP BESIDE THE EYEWALL IS A MOAT UNTIL PROVEN OTHERWISE. During "
+    "an eyewall replacement the ring of suppressed convection between the "
+    "inner and outer eyewalls reads in infrared as exactly the warm notch a "
+    "dry slot would — this is a known trap and it has already caught this "
+    "product. A warm feature within roughly 60 nm of the center, curved around "
+    "it, is structural, and belongs in your description as a possible moat "
+    "rather than in `dry_air`. Only call it dry air if the water vapor frame "
+    "shows it connected to the environment.\n"
+    "  With no water vapor frame, `dry_air` is `indeterminate (no water vapor "
+    "frame)`. Do not answer it from the infrared.\n\n"
+    "AN INFRARED EYE IS NOT AN EYEWALL. What you see is the cloud top. A warm "
+    "spot in the shield means the cirrus has cleared over the center, which "
+    "often accompanies a real eyewall but is not the same observation and is "
+    "not evidence of one — infrared cannot see through the canopy to the "
+    "convective rings beneath. Never report eyewall count, concentric "
+    "structure, a moat, or eyewall shape from these images; those are "
+    "microwave questions and another reading covers them. Describe the eye "
+    "you can see in the cloud top and stop there.\n\n"
+    "Do not forecast, do not estimate intensity, and do not infer anything the "
+    "images do not show. If the storm is off the limb of the disk, the frames "
+    "are at different zooms, or the structure is ambiguous, say "
+    "'indeterminate' and explain why — an honest non-answer is worth more "
+    "here than a guess."
+)
+
+_GEO_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "pattern": {
+            "type": "string",
+            "enum": ["eye pattern", "central dense overcast (no eye)",
+                     "curved band", "shear pattern (center displaced or "
+                     "exposed)", "disorganized", "indeterminate"]},
+        "ir_eye": {
+            "type": "string",
+            "enum": ["distinct warm eye", "ragged or partly filled eye",
+                     "cloud-filled eye", "no eye in the cloud top",
+                     "indeterminate"]},
+        "symmetry": {
+            "type": "string",
+            "enum": ["symmetric", "moderately asymmetric",
+                     "strongly one-sided", "indeterminate"]},
+        # Enum values stay plain ASCII, like the microwave schema's. The model
+        # has to reproduce one of these byte-for-byte under the json_schema
+        # constraint, and there is no reason to make that string harder than
+        # it needs to be — or to grep for later.
+        "convective_trend": {
+            "type": "string",
+            "enum": ["deepening (colder tops, expanding shield)",
+                     "steady", "warming (eroding or contracting shield)",
+                     "indeterminate"]},
+        # Was a boolean, which is what let a moat be recorded as a dry slot.
+        # The distinction is now forced: dry air has to be visible AS dry air
+        # in the water-vapor frame, not inferred from a gap in a cloud shield.
+        "dry_air": {
+            "type": "string",
+            "enum": ["none evident",
+                     "dry air in the surrounding environment, not reaching "
+                     "the core",
+                     "a dry intrusion is wrapping into the circulation",
+                     "indeterminate (no water vapor frame)"]},
+        "description": {"type": "string"},
+        "confidence": {"type": "string",
+                       "enum": ["high", "moderate", "low"]},
+    },
+    "required": ["pattern", "ir_eye", "symmetry", "convective_trend",
+                 "dry_air", "description", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _geo_pair(tcw, tid, max_age_h):
+    """Two frames of one product from ONE satellite, oldest first, plus the
+    hours between them. Returns (records, age_h, gap_h) or (None, None, None).
+
+    A single frame is accepted (gap None) when no usable earlier one exists —
+    pattern and symmetry still read fine off it; only the trend is lost.
+    """
+    now = datetime.now(timezone.utc)
+
+    def _age(rec):
+        d = (rec or {}).get('product_date') or ''
+        try:
+            return (now - datetime.fromisoformat(d).replace(
+                tzinfo=timezone.utc)).total_seconds() / 3600.0
+        except ValueError:
+            return None
+
+    for prod in _GEO_PRODUCTS:
+        newest = tcw.latest_product(tid, prod)
+        age = _age(newest)
+        if age is None or age > max_age_h:
+            continue
+        newest = dict(newest, product=prod)
+        # Same platform, or the "before" frame is a different viewing angle
+        # and every apparent change is an artifact of the move.
+        older = tcw.latest_product(tid, prod, offset=_GEO_BACK_OFFSET,
+                                   platform=newest.get('platform'))
+        older_age = _age(older)
+        if older_age is not None and 1.0 <= (older_age - age) <= 8.0:
+            return ([dict(older, product=prod), newest], age, older_age - age)
+        return ([newest], age, None)
+    return None, None, None
+
+
+def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
+    """Read the newest geostationary IR frames for cloud-top structure, or None.
+
+    Same contract as microwave_structure: None on any missing piece, never
+    raises. `max_age_h` is deliberately tight — geo imagery arrives every ten
+    minutes, so anything hours old means the feed is broken, not that the storm
+    is between passes, and a stale frame is worse than no frame here.
+    """
+    if fb_llm is None or not fb_llm.available("vision"):
+        return None
+    try:
+        import sat_tcweb as tcw
+    except Exception as e:                                # noqa: BLE001
+        log.warning("infrared: sat_tcweb unavailable (%s: %s)",
+                    type(e).__name__, e)
+        return None
+
+    try:
+        st = tcw.resolve_storm(storm_id)
+        if not st:
+            log.info("infrared: %s is not on the tcweb active list", storm_id)
+            return None
+        recs, age_h, gap_h = _geo_pair(tcw, st['id'], max_age_h)
+        if not recs:
+            log.info("infrared: no frame newer than %d h for %s",
+                     max_age_h, storm_id)
+            return None
+        # One current water-vapor frame after the infrared pair. Pinned to the
+        # same platform so the geometry matches, and appended LAST because the
+        # prompt addresses it positionally.
+        wv = None
+        for prod in _GEO_WV:
+            cand = tcw.latest_product(st['id'], prod,
+                                      platform=recs[-1].get('platform'))
+            wv_age = None
+            if cand:
+                try:
+                    wv_age = (datetime.now(timezone.utc) - datetime.fromisoformat(
+                        cand['product_date']).replace(
+                            tzinfo=timezone.utc)).total_seconds() / 3600.0
+                except ValueError:
+                    wv_age = None
+            if wv_age is not None and wv_age <= max_age_h:
+                wv = dict(cand, product=prod)
+                break
+
+        images, used = [], []
+        for rec in recs + ([wv] if wv else []):
+            im = tcw.download_image(rec, timeout=timeout)
+            if im is None:
+                continue
+            images.append(_mw_encode(im))
+            used.append(rec)
+        if not images:
+            return None
+        has_wv = wv is not None and used and used[-1] is wv
+    except Exception as e:                                # noqa: BLE001
+        log.warning("infrared fetch failed (%s: %s)", type(e).__name__, e)
+        return None
+
+    ir_used = [r for r in used if r is not wv]
+    spec = tcw.PRODUCT_CATALOG.get(ir_used[-1]['product'], {}) if ir_used else {}
+    label = "{} from {}".format(
+        spec.get('label', (ir_used[-1]['product'] if ir_used else '?')),
+        tcw.PLATFORM_LABELS.get((ir_used[-1] if ir_used else {}).get('platform'),
+                                (ir_used[-1] if ir_used else {}).get('platform')))
+    when = ", then ".join(f"{r.get('product_date')}Z" for r in ir_used)
+    res = fb_llm.complete(
+        system=_GEO_SYS,
+        user=(f"{len(ir_used)} infrared frame(s): {label}, valid {when} "
+              f"(oldest first)"
+              + (f", {gap_h:.1f} h apart" if gap_h and len(ir_used) > 1 else "")
+              + (". LAST FRAME is water vapor: {} valid {}Z — use it for "
+                 "`dry_air`.".format(
+                     tcw.PRODUCT_CATALOG.get(wv['product'], {}).get(
+                         'label', wv['product']),
+                     wv.get('product_date')) if has_wv else
+                 ". No water vapor frame was available, so `dry_air` must be "
+                 "`indeterminate (no water vapor frame)`.")
+              + f" Centered on {st.get('name') or storm_id}. Report the "
+                f"cloud-top structure"
+              + (f" and the trend across those {gap_h:.1f} h."
+                 if gap_h and len(ir_used) > 1 else
+                 " — only one infrared frame, so `convective_trend` must be "
+                 "`indeterminate`.")),
+        schema=_GEO_SCHEMA, max_tokens=4000, images=images, task="vision",
+        model_id=model_id)
+    if res is None:
+        return None
+
+    out = dict(res["data"])
+    out['observation_time'] = f"{used[-1].get('product_date')}Z"
+    out['age_hours'] = round(age_h, 1)
+    out['frames'] = len(ir_used)
+    out['water_vapor_frame'] = (
+        "{} valid {}Z".format(
+            tcw.PRODUCT_CATALOG.get(wv['product'], {}).get('label',
+                                                           wv['product']),
+            wv.get('product_date')) if has_wv else None)
+    out['trend_window_hours'] = round(gap_h, 1) if gap_h else None
+    out['product'] = label
+    out['source'] = ("AI reading of geostationary infrared imagery — CLOUD-TOP "
+                     "structure only. Infrared cannot see through the cirrus "
+                     "canopy, so this says nothing about eyewall count, "
+                     "concentric structure or eyewall shape; only "
+                     "`microwave_structure` speaks to those.")
+    return out
 
 
 def fetch_advisory_text(url, timeout=20):
@@ -872,6 +1901,68 @@ def fetch_jtwc_warning(storm_id, timeout=20):
         except Exception:
             continue
     return ""
+
+
+def fetch_official_reasoning(storm_id, agency, storm=None, timeout=20):
+    """The warning agency's own reasoning product, or "".
+
+    JTWC's Prognostic Reasoning (WDPN) and NHC's Forecast Discussion (TCD) are
+    the same thing under different names: the meteorologist's argument behind
+    the numbers. Both are US Government works and carry no copyright, so this
+    is a question of product integrity rather than permission — see the rules
+    in the system prompt, which allow the OBSERVATIONS these carry and forbid
+    adopting their conclusions.
+
+    They earn their place by holding things FrostByte cannot compute at all:
+    agency Dvorak fixes, CIMSS SATCON and ADT, ocean heat content (there is no
+    public STIPS for the JTWC basins), scatterometer and SAR wind retrievals,
+    and named synoptic features.
+    """
+    if agency == 'NHC':
+        return fetch_advisory_text(
+            ((storm or {}).get('discussion_url') or ""), timeout=timeout)
+    p = _split_id(storm_id)
+    if not p:
+        return ""
+    b, n, y = p
+    u = f"https://www.metoc.navy.mil/jtwc/products/{b}{n}{y[2:]}prog.txt"
+    try:
+        r = requests.get(u, headers=_HDRS, verify=False, timeout=timeout)
+        if r.status_code == 200 and 'PROGNOSTIC REASONING' in r.text.upper():
+            return re.sub(r'\n{3,}', '\n\n', r.text).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _product_age_h(text):
+    """Hours since a WMO-headed text product was issued, or None.
+
+    Both agencies stamp the header the same way — 'WDPN31 PGTW 010300',
+    'WTPZ42 KNHC 011455' — day, hour, minute in UTC after the originator.
+    Worth extracting because a reasoning product is a snapshot like everything
+    else here, and a six-hour-old discussion can be behind FrostByte's own
+    satellite reads rather than ahead of them.
+    """
+    m = re.search(r'\b[A-Z]{4}\s+(\d{2})(\d{2})(\d{2})\b', (text or "")[:300])
+    if not m:
+        return None
+    dd, hh, mm = (int(x) for x in m.groups())
+    now = datetime.now(timezone.utc)
+    try:
+        t = now.replace(day=dd, hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        return None
+    if t > now + timedelta(hours=6):        # stamped last month, not next
+        t -= timedelta(days=28)
+    age = (now - t).total_seconds() / 3600.0
+    # A warning's DTG is its SYNOPTIC time and it goes out ahead of it — the
+    # 010900Z warning was on the server at 0820Z, which is a legitimate -0.6 h.
+    # Clamp rather than report a negative age, which would read as nonsense
+    # wherever it lands and would make the currency line say "issued -0.6 h
+    # ago". Only small look-aheads are plausible; the month-rollover case above
+    # already caught the rest.
+    return round(max(0.0, age), 1)
 
 
 def parse_jtwc_forecast(warning_text, basin='WP'):
@@ -997,7 +2088,7 @@ def _watches_warnings(advisory_text):
 # ===========================================================================
 # GATHER
 # ===========================================================================
-def gather(storm):
+def gather(storm, microwave=True, infrared=True):
     """Everything the discussion reasons over, for one storm."""
     sid = storm['id']
     a_txt, b_txt = fetch_adeck(sid), fetch_bdeck(sid)
@@ -1028,6 +2119,10 @@ def gather(storm):
     adv = ("" if agency == 'JTWC'
            else fetch_advisory_text(storm.get('advisory_url', '')))
     jtwc_txt = fetch_jtwc_warning(sid) if agency == 'JTWC' else ""
+    # The warning agency's own reasoning. Read for the OBSERVATIONS it carries
+    # that FrostByte cannot compute — agency Dvorak, CIMSS, ocean heat content,
+    # scatterometer and SAR — never for its conclusions. Rules are in _SYS.
+    official = fetch_official_reasoning(sid, agency, storm)
 
     # No OFCL in a JTWC deck — the official forecast lives in the warning
     # prose. Parse it and re-base it onto the guidance cycle's valid times so
@@ -1072,13 +2167,42 @@ def gather(storm):
           flush=True)
     env = fetch_env_derived(ofcl, cycle)
 
+    # Core structure. The b-deck half is free and always attempted; the
+    # microwave half costs a fetch and a vision call, so it is skippable.
+    struct = core_structure(b_rows) if b_rows else None
+    mw = None
+    if microwave:
+        print("PROGRESS: 35 Checking microwave imagery for eyewall structure",
+              flush=True)
+        mw = microwave_structure(sid)
+    ir = None
+    if infrared:
+        print("PROGRESS: 40 Reading infrared imagery for the convective trend",
+              flush=True)
+        ir = infrared_structure(sid)
+
     cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
            'movement_dir': storm.get('movement_dir'),
            'movement_kt': storm.get('movement_kt')}
-    fallback = _bdeck_current(b_rows) if b_rows else {}
-    for k, v in fallback.items():
-        if cur.get(k) is None:
+    bdeck_cur = _bdeck_current(b_rows) if b_rows else {}
+    # Which source is authoritative depends on the agency, and getting this
+    # backwards puts a different intensity in the card header than in the
+    # discussion body — the b-deck said 130 kt for DOLPHIN (matching JTWC's own
+    # warning) while the tcweb listing still said 135, and the header printed
+    # the 135 the text never mentioned.
+    #   NHC  — `storm` IS the advisory (CurrentStorms.json). It wins; the
+    #          b-deck only fills gaps.
+    #   JTWC — `storm` is NRL's tcweb active-storm listing, a convenience feed
+    #          that lags the warning. The b-deck BEST fix is the analysis of
+    #          record, so it wins and the listing fills gaps.
+    # `agency` is derived from the storm id above, so this holds even for a
+    # caller that hands us a bare dict with no agency key (the GUI does).
+    bdeck_wins = (agency == 'JTWC')
+    for k, v in bdeck_cur.items():
+        if v is None:
+            continue
+        if bdeck_wins or cur.get(k) is None:
             cur[k] = v
 
     return {
@@ -1113,11 +2237,44 @@ def gather(storm):
         #             adds steering flow everywhere.
         'environment_ships': _trim_ships(ships, TAUS),
         'environment_derived': env,
+        # Core structure — how big the inner core is and how many eyewalls it
+        # has. Two sources again, both non-fatal when absent:
+        #   core_structure       — b-deck RMW / eye / wind radii and their
+        #                          trends. Every basin, no extra fetch.
+        #   microwave_structure  — a vision read of the newest 89/37 GHz
+        #                          overpass. Claude-only, intermittent by
+        #                          nature, and often several hours old.
+        #   infrared_structure   — a vision read of two geostationary IR
+        #                          frames. Claude-only, but always current;
+        #                          this is what covers the gap between
+        #                          microwave passes, and the only source of a
+        #                          convective TREND.
+        'core_structure': struct,
+        'microwave_structure': mw,
+        'infrared_structure': ir,
         'intensity_chips_ensemble': chips,
         'watches_warnings': _watches_warnings(adv),
         # For JTWC storms this excerpt IS the official current product —
         # warning position, motion, intensity, seas and the forecast table.
         'jtwc_warning': jtwc_txt[:1800],
+        'official_reasoning': official[:4000] or None,
+        **({'official_reasoning_source': (
+            "JTWC Prognostic Reasoning (WDPN)" if agency == 'JTWC'
+            else "NHC Forecast Discussion (TCD)"),
+            'official_reasoning_age_hours': _product_age_h(official),
+            # Same discipline the microwave block carries: a reasoning product
+            # is a snapshot, and this app's satellite reads are often NEWER
+            # than it. Say so rather than letting it read as the current word.
+            'official_reasoning_currency': (
+                "This discussion was issued {} h ago. Anything in it about the "
+                "storm's CURRENT structure describes that moment, not now — "
+                "`infrared_structure`, and often `microwave_structure`, are "
+                "more recent. Where they disagree with it, the newer "
+                "observation is newer, and say which you are quoting."
+                .format(_product_age_h(official))
+                if (_product_age_h(official) or 0) >= 3 else
+                "Issued {} h ago — current.".format(_product_age_h(official))),
+            } if official else {}),
         **({'official_forecast_note': ofcl_note} if ofcl_note else {}),
         **({'intensity_guidance_note': intens_note} if intens_note else {}),
     }
@@ -1128,8 +2285,13 @@ def gather(storm):
 # ===========================================================================
 _SCHEMA = {
     "type": "object",
-    "properties": {k: {"type": "string"} for k, _l in SECTIONS},
-    "required": [k for k, _l in SECTIONS],
+    "properties": dict(
+        {k: {"type": "string"} for k, _l in SECTIONS},
+        x_lead={"type": "string"},
+        x_thread={"type": "array", "items": {"type": "string"}},
+        alt_text={"type": "string"},
+    ),
+    "required": [k for k, _l in SECTIONS] + ["x_lead", "x_thread", "alt_text"],
     "additionalProperties": False,
 }
 
@@ -1161,21 +2323,125 @@ _SYS = (
     "mean 850-500-300 hPa flow through a 3-7 degree annulus — the deep-layer "
     "current the vortex is embedded in), `shear_kt` and `shear_dir_deg` "
     "(200-850 hPa, direction the shear vector points TOWARD), "
-    "`midlevel_rh_pct` (700-500 hPa), and `sst_c` (water-only, within "
-    "150 nm). Available in EVERY basin.\n"
+    "`midlevel_rh_pct` (700-500 hPa), `sst_c` (water-only, within "
+    "150 nm), and `dist_to_land_nm` (nearest land, searched within ~450 nm — "
+    "read `dist_to_land_note`, because a tau with no entry means no land was "
+    "found in range, which is information, not a gap). Available in EVERY "
+    "basin.\n"
     "  `environment_ships` — NHC's SHIPS text, NHC basins only. Adds ocean "
     "heat content, potential intensity (the thermodynamic ceiling), "
-    "upper-level divergence and distance to land.\n\n"
+    "upper-level divergence and distance to land.\n"
+    "  `core_structure` — the b-deck's record of the core's SIZE: `rmw_nm` "
+    "(radius of maximum wind, i.e. where the eyewall is), `eye_diameter_nm`, "
+    "and the mean/maximum radius of 34-, 50- and 64-kt winds, per fix, with "
+    "12- and 24-hour changes. Any field may be null where nobody analyzed it. "
+    "`structure_reference` inside it states what each field is and the "
+    "published climatology — those are inputs to your reasoning, not "
+    "findings.\n"
+    "  `microwave_structure` — present only when a recent passive-microwave "
+    "overpass existed: a reading of the 89/91 GHz (and sometimes 37 GHz) image "
+    "giving `eyewall_structure` (how many rings), `eyewall_shape` (the geometry "
+    "of the inner ring — a SEPARATE axis from the ring count), `moat_present`, "
+    "ring radii and a `confidence`. Read its `source` field and honor it — this "
+    "is an interpretation of an image, valid at its `observation_time`, and "
+    "`age_hours` tells you how stale it is. `currency` states outright whether "
+    "the pass is current or a stale snapshot — follow what it says.\n"
+    "  `infrared_structure` — a reading of two geostationary infrared frames "
+    "giving `pattern`, `ir_eye`, `symmetry`, `convective_trend` and a "
+    "`confidence`, with `trend_window_hours` for the span the trend covers, "
+    "plus `dry_air` judged from a water-vapor frame (`water_vapor_frame` names "
+    "it, and is null when none was available). This is CLOUD-TOP structure and "
+    "it is nearly always current, because geostationary imagery arrives every "
+    "ten minutes.\n\n"
+    "DRY AIR IS A CLAIM YOU MUST EARN, NOT A DEFAULT EXPLANATION. A warm gap "
+    "in an infrared cloud shield and a mid-level dry intrusion look identical, "
+    "and so does the MOAT between concentric eyewalls during a replacement "
+    "cycle. This product has already made that mistake once: it read a warm "
+    "notch beside the eyewall as dry-air entrainment when the storm was in an "
+    "eyewall replacement, and the moisture fields never supported it. So:\n"
+    "  Assert dry air only when `dry_air` says so from the water-vapor frame, "
+    "or when `midlevel_rh_pct` is genuinely low — the 40s or below. RH in the "
+    "50s or 60s is mediocre, not dry: it is enough to limit convection at the "
+    "cyclone's periphery and nowhere near enough to carve into an intense "
+    "core, so do not use it to explain a weakening inner core.\n"
+    "  A warm feature close to the center, curved around it, is more likely "
+    "structural than thermodynamic, and if there is any sign of a replacement "
+    "cycle it is a moat until the moisture fields say otherwise. Name it as "
+    "the moat, not as dry air.\n"
+    "  When `dry_air` reports environmental dry air NOT reaching the core, "
+    "that is a real and different finding — it caps how far the wind field can "
+    "build without being what is weakening the middle. Say it that way.\n\n"
+    "  `official_reasoning` — the warning agency's own reasoning product, "
+    "named in `official_reasoning_source`: JTWC's Prognostic Reasoning or "
+    "NHC's Forecast Discussion. It is here for one purpose, and the rules "
+    "around it are strict.\n"
+    "    WHAT IT IS FOR. It carries OBSERVATIONS this app cannot make at all: "
+    "agency Dvorak fixes and their T-numbers, CIMSS SATCON and ADT estimates, "
+    "ocean heat content (there is no public STIPS for the JTWC basins), "
+    "scatterometer and SAR wind retrievals, significant wave height, and named "
+    "synoptic features. Take those freely and USE them — they are the best "
+    "data in the payload for what they cover, and several of them close gaps "
+    "the discipline rules above would otherwise force you to leave open.\n"
+    "    ATTRIBUTE EVERY ONE. Any fact you take from it must be marked as "
+    "theirs in the sentence that uses it — 'JTWC's agency Dvorak fixes are "
+    "T6.5', 'NHC notes ocean heat content of', 'a scatterometer pass they cite "
+    "at'. A reader must never be unable to tell which observations are "
+    "FrostByte's and which are the agency's.\n"
+    "    DO NOT ADOPT THEIR ARGUMENT. This product exists to reason "
+    "independently from the guidance, and a paraphrase of the official "
+    "discussion is worth nothing. Never restate their conclusions as your own "
+    "reasoning, never reuse their structure, and never let their forecast "
+    "replace the argument you build from the data. When they have concluded "
+    "something you could not — an eyewall replacement they diagnosed from "
+    "imagery you were not given, a synoptic feature you cannot see — you may "
+    "report it, attributed and as THEIR assessment, and then say what your own "
+    "fields show and whether the two agree. 'JTWC assesses X; the b-deck here "
+    "shows Y' is honest and useful. Silently arriving at X is not.\n"
+    "    WHERE YOU DISAGREE, SAY SO PLAINLY and give your reason from the "
+    "data. They are the official forecast and you are not, so a disagreement "
+    "is worth flagging rather than hiding — but flag it as a disagreement with "
+    "the official product, not as a correction of it.\n\n"
+    "THE TWO SATELLITE READS ANSWER DIFFERENT QUESTIONS — do not merge them. "
+    "Microwave sees through the cirrus to the convective rings, so it and only "
+    "it can speak to eyewall count, concentric structure, a moat, or eyewall "
+    "shape. Infrared sees the top of the canopy, so `ir_eye` describes a warm "
+    "hole in the cloud shield and is NOT evidence of an eyewall, of a "
+    "replacement cycle, or of their absence — a storm can have a beautiful IR "
+    "eye and a double eyewall underneath at the same time. What infrared "
+    "uniquely gives you is RECENCY and TREND: it covers the hours since the "
+    "last microwave pass, and `convective_trend` is the only measure in the "
+    "whole payload of whether convection is deepening or eroding right now. "
+    "Use it that way. When the microwave read is hours old, say what the core "
+    "looked like then, then use the infrared to say what has happened since — "
+    "that pairing is the strongest structural statement you can make, and it "
+    "is the reason both blocks are here.\n\n"
     "REASON LIKE A FORECASTER, FROM THOSE FIELDS:\n"
     "  STEERING AND TRACK. The steering flow is your window onto the "
     "synoptic pattern, and you may reason from it explicitly. Deep-layer "
     "flow toward the west or WNW at low latitude means the cyclone is on "
     "the equatorward side of a subtropical ridge, and the ridge lies "
-    "poleward of the track. A steering vector that backs toward the north "
-    "and weakens with time is the signature of a WEAKNESS or break in that "
-    "ridge — the classic recurvature setup — and the tau at which "
-    "`steering_toward` starts turning poleward is your best estimate of "
-    "when recurvature begins. A steering magnitude that collapses means the "
+    "poleward of the track.\n"
+    "    WHICH WAY THE VECTOR TURNS IS THE WHOLE ARGUMENT, so read it "
+    "carefully before naming a pattern. What matters is not that "
+    "`steering_toward` changes but WHICH WAY, and there are two opposite "
+    "cases:\n"
+    "      Turning POLEWARD — toward the north, i.e. W to WNW to NW to N — "
+    "and especially weakening as it does, is the signature of a WEAKNESS or "
+    "break in the ridge. That is the classic recurvature setup, and the tau "
+    "where the turn begins is your best estimate of when recurvature "
+    "starts.\n"
+    "      Turning EQUATORWARD — away from the north, i.e. NW to WNW to W — "
+    "is the OPPOSITE: the ridge is building or extending westward and "
+    "asserting itself, driving the cyclone farther west. This is a "
+    "STRENGTHENING ridge, NOT a weakness, and it argues AGAINST recurvature "
+    "in the forecast period.\n"
+    "    Do not name a weakness, a break, or recurvature merely because the "
+    "vector is rotating — a vector rotating toward the west means precisely "
+    "the reverse. State the direction it turns and the tau, then say which "
+    "of the two cases that is, and never pair 'weakness in the ridge' with "
+    "a forecast of more westward motion: those two statements contradict "
+    "each other.\n"
+    "    A steering magnitude that collapses means the "
     "cyclone is approaching a col or saddle between features, where track "
     "guidance always diverges and forecast skill falls off a cliff. Say "
     "which of these the numbers show, name the tau, and connect it to where "
@@ -1192,6 +2458,54 @@ _SYS = (
     "and dry air plus shear is a far more damaging combination than either "
     "alone. Warm water (`sst_c` at or above 28 C) sustains a mature "
     "cyclone; below about 26 C the heat flux no longer supports one.\n"
+    "  INNER-CORE STRUCTURE AND EYEWALL REPLACEMENT. A cyclone's peak wind is "
+    "set as much by the geometry of its core as by its environment, and you are "
+    "given enough to reason about that geometry — so do. The question worth "
+    "asking of any intense cyclone is whether an EYEWALL REPLACEMENT CYCLE is "
+    "underway, because it changes the intensity forecast in a way no "
+    "environmental field predicts: the storm weakens while the environment "
+    "stays favorable, and it does so temporarily.\n"
+    "    The direct evidence is `microwave_structure`. Two concentric "
+    "convective rings separated by a moat IS a concentric eyewall — say so "
+    "plainly, and give the ring radii. A single closed eyewall is evidence "
+    "AGAINST a cycle being underway at that observation time, and worth "
+    "stating as such when the intensity is otherwise wobbling.\n"
+    "    EYEWALL SHAPE IS A DIFFERENT PHENOMENON — do not confuse the two. "
+    "`eyewall_shape` describes the geometry of ONE ring; `eyewall_structure` "
+    "counts the rings. A polygonal eyewall — elliptical, triangular, square — "
+    "is the barotropic instability of a thin, intense vorticity ring breaking "
+    "down into mesovortices, where the reported wavenumber is the number of "
+    "sides. It is NOT an eyewall replacement cycle and must never be reported "
+    "as one, or as evidence for one. What it does tell you is that the core is "
+    "tight and strong, since a weak or ragged ring does not go unstable that "
+    "way, and that the mesovortices are mixing high-vorticity air into the eye "
+    "— which shows up as short-period intensity and pressure wobbles rather "
+    "than a trend. A polygonal eyewall on a cyclone whose RMW is steady or "
+    "contracting is a well-organized core, not a decaying one. Report it where "
+    "the data shows it, name the shape, and keep it distinct from the "
+    "replacement-cycle argument.\n"
+    "    The indirect evidence is `core_structure`, and it is the whole story "
+    "when no microwave pass is available. An eyewall replacement writes a "
+    "signature there: `rmw_nm` jumps OUTWARD as the outer ring takes over, "
+    "while the peak wind falls and the 34- and 50-kt radii EXPAND. That "
+    "combination — weakening at the center, growing at the edges — is the "
+    "discriminator. Environmental weakening from shear, dry air or cool water "
+    "does the opposite: the wind field decays with the peak. So when vmax is "
+    "falling and the wind radii are broadening over warm water in low shear, "
+    "the structural explanation is the better one, and when vmax is falling "
+    "while the wind field shrinks, it is not — say which, and say why.\n"
+    "    DISCIPLINE ON THIS POINT. Name the numbers you are reasoning from: the "
+    "RMW change, the wind-radii change, the intensity in the window. Respect "
+    "the climatology in `structure_reference` — a cycle in a 70-kt storm is not "
+    "a reasonable inference no matter what the radii do, and you should reach "
+    "for a structural explanation only when the intensity supports one. Match "
+    "your language to your evidence: microwave showing concentric rings lets "
+    "you state it; the b-deck signature alone supports 'consistent with' or "
+    "'the structural evidence suggests', not a declaration. If neither block "
+    "shows anything, do not raise the subject — silence is the correct output "
+    "when there is no evidence, and an eyewall replacement invented to explain "
+    "an intensity wobble is exactly the storytelling this product must not "
+    "do.\n"
     "  THE INTENSITY ARGUMENT. Build it from the fields, then check the "
     "aids against it: potential intensity below the current wind caps the "
     "storm regardless of everything else; falling ocean heat content or SST "
@@ -1221,10 +2535,10 @@ _SYS = (
     "DISCIPLINE — this is what separates reasoning from storytelling. Every "
     "mechanism you assert must be traceable to a supplied number, and you "
     "should name that number when you assert it. You may infer a ridge, a "
-    "weakness, a col, recurvature timing, or a downshear convective "
-    "asymmetry FROM the steering and shear fields, because those fields are "
-    "the evidence for them. You may NOT invent a trough interaction, an "
-    "eyewall replacement cycle, a dry-air intrusion, a binary interaction "
+    "weakness, a col, recurvature timing, a downshear convective asymmetry, or "
+    "an eyewall replacement cycle FROM the steering, shear and structure "
+    "fields, because those fields are the evidence for them. You may NOT "
+    "invent a trough interaction, a dry-air intrusion, a binary interaction "
     "or an outflow channel that no supplied field shows. If both diagnostic "
     "blocks are absent, say the environmental fields were unavailable, keep "
     "the reasoning to what the aids and the observed trend show, and name "
@@ -1236,20 +2550,73 @@ _SYS = (
     "headline: one sentence — the storm, its current intensity, and the single "
     "most consequential thing about the forecast. "
     "current_state: intensity, motion and the recent trend, including whether it "
-    "meets rapid intensification or weakening. "
+    "meets rapid intensification or weakening, and — for an intense cyclone — "
+    "what the core structure looks like: eyewall configuration from microwave "
+    "if there is a recent pass, and whether the wind field is growing or "
+    "contracting. When `microwave_structure` is more than about three hours "
+    "old, do not present it as the current state — say what the core looked "
+    "like at its `observation_time`, give the age, and then use "
+    "`infrared_structure` to say what has happened since. That sequence is the "
+    "point of carrying both instruments; a stale microwave read stated as "
+    "present tense is the error to avoid. "
     "track: LEAD WITH THE STEERING — what the deep-layer flow says is moving "
     "this cyclone, what that implies about the ridge or weakness governing "
     "it, and when that pattern changes. Then use the guidance spread as "
     "evidence: who is left or right of the official track, by how far, and "
     "whether the environment explains the split. "
     "intensity: LEAD WITH THE ENVIRONMENT — shear magnitude and trend, "
-    "moisture, ocean, and any thermodynamic ceiling — then say what the "
+    "moisture, ocean, and any thermodynamic ceiling — then the core structure "
+    "where the storm is strong enough for it to matter, including an eyewall "
+    "replacement cycle where the evidence supports one and what it implies for "
+    "the timing of the next intensity change. Then say what the "
     "aids support and whether the environment backs the official forecast "
     "or argues against it. "
     "hazards: land threats implied by the track and any watches/warnings given. "
+    "A broadening wind field matters here even when the peak wind falls — it "
+    "widens the footprint of damaging wind and surge. "
+    "Quantify land proximity with `dist_to_land_nm` where it exists, and where "
+    "it is absent say the cyclone stays beyond that search radius rather than "
+    "implying a specific approach. Each entry belongs to ITS OWN tau — a "
+    "distance listed at 120 h describes where the track is at 120 h, never "
+    "where the cyclone is now, so quote it with its tau attached. You have NO "
+    "coastline geometry and NO place "
+    "names beyond what the data hands you: never convert a latitude or "
+    "longitude into a distance from land, a landfall point or a 'closest "
+    "approach', and never name a country, island or coastline the data has not "
+    "named. A forecast position is a position, not a proximity. You MAY name "
+    "the land when `nearest_land_name` gives it to you, and only then — a tau "
+    "with a distance but no name means the data declined to name it, usually "
+    "because the only label available covers a whole archipelago, so write "
+    "'the nearest land' and give the distance. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
-    "change it."
+    "change it.\n\n"
+    "X POST PACK — this is for a public post beside the discussion card, and "
+    "it reaches people who may be in the storm's path. Everything the "
+    "discipline rules above say about inventing detail applies here twice "
+    "over: no landfall, no impact, no place name and no timing that the "
+    "supplied data does not carry.\n"
+    "x_lead: the opening post. HARD LIMIT 260 characters. Name the cyclone and "
+    "its current intensity and give the single most consequential thing about "
+    "the forecast. It must stand alone for someone who reads nothing else. No "
+    "hashtags, no emoji, no 'thread below'.\n"
+    "x_thread: 2 to 4 follow-up posts, EACH under 260 characters, each a "
+    "complete thought adding something the lead did not say — where it is "
+    "going, what the intensity argument turns on, the hazard, the main "
+    "uncertainty. Do not number them; the app does that. No hashtags, no "
+    "emoji.\n"
+    "  THE LAST POST IN THE THREAD IS RESERVED. Make it point readers to the "
+    "official source — the National Hurricane Center for an NHC storm, the "
+    "Joint Typhoon Warning Center for a JTWC one, matching the `agency` field "
+    "— and say plainly that this is FrostByte's own model-derived reasoning "
+    "and not an official forecast. Anyone with something at risk should act on "
+    "the official advisories and their local warnings, not on this post. Never "
+    "write anything that could read as superseding, contradicting or "
+    "second-guessing an official watch or warning.\n"
+    "alt_text: a description of the discussion card image for screen readers, "
+    "under 900 characters — the cyclone, its position and intensity, and the "
+    "gist of the track and intensity reasoning, in plain prose. This is read "
+    "aloud, so write sentences, not a table."
 )
 
 
@@ -1268,8 +2635,11 @@ def llm_discussion(data, model_id=None, backend=None):
     # left of the local context window when the local backend serves it.
     res = fb_llm.complete(
         system=_SYS,
+        # ensure_ascii=False so the payload's own prose — the reference notes,
+        # the JTWC warning excerpt — reaches the model as real punctuation
+        # rather than backslash-u escapes it can copy through into the card.
         user=("Write the forecast discussion from this guidance:\n\n"
-              + json.dumps(data, indent=1, default=str)),
+              + json.dumps(data, indent=1, default=str, ensure_ascii=False)),
         schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
@@ -1278,6 +2648,13 @@ def llm_discussion(data, model_id=None, backend=None):
     missing = [lbl for k, lbl in SECTIONS if not (out.get(k) or "").strip()]
     if missing:
         log.warning("empty section(s) returned: %s", ", ".join(missing))
+    # The pack fields were checked by nothing at all, so a response that
+    # omitted them looked identical to a good one until you went hunting for
+    # the .txt that was never written.
+    if not (out.get('x_lead') or "").strip() or not out.get('x_thread'):
+        log.warning("no post pack in the response — x_lead/x_thread missing. "
+                    "A long-running app that imported this module before the "
+                    "pack was added is asking with the OLD schema; restart it.")
     out['engine'] = res["engine"]
     return out
 
@@ -1298,6 +2675,75 @@ def revise(data, current, note, model_id=None):
 # ===========================================================================
 # RENDER (discussion card)
 # ===========================================================================
+def _overlong(posts):
+    return [(i, len(p)) for i, p in enumerate(posts) if len(p) > X_POST_CHARS]
+
+
+def write_x_pack(data, disc, output):
+    """Write the copy-paste post pack beside the card. Returns (path, over).
+
+    Lengths are VERIFIED here rather than trusted: a character limit is a soft
+    instruction to a model and a hard rule on the platform, so anything over is
+    flagged in the file instead of being handed to you to paste and have
+    rejected. Same contract as city_discussion.write_x_pack.
+    """
+    st = data['storm']
+    name = st.get('name') or st['id']
+    agency = st.get('agency') or 'NHC'
+    lead = (disc.get('x_lead') or "").strip()
+    # A post is a complete thought; anything too short to be a sentence is an
+    # artifact, not copy. Observed in the wild: a run that returned a bare
+    # `x_thread_note_removed` token as a fifth thread item, which would
+    # otherwise have been numbered and presented as something to post.
+    # Dropped items are reported below rather than vanishing silently.
+    raw = [p.strip() for p in (disc.get('x_thread') or []) if p.strip()]
+    thread = [p for p in raw if len(p) >= 25]
+    dropped = [p for p in raw if len(p) < 25]
+    alt = (disc.get('alt_text') or "").strip()
+
+    lines = [
+        f"FrostByte — X post pack: {name} ({st['id']})",
+        f"guidance {data.get('guidance_cycle', '')}  ·  {disc.get('engine', '')}",
+        "=" * 72, "",
+        f"POST 1 / {1 + len(thread)}   [{len(lead)}/{X_POST_CHARS} chars]",
+        lead, "",
+    ]
+    for i, p in enumerate(thread, start=2):
+        lines += [f"POST {i} / {1 + len(thread)}   [{len(p)}/{X_POST_CHARS} chars]",
+                  p, ""]
+    lines += ["-" * 72, "",
+              f"IMAGE ALT TEXT   [{len(alt)}/{X_ALT_CHARS} chars]", alt, ""]
+
+    over = _overlong([lead] + thread)
+    if over:
+        lines += ["!" * 72,
+                  "OVER LIMIT — trim before posting: "
+                  + ", ".join(f"post {i+1} is {n} chars" for i, n in over),
+                  "!" * 72, ""]
+    if len(alt) > X_ALT_CHARS:
+        lines += [f"!! alt text is {len(alt)} chars, limit {X_ALT_CHARS}", ""]
+    if dropped:
+        lines += ["!! dropped {} thread item(s) too short to be a post: {}".format(
+            len(dropped), ", ".join(repr(p) for p in dropped)), ""]
+    # The deference line is a rule in the prompt, so check it landed rather
+    # than assume — this pack is about a live cyclone and goes out in public.
+    # A missing pointer to the warning agency is worth flagging in the file.
+    official = "National Hurricane Center" if agency == 'NHC' else \
+               "Joint Typhoon Warning Center"
+    blob = " ".join([lead] + thread).lower()
+    if not any(t in blob for t in (official.lower(), agency.lower(),
+                                   "nhc.noaa.gov", "metoc.navy.mil")):
+        lines += ["!" * 72,
+                  f"!! no pointer to the {official} ({agency}) in any post — "
+                  f"add one before posting; this is not an official forecast",
+                  "!" * 72, ""]
+
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return output, over
+
+
 def _wrap(text, width):
     lines = []
     for para in str(text).split("\n"):
@@ -1366,6 +2812,33 @@ def render_card(data, disc, output):
 # ===========================================================================
 # CLI
 # ===========================================================================
+def _emit_x_pack(data, disc, card_path):
+    """Write the post pack next to the card. Never fatal — the card is the
+    product, and a missing pack is a smaller loss than a failed render."""
+    if not (disc.get('x_lead') or disc.get('x_thread')):
+        # Loud, not a log line. This fired for a whole morning without anyone
+        # noticing: the GUI is long-running and had imported this module 15
+        # minutes before the pack fields were added to _SCHEMA, so every
+        # reviewed draft came back with six sections and no pack, and the
+        # skip was a log.info nobody reads. A missing deliverable should say
+        # so where the card's own path is printed.
+        print("⚠ No post pack in this draft — no .txt written. If the app has "
+              "been running since before the pack was added, restart it; the "
+              "schema is cached at import.", flush=True)
+        return None
+    txt = os.path.splitext(card_path)[0] + "_x_pack.txt"
+    try:
+        path, over = write_x_pack(data, disc, txt)
+    except Exception as e:                                # noqa: BLE001
+        log.warning("post pack not written (%s: %s)", type(e).__name__, e)
+        return None
+    if over:
+        print("⚠ post pack has {} post(s) over {} chars — see the file".format(
+            len(over), X_POST_CHARS), flush=True)
+    print(f"✅ Saved: {os.path.abspath(path)}", flush=True)
+    return path
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="FrostByte TC forecast discussion")
     ap.add_argument("storm", nargs="?", help="storm id (AL052026) or name")
@@ -1382,6 +2855,19 @@ def main(argv=None):
     ap.add_argument("--engine", default=None, choices=("local", "claude"),
                     help="pin the drafting engine (auto prefers the local "
                          "model whenever it is installed)")
+    ap.add_argument("--preflight", action="store_true",
+                    help="check this interpreter can decode GFS GRIB (the "
+                         "environmental diagnostics) and exit: 0 if it can, "
+                         "1 if it cannot")
+    ap.add_argument("--no-microwave", action="store_true",
+                    help="skip the passive-microwave eyewall read (one image "
+                         "fetch plus a small vision call; Claude-only, and "
+                         "already skipped when no pass is recent enough)")
+    ap.add_argument("--no-infrared", action="store_true",
+                    help="skip the geostationary infrared read (two frames "
+                         "plus a small vision call; Claude-only). This is the "
+                         "convective trend and the cover between microwave "
+                         "passes, so expect a thinner discussion without it.")
     ap.add_argument("--json", action="store_true",
                     help="dump the gathered guidance as JSON and exit "
                          "(no API call — use to check the inputs)")
@@ -1391,6 +2877,29 @@ def main(argv=None):
                          "how the GUI's review loop hands work back.")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    # Same idiom as preflight_wpac.py: name the missing piece AND the
+    # interpreter that has it, because "wrong python" is the cause every time.
+    env_ok, env_why = env_preflight()
+    _ENV_HINT = (
+        f"Environmental diagnostics (shear, steering, SST, mid-level RH) will "
+        f"be MISSING from this discussion: {env_why}.\n"
+        f"  Run it with FrostByte's own interpreter, which has cfgrib:\n"
+        f"    ./.venv-1/bin/python3 {os.path.basename(__file__)} ...\n"
+        f"  Without them the discussion still writes, from the guidance and "
+        f"the b-deck, and says the fields were unavailable.")
+
+    if args.preflight:
+        print("GFS GRIB decoding: {}".format(
+            "available" if env_ok else "UNAVAILABLE"))
+        if not env_ok:
+            print(_ENV_HINT)
+        return 0 if env_ok else 1
+
+    if not env_ok:
+        # A warning, never a stop — see env_preflight's docstring. Said before
+        # the gather rather than after two minutes of fetching.
+        print(f"⚠ {_ENV_HINT}", file=sys.stderr)
 
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:
@@ -1402,6 +2911,7 @@ def main(argv=None):
             f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
         print("PROGRESS: 60 Rendering the approved draft", flush=True)
         render_card(data, disc, out)
+        _emit_x_pack(data, disc, out)
         print("PROGRESS: 100 Done")
         print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
         return 0
@@ -1429,9 +2939,10 @@ def main(argv=None):
 
     print(f"PROGRESS: 10 Gathering guidance for {storm['name']} ({storm['id']})",
           flush=True)
-    data = gather(storm)
+    data = gather(storm, microwave=not args.no_microwave,
+                  infrared=not args.no_infrared)
     if args.json:
-        print(json.dumps(data, indent=1, default=str))
+        print(json.dumps(data, indent=1, default=str, ensure_ascii=False))
         return 0
 
     if fb_llm is None or not fb_llm.available("text"):
@@ -1459,6 +2970,7 @@ def main(argv=None):
         f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
     print("PROGRESS: 80 Rendering the card", flush=True)
     render_card(data, disc, out)
+    _emit_x_pack(data, disc, out)
     print(f"PROGRESS: 100 Done")
     # The ✅ marker is what the GUI's product harvester looks for.
     print(f"✅ Saved: {os.path.abspath(out)}", flush=True)

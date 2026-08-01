@@ -105,7 +105,8 @@ MODELS = {
                   'hour 84 (humidity is stored on a different set of levels, '
                   'so it is downloaded separately)'),
     'hrrr': dict(
-        kind='thredds', label='HRRR 2.5 km', max_fhr=48, stride=3, range_cache=True,
+        kind='thredds', label='HRRR 2.5 km', max_fhr=48, stride=3, dx_km=2.5,
+        range_cache=True,
         cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml',
         # The UCAR feed is the NOAAPort/IDD HRRR subset: TMP/DPT/UGRD/VGRD on
         # the five mandatory levels 1000-500 hPa ONLY (no 300/250!), with
@@ -136,8 +137,9 @@ MODELS = {
         pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{ymd}/conus/',
         step_note='every hour out to hour 18 — that is as far as most HRRR '
                   'products go, on any run. Rain/snow totals, simulated '
-                  'satellite, smoke and the severe-weather parameters reach '
-                  'hour 48, but only on the 00Z, 06Z, 12Z and 18Z runs. '
+                  'reflectivity and satellite, smoke and the severe-weather '
+                  'parameters reach hour 48, but only on the 00Z, 06Z, 12Z '
+                  'and 18Z runs. '
                   'Plotted upper-air charts are limited to 1000, 925, 850, '
                   '700 and 500 mb (there is no 300 mb chart in this data)'),
     # Served through the NOMADS grib filter, not OPeNDAP -- the OPeNDAP
@@ -743,6 +745,64 @@ def _nomads_resolve_run():
                        "(grib filter).")
 
 
+_FC_CACHE_MOD = None
+
+
+def _fc_cache():
+    """Lazy handle on the on-disk forecast cache (fb_fcst_cache). When the
+    module can't be imported, a stub with the same entry points stands in and
+    every lookup is a miss — so no fetcher has to branch on whether caching
+    exists."""
+    global _FC_CACHE_MOD
+    if _FC_CACHE_MOD is None:
+        try:
+            import fb_fcst_cache as _m
+        except Exception:
+            class _m:
+                @staticmethod
+                def key(*a, **k):
+                    return None
+
+                @staticmethod
+                def lookup(*a, **k):
+                    return None
+
+                @staticmethod
+                def store(*a, **k):
+                    return False
+        _FC_CACHE_MOD = _m
+    return _FC_CACHE_MOD
+
+
+def _open_nc_bytes(raw):
+    """netCDF4 Dataset over an in-memory NCSS reply. Falls back to a temp file
+    on builds whose libnetcdf can't open HDF5 from memory."""
+    import netCDF4
+    try:
+        return netCDF4.Dataset('inmemory.nc', memory=raw), None
+    except Exception:
+        tf = tempfile.NamedTemporaryFile(suffix='.nc', delete=False)
+        tf.write(raw)
+        tf.close()
+        return netCDF4.Dataset(tf.name), tf.name
+
+
+def _cached_series_ok(times):
+    """Is a CACHED series still good for what we are about to ask of it?
+
+    A cycle that was mid-post when the entry was written answers a time-range
+    query with fewer records than it will an hour later. Accepting that
+    forever would pin an animation to whatever happened to exist the first
+    time it ran, which is worse than not caching at all — so a short series
+    is ignored, refetched live, and written back over the top."""
+    if not times:
+        return False
+    need = HOURS_SPAN[1] if HOURS_SPAN else VALID_DT
+    if need is None:
+        return True
+    return times[-1] >= need - timedelta(seconds=5400)
+
+
 def _nomads_grib_blob(extra_params, fhr, box=None):
     """Server-side-subset GRIB2 from the NOMADS filter CGI -> raw bytes.
 
@@ -760,6 +820,19 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
               'toplat': box['north'], 'bottomlat': box['south']}
     params.update(extra_params)
 
+    # Immutable once the cycle is posted, and this CGI is the per-frame cost of
+    # every NOMADS product (one request per hour, no range trick available), so
+    # it is the fetch that most repays a disk cache.
+    ck = _fc_cache().key(MODEL, RUN_DT, 'grib',
+                         {k: v for k, v in params.items() if k != 'dir'},
+                         ext='grib2')
+    hit = _fc_cache().lookup(ck, min_bytes=64)
+    if hit is not None and hit.startswith(b'GRIB'):
+        logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
+                     f"({len(hit) / 1e6:.1f} MB) instead of downloading it "
+                     f"again.")
+        return hit
+
     def go():
         r = requests.get(NOMADS_CGI + md['filt'], params=params, timeout=180)
         r.raise_for_status()
@@ -768,13 +841,15 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
             raise RuntimeError(f"NOMADS filter returned non-GRIB reply: {snippet}")
         return r.content
 
-    return _retry(go, 'NOMADS grib filter')
+    blob = _retry(go, 'NOMADS grib filter')
+    _fc_cache().store(ck, blob, min_bytes=64)
+    return blob
 
 
-def _nomads_grib(extra_params, fhr):
+def _nomads_grib(extra_params, fhr, box=None):
     """Same request, spilled to a temp file for the pygrib/eccodes readers."""
     tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
-    tf.write(_nomads_grib_blob(extra_params, fhr))
+    tf.write(_nomads_grib_blob(extra_params, fhr, box=box))
     tf.close()
     return tf.name
 
@@ -1788,6 +1863,55 @@ _N3K_CACHE = {}    # ('apcp'|'ncpcp', fhr) -> (mm2d, lat2d, lon2d)
 _EC_SFC_CACHE = {}  # (param, snapped_fhr) -> (field2d, lat2d, lon2d)
 
 
+_HIRES_REPLY_MB = 80.0    # ceiling on ONE range-mode NCSS reply (uncompressed;
+                          # the wire is deflated netCDF4, so this is the safe
+                          # side of what a CONUS 0-48 loop already costs)
+
+
+def _fetch_box(cushion=1.5):
+    """NCSS lon/lat box for the ACTIVE domain. --sector zooms the plot, but
+    the series fetch used to ask for the whole CONUS BOX every time and then
+    throw ~90% of the reply away at the extent clip. Clipping the REQUEST to
+    the sector is what buys the resolution budget back; the cushion keeps
+    contours and vectors honest in the outermost cells of the frame."""
+    if not getattr(wm, 'SECTOR_KEY', None):
+        return dict(BOX)
+    w, e, s, n = wm.EXTENT
+    return dict(north=min(BOX['north'], n + cushion),
+                south=max(BOX['south'], s - cushion),
+                west=max(BOX['west'], w - cushion),
+                east=min(BOX['east'], e + cushion))
+
+
+def _hi_res_stride():
+    """Horizontal stride for imagery products in ANIMATION mode, where the
+    range request pulls every frame in ONE reply and the bill is bytes-per-
+    frame x frames — the reason imagery was pinned to the model stride and
+    every sector loop came out in ~7.5 km blocks.
+
+    Size the reply instead of guessing: points scale as box area / stride^2,
+    so take the finest stride whose whole-window payload fits _HIRES_REPLY_MB
+    (float32), never coarser than the model's own stride. A CONUS loop lands
+    right back on stride 3 — nothing changes there — while an SPC sector, a
+    fifth of the area, affords native 2.5 km for well under the cap."""
+    md = _md()
+    ms = int(md.get('stride', 1))
+    dx = float(md.get('dx_km', 0.0))
+    if ms <= 1 or dx <= 0:
+        return ms
+    b = _fetch_box()
+    midlat = np.radians(0.5 * (b['north'] + b['south']))
+    ny = (b['north'] - b['south']) * 111.0 / dx
+    nx = (b['east'] - b['west']) * 111.0 * np.cos(midlat) / dx
+    frames = 1.0
+    if HOURS_SPAN:
+        frames += (HOURS_SPAN[1] - HOURS_SPAN[0]).total_seconds() / 3600.0
+    for st in range(1, ms):
+        if nx * ny / (st * st) * 4.0 * frames <= _HIRES_REPLY_MB * 1e6:
+            return st
+    return ms
+
+
 def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
     """Level-free 2-D variable series off the active THREDDS model.
     ``varnames`` is a candidate list (first present in the dataset wins).
@@ -1812,6 +1936,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
     import netCDF4
     md = _md()
     st = int(stride if stride is not None else md.get('stride', 1))
+    box = _fetch_box()
     rangemode = need_bounds or bool(HOURS_SPAN)
     key = (MODEL, tuple(varnames), st, need_bounds, vlevel)
     if rangemode and key in _S2D_CACHE:
@@ -1825,7 +1950,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
 
     def go():
         q = ds.query()
-        q.lonlat_box(**BOX)
+        q.lonlat_box(**box)
         q.accept('netcdf4')
         q.add_lonlat(True)
         q.variables(var)
@@ -1839,53 +1964,101 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
             q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
         elif VALID_DT is not None:
             q.time(VALID_DT)
-        return ds.get_data(q)
-    data = _retry(go, f"{md['label']} {var} NCSS")
+        return ds.get_data_raw(q)          # raw bytes, so they can be cached
 
-    v = data.variables[var]
-    tname = next((d for d in v.dimensions if d.startswith('time')), None)
-    times, bounds = [], None
-    if tname and tname in data.variables:
-        tv = data.variables[tname]
-        for t in np.ravel(netCDF4.num2date(tv[:], tv.units)):
-            times.append(datetime(t.year, t.month, t.day, t.hour, t.minute,
-                                  tzinfo=timezone.utc))
-        bname = getattr(tv, 'bounds', None)
-        if bname and bname in data.variables and RUN_DT is not None:
-            tb = np.asarray(data.variables[bname][:], dtype='float64')
+    def decode(data):
+        v = data.variables[var]
+        tname = next((d for d in v.dimensions if d.startswith('time')), None)
+        times, bounds = [], None
+        if tname and tname in data.variables:
+            tv = data.variables[tname]
+            for t in np.ravel(netCDF4.num2date(tv[:], tv.units)):
+                times.append(datetime(t.year, t.month, t.day, t.hour, t.minute,
+                                      tzinfo=timezone.utc))
+            bname = getattr(tv, 'bounds', None)
+            if bname and bname in data.variables and RUN_DT is not None:
+                tb = np.asarray(data.variables[bname][:], dtype='float64')
 
-            def _hrs(cft):
-                dt = datetime(cft.year, cft.month, cft.day, cft.hour,
-                              cft.minute, tzinfo=timezone.utc)
-                return (dt - RUN_DT).total_seconds() / 3600.0
-            b0 = np.ravel(netCDF4.num2date(tb[:, 0], tv.units))
-            b1 = np.ravel(netCDF4.num2date(tb[:, 1], tv.units))
-            bounds = [(_hrs(a), _hrs(b)) for a, b in zip(b0, b1)]
-    fields = _unmask(data.variables[var][:]).astype('float32')
-    fields = fields.reshape((-1,) + fields.shape[-2:])
-    lat = _unmask(data.variables['lat' if 'lat' in data.variables
-                                 else 'latitude'][:])
-    lon = _unmask(data.variables['lon' if 'lon' in data.variables
-                                 else 'longitude'][:])
-    lon = np.where(lon > 180.0, lon - 360.0, lon)   # GFS NCSS serves 0-360
-    lon2d, lat2d = _meshgrid_coords(lon, lat, fields.shape[-2:])
-    entry = {'var': var, 'times': times, 'bounds': bounds,
-             'fields': fields, 'lat2d': lat2d, 'lon2d': lon2d}
+                def _hrs(cft):
+                    dt = datetime(cft.year, cft.month, cft.day, cft.hour,
+                                  cft.minute, tzinfo=timezone.utc)
+                    return (dt - RUN_DT).total_seconds() / 3600.0
+                b0 = np.ravel(netCDF4.num2date(tb[:, 0], tv.units))
+                b1 = np.ravel(netCDF4.num2date(tb[:, 1], tv.units))
+                bounds = [(_hrs(a), _hrs(b)) for a, b in zip(b0, b1)]
+        fields = _unmask(data.variables[var][:]).astype('float32')
+        fields = fields.reshape((-1,) + fields.shape[-2:])
+        lat = _unmask(data.variables['lat' if 'lat' in data.variables
+                                     else 'latitude'][:])
+        lon = _unmask(data.variables['lon' if 'lon' in data.variables
+                                     else 'longitude'][:])
+        lon = np.where(lon > 180.0, lon - 360.0, lon)  # GFS NCSS serves 0-360
+        lon2d, lat2d = _meshgrid_coords(lon, lat, fields.shape[-2:])
+        return {'var': var, 'times': times, 'bounds': bounds,
+                'fields': fields, 'lat2d': lat2d, 'lon2d': lon2d}
+
+    def decode_bytes(raw):
+        data, tmp = _open_nc_bytes(raw)
+        try:
+            return decode(data)
+        finally:
+            try:
+                data.close()
+            except Exception:
+                pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    ck = _fc_cache().key(
+        MODEL, RUN_DT, 'ncss',
+        {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
+         'vlevel': vlevel, 'bounds': bool(need_bounds),
+         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
+                  need_bounds else None),
+         'valid': (None if (need_bounds or HOURS_SPAN) else VALID_DT)},
+        ext='nc')
+    entry = None
+    raw = _fc_cache().lookup(ck, min_bytes=1024)
+    if raw is not None:
+        try:
+            cand = decode_bytes(raw)
+        except Exception as e:
+            logging.debug(f"fcst_cache: cached {var} unreadable ({e}).")
+            cand = None
+        if cand is not None and _cached_series_ok(cand['times']):
+            entry = cand
+            logging.info(f"    Reusing the cached {md['label']} {var} "
+                         f"({len(raw) / 1e6:.1f} MB, "
+                         f"{entry['fields'].shape[0]} record(s)).")
+        else:
+            logging.info(f"    Cached {md['label']} {var} was written before "
+                         f"the run finished posting; downloading it again.")
+    if entry is None:
+        raw = _retry(go, f"{md['label']} {var} NCSS")
+        entry = decode_bytes(raw)
+        _fc_cache().store(ck, raw, min_bytes=1024)
     if rangemode:
         _S2D_CACHE[key] = entry
+        shp = entry['fields'].shape
         logging.info(f"    Cached {md['label']} {var} "
-                     f"({fields.shape[0]} records); further frames slice "
-                     f"locally with no new requests.")
+                     f"({shp[0]} records, {shp[-1]}x{shp[-2]} at stride "
+                     f"{st}); further frames slice locally with no new "
+                     f"requests.")
     return entry
 
 
 def _thredds_at_valid(varnames, stride=None, hi_res=False, vlevel=None):
     """Instantaneous 2-D field at VALID_DT -> (field2d, lat2d, lon2d) or None.
-    hi_res=True lifts the model stride on SINGLE frames (full 3-km texture for
-    imagery products) but keeps it for animations, where the range cache would
-    otherwise pull hundreds of MB in one request."""
-    if hi_res and not HOURS_SPAN and stride is None:
-        stride = 1
+    hi_res=True lifts the model stride for imagery products: single frames go
+    straight to native, animations get the largest resolution their fetch box
+    can afford (_hi_res_stride) — full CONUS still rides the model stride,
+    where the range cache would otherwise pull hundreds of MB in one request,
+    but a --sector loop drops to native for the same bytes."""
+    if hi_res and stride is None:
+        stride = 1 if not HOURS_SPAN else _hi_res_stride()
     entry = _thredds_series(varnames, need_bounds=False, stride=stride,
                             vlevel=vlevel)
     if entry is None:
@@ -1971,7 +2144,10 @@ def _nam3k_field(params, names, fhr=None, what='field'):
     table doesn't know the NCEP-local field (SBT/BRTMP come back 'unknown'
     on some eccodes builds), a single-message reply is used regardless of
     its name — the request asked for exactly one variable."""
-    path = _nomads_grib(params, FHR if fhr is None else fhr)
+    # Crop the REQUEST to the active domain, not just the decoded result: the
+    # nest's CONUS reply is several times the size of a sector's, and every
+    # byte past the frame was being decoded and thrown away.
+    path = _nomads_grib(params, FHR if fhr is None else fhr, box=_fetch_box())
     try:
         msgs = _read_grib_messages(path)
         got = next((msgs[n] for n in names if n in msgs), None)
@@ -1991,6 +2167,76 @@ def _nam3k_field(params, names, fhr=None, what='field'):
             os.unlink(path)
         except OSError:
             pass
+
+
+# HRRR surface fields off the NOMADS wrfsfc files — the ONLY source that
+# reaches past the THREDDS feed's F18 wall. shortNames verified against a live
+# 12Z F024 reply (2026-07-31): refc / mslma / 10u / 10v.
+_HRRR_SFC_REQ = {
+    'refc': ({'lev_entire_atmosphere': 'on', 'var_REFC': 'on'},
+             ('refc', 'refd')),
+    'mslp': ({'lev_mean_sea_level': 'on', 'var_MSLMA': 'on'},
+             ('mslma', 'prmsl', 'msl')),
+    'u':    ({'lev_10_m_above_ground': 'on', 'var_UGRD': 'on'},
+             ('10u', 'u10', 'u')),
+    'v':    ({'lev_10_m_above_ground': 'on', 'var_VGRD': 'on'},
+             ('10v', 'v10', 'v')),
+}
+_HRRR_SFC_CACHE = {}   # ONE hour's fields; reset when the frame moves on
+
+
+def _hrrr_wrfsfc(need, fhr=None):
+    """HRRR surface fields for one hour out of the NOMADS wrfsfc file ->
+    {key: (field2d, lat2d, lon2d) | None} for each key in ``need``
+    ('refc' | 'mslp' | 'u' | 'v').
+
+    Whatever is still missing for the hour comes down in ONE grib-filter
+    request — a reflectivity frame's isobars and wind arrows would otherwise
+    cost three more round trips apiece — cropped server-side to the active
+    box (10.2 MB -> 2.9 MB on the SE sector). Only the CURRENT hour is held:
+    these are full-resolution 2-D fields, and keeping all 48 of an animation
+    would run to gigabytes."""
+    fhr = int(FHR if fhr is None else fhr)
+    if _HRRR_SFC_CACHE.get('fhr') != fhr:
+        _HRRR_SFC_CACHE.clear()
+        _HRRR_SFC_CACHE['fhr'] = fhr
+    miss = [k for k in need if k not in _HRRR_SFC_CACHE]
+    if miss:
+        params = {}
+        for k in miss:
+            params.update(_HRRR_SFC_REQ[k][0])
+        path = _nomads_grib(params, fhr, box=_fetch_box())
+        try:
+            msgs = _read_grib_messages(path)
+            for k in miss:
+                m = next((msgs[n] for n in _HRRR_SFC_REQ[k][1] if n in msgs),
+                         None)
+                if m is None:
+                    logging.warning(f"    The wrfsfc reply for F{fhr:03d} had "
+                                    f"no {k.upper()} record (it contains: "
+                                    f"{', '.join(sorted(msgs)) or 'nothing'}).")
+                _HRRR_SFC_CACHE[k] = (None if m is None
+                                      else _grib_subset(*m, list(wm.EXTENT)))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return {k: _HRRR_SFC_CACHE.get(k) for k in need}
+
+
+def _hrrr_off_thredds_span():
+    """Should THIS REQUEST read HRRR off NOMADS instead of the F18-capped
+    THREDDS feed? Decided by the WHOLE request (the animation window), never
+    the current frame: a 1-48 loop must not switch feeds at F19, where the
+    CONUS THREDDS mesh (stride 3) would visibly sharpen into NOMADS' native
+    2.5 km mid-animation. Same rule the APCP router uses."""
+    if MODEL != 'hrrr':
+        return False
+    end = float(FHR)
+    if HOURS_SPAN and RUN_DT is not None:
+        end = max(end, (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
+    return end > int(_md().get('thredds_max_fhr', _md()['max_fhr']))
 
 
 def _nam3k_bucket(kind, fhr):
@@ -2259,6 +2505,14 @@ def _fetch_mslp_hpa():
     isobar/H-L overlays -> (mslp2d, lat2d, lon2d) or None."""
     md = _md()
     try:
+        if _hrrr_off_thredds_span():
+            # THREDDS stops at F18, so every HRRR product that runs past it
+            # (slpprecip, ptotal, simsat, refc) used to lose its isobars
+            # there — MSLMA out of the same wrfsfc file keeps them.
+            got = _hrrr_wrfsfc(('mslp',))['mslp']
+            if got is None:
+                return None
+            return _phys(got[0] / 100.0, 870.0, 1090.0), got[1], got[2]
         if md['kind'] == 'thredds':
             got = _thredds_at_valid(_MSLP_CANDS)
             if got is None:
@@ -2286,6 +2540,13 @@ def _fetch_wind10():
     here — the arrows get decimated far below it anyway."""
     md = _md()
     try:
+        if _hrrr_off_thredds_span():
+            got = _hrrr_wrfsfc(('u', 'v'))
+            if got['u'] is None or got['v'] is None:
+                return None
+            return (_phys(got['u'][0], -125.0, 125.0),
+                    _phys(got['v'][0], -125.0, 125.0),
+                    got['u'][1], got['u'][2])
         if md['kind'] == 'thredds':
             gu = _thredds_at_valid(['u-component_of_wind_height_above_ground'],
                                    vlevel=10.0)
@@ -2455,8 +2716,11 @@ def _draw_wind_vectors(ax, wind_got):
         return False
     u_ms, v_ms, la, lo = wind_got
     u_kt, v_kt = np.asarray(u_ms) * 1.94384, np.asarray(v_ms) * 1.94384
-    # Decimate against the VISIBLE window, not the fetch mesh — the fetch is
-    # CONUS-wide, so a --sector zoom would otherwise show 1/3 the density.
+    # Decimate against the VISIBLE window, not the fetch mesh — the mesh
+    # carries a cushion past the frame (and the whole of CONUS when no sector
+    # is set), so counting its columns would thin a --sector zoom to a third
+    # of the intended density. This also keeps the arrows put when a product
+    # lifts its stride for texture (_hi_res_stride).
     vis = ((np.asarray(lo) >= wm.EXTENT[0]) & (np.asarray(lo) <= wm.EXTENT[1]))
     cols_vis = max(1, int(vis.any(axis=0).sum()))
     skip = max(1, int(round(cols_vis / 46.0)))
@@ -2960,7 +3224,13 @@ def run_refc():
     logging.info(f"CONUS simulated reflectivity ({_md()['label']}, F{FHR:03d})...")
     try:
         if MODEL == 'hrrr':
-            got = _thredds_at_valid(_REFC_CANDS, hi_res=True)
+            if _hrrr_off_thredds_span():
+                # Past F18 the NOAAPort feed has nothing; the wrfsfc file
+                # does, at native 2.5 km. One request per frame carries the
+                # fill AND both overlays (see _hrrr_wrfsfc).
+                got = _hrrr_wrfsfc(('refc', 'mslp', 'u', 'v'))['refc']
+            else:
+                got = _thredds_at_valid(_REFC_CANDS, hi_res=True)
         else:
             # single lev spelling — the plain 'lev_entire_atmosphere' 500s
             # the nest filter (see run_pwat)
@@ -4100,7 +4370,7 @@ def _resolve_run():
 # Commands the HRRR path serves from NOMADS wrfsfc files (which reach F48 on
 # 00/06/12/18z cycles) rather than the THREDDS NOAAPort feed (F18 on EVERY
 # cycle). Everything else on hrrr is THREDDS-fed and stops at F18.
-_HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol',
+_HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol', 'refc',
                      'slpprecip', 'ptotal', 'p6', 'p12', 'p24'}
 
 
@@ -4154,9 +4424,10 @@ def _preflight_hours(hours, command):
         if dropped:
             if horizon == 18 and not _hrrr_off_thredds(command):
                 why = ("this HRRR product only goes out to hour 18, on every "
-                       "run. (Rain/snow totals, simulated satellite, smoke "
-                       "and the severe-weather parameters reach hour 48, but "
-                       "only on the 00Z, 06Z, 12Z and 18Z runs.)")
+                       "run. (Rain/snow totals, simulated reflectivity and "
+                       "satellite, smoke and the severe-weather parameters "
+                       "reach hour 48, but only on the 00Z, 06Z, 12Z and 18Z "
+                       "runs.)")
             else:
                 why = (f"the {RUN_DT:%HZ} run only goes out to hour "
                        f"{horizon} — the 00Z, 06Z, 12Z and 18Z runs are the "
@@ -4539,51 +4810,51 @@ def main():
         wm.OUTPUT_DIR = stage_dir
 
     t_start = time.time()
-    empty_streak = 0
-    for i, h in enumerate(hours):
+    # Frame 0 always renders HERE, in this process, whatever the worker count:
+    # it proves the product actually works before six copies of it go out and
+    # fail in parallel, and it warms every cache the workers then inherit for
+    # free across the fork — the range fetch, the on-disk replies, cartopy's
+    # Natural Earth geometry, the terrain DEM.
+    def _set_hour(h):
+        """Per-frame state, installed by the renderer in whichever process
+        draws the frame (this one, or a forked worker)."""
+        global FHR, VALID_DT
         FHR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
-        if len(hours) > 1:
-            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
-                  f"Rendering F{h:03d}...", flush=True)
-            print(f"\n===== {_md()['label']}  F{h:03d}"
-                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
-                  + " =====", flush=True)
-        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        try:
-            _dispatch()
-        except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}")
-        if animate:
-            # Everything in staging is OURS -- no shared-dir diff needed.
-            # MOVE, not copy: animation frames live only in the anim folder —
-            # the per-hour stills would otherwise pile up in output/ as
-            # duplicates of every frame.
-            got_here = 0
-            for fn in sorted(fn for fn in os.listdir(stage_dir)
-                             if fn.lower().endswith('.png')):
+        wm.FORECAST_HOUR = h    # analysis-only ICON tier stays out (see wm)
+
+    def _out_for(i):
+        # Frames render CONCURRENTLY, so each needs its own staging dir --
+        # one shared dir and the collector cannot tell whose PNG is whose.
+        return (os.path.join(frames_dir, f".stage-{i:03d}") if animate
+                else wm.OUTPUT_DIR)
+
+    def _valid_label(h):
+        v = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
+        return f"{_md()['label']}, valid {v:%a %d %b %HZ}" if v else None
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+
+    if animate:
+        # Assemble in HOUR order, never completion order. MOVE, not copy:
+        # animation frames live only in the anim folder — the per-hour stills
+        # would otherwise pile up in output/ as duplicates of every frame.
+        for i, h in enumerate(hours):
+            sdir = _out_for(i)
+            for fn in made.get(i, []):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.move(os.path.join(stage_dir, fn), dst)
+                shutil.move(os.path.join(sdir, fn), dst)
                 frames.append(dst)
-                got_here += 1
             # Sidecars (e.g. .geo.json click-inspect georefs) go where they
             # always landed: the real output dir.
-            for fn in os.listdir(stage_dir):
-                src = os.path.join(stage_dir, fn)
-                if os.path.isfile(src):
-                    os.replace(src, os.path.join(real_out, fn))
-            # If the run has produced NOTHING after several hours, the
-            # failure is structural (bad gate, absent field, dead feed) —
-            # every remaining frame would fail identically. Stop hammering
-            # the servers. Mid-run gaps (partially posted cycles) don't trip
-            # this: frames is non-empty by then.
-            empty_streak = 0 if got_here else empty_streak + 1
-            if not frames and empty_streak >= 4 and i + 1 < len(hours):
-                logging.error(f"First {empty_streak} frames produced nothing "
-                              f"— aborting the remaining "
-                              f"{len(hours) - i - 1} hours (see the errors "
-                              f"above; they would repeat identically).")
-                break
+            try:
+                for fn in os.listdir(sdir):
+                    s = os.path.join(sdir, fn)
+                    if os.path.isfile(s):
+                        os.replace(s, os.path.join(real_out, fn))
+                os.rmdir(sdir)
+            except OSError:
+                pass
 
     if animate:
         wm.OUTPUT_DIR = real_out
