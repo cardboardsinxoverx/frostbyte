@@ -799,16 +799,15 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
                 # Provenance rides the caption row: a blank swatch, just text.
                 handles.append(Patch(facecolor='none', edgecolor='none'))
                 labels.append(f"Codes: {taf['station']} TAF")
-            # The band is a short axes, so the caption's default 2%-of-height
-            # offset is thinner than the border stroke and the legend frame
-            # lands on the panel rim; 10% clears it with the same visual gap
-            # the taller panels get.
+            # The band is a short axes and the caption offset is an axes
+            # fraction, so it needs a higher anchor than the tall panels to
+            # end up with the same absolute daylight above the rim.
             if fbm:
                 fbm.caption_legend(impacts_ax, handles, labels,
-                                   text_outline=TEXT_OUTLINE, y=1.10)
+                                   text_outline=TEXT_OUTLINE, y=1.15)
             else:
                 style_legend(impacts_ax.legend(handles, labels, loc='lower left',
-                                               bbox_to_anchor=(0.0, 1.10),
+                                               bbox_to_anchor=(0.0, 1.15),
                                                ncol=len(handles), fontsize=9,
                                                frameon=True))
         except Exception as e:                           # noqa: BLE001

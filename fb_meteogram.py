@@ -82,13 +82,19 @@ def _as_utc(t):
 # ====================================================================
 def caption_legend(ax, handles=None, labels=None, *, ncol=None, fontsize=9,
                    accent=GLASS_ACCENT, fill=GLASS_FILL, text_outline=None,
-                   y=1.02, loc='lower left', x=0.0):
+                   y=1.09, loc='lower left', x=0.0):
     """A single-row frosted legend parked in the gutter above `ax`.
 
     The panels are stacked tight and every series in this family starts at the
     left edge, so an in-axes legend -- at any corner -- lands on data. Anchoring
     the box just outside the top of the axes puts it in space that was empty
     anyway and costs no plot width.
+
+    `y` must out-run the frame chrome: the frosted box's round-pad and border
+    extend ~7 px below the anchored layout box, so an anchor a mere 2% above a
+    meteogram-height panel lands the frame ON the panel rim. 1.09 leaves clear
+    daylight at this family's panel heights; shorter axes need more (the
+    offset is an axes fraction, the chrome is fixed points).
 
     Panels with one series should skip this entirely: the y label already names
     the trace, and a one-entry legend is pure furniture.
