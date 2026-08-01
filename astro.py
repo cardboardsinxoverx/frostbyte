@@ -17,11 +17,6 @@ location and time. It includes:
 import ephem
 import matplotlib.pyplot as plt
 
-# FrostByte in-map watermark (guarded; never fatal).
-try:
-    from fb_watermark import draw_map_watermark, draw_fig_watermark
-except Exception:
-    draw_map_watermark = draw_fig_watermark = None
 from matplotlib.gridspec import GridSpec
 import matplotlib.patheffects as pe 
 import numpy as np
@@ -1219,15 +1214,22 @@ def _atmospheric_tint(alt_deg):
     return np.array([1.0, 1.0 - HORIZON_REDDEN_G * r, 1.0 - HORIZON_REDDEN_B * r])
 
 
-def _airlight_moon_color(alt_deg):
+def _airlight_moon_color(alt_deg, veil=1.0):
     """Colour of the Moon's silhouette during a solar eclipse. High in the sky
     it reads as essentially black; low on the horizon, atmospheric airlight --
     the same sunset glow that veils distant hills -- fills it in, so it takes on
     a dark sunset tone and blends into the scene instead of being a black hole
-    with the Sun's shine wrapped around it."""
+    with the Sun's shine wrapped around it.
+
+    veil (0..1) scales that airlight with eclipse depth: ~1 for a shallow bite
+    (the sunset air in front of the silhouette is still fully sunlit), ~0 deep
+    in the eclipse -- the air along the sightline sits in the Moon's shadow
+    too, so near totality the silhouette stays essentially BLACK even on the
+    horizon (a real sunset totality looks like a high one, just low)."""
     a = max(float(alt_deg), -2.0)
     s = np.clip((HORIZON_REDDEN_START - a) / (HORIZON_REDDEN_START + 2.0),
                 0.0, 1.0) ** 1.3
+    s = s * float(np.clip(veil, 0.0, 1.0))
     dark = np.array([0.05, 0.05, 0.07])
     airlit = np.array([0.42, 0.21, 0.10])      # dark sunset airlight (haze tone)
     return dark * (1.0 - s) + airlit * s
@@ -1466,17 +1468,14 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
     moon_dark = np.array([0.05, 0.05, 0.07])
     silhouette = np.zeros_like(disc_mask)      # Moon pixels drawn as silhouette
 
-    # Moon geometry (for an eclipse) and how much of the Sun it covers.
+    # Moon geometry (for an eclipse).
     moon_mask = np.zeros_like(disc_mask)
     rm = 1.0
-    cover = 0.0
     if eclipse:
         ox = float(eclipse.get('ox', 0.0)); oy = float(eclipse.get('oy', 0.0))
         rm = float(eclipse.get('rm', 1.0))
         Rm = np.sqrt((X - ox) ** 2 + (Y - oy) ** 2)     # dist from Moon centre
         moon_mask = Rm <= rm
-        sep = float(np.hypot(ox, oy))
-        cover = float(np.clip((1.0 + rm - sep) / 2.0, 0.0, 1.0))
 
     # ---- Surface shine on the visible gold face (the bright crescent left
     #      uncovered in a partial eclipse, or the whole disc otherwise). ----
@@ -1501,23 +1500,45 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
 
     # ---- Totality: pearly corona + black Moon over the photosphere. ----
     if eclipse and total:
+        # Source-over compositing weighted by the disc's OWN alpha: outside
+        # the disc the RGB buffer still holds the gold limb gradient at
+        # alpha 0, and blending straight against it tinted the pearly corona
+        # amber (the disc is fully hidden at totality, so none of that gold
+        # should leak into the corona at all).
+        def _over(base, src_rgb, src_a):
+            sa = src_a[..., None]
+            ba = base[..., 3:4]
+            out_a = np.clip(sa + ba * (1.0 - sa), 0.0, 1.0)
+            rgb = (src_rgb * sa + base[..., :3] * ba * (1.0 - sa))
+            base[..., :3] = rgb / np.maximum(out_a, 1e-6)
+            base[..., 3] = out_a[..., 0]
+            return base
+        # Low totality: the corona competes with the bright 360-degree
+        # twilight ring hugging the horizon, so boost it as the Sun drops --
+        # real sunset totalities show a conspicuous corona, not a faint wisp.
+        _cb = 1.0
+        if alt_deg is not None:
+            _cb = 1.0 + 0.8 * (1.0 - _smoothstep(2.0, 18.0, float(alt_deg)))
         cm = _corona_map(X, Y, rm)
         if cm is not None:
             # Real eclipse/coronagraph photo, scaled so its disc sits on ours.
             cor_rgb, cor_a = cm
-            ca = cor_a[..., None]
-            img[..., :3] = img[..., :3] * (1.0 - ca) + cor_rgb * ca
-            img[..., 3] = np.maximum(img[..., 3], cor_a)
+            img = _over(img, np.clip(cor_rgb * (0.5 + 0.5 * _cb), 0.0, 1.0),
+                        np.clip(cor_a * _cb, 0.0, 1.0))
         else:
-            # Procedural fallback: radial falloff modulated by angular streamers.
+            # Procedural fallback: radial falloff modulated by angular
+            # streamers. Reach capped at the glyph half-span so the halo fades
+            # out before the square image border (2.7 overran GLYPH_SPAN and
+            # the glow was guillotined into a straight-edged square).
             ang = np.arctan2(Y, X)
             streaks = 0.78 + 0.22 * (np.sin(ang * 6.0) ** 2 + np.sin(ang * 13.0 + 0.7) ** 2) / 2.0
-            corona = np.clip((2.7 - R) / (2.7 - rm), 0.0, 1.0) ** 1.7
-            corona = corona * streaks * 0.9
+            reach = min(2.7, GLYPH_SPAN)
+            corona = np.clip((reach - R) / (reach - rm), 0.0, 1.0) ** 1.7
+            corona = np.clip(corona * streaks * 0.9 * _cb, 0.0, 1.0)
             corona[R < rm * 0.98] = 0.0
             cor_col = np.array([0.93, 0.95, 1.00])
-            img[..., :3] = img[..., :3] * (1.0 - corona[..., None]) + cor_col * corona[..., None]
-            img[..., 3] = np.maximum(img[..., 3], corona)
+            img = _over(img, cor_col[None, None, :] * np.ones_like(img[..., :3]),
+                        corona)
         img[moon_mask, :3] = moon_dark
         img[moon_mask, 3] = 1.0
         silhouette = moon_mask
@@ -1525,13 +1546,26 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
     if alt_deg is not None:
         # Redden disc + halo together when the Sun is low (more air to shine
         # through): gold -> deep orange/red near the horizon.
-        img[..., :3] = np.clip(img[..., :3] * _atmospheric_tint(alt_deg), 0.0, 1.0)
+        _tint = _atmospheric_tint(alt_deg)
+        if eclipse and total:
+            # Totality: redden the corona, don't extinguish it. Sunset-
+            # totality photos show a bright warm corona, not a smudge -- the
+            # full transmittance curve (tuned for the overwhelming photosphere)
+            # crushed its green/blue and left it nearly invisible. Soften the
+            # tint toward neutral (sqrt keeps the hue shift, halves the loss).
+            _tint = _tint ** 0.5
+        img[..., :3] = np.clip(img[..., :3] * _tint, 0.0, 1.0)
         # The Moon's silhouette is veiled by sunset airlight when low, so it
         # takes on a dark sunset tone instead of pure black. Set AFTER the
         # reddening so it lands on the intended colour rather than being
-        # darkened a second time.
+        # darkened a second time. The veil fades with eclipse depth (see
+        # _airlight_moon_color): a deep eclipse darkens the very air in front
+        # of the silhouette, so it stays black instead of going haze-brown.
         if eclipse and silhouette.any():
-            img[silhouette, :3] = _airlight_moon_color(alt_deg)
+            _cover = float(np.clip((1.0 + rm - float(np.hypot(ox, oy))) / 2.0,
+                                   0.0, 1.0))
+            img[silhouette, :3] = _airlight_moon_color(alt_deg,
+                                                       veil=1.0 - _cover)
 
     if eclipse and not total and with_glow and ECLIPSE_RIM_STRENGTH > 0.0:
         # Brilliant rim where the photosphere meets the Moon's edge -- the bright
@@ -1540,9 +1574,22 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         # the dark Moon (light wrapping the limb). Drawn last, over the silhouette.
         dm = Rm - rm                                    # signed dist from Moon limb
         rim = np.exp(-(dm / 0.075) ** 2) + 0.5 * np.exp(-(dm / 0.20) ** 2)
-        rim *= np.clip((1.08 - R) / 0.18, 0.0, 1.0)     # only along the inner edge
+        # Light the limb ONLY where it sits inside the Sun's disc with exposed
+        # photosphere behind it (R < 1). The old looser gate (R < 1.08) lit the
+        # WHOLE limb once the discs were nearly concentric, so the last minutes
+        # before totality wore a full ring of fire and read as ANNULAR. With the
+        # exposure gate a deep partial keeps its one-sided crescent (the far
+        # limb, already off the disc, stays dark), while a true annular eclipse
+        # (rm < 1, Moon fully interior) still lights all the way around --
+        # which is exactly the real distinction between the two.
+        rim *= np.clip((1.0 - R) / 0.05, 0.0, 1.0)
         rim = np.clip(rim, 0.0, 1.0)
         rim_col = np.array([1.0, 0.93, 0.74])           # bright warm white
+        if alt_deg is not None:
+            # The rim is drawn after the atmospheric reddening above, so tint
+            # it too -- otherwise a sunset eclipse wears a cool white-hot line
+            # on an otherwise deep-orange disc.
+            rim_col = rim_col * _atmospheric_tint(alt_deg)
         k = (rim * ECLIPSE_RIM_STRENGTH)[..., None]
         img[..., :3] = np.clip(img[..., :3] * (1.0 - k) + rim_col * k, 0.0, 1.0)
         img[..., 3] = np.clip(np.maximum(img[..., 3], rim * ECLIPSE_RIM_STRENGTH),
@@ -1616,7 +1663,16 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
     sky = sky * (1.0 - wstr[..., None]) + warm_col * wstr[..., None]
 
     # --- Solar-eclipse modifiers -------------------------------------------
-    ef = float(np.clip(eclipse_frac, 0.0, 1.0))
+    # The eclipse can only change a sky the Sun still lights. Detection runs
+    # down to ECLIPSE_ALT_FLOOR_DEG (~-18.6 deg) so a setting eclipsed GLYPH
+    # keeps its bite, but with the Sun well below the horizon the sky above is
+    # ordinary twilight/night already -- an eclipse happening behind the Earth
+    # must not repaint a dark sky as eclipse twilight (on 2026-08-12 that
+    # painted a 360-degree "totality glow" over night skies as far east as
+    # Cyprus, hours past local dusk). Fade the whole effect out across late
+    # civil twilight.
+    esky = _smoothstep(-10.0, -1.0, SA)
+    ef = float(np.clip(eclipse_frac, 0.0, 1.0)) * esky
     if ef > 0.0:
         # Dimming is heavily non-linear: ~unchanged until the eclipse is deep,
         # then plunges. (Eyes/cameras auto-adjust until the last ~10%.)
@@ -1629,12 +1685,19 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
         cast = 0.55 * ef ** 1.6
         sky = sky * (1.0 - cast) + amber * cast
 
-    if eclipse_total:
-        # Falls to twilight darkness with a 360-degree orange horizon glow.
-        twi_hor = np.array([0.40, 0.20, 0.12]); twi_zen = np.array([0.045, 0.05, 0.13])
+    if eclipse_total and esky > 0.0:
+        # Totality must be DARKER than the deep partial that led into it (the
+        # partial branch above has already dimmed the sky with ef -> 1): keep
+        # that dimmed sky as the base, floor it with a dark twilight so the
+        # zenith doesn't go pitch black, and lay the 360-degree sunset ring
+        # low along the horizon. The old code REPAINTED a generic (brighter)
+        # twilight here, so the sky jumped ~2.5x brighter at second contact.
+        twi_hor = np.array([0.13, 0.065, 0.045]); twi_zen = np.array([0.020, 0.022, 0.055])
         twilight = (1.0 - t_alt)[..., None] * twi_hor + t_alt[..., None] * twi_zen
-        glow = np.exp(-((HH / 12.0) ** 2))            # (h,w) horizon ring, all az
-        sky = twilight + glow[..., None] * np.array([0.55, 0.26, 0.10])
+        glow = np.exp(-((HH / 9.0) ** 2))             # (h,w) horizon ring, all az
+        total_sky = (np.maximum(sky, twilight)
+                     + glow[..., None] * np.array([0.42, 0.20, 0.08]))
+        sky = sky * (1.0 - esky) + total_sky * esky
 
     img = np.zeros((height, width, 4))
     img[..., :3] = np.clip(sky, 0.0, 1.0)
@@ -1715,12 +1778,13 @@ def _bowl_xy(az, alt):
 
 def _limb_angle_dome(moon_az, moon_alt, sun_az, sun_alt):
     """On-dome angle (rad) from glyph-up toward glyph-right pointing at the Sun,
-    for orienting the Moon's lit limb. The dome is equal-aspect, so the screen
-    direction is just the _dome_xy chord from the Moon to the Sun. Returns None
-    if the two are essentially coincident (phase orientation then doesn't matter)."""
+    for orienting the Moon's lit limb. The dome axes are squashed by DOME_TILT
+    on screen while the glyph sprite is not, so flatten the chord's y by the
+    same factor to get the true screen bearing. Returns None if the two are
+    essentially coincident (phase orientation then doesn't matter)."""
     mx, my = _dome_xy(moon_az, moon_alt)
     sx, sy = _dome_xy(sun_az, sun_alt)
-    dx, dy = float(sx - mx), float(sy - my)
+    dx, dy = float(sx - mx), float(sy - my) * DOME_TILT
     if dx * dx + dy * dy < 1e-9:
         return None
     return float(np.arctan2(dx, dy))
@@ -1935,7 +1999,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          sky_kwargs=None, draw_stars=None, moon_labels=None,
                          satellites=None, planets=None, starlink_zone=None,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
-                         legend_fontsize=7.0):
+                         legend_fontsize=7.0, legend_ncol=1):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
     failure in one element can't blank the panel."""
     from matplotlib.patches import Circle, Wedge
@@ -2199,7 +2263,13 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     ax.set_ylim(-1.13, 1.13)
     ax.set_aspect(DOME_TILT)
     ax.axis("off")
-    _leg_kw = dict(loc=legend_loc, fontsize=legend_fontsize, framealpha=0.85, borderaxespad=0.4)
+    _leg_kw = dict(loc=legend_loc, fontsize=legend_fontsize, framealpha=0.85,
+                   borderaxespad=0.4, ncol=legend_ncol, columnspacing=1.1,
+                   handletextpad=0.6, labelspacing=0.38, borderpad=0.9)
+    # borderpad: the frosted frame is rounded (rounding_size 0.55em), and the
+    # corner arcs begin right at the content bbox -- with the default 0.4em
+    # padding the corner-row labels sat ON the cyan border. 0.9em keeps every
+    # label clear of the curve.
     if legend_bbox is not None:
         _leg_kw['bbox_to_anchor'] = legend_bbox
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
@@ -2230,6 +2300,26 @@ def detect_eclipses(sun, moon, sun_az_plot, sun_alt_deg, moon_az_plot, moon_alt_
     def _wrap(d):
         return (d + 180.0) % 360.0 - 180.0
 
+    def _tangent_offset(az0, alt0, az1, alt1):
+        """Offset of direction 1 from direction 0 in degrees: tangent-plane
+        components (for the on-glyph bite direction) rescaled so their length
+        is the EXACT great-circle separation (haversine). The raw daz*cos(alt)
+        tangent plane collapses within a fraction of a degree of the zenith --
+        the azimuth wedge between two near-zenith directions can be enormous
+        for a tiny true separation -- which overstated sep by tens of percent
+        and could flip a genuinely total eclipse to partial for an observer
+        near the sub-lunar point."""
+        daz = _wrap(az1 - az0) * np.cos(np.radians(alt0))
+        dalt = alt1 - alt0
+        h = (np.sin(np.radians(dalt) / 2.0) ** 2
+             + np.cos(np.radians(alt0)) * np.cos(np.radians(alt1))
+             * np.sin(np.radians(_wrap(az1 - az0)) / 2.0) ** 2)
+        sep = np.degrees(2.0 * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0))))
+        t = float(np.hypot(daz, dalt))
+        if t > 1e-12:
+            daz, dalt = daz * sep / t, dalt * sep / t
+        return daz, dalt
+
     # ---- Solar eclipse: Moon in front of the Sun. Keep detecting while any
     #      part of the Sun's drawn disc is still above the horizon (a setting
     #      eclipse), not only while its centre is up. The disc-overlap test below
@@ -2237,13 +2327,19 @@ def detect_eclipses(sun, moon, sun_az_plot, sun_alt_deg, moon_az_plot, moon_alt_
     #      ordinary new Moon, so this looser altitude floor is safe.
     if sun_alt_deg > ECLIPSE_ALT_FLOOR_DEG:
         try:
-            daz = _wrap(moon_az_plot - sun_az_plot) * np.cos(np.radians(sun_alt_deg))
-            dalt = moon_alt_deg - sun_alt_deg
+            daz, dalt = _tangent_offset(sun_az_plot, sun_alt_deg,
+                                        moon_az_plot, moon_alt_deg)
             ox, oy = daz / r_sun, dalt / r_sun        # Moon offset, in Sun-radii
             rm = r_moon / r_sun
             sep = float(np.hypot(ox, oy))
             if sep < 1.0 + rm:                         # discs overlap
-                solar_frac = float(np.clip((1.0 + rm - sep) / 2.0, 0.0, 1.0))
+                # Eclipse magnitude (diameter fraction). While the limbs
+                # intersect it is (1+rm-sep)/2; once the Moon's disc is fully
+                # interior (annular phase) it saturates at rm -- without the
+                # cap a central annular read ~0.975 instead of ~0.95 and the
+                # sky dimmed noticeably too far.
+                solar_frac = float(np.clip(min((1.0 + rm - sep) / 2.0, rm),
+                                           0.0, 1.0))
                 total = (sep + 1.0) <= rm              # Moon fully covers Sun
                 solar = dict(ox=ox, oy=oy, rm=rm, total=bool(total))
         except Exception:
@@ -2254,28 +2350,37 @@ def detect_eclipses(sun, moon, sun_az_plot, sun_alt_deg, moon_az_plot, moon_alt_
     #      is still above the horizon, so a setting lunar eclipse doesn't vanish.
     if moon_alt_deg > ECLIPSE_ALT_FLOOR_DEG:
         try:
+            # The umbra/Moon geometry is a spatial relationship out at the
+            # Moon's distance and is the SAME for every observer (a lunar
+            # eclipse looks identical worldwide) -- i.e. it is geocentric by
+            # nature. ephem's topocentric quantities bend two ways with the
+            # observer: .earth_distance/.size grow up to ~1.7% with the Moon
+            # high, and the topocentric altitude rides ~1 deg low (parallax).
+            # So work fully GEOCENTRIC: recover the geocentric distance
+            # (first-order: the observer sits R_earth*sin(alt) closer along
+            # the line of sight), lift the topocentric Moon back up by its
+            # parallax, and compare it to the (already geocentric) anti-solar
+            # point. Mixing frames here inflated the shadow ~0.6%, biased the
+            # umbral magnitude ~+0.02 and stretched every contact ~2 min
+            # outward with the Moon high; left entirely uncorrected, a real
+            # totality renders as a shallow bite on the Moon's TOP edge (the
+            # umbra centre floats ~1 deg above the disc).
             anti_alt = -sun_alt_deg
             anti_az = (sun_az_plot + 180.0) % 360.0
-            dist_km = float(moon.earth_distance) * 149597870.7
-            pi_moon = np.degrees(np.arcsin(np.clip(6378.137 / dist_km, -1.0, 1.0)))
+            d_topo_km = float(moon.earth_distance) * 149597870.7
+            d_geo_km = d_topo_km + 6378.137 * np.sin(np.radians(moon_alt_deg))
+            r_moon_g = r_moon * d_topo_km / d_geo_km    # geocentric Moon radius
+            pi_moon = np.degrees(np.arcsin(np.clip(6378.137 / d_geo_km,
+                                                   -1.0, 1.0)))
             pi_sun = 0.00244                            # solar parallax, deg
             umbra = 1.02 * (pi_moon + pi_sun - r_sun)   # umbra radius, deg
-            ur = umbra / r_moon                         # in Moon-radii (~2.6-2.8)
-            # PARALLAX. The umbra is a real shadow out at the Moon's distance, so
-            # the observer sees it shifted by the SAME parallax as the Moon. The
-            # anti-solar point above is built from the (parallax-free) Sun, so it
-            # is geocentric and rides ~1 deg too high, while moon_alt_deg is the
-            # topocentric (parallax-lowered) altitude. Left uncorrected, a real
-            # totality renders as a shallow bite on the Moon's TOP edge (the
-            # umbra centre floats above the disc). Drop the anti-solar altitude by
-            # the Moon's parallax so the shadow lands where it's actually seen,
-            # putting both quantities in the same topocentric frame. (Azimuth is
-            # along the horizon, where parallax is negligible, so only alt needs
-            # it.)
-            anti_alt = anti_alt - pi_moon * np.cos(np.radians(anti_alt))
-            daz = _wrap(anti_az - moon_az_plot) * np.cos(np.radians(moon_alt_deg))
-            dalt = anti_alt - moon_alt_deg
-            ox, oy = daz / r_moon, dalt / r_moon
+            ur = umbra / r_moon_g                       # in Moon-radii (~2.6-2.8)
+            # Geocentric Moon altitude (parallax undone; azimuth parallax is
+            # negligible along the horizon, so only alt needs it).
+            moon_alt_g = moon_alt_deg + pi_moon * np.cos(np.radians(moon_alt_deg))
+            daz, dalt = _tangent_offset(moon_az_plot, moon_alt_g,
+                                        anti_az, anti_alt)
+            ox, oy = daz / r_moon_g, dalt / r_moon_g
             sep = float(np.hypot(ox, oy))
             if ur > 0.0 and sep < ur + 1.0:             # umbra touches the Moon
                 total = (sep + 1.0) <= ur               # Moon fully in umbra
@@ -3545,10 +3650,20 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # Sun size is honest (total when the Moon is the larger disc, annular when
         # it is the smaller). Guarded: falls back to the fixed MOON_ZOOM.
         try:
-            sun_zoom = _angular_zoom(sun.size) * _horizon_size_factor(current_sun_alt)
-            moon_zoom = _angular_zoom(moon.size) * _horizon_size_factor(current_moon_alt)
+            # The horizon "Moon illusion" enlargement is a perceptual flourish
+            # for the everyday product; during an eclipse it balloons the
+            # eclipsed disc into a beach ball dominating the frame. A real
+            # sunset eclipse looks like a high-sky one, just low (with a
+            # reddened corona), so eclipse glyphs render at true symbolic size.
+            sun_hfac = (1.0 if eclipse_solar
+                        else _horizon_size_factor(current_sun_alt))
+            moon_hfac = (1.0 if (eclipse_solar or eclipse_lunar)
+                         else _horizon_size_factor(current_moon_alt))
+            sun_zoom = _angular_zoom(sun.size) * sun_hfac
+            moon_zoom = _angular_zoom(moon.size) * moon_hfac
         except Exception:
             sun_zoom = moon_zoom = MOON_ZOOM
+            sun_hfac = moon_hfac = 1.0
         
         ax1.axhspan(-90, -18, color='#000000', alpha=0.6, label='Night', zorder=1)
         ax1.axhspan(-18, -12, color='#0a0a2a', alpha=0.5, label='Astronomical Twilight', zorder=1)
@@ -3563,7 +3678,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                                      alpha=SKY_TINT_ALPHA,
                                      eclipse_frac=eclipse_solar_frac,
                                      eclipse_total=bool(eclipse_solar and
-                                                        eclipse_solar['total']))
+                                                        eclipse_solar.get('total')))
             ax1.imshow(sky_img, extent=[0, 360, 0, 90], origin='lower',
                        aspect='auto', interpolation='bilinear', zorder=0.5)
 
@@ -3598,8 +3713,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
 
         # Half alpha for the below-horizon part while the Sun straddles the
         # horizon (matches the Moon), dropping to a faint ghost once fully set.
-        sun_part_up = current_sun_alt > -(GLYPH_ALT_RADIUS_DEG *
-                                          _horizon_size_factor(current_sun_alt))
+        sun_part_up = current_sun_alt > -(GLYPH_ALT_RADIUS_DEG * sun_hfac)
         sun_below_alpha = 0.5 if sun_part_up else 0.30
         sun_ghost = OffsetImage(make_sun_image(with_glow=False, eclipse=eclipse_solar,
                                                alt_deg=current_sun_alt),
@@ -3642,8 +3756,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             # disc is still above the horizon (so a rising/setting Moon reads as
             # one solid disc, not a faded one), and only dimmed to a faint ghost
             # once the whole disc has set.
-            moon_part_up = current_moon_alt > -(GLYPH_ALT_RADIUS_DEG *
-                                                _horizon_size_factor(current_moon_alt))
+            moon_part_up = current_moon_alt > -(GLYPH_ALT_RADIUS_DEG * moon_hfac)
             # Straddling the horizon: show the BELOW-horizon part at half alpha
             # (so the disc fades as it sinks/rises through the line), and only
             # the faint position-ghost once it has fully set.
@@ -3915,7 +4028,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # figure (POLAR_SKY) and/or a standalone full-frame image (also_polar).
         # It closes over the state computed above, so both outputs are identical.
         def _render_polar_dome(_ax, legend_loc="upper right", legend_bbox=None,
-                               legend_fontsize=7.0):
+                               legend_fontsize=7.0, legend_ncol=1):
             obs.date = ephem.Date(now_utc)   # planets/stars/ISS at "now"
             _labels = []
             _moon_labels = []
@@ -3957,7 +4070,18 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 A = np.radians(az_deg)
                 ca, sa = np.cos(A), np.sin(A)
                 ox, oy = float(ecl.get('ox', 0.0)), float(ecl.get('oy', 0.0))
-                return dict(ecl, ox=ox * ca - oy * sa, oy=-ox * sa - oy * ca)
+                rx, ry = ox * ca - oy * sa, -ox * sa - oy * ca
+                # The dome axes are squashed on screen by DOME_TILT, but the
+                # glyph is a screen-aligned sprite that is NOT -- flatten the
+                # direction's y the same way (length preserved) so the bite
+                # points where the dome actually points on screen (up to ~13
+                # deg of bearing otherwise).
+                m = float(np.hypot(rx, ry))
+                fy = ry * DOME_TILT
+                fm = float(np.hypot(rx, fy))
+                if fm > 1e-9:
+                    rx, fy = rx * m / fm, fy * m / fm
+                return dict(ecl, ox=rx, oy=fy)
             _ecl_solar_d = _ecl_to_dome(eclipse_solar, current_sun_az)
             _ecl_lunar_d = _ecl_to_dome(eclipse_lunar, current_moon_az)
             # with_glow=True matches the rectangle: the glow rides on the glyph
@@ -4053,7 +4177,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 moon_labels=_moon_labels,
                 moon_alpha=moon_glare_fade,
                 legend_loc=legend_loc, legend_bbox=legend_bbox,
-                legend_fontsize=legend_fontsize,
+                legend_fontsize=legend_fontsize, legend_ncol=legend_ncol,
                 sky_kwargs=dict(alpha=SKY_TINT_ALPHA,
                                 eclipse_frac=eclipse_solar_frac,
                                 eclipse_total=bool(eclipse_solar and
@@ -4643,10 +4767,6 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         dynamic_filename = os.path.join(_od, f"astro_{loc_file_slug}_{date_clean}_{time_clean}.png")
         static_filename = os.path.join(_od, "astro_plot.png")
         
-        # FrostByte watermark on the dominant (dome) panel.
-        if draw_fig_watermark:
-            draw_fig_watermark(fig, frac=0.12)
-
         # Save exact timestamped file
         plt.savefig(dynamic_filename, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
         
@@ -4668,41 +4788,56 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 # with no internal dead band.
                 dome_ax = dome_fig.add_axes([0.01, 0.19, 0.98, 0.744])
                 dome_ax.set_facecolor(AXES_BG_COLOR)
-                # Tuck the legend in from the corner, left edge in line with
-                # the data box below, so it reads as part of the composition.
-                _render_polar_dome(dome_ax, legend_loc="lower left",
-                                   legend_bbox=(0.04, 0.03), legend_fontsize=9.0)
+                # Legend in the bottom strip, LEFT of the data box -- entirely
+                # below the dome axes, so it can never collide with the dome
+                # ellipse (which runs nearly to the bottom of its axes: any
+                # in-axes corner box tall enough to hold these entries ends up
+                # on the rim). Two columns keep it short; the anchor is the
+                # strip's top-left expressed in dome-axes coordinates (dome
+                # axes rect x 0.01..0.99, y 0.19..0.934 of the figure), so the
+                # frosted frame tops out level with the glass data panel.
+                _render_polar_dome(dome_ax, legend_loc="upper left",
+                                   legend_bbox=((0.05 - 0.01) / 0.98,
+                                                (0.177 - 0.19) / 0.744),
+                                   legend_fontsize=8.0, legend_ncol=2)
                 # Data box: just the text, in a rounded glass panel UNDER the
-                # dome, split into two columns to fill the width. Same curved
-                # dark-glass frame as the legends and moon panel (no sheen).
+                # dome, split into two columns. Starts right of the legend
+                # strip; same curved dark-glass frame as the legends and moon
+                # panel (no sheen).
                 try:
                     _lines = textstr.split("\n")
                     _mid = (len(_lines) + 1) // 2
                     _colL = "\n".join(_lines[:_mid])
                     _colR = "\n".join(_lines[_mid:])
-                    add_glass_panel(dome_fig, 0.05, 0.012, 0.90, 0.165,
+                    add_glass_panel(dome_fig, 0.34, 0.012, 0.61, 0.165,
                                     alpha=0.85, radius=0.012)
-                    tax = dome_fig.add_axes([0.05, 0.012, 0.90, 0.165], zorder=5)
+                    tax = dome_fig.add_axes([0.34, 0.012, 0.61, 0.165], zorder=5)
                     tax.set_xticks([]); tax.set_yticks([])
                     tax.set_facecolor('none')
                     for _sp in tax.spines.values():
                         _sp.set_visible(False)
-                    tax.text(0.015, 0.93, _colL, fontsize=9.5, weight="bold",
+                    # Column split at 0.42 (not 0.50): the left column's lines
+                    # are short (location/time/rise-set) while the right column
+                    # carries the long ones (twilight timestamps, the geo-sats
+                    # readout). An even split in this narrower panel ran the
+                    # right column's text past the cyan border.
+                    tax.text(0.015, 0.93, _colL, fontsize=9.0, weight="bold",
                              va="top", ha="left", color="white",
                              transform=tax.transAxes, path_effects=TEXT_OUTLINE)
-                    tax.text(0.52, 0.93, _colR, fontsize=9.5, weight="bold",
+                    tax.text(0.42, 0.93, _colR, fontsize=9.0, weight="bold",
                              va="top", ha="left", color="white",
                              transform=tax.transAxes, path_effects=TEXT_OUTLINE)
                 except Exception:
                     pass
-                # Moon-phase panel in the empty lower-right corner, mirroring
-                # the legend on the left.
+                # Moon-phase panel in the empty lower-right corner. Kept low
+                # enough that its top-left corner clears the dome ellipse's
+                # lower-right rim (at fig x 0.845 the rim sits near fig y 0.363).
                 try:
                     _pnn = pytz.utc.localize(ephem.next_new_moon(now_utc).datetime()).astimezone(timezone)
                     _pnf = pytz.utc.localize(ephem.next_full_moon(now_utc).datetime()).astimezone(timezone)
-                    add_glass_panel(dome_fig, 0.845, 0.215, 0.115, 0.165,
+                    add_glass_panel(dome_fig, 0.845, 0.19, 0.115, 0.165,
                                     alpha=0.85, radius=0.012)
-                    _mx = dome_fig.add_axes([0.845, 0.215, 0.115, 0.165], zorder=6)
+                    _mx = dome_fig.add_axes([0.845, 0.19, 0.115, 0.165], zorder=6)
                     _mx.set_facecolor('none')
                     for _sp in _mx.spines.values():
                         _sp.set_visible(False)
@@ -4733,11 +4868,6 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                     f"({timezone_str})",
                     badge_text="FROSTBYTE", x0=0.04, width=0.92, by=0.95, bh=0.033,
                     badge_fontsize=13)
-                # FrostByte watermark on the standalone dome. Top-left: the
-                # legend owns bottom-left, the moon-phase panel bottom-right,
-                # and the header badge already sits top-right.
-                if draw_fig_watermark:
-                    draw_fig_watermark(dome_fig, frac=0.12, corner='tl')
                 dome_dynamic = os.path.join(fb_paths.output_dir(),
                                             f"astro_{loc_file_slug}_{date_clean}_{time_clean}_polar.png")
                 dome_fig.savefig(dome_dynamic, dpi=130,
