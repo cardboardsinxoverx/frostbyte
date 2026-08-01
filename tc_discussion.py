@@ -1851,7 +1851,14 @@ def _product_age_h(text):
         return None
     if t > now + timedelta(hours=6):        # stamped last month, not next
         t -= timedelta(days=28)
-    return round((now - t).total_seconds() / 3600.0, 1)
+    age = (now - t).total_seconds() / 3600.0
+    # A warning's DTG is its SYNOPTIC time and it goes out ahead of it — the
+    # 010900Z warning was on the server at 0820Z, which is a legitimate -0.6 h.
+    # Clamp rather than report a negative age, which would read as nonsense
+    # wherever it lands and would make the currency line say "issued -0.6 h
+    # ago". Only small look-aheads are plausible; the month-rollover case above
+    # already caught the rest.
+    return round(max(0.0, age), 1)
 
 
 def parse_jtwc_forecast(warning_text, basin='WP'):
