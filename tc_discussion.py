@@ -144,6 +144,12 @@ SECTIONS = [
     ("confidence", "Confidence and Key Uncertainties"),
 ]
 
+# The copy-paste post pack that ships beside the card, same shape city_discussion
+# writes. NOT part of SECTIONS: those drive the card layout and the GUI review
+# dialog, and the pack is neither — it is a separate .txt next to the PNG.
+X_POST_CHARS = 280
+X_ALT_CHARS = 1000
+
 
 # ===========================================================================
 # ACTIVE STORMS
@@ -1837,8 +1843,13 @@ def gather(storm, microwave=True, infrared=True):
 # ===========================================================================
 _SCHEMA = {
     "type": "object",
-    "properties": {k: {"type": "string"} for k, _l in SECTIONS},
-    "required": [k for k, _l in SECTIONS],
+    "properties": dict(
+        {k: {"type": "string"} for k, _l in SECTIONS},
+        x_lead={"type": "string"},
+        x_thread={"type": "array", "items": {"type": "string"}},
+        alt_text={"type": "string"},
+    ),
+    "required": [k for k, _l in SECTIONS] + ["x_lead", "x_thread", "alt_text"],
     "additionalProperties": False,
 }
 
@@ -2084,7 +2095,33 @@ _SYS = (
     "named. A forecast position is a position, not a proximity. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
-    "change it."
+    "change it.\n\n"
+    "X POST PACK — this is for a public post beside the discussion card, and "
+    "it reaches people who may be in the storm's path. Everything the "
+    "discipline rules above say about inventing detail applies here twice "
+    "over: no landfall, no impact, no place name and no timing that the "
+    "supplied data does not carry.\n"
+    "x_lead: the opening post. HARD LIMIT 260 characters. Name the cyclone and "
+    "its current intensity and give the single most consequential thing about "
+    "the forecast. It must stand alone for someone who reads nothing else. No "
+    "hashtags, no emoji, no 'thread below'.\n"
+    "x_thread: 2 to 4 follow-up posts, EACH under 260 characters, each a "
+    "complete thought adding something the lead did not say — where it is "
+    "going, what the intensity argument turns on, the hazard, the main "
+    "uncertainty. Do not number them; the app does that. No hashtags, no "
+    "emoji.\n"
+    "  THE LAST POST IN THE THREAD IS RESERVED. Make it point readers to the "
+    "official source — the National Hurricane Center for an NHC storm, the "
+    "Joint Typhoon Warning Center for a JTWC one, matching the `agency` field "
+    "— and say plainly that this is FrostByte's own model-derived reasoning "
+    "and not an official forecast. Anyone with something at risk should act on "
+    "the official advisories and their local warnings, not on this post. Never "
+    "write anything that could read as superseding, contradicting or "
+    "second-guessing an official watch or warning.\n"
+    "alt_text: a description of the discussion card image for screen readers, "
+    "under 900 characters — the cyclone, its position and intensity, and the "
+    "gist of the track and intensity reasoning, in plain prose. This is read "
+    "aloud, so write sentences, not a table."
 )
 
 
@@ -2136,6 +2173,75 @@ def revise(data, current, note, model_id=None):
 # ===========================================================================
 # RENDER (discussion card)
 # ===========================================================================
+def _overlong(posts):
+    return [(i, len(p)) for i, p in enumerate(posts) if len(p) > X_POST_CHARS]
+
+
+def write_x_pack(data, disc, output):
+    """Write the copy-paste post pack beside the card. Returns (path, over).
+
+    Lengths are VERIFIED here rather than trusted: a character limit is a soft
+    instruction to a model and a hard rule on the platform, so anything over is
+    flagged in the file instead of being handed to you to paste and have
+    rejected. Same contract as city_discussion.write_x_pack.
+    """
+    st = data['storm']
+    name = st.get('name') or st['id']
+    agency = st.get('agency') or 'NHC'
+    lead = (disc.get('x_lead') or "").strip()
+    # A post is a complete thought; anything too short to be a sentence is an
+    # artifact, not copy. Observed in the wild: a run that returned a bare
+    # `x_thread_note_removed` token as a fifth thread item, which would
+    # otherwise have been numbered and presented as something to post.
+    # Dropped items are reported below rather than vanishing silently.
+    raw = [p.strip() for p in (disc.get('x_thread') or []) if p.strip()]
+    thread = [p for p in raw if len(p) >= 25]
+    dropped = [p for p in raw if len(p) < 25]
+    alt = (disc.get('alt_text') or "").strip()
+
+    lines = [
+        f"FrostByte — X post pack: {name} ({st['id']})",
+        f"guidance {data.get('guidance_cycle', '')}  ·  {disc.get('engine', '')}",
+        "=" * 72, "",
+        f"POST 1 / {1 + len(thread)}   [{len(lead)}/{X_POST_CHARS} chars]",
+        lead, "",
+    ]
+    for i, p in enumerate(thread, start=2):
+        lines += [f"POST {i} / {1 + len(thread)}   [{len(p)}/{X_POST_CHARS} chars]",
+                  p, ""]
+    lines += ["-" * 72, "",
+              f"IMAGE ALT TEXT   [{len(alt)}/{X_ALT_CHARS} chars]", alt, ""]
+
+    over = _overlong([lead] + thread)
+    if over:
+        lines += ["!" * 72,
+                  "OVER LIMIT — trim before posting: "
+                  + ", ".join(f"post {i+1} is {n} chars" for i, n in over),
+                  "!" * 72, ""]
+    if len(alt) > X_ALT_CHARS:
+        lines += [f"!! alt text is {len(alt)} chars, limit {X_ALT_CHARS}", ""]
+    if dropped:
+        lines += ["!! dropped {} thread item(s) too short to be a post: {}".format(
+            len(dropped), ", ".join(repr(p) for p in dropped)), ""]
+    # The deference line is a rule in the prompt, so check it landed rather
+    # than assume — this pack is about a live cyclone and goes out in public.
+    # A missing pointer to the warning agency is worth flagging in the file.
+    official = "National Hurricane Center" if agency == 'NHC' else \
+               "Joint Typhoon Warning Center"
+    blob = " ".join([lead] + thread).lower()
+    if not any(t in blob for t in (official.lower(), agency.lower(),
+                                   "nhc.noaa.gov", "metoc.navy.mil")):
+        lines += ["!" * 72,
+                  f"!! no pointer to the {official} ({agency}) in any post — "
+                  f"add one before posting; this is not an official forecast",
+                  "!" * 72, ""]
+
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return output, over
+
+
 def _wrap(text, width):
     lines = []
     for para in str(text).split("\n"):
@@ -2204,6 +2310,25 @@ def render_card(data, disc, output):
 # ===========================================================================
 # CLI
 # ===========================================================================
+def _emit_x_pack(data, disc, card_path):
+    """Write the post pack next to the card. Never fatal — the card is the
+    product, and a missing pack is a smaller loss than a failed render."""
+    if not (disc.get('x_lead') or disc.get('x_thread')):
+        log.info("no post pack in this draft — skipping the .txt")
+        return None
+    txt = os.path.splitext(card_path)[0] + "_x_pack.txt"
+    try:
+        path, over = write_x_pack(data, disc, txt)
+    except Exception as e:                                # noqa: BLE001
+        log.warning("post pack not written (%s: %s)", type(e).__name__, e)
+        return None
+    if over:
+        print("⚠ post pack has {} post(s) over {} chars — see the file".format(
+            len(over), X_POST_CHARS), flush=True)
+    print(f"✅ Saved: {os.path.abspath(path)}", flush=True)
+    return path
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="FrostByte TC forecast discussion")
     ap.add_argument("storm", nargs="?", help="storm id (AL052026) or name")
@@ -2276,6 +2401,7 @@ def main(argv=None):
             f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
         print("PROGRESS: 60 Rendering the approved draft", flush=True)
         render_card(data, disc, out)
+        _emit_x_pack(data, disc, out)
         print("PROGRESS: 100 Done")
         print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
         return 0
@@ -2334,6 +2460,7 @@ def main(argv=None):
         f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
     print("PROGRESS: 80 Rendering the card", flush=True)
     render_card(data, disc, out)
+    _emit_x_pack(data, disc, out)
     print(f"PROGRESS: 100 Done")
     # The ✅ marker is what the GUI's product harvester looks for.
     print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
