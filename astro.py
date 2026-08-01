@@ -1130,7 +1130,7 @@ def _bilinear_sample(arr, row, col):
             + arr[r0 + 1, c0] * fr * (1 - fc) + arr[r0 + 1, c0 + 1] * fr * fc)
 
 
-def _corona_map(X, Y, rm):
+def _corona_map(X, Y, rm, ox=0.0, oy=0.0):
     """Sample a real corona photo into the glyph frame for totality. The photo's
     auto-calibrated disc (centre + limb radius) is mapped to the glyph's unit
     disc -- falling back to a centred CORONA_MAP_DISC_FRAC scale if calibration
@@ -1168,7 +1168,11 @@ def _corona_map(X, Y, rm):
     env = np.clip((CORONA_MAP_REACH - R) / max(CORONA_MAP_REACH - 1.0, 1e-3),
                   0.0, 1.0)
     a = a * env
-    a = np.where(R < rm * 0.98, 0.0, a)                  # nothing over the Moon disc
+    # Nothing over the Moon disc -- centred on the MOON (ox, oy), not the Sun.
+    # A sun-centred keep-out circle overhangs the Moon's limb on the side away
+    # from the offset, erasing corona there and leaving a black crescent gap
+    # between silhouette and glow.
+    a = np.where(np.hypot(X - ox, Y - oy) < rm * 0.98, 0.0, a)
     a = np.clip(CORONA_MAP_BRIGHTNESS * (a ** max(CORONA_MAP_GAMMA, 1e-3)),
                 0.0, 1.0)
     rgb = np.clip(rgb * CORONA_MAP_BRIGHTNESS, 0.0, 1.0)
@@ -1186,7 +1190,12 @@ def _corona_moon_face(Xn, Yn):
     cmap, ccx, ccy, limb = cm
     if not limb:
         return None
-    s = limb * 0.985                       # stay just inside the bright ring
+    s = limb * 0.93                        # stay clear of the limb's glare ring:
+                                           # the HDR photo's inner corona bleeds
+                                           # onto its Moon's edge, and sampling
+                                           # right up to it painted that glare
+                                           # back as a bright sliver on the
+                                           # glyph's silhouette
     return np.clip(_bilinear_sample(cmap, ccy - Yn * s, ccx + Xn * s)[..., :3],
                    0.0, 1.0)
 
@@ -1451,6 +1460,17 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
         _inside_p = np.clip(1.0 - Yp * Yp, 0.0, None)
         _term_p = (1.0 - 2.0 * illum_frac) * np.sqrt(_inside_p)
         lit_full = Xp >= _term_p
+    # The disc's anti-aliased limb reaches a hair OUTSIDE the unit circle
+    # (alpha ramps out to R=1.03), and out there the terminator test always
+    # calls the sunward side "lit" -- even at 0%, which painted a phantom
+    # white sliver on the new moon's limb (in the phase panel, and on the
+    # near-new Moon drawn beside the Sun around conjunctions). At the
+    # extremes there is no terminator on the disc at all, so pin the mask:
+    # below ~1% a true crescent is thinner than the AA rim anyway.
+    if illum_frac <= 0.01:
+        lit_full = np.zeros_like(lit_full)
+    elif illum_frac >= 0.99:
+        lit_full = np.ones_like(lit_full)
 
     base = np.empty((px, px, 3))
     base[:] = dark_col
@@ -1479,18 +1499,33 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
         # Depth inside the umbra: 0 at the edge -> 1 at the centre.
         depth_in = np.clip((ur - Ru) / max(ur, 1e-6), 0.0, 1.0)
         # Coppery tint applied MULTIPLICATIVELY, so bright highlands go orange-red
-        # and dark maria stay a deep brick-red -- the texture survives.
-        red_tint = np.array([1.45, 0.50, 0.32])
+        # and dark maria stay a deep brick-red -- the texture survives. The HUE
+        # follows depth like the real thing: near the umbra's edge the light
+        # has grazed the least atmosphere, so it lands coppery-ORANGE; the
+        # core, lit only by the most-refracted reddest rays, goes brick-red.
+        _d = depth_in[..., None]
+        red_tint = (np.array([1.50, 0.78, 0.42]) * (1.0 - _d)
+                    + np.array([1.38, 0.42, 0.28]) * _d)
         # Dimmer toward the centre (deeper shadow), with a floor so even total
         # totality glows rather than going black; a touch brighter at the rim.
         dim = 0.40 + 0.32 * (1.0 - depth_in)
-        tinted = np.clip(base * red_tint[None, None, :] * dim[..., None], 0.0, 1.0)
+        tinted = np.clip(base * red_tint * dim[..., None], 0.0, 1.0)
         # Soft membership: full red well inside, feathering out over a thin
-        # penumbral band so a partial eclipse has no hard red line.
+        # penumbral band so a partial eclipse has no hard red line. NOT gated
+        # to the geometric disc: the anti-aliased skirt just outside R=1 must
+        # redden too, or an untinted full-moon ring outlines the whole
+        # eclipse (the same skirt bug as the solar glyphs).
         feather = max(0.10 * ur, 0.06)
-        amt = np.clip((ur + feather - Ru) / (2.0 * feather), 0.0, 1.0)
-        amt = (amt * disc_mask)[..., None]
+        amt = np.clip((ur + feather - Ru) / (2.0 * feather), 0.0, 1.0)[..., None]
         base = base * (1.0 - amt) + tinted * amt
+        # Ozone fringe: the sliver of limb just OUTSIDE the umbra edge takes a
+        # faint teal-grey cast (sunlight filtered through the ozone layer) --
+        # the pale blue band photographers catch flanking the red during the
+        # partial phases. Sits beyond the red feather; invisible at totality
+        # (the whole disc is then inside the umbra).
+        _fr = np.exp(-(((Ru - ur - feather) / (1.6 * feather)) ** 2))
+        _oz = 0.22 * _fr[..., None]
+        base = base * (1.0 - _oz) + base * np.array([0.75, 0.95, 1.18]) * _oz
 
     # ---- Surface shine: make the bright face luminous, not just the sky. ----
     # The lit crescent (and, during an eclipse, the coppery-red shadowed part)
@@ -1586,6 +1621,13 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         img[bite, :3] = moon_dark
         img[bite, 3] = 1.0
         silhouette = bite
+        # The photosphere's anti-aliased skirt reaches R=1.03, past the
+        # geometric disc the bite is limited to -- where the Moon covers the
+        # limb, that soft gold edge is blocked light and must vanish, not
+        # glow through as a thin arc along the covered side.
+        _skirt = moon_mask & ~disc_mask
+        img[_skirt, :3] = moon_dark
+        img[_skirt, 3] = 0.0
 
     # ---- Soft halo blurred from the disc (gold off the visible crescent,
     #      nothing off the covered edge). Drawn with the bite already in place,
@@ -1595,6 +1637,13 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
 
     # ---- Totality: pearly corona + black Moon over the photosphere. ----
     if eclipse and total:
+        # NOTHING of the photosphere shows at totality -- including its
+        # anti-aliased skirt (alpha out to R=1.03). The silhouette stamp
+        # below only covers Rm <= rm, and with the Moon barely larger than
+        # the Sun (rm - sep can be ~1.001) the skirt poked out past the
+        # silhouette as a bright sliver on the side opposite the Moon's
+        # offset. Clear the disc outright; the glyph is corona + Moon only.
+        img[...] = 0.0
         # Source-over compositing weighted by the disc's OWN alpha: outside
         # the disc the RGB buffer still holds the gold limb gradient at
         # alpha 0, and blending straight against it tinted the pearly corona
@@ -1614,7 +1663,7 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         _cb = 1.0
         if alt_deg is not None:
             _cb = 1.0 + 0.8 * (1.0 - _smoothstep(2.0, 18.0, float(alt_deg)))
-        cm = _corona_map(X, Y, rm)
+        cm = _corona_map(X, Y, rm, ox=ox, oy=oy)
         if cm is not None:
             # Real eclipse/coronagraph photo, scaled so its disc sits on ours.
             cor_rgb, cor_a = cm
@@ -1630,7 +1679,7 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
             reach = min(2.7, GLYPH_SPAN)
             corona = np.clip((reach - R) / (reach - rm), 0.0, 1.0) ** 1.7
             corona = np.clip(corona * streaks * 0.9 * _cb, 0.0, 1.0)
-            corona[R < rm * 0.98] = 0.0
+            corona[Rm < rm * 0.98] = 0.0       # moon-centred, matching the photo path
             cor_col = np.array([0.93, 0.95, 1.00])
             img = _over(img, cor_col[None, None, :] * np.ones_like(img[..., :3]),
                         corona)
@@ -1643,7 +1692,13 @@ def make_sun_image(px=420, with_glow=True, glow_reach=2.0, glow_strength=0.60,
         if cm is not None:
             _face = _corona_moon_face((X - ox) / rm, (Y - oy) / rm)
             if _face is not None:
-                img[moon_mask, :3] = _face[moon_mask]
+                # Feather the face into the dark limb over the outer few
+                # percent of the disc, so any residual photo-limb glare fades
+                # instead of ringing the silhouette with a bright sliver.
+                _w = np.clip((0.965 - Rm / max(rm, 1e-6)) / 0.05,
+                             0.0, 1.0)[..., None]
+                img[moon_mask, :3] = (_face * _w
+                                      + moon_dark * (1.0 - _w))[moon_mask]
                 earthshine = True
 
     if alt_deg is not None:
