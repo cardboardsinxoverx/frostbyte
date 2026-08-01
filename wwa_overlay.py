@@ -44,6 +44,7 @@ Entry points:
 
 import os
 import json
+import colorsys
 import logging
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -1081,19 +1082,29 @@ def alert_legend_handles(alerts, limit=8):
     return handles, max(0, len(ordered) - limit)
 
 
-def _tag_polygon(ax, alert, color, extent, zorder):
+def _tag_polygon(ax, alert, color, extent, zorder, placed=None):
     """Drop the alert's storm tag ('40 mph  1.00" hail') as a small chip at the
     centroid of its largest ring -- how the SPS's sub-severe gust/hail numbers get
     onto the map, since the product itself is just a polygon. Skipped when the
-    centroid falls outside `extent`. Best-effort: never raises."""
+    centroid falls outside `extent`. Shares `placed` with the warning stamps so a
+    statement's tag can't land on top of one. Best-effort: never raises."""
     try:
         big = max(alert["rings"], key=lambda r: ShpPolygon(r).area)
         cen = ShpPolygon(big).centroid
-        if extent:
-            lon_min, lon_max, lat_min, lat_max = extent
-            if not (lon_min <= cen.x <= lon_max and lat_min <= cen.y <= lat_max):
-                return
-        ax.text(cen.x, cen.y, alert["tag"], ha="center", va="center",
+        x, y = cen.x, cen.y
+        lon_min, lon_max, lat_min, lat_max = (
+            extent if extent else ax.get_extent(ccrs.PlateCarree()))
+        if not (lon_min <= x <= lon_max and lat_min <= y <= lat_max):
+            return
+        if placed is not None:
+            # One step down if the centroid is already taken, then take it
+            # regardless -- same reasoning as the warning stamps.
+            cw, ch = _chip_size(ax, (lon_min, lon_max, lat_min, lat_max),
+                                chars=max(4, len(str(alert["tag"]))))
+            if not _is_clear(x, y, cw, ch, placed):
+                y -= ch
+            placed.append((x, y))
+        ax.text(x, y, alert["tag"], ha="center", va="center",
                 fontsize=7, fontweight="bold", color="black", zorder=zorder,
                 transform=ccrs.PlateCarree(),
                 bbox=dict(boxstyle="round,pad=0.18", facecolor=color,
@@ -1102,20 +1113,178 @@ def _tag_polygon(ax, alert, color, extent, zorder):
         pass
 
 
+# --- Warning STAMPS ---------------------------------------------------------
+# The state WWA maps spell a hazard out on the polygon ("FLASH FLOOD WARNING").
+# A CONUS/sector chart can't afford that -- a squall line is twenty boxes -- so
+# here the storm-based warnings carry their VTEC phenomenon code instead: FF.W,
+# TO.W, SV.W. Three characters, the same vocabulary the hazard plate under the
+# map already prints ("KCAE FF.W #0015"), and enough to say WHICH warning that
+# box is without reading the legend.
+#
+# Stamped: storm-based (polygon) WARNINGS only. A zone-based warning is a
+# state-sized area you can already find, the watches and advisories are the
+# backdrop, and the statements carry their own storm-tag chip (_tag_polygon).
+_VTEC_STAMP = {
+    "Tornado Warning": "TO.W", "Severe Thunderstorm Warning": "SV.W",
+    "Flash Flood Warning": "FF.W", "Flood Warning": "FA.W",
+    "Special Marine Warning": "MA.W", "Snow Squall Warning": "SQ.W",
+    "Dust Storm Warning": "DS.W", "Extreme Wind Warning": "EW.W",
+    "Tsunami Warning": "TS.W", "Storm Surge Warning": "SS.W",
+    "Hurricane Warning": "HU.W", "Tropical Storm Warning": "TR.W",
+    "Coastal Flood Warning": "CF.W", "Blizzard Warning": "BZ.W",
+    "Ice Storm Warning": "IS.W", "Winter Storm Warning": "WS.W",
+    "Red Flag Warning": "FW.W", "High Wind Warning": "HW.W",
+    "Storm Warning": "SR.W", "Gale Warning": "GL.W",
+    "Hurricane Force Wind Warning": "HF.W", "High Surf Warning": "SU.W",
+    "Extreme Cold Warning": "EC.W", "Hard Freeze Warning": "HZ.W",
+    "Freeze Warning": "FZ.W", "Extreme Heat Warning": "EH.W",
+    "Excessive Heat Warning": "EH.W",
+}
+
+
+def _stamp_text(event):
+    """VTEC-style code for a warning: the table above, else the initials of the
+    event's words ("Lake Effect Snow Warning" -> "LE.W"), or the first two
+    letters when it's a one-word product."""
+    e = event or ""
+    if e in _VTEC_STAMP:
+        return _VTEC_STAMP[e]
+    words = [w for w in e.replace("Warning", "").split() if w]
+    if len(words) >= 2:
+        code = (words[0][0] + words[1][0])
+    elif words:
+        code = words[0][:2]
+    else:
+        code = "WX"
+    return code.upper() + ".W"
+
+
+def _chip_size(ax, extent, chars=4, fontsize=7):
+    """(width, height) of a text chip in DATA degrees, measured off the axis
+    rather than assumed as a fraction of the view.
+
+    This is what keeps the anti-collision nudge honest: a CONUS view is ~24 deg
+    tall and a state sector ~5, so a nudge expressed as 'a few percent of the
+    view' walks a CONUS stamp clear across a state while barely moving a sector
+    one. Falls back to a rough fraction if the axis can't be measured yet."""
+    lon_min, lon_max, lat_min, lat_max = extent
+    dlon, dlat = lon_max - lon_min, lat_max - lat_min
+    try:
+        bb = ax.get_window_extent()
+        scale = ax.figure.dpi / 72.0
+        h_pt, w_pt = fontsize * 1.7 + 5, fontsize * 0.62 * chars + 8
+        if bb.width > 0 and bb.height > 0:
+            return (w_pt * scale / bb.width) * dlon, (h_pt * scale / bb.height) * dlat
+    except Exception:
+        pass
+    return 0.05 * dlon, 0.02 * dlat
+
+
+def _is_clear(x, y, w, h, placed):
+    """True if a w-by-h chip at (x, y) misses everything already in `placed`."""
+    return not any(abs(x - px) < w and abs(y - py) < h * 0.9 for px, py in placed)
+
+
+def _stamp_face(color):
+    """Chip fill for a stamp: the hazard's own hue at a readable brightness. The
+    Flash Flood Warning green (#00441B) is near-black by design -- right for a
+    fill under a rim, wrong for a 4-character chip, which just reads as a black
+    box. Lifting VALUE while holding hue/saturation keeps the chip unmistakably
+    flood-green."""
+    r, g, b = mcolors.to_rgb(color)
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    return colorsys.hsv_to_rgb(h, s, 0.85) if v < 0.55 else (r, g, b)
+
+
+def _ink(rgb):
+    """Black or white text, whichever holds up on `rgb` (sRGB luminance)."""
+    r, g, b = rgb
+    return "black" if (0.299 * r + 0.587 * g + 0.114 * b) > 0.55 else "white"
+
+
+def _stamp_warning(ax, alert, color, extent, zorder, placed):
+    """Stamp `alert`'s VTEC code just above its biggest ring, the way the SPC
+    watch boxes carry their 'WW ###' -- above rather than centered, because a
+    storm-based warning is often no bigger than the stamp itself. Falls below
+    the box when it's against the top of the view. Best-effort: never raises."""
+    try:
+        big = max(alert["rings"], key=lambda r: ShpPolygon(r).area)
+        p = ShpPolygon(big)
+        if not p.is_valid:
+            p = p.buffer(0)
+        minx, miny, maxx, maxy = p.bounds
+        if extent:
+            lon_min, lon_max, lat_min, lat_max = extent
+        else:
+            lon_min, lon_max, lat_min, lat_max = ax.get_extent(ccrs.PlateCarree())
+        if not (lon_min <= (minx + maxx) / 2 <= lon_max
+                and lat_min <= (miny + maxy) / 2 <= lat_max):
+            return                                  # box's center is off the view
+        cw, ch = _chip_size(ax, (lon_min, lon_max, lat_min, lat_max))
+        x = min(max((minx + maxx) / 2, lon_min + 0.6 * cw), lon_max - 0.6 * cw)
+        # Two anchors, both touching the box: above it, else below. A stamp that
+        # marched off looking for free space would end up labeling empty ground a
+        # couple of degrees from its own polygon, so when neither is clear it
+        # takes the first anyway -- overlapping a neighbor beats lying about
+        # where the warning is.
+        above = (maxy + 0.3 * ch, "bottom")
+        below = (miny - 0.3 * ch, "top")
+        spots = [above, below] if maxy < lat_max - 1.2 * ch else [below, above]
+        y, va = next((s for s in spots
+                      if lat_min < s[0] < lat_max and _is_clear(x, s[0], cw, ch, placed)),
+                     spots[0])
+        placed.append((x, y))
+        face = _stamp_face(color)
+        ink = _ink(face)
+        txt = ax.text(x, y, _stamp_text(alert["event"]), ha="center", va=va,
+                      fontsize=7, fontweight="bold", color=ink, zorder=zorder,
+                      transform=ccrs.PlateCarree(),
+                      bbox=dict(boxstyle="round,pad=0.2", facecolor=face,
+                                edgecolor="black", linewidth=0.9, alpha=0.95))
+        txt.set_path_effects([pe.withStroke(
+            linewidth=1.8, foreground="white" if ink == "black" else "black")])
+    except Exception:
+        pass
+
+
+def _stamp_budget(alerts, limit):
+    """Which alerts get a stamp: storm-based warnings, most severe first, capped
+    at `limit`. A second box of the SAME event still gets its own stamp -- two
+    Flash Flood Warnings are two warnings -- the cap is what keeps a CONUS-wide
+    squall line from stamping itself into a wall of text."""
+    if not limit:
+        return set()
+    warn = [a for a in alerts
+            if not a.get("zone") and alert_tier(a["event"]) == TIER_WARNING]
+    warn.sort(key=lambda a: -a.get("rank", 0))
+    return {id(a) for a in warn[:limit]}
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
-                tag_zorder=TAG_ZORDER):
+                tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
     fill and, with label_statements, carry a chip with their storm tag ("40 mph"),
-    so they stay visibly a notch below the solid warning boxes. Adds a compact
-    hazard legend unless legend=False. Returns the number of alerts drawn. Pure
-    draw -- no network."""
+    so they stay visibly a notch below the solid warning boxes.
+
+    A storm-based WARNING gets two things the lesser tiers don't: a WHITE ring
+    between its rim and the black casing, and its VTEC code stamped above the box
+    (FF.W / TO.W / SV.W -- see _stamp_warning). Both exist for one reason: the
+    flood family is green and it draws over green reflectivity, so a dark-green
+    Flash Flood Warning could sit invisible on top of the very echo that caused
+    it. `label_limit` caps the stamps (most severe first) so a CONUS-wide squall
+    line doesn't stamp itself into a wall of text; label_warnings=False turns
+    them off for a chart that's too small or too busy to carry them.
+
+    Adds a compact hazard legend unless legend=False. Returns the number of
+    alerts drawn. Pure draw -- no network."""
     if not alerts:
         return 0
-    stroke = [pe.withStroke(linewidth=4.2, foreground="black")]
     seen = {}                                       # event -> (color, hatch), for legend
+    stamped = _stamp_budget(alerts, label_limit) if label_warnings else set()
+    stamp_spots = []                                # stamp anti-collision
     for a in alerts:
         color, hatch = wwa_style(a["event"], a["color"])
         seen.setdefault(a["event"], (color, hatch))
@@ -1124,21 +1293,30 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
         # Statements sit between the two: real storm polygons, but informational.
         is_zone = a.get("zone")
         is_stmt = _is_statement(a["event"])
-        fill_a = 0.09 if is_zone else (0.11 if is_stmt else 0.14)
-        lw = 1.7 if is_zone else (2.0 if is_stmt else 2.4)
+        is_warn = not is_zone and not is_stmt and alert_tier(a["event"]) == TIER_WARNING
+        fill_a = 0.09 if is_zone else (0.11 if is_stmt else (0.20 if is_warn else 0.14))
+        lw = 1.7 if is_zone else (2.0 if is_stmt else (3.0 if is_warn else 2.4))
         ls = STATEMENT_DASH if is_stmt else "-"
+        # Black casing on everything; the storm-based warnings additionally get a
+        # white ring, which is what separates a dark-green rim from a green echo.
+        stroke = [pe.withStroke(linewidth=lw + (3.4 if is_warn else 1.8),
+                                foreground="black")]
+        if is_warn:
+            stroke.append(pe.withStroke(linewidth=lw + 1.7, foreground="white"))
         for ring in a["rings"]:
             ax.add_patch(mpatches.Polygon(
                 ring, closed=True, facecolor=color, edgecolor="none",
                 alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
             outline = mpatches.Polygon(
                 ring, closed=True, facecolor="none", edgecolor=color,
-                linewidth=lw, alpha=0.96, zorder=zorder + 0.02, hatch=hatch,
+                linewidth=lw, alpha=1.0, zorder=zorder + 0.02, hatch=hatch,
                 linestyle=ls, transform=ccrs.PlateCarree())
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
         if label_statements and is_stmt and a.get("tag"):
-            _tag_polygon(ax, a, color, extent, tag_zorder)
+            _tag_polygon(ax, a, color, extent, tag_zorder, stamp_spots)
+        elif id(a) in stamped:
+            _stamp_warning(ax, a, color, extent, tag_zorder, stamp_spots)
 
     if legend and seen:
         handles, extra = alert_legend_handles(alerts)
@@ -1156,7 +1334,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
 
 def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
                      accent="#00BFFF", statements=True, tiers=None,
-                     convective=None):
+                     convective=None, label_warnings=True, label_limit=10):
     """Fetch + draw in one call (storm-based + optional winter/cold zone-based,
     plus the SPS/MWS statements unless statements=False). `tiers` restricts to
     the watch/warning or advisory tier (see alert_tier) and `convective` to the
@@ -1171,7 +1349,8 @@ def draw_wwa_overlay(ax, extent, *, timeout=15, legend=True, winter=True,
         log.warning("WWA overlay skipped (fetch failed: %s)", e)
         return 0, None
     try:
-        n = draw_alerts(ax, alerts, extent, legend=legend, accent=accent)
+        n = draw_alerts(ax, alerts, extent, legend=legend, accent=accent,
+                        label_warnings=label_warnings, label_limit=label_limit)
     except Exception as e:
         log.warning("WWA overlay draw failed: %s", e)
         return 0, valid
