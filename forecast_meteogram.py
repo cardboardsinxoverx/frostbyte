@@ -838,11 +838,15 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
                             (df['time'] <= t)]
                 tot = window['precip_in'].sum()
                 if tot >= 0.01:
-                    axs[4].text(mdates.date2num(t), 0.94, f'6h {tot:.2f}"',
+                    # Below the panel, under its tick labels: the top band
+                    # already carries the caption legend, the precip icons
+                    # and the accumulation line.
+                    axs[4].text(mdates.date2num(t), -0.34, f'6h {tot:.2f}"',
                                 transform=axs[4].get_xaxis_transform(),
                                 ha='center', va='top', fontsize=8,
                                 color='#9FE8FF', fontweight='bold',
-                                path_effects=TEXT_OUTLINE, zorder=6)
+                                path_effects=TEXT_OUTLINE, zorder=6,
+                                clip_on=False)
 
     # 5. Relative Humidity
     if not df['relativeHumidity'].isnull().all():
