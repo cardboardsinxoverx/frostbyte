@@ -298,7 +298,7 @@ def draw_title_plate(fig, x0, y0, h, main_text, accent_text=None,
 
 def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
                           plate_h=0.030, badge_size=0.042, badge_align='bottom',
-                          main_fontsize=None):
+                          main_fontsize=None, sub=None):
     """Tropical_wpac-style header band: blue-glass title plate (left) + FrostByte
     emblem badge with byline (right). `badge_align` controls the emblem's
     vertical placement relative to the title plate: 'bottom' (default, shares the
@@ -311,7 +311,9 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
         # House header: full-bleed banner across the top of the product.
         # x0/x1/plate_h/badge_* describe the legacy plate + emblem band and
         # no longer apply — the banner spans the image and sizes itself.
-        fb_banner.draw_top_banner(fig, title)
+        # `sub` (small second line) falls back to the banner's own default
+        # (legacy title tail, then the generation time) when not given.
+        fb_banner.draw_top_banner(fig, title, sub=sub)
         return
 
     badge_bottom = band_bottom
@@ -325,8 +327,9 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
     n = len(title)
     ts = main_fontsize if main_fontsize is not None else \
         (18 if n <= 60 else (16 if n <= 80 else (14 if n <= 100 else 12)))
-    draw_title_plate(fig, x0, band_bottom, plate_h, title, None,
-                     main_fontsize=ts, max_w=icon_left - x0 - 0.012)
+    draw_title_plate(fig, x0, band_bottom, plate_h, title, sub,
+                     main_fontsize=ts, accent_fontsize=8.5,
+                     max_w=icon_left - x0 - 0.012)
 # ====================================================================
 
 
@@ -442,6 +445,31 @@ def get_weather_df(grid_props):
     return df
 
 
+def _station_label(entry, icao):
+    """'City, State (ICAO)' from an airportsdata record, degrading through
+    airport name and bare ICAO as fields go missing."""
+    city = entry.get('city') or entry.get('name') or icao
+    subd = entry.get('subd') or ''
+    return f"{city}, {subd} ({icao})" if subd else f"{city} ({icao})"
+
+
+def _nearest_station(lat, lon, max_deg=1.0):
+    """Place label for the closest airport to a bare lat/lon, or None when
+    nothing is within `max_deg` (open water, deep wilderness)."""
+    try:
+        import math
+        airports = airportsdata.load('ICAO')
+        coslat2 = math.cos(math.radians(lat)) ** 2
+        best, best_d = None, max_deg ** 2
+        for icao, e in airports.items():
+            d = (e['lat'] - lat) ** 2 + (e['lon'] - lon) ** 2 * coslat2
+            if d < best_d:
+                best, best_d = (e, icao), d
+        return _station_label(*best) if best else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def fetch_nws_forecast(lat, lon, hours_forward):
     headers = {'User-Agent': 'FrostbyteForecastTool/1.0'}
     
@@ -542,7 +570,7 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     
     return master_df
 
-def generate_forecast_meteogram(df, lat, lon, hours_forward):
+def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
     utc_time = datetime.now(timezone.utc)
     
     max_temp = df['tempF'].max()
@@ -771,13 +799,16 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
                 # Provenance rides the caption row: a blank swatch, just text.
                 handles.append(Patch(facecolor='none', edgecolor='none'))
                 labels.append(f"Codes: {taf['station']} TAF")
+            # The band is a short axes, so the caption's default 2%-of-height
+            # offset is thinner than the border stroke and the legend frame
+            # lands on the panel rim; 10% clears it with the same visual gap
+            # the taller panels get.
             if fbm:
-                fbm.caption_legend(impacts_ax, handles, labels, text_outline=TEXT_OUTLINE)
+                fbm.caption_legend(impacts_ax, handles, labels,
+                                   text_outline=TEXT_OUTLINE, y=1.10)
             else:
-                # Anchor in the gutter above the band (where caption_legend
-                # would sit) so the box never covers the strips themselves.
                 style_legend(impacts_ax.legend(handles, labels, loc='lower left',
-                                               bbox_to_anchor=(0.0, 1.02),
+                                               bbox_to_anchor=(0.0, 1.10),
                                                ncol=len(handles), fontsize=9,
                                                frameon=True))
         except Exception as e:                           # noqa: BLE001
@@ -902,9 +933,18 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     # Drawn AFTER gs.update so the emblem's right edge can be pinned to the panels'
     # true right border (read from the repositioned axes) rather than the colorbar's
     # right edge at 0.95.
+    # The place reads first; the numbers ride the small line under it. Without
+    # a resolvable place (mid-ocean lat/lon), the coordinates stay the title.
+    if place:
+        header_title = f'Forecast Meteogram for {place} - Next {hours_forward} Hours'
+        header_sub = (f'({lat}, {lon})   ·   '
+                      f'Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")}')
+    else:
+        header_title = (f'Forecast Meteogram for Lat: {lat}, Lon: {lon} - '
+                        f'Next {hours_forward} Hours')
+        header_sub = f'Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")}'
     draw_frostbyte_header(
-        fig,
-        f'Forecast Meteogram for Lat: {lat}, Lon: {lon} - Next {hours_forward} Hours  (Generated {utc_time.strftime("%Y-%m-%d %H:%M UTC")})',
+        fig, header_title, sub=header_sub,
         x1=axs[0].get_position().x1
     )
 
@@ -945,18 +985,20 @@ def main():
         except ValueError:
             logging.error("Invalid location format. Please use 'lat/lon' format (e.g., 34.1652/-84.7954).")
             return
-            
+        place = _nearest_station(lat, lon)
+
     # 2. If it's not a Lat/Lon, assume it's an ICAO code
     else:
         icao = loc_input.upper()
-        if len(icao) == 3: 
+        if len(icao) == 3:
             icao = 'K' + icao  # Assume US if only 3 letters are provided (e.g., "ATL" -> "KATL")
-            
+
         try:
             airports = airportsdata.load('ICAO')
             if icao in airports:
                 lat = round(airports[icao]['lat'], 4)
                 lon = round(airports[icao]['lon'], 4)
+                place = _station_label(airports[icao], icao)
                 logging.info(f"Translated {icao} to Lat: {lat}, Lon: {lon}")
             else:
                 logging.error(f"Could not find ICAO code: {icao}")
@@ -967,7 +1009,7 @@ def main():
 
     try:
         df = fetch_nws_forecast(lat, lon, args.hoursforward)
-        generate_forecast_meteogram(df, lat, lon, args.hoursforward)
+        generate_forecast_meteogram(df, lat, lon, args.hoursforward, place=place)
     except Exception as e:
         logging.error(f"Error generating forecast meteogram: {e}", exc_info=True)
 
