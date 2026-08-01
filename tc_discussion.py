@@ -984,21 +984,90 @@ def _annulus_mean(fld, box, la, lo, r0_nm=180.0, r1_nm=420.0):
     return float(np.nanmean(_bilin(fld, box["lat"], box["lon"], las, los)))
 
 
-def _dist_to_land_nm(box, la, lo):
-    """Great-circle distance from (la, lo) to the nearest land in the box, or
-    None when the box is all water.
+# Natural Earth 10m land, loaded once. cartopy caches the download, so the
+# first call may fetch and every later one is local.
+_LAND_TREE = None
 
-    The land mask is already downloaded for the SST calculation, so this costs
-    nothing extra. It is genuinely the nearest LAND POINT, not a coastline
-    lookup — good to a GFS grid cell (0.25 deg, ~15 nm) and blind to anything
-    outside the +/-8 degree sampling box, which is why the caller publishes
-    that search radius alongside the number. Without it the discussion has no
-    land information at all in the JTWC basins and will reach for longitude as
-    a stand-in.
+
+def _land_tree():
+    """(STRtree, polygons) over Natural Earth 10m land, or (None, None).
+
+    WHY VECTOR COASTLINE AND NOT THE GFS MASK. The mask was already in hand —
+    _gfs_env_box downloads it to mask SST — but a 0.25-degree cell is ~750
+    square miles, so every small island in the Pacific is invisible to it.
+    Marcus Island sat 343 nm from Typhoon Dolphin and the mask returned open
+    water. Natural Earth 10m carries Marcus as its own 0.000117 deg^2 polygon
+    (about 1.4 km^2, against its true 1.5), and 6,837 polygons index into an
+    STRtree that answers a query in about a millisecond.
     """
+    global _LAND_TREE
+    if _LAND_TREE is not None:
+        return _LAND_TREE
+    _LAND_TREE = (None, None)
+    try:
+        import warnings
+        import cartopy.io.shapereader as shpreader
+        from shapely import STRtree
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # cartopy's first-run DownloadWarning
+            path = shpreader.natural_earth(resolution='10m',
+                                           category='physical', name='land')
+        # The layer is a handful of MultiPolygons; the tree wants the parts.
+        polys = [q for g in shpreader.Reader(path).geometries()
+                 for q in (g.geoms if g.geom_type == 'MultiPolygon' else [g])]
+        if polys:
+            _LAND_TREE = (STRtree(polys), polys)
+    except Exception as e:                                # noqa: BLE001
+        log.warning("Natural Earth land unavailable, falling back to the GFS "
+                    "mask (%s: %s)", type(e).__name__, e)
+    return _LAND_TREE
+
+
+def _dist_to_land_nm(la, lo, box=None):
+    """(nautical miles to the nearest land, source) — (None, None) if neither
+    source works.
+
+    Natural Earth first: a true global nearest-coastline distance with no
+    search radius and islands down to about a square kilometer. The GFS mask
+    is the fallback, and it is a much weaker answer — 0.25-degree resolution,
+    and only inside the +/-8 degree box the subset covers — so the source is
+    returned alongside the number and published in the payload.
+    """
+    tree, polys = _land_tree()
+    if tree is not None:
+        from shapely.geometry import Point
+        from shapely.ops import nearest_points
+        lon = ((lo + 180.0) % 360.0) - 180.0          # NE land is -180..180
+
+        def _true_nm(poly, pt):
+            q = nearest_points(poly, pt)[0]
+            return _haversine_nm(la, lo, q.y, q.x)
+
+        best = None
+        # Evaluate the point shifted a full turn either way as well, so a
+        # cyclone at 179E and an island at 179.5W are 1.5 degrees apart rather
+        # than 358.5 — the planar index knows nothing about the antimeridian.
+        for shift in (0.0, -360.0, 360.0):
+            pt = Point(lon + shift, la)
+            try:
+                cand = polys[tree.nearest(pt)]
+            except Exception:                         # noqa: BLE001
+                continue
+            d = _true_nm(cand, pt)
+            # The index is planar and the answer is geodesic, so re-check every
+            # polygon inside a generous ring around the planar winner.
+            deg = max(0.5, (d / 60.0) * 1.3)
+            for i in tree.query(pt.buffer(deg)):
+                d = min(d, _true_nm(polys[i], pt))
+            best = d if best is None else min(best, d)
+        if best is not None:
+            return round(best), "Natural Earth 10m coastline"
+
+    if box is None:
+        return None, None
     land = np.asarray(box["lsm"]) >= 0.5
     if not land.any():
-        return None
+        return None, None
     la_g = np.asarray(box["lat"], dtype=float)
     lo_g = np.asarray(box["lon"], dtype=float)
     LA, LO = np.meshgrid(la_g, lo_g, indexing="ij")
@@ -1010,7 +1079,7 @@ def _dist_to_land_nm(box, la, lo):
          + np.cos(np.radians(la)) * np.cos(np.radians(LA))
          * np.sin(dlon / 2) ** 2)
     d = 2 * np.arcsin(np.minimum(1.0, np.sqrt(a))) * 3440.065
-    return round(float(d[land].min()))
+    return round(float(d[land].min())), "GFS 0.25-degree land mask"
 
 
 def fetch_env_derived(ofcl, cycle, progress=None):
@@ -1033,7 +1102,7 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
                              "sst_c", "steering_kt", "steering_toward",
                              "dist_to_land_nm")}
-    taus, errs = [], []
+    taus, errs, land_src = [], [], None
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
         box = _gfs_env_box(la, lo, cycle, tau, errs=errs)
@@ -1060,9 +1129,10 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         wet = _bilin(box["lsm"], box["lat"], box["lon"], las, los) < 0.5
         if wet.sum() >= 8:
             diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
-        dtl = _dist_to_land_nm(box, la, lo)
+        dtl, dtl_src = _dist_to_land_nm(la, lo, box=box)
         if dtl is not None:
             diags["dist_to_land_nm"][tau] = dtl
+            land_src = dtl_src
         taus.append(tau)
     if len(taus) < 3:
         # Losing the whole environment block is the single most damaging silent
@@ -1091,17 +1161,25 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         # real statement ("nothing within ~450 nm") and must not be mistaken
         # for a missing field.
         "dist_to_land_note": (
-            "dist_to_land_nm is the great-circle distance to the nearest GFS "
-            "land grid point, searched only within the +/-8 degree sampling "
-            "box around each track position — roughly 450-480 nm depending on "
-            "latitude. A tau with NO entry means no CONTINENTAL-SCALE land was "
-            "found inside that box. Resolution is one 0.25-degree grid cell "
-            "(~15 nm), and that cuts both ways: small islands and atolls are "
-            "SMALLER THAN ONE GRID CELL and are simply absent from the mask, "
-            "so an open-ocean reading in the Pacific does not rule out a "
-            "nearby island. Treat this as an approach distance to a coastline, "
-            "never as a landfall forecast, and never as proof that nothing is "
-            "in the way."),
+            "dist_to_land_nm is the great-circle distance from each forecast "
+            "position to the nearest land, measured against the "
+            f"{land_src or 'unavailable'} — see `dist_to_land_source`. "
+            + ("With the Natural Earth coastline there is NO search radius: "
+               "the value is a true global nearest-land distance, and islands "
+               "down to about a square kilometer are included, so a large "
+               "number really does mean open ocean. Resolution is the "
+               "coastline itself, not a grid. "
+               if land_src and land_src.startswith("Natural Earth") else
+               "This is the GFS fallback: 0.25-degree resolution, searched "
+               "only inside the +/-8 degree box around each position (roughly "
+               "450-480 nm). Small islands and atolls are smaller than one "
+               "grid cell and are ABSENT from it, so an open-ocean reading "
+               "does not rule out a nearby island, and a tau with no entry "
+               "only means nothing was found inside that box. ")
+            + "Each value belongs to the forecast position at ITS OWN tau. "
+              "Treat it as an approach distance to a coastline, never as a "
+              "landfall forecast."),
+        "dist_to_land_source": land_src,
         "diagnostics": diags,
     }
 
