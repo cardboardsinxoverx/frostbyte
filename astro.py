@@ -17,6 +17,14 @@ location and time. It includes:
 import ephem
 import matplotlib.pyplot as plt
 
+# Anti-tamper dynamic background (guarded; never fatal). The ghost-logo
+# watermark calls are gone by request, but they were ALSO the hook that
+# painted this texture across the suite -- so astro paints it explicitly
+# right before saving each figure.
+try:
+    from fb_watermark import draw_dynamic_background
+except Exception:
+    draw_dynamic_background = None
 from matplotlib.gridspec import GridSpec
 import matplotlib.patheffects as pe 
 import numpy as np
@@ -2172,6 +2180,21 @@ def get_iss_tle(max_age_h=18):
     return None
 
 
+_MASK_DIGITS_TABLE = str.maketrans({**{d: "\N{FIGURE SPACE}"
+                                       for d in '0123456789'},
+                                    ':': "\N{PUNCTUATION SPACE}"})
+
+
+def _mask_digits(txt):
+    """The chip string with digits swapped for U+2007 FIGURE SPACE (exactly a
+    tabular-digit wide in DejaVu Sans) and ':' for U+2008 PUNCTUATION SPACE.
+    The masked string keeps the same centred extent as the original (drift is
+    ~0.1 pt across a whole time stamp), so overlaying it on a white chip
+    paints the WORDS house-cyan while the numbers' white glyphs show through
+    the glyphless spaces -- one artist per colour, no text measuring."""
+    return txt.translate(_MASK_DIGITS_TABLE)
+
+
 def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          sun_alt, sun_az, moon_alt, moon_az,
                          sun_zoom, moon_zoom, sun_img, moon_img,
@@ -2340,18 +2363,16 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
         # -- Sun and Moon culminating on the same spot -- the pair frames the
         # glyph instead of lying across the corona.
-        if _i % 2 == 0:
-            ax.text(x, y + 0.065, txt, fontsize=7, ha="center", va="bottom",
-                    color="white", weight="bold", zorder=7.2,
-                    path_effects=TEXT_OUTLINE,
-                    bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
-                              alpha=0.9))
-        else:
-            ax.text(x, y - 0.065, txt, fontsize=7, ha="center", va="top",
-                    color="white", weight="bold", zorder=7.2,
-                    path_effects=TEXT_OUTLINE,
-                    bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
-                              alpha=0.9))
+        _hy, _hva = (y + 0.065, "bottom") if _i % 2 == 0 else (y - 0.065, "top")
+        ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
+                color="white", weight="bold", zorder=7.2,
+                path_effects=TEXT_OUTLINE,
+                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
+                          alpha=0.9))
+        # Words cyan, numbers white, inside ONE chip: see _mask_digits.
+        ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center", va=_hva,
+                color=GLASS_ACCENT, weight="bold", zorder=7.3,
+                path_effects=TEXT_OUTLINE)
     for az, alt, txt, col, marker in (extra_markers or []):
         x, y = _dome_xy(az, alt)
         ax.scatter([x], [y], marker=marker, s=130, color=col, edgecolors="black",
@@ -3739,12 +3760,16 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 return
             ax1.scatter(best_az, best_alt, s=90, color=edge_color,
                         edgecolors='white', marker='^', zorder=6)
-            ax1.text(best_az, best_alt + dy,
-                     f"{prefix} {best_local.strftime('%H:%M')}",
+            _htxt = f"{prefix} {best_local.strftime('%H:%M')}"
+            ax1.text(best_az, best_alt + dy, _htxt,
                      fontsize=9, ha='center', va=va, color='white', weight='bold',
                      bbox=dict(boxstyle='round,pad=0.2', fc=GLASS_FILL,
                                ec=edge_color, alpha=0.9),
                      zorder=6, path_effects=TEXT_OUTLINE)
+            # Words cyan, numbers white, inside ONE chip: see _mask_digits.
+            ax1.text(best_az, best_alt + dy, _mask_digits(_htxt),
+                     fontsize=9, ha='center', va=va, color=GLASS_ACCENT,
+                     weight='bold', zorder=6.05, path_effects=TEXT_OUTLINE)
 
         _stamp_high_point(sun, '#FFD700', 'Sun high', dy=2.5, va='bottom')
         _stamp_high_point(moon, '#FFFFFF', 'Moon high', dy=-2.5, va='top')
@@ -4147,7 +4172,12 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         if _up_planets:
             _extra += "\n\nPlanets up (Az/Alt):\n" + "\n".join(_chunk(_up_planets, 3))
         if _up_sats:
-            _extra += "\nGeo-sats (Az/Alt):  " + ",  ".join(_up_sats)
+            # Two birds per line: three-bird regions (Madrid sees GOES-E plus
+            # both Meteosats) ran the single line out of the data box.
+            _sat_chunks = _chunk(_up_sats, 2)
+            _extra += "\nGeo-sats (Az/Alt):  " + ",  ".join(_sat_chunks[:1])
+            for _c in _sat_chunks[1:]:
+                _extra += ",\n    " + _c
 
         # _sun_cross yields a datetime, or a "None (...)" note for tiers the
         # Sun never crosses on this date -- print either as-is.
@@ -4955,6 +4985,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         dynamic_filename = os.path.join(_od, f"astro_{loc_file_slug}_{date_clean}_{time_clean}.png")
         static_filename = os.path.join(_od, "astro_plot.png")
         
+        # Anti-tamper texture (margins-only), previously hooked in by the
+        # removed ghost-logo watermark call.
+        if draw_dynamic_background:
+            draw_dynamic_background(fig, panels=None)
+
         # Save exact timestamped file
         plt.savefig(dynamic_filename, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
         
@@ -5029,15 +5064,17 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                                  path_effects=TEXT_OUTLINE)
                 except Exception:
                     pass
-                # Moon-phase panel in the empty lower-right corner. Kept low
-                # enough that its top-left corner clears the dome ellipse's
-                # lower-right rim (at fig x 0.845 the rim sits near fig y 0.363).
+                # Moon-phase panel in the lower-LEFT corner, stacked above the
+                # legend strip. Kept low enough that its top-right corner
+                # clears the dome ellipse's lower-left rim (at fig x 0.155 the
+                # rim sits near fig y 0.363 -- the mirror of the old right-
+                # side spot).
                 try:
                     _pnn = pytz.utc.localize(ephem.next_new_moon(now_utc).datetime()).astimezone(timezone)
                     _pnf = pytz.utc.localize(ephem.next_full_moon(now_utc).datetime()).astimezone(timezone)
-                    add_glass_panel(dome_fig, 0.845, 0.19, 0.115, 0.165,
+                    add_glass_panel(dome_fig, 0.04, 0.19, 0.115, 0.165,
                                     alpha=0.85, radius=0.012)
-                    _mx = dome_fig.add_axes([0.845, 0.19, 0.115, 0.165], zorder=6)
+                    _mx = dome_fig.add_axes([0.04, 0.19, 0.115, 0.165], zorder=6)
                     _mx.set_facecolor('none')
                     for _sp in _mx.spines.values():
                         _sp.set_visible(False)
@@ -5075,6 +5112,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                     f"({timezone_str})",
                     badge_text="FROSTBYTE", x0=0.04, width=0.92, by=0.95, bh=0.033,
                     badge_fontsize=13)
+                # Anti-tamper texture for the standalone dome too (margins-
+                # only), same hook the removed watermark used to provide.
+                if draw_dynamic_background:
+                    draw_dynamic_background(dome_fig, panels=None)
                 dome_dynamic = os.path.join(fb_paths.output_dir(),
                                             f"astro_{loc_file_slug}_{date_clean}_{time_clean}_polar.png")
                 dome_fig.savefig(dome_dynamic, dpi=130,
