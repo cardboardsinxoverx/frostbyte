@@ -79,6 +79,10 @@ def _parse_vis(tok, prev_tok):
     Returns (vis_sm, display_token) or None."""
     if _VIS_M_RE.match(tok):
         meters = int(tok)
+        # Metric visibility reports in 50 m steps (then 100 m above 800); a
+        # 4-digit token off that lattice is a stray day-hour group, not vis.
+        if meters % 50 != 0 and meters != 9999:
+            return None
         return (10.0, 'P6SM') if meters >= 9999 else (meters / 1609.344, tok)
     m = _VIS_SM_RE.match(tok)
     if not m:
@@ -182,7 +186,10 @@ def decode_taf(raw, ref=None):
     dropping = False
     while i < len(toks):
         tok = toks[i]
-        if tok == 'RMK':
+        # Military TAF trailers (AUTOMATED SENSOR METWATCH 0115 TIL 0311,
+        # LAST NO AMDS, AMD LTD ...) carry bare 4-digit day-hour tokens that
+        # would read as metric visibility; nothing after them is forecast.
+        if tok in ('RMK', 'AUTOMATED', 'METWATCH', 'LAST', 'AMDS', 'LTD'):
             break
         fm = _FM_RE.match(tok)
         header = tok in ('TEMPO', 'BECMG') or tok.startswith('PROB')
