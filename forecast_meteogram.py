@@ -111,6 +111,19 @@ try:
 except Exception:                                        # noqa: BLE001
     fb_wxicons = None
 
+# Stoplight operational-impacts band (personnel / logistics / aviation /
+# power & infra) -- see fb_impacts.py. Guarded: no module, no band.
+try:
+    import fb_impacts
+except Exception:                                        # noqa: BLE001
+    fb_impacts = None
+# Nearest-active-TAF decode: the band's tags carry the issued TAF codes inside
+# the TAF window. Guarded twice -- module here, network at call time.
+try:
+    import fb_taf
+except Exception:                                        # noqa: BLE001
+    fb_taf = None
+
 
 def _icon_looks_valid(arr):
     """Reject a degenerate rasterization (the 'black circle' a weak SVG renderer
@@ -372,6 +385,11 @@ def parse_iso_duration(duration_str):
     if match_hours: hours = int(match_hours.group(1))
     return max(1, (days * 24) + hours)
 
+# Gridpoint variables served as block accumulations rather than instantaneous
+# values; a multi-hour block is spread as an hourly rate.
+ACCUMULATION_VARS = {'quantitativePrecipitation', 'snowfallAmount', 'iceAccumulation'}
+
+
 def get_var_df(grid_props, var_name):
     data = grid_props.get(var_name, {}).get('values', [])
     records = []
@@ -384,9 +402,9 @@ def get_var_df(grid_props, var_name):
             hours = parse_iso_duration(dur_str)
             
             # --- FIXED ACCUMULATION LOGIC ---
-            # If the variable is an accumulation (QPF) and the block is longer than 1 hour,
-            # divide the total value by the number of hours to get an hourly rate.
-            if var_name == 'quantitativePrecipitation' and hours > 0 and not np.isnan(val):
+            # If the variable is an accumulation (QPF, snow, ice) and the block is
+            # longer than 1 hour, divide the total by the hours for an hourly rate.
+            if var_name in ACCUMULATION_VARS and hours > 0 and not np.isnan(val):
                 val = val / hours
             # --------------------------------
                 
@@ -444,8 +462,12 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     grid_props = grid_response.json()['properties']
     
     variables = [
-        'temperature', 'dewpoint', 'relativeHumidity', 'windDirection', 
-        'windSpeed', 'windGust', 'probabilityOfPrecipitation', 'skyCover', 'quantitativePrecipitation'
+        'temperature', 'dewpoint', 'relativeHumidity', 'windDirection',
+        'windSpeed', 'windGust', 'probabilityOfPrecipitation', 'skyCover', 'quantitativePrecipitation',
+        # Impact-band drivers. Population varies by WFO (visibility is often
+        # empty outside events); every one degrades to "no impact" when absent.
+        'visibility', 'ceilingHeight', 'snowfallAmount', 'iceAccumulation',
+        'probabilityOfThunder'
     ]
     
     now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
@@ -468,8 +490,19 @@ def fetch_nws_forecast(lat, lon, hours_forward):
 
     if 'windGust' in master_df.columns:
         master_df['windGust'] = master_df['windGust'].fillna(0)
-    if 'quantitativePrecipitation' in master_df.columns:
-        master_df['quantitativePrecipitation'] = master_df['quantitativePrecipitation'].fillna(0)
+    for zvar in ('quantitativePrecipitation', 'snowfallAmount', 'iceAccumulation',
+                 'probabilityOfThunder'):
+        if zvar in master_df.columns:
+            master_df[zvar] = master_df[zvar].fillna(0)
+
+    # Ceiling / visibility semantics: a served block whose value is None (or the
+    # negative NDFD sentinel) means "no ceiling", and many WFOs leave visibility
+    # unpopulated outside events. Both read as unrestricted, and must be pinned
+    # BEFORE the global ffill so a real ceiling from an earlier block can't
+    # bleed forward across clear hours.
+    master_df['ceilingHeight'] = master_df['ceilingHeight'].mask(
+        master_df['ceilingHeight'] <= 0).fillna(12192.0)      # 40,000 ft in m
+    master_df['visibility'] = master_df['visibility'].fillna(16093.44)  # 10 SM in m
 
     master_df.ffill(inplace=True)
     
@@ -481,7 +514,12 @@ def fetch_nws_forecast(lat, lon, hours_forward):
     master_df['wind_gusts'] = master_df['windGust'] / 1.852
     
     master_df['precip_in'] = master_df['quantitativePrecipitation'] / 25.4
-    
+    master_df['snow_in'] = master_df['snowfallAmount'] / 25.4
+    master_df['ice_in'] = master_df['iceAccumulation'] / 25.4
+    master_df['vis_sm'] = master_df['visibility'] / 1609.344
+    master_df['ceiling_ft'] = master_df['ceilingHeight'] * 3.28084
+    master_df['thunder_prob'] = master_df['probabilityOfThunder']
+
     master_df['heat_index'] = to_heat_index(master_df['tempF'].values, master_df['dewF'].values)
     master_df['wind_chill'] = to_wind_chill(master_df['tempF'].values, master_df['wind_speed'].values)
     master_df.loc[(master_df['wind_speed'] <= 5) | (master_df['tempF'] > 50), 'wind_chill'] = np.nan
@@ -552,20 +590,31 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     fig = plt.figure(figsize=(20, 20))
     fig.set_facecolor(FIG_BG_COLOR)
 
-    # Row 0 is the slim Sky & Weather ribbon, the six data panels follow, and
-    # the last row belongs to the summary block (its own row so a longer
-    # summary can't walk into the tick labels).
-    gs = fig.add_gridspec(8, 1,
-                          height_ratios=[0.40] + [1] * 6 + [0.55])
+    # Row 0 is the slim Sky & Weather ribbon, the stoplight impacts band sits
+    # directly under it (the "so what" before the data), the six data panels
+    # follow, and the last row belongs to the summary block (its own row so a
+    # longer summary can't walk into the tick labels).
+    have_impacts = fb_impacts is not None and not df.empty
+    n_rows = 9 if have_impacts else 8
+    ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [0.55]
+    gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
+    first_panel = 2 if have_impacts else 1
     axs = []
     for i in range(6):
-        ax = fig.add_subplot(gs[i + 1, 0])
+        ax = fig.add_subplot(gs[i + first_panel, 0])
         if i > 0: ax.sharex(axs[0])
         ax.set_facecolor(AXES_BG_COLOR)
         axs.append(ax)
     ribbon_ax = fig.add_subplot(gs[0, 0], sharex=axs[0])
     ribbon_ax.set_facecolor(AXES_BG_COLOR)
-    summary_ax = fig.add_subplot(gs[7, 0])
+    impacts_ax = None
+    if have_impacts:
+        impacts_ax = fig.add_subplot(gs[1, 0], sharex=axs[0])
+        impacts_ax.set_facecolor(AXES_BG_COLOR)
+        # The strips span exactly the forecast hours; keep the panels' normal
+        # x margins instead of letting the image snap every shared axis tight.
+        impacts_ax.use_sticky_edges = False
+    summary_ax = fig.add_subplot(gs[n_rows - 1, 0])
 
     # 0. Temperature Plots
     axs[0].plot(df['time'], df['tempF'], label='Temperature', linewidth=3, color='#FF6B6B')
@@ -703,6 +752,39 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
             style_legend(axs[5].legend(loc='upper left', fontsize=10, frameon=True))
         axs[5].set_ylim(0, 100)
 
+    # Operational impacts band: each category scored 0..1 per hour, drawn as a
+    # green->amber->red gradient strip so the color shifts with the timing of
+    # the impact; the winning driver (HEAT, TSTM, IFR...) is stamped on runs.
+    if impacts_ax is not None:
+        try:
+            taf = None
+            if fb_taf is not None:
+                try:
+                    taf = fb_taf.fetch_nearest_taf(lat, lon)
+                except Exception as e:               # noqa: BLE001
+                    logging.info(f"No active TAF for impact codes: {e}")
+            impact_rows = fb_impacts.compute_impact_rows(df, taf=taf)
+            handles, labels = fb_impacts.draw_impacts_panel(
+                impacts_ax, df['time'], impact_rows,
+                accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
+            if taf:
+                # Provenance rides the caption row: a blank swatch, just text.
+                handles.append(Patch(facecolor='none', edgecolor='none'))
+                labels.append(f"Codes: {taf['station']} TAF")
+            if fbm:
+                fbm.caption_legend(impacts_ax, handles, labels, text_outline=TEXT_OUTLINE)
+            else:
+                # Anchor in the gutter above the band (where caption_legend
+                # would sit) so the box never covers the strips themselves.
+                style_legend(impacts_ax.legend(handles, labels, loc='lower left',
+                                               bbox_to_anchor=(0.0, 1.02),
+                                               ncol=len(handles), fontsize=9,
+                                               frameon=True))
+        except Exception as e:                           # noqa: BLE001
+            logging.warning(f"Impacts band unavailable: {e}")
+            impacts_ax.axis('off')
+            impacts_ax = None
+
     # Summary Text Box
     if not df.empty:
         # Helper function to cleanly handle missing values (N/A) for HI/WC
@@ -747,7 +829,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     # Night / civil-twilight shading goes on before the axis chrome so the
     # panel rims and grid stay on top of it.
     if fbm and not df.empty:
-        fbm.shade_night([ribbon_ax] + axs, df['time'].min(), df['time'].max(),
+        night_axes = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+        fbm.shade_night(night_axes, df['time'].min(), df['time'].max(),
                         lat, lon)
 
     # Final Formatting
@@ -794,6 +877,14 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     for spine in ribbon_ax.spines.values():
         spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
 
+    # Impacts band chrome: category names are its y ticks (set by the draw),
+    # date labels stay with the data panels, same cyan rim as the stack.
+    if impacts_ax is not None:
+        impacts_ax.set_ylabel('Impacts', color=GLASS_ACCENT, weight='bold',
+                              fontsize=10, path_effects=TEXT_OUTLINE)
+        for spine in impacts_ax.spines.values():
+            spine.set_color(GLASS_ACCENT); spine.set_linewidth(2.0)
+
     # Roomier gutters than the old layout: they now carry both the caption
     # legends above each panel and that panel's own time labels.
     gs.update(hspace=0.62, left=0.05, right=0.95, top=0.95, bottom=0.045)
@@ -822,7 +913,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward):
     out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
     
     if draw_dynamic_background:
-        draw_dynamic_background(fig, panels=[ribbon_ax] + axs)  # graph → texture panels
+        bg_panels = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs
+        draw_dynamic_background(fig, panels=bg_panels)  # graph → texture panels
     # FrostByte watermark, bottom-left of the panel stack's lowest panel.
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
