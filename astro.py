@@ -1791,17 +1791,27 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
         sky = sky * (1.0 - cast) + amber * cast
 
     if eclipse_total and esky > 0.0:
-        # Totality must be DARKER than the deep partial that led into it (the
-        # partial branch above has already dimmed the sky with ef -> 1): keep
-        # that dimmed sky as the base, floor it with a dark twilight so the
-        # zenith doesn't go pitch black, and lay the 360-degree sunset ring
-        # low along the horizon. The old code REPAINTED a generic (brighter)
-        # twilight here, so the sky jumped ~2.5x brighter at second contact.
-        twi_hor = np.array([0.13, 0.065, 0.045]); twi_zen = np.array([0.020, 0.022, 0.055])
-        twilight = (1.0 - t_alt)[..., None] * twi_hor + t_alt[..., None] * twi_zen
-        glow = np.exp(-((HH / 9.0) ** 2))             # (h,w) horizon ring, all az
-        total_sky = (np.maximum(sky, twilight)
-                     + glow[..., None] * np.array([0.42, 0.20, 0.08]))
+        # A TOTALITY sky, not a sunset sky: steel blue-grey twilight, darkest
+        # at the zenith, with only a narrow amber band hugging the horizon
+        # (sunlit air beyond the umbra tens of km away, gone by ~10 deg up).
+        # This REPLACES the deep-partial sky instead of flooring it: the
+        # partial branch's metallic amber cast is the colour of the last
+        # sliver of sunlight, and at second contact it snaps out -- keeping
+        # it as a base warmed the whole lower dome into a brown sunset wash.
+        # Comparable overall brightness to the ef->1 partial sky (slightly
+        # darker), so second contact still darkens rather than jumping.
+        # Colours sampled against a phone frame of the 2024-04-08 Arlington
+        # totality: the sky reads as a REAL steel blue (R:G:B roughly 2:3:4),
+        # noticeably brighter than the near-black first guess -- totality
+        # photos look like mid-twilight, not night.
+        twi_hor = np.array([0.130, 0.170, 0.240])
+        twi_zen = np.array([0.058, 0.082, 0.148])
+        t2 = np.clip(HH / 55.0, 0.0, 1.0) ** 0.8      # keep blue well up the dome
+        total_sky = (1.0 - t2)[..., None] * twi_hor + t2[..., None] * twi_zen
+        # Yellow-amber, not brick-orange: deep red-orange is what says
+        # "sunset"; the totality ring in fisheye frames is a paler gold.
+        glow = np.exp(-((HH / 4.0) ** 2))             # narrow horizon band
+        total_sky = total_sky + glow[..., None] * np.array([0.26, 0.19, 0.09])
         sky = sky * (1.0 - esky) + total_sky * esky
 
     img = np.zeros((height, width, 4))
