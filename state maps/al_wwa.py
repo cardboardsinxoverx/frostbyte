@@ -232,6 +232,108 @@ def _wwa_style(event, base_color):
     return base_color, hatch
 
 
+# --- Making the polygon FINDABLE ------------------------------------------------
+# Color alone loses on this map: the flood family is green and it draws over a
+# green MRMS reflectivity field, so a Flash Flood Warning's dark green box can sit
+# invisible on top of the very echoes that caused it. Two fixes, neither of which
+# touches the palette above:
+#   1. a BLACK CASING under the rim (path effect) -- a hard edge reads over bright
+#      echo, white terrain and dark ocean alike, whatever hue the product owns;
+#   2. a NAME CHIP on the polygon itself, so you don't have to match a texture
+#      against the legend swatch to know what you're looking at.
+HAZARD_LABEL_ZORDER = 32        # above the city cards (30/31) -- the hazard wins
+
+# Long product names ride two lines so the chip stays inside a storm-sized box.
+_LABEL_WRAP = {
+    "Flash Flood Warning": "FLASH FLOOD\nWARNING",
+    "Flood Warning": "FLOOD\nWARNING",
+    "Flash Flood Watch": "FLASH FLOOD\nWATCH",
+    "Flood Watch": "FLOOD\nWATCH",
+    "Flood Advisory": "FLOOD\nADVISORY",
+    "Severe Thunderstorm Warning": "SEVERE\nT-STORM WARNING",
+    "Severe Thunderstorm Watch": "SEVERE\nT-STORM WATCH",
+    "Special Weather Statement": "SPECIAL WEATHER\nSTATEMENT",
+    "Marine Weather Statement": "MARINE WEATHER\nSTATEMENT",
+    "Special Marine Warning": "SPECIAL MARINE\nWARNING",
+}
+
+
+def _label_text(event):
+    """Chip wording for an event: two lines for the long products, else caps."""
+    return _LABEL_WRAP.get(event, (event or "HAZARD").upper())
+
+
+def _ink(color):
+    """Black or white text, whichever holds up on `color` (sRGB luminance)."""
+    r, g, b = mcolors.to_rgb(color)
+    return 'black' if (0.299 * r + 0.587 * g + 0.114 * b) > 0.55 else 'white'
+
+
+def _label_alert_polygon(ax, rings, event, color, clip_patch=None, placed=None):
+    """Drop a name chip on the biggest of `rings` so the hazard is findable
+    without decoding the legend.
+
+    The chip rides just ABOVE the polygon's top edge (the way the SPC watch boxes
+    carry their 'WW ###'), because a storm-based warning is often no bigger than
+    the label -- centering it would hide the very box it's pointing at. It falls
+    below the polygon, then inside it (representative_point, which is guaranteed
+    interior even on a crescent-shaped warning), when the top edge is against the
+    map frame. Chips that would stack get nudged clear. Never raises."""
+    try:
+        polys = []
+        for ring in rings:
+            if len(ring) < 3:
+                continue
+            p = ShpPolygon(ring)
+            if not p.is_valid:
+                p = p.buffer(0)
+            if not p.is_empty and p.area > 0:
+                polys.append(p)
+        if not polys:
+            return
+        big = max(polys, key=lambda p: p.area)
+        minx, miny, maxx, maxy = big.bounds
+        lon_min, lon_max, lat_min, lat_max = getattr(
+            base, 'MAP_EXTENT', [minx - 1, maxx + 1, miny - 1, maxy + 1])
+        # Every offset below is a FRACTION of the map's own span, not a fixed
+        # number of degrees: a chip is a fixed size on the page, so what it
+        # covers in degrees depends on the state. Fractions keep the spacing
+        # identical from Louisiana's 5.7-deg window to North Carolina's 9.6.
+        dlon, dlat = lon_max - lon_min, lat_max - lat_min
+        pad, step, margin = 0.018 * dlat, 0.061 * dlat, 0.08 * dlat
+        x, y, va = (minx + maxx) / 2, maxy + pad, 'bottom'
+        if y > lat_max - margin:                    # no room above -> hang it below
+            x, y, va, step = (minx + maxx) / 2, miny - pad, 'top', -step
+        if va == 'top' and y < lat_min + margin:    # nor below -> sit inside it
+            pt = big.representative_point()
+            x, y, va, step = pt.x, pt.y, 'center', -abs(step)
+        x = min(max(x, lon_min + 0.074 * dlon),     # keep the chip off the frame
+                lon_max - 0.074 * dlon)
+        if placed is not None:
+            # At most two steps clear of an existing chip, then place it anyway:
+            # a label that keeps walking to find room ends up naming empty ground
+            # nowhere near its own polygon, which is worse than a slight overlap.
+            for _ in range(2):
+                if not any(abs(x - px) < 0.098 * dlon and abs(y - py) < 0.054 * dlat
+                           for px, py in placed):
+                    break
+                y += step
+            placed.append((x, y))
+        txt = ax.text(x, y, _label_text(event), ha='center', va=va,
+                      fontsize=7.5, fontweight='bold', color=_ink(color),
+                      linespacing=1.15, zorder=HAZARD_LABEL_ZORDER,
+                      transform=ccrs.PlateCarree(),
+                      bbox=dict(boxstyle="round,pad=0.28", facecolor=color,
+                                edgecolor='black', linewidth=1.1, alpha=0.93))
+        txt.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black')]
+                             if _ink(color) == 'white' else
+                             [pe.withStroke(linewidth=2.0, foreground='white')])
+        if clip_patch:
+            txt.set_clip_path(clip_patch)
+    except Exception as e:
+        logging.warning(f"Hazard label skipped ({event}): {e}")
+
+
 def _clip_polygon_to_al(poly_coords, al_poly):
     """Return a list of AL-only exterior rings for one alert polygon, clipped to
     the Alabama boundary. [] if the polygon doesn't touch AL. This is what keeps
@@ -358,6 +460,7 @@ def generate_al_wwa_map(kind='conv'):
     #     are the whole point of this map. ---
     print("• Plotting alert polygons (AL-clipped)...", flush=True)
     alert_handles = {}
+    label_spots = []                                # chip anti-collision (see _label_alert_polygon)
     fl_alert_count = 0
     for alert in alerts:
         try:
@@ -369,9 +472,25 @@ def generate_al_wwa_map(kind='conv'):
             # Statements draw dashed at a lighter fill -- informational, a notch
             # below the solid watch/warning boxes.
             is_stmt = _is_statement(event_name)
-            fill_a = 0.15 if is_stmt else 0.22
+            is_warn = _alert_tier(event_name) == TIER_WARNING
+            # A warning is the thing in effect right now: heaviest fill, thickest
+            # rim. Zone-wide watches/advisories stay lighter so they read as the
+            # backdrop the storm-based boxes sit on.
+            fill_a = 0.18 if is_stmt else (0.32 if is_warn else 0.24)
+            lw = 2.6 if is_stmt else (3.6 if is_warn else 3.0)
             ls = (0, (6, 3)) if is_stmt else '-'
+            # Casing under the rim so the hazard's edge survives bright radar
+            # echo, white terrain and the dark ocean alike. A WARNING gets the
+            # full black-then-white sandwich -- the flood family is green and it
+            # draws over green reflectivity, so a dark-green rim needs the white
+            # ring between it and the echo or the box vanishes into the storm
+            # that caused it. Lesser tiers take the black casing only; they're
+            # broad areas and shouldn't out-shout the box inside them.
+            casing = [pe.withStroke(linewidth=lw + 3.6, foreground='black')]
+            if is_warn:
+                casing.append(pe.withStroke(linewidth=lw + 1.8, foreground='white'))
             drew_any = False
+            drew_rings = []
             for poly_coords in alert.get('polygons', []):
                 for fl_ring in _clip_polygon_to_al(poly_coords, al_poly):
                     if len(fl_ring) < 3:
@@ -381,15 +500,22 @@ def generate_al_wwa_map(kind='conv'):
                                               transform=ccrs.PlateCarree())
                     ax.add_patch(p_fill)
                     p_hatch = mpatches.Polygon(fl_ring, closed=True, facecolor='none',
-                                               edgecolor=base_color, linewidth=2.5, alpha=0.85,
+                                               edgecolor=base_color, linewidth=lw, alpha=1.0,
                                                hatch=hatch, zorder=5.01, linestyle=ls,
                                                transform=ccrs.PlateCarree())
+                    p_hatch.set_path_effects(casing)
                     ax.add_patch(p_hatch)
                     if clip_patch:
                         p_fill.set_clip_path(clip_patch)
                         p_hatch.set_clip_path(clip_patch)
+                    drew_rings.append(fl_ring)
                     drew_any = True
             if drew_any:
+                # Name chip on the polygon: what it is, where it is, no legend
+                # round-trip. Only the state-clipped rings get one, so a chip can
+                # never land on the slice of the alert that isn't drawn.
+                _label_alert_polygon(ax, drew_rings, event_name, base_color,
+                                     clip_patch, label_spots)
                 # The plate below the map lists what actually DREW -- an alert
                 # whose zones all fell outside the state resolves fine but has
                 # no business in this state's product list.
