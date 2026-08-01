@@ -788,6 +788,15 @@ def _apply_region_patches():
     # hours / on any fetch failure. See fetch_himawari_wv.
     wm.fetch_goes_ch9 = fetch_himawari_wv
 
+    # Disable the engine's CONUS-centric GOES East+West composite over this box:
+    # run_upper_air_pipeline tries it FIRST and only falls through to
+    # fetch_goes_ch9 when it returns None, so leaving it in place hijacks the
+    # Himawari fetch above — GOES-West's disk stops ~142E, GOES-East never
+    # reaches the WPac at all, and the composite comes back an all-NaN grid that
+    # still counts as "a background" (blank imagery, plus a false GOES credit on
+    # the banner). Returning None hands the 500wv background to Himawari-9.
+    wm.fetch_composite_wv = lambda *a, **k: None
+
     # Drop CONUS-only vector overlays; swap in WPac city labels.
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_wpac_cities

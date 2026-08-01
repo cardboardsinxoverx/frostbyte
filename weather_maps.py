@@ -6353,9 +6353,22 @@ COMPOSITE_WV_TTL_MIN = 20   # reuse a fetched grid this long (GOES FD cadence is
 _EUMETSAT_IN_FRAME = False
 
 
-def _flag_seviri(sector, result):
-    """Record whether `result` (a composite grid or None) carries EUMETSAT pixels."""
+def _finish_composite(sector, result):
+    """Vet a finished composite grid and record whether it carries EUMETSAT pixels.
+
+    A grid whose brightness temperatures are ENTIRELY non-finite is treated as no
+    grid at all (returns None). The mosaic builder happily reports success for a
+    box its birds cannot see -- ask composite_conus for the West Pacific and it
+    resamples GOES East+West into an all-NaN field -- and run_upper_air_pipeline
+    only falls through to the single-bird fetch when this returns None. Without
+    the check, an out-of-view composite silently wins: blank WV imagery, and a
+    GOES credit on the banner for pixels no GOES bird produced. Partly-NaN grids
+    are normal (limb gaps, one bird out of view) and pass through untouched."""
     global _EUMETSAT_IN_FRAME
+    if result is not None and not np.any(np.isfinite(result[2])):
+        logging.info("Composite WV: no satellite pixels over this box "
+                     f"({sector} sees none of it); falling back to single-bird.")
+        result = None
     _EUMETSAT_IN_FRAME = bool(result is not None and sector in _SEVIRI_COMPOSITE_SECTORS)
     # Same chokepoint names the imagery on the banner's source list — only when
     # a grid actually came back, since every bail-out above returns None and the
@@ -6427,7 +6440,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
             res = (d['lon'].copy(), d['lat'].copy(), d['wv'].copy(), str(d['ets']))
             d.close()
             logging.info(f"Composite WV: grid cache hit ({os.path.basename(cache_path)}).")
-            return _flag_seviri(sector, res)
+            return _finish_composite(sector, res)
     except Exception as e:
         logging.info(f"Composite WV: unreadable grid cache ({e}); refetching.")
 
@@ -6472,7 +6485,7 @@ def fetch_composite_wv(extent=None, sector='composite_conus'):
         except OSError:
             pass
         logging.info(f"✅ Composite WV fetched (valid {res[3]}).")
-        return _flag_seviri(sector, res)
+        return _finish_composite(sector, res)
     except Exception as e:
         logging.error(f"Composite WV fetch failed: {e}")
         return None
@@ -12858,7 +12871,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             glassify_colorbar(fig, cbar)
 
         elif wv_background and sat_ds is not None and sat_var is not None:
-            logging.info("Plotting true GOES-16 satellite overlay...")
+            # Whichever bird the region's fetch_goes_ch9 returned -- GOES-East/West
+            # on CONUS, Meteosat over the Mideast, Himawari-9 over the WPac/AU.
+            # The banner's source list names it; don't hardcode one here.
+            logging.info("Plotting single-bird satellite overlay...")
             sat_proj = sat_var.metpy.cartopy_crs
             x = sat_ds['x'].values
             y = sat_ds['y'].values

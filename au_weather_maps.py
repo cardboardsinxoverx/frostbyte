@@ -777,6 +777,13 @@ def _apply_region_patches(domain_code):
     # tropical_outlook_wpac.py later if you want true WV imagery.)
     wm.fetch_goes_ch9 = lambda: (None, None)
 
+    # ...and the same for the engine's GOES East+West composite, which
+    # run_upper_air_pipeline tries BEFORE fetch_goes_ch9. Neither bird sees the
+    # Australian sector at all, so asking just burns a subprocess on a grid that
+    # comes back empty. (The engine's _finish_composite rejects an all-NaN grid
+    # anyway; this skips the round trip.)
+    wm.fetch_composite_wv = lambda *a, **k: None
+
     # Drop CONUS-only vector overlays; swap in AU/NZ city labels.
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_aunz_cities

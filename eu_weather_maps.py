@@ -767,6 +767,13 @@ def _apply_region_patches():
     # (True Meteosat WV can be dropped in later; see the note in run_500wv.)
     wm.fetch_goes_ch9 = lambda: (None, None)
 
+    # ...and the same for the engine's GOES East+West composite, which
+    # run_upper_air_pipeline tries BEFORE fetch_goes_ch9. GOES-East's disk dies
+    # in the mid-Atlantic, so asking it for Europe just burns a subprocess on a
+    # grid that comes back empty. (The engine's _finish_composite rejects an
+    # all-NaN grid anyway; this skips the round trip.)
+    wm.fetch_composite_wv = lambda *a, **k: None
+
     # Drop CONUS-only vector overlays; swap in Europe city labels.
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_eu_cities

@@ -605,6 +605,13 @@ def _apply_region_patches(domain_code):
     # polar-orbiter mosaic (e.g. AMSU/MHS or VIIRS) — a later drop-in.
     wm.fetch_goes_ch9 = lambda: (None, None)
 
+    # ...and the same for the engine's GOES East+West composite, which
+    # run_upper_air_pipeline tries BEFORE fetch_goes_ch9 — same equator problem,
+    # so it would only burn a subprocess on a grid that comes back empty. (The
+    # engine's _finish_composite rejects an all-NaN grid anyway; this skips the
+    # round trip.)
+    wm.fetch_composite_wv = lambda *a, **k: None
+
     # Drop CONUS-only vector overlays; swap in Arctic station labels.
     wm.draw_interstates_from_shapefile = _no_op
     wm.draw_major_cities = draw_arctic_stations
