@@ -653,10 +653,11 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # longer summary can't walk into the tick labels).
     have_impacts = fb_impacts is not None and not df.empty
     n_rows = 9 if have_impacts else 8
-    # 0.72 summary row: the block grew an astro line, and with the
-    # natural-extent save an overflowing box clips at the image edge instead
-    # of stretching the canvas -- the rim must fit inside its own row.
-    ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [0.72]
+    # 1.35 summary row: the box pins to the canvas bottom and grows upward,
+    # so the row must be tall enough that a nine-line block tops out BELOW
+    # the UTC label row hanging in the gutter above -- rim visible all
+    # around, nothing overlapped.
+    ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [1.35]
     gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
     first_panel = 2 if have_impacts else 1
     axs = []
