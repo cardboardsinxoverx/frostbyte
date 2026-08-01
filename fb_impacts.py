@@ -368,7 +368,9 @@ def compute_impact_rows(df, taf=None):
         ('SNOW',  _ramp(snow, 0.05, 0.50)),
     ])
 
-    infra = _category('Power & Infra', [
+    # Two-line name: as a single line this tick label is the widest text on
+    # the figure's left margin and shoves the Impacts ylabel off the canvas.
+    infra = _category('Power &\nInfra', [
         ('WIND',  _ramp(gst, 35, 55)),
         ('ICE',   _ramp(ice6, 0.10, 0.40)),
         ('TSTM',  np.maximum(_ramp(pot, 20, 70), wx['thunder'] * 0.85)),

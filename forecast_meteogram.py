@@ -964,12 +964,13 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None):
     if draw_map_watermark:
         draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
 
-    # pad_inches=0 crops flush to the full-figure dynamic-background axes so the
-    # anti-tamper texture reaches every edge (no un-textured pad ring). facecolor
-    # inherits the navy retone that draw_dynamic_background applies, blending any
-    # residual sliver instead of exposing a solid gray eyedropper target.
-    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(),
-                bbox_inches='tight', pad_inches=0)
+    # Save the figure at its natural extent: bbox_inches='tight' let any label
+    # that pokes past the figure edge WIDEN the canvas, leaving a dark gutter
+    # the full-bleed banner and background texture never reach (the banner was
+    # narrower than the product image). The figure already sizes itself -- the
+    # banner grows the canvas on top -- so the plain save is the flush crop.
+    # facecolor inherits the navy retone that draw_dynamic_background applies.
+    plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor())
     logging.info(f"✅ Generated {out_path}")
     plt.close(fig)
 

@@ -1261,7 +1261,14 @@ def generate_meteogram(icao, hoursback):
         if draw_map_watermark:
             draw_map_watermark(axs[-1], frac=0.5, pad_frac=0.12)
 
-        plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1))
+        if fb_banner.banner_enabled():
+            # Natural extent: a tight-crop lets any label that pokes past the
+            # figure edge widen the canvas, leaving a gutter the full-bleed
+            # banner never reaches (see forecast_meteogram's save).
+            plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor())
+        else:
+            plt.savefig(out_path, format='png', dpi=150, facecolor=fig.get_facecolor(),
+                        bbox_inches='tight', pad_inches=0.1)
 
         print(f"✅ Generated {out_path}")
 
