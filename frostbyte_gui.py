@@ -2504,6 +2504,18 @@ def _airport_items():
     return [f"{c}  {n}" for c, n in zip(codes, names)]
 
 
+def _world_airport_items():
+    """Worldwide ICAO catalog for the Astro field. astro.py resolves any ICAO
+    on the planet via airportsdata, so validating this field against the US/CA
+    METAR catalog flashed red on every foreign code (LEPA, YSSY, EGLL, ...)
+    that the product itself was perfectly happy to render."""
+    import airportsdata
+    apts = airportsdata.load("ICAO")
+    return [f"{code}  {a.get('name', '')} — {a.get('city', '')}, "
+            f"{a.get('country', '')}"
+            for code, a in sorted(apts.items())]
+
+
 def _sounding_items():
     """Radiosonde sites + the ~1300 BUFKIT forecast sites from
     skewt_raob_sites.py / skewt_fcst_sites.py, radiosonde tagged (with the
@@ -11284,7 +11296,7 @@ class WeatherLauncherApp(QMainWindow):
         r = _hrow(spacewx)
         r.addWidget(_bold("Astro"))
         self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc, 1)
-        _LazyCompleter(self.astro_loc, _airport_items, self)
+        _LazyCompleter(self.astro_loc, _world_airport_items, self)
         self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))
