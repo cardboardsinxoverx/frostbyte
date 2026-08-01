@@ -1535,7 +1535,7 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
                  "`indeterminate`")
               + f", centered on {st.get('name') or storm_id}. Report the "
                 f"convective structure."),
-        schema=_MW_SCHEMA, max_tokens=2000, images=images, task="vision",
+        schema=_MW_SCHEMA, max_tokens=4000, images=images, task="vision",
         model_id=model_id)
     if res is None:
         return None
@@ -1586,6 +1586,14 @@ def microwave_structure(storm_id, max_age_h=18, model_id=None, timeout=25):
 # viewing geometries would read as a structure change that never happened.
 _GEO_PRODUCTS = ('IR-BD', 'Infrared', 'GeoColor')
 _GEO_BACK_OFFSET = 18                       # ~3 h at the 10-minute cadence
+# Water vapor, added because the window channels above cannot answer the
+# question they kept being asked. A warm gap in an IR shield looks the same
+# whether it is dry air or the moat of an eyewall replacement, and on Dolphin
+# this module called a moat "mid-level dry air entrainment" off exactly that
+# ambiguity. 6.9 um images the mid-level moisture directly, so a real
+# intrusion shows as a warm, dry region continuous with the environment rather
+# than as a hole beside the eyewall.
+_GEO_WV = ('WV', 'WV-Lower', 'WV-Upper')
 
 _GEO_SYS = (
     "You are reading geostationary infrared imagery of a tropical cyclone to "
@@ -1605,6 +1613,29 @@ _GEO_SYS = (
     "Whether the coldest tops have grown, held, or warmed between the frames — "
     "this trend is the main thing these two images are for. Any dry slot or "
     "notch cutting into the shield.\n\n"
+    "THE LAST FRAME, WHEN THERE ARE THREE, IS WATER VAPOR — a different "
+    "channel answering a different question, and its time is in the user "
+    "message. Around 6.9 micrometers the image is mid-level MOISTURE rather "
+    "than cloud top: warm tones are dry, subsiding air and cool tones are "
+    "moist. Use it, and only it, for `dry_air`.\n"
+    "  A DRY INTRUSION IS NOT A GAP IN THE CLOUD SHIELD. Real dry air appears "
+    "in water vapor as a broad warm, dry region that is CONTINUOUS with the "
+    "drier environment outside the storm and spirals inward from it. If the "
+    "warm feature does not connect outward to environmental dry air, it is not "
+    "an intrusion, whatever it looks like in infrared. Report `dry air in the "
+    "surrounding environment, not reaching the core` when the dry air is "
+    "clearly there but held at a distance — that is the common case and it is "
+    "a different forecast from an intrusion.\n"
+    "  A WARM GAP BESIDE THE EYEWALL IS A MOAT UNTIL PROVEN OTHERWISE. During "
+    "an eyewall replacement the ring of suppressed convection between the "
+    "inner and outer eyewalls reads in infrared as exactly the warm notch a "
+    "dry slot would — this is a known trap and it has already caught this "
+    "product. A warm feature within roughly 60 nm of the center, curved around "
+    "it, is structural, and belongs in your description as a possible moat "
+    "rather than in `dry_air`. Only call it dry air if the water vapor frame "
+    "shows it connected to the environment.\n"
+    "  With no water vapor frame, `dry_air` is `indeterminate (no water vapor "
+    "frame)`. Do not answer it from the infrared.\n\n"
     "AN INFRARED EYE IS NOT AN EYEWALL. What you see is the cloud top. A warm "
     "spot in the shield means the cirrus has cleared over the center, which "
     "often accompanies a real eyewall but is not the same observation and is "
@@ -1646,13 +1677,22 @@ _GEO_SCHEMA = {
             "enum": ["deepening (colder tops, expanding shield)",
                      "steady", "warming (eroding or contracting shield)",
                      "indeterminate"]},
-        "dry_slot_present": {"type": "boolean"},
+        # Was a boolean, which is what let a moat be recorded as a dry slot.
+        # The distinction is now forced: dry air has to be visible AS dry air
+        # in the water-vapor frame, not inferred from a gap in a cloud shield.
+        "dry_air": {
+            "type": "string",
+            "enum": ["none evident",
+                     "dry air in the surrounding environment, not reaching "
+                     "the core",
+                     "a dry intrusion is wrapping into the circulation",
+                     "indeterminate (no water vapor frame)"]},
         "description": {"type": "string"},
         "confidence": {"type": "string",
                        "enum": ["high", "moderate", "low"]},
     },
     "required": ["pattern", "ir_eye", "symmetry", "convective_trend",
-                 "dry_slot_present", "description", "confidence"],
+                 "dry_air", "description", "confidence"],
     "additionalProperties": False,
 }
 
@@ -1718,8 +1758,27 @@ def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
             log.info("infrared: no frame newer than %d h for %s",
                      max_age_h, storm_id)
             return None
+        # One current water-vapor frame after the infrared pair. Pinned to the
+        # same platform so the geometry matches, and appended LAST because the
+        # prompt addresses it positionally.
+        wv = None
+        for prod in _GEO_WV:
+            cand = tcw.latest_product(st['id'], prod,
+                                      platform=recs[-1].get('platform'))
+            wv_age = None
+            if cand:
+                try:
+                    wv_age = (datetime.now(timezone.utc) - datetime.fromisoformat(
+                        cand['product_date']).replace(
+                            tzinfo=timezone.utc)).total_seconds() / 3600.0
+                except ValueError:
+                    wv_age = None
+            if wv_age is not None and wv_age <= max_age_h:
+                wv = dict(cand, product=prod)
+                break
+
         images, used = [], []
-        for rec in recs:
+        for rec in recs + ([wv] if wv else []):
             im = tcw.download_image(rec, timeout=timeout)
             if im is None:
                 continue
@@ -1727,26 +1786,37 @@ def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
             used.append(rec)
         if not images:
             return None
+        has_wv = wv is not None and used and used[-1] is wv
     except Exception as e:                                # noqa: BLE001
         log.warning("infrared fetch failed (%s: %s)", type(e).__name__, e)
         return None
 
-    spec = tcw.PRODUCT_CATALOG.get(used[-1]['product'], {})
+    ir_used = [r for r in used if r is not wv]
+    spec = tcw.PRODUCT_CATALOG.get(ir_used[-1]['product'], {}) if ir_used else {}
     label = "{} from {}".format(
-        spec.get('label', used[-1]['product']),
-        tcw.PLATFORM_LABELS.get(used[-1].get('platform'),
-                                used[-1].get('platform')))
-    when = ", then ".join(f"{r.get('product_date')}Z" for r in used)
+        spec.get('label', (ir_used[-1]['product'] if ir_used else '?')),
+        tcw.PLATFORM_LABELS.get((ir_used[-1] if ir_used else {}).get('platform'),
+                                (ir_used[-1] if ir_used else {}).get('platform')))
+    when = ", then ".join(f"{r.get('product_date')}Z" for r in ir_used)
     res = fb_llm.complete(
         system=_GEO_SYS,
-        user=(f"{len(images)} frame(s): {label}, valid {when} (oldest first), "
-              f"centered on {st.get('name') or storm_id}. Report the cloud-top "
-              f"structure"
-              + (f" and the trend across the {gap_h:.1f} h between them."
-                 if len(images) > 1 else
-                 " — only one frame was available, so `convective_trend` must "
-                 "be `indeterminate`.")),
-        schema=_GEO_SCHEMA, max_tokens=2000, images=images, task="vision",
+        user=(f"{len(ir_used)} infrared frame(s): {label}, valid {when} "
+              f"(oldest first)"
+              + (f", {gap_h:.1f} h apart" if gap_h and len(ir_used) > 1 else "")
+              + (". LAST FRAME is water vapor: {} valid {}Z — use it for "
+                 "`dry_air`.".format(
+                     tcw.PRODUCT_CATALOG.get(wv['product'], {}).get(
+                         'label', wv['product']),
+                     wv.get('product_date')) if has_wv else
+                 ". No water vapor frame was available, so `dry_air` must be "
+                 "`indeterminate (no water vapor frame)`.")
+              + f" Centered on {st.get('name') or storm_id}. Report the "
+                f"cloud-top structure"
+              + (f" and the trend across those {gap_h:.1f} h."
+                 if gap_h and len(ir_used) > 1 else
+                 " — only one infrared frame, so `convective_trend` must be "
+                 "`indeterminate`.")),
+        schema=_GEO_SCHEMA, max_tokens=4000, images=images, task="vision",
         model_id=model_id)
     if res is None:
         return None
@@ -1754,7 +1824,12 @@ def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
     out = dict(res["data"])
     out['observation_time'] = f"{used[-1].get('product_date')}Z"
     out['age_hours'] = round(age_h, 1)
-    out['frames'] = len(images)
+    out['frames'] = len(ir_used)
+    out['water_vapor_frame'] = (
+        "{} valid {}Z".format(
+            tcw.PRODUCT_CATALOG.get(wv['product'], {}).get('label',
+                                                           wv['product']),
+            wv.get('product_date')) if has_wv else None)
     out['trend_window_hours'] = round(gap_h, 1) if gap_h else None
     out['product'] = label
     out['source'] = ("AI reading of geostationary infrared imagery — CLOUD-TOP "
@@ -2243,11 +2318,30 @@ _SYS = (
     "`age_hours` tells you how stale it is. `currency` states outright whether "
     "the pass is current or a stale snapshot — follow what it says.\n"
     "  `infrared_structure` — a reading of two geostationary infrared frames "
-    "giving `pattern`, `ir_eye`, `symmetry`, `convective_trend`, "
-    "`dry_slot_present` and a `confidence`, with `trend_window_hours` for the "
-    "span the trend covers. This is CLOUD-TOP structure and it is nearly "
-    "always current, because geostationary imagery arrives every ten "
-    "minutes.\n\n"
+    "giving `pattern`, `ir_eye`, `symmetry`, `convective_trend` and a "
+    "`confidence`, with `trend_window_hours` for the span the trend covers, "
+    "plus `dry_air` judged from a water-vapor frame (`water_vapor_frame` names "
+    "it, and is null when none was available). This is CLOUD-TOP structure and "
+    "it is nearly always current, because geostationary imagery arrives every "
+    "ten minutes.\n\n"
+    "DRY AIR IS A CLAIM YOU MUST EARN, NOT A DEFAULT EXPLANATION. A warm gap "
+    "in an infrared cloud shield and a mid-level dry intrusion look identical, "
+    "and so does the MOAT between concentric eyewalls during a replacement "
+    "cycle. This product has already made that mistake once: it read a warm "
+    "notch beside the eyewall as dry-air entrainment when the storm was in an "
+    "eyewall replacement, and the moisture fields never supported it. So:\n"
+    "  Assert dry air only when `dry_air` says so from the water-vapor frame, "
+    "or when `midlevel_rh_pct` is genuinely low — the 40s or below. RH in the "
+    "50s or 60s is mediocre, not dry: it is enough to limit convection at the "
+    "cyclone's periphery and nowhere near enough to carve into an intense "
+    "core, so do not use it to explain a weakening inner core.\n"
+    "  A warm feature close to the center, curved around it, is more likely "
+    "structural than thermodynamic, and if there is any sign of a replacement "
+    "cycle it is a moat until the moisture fields say otherwise. Name it as "
+    "the moat, not as dry air.\n"
+    "  When `dry_air` reports environmental dry air NOT reaching the core, "
+    "that is a real and different finding — it caps how far the wind field can "
+    "build without being what is weakening the middle. Say it that way.\n\n"
     "  `official_reasoning` — the warning agency's own reasoning product, "
     "named in `official_reasoning_source`: JTWC's Prognostic Reasoning or "
     "NHC's Forecast Discussion. It is here for one purpose, and the rules "
