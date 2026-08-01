@@ -1023,6 +1023,76 @@ def _land_tree():
     return _LAND_TREE
 
 
+_LAND_NAMES = None
+
+
+def _land_names():
+    """[(geometry, name)] for ISLAND-SCALE named features, or [].
+
+    Natural Earth's land layer carries no names at all, and the layer that does
+    is NESTED — island, island group and region all sit in it together. Around
+    Hawaii it offers Hawai'i (0.9 deg^2), HAWAIIAN ISLANDS (72) and POLYNESIA
+    (2907); around Luzon, LUZON (8.7), PHILIPPINES (98) and MALAY ARCHIPELAGO
+    (318). Everything is kept here and the choice is made at match time, because
+    no fixed area cap can both admit LUZON and exclude PHILIPPINES.
+    """
+    global _LAND_NAMES
+    if _LAND_NAMES is not None:
+        return _LAND_NAMES
+    _LAND_NAMES = []
+    try:
+        import warnings
+        import cartopy.io.shapereader as shpreader
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for layer, field in (('geography_regions_polys', 'NAME'),
+                                 ('geography_regions_points', 'name')):
+                path = shpreader.natural_earth(resolution='10m',
+                                               category='physical', name=layer)
+                for r in shpreader.Reader(path).records():
+                    nm = (r.attributes.get(field) or "").strip()
+                    g = r.geometry
+                    if not nm or g is None or g.is_empty:
+                        continue
+                    _LAND_NAMES.append((g, nm))
+    except Exception as e:                                # noqa: BLE001
+        log.warning("Natural Earth island names unavailable (%s: %s)",
+                    type(e).__name__, e)
+    return _LAND_NAMES
+
+
+def _name_for_land(poly):
+    """What the nearest-land polygon is called, or None.
+
+    Two steps, because the name layer is nested. First take the MOST SPECIFIC
+    name in range — the smallest-area feature — which picks Hawai'i over
+    HAWAIIAN ISLANDS and LUZON over PHILIPPINES. Then sanity-check even that
+    against the island it claims to name, because sometimes the most specific
+    name available is still an archipelago: the only thing Natural Earth offers
+    for Minami-Iwo Jima is NAMPO-SHOTO, 21.8 deg^2 of Nanpo island chain
+    against a 0.000194 deg^2 island, and a hazards line naming that would be
+    700 nm wrong.
+
+    None is a normal and frequent answer, and it must stay None rather than
+    degrade to the archipelago — the discussion is told never to name a
+    landmass the data has not named, and this is that rule enforced in code.
+    """
+    cands = []
+    for g, nm in _land_names():
+        try:
+            if g.distance(poly) < 0.15:    # ~9 nm: the name must be OF this land
+                cands.append((g.area, nm))
+        except Exception:                                 # noqa: BLE001
+            continue
+    if not cands:
+        return None
+    area, nm = min(cands)                  # most specific name in range
+    # A name may be generous about its island's extent — Natural Earth draws
+    # "Iwo Jima" ~10x the island — but not thousands of times. The floor keeps
+    # tiny islands from being rejected by their own smallness.
+    return nm if area <= max(0.02, poly.area * 50.0) else None
+
+
 def _dist_to_land_nm(la, lo, box=None):
     """(nautical miles to the nearest land, source) — (None, None) if neither
     source works.
@@ -1043,7 +1113,7 @@ def _dist_to_land_nm(la, lo, box=None):
             q = nearest_points(poly, pt)[0]
             return _haversine_nm(la, lo, q.y, q.x)
 
-        best = None
+        best, best_poly = None, None
         # Evaluate the point shifted a full turn either way as well, so a
         # cyclone at 179E and an island at 179.5W are 1.5 degrees apart rather
         # than 358.5 — the planar index knows nothing about the antimeridian.
@@ -1053,21 +1123,25 @@ def _dist_to_land_nm(la, lo, box=None):
                 cand = polys[tree.nearest(pt)]
             except Exception:                         # noqa: BLE001
                 continue
-            d = _true_nm(cand, pt)
+            d, dp = _true_nm(cand, pt), cand
             # The index is planar and the answer is geodesic, so re-check every
             # polygon inside a generous ring around the planar winner.
             deg = max(0.5, (d / 60.0) * 1.3)
             for i in tree.query(pt.buffer(deg)):
-                d = min(d, _true_nm(polys[i], pt))
-            best = d if best is None else min(best, d)
+                dq = _true_nm(polys[i], pt)
+                if dq < d:
+                    d, dp = dq, polys[i]
+            if best is None or d < best:
+                best, best_poly = d, dp
         if best is not None:
-            return round(best), "Natural Earth 10m coastline"
+            return (round(best), "Natural Earth 10m coastline",
+                    _name_for_land(best_poly))
 
     if box is None:
-        return None, None
+        return None, None, None
     land = np.asarray(box["lsm"]) >= 0.5
     if not land.any():
-        return None, None
+        return None, None, None
     la_g = np.asarray(box["lat"], dtype=float)
     lo_g = np.asarray(box["lon"], dtype=float)
     LA, LO = np.meshgrid(la_g, lo_g, indexing="ij")
@@ -1079,7 +1153,8 @@ def _dist_to_land_nm(la, lo, box=None):
          + np.cos(np.radians(la)) * np.cos(np.radians(LA))
          * np.sin(dlon / 2) ** 2)
     d = 2 * np.arcsin(np.minimum(1.0, np.sqrt(a))) * 3440.065
-    return round(float(d[land].min())), "GFS 0.25-degree land mask"
+    # The fallback mask is a grid, not geometry — there is nothing to name.
+    return round(float(d[land].min())), "GFS 0.25-degree land mask", None
 
 
 def fetch_env_derived(ofcl, cycle, progress=None):
@@ -1101,7 +1176,7 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         return None
     diags = {k: {} for k in ("shear_kt", "shear_dir_deg", "midlevel_rh_pct",
                              "sst_c", "steering_kt", "steering_toward",
-                             "dist_to_land_nm")}
+                             "dist_to_land_nm", "nearest_land_name")}
     taus, errs, land_src = [], [], None
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
@@ -1129,10 +1204,12 @@ def fetch_env_derived(ofcl, cycle, progress=None):
         wet = _bilin(box["lsm"], box["lat"], box["lon"], las, los) < 0.5
         if wet.sum() >= 8:
             diags["sst_c"][tau] = round(float(np.nanmean(sst[wet])) - 273.15, 1)
-        dtl, dtl_src = _dist_to_land_nm(la, lo, box=box)
+        dtl, dtl_src, dtl_name = _dist_to_land_nm(la, lo, box=box)
         if dtl is not None:
             diags["dist_to_land_nm"][tau] = dtl
             land_src = dtl_src
+            if dtl_name:
+                diags["nearest_land_name"][tau] = dtl_name
         taus.append(tau)
     if len(taus) < 3:
         # Losing the whole environment block is the single most damaging silent
@@ -2188,7 +2265,11 @@ _SYS = (
     "names beyond what the data hands you: never convert a latitude or "
     "longitude into a distance from land, a landfall point or a 'closest "
     "approach', and never name a country, island or coastline the data has not "
-    "named. A forecast position is a position, not a proximity. "
+    "named. A forecast position is a position, not a proximity. You MAY name "
+    "the land when `nearest_land_name` gives it to you, and only then — a tau "
+    "with a distance but no name means the data declined to name it, usually "
+    "because the only label available covers a whole archipelago, so write "
+    "'the nearest land' and give the distance. "
     "If the storm is over open water with no watches, say so plainly. "
     "confidence: where the forecast is most likely to be wrong, and what would "
     "change it.\n\n"
