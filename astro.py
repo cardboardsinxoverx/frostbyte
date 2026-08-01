@@ -2203,7 +2203,8 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          sky_kwargs=None, draw_stars=None, moon_labels=None,
                          satellites=None, planets=None, starlink_zone=None,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
-                         legend_fontsize=7.0, legend_ncol=1):
+                         legend_fontsize=7.0, legend_ncol=1,
+                         legend_labelspacing=0.38):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
     failure in one element can't blank the panel."""
     from matplotlib.patches import Circle, Wedge
@@ -2472,9 +2473,14 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     ax.set_ylim(-1.13, 1.13)
     ax.set_aspect(DOME_TILT)
     ax.axis("off")
+    # borderaxespad=0 when an explicit bbox_to_anchor is given: the default
+    # 0.4-em inset shifts the frame off the anchor, which broke alignment
+    # with the panels stacked above/beside it.
     _leg_kw = dict(loc=legend_loc, fontsize=legend_fontsize, framealpha=0.85,
-                   borderaxespad=0.4, ncol=legend_ncol, columnspacing=1.1,
-                   handletextpad=0.6, labelspacing=0.38, borderpad=0.9)
+                   borderaxespad=(0.0 if legend_bbox is not None else 0.4),
+                   ncol=legend_ncol, columnspacing=1.1,
+                   handletextpad=0.6, labelspacing=legend_labelspacing,
+                   borderpad=0.9)
     # borderpad: the frosted frame is rounded (rounding_size 0.55em), and the
     # corner arcs begin right at the content bbox -- with the default 0.4em
     # padding the corner-row labels sat ON the cyan border. 0.9em keeps every
@@ -4246,7 +4252,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # figure (POLAR_SKY) and/or a standalone full-frame image (also_polar).
         # It closes over the state computed above, so both outputs are identical.
         def _render_polar_dome(_ax, legend_loc="upper right", legend_bbox=None,
-                               legend_fontsize=7.0, legend_ncol=1):
+                               legend_fontsize=7.0, legend_ncol=1,
+                               legend_labelspacing=0.38):
             obs.date = ephem.Date(now_utc)   # planets/stars/ISS at "now"
             _labels = []
             _moon_labels = []
@@ -4396,6 +4403,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 moon_alpha=moon_glare_fade,
                 legend_loc=legend_loc, legend_bbox=legend_bbox,
                 legend_fontsize=legend_fontsize, legend_ncol=legend_ncol,
+                legend_labelspacing=legend_labelspacing,
                 sky_kwargs=dict(alpha=SKY_TINT_ALPHA,
                                 eclipse_frac=eclipse_solar_frac,
                                 eclipse_total=bool(eclipse_solar and
@@ -5019,10 +5027,21 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 # strip's top-left expressed in dome-axes coordinates (dome
                 # axes rect x 0.01..0.99, y 0.19..0.934 of the figure), so the
                 # frosted frame tops out level with the glass data panel.
-                _render_polar_dome(dome_ax, legend_loc="upper left",
-                                   legend_bbox=((0.05 - 0.01) / 0.98,
-                                                (0.177 - 0.19) / 0.744),
-                                   legend_fontsize=8.0, legend_ncol=2)
+                # Bottom-left strip: the legend's lower-left corner pins to
+                # the SAME left edge as the moon panel stacked above it
+                # (fig x 0.04) and the SAME baseline as the data box beside
+                # it (fig y 0.012), so the three glass frames line up on both
+                # axes. labelspacing stretches the 9 rows to fill the data
+                # box's height, giving the strip one flush top and bottom.
+                # The frosted frame's "round,pad=0.55" grows the drawn box
+                # 0.55 em OUTSIDE the legend bbox the anchor positions, so
+                # inset the anchor by that much (0.55 * 8 pt ~ 8 px at the
+                # 130-dpi save) to land the VISIBLE rim on the target edges.
+                _render_polar_dome(dome_ax, legend_loc="lower left",
+                                   legend_bbox=((0.0439 - 0.01) / 0.98,
+                                                (0.0164 - 0.19) / 0.744),
+                                   legend_fontsize=8.0, legend_ncol=2,
+                                   legend_labelspacing=1.28)
                 # Data box: just the text, in a rounded glass panel UNDER the
                 # dome, split into two columns. Starts right of the legend
                 # strip; same curved dark-glass frame as the legends and moon
