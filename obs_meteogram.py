@@ -882,7 +882,10 @@ def generate_meteogram(icao, hoursback):
         # width back.
         have_impacts = fb_impacts is not None and not df.empty
         n_rows = 9 if have_impacts else 8
-        ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [0.55]
+        # 0.72 summary row: the block grew an astro line, and with the
+        # natural-extent save an overflowing box clips at the image edge
+        # instead of stretching the canvas (matches forecast_meteogram).
+        ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [0.72]
         gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
         first_panel = 2 if have_impacts else 1
         axs = []

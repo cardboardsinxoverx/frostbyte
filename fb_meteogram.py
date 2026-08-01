@@ -687,10 +687,15 @@ def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
         ax.set_yticks([])
         for spine in ax.spines.values():
             spine.set_visible(False)
-        ax.text(0.5, 0.66, text, transform=ax.transAxes, fontsize=fontsize,
-                ha='center', va='top', color='white', weight='bold',
-                bbox=dict(boxstyle='round,pad=0.6', facecolor=fill, alpha=0.88,
-                          edgecolor=accent, linewidth=2.0),
-                path_effects=text_outline, zorder=5)
+        # Anchored to the FIGURE bottom, not the axes: the block is taller
+        # than its row whenever it grows a line (heat index, astro data), and
+        # the natural-extent save clips at the canvas edge -- so the bottom
+        # rim pins just above that edge and the box grows upward only as far
+        # as it needs, using the row and its gutter as headroom.
+        ax.figure.text(0.5, 0.012, text, fontsize=fontsize,
+                       ha='center', va='bottom', color='white', weight='bold',
+                       bbox=dict(boxstyle='round,pad=0.6', facecolor=fill,
+                                 alpha=0.88, edgecolor=accent, linewidth=2.0),
+                       path_effects=text_outline, zorder=5)
     except Exception:                                    # noqa: BLE001
         pass
