@@ -635,6 +635,15 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # Point time zone drives the local-time axis and the night shading.
     tz = fbm.local_tz(lat, lon) if fbm else timezone.utc
 
+    # Nearest active TAF: codes the impacts band inside its validity and
+    # scopes the precip panel's P/6-group stamps. Guarded -- no TAF, no stamps.
+    taf = None
+    if fb_taf is not None:
+        try:
+            taf = fb_taf.fetch_nearest_taf(lat, lon)
+        except Exception as e:                           # noqa: BLE001
+            logging.info(f"No active TAF for impact codes: {e}")
+
     fig = plt.figure(figsize=(20, 20))
     fig.set_facecolor(FIG_BG_COLOR)
 
@@ -799,6 +808,38 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
                                       box_alignment=(0.5, 0.0), zorder=5))
                 last_t = row['time']
 
+        # METAR P/6-group logic on the bars, regular digits, TAF-scoped: the
+        # hourly amounts wear the intensity sign (- light / + heavy at the
+        # 0.10 / 0.30 in/hr coding breaks) and the synoptic hours carry their
+        # 6-group total. Outside the TAF validity nothing is stamped -- the
+        # panel keeps its everyday look, and the coding ends where the
+        # processable TAF ends.
+        if taf is not None:
+            tv0, tv1 = taf['valid']
+            y_top2 = axs[4].get_ylim()[1] or 1.0
+            for _, row in df.iterrows():
+                t, amt = row['time'], row['precip_in']
+                if pd.isna(amt) or amt < 0.05 or not (tv0 <= t < tv1):
+                    continue
+                sign = '+' if amt > 0.30 else ('-' if amt < 0.10 else '')
+                axs[4].text(mdates.date2num(t), 0.02 * y_top2,
+                            f"{sign}{amt:.2f}", rotation=90, ha='center',
+                            va='bottom', fontsize=7, color='white',
+                            fontweight='bold', path_effects=TEXT_OUTLINE,
+                            zorder=6, clip_on=True)
+            for t in df['time']:
+                if t.hour % 6 != 0 or not (tv0 < t <= tv1):
+                    continue
+                window = df[(df['time'] > t - timedelta(hours=6)) &
+                            (df['time'] <= t)]
+                tot = window['precip_in'].sum()
+                if tot >= 0.01:
+                    axs[4].text(mdates.date2num(t), 0.94, f'6h {tot:.2f}"',
+                                transform=axs[4].get_xaxis_transform(),
+                                ha='center', va='top', fontsize=8,
+                                color='#9FE8FF', fontweight='bold',
+                                path_effects=TEXT_OUTLINE, zorder=6)
+
     # 5. Relative Humidity
     if not df['relativeHumidity'].isnull().all():
         rh_array = df['relativeHumidity'].values
@@ -816,12 +857,6 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # the impact; the winning driver (HEAT, TSTM, IFR...) is stamped on runs.
     if impacts_ax is not None:
         try:
-            taf = None
-            if fb_taf is not None:
-                try:
-                    taf = fb_taf.fetch_nearest_taf(lat, lon)
-                except Exception as e:               # noqa: BLE001
-                    logging.info(f"No active TAF for impact codes: {e}")
             impact_rows = fb_impacts.compute_impact_rows(df, taf=taf)
             handles, labels = fb_impacts.draw_impacts_panel(
                 impacts_ax, df['time'], impact_rows,
