@@ -916,6 +916,17 @@ def generate_meteogram(icao, hoursback):
                 fbm.annotate_extremes(axs[0], df['time'], df['tempF'],
                                       color='#FF6B6B', fmt='{:.0f}°F',
                                       text_outline=TEXT_OUTLINE)
+                # The apparent-temperature traces call their own high/low --
+                # the number a briefer reads in a heat or cold regime
+                # (matches forecast_meteogram). All-NaN outside their regimes.
+                if not df['heat_index'].isnull().all():
+                    fbm.annotate_extremes(axs[0], df['time'], df['heat_index'],
+                                          color='#C780FA', fmt='{:.0f}°F',
+                                          text_outline=TEXT_OUTLINE)
+                if not df['wind_chill'].isnull().all():
+                    fbm.annotate_extremes(axs[0], df['time'], df['wind_chill'],
+                                          color='cyan', fmt='{:.0f}°F',
+                                          text_outline=TEXT_OUTLINE)
                 # Only worth the ink when the period actually goes near freezing.
                 if np.nanmin(df['tempF'].values) <= 45 and np.nanmax(df['tempF'].values) >= 20:
                     fbm.freezing_line(axs[0], text_outline=TEXT_OUTLINE)
@@ -1100,15 +1111,17 @@ def generate_meteogram(icao, hoursback):
                 handles, labels = fb_impacts.draw_impacts_panel(
                     impacts_ax, idf['time'], impact_rows,
                     accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
+                # The band is a short axes and the caption offset is an axes
+                # fraction, so it needs a higher anchor than the tall panels
+                # to get the same absolute daylight above the rim (matches
+                # forecast_meteogram).
                 if fbm:
                     fbm.caption_legend(impacts_ax, handles, labels,
-                                       text_outline=TEXT_OUTLINE)
+                                       text_outline=TEXT_OUTLINE, y=1.15)
                 else:
-                    # Anchor in the gutter above the band (where caption_legend
-                    # would sit) so the box never covers the strips themselves.
                     style_legend(impacts_ax.legend(
                         handles, labels, loc='lower left',
-                        bbox_to_anchor=(0.0, 1.02), ncol=len(handles),
+                        bbox_to_anchor=(0.0, 1.15), ncol=len(handles),
                         fontsize=9, frameon=True))
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Impacts band unavailable: {e}")
