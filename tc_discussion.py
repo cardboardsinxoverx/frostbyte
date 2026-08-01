@@ -2648,6 +2648,13 @@ def llm_discussion(data, model_id=None, backend=None):
     missing = [lbl for k, lbl in SECTIONS if not (out.get(k) or "").strip()]
     if missing:
         log.warning("empty section(s) returned: %s", ", ".join(missing))
+    # The pack fields were checked by nothing at all, so a response that
+    # omitted them looked identical to a good one until you went hunting for
+    # the .txt that was never written.
+    if not (out.get('x_lead') or "").strip() or not out.get('x_thread'):
+        log.warning("no post pack in the response — x_lead/x_thread missing. "
+                    "A long-running app that imported this module before the "
+                    "pack was added is asking with the OLD schema; restart it.")
     out['engine'] = res["engine"]
     return out
 
@@ -2809,7 +2816,15 @@ def _emit_x_pack(data, disc, card_path):
     """Write the post pack next to the card. Never fatal — the card is the
     product, and a missing pack is a smaller loss than a failed render."""
     if not (disc.get('x_lead') or disc.get('x_thread')):
-        log.info("no post pack in this draft — skipping the .txt")
+        # Loud, not a log line. This fired for a whole morning without anyone
+        # noticing: the GUI is long-running and had imported this module 15
+        # minutes before the pack fields were added to _SCHEMA, so every
+        # reviewed draft came back with six sections and no pack, and the
+        # skip was a log.info nobody reads. A missing deliverable should say
+        # so where the card's own path is printed.
+        print("⚠ No post pack in this draft — no .txt written. If the app has "
+              "been running since before the pack was added, restart it; the "
+              "schema is cached at import.", flush=True)
         return None
     txt = os.path.splitext(card_path)[0] + "_x_pack.txt"
     try:
