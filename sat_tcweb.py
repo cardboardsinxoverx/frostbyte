@@ -82,7 +82,7 @@ GLASS_ACCENT = "#00BFFF"
 
 API_BASE = "https://science.nrlmry.navy.mil/geoips/prod_api/tcweb4"
 USER_AGENT = "Mozilla/5.0 Frostbyte/1.0"
-DEFAULT_ARCHIVE_DIR = "output_sat"
+DEFAULT_ARCHIVE_DIR = os.path.join(fb_paths.OUTPUT_DIR, "mw")
 _TLE_CACHE = os.path.join("data", "tcweb_tle_cache.json")
 _TLE_URL = "https://celestrak.org/NORAD/elements/gp.php?CATNR={norad}&FORMAT=TLE"
 

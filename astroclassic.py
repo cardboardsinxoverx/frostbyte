@@ -20,6 +20,7 @@ from matplotlib.gridspec import GridSpec
 import matplotlib.patheffects as pe 
 import numpy as np
 import fb_banner        # broadcast banner (shared house header)
+import fb_paths
 import pytz
 import sys
 from timezonefinder import TimezoneFinder
@@ -4035,11 +4036,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         plt.tight_layout()
         
         # --- EXPLICIT DUAL-SAVE LOGIC FOR DYNAMIC TITLING ---
-        os.makedirs('outputs', exist_ok=True)
+        _od = fb_paths.output_dir()
         date_clean = local_time.strftime('%Y%m%d')
         time_clean = local_time.strftime('%H%M')
-        dynamic_filename = f"outputs/astro_{loc_file_slug}_{date_clean}_{time_clean}.png"
-        static_filename = "astro_plot.png"
+        dynamic_filename = os.path.join(_od, f"astro_{loc_file_slug}_{date_clean}_{time_clean}.png")
+        static_filename = os.path.join(_od, "astro_plot.png")
         
         # Save exact timestamped file
         plt.savefig(dynamic_filename, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
@@ -4069,12 +4070,13 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                     f"({timezone_str})",
                     badge_text="FROSTBYTE", x0=0.04, width=0.92, by=0.90, bh=0.038,
                     badge_fontsize=13)
-                dome_dynamic = (f"outputs/astro_{loc_file_slug}_"
-                                f"{date_clean}_{time_clean}_polar.png")
+                dome_dynamic = os.path.join(
+                    fb_paths.output_dir(),
+                    f"astro_{loc_file_slug}_{date_clean}_{time_clean}_polar.png")
                 dome_fig.savefig(dome_dynamic, dpi=130,
                                  facecolor=dome_fig.get_facecolor())
-                dome_fig.savefig("astro_polar.png", dpi=130,
-                                 facecolor=dome_fig.get_facecolor())
+                dome_fig.savefig(os.path.join(fb_paths.output_dir(), "astro_polar.png"),
+                                 dpi=130, facecolor=dome_fig.get_facecolor())
                 plt.close(dome_fig)
                 logging.info(f"✅ Generated {dome_dynamic}")
             except Exception:

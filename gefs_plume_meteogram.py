@@ -68,10 +68,10 @@ log = logging.getLogger("gefs_plume")
 # read-only installed app; a dev checkout resolves them back in-tree.
 try:
     import fb_paths
-    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    OUTPUT_DIR = fb_paths.output_dir()
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "gefs_plume")
 except Exception:
-    OUTPUT_DIR = "output"
+    OUTPUT_DIR = os.path.join("output", "gefs_plume_meteogram")
     CACHE_DIR = os.path.join("cache", "gefs_plume")
 KT = gs.KT
 

@@ -709,12 +709,16 @@ def main(argv=None):
 
     try:
         if args.animate:
-            out_dir = args.out or os.path.join('output_sat', f"anim_radar_world_{args.region}")
+            import fb_paths
+            out_dir = args.out or os.path.join(fb_paths.output_dir("radar_world"),
+                                               f"anim_radar_world_{args.region}")
             animate(args.region, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, cities=args.cities,
                     coverage=args.coverage)
             return 0
-        out = args.out or os.path.join('outputs', f"radar_world_{args.region}.png")
+        import fb_paths
+        out = args.out or os.path.join(fb_paths.output_dir("radar_world"),
+                                       f"radar_world_{args.region}.png")
         render_frame(args.region, out, cities=args.cities, coverage=args.coverage)
     except Exception as e:
         log.error("Failed to render worldwide radar: %s", e)

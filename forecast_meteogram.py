@@ -1036,9 +1036,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
         x1=axs[0].get_position().x1
     )
 
-    os.makedirs(fb_paths.OUTPUT_DIR, exist_ok=True)
     filename = f'fcst_meteogram_{lat}_{lon}_{utc_time.strftime("%Y%m%d_%H%M")}.png'
-    out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
+    out_path = os.path.join(fb_paths.output_dir(), filename)
     
     if draw_dynamic_background:
         bg_panels = [ribbon_ax] + ([impacts_ax] if impacts_ax is not None else []) + axs

@@ -1314,7 +1314,10 @@ def generate_texas_weather_map(): # <-- CHANGED: No longer async
 
     # Get the project root (assuming this script is in a subfolder like 'state maps')
     PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-    OUTPUT_DIR_ARCHIVE = os.path.join(PROJECT_ROOT, "output")
+    import sys as _sys
+    if PROJECT_ROOT not in _sys.path: _sys.path.insert(0, PROJECT_ROOT)
+    import fb_paths
+    OUTPUT_DIR_ARCHIVE = fb_paths.output_dir()
 
     # --- Create filenames ---
     timestamp_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -1324,8 +1327,8 @@ def generate_texas_weather_map(): # <-- CHANGED: No longer async
     # --- Define file paths ---
     # Dynamic/archive file goes to the 'output' directory
     dynamic_filepath = os.path.join(OUTPUT_DIR_ARCHIVE, dynamic_filename)
-    # Static file goes to the PROJECT ROOT (where the GUI expects it)
-    static_filepath = os.path.join(PROJECT_ROOT, static_filename)
+    # Static "latest" copy sits at the top of the product folder
+    static_filepath = os.path.join(os.path.dirname(OUTPUT_DIR_ARCHIVE), static_filename)
 
     # --- Ensure the archive directory exists ---
     try:

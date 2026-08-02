@@ -48,7 +48,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 # Output directory & Theme Constants
-OUTPUT_DIR = 'outputs'
+OUTPUT_DIR = os.path.join('output', 'tropical_atl_legacy')
 BG_COLOR = '#333333'
 AX_COLOR = '#2B2B2B'
 TEXT_COLOR = 'white'

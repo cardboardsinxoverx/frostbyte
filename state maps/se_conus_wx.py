@@ -3857,8 +3857,10 @@ def generate_georgia_weather_map():
 
     try: PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     except: PROJECT_ROOT = os.getcwd()
-    OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
-    if not os.path.exists(OUTPUT_DIR): os.makedirs(OUTPUT_DIR)
+    import sys as _sys
+    if PROJECT_ROOT not in _sys.path: _sys.path.insert(0, PROJECT_ROOT)
+    import fb_paths
+    OUTPUT_DIR = fb_paths.output_dir()
     
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
@@ -3869,7 +3871,7 @@ def generate_georgia_weather_map():
     timestamp = datetime.now().strftime('%Y-%m-%d_%H%M%S')
     with open(os.path.join(OUTPUT_DIR, f"ga_hrrr_weather_{timestamp}.png"), 'wb') as f: f.write(buf.getbuffer())
     buf.seek(0)
-    with open(os.path.join(PROJECT_ROOT, "ga_detailed_weather.png"), 'wb') as f: f.write(buf.getbuffer())
+    with open(os.path.join(os.path.dirname(OUTPUT_DIR), "ga_detailed_weather.png"), 'wb') as f: f.write(buf.getbuffer())
     plt.close(fig)
     print("\n" + "="*30 + "\n✅ Map Generation Complete (Mesonet+HRRR+RTMA Mode).\n" + "="*30)
 

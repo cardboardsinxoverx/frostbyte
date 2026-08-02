@@ -1322,12 +1322,16 @@ def main(argv=None):
 
     try:
         if args.animate:
-            out_dir = args.out or os.path.join('output_sat', f"anim_radar_{args.region}")
+            import fb_paths
+            out_dir = args.out or os.path.join(fb_paths.output_dir("radar_mrms"),
+                                               f"anim_radar_{args.region}")
             animate(args.region, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, product=args.product, wwa=args.wwa,
                     winterize=args.winterize, counties=args.counties)
             return 0
-        out = args.out or os.path.join('outputs', f"radar_mrms_{args.region}.png")
+        import fb_paths
+        out = args.out or os.path.join(fb_paths.output_dir("radar_mrms"),
+                                       f"radar_mrms_{args.region}.png")
         render_frame(args.region, out, product=args.product, wwa=args.wwa,
                      winterize=args.winterize, counties=args.counties)
     except Exception as e:

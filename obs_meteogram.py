@@ -1277,9 +1277,8 @@ def generate_meteogram(icao, hoursback):
             x1=axs[0].get_position().x1
         )
 
-        os.makedirs(fb_paths.OUTPUT_DIR, exist_ok=True)
         filename = f'meteogram_{icao}_{utc_time.strftime("%Y%m%d_%H%M")}.png'
-        out_path = os.path.join(fb_paths.OUTPUT_DIR, filename)
+        out_path = os.path.join(fb_paths.output_dir(), filename)
 
         # Anti-tamper texture, same as the forecast meteogram (this chart was
         # the odd one out in the family).

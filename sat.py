@@ -7680,7 +7680,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
 
     # Each run gets its own date/time-stamped folder so nothing overwrites prior
     # runs. The GUI is handed this folder via the manifest, so it still finds the
-    # frames. e.g. output_sat/anim_conus_14_20260627_065000/
+    # frames. e.g. output/sat/<YYYYMMDD>/anim_conus_14_20260627_065000/
     run_stamp = dt.now().strftime("%Y%m%d_%H%M%S")
     base_tag = f"{orig_region}_{product_code}_{run_stamp}"
     run_dir = f"{out_dir.rstrip('/').rstrip(os.sep)}_{run_stamp}"
@@ -8033,7 +8033,7 @@ if __name__ == "__main__":
         print(f"IODC IR floater:      python sat.py meteosat_iodc_floater 14 floater.jpg --storm 03S --basin shem")
         print(f"Prime GeoColor:       python sat.py meteosat_0_floater 2 floater.jpg --storm 91L --basin atlantic")
         print(f"List active storms:   python sat.py --list-storms --basin atlantic")
-        print(f"Example animation:    python sat.py conus 14 output_sat/anim_conus_14 --frames 12 --fps 10")
+        print(f"Example animation:    python sat.py conus 14 output/sat/anim_conus_14 --frames 12 --fps 10")
         print(f"Supported Custom Regions: {', '.join(CUSTOM_REGIONS.keys())}")
         sys.exit(1)
 

@@ -851,7 +851,8 @@ if __name__ == "__main__":
     
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', force=True, stream=sys.stdout)
     
-    output = sys.argv[1] if len(sys.argv) > 1 else "seven_day_outlook.png"
+    output = (sys.argv[1] if len(sys.argv) > 1
+              else os.path.join(fb_paths.output_dir(), "seven_day_outlook.png"))
     
     try:
         asyncio.run(seven_day_outlook_ATL(output))

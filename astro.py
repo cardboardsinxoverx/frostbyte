@@ -5412,7 +5412,7 @@ def _solar_altitude_grid(dt_utc, step=0.5):
 def generate_sun_map(date_str: str = None, time_str: str = None):
     """Render the global daylight/twilight map. date_str 'YYYYMMDD' and time_str
     'HH:MM' are interpreted as UTC (a world map has no single local zone); both
-    default to now. Saves a timestamped copy under outputs/ and a static
+    default to now. Saves a timestamped copy under the dated output folder and a static
     astro_sunmap.png for the GUI. Always uses the dark weather-map house style
     (like the other global map products), so there is no light/print variant."""
     try:

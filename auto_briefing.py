@@ -45,9 +45,9 @@ except Exception:
     fb_llm = None
 try:
     import fb_paths
-    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    OUTPUT_DIR = os.path.join(fb_paths.OUTPUT_DIR, "auto_briefing")
 except Exception:
-    OUTPUT_DIR = "output"
+    OUTPUT_DIR = os.path.join("output", "auto_briefing")
 _HDRS = {'User-Agent': 'FrostByte-Briefing/1.0 (frostbyte weather app)'}
 _NWS = "https://api.weather.gov"
 DEFAULT_MODEL = os.environ.get("FROSTBYTE_BRIEFING_MODEL", "claude-opus-4-8")

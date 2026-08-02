@@ -63,11 +63,12 @@ log = logging.getLogger("hydro")
 # read-only installed app; a dev checkout resolves them back in-tree.
 try:
     import fb_paths
-    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    OUTPUT_DIR = os.path.join(fb_paths.OUTPUT_DIR, "hydro_maps")
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "hydro")
 except Exception:
-    OUTPUT_DIR = "output"
+    OUTPUT_DIR = os.path.join("output", "hydro_maps")
     CACHE_DIR = os.path.join("cache", "hydro")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 _HDRS = {'User-Agent': 'FrostByte-Hydro/1.0'}
 NWPS = "https://api.water.noaa.gov/nwps/v1/gauges"
 

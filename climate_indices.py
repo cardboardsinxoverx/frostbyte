@@ -55,10 +55,10 @@ log = logging.getLogger("climate")
 # read-only installed app; a dev checkout resolves them back in-tree.
 try:
     import fb_paths
-    OUTPUT_DIR = fb_paths.OUTPUT_DIR
+    OUTPUT_DIR = fb_paths.output_dir()
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "climate")
 except Exception:
-    OUTPUT_DIR = "output"
+    OUTPUT_DIR = os.path.join("output", "climate_indices")
     CACHE_DIR = os.path.join("cache", "climate")
 _HDRS = {'User-Agent': 'FrostByte-Climate/1.0'}
 

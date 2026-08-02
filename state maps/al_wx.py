@@ -4042,7 +4042,7 @@ def save_frostbyte_figure(fig, stem, dpi=300, panel=None):
             logging.warning(f"Hazard plate skipped: {_e}")
     with open(os.path.join(outdir, f"{stem}_{ts}.png"), 'wb') as f:
         f.write(png)
-    stable = os.path.join(fb_paths.OUTPUT_DIR, f"{stem}.png")
+    stable = os.path.join(os.path.dirname(outdir), f"{stem}.png")
     with open(stable, 'wb') as f:
         f.write(png)
     plt.close(fig)
@@ -5094,7 +5094,7 @@ def generate_alabama_weather_map():
     with open(os.path.join(OUTPUT_DIR, f"al_hrrr_weather_{timestamp}.png"), 'wb') as f: 
         f.write(buf.getbuffer())
     buf.seek(0)
-    _stable = os.path.join(fb_paths.OUTPUT_DIR, "al_detailed_weather.png")
+    _stable = os.path.join(os.path.dirname(OUTPUT_DIR), "al_detailed_weather.png")
     with open(_stable, 'wb') as f:
         f.write(buf.getbuffer())
     print(f"✅ Saved: {_stable}", flush=True)

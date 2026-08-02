@@ -213,7 +213,7 @@ def render_windrose(speeds, dirs, *, icao, full_name, clean_start, clean_end,
     paths so every source produces an identical-looking rose.
     """
     if output_dir is None:
-        output_dir = fb_paths.OUTPUT_DIR
+        output_dir = fb_paths.output_dir()
     speeds = np.asarray(speeds, dtype=float)
     dirs = np.asarray(dirs, dtype=float)
     if total_counts is None:
@@ -310,7 +310,7 @@ def render_windrose(speeds, dirs, *, icao, full_name, clean_start, clean_end,
     out_name = f'windrose_{icao}_{clean_start}_{clean_end}{file_suffix}_{gen_time}.png'
     out_path = os.path.join(output_dir, out_name)
     plt.savefig(out_path, dpi=150, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), facecolor=fig.get_facecolor())
-    plt.savefig("windrose.png", dpi=150, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), facecolor=fig.get_facecolor())
+    plt.savefig(os.path.join(fb_paths.OUTPUT_DIR, "windrose", "windrose.png"), dpi=150, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), facecolor=fig.get_facecolor())
     print(f"✅ Generated {out_path}")
     plt.close(fig)
     return out_path

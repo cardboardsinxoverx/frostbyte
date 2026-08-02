@@ -1904,20 +1904,22 @@ if __name__ == "__main__":
                 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
                 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
             except: PROJECT_ROOT = os.getcwd()
-            OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
-            if not os.path.exists(OUTPUT_DIR): os.makedirs(OUTPUT_DIR)
+            import sys as _sys
+            if PROJECT_ROOT not in _sys.path: _sys.path.insert(0, PROJECT_ROOT)
+            import fb_paths
+            OUTPUT_DIR = fb_paths.output_dir()
 
             if highs_data.get('temp') is not None:
                 # The title will now read: "VALID: FRI NOV 28 4 PM ET | SOURCE: ..."
                 buf = plot_forecast_map("Today's Highs", highs_data, nam_day, radar_day_str, "highs.png")
                 with open(os.path.join(OUTPUT_DIR, f"ga_forecast_highs_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "ga_forecast_highs.png"), 'wb') as f: f.write(buf.getbuffer())
+                with open(os.path.join(os.path.dirname(OUTPUT_DIR), "ga_forecast_highs.png"), 'wb') as f: f.write(buf.getbuffer())
                 logging.info("Highs map saved.")
                 
             if lows_data.get('temp') is not None:
                 buf = plot_forecast_map("Tonight's Lows", lows_data, nam_night, radar_night_str, "lows.png")
                 with open(os.path.join(OUTPUT_DIR, f"ga_forecast_lows_{ts}.png"), 'wb') as f: f.write(buf.getbuffer())
-                with open(os.path.join(PROJECT_ROOT, "ga_forecast_lows.png"), 'wb') as f: f.write(buf.getbuffer())
+                with open(os.path.join(os.path.dirname(OUTPUT_DIR), "ga_forecast_lows.png"), 'wb') as f: f.write(buf.getbuffer())
                 logging.info("Lows map saved.")
         else:
             logging.error("NDFD Data Fetch failed. Maps not generated.")
