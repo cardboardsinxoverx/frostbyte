@@ -48,6 +48,7 @@ import os
 import re
 import sys
 import json
+import time as _time
 import logging
 import argparse
 import importlib
@@ -58,6 +59,10 @@ import matplotlib
 matplotlib.use('Agg')
 
 import fb_glass_card as G      # the "FrostByte Glass" card primitives
+# Run narration — see fb_progress. Every step()/note() below lands in the GUI
+# job card's terminal whether this runs as a subprocess, inside the poster's
+# --discussion hook, or in-process under the review loop.
+import fb_progress as P
 
 _UA = "FrostByte-CityDiscussion/1.0 (frostbyte weather app)"
 
@@ -704,6 +709,10 @@ def fetch_context(lat, lon):
     except (TypeError, ValueError):
         return {}
     ctx = {}
+    # Four independent feeds, each of which can be slow or down. Narrated one
+    # by one because "the discussion is stuck" is almost always one named feed,
+    # and until this said which one there was no way to tell from the outside.
+    P.step(0.30, "Pulling the forecast sounding parameters (HRRR profile)")
     snd = fetch_sounding_params(lat, lon)
     if snd:
         ctx["sounding_parameters"] = snd
@@ -713,15 +722,35 @@ def fetch_context(lat, lon):
         summary = summarize_sounding(snd)
         if summary:
             ctx["convective_assessment"] = summary
+        P.note("MUCAPE, bulk shear, SRH and composites read off the profile")
+    else:
+        P.warn("no forecast sounding — the discussion loses its severe "
+               "parameters")
+
+    P.step(0.36, "Reading the local office's Area Forecast Discussion")
     afd = fetch_afd(lat, lon)
     if afd:
         ctx["local_forecast_discussion"] = afd
+        P.note("{} AFD, issued {} h ago".format(
+            afd.get("office", "?"), afd.get("age_hours", "?")))
+    else:
+        P.warn("no AFD available for this point")
+
+    P.step(0.40, "Checking the SPC convective outlooks over the point")
     spc = fetch_spc_outlooks(lat, lon)
     if spc:
         ctx["spc_convective_outlook"] = spc
+        P.note("SPC: " + ", ".join(f"{k} {v}" for k, v in spc.items()))
+    else:
+        P.note("no SPC risk area over this point")
+
+    P.step(0.44, "Fetching the point convective parameters (HRRR)")
     conv = fetch_convective(lat, lon)
     if conv:
         ctx["convective_parameters"] = conv
+        P.note(f"CAPE / CIN / shear for {len(conv.get('by_day') or ())} day(s)")
+    else:
+        P.warn("no HRRR convective parameters returned")
     return ctx
 
 
@@ -988,9 +1017,13 @@ def build_payload(city, ordered_days, hourly=None, alerts=None, metar=None,
         try:
             out.update(fetch_context(city.get("lat"), city.get("lon")))
         except Exception as e:                        # noqa: BLE001
+            P.warn(f"context unavailable ({type(e).__name__}: {e})")
             log.info("context unavailable (%s: %s)", type(e).__name__, e)
     # Last, because it reads the SPC outlook the context fetch just supplied.
     out["convective_gate"] = convective_gate(days, out.get("spc_convective_outlook"))
+    _open = out["convective_gate"].get("allowed") or []
+    P.note("convective language allowed in: " + ", ".join(_open) if _open
+           else "convective gate closed on every period — no storm language")
     return out
 
 
@@ -1388,6 +1421,13 @@ def llm_discussion(payload, model_id=None, backend=None):
     under-budgeted request does not error, it returns empty strings for the
     later fields.
     """
+    # Narrated here, not at the call sites, so the CLI run, the poster's
+    # --discussion hook and the GUI's in-process review loop all say the same
+    # thing before the long silence of the write.
+    P.step(0.50, "Writing the discussion — engine: " + (
+        f"pinned {backend}" + (f" ({model_id})" if model_id else "") if backend
+        else "auto — " + (fb_llm.engine_label("text") if fb_llm else "?")))
+    t0 = _time.time()
     res = fb_llm.complete(
         system=_SYS,
         user=("Write the discussion and X pack for this forecast:\n\n"
@@ -1395,11 +1435,14 @@ def llm_discussion(payload, model_id=None, backend=None):
         schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
+        P.warn("the write failed — see the log above")
         return None
     out = normalize(res["data"])
+    P.note(f"{res['engine']} returned the draft in {_time.time() - t0:.0f} s")
     missing = [lbl for k, lbl in SECTIONS
                if k != "alert_detail" and not out.get(k)]
     if missing:
+        P.warn("empty section(s): " + ", ".join(missing))
         log.warning("empty section(s): %s", ", ".join(missing))
     apply_gate(payload, out)
     check_parameter_prose(out)
@@ -1511,6 +1554,8 @@ def revise(payload, current, note, model_id=None):
     declined rather than written, which is the point of reviewing at all."""
     if fb_ai is None:
         return None
+    P.step(0.50, "Applying your note to the draft")
+    t0 = _time.time()
     out = fb_ai.revise(_SYS, _SCHEMA, payload, current, note,
                        model_id=model_id, max_tokens=24000,
                        data_label="forecast data")
@@ -1518,7 +1563,10 @@ def revise(payload, current, note, model_id=None):
     # is another chance to come back with four key points or a stray level, or
     # to reintroduce convection into a dry day while fixing something else.
     if not isinstance(out, dict):
+        P.warn("the revision request failed")
         return out
+    P.note("revision {} in {:.0f} s".format(out.get("verdict", "applied"),
+                                            _time.time() - t0))
     out = normalize(out)
     apply_gate(payload, out)
     check_parameter_prose(out)
@@ -2374,6 +2422,7 @@ def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
     except Exception as e:                                # noqa: BLE001
         log.info("could not bank the draft (%s: %s)", type(e).__name__, e)
 
+    P.step(0.80, "Writing the X post pack")
     txt, over = write_x_pack(payload, disc,
                              os.path.join(out_dir, f"{key}_x_pack_{stamp}.txt"))
     made['x_pack'] = txt
@@ -2382,11 +2431,14 @@ def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
         print("   NOTE: " + ", ".join(f"post {i+1} is {n} chars (limit "
                                       f"{X_POST_CHARS})" for i, n in over))
 
-    for style in (("full", "short") if card == "both" else (card,)):
+    styles = ("full", "short") if card == "both" else (card,)
+    for n, style in enumerate(styles):
+        P.step(0.85 + 0.10 * n / len(styles), f"Rendering the {style} card")
         png = os.path.join(out_dir, f"{key}_discussion_{style}_{stamp}.png")
         render_card(payload, disc, png, style=style)
         made[f'card_{style}'] = png
         print(f"✅ Saved: {os.path.abspath(png)}")
+    P.step(1.0, "Done")
     return {'discussion': disc, 'files': made}
 
 
@@ -2412,14 +2464,26 @@ def gather_standalone(city_key):
         raise ValueError(f"Unknown city '{city_key}' — choices: "
                          f"{', '.join(eng.CITIES)}")
     eng._apply_city(city_key)
+    city = eng.CITIES[city_key]
+    P.step(0.08, f"Fetching the NWS 7-day for {city.get('title') or city_key}")
     _curr, days = eng.get_weather_data()
     if not days:
         raise ValueError(f"No NWS forecast returned for {city_key}.")
-    return build_payload(eng.CITIES[city_key], days,
-                         hourly=eng.get_hourly_forecast(),
-                         alerts=eng.get_active_alerts(),
-                         metar=eng.get_current_metar(),
-                         extras=eng.get_extra_open_meteo_data())
+    P.note(f"{len(days)} forecast days from the NWS grid")
+
+    P.step(0.14, "Fetching the hourly grid, alerts and the current METAR")
+    hourly = eng.get_hourly_forecast()
+    alerts = eng.get_active_alerts()
+    metar = eng.get_current_metar()
+    P.note("active alert(s): " + ", ".join(
+        str(a.get("event")) for a in alerts) if alerts else "no active alerts")
+    P.note(f"METAR from {city.get('station') or '?'}" if metar
+           else "no current METAR")
+
+    P.step(0.20, "Fetching air quality and pollen")
+    extras = eng.get_extra_open_meteo_data()
+    return build_payload(city, days, hourly=hourly, alerts=alerts,
+                         metar=metar, extras=extras)
 
 
 def main(argv=None):
@@ -2451,33 +2515,28 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     # --json's whole job is to be piped into something. The GUI scrapes stdout
-    # for "PROGRESS: n", so the lines cannot simply move to stderr — but under
-    # --json stdout belongs to the payload alone, and a PROGRESS line ahead of it
-    # is what made `--json | jq` fail.
-    def progress(msg):
-        if not args.json:
-            print(msg, flush=True)
+    # for the narration, so the lines cannot simply move to stderr — but under
+    # --json stdout belongs to the payload alone, and a PROGRESS line ahead of
+    # it is what made `--json | jq` fail.
+    if args.json:
+        P.mute()
 
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:
             bundle = json.load(f)
-        progress("PROGRESS: 60 Rendering the approved draft")
+        P.step(0.30, "Rendering the approved draft")
         result = run(bundle["payload"], out_dir=args.outdir, card=args.card,
                      discussion=bundle["discussion"])
-        progress("PROGRESS: 100 Done")
         return 0 if result else 4
 
-    progress(f"PROGRESS: 10 Fetching the {args.city} forecast")
     payload = gather_standalone(args.city.lower())
     if args.json:
         json.dump(payload, sys.stdout, indent=1, default=str)
         sys.stdout.write("\n")
         return 0
-    progress("PROGRESS: 45 Writing the discussion")
     result = run(payload, out_dir=args.outdir, model_id=args.model,
                  backend=(None if args.engine in (None, "auto") else args.engine),
                  card=args.card)
-    progress("PROGRESS: 100 Done")
     return 0 if result else 4
 
 

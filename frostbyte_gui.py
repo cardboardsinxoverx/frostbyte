@@ -104,6 +104,14 @@ try:
     import fb_llm
 except Exception:
     fb_llm = None
+# Run narration. A product spawned as a subprocess narrates over stdout and the
+# job card's terminal picks it up for free; the draft/review loop runs the SAME
+# product code in-process, where there is no stdout to read, so the card
+# installs itself as fb_progress' sink instead. Guarded like the rest.
+try:
+    import fb_progress
+except Exception:
+    fb_progress = None
 
 # QtWebEngine (in-app HTML/JS panes: Weather School, interactive products).
 # Guarded: without it every HTML product falls back to the system browser, so
@@ -4042,6 +4050,51 @@ class WeatherLauncherApp(QMainWindow):
         worker.start()
         return worker
 
+    # -- AI: narrate an in-process product into its job card ------------------
+    def _progress_sink(self, card):
+        """An fb_progress sink that writes into `card`'s terminal.
+
+        Why this exists: a product run as a subprocess narrates over stdout and
+        ScriptRunner turns each PROGRESS line into a bar move, a status and a
+        terminal entry. The draft/review loop runs the SAME product code
+        in-process — there is no stdout to read — so the identical calls have
+        to be delivered by hand, and the card ends up looking the same either
+        way.
+
+        Every delivery hops back to the GUI thread through `sig_invoke`: the
+        sink is called from the AI worker thread, and touching a widget from
+        there is a crash waiting to happen.
+        """
+        def _sink(frac, msg, kind):
+            def _apply():
+                if kind == "step":
+                    card.set_busy(False)
+                    card.set_progress(frac)
+                    card.set_status(msg)
+                    card.append_log(f"  -> {msg}\n")
+                else:
+                    card.append_log(f"     - {msg}\n")
+            self.sig_invoke.emit(_apply)
+        return _sink
+
+    def _narrated(self, card, fn):
+        """Wrap a worker callable so its narration lands in `card`.
+
+        The sink is installed INSIDE the wrapper, not around the call: it is
+        per-thread, and the thread that matters is the worker's, not this one.
+        Cleared in a finally — a sink left behind on a pooled thread would
+        narrate the next job into a card that is already closed.
+        """
+        def _run():
+            if fb_progress is not None:
+                fb_progress.set_sink(self._progress_sink(card))
+            try:
+                return fn()
+            finally:
+                if fb_progress is not None:
+                    fb_progress.reset()
+        return _run
+
     # -- AI: draft / review / approve loop ----------------------------------
     def _review_discussion(self, title, sections, gather_fn, draft_fn,
                            revise_fn, render_fn):
@@ -4079,7 +4132,7 @@ class WeatherLauncherApp(QMainWindow):
                 self, title, discussion_to_text(draft, sections),
                 engine=draft.get("engine", ""),
                 on_revise=lambda note, done: self._revise_turn(
-                    state, sections, revise_fn, note, done))
+                    state, sections, revise_fn, note, done, card))
             dlg.exec()
             if not dlg.approved:
                 card.set_status("Discarded — nothing written")
@@ -4096,9 +4149,9 @@ class WeatherLauncherApp(QMainWindow):
             draft = draft_fn(payload)
             return (payload, draft) if draft else None
 
-        self._run_ai(_work, _drafted)
+        self._run_ai(self._narrated(card, _work), _drafted)
 
-    def _revise_turn(self, state, sections, revise_fn, note, done_cb):
+    def _revise_turn(self, state, sections, revise_fn, note, done_cb, card=None):
         """One review round. Keeps the previous draft on any failure — a bad
         round must never destroy work the user already accepted."""
         def _work():
@@ -4115,7 +4168,7 @@ class WeatherLauncherApp(QMainWindow):
             done_cb((discussion_to_text(state['draft'], sections), verdict,
                      response, revised.get("engine", "")))
 
-        self._run_ai(_work, _finished)
+        self._run_ai(self._narrated(card, _work) if card else _work, _finished)
 
     def _spawn_from_draft(self, script_key, payload, draft, extra_args=()):
         """Write {payload, discussion} to the scratch dir and spawn the script's
