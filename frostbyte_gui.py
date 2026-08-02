@@ -1032,21 +1032,25 @@ SCRIPT_FILES = {
     # Daily climate report — gauge-style NWS CLI posters, selectable by state
     # (one poster per CLI site; station catalog in fb_cli_stations.py).
     "climate_report": "climate_report.py",
-    # Temporarily disabled — these states have not been updated to the latest
-    # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
-    # once they've been ported.
-    # "mt_wx": "state maps/mt_wx.py",
-    # "tx_wx": "state maps/tx_wx.py",
-    # "nc_wx": "state maps/nc_wx.py",
-    # "ok_wx": "state maps/ok_wx.py",
-    # "mn_wx": "state maps/mn_wx.py",
-    # "sc_wx": "state maps/sc_wx.py",
-    # "ca_wx": "state maps/ca_wx.py",
-    # "tn_wx": "state maps/tn_wx.py",
-    # "va_wx": "state maps/va_wx.py",
-    # "wv_wx": "state maps/wv_wx.py",
+    # Ported to the current suite (same base map, header and station cards as
+    # GA/FL/AL/MS/LA). Surface map only so far — none of these carry the split
+    # SPC / WWA / NDFD siblings yet, so they stay out of _SPECIALTY_STATES.
+    "tx_wx": "state maps/tx_wx.py",
+    "ca_wx": "state maps/ca_wx.py",
+    "mt_wx": "state maps/mt_wx.py",
+    "mn_wx": "state maps/mn_wx.py",
+    "ok_wx": "state maps/ok_wx.py",
+    "va_wx": "state maps/va_wx.py",
+    "wv_wx": "state maps/wv_wx.py",
+    "ks_wx": "state maps/ks_wx.py",
+    "ne_wx": "state maps/ne_wx.py",
+    "co_wx": "state maps/co_wx.py",
+    "mo_wx": "state maps/mo_wx.py",
+    "ar_wx": "state maps/ar_wx.py",
+    "ia_wx": "state maps/ia_wx.py",
+    "il_wx": "state maps/il_wx.py",
+    "oh_wx": "state maps/oh_wx.py",
     "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
-    "awa_wx": "awa_wx.py",
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
     "eu_maps": "eu_weather_maps.py",
@@ -5689,13 +5693,18 @@ class WeatherLauncherApp(QMainWindow):
         c0.addWidget(_section_header(
             "States", "Full current-conditions weather map for a state "
             "(radar, temps, winds)."))
-        # Only the states updated to the latest version are exposed. The rest
-        # (CA, MN, MT, OK, TX, VA, WV) are temporarily removed until
-        # they're ported — their maps do not match the current suite.
+        # Every state here renders on the current suite. The nine original
+        # states also carry the split SPC / WWA / NDFD products; the fifteen
+        # ported later are surface-map only (see _SPECIALTY_STATES).
         self.combo_states = _combo(
-            ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
-             "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"],
+            ["Alabama (AL)", "Arkansas (AR)", "California (CA)",
+             "Colorado (CO)", "Florida (FL)", "Georgia (GA)", "Illinois (IL)",
+             "Iowa (IA)", "Kansas (KS)", "Louisiana (LA)", "Minnesota (MN)",
+             "Mississippi (MS)", "Missouri (MO)", "Montana (MT)",
+             "Nebraska (NE)", "North Carolina (NC)", "Ohio (OH)",
+             "Oklahoma (OK)", "Pennsylvania (PA)", "South Carolina (SC)",
+             "Tennessee (TN)", "Texas (TX)", "Virginia (VA)",
+             "West Virginia (WV)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
