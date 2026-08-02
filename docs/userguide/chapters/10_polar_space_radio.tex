@@ -29,6 +29,24 @@ The \menu{Space \& Astro} sub-tab opens with the \menu{Astro} tools: sun and moo
 twilight, solar position and panel tilt, and the moon phase. The \uikey{Sun Map} button
 draws a global day/night terminator map.
 
+The location field takes \textbf{any ICAO on the planet}---it completes against the full
+$28{,}000$-airport catalog with city and country in the dropdown, so LEPA, YSSY, and EGLL
+resolve as readily as a US code.
+
+\subsection{Eclipses}
+
+When an eclipse falls in the window, the astro chart draws it from real geometry rather
+than a symbol. Solar contact times are computed from exact great-circle separations and
+verified against USNO and NASA local circumstances---agreement within seconds for solar
+events, about a minute for lunar.
+
+The drawing is held to the same standard. A deep partial reads as a crescent, because only
+the limb still backed by photosphere is lit; an annular eclipse rings, because it genuinely
+does. Totality renders darker than the deep partial that precedes it, the corona composites
+as pearl rather than amber, and an eclipse low in the sky looks like a high one that
+happens to be low---the usual horizon enlargement is deliberately suppressed so the glyph
+does not lie about size.
+
 \shot[0.72]{sunmap.png}{The global day--night map---the warm side is in daylight, the tiers of
 blue are civil, nautical, and astronomical twilight, and the dashed line is the
 terminator.}{fig:sunmap}

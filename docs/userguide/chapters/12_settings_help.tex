@@ -38,9 +38,37 @@ references. Each button opens a four-page guide in a scrollable in-app view, wit
 \begin{optbox}[Available guides]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Satellite RGBs} & One guide per recipe---Day Cloud Phase, Nighttime Microphysics, Fire, Sandwich, Airmass, Dust (SAL), and Day Convection: the recipe, what every color means, and the common gotchas.\\
-\textbf{Radio Wx charts} & How to read and apply the radio-weather products---MUF/foF2 ceilings, D-RAP blackouts, grayline, the space-weather dashboard and band conditions, the aurora disc, and VHF/UHF tropo ducting.\\
+\textbf{Radio Wx charts} & How to read and apply the radio-weather products---MUF/foF2 ceilings, D-RAP blackouts, gray line, the space-weather dashboard and band conditions, the aurora disc, and VHF/UHF tropo ducting.\\
+\textbf{Bathymetry} & Reading the seabed charts---the three modes, every accepted location format, and why the reported grid cell size decides whether a depth is a survey or an average.\\
+\textbf{Skew-$T$ sounding} & A $20$-page reference illustrated with a real sounding: the traces and parcels, CAPE/CIN, level markers and the effective inflow bar, the hodograph and its kinematics, all three index tables, and the precipitation-type and storm-hazard logic with its actual thresholds. Ends with ordered severe, winter, and aviation checklists.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection{The Weather School}
+
+The same tab opens the \textbf{FrostByte Weather School}, an interactive course that runs
+in-app. Where the reading guides explain one chart, the School teaches the underlying
+meteorology, built against the same pipeline the products use---so the soundings, imagery,
+and charts in the lessons are the real ones, not textbook redraws.
+
+It is organized into tracks you can take in any order:
+
+\begin{optbox}[Course tracks]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Synoptic Dynamics} & The three heights that run the show, why forecasters skew the axes, the four ways heat moves, and the daily rhythm.\\
+\textbf{Tropical}          & Cyclone structure and the forecast problem.\\
+\textbf{Remote Sensing}    & What the satellite and radar products are actually measuring.\\
+\textbf{Aviation \& Marine}& Flight hazards and obstructions, and the sounding read end to end.\\
+\textbf{Analysis \& Charts}& Models and the forecast process.\\
+\textbf{Radio}             & Propagation from the ionosphere down.\\
+\textbf{Applied \& Human}  & Values and impact---turning a forecast into a decision.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Several lessons are hands-on: an icing lab, for instance, walks a slider up a real sounding
+and classifies the hazard at each level, so you watch the classification change as the
+profile does.
 
 \section{Settings}
 
@@ -60,6 +88,31 @@ works without any setup.
 
 \shot[0.86]{settings.png}{The \menu{Settings} tab. Keys are stored locally in your user
 config and never leave your machine except to their own service.}{fig:settings}
+
+\subsection{The local AI model}
+
+An API key is not the only way to get AI-written prose. FrostByte can download a language
+model that runs entirely on your own machine---no key, no account, no per-word cost, and
+nothing leaving the computer. Two are offered:
+
+\begin{optbox}[Installable local models]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Qwen3-8B} & $4.9$\,GB download. Small and fully GPU-resident---the fast one. Fits an $8$\,GB card with room to spare and answers in a couple of seconds.\\
+\textbf{Qwen3-30B-A3B} & $17.3$\,GB download. Far better reasoning: $30$\,B parameters total but only about $3.3$\,B active per word, so the bulk of it sits in system RAM while the card handles the rest. Wants roughly $24$\,GB of RAM, and reads a $32$k context against the $8$\,B's $16$k.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The \menu{AI engine} setting defaults to \emph{Auto}, which is \textbf{local-first}: with a
+local model installed it uses that even when an API key is configured. Individual products
+(the TC discussion, the city discussion) carry their own engine picker to override this per
+run. The job terminal names the engine it used before it starts writing.
+
+\begin{tipbox}
+\textbf{Vision stays with Claude.} Reading a satellite image---the microwave and infrared
+passes behind the TC discussion---requires an API key. No local model can look at a
+picture, so those switches are unavailable without one.
+\end{tipbox}
 
 \noindent
 Settings are saved to a small \texttt{settings.json} in your user config directory
