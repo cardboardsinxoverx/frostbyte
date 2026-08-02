@@ -452,11 +452,11 @@ plt.rcParams['font.family'] = FONT_FAMILY
 INTERSTATE_LOCS = {
     # --- ILLINOIS MAINLINE ---
     "90": [(-89.05, 42.50), (-89.03, 42.25), (-88.55, 42.15), (-88.10, 42.02), (-87.90, 41.98), (-87.65, 41.88)],  # WI line->Rockford->Elgin->OHare->Chicago
-    "94": [(-87.80, 42.50), (-87.85, 42.28), (-87.90, 42.05), (-87.68, 41.88), (-87.55, 41.62), (-87.42, 41.55)],  # WI line->North Shore->Chicago->IN line
+    "94": [(-87.87, 42.49), (-87.93, 42.35), (-87.86, 42.15), (-87.78, 42.02), (-87.66, 41.88), (-87.63, 41.75), (-87.55, 41.65), (-87.42, 41.63)],  # WI line->North Shore->Chicago->IN line
     "88": [(-90.42, 41.51), (-89.48, 41.83), (-88.75, 41.92), (-88.30, 41.79), (-87.95, 41.85)],  # Quad Cities->Dixon->DeKalb->Aurora->Chicago
-    "80": [(-90.50, 41.46), (-89.47, 41.37), (-88.85, 41.37), (-88.20, 41.52), (-87.55, 41.57), (-87.20, 41.60)],  # Quad Cities->Princeton->Ottawa->Joliet->IN line
+    "80": [(-90.42, 41.51), (-90.15, 41.46), (-89.47, 41.37), (-88.85, 41.35), (-88.42, 41.37), (-88.14, 41.52), (-87.55, 41.57), (-87.20, 41.60)],  # Quad Cities->Princeton->Ottawa->Joliet->IN line
     "55": [(-87.72, 41.85), (-88.08, 41.53), (-88.43, 41.10), (-88.63, 40.88), (-88.95, 40.48), (-89.37, 40.15), (-89.65, 39.80), (-89.65, 39.17), (-89.95, 38.81), (-90.15, 38.62)],  # Chicago->Bloomington->Springfield->St. Louis
-    "57": [(-87.63, 41.72), (-87.72, 41.50), (-87.86, 41.10), (-88.10, 40.46), (-88.24, 40.10), (-88.38, 39.48), (-88.55, 39.12), (-88.90, 38.32), (-88.93, 37.73), (-89.16, 37.10)],  # Chicago->Kankakee->Champaign->Effingham->Marion->Cairo
+    "57": [(-87.63, 41.72), (-87.72, 41.50), (-87.86, 41.10), (-88.10, 40.46), (-88.24, 40.10), (-88.38, 39.48), (-88.55, 39.12), (-88.75, 38.70), (-88.90, 38.32), (-88.93, 37.73), (-89.16, 37.10)],  # Chicago->Kankakee->Champaign->Effingham->Marion->Cairo
     "74": [(-90.52, 41.48), (-90.32, 40.97), (-89.62, 40.72), (-88.98, 40.48), (-88.25, 40.12), (-87.63, 40.13), (-87.45, 40.15)],  # Quad Cities->Peoria->Bloomington->Champaign->Danville
     "72": [(-91.36, 39.72), (-90.80, 39.61), (-90.23, 39.73), (-89.65, 39.80), (-88.95, 39.85), (-88.28, 40.03)],  # Hannibal->Jacksonville->Springfield->Decatur->Champaign
     "70": [(-90.15, 38.62), (-89.98, 38.68), (-89.09, 38.96), (-88.55, 39.12), (-87.70, 39.39), (-87.35, 39.45)],  # St. Louis->Vandalia->Effingham->Terre Haute
@@ -1089,7 +1089,6 @@ MAP_EXTENT = [-92.10, -86.50, 36.50, 43.05] # [lon_min, lon_max, lat_min, lat_ma
 # === MODIFICATION: Moved Peachtree City from SILENT to CITIES ===
 CITIES = {
     "Chicago":            (41.9685, -87.9194, "KORD"),  # CHICAGOLAND
-    "Chicago Midway":     (41.7860, -87.7524, "KMDW"),  # CHICAGOLAND
     "Waukegan":           (42.4255, -87.8633, "KUGN"),  # NORTH SHORE
     "Rockford":           (42.1934, -89.0924, "KRFD"),  # ROCK RIVER VALLEY
     "Moline":             (41.4485, -90.5075, "KMLI"),  # QUAD CITIES
@@ -1107,6 +1106,7 @@ CITIES = {
     "Mount Vernon":       (38.3233, -88.8583, "KMVN"),  # SOUTH CENTRAL
     "Marion":             (37.7550, -89.0111, "KMWA"),  # SOUTHERN ILLINOIS
     "Cairo":              (37.0647, -89.2196, "KCIR"),  # LITTLE EGYPT
+    "Peru":               (41.3519, -89.1531, "KVYS"),  # ILLINOIS VALLEY
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1127,7 +1127,6 @@ SILENT_STATIONS = {
 # --- CITY LABEL LAYOUTS (hand-tuned anchor positions, lon/lat) ---
 CUSTOM_LAYOUTS = {
     "Chicago":            {'pos': (-88.55, 42.25), 'ha': 'center'},
-    "Chicago Midway":     {'pos': (-87.25, 41.62), 'ha': 'center'},
     "Waukegan":           {'pos': (-87.40, 42.72), 'ha': 'center'},
     "Rockford":           {'pos': (-89.65, 42.60), 'ha': 'center'},
     "Moline":             {'pos': (-91.25, 41.55), 'ha': 'center'},
@@ -1145,6 +1144,7 @@ CUSTOM_LAYOUTS = {
     "Mount Vernon":       {'pos': (-88.25, 38.45), 'ha': 'center'},
     "Marion":             {'pos': (-88.40, 37.65), 'ha': 'center'},
     "Cairo":              {'pos': (-89.85, 36.85), 'ha': 'center'},
+    "Peru":               {'pos': (-89.15, 41.85), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---
@@ -4787,7 +4787,7 @@ def generate_illinois_weather_map():
     # ==========================================
     logging.info("Plotting station text boxes with parameter separation...")
     
-    GLOW_CITIES = ["Chicago", "Chicago Midway", "Rockford", "Peoria", "Springfield", "Champaign", "Moline"]
+    GLOW_CITIES = ["Chicago", "Rockford", "Peoria", "Springfield", "Champaign", "Moline"]
 
     def get_text_props(color_hex, fsize=10, is_bold=True):
         """Generates properties with internal padding optimized for ring visibility.

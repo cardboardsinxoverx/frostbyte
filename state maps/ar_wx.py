@@ -1101,6 +1101,7 @@ CITIES = {
     "Pine Bluff":         (34.1750, -91.9347, "KPBF"),  # SOUTHEAST
     "Texarkana":          (33.4537, -93.9910, "KTXK"),  # SOUTHWEST
     "El Dorado":          (33.2210, -92.8133, "KELD"),  # SOUTH CENTRAL
+    "Monticello":         (33.6400, -91.7500, "KLLQ"),  # SOUTHEAST DELTA
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1136,6 +1137,7 @@ CUSTOM_LAYOUTS = {
     "Pine Bluff":         {'pos': (-91.45, 33.85), 'ha': 'center'},
     "Texarkana":          {'pos': (-94.65, 33.30), 'ha': 'center'},
     "El Dorado":          {'pos': (-93.30, 32.85), 'ha': 'center'},
+    "Monticello":         {'pos': (-91.70, 33.30), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---

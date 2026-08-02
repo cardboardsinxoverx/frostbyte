@@ -1105,6 +1105,7 @@ CITIES = {
     "Rochester":            (43.9041, -92.4916, "KRST"),  # SOUTHEAST
     "Albert Lea":           (43.6815, -93.3672, "KAEL"),  # SOUTH CENTRAL
     "Worthington":          (43.6551, -95.5792, "KOTG"),  # SOUTHWEST
+    "Ely":                  (47.8287, -91.8371, "KELO"),  # ARROWHEAD
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1143,6 +1144,7 @@ CUSTOM_LAYOUTS = {
     "Rochester":            {'pos': (-92.85, 43.45), 'ha': 'center'},
     "Albert Lea":           {'pos': (-93.75, 43.25), 'ha': 'center'},
     "Worthington":          {'pos': (-96.30, 43.35), 'ha': 'center'},
+    "Ely":                  {'pos': (-91.85, 48.35), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---

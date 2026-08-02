@@ -1106,6 +1106,8 @@ CITIES = {
     "Palm Springs":     (33.8297, -116.5067, "KPSP"),  # COACHELLA VALLEY
     "San Diego":        (32.7336, -117.1831, "KSAN"),  # SAN DIEGO
     "Imperial":         (32.8342, -115.5786, "KIPL"),  # IMPERIAL VALLEY
+    "Stockton":         (37.8942, -121.2383, "KSCK"),  # NORTHERN SAN JOAQUIN
+    "Susanville":       (40.3757, -120.5727, "KSVE"),  # NORTHEAST PLATEAU
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1144,6 +1146,8 @@ CUSTOM_LAYOUTS = {
     "Palm Springs":     {'pos': (-115.85, 33.65), 'ha': 'center'},
     "San Diego":        {'pos': (-117.90, 32.55), 'ha': 'center'},
     "Imperial":         {'pos': (-114.95, 32.65), 'ha': 'center'},
+    "Stockton":         {'pos': (-121.30, 38.45), 'ha': 'center'},
+    "Susanville":       {'pos': (-120.60, 40.95), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---

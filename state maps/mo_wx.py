@@ -1104,6 +1104,7 @@ CITIES = {
     "West Plains":       (36.8784, -91.9027, "KUNO"),  # SOUTH CENTRAL
     "Springfield":       (37.2397, -93.3897, "KSGF"),  # SOUTHWEST
     "Joplin":            (37.1522, -94.4952, "KJLN"),  # FOUR STATE AREA
+    "Clinton":           (38.3566, -93.6842, "KGLY"),  # WEST CENTRAL
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1141,6 +1142,7 @@ CUSTOM_LAYOUTS = {
     "West Plains":       {'pos': (-91.85, 36.25), 'ha': 'center'},
     "Springfield":       {'pos': (-94.05, 36.90), 'ha': 'center'},
     "Joplin":            {'pos': (-95.20, 37.45), 'ha': 'center'},
+    "Clinton":           {'pos': (-93.70, 38.90), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---
