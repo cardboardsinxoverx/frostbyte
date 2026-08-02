@@ -1,0 +1,630 @@
+{
+  "state_name": "Texas",
+  "state_abbr": "TX",
+  "map_extent": [
+    -107.2,
+    -93.0,
+    25.4,
+    37.0
+  ],
+  "cities": [
+    {
+      "name": "Amarillo",
+      "lat": 35.2194,
+      "lon": -101.7059,
+      "icao": "KAMA",
+      "note": "PANHANDLE"
+    },
+    {
+      "name": "Lubbock",
+      "lat": 33.6636,
+      "lon": -101.8228,
+      "icao": "KLBB",
+      "note": "SOUTH PLAINS"
+    },
+    {
+      "name": "Wichita Falls",
+      "lat": 33.9888,
+      "lon": -98.4919,
+      "icao": "KSPS",
+      "note": "NORTH TEXAS"
+    },
+    {
+      "name": "Dallas-Fort Worth",
+      "lat": 32.8998,
+      "lon": -97.0403,
+      "icao": "KDFW",
+      "note": "METROPLEX"
+    },
+    {
+      "name": "Tyler",
+      "lat": 32.3541,
+      "lon": -95.4024,
+      "icao": "KTYR",
+      "note": "EAST TEXAS"
+    },
+    {
+      "name": "Abilene",
+      "lat": 32.4113,
+      "lon": -99.6819,
+      "icao": "KABI",
+      "note": "BIG COUNTRY"
+    },
+    {
+      "name": "El Paso",
+      "lat": 31.8067,
+      "lon": -106.3776,
+      "icao": "KELP",
+      "note": "FAR WEST"
+    },
+    {
+      "name": "Midland-Odessa",
+      "lat": 31.9425,
+      "lon": -102.2019,
+      "icao": "KMAF",
+      "note": "PERMIAN BASIN"
+    },
+    {
+      "name": "San Angelo",
+      "lat": 31.3577,
+      "lon": -100.4963,
+      "icao": "KSJT",
+      "note": "CONCHO VALLEY"
+    },
+    {
+      "name": "Waco",
+      "lat": 31.6113,
+      "lon": -97.2305,
+      "icao": "KACT",
+      "note": "CENTRAL TEXAS"
+    },
+    {
+      "name": "Austin",
+      "lat": 30.1975,
+      "lon": -97.6664,
+      "icao": "KAUS",
+      "note": "HILL COUNTRY"
+    },
+    {
+      "name": "San Antonio",
+      "lat": 29.5337,
+      "lon": -98.4698,
+      "icao": "KSAT",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Houston",
+      "lat": 29.9902,
+      "lon": -95.3368,
+      "icao": "KIAH",
+      "note": "GULF COAST"
+    },
+    {
+      "name": "Beaumont",
+      "lat": 29.9508,
+      "lon": -94.0207,
+      "icao": "KBPT",
+      "note": "SOUTHEAST TEXAS"
+    },
+    {
+      "name": "Victoria",
+      "lat": 28.8526,
+      "lon": -96.9185,
+      "icao": "KVCT",
+      "note": "COASTAL BEND"
+    },
+    {
+      "name": "Corpus Christi",
+      "lat": 27.7704,
+      "lon": -97.5012,
+      "icao": "KCRP",
+      "note": "COASTAL BEND"
+    },
+    {
+      "name": "Del Rio",
+      "lat": 29.3742,
+      "lon": -100.927,
+      "icao": "KDRT",
+      "note": "RIO GRANDE"
+    },
+    {
+      "name": "Laredo",
+      "lat": 27.5438,
+      "lon": -99.4616,
+      "icao": "KLRD",
+      "note": "SOUTH TEXAS"
+    },
+    {
+      "name": "McAllen",
+      "lat": 26.1758,
+      "lon": -98.2386,
+      "icao": "KMFE",
+      "note": "RIO GRANDE VALLEY"
+    },
+    {
+      "name": "Brownsville",
+      "lat": 25.9068,
+      "lon": -97.4259,
+      "icao": "KBRO",
+      "note": "RIO GRANDE VALLEY"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Guymon",
+      "lat": 36.6851,
+      "lon": -101.5079,
+      "icao": "KGUY",
+      "note": "OK"
+    },
+    {
+      "name": "Lawton",
+      "lat": 34.5677,
+      "lon": -98.4166,
+      "icao": "KLAW",
+      "note": "OK"
+    },
+    {
+      "name": "Altus",
+      "lat": 34.6672,
+      "lon": -99.2667,
+      "icao": "KLTS",
+      "note": "OK"
+    },
+    {
+      "name": "Texarkana",
+      "lat": 33.4537,
+      "lon": -93.991,
+      "icao": "KTXK",
+      "note": "AR"
+    },
+    {
+      "name": "Shreveport",
+      "lat": 32.4466,
+      "lon": -93.8256,
+      "icao": "KSHV",
+      "note": "LA"
+    },
+    {
+      "name": "Roswell",
+      "lat": 33.3016,
+      "lon": -104.5306,
+      "icao": "KROW",
+      "note": "NM"
+    },
+    {
+      "name": "Hobbs",
+      "lat": 32.6875,
+      "lon": -103.217,
+      "icao": "KHOB",
+      "note": "NM"
+    },
+    {
+      "name": "Clovis",
+      "lat": 34.425,
+      "lon": -103.0794,
+      "icao": "KCVN",
+      "note": "NM"
+    },
+    {
+      "name": "Las Cruces",
+      "lat": 32.2894,
+      "lon": -106.9219,
+      "icao": "KLRU",
+      "note": "NM"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Amarillo",
+      "pos": [
+        -101.7,
+        35.88
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lubbock",
+      "pos": [
+        -101.85,
+        34.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Wichita Falls",
+      "pos": [
+        -98.45,
+        34.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Dallas-Fort Worth",
+      "pos": [
+        -97.15,
+        33.58
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Tyler",
+      "pos": [
+        -95.25,
+        32.98
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Abilene",
+      "pos": [
+        -99.72,
+        33.02
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "El Paso",
+      "pos": [
+        -106.15,
+        32.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Midland-Odessa",
+      "pos": [
+        -102.25,
+        32.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "San Angelo",
+      "pos": [
+        -100.52,
+        31.98
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Waco",
+      "pos": [
+        -97.22,
+        32.22
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Austin",
+      "pos": [
+        -97.92,
+        30.82
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "San Antonio",
+      "pos": [
+        -98.68,
+        30.12
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Houston",
+      "pos": [
+        -95.18,
+        30.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Beaumont",
+      "pos": [
+        -94.05,
+        30.58
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Victoria",
+      "pos": [
+        -96.9,
+        29.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Corpus Christi",
+      "pos": [
+        -97.52,
+        28.38
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Del Rio",
+      "pos": [
+        -100.95,
+        30.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Laredo",
+      "pos": [
+        -99.48,
+        28.18
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "McAllen",
+      "pos": [
+        -98.45,
+        26.78
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Brownsville",
+      "pos": [
+        -97.28,
+        26.42
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "35",
+      "points": [
+        [
+          -99.45,
+          27.6
+        ],
+        [
+          -98.55,
+          29.35
+        ],
+        [
+          -97.85,
+          30.3
+        ],
+        [
+          -97.3,
+          31.3
+        ],
+        [
+          -97.1,
+          32.6
+        ],
+        [
+          -97.15,
+          33.6
+        ]
+      ],
+      "note": "Laredo->San Antonio->Austin->Waco->DFW->OK"
+    },
+    {
+      "id": "10",
+      "points": [
+        [
+          -106.3,
+          31.8
+        ],
+        [
+          -104.2,
+          31.1
+        ],
+        [
+          -102.9,
+          30.7
+        ],
+        [
+          -100.6,
+          30.3
+        ],
+        [
+          -98.6,
+          29.6
+        ],
+        [
+          -96.6,
+          29.9
+        ],
+        [
+          -95.3,
+          29.75
+        ],
+        [
+          -94.2,
+          30.1
+        ]
+      ],
+      "note": "El Paso->Fort Stockton->San Antonio->Houston->Beaumont"
+    },
+    {
+      "id": "20",
+      "points": [
+        [
+          -103.5,
+          31.4
+        ],
+        [
+          -102.1,
+          31.95
+        ],
+        [
+          -100.2,
+          32.25
+        ],
+        [
+          -99.7,
+          32.42
+        ],
+        [
+          -98.0,
+          32.6
+        ],
+        [
+          -96.5,
+          32.55
+        ],
+        [
+          -95.3,
+          32.5
+        ],
+        [
+          -94.2,
+          32.5
+        ]
+      ],
+      "note": "Pecos->Midland->Abilene->Fort Worth->Tyler->LA"
+    },
+    {
+      "id": "45",
+      "points": [
+        [
+          -96.8,
+          32.7
+        ],
+        [
+          -96.2,
+          31.6
+        ],
+        [
+          -95.6,
+          30.7
+        ],
+        [
+          -95.35,
+          29.95
+        ],
+        [
+          -94.95,
+          29.35
+        ]
+      ],
+      "note": "Dallas->Huntsville->Houston->Galveston"
+    },
+    {
+      "id": "30",
+      "points": [
+        [
+          -97.3,
+          32.75
+        ],
+        [
+          -96.5,
+          32.85
+        ],
+        [
+          -95.3,
+          33.15
+        ],
+        [
+          -94.2,
+          33.42
+        ]
+      ],
+      "note": "Fort Worth->Dallas->Texarkana"
+    },
+    {
+      "id": "27",
+      "points": [
+        [
+          -101.85,
+          33.75
+        ],
+        [
+          -101.75,
+          34.4
+        ],
+        [
+          -101.72,
+          35.1
+        ]
+      ],
+      "note": "Lubbock->Plainview->Amarillo"
+    },
+    {
+      "id": "37",
+      "points": [
+        [
+          -98.35,
+          29.2
+        ],
+        [
+          -97.95,
+          28.55
+        ],
+        [
+          -97.6,
+          27.95
+        ]
+      ],
+      "note": "San Antonio->Corpus Christi"
+    },
+    {
+      "id": "40",
+      "points": [
+        [
+          -102.4,
+          35.2
+        ],
+        [
+          -101.7,
+          35.2
+        ],
+        [
+          -100.5,
+          35.22
+        ]
+      ],
+      "note": "Panhandle east-west"
+    },
+    {
+      "id": "69",
+      "points": [
+        [
+          -98.2,
+          26.3
+        ],
+        [
+          -97.8,
+          26.65
+        ]
+      ],
+      "note": "Rio Grande Valley corridor"
+    }
+  ],
+  "glow_cities": [
+    "Houston",
+    "Dallas-Fort Worth",
+    "San Antonio",
+    "Austin",
+    "El Paso",
+    "Corpus Christi"
+  ],
+  "data_states": [
+    "TX",
+    "OK",
+    "NM",
+    "LA",
+    "AR"
+  ],
+  "rivers": [
+    "Rio Grande",
+    "Brazos",
+    "Colorado",
+    "Trinity",
+    "Pecos",
+    "Red",
+    "Sabine",
+    "Nueces",
+    "Neches",
+    "Guadalupe"
+  ]
+}

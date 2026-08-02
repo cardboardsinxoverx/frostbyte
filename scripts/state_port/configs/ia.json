@@ -1,0 +1,586 @@
+{
+  "state_name": "Iowa",
+  "state_abbr": "IA",
+  "map_extent": [
+    -97.2,
+    -89.6,
+    39.85,
+    44.0
+  ],
+  "cities": [
+    {
+      "name": "Sioux City",
+      "lat": 42.3917,
+      "lon": -96.3795,
+      "icao": "KSUX",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Spencer",
+      "lat": 43.1682,
+      "lon": -95.2101,
+      "icao": "KSPW",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Fort Dodge",
+      "lat": 42.5497,
+      "lon": -94.2032,
+      "icao": "KFOD",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Mason City",
+      "lat": 43.1544,
+      "lon": -93.3261,
+      "icao": "KMCW",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Decorah",
+      "lat": 43.2755,
+      "lon": -91.7433,
+      "icao": "KDEH",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Waterloo",
+      "lat": 42.5544,
+      "lon": -92.4013,
+      "icao": "KALO",
+      "note": "CEDAR VALLEY"
+    },
+    {
+      "name": "Dubuque",
+      "lat": 42.3984,
+      "lon": -90.7091,
+      "icao": "KDBQ",
+      "note": "TRI-STATE"
+    },
+    {
+      "name": "Carroll",
+      "lat": 42.0444,
+      "lon": -94.7889,
+      "icao": "KCIN",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Ames",
+      "lat": 41.9905,
+      "lon": -93.6185,
+      "icao": "KAMW",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Cedar Rapids",
+      "lat": 41.8829,
+      "lon": -91.7246,
+      "icao": "KCID",
+      "note": "EAST CENTRAL"
+    },
+    {
+      "name": "Des Moines",
+      "lat": 41.534,
+      "lon": -93.6531,
+      "icao": "KDSM",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Iowa City",
+      "lat": 41.6394,
+      "lon": -91.5446,
+      "icao": "KIOW",
+      "note": "EAST CENTRAL"
+    },
+    {
+      "name": "Davenport",
+      "lat": 41.6133,
+      "lon": -90.5948,
+      "icao": "KDVN",
+      "note": "QUAD CITIES"
+    },
+    {
+      "name": "Council Bluffs",
+      "lat": 41.2611,
+      "lon": -95.7604,
+      "icao": "KCBF",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Creston",
+      "lat": 41.0188,
+      "lon": -94.3608,
+      "icao": "KCSQ",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Ottumwa",
+      "lat": 41.1008,
+      "lon": -92.4446,
+      "icao": "KOTM",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Lamoni",
+      "lat": 40.6306,
+      "lon": -93.9005,
+      "icao": "KLWD",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Burlington",
+      "lat": 40.7729,
+      "lon": -91.1255,
+      "icao": "KBRL",
+      "note": "SOUTHEAST"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Sioux Falls",
+      "lat": 43.5769,
+      "lon": -96.7536,
+      "icao": "KFSD",
+      "note": "SD"
+    },
+    {
+      "name": "Worthington",
+      "lat": 43.6551,
+      "lon": -95.5792,
+      "icao": "KOTG",
+      "note": "MN"
+    },
+    {
+      "name": "Albert Lea",
+      "lat": 43.6815,
+      "lon": -93.3673,
+      "icao": "KAEL",
+      "note": "MN"
+    },
+    {
+      "name": "La Crosse",
+      "lat": 43.8792,
+      "lon": -91.253,
+      "icao": "KLSE",
+      "note": "WI"
+    },
+    {
+      "name": "Platteville",
+      "lat": 42.6894,
+      "lon": -90.4444,
+      "icao": "KPVB",
+      "note": "WI"
+    },
+    {
+      "name": "Galesburg",
+      "lat": 40.938,
+      "lon": -90.4311,
+      "icao": "KGBG",
+      "note": "IL"
+    },
+    {
+      "name": "Quincy",
+      "lat": 39.9429,
+      "lon": -91.1946,
+      "icao": "KUIN",
+      "note": "IL"
+    },
+    {
+      "name": "Kirksville",
+      "lat": 40.0972,
+      "lon": -92.5433,
+      "icao": "KIRK",
+      "note": "MO"
+    },
+    {
+      "name": "Nebraska City",
+      "lat": 40.6069,
+      "lon": -95.8657,
+      "icao": "KAFK",
+      "note": "NE"
+    },
+    {
+      "name": "Tekamah",
+      "lat": 41.7635,
+      "lon": -96.1779,
+      "icao": "KTQE",
+      "note": "NE"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Sioux City",
+      "pos": [
+        -96.45,
+        42.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Spencer",
+      "pos": [
+        -95.35,
+        43.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fort Dodge",
+      "pos": [
+        -94.3,
+        43.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mason City",
+      "pos": [
+        -92.95,
+        43.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Decorah",
+      "pos": [
+        -91.55,
+        43.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Waterloo",
+      "pos": [
+        -92.4,
+        43.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Dubuque",
+      "pos": [
+        -90.25,
+        42.8
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Carroll",
+      "pos": [
+        -94.95,
+        42.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ames",
+      "pos": [
+        -93.3,
+        42.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cedar Rapids",
+      "pos": [
+        -92.0,
+        42.38
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Des Moines",
+      "pos": [
+        -93.72,
+        41.02
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Iowa City",
+      "pos": [
+        -91.2,
+        41.12
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Davenport",
+      "pos": [
+        -90.2,
+        41.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Council Bluffs",
+      "pos": [
+        -96.35,
+        41.1
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Creston",
+      "pos": [
+        -94.62,
+        40.52
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ottumwa",
+      "pos": [
+        -92.3,
+        40.58
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lamoni",
+      "pos": [
+        -93.55,
+        40.22
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Burlington",
+      "pos": [
+        -90.85,
+        40.3
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "80",
+      "points": [
+        [
+          -95.88,
+          41.27
+        ],
+        [
+          -95.3,
+          41.3
+        ],
+        [
+          -94.75,
+          41.35
+        ],
+        [
+          -94.15,
+          41.45
+        ],
+        [
+          -93.75,
+          41.58
+        ],
+        [
+          -93.35,
+          41.62
+        ],
+        [
+          -92.9,
+          41.68
+        ],
+        [
+          -92.35,
+          41.72
+        ],
+        [
+          -91.8,
+          41.7
+        ],
+        [
+          -91.5,
+          41.68
+        ],
+        [
+          -91.0,
+          41.62
+        ],
+        [
+          -90.55,
+          41.57
+        ]
+      ],
+      "note": "Council Bluffs->Des Moines->Iowa City->Davenport"
+    },
+    {
+      "id": "35",
+      "points": [
+        [
+          -93.95,
+          40.58
+        ],
+        [
+          -93.77,
+          41.03
+        ],
+        [
+          -93.72,
+          41.35
+        ],
+        [
+          -93.63,
+          41.62
+        ],
+        [
+          -93.62,
+          41.98
+        ],
+        [
+          -93.55,
+          42.35
+        ],
+        [
+          -93.42,
+          42.85
+        ],
+        [
+          -93.4,
+          43.15
+        ],
+        [
+          -93.44,
+          43.5
+        ]
+      ],
+      "note": "MO line->Osceola->Des Moines->Ames->Clear Lake->MN line"
+    },
+    {
+      "id": "29",
+      "points": [
+        [
+          -95.83,
+          40.6
+        ],
+        [
+          -95.86,
+          40.95
+        ],
+        [
+          -95.9,
+          41.25
+        ],
+        [
+          -95.93,
+          41.55
+        ],
+        [
+          -96.03,
+          41.88
+        ],
+        [
+          -96.22,
+          42.2
+        ],
+        [
+          -96.38,
+          42.42
+        ],
+        [
+          -96.48,
+          42.52
+        ]
+      ],
+      "note": "MO line->Council Bluffs->Missouri Valley->Sioux City->SD line"
+    },
+    {
+      "id": "380",
+      "points": [
+        [
+          -91.53,
+          41.67
+        ],
+        [
+          -91.6,
+          41.85
+        ],
+        [
+          -91.68,
+          42.05
+        ],
+        [
+          -91.83,
+          42.25
+        ],
+        [
+          -92.05,
+          42.4
+        ],
+        [
+          -92.33,
+          42.5
+        ]
+      ],
+      "note": "Iowa City->Cedar Rapids->Waterloo"
+    },
+    {
+      "id": "680",
+      "points": [
+        [
+          -95.62,
+          41.45
+        ],
+        [
+          -95.85,
+          41.4
+        ],
+        [
+          -96.05,
+          41.32
+        ]
+      ],
+      "note": "Neola->Crescent->Omaha bypass"
+    },
+    {
+      "id": "74",
+      "points": [
+        [
+          -90.58,
+          41.61
+        ],
+        [
+          -90.55,
+          41.55
+        ],
+        [
+          -90.51,
+          41.51
+        ]
+      ],
+      "note": "Davenport->Bettendorf->IL line"
+    }
+  ],
+  "glow_cities": [
+    "Des Moines",
+    "Cedar Rapids",
+    "Davenport",
+    "Sioux City",
+    "Waterloo",
+    "Dubuque"
+  ],
+  "data_states": [
+    "IA",
+    "MN",
+    "WI",
+    "IL",
+    "MO",
+    "NE",
+    "SD"
+  ],
+  "rivers": [
+    "Mississippi",
+    "Missouri",
+    "Des Moines",
+    "Cedar",
+    "Iowa",
+    "Wapsipinicon",
+    "Skunk",
+    "Raccoon",
+    "Big Sioux"
+  ]
+}

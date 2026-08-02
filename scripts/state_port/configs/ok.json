@@ -1,0 +1,659 @@
+{
+  "state_name": "Oklahoma",
+  "state_abbr": "OK",
+  "map_extent": [
+    -103.5,
+    -93.9,
+    33.2,
+    37.5
+  ],
+  "cities": [
+    {
+      "name": "Guymon",
+      "lat": 36.6817,
+      "lon": -101.5053,
+      "icao": "KGUY",
+      "note": "PANHANDLE"
+    },
+    {
+      "name": "Woodward",
+      "lat": 36.438,
+      "lon": -99.5227,
+      "icao": "KWWR",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Clinton",
+      "lat": 35.5383,
+      "lon": -98.9327,
+      "icao": "KCLK",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Altus",
+      "lat": 34.6671,
+      "lon": -99.2667,
+      "icao": "KLTS",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Lawton",
+      "lat": 34.5677,
+      "lon": -98.4166,
+      "icao": "KLAW",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Enid",
+      "lat": 36.3392,
+      "lon": -97.9165,
+      "icao": "KEND",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Ponca City",
+      "lat": 36.7306,
+      "lon": -97.0994,
+      "icao": "KPNC",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Stillwater",
+      "lat": 36.1612,
+      "lon": -97.0857,
+      "icao": "KSWO",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Oklahoma City",
+      "lat": 35.3889,
+      "lon": -97.6006,
+      "icao": "KOKC",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Norman",
+      "lat": 35.2435,
+      "lon": -97.4708,
+      "icao": "KOUN",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Ardmore",
+      "lat": 34.3032,
+      "lon": -97.0195,
+      "icao": "KADM",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Durant",
+      "lat": 33.9423,
+      "lon": -96.3945,
+      "icao": "KDUA",
+      "note": "RED RIVER"
+    },
+    {
+      "name": "Hugo",
+      "lat": 34.0348,
+      "lon": -95.5419,
+      "icao": "KHHW",
+      "note": "LITTLE DIXIE"
+    },
+    {
+      "name": "McAlester",
+      "lat": 34.8822,
+      "lon": -95.7831,
+      "icao": "KMLC",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Poteau",
+      "lat": 35.02,
+      "lon": -94.62,
+      "icao": "KRKR",
+      "note": "OUACHITAS"
+    },
+    {
+      "name": "Muskogee",
+      "lat": 35.6567,
+      "lon": -95.3614,
+      "icao": "KMKO",
+      "note": "EAST CENTRAL"
+    },
+    {
+      "name": "Tulsa",
+      "lat": 36.1984,
+      "lon": -95.8881,
+      "icao": "KTUL",
+      "note": "GREEN COUNTRY"
+    },
+    {
+      "name": "Bartlesville",
+      "lat": 36.7625,
+      "lon": -96.0108,
+      "icao": "KBVO",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Miami",
+      "lat": 36.9092,
+      "lon": -94.8875,
+      "icao": "KMIO",
+      "note": "NORTHEAST"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Liberal",
+      "lat": 37.0442,
+      "lon": -100.9599,
+      "icao": "KLBL",
+      "note": "KS"
+    },
+    {
+      "name": "Winfield",
+      "lat": 37.1681,
+      "lon": -97.0369,
+      "icao": "KWLD",
+      "note": "KS"
+    },
+    {
+      "name": "Joplin",
+      "lat": 37.1522,
+      "lon": -94.4952,
+      "icao": "KJLN",
+      "note": "MO"
+    },
+    {
+      "name": "Fort Smith",
+      "lat": 35.3366,
+      "lon": -94.3674,
+      "icao": "KFSM",
+      "note": "AR"
+    },
+    {
+      "name": "Texarkana",
+      "lat": 33.4537,
+      "lon": -93.991,
+      "icao": "KTXK",
+      "note": "AR"
+    },
+    {
+      "name": "Sherman",
+      "lat": 33.7141,
+      "lon": -96.6737,
+      "icao": "KGYI",
+      "note": "TX"
+    },
+    {
+      "name": "Wichita Falls",
+      "lat": 33.9786,
+      "lon": -98.4928,
+      "icao": "KSPS",
+      "note": "TX"
+    },
+    {
+      "name": "Childress",
+      "lat": 34.4339,
+      "lon": -100.2881,
+      "icao": "KCDS",
+      "note": "TX"
+    },
+    {
+      "name": "Amarillo",
+      "lat": 35.2194,
+      "lon": -101.7059,
+      "icao": "KAMA",
+      "note": "TX"
+    },
+    {
+      "name": "Clayton",
+      "lat": 36.4486,
+      "lon": -103.1539,
+      "icao": "KCAO",
+      "note": "NM"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Guymon",
+      "pos": [
+        -101.52,
+        36.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Woodward",
+      "pos": [
+        -99.75,
+        36.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Clinton",
+      "pos": [
+        -99.3,
+        35.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Altus",
+      "pos": [
+        -99.55,
+        34.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lawton",
+      "pos": [
+        -98.45,
+        34.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Enid",
+      "pos": [
+        -98.15,
+        36.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ponca City",
+      "pos": [
+        -97.1,
+        37.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Stillwater",
+      "pos": [
+        -96.75,
+        35.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Oklahoma City",
+      "pos": [
+        -98.1,
+        35.7
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Norman",
+      "pos": [
+        -97.3,
+        34.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ardmore",
+      "pos": [
+        -97.05,
+        33.8
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Durant",
+      "pos": [
+        -96.55,
+        33.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hugo",
+      "pos": [
+        -95.4,
+        33.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "McAlester",
+      "pos": [
+        -95.9,
+        34.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Poteau",
+      "pos": [
+        -94.25,
+        35.4
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Muskogee",
+      "pos": [
+        -94.95,
+        35.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Tulsa",
+      "pos": [
+        -95.55,
+        36.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bartlesville",
+      "pos": [
+        -96.05,
+        37.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Miami",
+      "pos": [
+        -94.55,
+        37.25
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "35",
+      "points": [
+        [
+          -97.145,
+          33.755
+        ],
+        [
+          -97.135,
+          34.18
+        ],
+        [
+          -97.222,
+          34.74
+        ],
+        [
+          -97.336,
+          35.01
+        ],
+        [
+          -97.44,
+          35.23
+        ],
+        [
+          -97.51,
+          35.47
+        ],
+        [
+          -97.47,
+          35.76
+        ],
+        [
+          -97.38,
+          36.1
+        ],
+        [
+          -97.29,
+          36.29
+        ],
+        [
+          -97.31,
+          36.64
+        ],
+        [
+          -97.33,
+          37.0
+        ]
+      ],
+      "note": "TX line->Ardmore->Norman->Oklahoma City->Guthrie->Perry->Blackwell->KS"
+    },
+    {
+      "id": "40",
+      "points": [
+        [
+          -100.0,
+          35.205
+        ],
+        [
+          -99.65,
+          35.26
+        ],
+        [
+          -99.39,
+          35.42
+        ],
+        [
+          -98.96,
+          35.52
+        ],
+        [
+          -98.68,
+          35.525
+        ],
+        [
+          -98.2,
+          35.525
+        ],
+        [
+          -97.95,
+          35.52
+        ],
+        [
+          -97.6,
+          35.47
+        ],
+        [
+          -97.2,
+          35.44
+        ],
+        [
+          -96.7,
+          35.4
+        ],
+        [
+          -96.3,
+          35.43
+        ],
+        [
+          -95.98,
+          35.44
+        ],
+        [
+          -95.52,
+          35.47
+        ],
+        [
+          -94.79,
+          35.45
+        ],
+        [
+          -94.431,
+          35.4
+        ]
+      ],
+      "note": "TX line->Elk City->Clinton->El Reno->Oklahoma City->Shawnee->Henryetta->Sallisaw->AR"
+    },
+    {
+      "id": "44",
+      "points": [
+        [
+          -98.32,
+          34.13
+        ],
+        [
+          -98.4,
+          34.48
+        ],
+        [
+          -98.395,
+          34.61
+        ],
+        [
+          -98.17,
+          34.76
+        ],
+        [
+          -97.96,
+          34.98
+        ],
+        [
+          -97.7,
+          35.18
+        ],
+        [
+          -97.52,
+          35.4
+        ],
+        [
+          -97.42,
+          35.52
+        ],
+        [
+          -97.2,
+          35.63
+        ],
+        [
+          -96.88,
+          35.72
+        ],
+        [
+          -96.45,
+          35.83
+        ],
+        [
+          -96.15,
+          35.95
+        ],
+        [
+          -95.98,
+          36.07
+        ],
+        [
+          -95.92,
+          36.15
+        ],
+        [
+          -95.7,
+          36.25
+        ],
+        [
+          -95.48,
+          36.32
+        ],
+        [
+          -95.15,
+          36.6
+        ],
+        [
+          -94.9,
+          36.85
+        ],
+        [
+          -94.618,
+          36.999
+        ]
+      ],
+      "note": "TX line->Lawton->Chickasha->Oklahoma City->Stroud->Tulsa->Claremore->Vinita->Miami->MO"
+    },
+    {
+      "id": "235",
+      "points": [
+        [
+          -97.512,
+          35.468
+        ],
+        [
+          -97.514,
+          35.5
+        ],
+        [
+          -97.517,
+          35.524
+        ]
+      ],
+      "note": "Oklahoma City downtown spur, I-40 to I-44"
+    },
+    {
+      "id": "240",
+      "points": [
+        [
+          -97.6,
+          35.396
+        ],
+        [
+          -97.5,
+          35.393
+        ],
+        [
+          -97.42,
+          35.404
+        ],
+        [
+          -97.398,
+          35.424
+        ]
+      ],
+      "note": "Oklahoma City south loop, I-44 to I-40"
+    },
+    {
+      "id": "244",
+      "points": [
+        [
+          -96.06,
+          36.077
+        ],
+        [
+          -96.0,
+          36.14
+        ],
+        [
+          -95.96,
+          36.165
+        ],
+        [
+          -95.88,
+          36.15
+        ]
+      ],
+      "note": "Tulsa inner dispersal loop, I-44 to I-44"
+    }
+  ],
+  "glow_cities": [
+    "Oklahoma City",
+    "Tulsa",
+    "Norman",
+    "Lawton",
+    "Enid",
+    "Stillwater"
+  ],
+  "rivers": [
+    "Arkansas",
+    "Red",
+    "Canadian",
+    "Cimarron",
+    "Washita",
+    "North Canadian",
+    "Neosho",
+    "Verdigris"
+  ],
+  "data_states": [
+    "OK",
+    "TX",
+    "KS",
+    "AR",
+    "MO",
+    "NM"
+  ]
+}

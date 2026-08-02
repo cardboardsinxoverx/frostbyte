@@ -1,0 +1,752 @@
+{
+  "state_name": "Illinois",
+  "state_abbr": "IL",
+  "map_extent": [
+    -92.1,
+    -86.5,
+    36.5,
+    43.05
+  ],
+  "cities": [
+    {
+      "name": "Chicago",
+      "lat": 41.9685,
+      "lon": -87.9194,
+      "icao": "KORD",
+      "note": "CHICAGOLAND"
+    },
+    {
+      "name": "Waukegan",
+      "lat": 42.4255,
+      "lon": -87.8633,
+      "icao": "KUGN",
+      "note": "NORTH SHORE"
+    },
+    {
+      "name": "Rockford",
+      "lat": 42.1934,
+      "lon": -89.0924,
+      "icao": "KRFD",
+      "note": "ROCK RIVER VALLEY"
+    },
+    {
+      "name": "Moline",
+      "lat": 41.4485,
+      "lon": -90.5075,
+      "icao": "KMLI",
+      "note": "QUAD CITIES"
+    },
+    {
+      "name": "Kankakee",
+      "lat": 41.0714,
+      "lon": -87.8463,
+      "icao": "KIKK",
+      "note": "KANKAKEE VALLEY"
+    },
+    {
+      "name": "Galesburg",
+      "lat": 40.938,
+      "lon": -90.4311,
+      "icao": "KGBG",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Peoria",
+      "lat": 40.6675,
+      "lon": -89.6839,
+      "icao": "KPIA",
+      "note": "ILLINOIS VALLEY"
+    },
+    {
+      "name": "Bloomington-Normal",
+      "lat": 40.4771,
+      "lon": -88.9159,
+      "icao": "KBMI",
+      "note": "CENTRAL ILLINOIS"
+    },
+    {
+      "name": "Danville",
+      "lat": 40.1997,
+      "lon": -87.5955,
+      "icao": "KDNV",
+      "note": "VERMILION VALLEY"
+    },
+    {
+      "name": "Champaign",
+      "lat": 40.0324,
+      "lon": -88.2755,
+      "icao": "KCMI",
+      "note": "EAST CENTRAL"
+    },
+    {
+      "name": "Quincy",
+      "lat": 39.9428,
+      "lon": -91.1946,
+      "icao": "KUIN",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Springfield",
+      "lat": 39.8447,
+      "lon": -89.6839,
+      "icao": "KSPI",
+      "note": "CAPITAL AREA"
+    },
+    {
+      "name": "Decatur",
+      "lat": 39.8346,
+      "lon": -88.8657,
+      "icao": "KDEC",
+      "note": "CENTRAL ILLINOIS"
+    },
+    {
+      "name": "Lawrenceville",
+      "lat": 38.7643,
+      "lon": -87.6055,
+      "icao": "KLWV",
+      "note": "WABASH VALLEY"
+    },
+    {
+      "name": "Belleville",
+      "lat": 38.5454,
+      "lon": -89.8515,
+      "icao": "KBLV",
+      "note": "METRO EAST"
+    },
+    {
+      "name": "Mount Vernon",
+      "lat": 38.3233,
+      "lon": -88.8583,
+      "icao": "KMVN",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Marion",
+      "lat": 37.755,
+      "lon": -89.0111,
+      "icao": "KMWA",
+      "note": "SOUTHERN ILLINOIS"
+    },
+    {
+      "name": "Cairo",
+      "lat": 37.0647,
+      "lon": -89.2196,
+      "icao": "KCIR",
+      "note": "LITTLE EGYPT"
+    },
+    {
+      "name": "Peru",
+      "lat": 41.3519,
+      "lon": -89.1531,
+      "icao": "KVYS",
+      "note": "ILLINOIS VALLEY"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Milwaukee",
+      "lat": 42.9472,
+      "lon": -87.8967,
+      "icao": "KMKE",
+      "note": "WI"
+    },
+    {
+      "name": "Janesville",
+      "lat": 42.6202,
+      "lon": -89.0416,
+      "icao": "KJVL",
+      "note": "WI"
+    },
+    {
+      "name": "Dubuque",
+      "lat": 42.3984,
+      "lon": -90.7091,
+      "icao": "KDBQ",
+      "note": "IA"
+    },
+    {
+      "name": "Cedar Rapids",
+      "lat": 41.8829,
+      "lon": -91.7246,
+      "icao": "KCID",
+      "note": "IA"
+    },
+    {
+      "name": "Burlington",
+      "lat": 40.7729,
+      "lon": -91.1255,
+      "icao": "KBRL",
+      "note": "IA"
+    },
+    {
+      "name": "St. Louis",
+      "lat": 38.7525,
+      "lon": -90.3734,
+      "icao": "KSTL",
+      "note": "MO"
+    },
+    {
+      "name": "Cape Girardeau",
+      "lat": 37.2254,
+      "lon": -89.5747,
+      "icao": "KCGI",
+      "note": "MO"
+    },
+    {
+      "name": "Paducah",
+      "lat": 37.0563,
+      "lon": -88.7744,
+      "icao": "KPAH",
+      "note": "KY"
+    },
+    {
+      "name": "Evansville",
+      "lat": 38.0441,
+      "lon": -87.5205,
+      "icao": "KEVV",
+      "note": "IN"
+    },
+    {
+      "name": "Lafayette",
+      "lat": 40.4136,
+      "lon": -86.9404,
+      "icao": "KLAF",
+      "note": "IN"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Chicago",
+      "pos": [
+        -88.55,
+        42.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Waukegan",
+      "pos": [
+        -87.4,
+        42.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Rockford",
+      "pos": [
+        -89.65,
+        42.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Moline",
+      "pos": [
+        -91.25,
+        41.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Kankakee",
+      "pos": [
+        -87.3,
+        41.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Galesburg",
+      "pos": [
+        -91.1,
+        40.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Peoria",
+      "pos": [
+        -89.45,
+        41.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bloomington-Normal",
+      "pos": [
+        -88.3,
+        40.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Danville",
+      "pos": [
+        -87.05,
+        40.52
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Champaign",
+      "pos": [
+        -87.85,
+        39.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Quincy",
+      "pos": [
+        -91.75,
+        39.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Springfield",
+      "pos": [
+        -90.4,
+        39.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Decatur",
+      "pos": [
+        -88.9,
+        39.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lawrenceville",
+      "pos": [
+        -87.0,
+        38.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Belleville",
+      "pos": [
+        -89.55,
+        38.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mount Vernon",
+      "pos": [
+        -88.25,
+        38.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Marion",
+      "pos": [
+        -88.4,
+        37.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cairo",
+      "pos": [
+        -89.85,
+        36.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Peru",
+      "pos": [
+        -89.15,
+        41.85
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "90",
+      "points": [
+        [
+          -89.05,
+          42.5
+        ],
+        [
+          -89.03,
+          42.25
+        ],
+        [
+          -88.55,
+          42.15
+        ],
+        [
+          -88.1,
+          42.02
+        ],
+        [
+          -87.9,
+          41.98
+        ],
+        [
+          -87.65,
+          41.88
+        ]
+      ],
+      "note": "WI line->Rockford->Elgin->OHare->Chicago"
+    },
+    {
+      "id": "94",
+      "points": [
+        [
+          -87.87,
+          42.49
+        ],
+        [
+          -87.93,
+          42.35
+        ],
+        [
+          -87.86,
+          42.15
+        ],
+        [
+          -87.78,
+          42.02
+        ],
+        [
+          -87.66,
+          41.88
+        ],
+        [
+          -87.63,
+          41.75
+        ],
+        [
+          -87.55,
+          41.65
+        ],
+        [
+          -87.42,
+          41.63
+        ]
+      ],
+      "note": "WI line->North Shore->Chicago->IN line"
+    },
+    {
+      "id": "88",
+      "points": [
+        [
+          -90.42,
+          41.51
+        ],
+        [
+          -89.48,
+          41.83
+        ],
+        [
+          -88.75,
+          41.92
+        ],
+        [
+          -88.3,
+          41.79
+        ],
+        [
+          -87.95,
+          41.85
+        ]
+      ],
+      "note": "Quad Cities->Dixon->DeKalb->Aurora->Chicago"
+    },
+    {
+      "id": "80",
+      "points": [
+        [
+          -90.42,
+          41.51
+        ],
+        [
+          -90.15,
+          41.46
+        ],
+        [
+          -89.47,
+          41.37
+        ],
+        [
+          -88.85,
+          41.35
+        ],
+        [
+          -88.42,
+          41.37
+        ],
+        [
+          -88.14,
+          41.52
+        ],
+        [
+          -87.55,
+          41.57
+        ],
+        [
+          -87.2,
+          41.6
+        ]
+      ],
+      "note": "Quad Cities->Princeton->Ottawa->Joliet->IN line"
+    },
+    {
+      "id": "55",
+      "points": [
+        [
+          -87.72,
+          41.85
+        ],
+        [
+          -88.08,
+          41.53
+        ],
+        [
+          -88.43,
+          41.1
+        ],
+        [
+          -88.63,
+          40.88
+        ],
+        [
+          -88.95,
+          40.48
+        ],
+        [
+          -89.37,
+          40.15
+        ],
+        [
+          -89.65,
+          39.8
+        ],
+        [
+          -89.65,
+          39.17
+        ],
+        [
+          -89.95,
+          38.81
+        ],
+        [
+          -90.15,
+          38.62
+        ]
+      ],
+      "note": "Chicago->Bloomington->Springfield->St. Louis"
+    },
+    {
+      "id": "57",
+      "points": [
+        [
+          -87.63,
+          41.72
+        ],
+        [
+          -87.72,
+          41.5
+        ],
+        [
+          -87.86,
+          41.1
+        ],
+        [
+          -88.1,
+          40.46
+        ],
+        [
+          -88.24,
+          40.1
+        ],
+        [
+          -88.38,
+          39.48
+        ],
+        [
+          -88.55,
+          39.12
+        ],
+        [
+          -88.75,
+          38.7
+        ],
+        [
+          -88.9,
+          38.32
+        ],
+        [
+          -88.93,
+          37.73
+        ],
+        [
+          -89.16,
+          37.1
+        ]
+      ],
+      "note": "Chicago->Kankakee->Champaign->Effingham->Marion->Cairo"
+    },
+    {
+      "id": "74",
+      "points": [
+        [
+          -90.52,
+          41.48
+        ],
+        [
+          -90.32,
+          40.97
+        ],
+        [
+          -89.62,
+          40.72
+        ],
+        [
+          -88.98,
+          40.48
+        ],
+        [
+          -88.25,
+          40.12
+        ],
+        [
+          -87.63,
+          40.13
+        ],
+        [
+          -87.45,
+          40.15
+        ]
+      ],
+      "note": "Quad Cities->Peoria->Bloomington->Champaign->Danville"
+    },
+    {
+      "id": "72",
+      "points": [
+        [
+          -91.36,
+          39.72
+        ],
+        [
+          -90.8,
+          39.61
+        ],
+        [
+          -90.23,
+          39.73
+        ],
+        [
+          -89.65,
+          39.8
+        ],
+        [
+          -88.95,
+          39.85
+        ],
+        [
+          -88.28,
+          40.03
+        ]
+      ],
+      "note": "Hannibal->Jacksonville->Springfield->Decatur->Champaign"
+    },
+    {
+      "id": "70",
+      "points": [
+        [
+          -90.15,
+          38.62
+        ],
+        [
+          -89.98,
+          38.68
+        ],
+        [
+          -89.09,
+          38.96
+        ],
+        [
+          -88.55,
+          39.12
+        ],
+        [
+          -87.7,
+          39.39
+        ],
+        [
+          -87.35,
+          39.45
+        ]
+      ],
+      "note": "St. Louis->Vandalia->Effingham->Terre Haute"
+    },
+    {
+      "id": "64",
+      "points": [
+        [
+          -90.16,
+          38.62
+        ],
+        [
+          -89.9,
+          38.6
+        ],
+        [
+          -89.4,
+          38.45
+        ],
+        [
+          -88.9,
+          38.32
+        ],
+        [
+          -88.3,
+          38.28
+        ],
+        [
+          -87.9,
+          38.22
+        ]
+      ],
+      "note": "St. Louis->Mount Vernon->Wabash crossing->Evansville"
+    }
+  ],
+  "glow_cities": [
+    "Chicago",
+    "Rockford",
+    "Peoria",
+    "Springfield",
+    "Champaign",
+    "Moline"
+  ],
+  "data_states": [
+    "IL",
+    "WI",
+    "IA",
+    "MO",
+    "KY",
+    "IN"
+  ],
+  "rivers": [
+    "Mississippi",
+    "Illinois",
+    "Ohio",
+    "Wabash",
+    "Rock",
+    "Kaskaskia",
+    "Sangamon",
+    "Fox",
+    "Embarras"
+  ]
+}

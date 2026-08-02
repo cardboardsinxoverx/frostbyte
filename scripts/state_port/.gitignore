@@ -1,0 +1,3 @@
+# render_all.sh drops per-state render logs here
+renders/
+__pycache__/

@@ -1,0 +1,699 @@
+{
+  "state_name": "Missouri",
+  "state_abbr": "MO",
+  "map_extent": [
+    -96.35,
+    -88.6,
+    35.55,
+    41.1
+  ],
+  "cities": [
+    {
+      "name": "Kansas City",
+      "lat": 39.2976,
+      "lon": -94.7139,
+      "icao": "KMCI",
+      "note": "KANSAS CITY METRO"
+    },
+    {
+      "name": "St. Joseph",
+      "lat": 39.7719,
+      "lon": -94.9097,
+      "icao": "KSTJ",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Chillicothe",
+      "lat": 39.8233,
+      "lon": -93.5792,
+      "icao": "KCDJ",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Kirksville",
+      "lat": 40.0972,
+      "lon": -92.5433,
+      "icao": "KIRK",
+      "note": "NORTH MISSOURI"
+    },
+    {
+      "name": "Hannibal",
+      "lat": 39.7252,
+      "lon": -91.4439,
+      "icao": "KHAE",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Columbia",
+      "lat": 38.8169,
+      "lon": -92.2183,
+      "icao": "KCOU",
+      "note": "MID-MISSOURI"
+    },
+    {
+      "name": "Jefferson City",
+      "lat": 38.5912,
+      "lon": -92.1561,
+      "icao": "KJEF",
+      "note": "CAPITAL REGION"
+    },
+    {
+      "name": "St. Louis",
+      "lat": 38.7525,
+      "lon": -90.3734,
+      "icao": "KSTL",
+      "note": "ST. LOUIS METRO"
+    },
+    {
+      "name": "Sedalia",
+      "lat": 38.7074,
+      "lon": -93.1759,
+      "icao": "KDMO",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Rolla",
+      "lat": 38.1318,
+      "lon": -91.7647,
+      "icao": "KVIH",
+      "note": "CENTRAL OZARKS"
+    },
+    {
+      "name": "Fort Leonard Wood",
+      "lat": 37.7416,
+      "lon": -92.1407,
+      "icao": "KTBN",
+      "note": "OZARK HIGHLANDS"
+    },
+    {
+      "name": "Farmington",
+      "lat": 37.7608,
+      "lon": -90.4283,
+      "icao": "KFAM",
+      "note": "EASTERN OZARKS"
+    },
+    {
+      "name": "Cape Girardeau",
+      "lat": 37.2255,
+      "lon": -89.5786,
+      "icao": "KCGI",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Poplar Bluff",
+      "lat": 36.7739,
+      "lon": -90.3249,
+      "icao": "KPOF",
+      "note": "SOUTHEAST LOWLANDS"
+    },
+    {
+      "name": "Kennett",
+      "lat": 36.2259,
+      "lon": -90.0366,
+      "icao": "KTKX",
+      "note": "BOOTHEEL"
+    },
+    {
+      "name": "West Plains",
+      "lat": 36.8784,
+      "lon": -91.9027,
+      "icao": "KUNO",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Springfield",
+      "lat": 37.2397,
+      "lon": -93.3897,
+      "icao": "KSGF",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Joplin",
+      "lat": 37.1522,
+      "lon": -94.4952,
+      "icao": "KJLN",
+      "note": "FOUR STATE AREA"
+    },
+    {
+      "name": "Clinton",
+      "lat": 38.3566,
+      "lon": -93.6842,
+      "icao": "KGLY",
+      "note": "WEST CENTRAL"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Falls City",
+      "lat": 40.0788,
+      "lon": -95.592,
+      "icao": "KFNB",
+      "note": "NE"
+    },
+    {
+      "name": "Lamoni",
+      "lat": 40.6306,
+      "lon": -93.9005,
+      "icao": "KLWD",
+      "note": "IA"
+    },
+    {
+      "name": "Topeka",
+      "lat": 39.07,
+      "lon": -95.62,
+      "icao": "KTOP",
+      "note": "KS"
+    },
+    {
+      "name": "Chanute",
+      "lat": 37.6705,
+      "lon": -95.4846,
+      "icao": "KCNU",
+      "note": "KS"
+    },
+    {
+      "name": "Miami",
+      "lat": 36.9092,
+      "lon": -94.8875,
+      "icao": "KMIO",
+      "note": "OK"
+    },
+    {
+      "name": "Harrison",
+      "lat": 36.2615,
+      "lon": -93.1547,
+      "icao": "KHRO",
+      "note": "AR"
+    },
+    {
+      "name": "Jonesboro",
+      "lat": 35.8357,
+      "lon": -90.6442,
+      "icao": "KJBR",
+      "note": "AR"
+    },
+    {
+      "name": "Paducah",
+      "lat": 37.0563,
+      "lon": -88.7744,
+      "icao": "KPAH",
+      "note": "KY"
+    },
+    {
+      "name": "Salem",
+      "lat": 38.6429,
+      "lon": -88.9642,
+      "icao": "KSLO",
+      "note": "IL"
+    },
+    {
+      "name": "Quincy",
+      "lat": 39.9429,
+      "lon": -91.1946,
+      "icao": "KUIN",
+      "note": "IL"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Kansas City",
+      "pos": [
+        -95.35,
+        39.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "St. Joseph",
+      "pos": [
+        -95.55,
+        40.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Chillicothe",
+      "pos": [
+        -93.55,
+        40.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Kirksville",
+      "pos": [
+        -92.1,
+        40.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hannibal",
+      "pos": [
+        -90.95,
+        40.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Columbia",
+      "pos": [
+        -92.3,
+        39.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Jefferson City",
+      "pos": [
+        -92.3,
+        38.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "St. Louis",
+      "pos": [
+        -89.85,
+        39.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sedalia",
+      "pos": [
+        -93.85,
+        38.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Rolla",
+      "pos": [
+        -91.25,
+        38.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fort Leonard Wood",
+      "pos": [
+        -92.85,
+        37.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Farmington",
+      "pos": [
+        -89.85,
+        38.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cape Girardeau",
+      "pos": [
+        -89.0,
+        37.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Poplar Bluff",
+      "pos": [
+        -90.95,
+        36.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Kennett",
+      "pos": [
+        -89.45,
+        36.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "West Plains",
+      "pos": [
+        -91.85,
+        36.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Springfield",
+      "pos": [
+        -94.05,
+        36.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Joplin",
+      "pos": [
+        -95.2,
+        37.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Clinton",
+      "pos": [
+        -93.7,
+        38.9
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "70",
+      "points": [
+        [
+          -94.58,
+          39.09
+        ],
+        [
+          -93.98,
+          39.0
+        ],
+        [
+          -93.55,
+          38.98
+        ],
+        [
+          -92.75,
+          38.97
+        ],
+        [
+          -92.33,
+          38.95
+        ],
+        [
+          -91.94,
+          38.94
+        ],
+        [
+          -91.14,
+          38.81
+        ],
+        [
+          -90.85,
+          38.81
+        ],
+        [
+          -90.5,
+          38.72
+        ],
+        [
+          -90.2,
+          38.63
+        ]
+      ],
+      "note": "Kansas City->Columbia->St. Louis"
+    },
+    {
+      "id": "44",
+      "points": [
+        [
+          -90.3,
+          38.62
+        ],
+        [
+          -90.74,
+          38.48
+        ],
+        [
+          -91.16,
+          38.21
+        ],
+        [
+          -91.77,
+          37.95
+        ],
+        [
+          -92.2,
+          37.82
+        ],
+        [
+          -92.66,
+          37.68
+        ],
+        [
+          -93.03,
+          37.42
+        ],
+        [
+          -93.29,
+          37.21
+        ],
+        [
+          -93.82,
+          37.1
+        ],
+        [
+          -94.51,
+          37.08
+        ],
+        [
+          -94.62,
+          36.99
+        ]
+      ],
+      "note": "St. Louis->Rolla->Springfield->Joplin->OK"
+    },
+    {
+      "id": "55",
+      "points": [
+        [
+          -90.19,
+          38.62
+        ],
+        [
+          -90.39,
+          38.3
+        ],
+        [
+          -90.1,
+          37.95
+        ],
+        [
+          -89.87,
+          37.72
+        ],
+        [
+          -89.7,
+          37.45
+        ],
+        [
+          -89.58,
+          37.2
+        ],
+        [
+          -89.59,
+          36.88
+        ],
+        [
+          -89.7,
+          36.42
+        ],
+        [
+          -89.78,
+          36.18
+        ],
+        [
+          -89.9,
+          35.99
+        ]
+      ],
+      "note": "St. Louis->Cape Girardeau->Sikeston->AR"
+    },
+    {
+      "id": "35",
+      "points": [
+        [
+          -94.58,
+          39.1
+        ],
+        [
+          -94.42,
+          39.25
+        ],
+        [
+          -94.28,
+          39.55
+        ],
+        [
+          -94.24,
+          39.74
+        ],
+        [
+          -94.1,
+          40.05
+        ],
+        [
+          -94.03,
+          40.27
+        ],
+        [
+          -93.97,
+          40.58
+        ]
+      ],
+      "note": "Kansas City->Cameron->Bethany->IA"
+    },
+    {
+      "id": "29",
+      "points": [
+        [
+          -94.6,
+          39.15
+        ],
+        [
+          -94.75,
+          39.35
+        ],
+        [
+          -94.85,
+          39.75
+        ],
+        [
+          -95.05,
+          40.0
+        ],
+        [
+          -95.23,
+          40.13
+        ],
+        [
+          -95.52,
+          40.41
+        ],
+        [
+          -95.65,
+          40.58
+        ]
+      ],
+      "note": "Kansas City->St. Joseph->Rock Port->IA"
+    },
+    {
+      "id": "49",
+      "points": [
+        [
+          -94.58,
+          39.05
+        ],
+        [
+          -94.35,
+          38.65
+        ],
+        [
+          -94.33,
+          38.26
+        ],
+        [
+          -94.35,
+          37.84
+        ],
+        [
+          -94.28,
+          37.5
+        ],
+        [
+          -94.48,
+          37.08
+        ],
+        [
+          -94.37,
+          36.87
+        ],
+        [
+          -94.34,
+          36.5
+        ]
+      ],
+      "note": "Kansas City->Nevada->Joplin->AR"
+    },
+    {
+      "id": "64",
+      "points": [
+        [
+          -90.85,
+          38.79
+        ],
+        [
+          -90.6,
+          38.65
+        ],
+        [
+          -90.43,
+          38.63
+        ],
+        [
+          -90.19,
+          38.63
+        ],
+        [
+          -90.1,
+          38.61
+        ]
+      ],
+      "note": "Wentzville->St. Louis->IL"
+    },
+    {
+      "id": "57",
+      "points": [
+        [
+          -89.59,
+          36.9
+        ],
+        [
+          -89.45,
+          36.91
+        ],
+        [
+          -89.35,
+          36.92
+        ],
+        [
+          -89.2,
+          37.0
+        ]
+      ],
+      "note": "Sikeston->Charleston->Cairo IL"
+    }
+  ],
+  "glow_cities": [
+    "Kansas City",
+    "St. Louis",
+    "Springfield",
+    "Columbia",
+    "Jefferson City",
+    "Joplin"
+  ],
+  "rivers": [
+    "Missouri",
+    "Mississippi",
+    "Osage",
+    "Gasconade",
+    "Meramec",
+    "White",
+    "Current",
+    "Grand",
+    "Chariton"
+  ],
+  "data_states": [
+    "MO",
+    "KS",
+    "IA",
+    "IL",
+    "AR",
+    "OK",
+    "NE",
+    "TN",
+    "KY"
+  ]
+}

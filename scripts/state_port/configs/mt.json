@@ -1,0 +1,582 @@
+{
+  "state_name": "Montana",
+  "state_abbr": "MT",
+  "map_extent": [
+    -116.62,
+    -103.55,
+    43.95,
+    49.45
+  ],
+  "cities": [
+    {
+      "name": "Kalispell",
+      "lat": 48.3042,
+      "lon": -114.2636,
+      "icao": "KGPI",
+      "note": "FLATHEAD"
+    },
+    {
+      "name": "Cut Bank",
+      "lat": 48.6084,
+      "lon": -112.3761,
+      "icao": "KCTB",
+      "note": "ROCKY MOUNTAIN FRONT"
+    },
+    {
+      "name": "Havre",
+      "lat": 48.5428,
+      "lon": -109.7633,
+      "icao": "KHVR",
+      "note": "HI-LINE"
+    },
+    {
+      "name": "Glasgow",
+      "lat": 48.2138,
+      "lon": -106.6214,
+      "icao": "KGGW",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Plentywood",
+      "lat": 48.7886,
+      "lon": -104.5232,
+      "icao": "KPWD",
+      "note": "NORTHEAST CORNER"
+    },
+    {
+      "name": "Sidney",
+      "lat": 47.7069,
+      "lon": -104.1926,
+      "icao": "KSDY",
+      "note": "MONDAK"
+    },
+    {
+      "name": "Great Falls",
+      "lat": 47.4733,
+      "lon": -111.3822,
+      "icao": "KGTF",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Jordan",
+      "lat": 47.3258,
+      "lon": -106.9475,
+      "icao": "KJDN",
+      "note": "BIG DRY"
+    },
+    {
+      "name": "Glendive",
+      "lat": 47.1387,
+      "lon": -104.8072,
+      "icao": "KGDV",
+      "note": "LOWER YELLOWSTONE"
+    },
+    {
+      "name": "Lewistown",
+      "lat": 47.0493,
+      "lon": -109.4667,
+      "icao": "KLWT",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Missoula",
+      "lat": 46.9208,
+      "lon": -114.0925,
+      "icao": "KMSO",
+      "note": "WESTERN MONTANA"
+    },
+    {
+      "name": "Helena",
+      "lat": 46.6056,
+      "lon": -111.9636,
+      "icao": "KHLN",
+      "note": "HELENA VALLEY"
+    },
+    {
+      "name": "Miles City",
+      "lat": 46.428,
+      "lon": -105.8863,
+      "icao": "KMLS",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Baker",
+      "lat": 46.3476,
+      "lon": -104.2595,
+      "icao": "KBHK",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Butte",
+      "lat": 45.9548,
+      "lon": -112.4975,
+      "icao": "KBTM",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Billings",
+      "lat": 45.8069,
+      "lon": -108.5422,
+      "icao": "KBIL",
+      "note": "YELLOWSTONE VALLEY"
+    },
+    {
+      "name": "Bozeman",
+      "lat": 45.7881,
+      "lon": -111.1608,
+      "icao": "KBZN",
+      "note": "GALLATIN VALLEY"
+    },
+    {
+      "name": "Livingston",
+      "lat": 45.7,
+      "lon": -110.45,
+      "icao": "KLVM",
+      "note": "PARADISE VALLEY"
+    },
+    {
+      "name": "Dillon",
+      "lat": 45.2575,
+      "lon": -112.5544,
+      "icao": "KDLN",
+      "note": "BEAVERHEAD"
+    },
+    {
+      "name": "West Yellowstone",
+      "lat": 44.6884,
+      "lon": -111.1176,
+      "icao": "KWYS",
+      "note": "YELLOWSTONE GATEWAY"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Sandpoint",
+      "lat": 48.2994,
+      "lon": -116.56,
+      "icao": "KSZT",
+      "note": "ID"
+    },
+    {
+      "name": "Grangeville",
+      "lat": 45.9426,
+      "lon": -116.1234,
+      "icao": "KGIC",
+      "note": "ID"
+    },
+    {
+      "name": "Salmon",
+      "lat": 45.1238,
+      "lon": -113.8813,
+      "icao": "KSMN",
+      "note": "ID"
+    },
+    {
+      "name": "Challis",
+      "lat": 44.5228,
+      "lon": -114.215,
+      "icao": "KLLJ",
+      "note": "ID"
+    },
+    {
+      "name": "Cody",
+      "lat": 44.5202,
+      "lon": -109.0238,
+      "icao": "KCOD",
+      "note": "WY"
+    },
+    {
+      "name": "Powell",
+      "lat": 44.8672,
+      "lon": -108.7934,
+      "icao": "KPOY",
+      "note": "WY"
+    },
+    {
+      "name": "Sheridan",
+      "lat": 44.77,
+      "lon": -106.97,
+      "icao": "KSHR",
+      "note": "WY"
+    },
+    {
+      "name": "Gillette",
+      "lat": 44.3489,
+      "lon": -105.5394,
+      "icao": "KGCC",
+      "note": "WY"
+    },
+    {
+      "name": "Williston",
+      "lat": 48.2597,
+      "lon": -103.7505,
+      "icao": "KXWA",
+      "note": "ND"
+    },
+    {
+      "name": "Spearfish",
+      "lat": 44.4803,
+      "lon": -103.783,
+      "icao": "KSPF",
+      "note": "SD"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Kalispell",
+      "pos": [
+        -114.85,
+        48.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cut Bank",
+      "pos": [
+        -112.6,
+        49.1
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Havre",
+      "pos": [
+        -109.8,
+        49.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Glasgow",
+      "pos": [
+        -106.7,
+        48.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Plentywood",
+      "pos": [
+        -104.3,
+        49.22
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sidney",
+      "pos": [
+        -103.85,
+        48.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Great Falls",
+      "pos": [
+        -111.45,
+        48.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Jordan",
+      "pos": [
+        -107.0,
+        47.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Glendive",
+      "pos": [
+        -105.2,
+        47.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lewistown",
+      "pos": [
+        -109.45,
+        46.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Missoula",
+      "pos": [
+        -114.7,
+        46.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Helena",
+      "pos": [
+        -112.55,
+        46.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Miles City",
+      "pos": [
+        -105.95,
+        45.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Baker",
+      "pos": [
+        -103.9,
+        46.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Butte",
+      "pos": [
+        -113.15,
+        45.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Billings",
+      "pos": [
+        -108.55,
+        45.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bozeman",
+      "pos": [
+        -111.55,
+        45.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Livingston",
+      "pos": [
+        -110.2,
+        45.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Dillon",
+      "pos": [
+        -113.2,
+        45.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "West Yellowstone",
+      "pos": [
+        -110.75,
+        44.35
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "90",
+      "points": [
+        [
+          -115.7,
+          47.45
+        ],
+        [
+          -114.87,
+          47.19
+        ],
+        [
+          -114.09,
+          46.87
+        ],
+        [
+          -113.15,
+          46.67
+        ],
+        [
+          -112.73,
+          46.4
+        ],
+        [
+          -112.5,
+          45.99
+        ],
+        [
+          -112.1,
+          45.87
+        ],
+        [
+          -111.55,
+          45.89
+        ],
+        [
+          -111.05,
+          45.68
+        ],
+        [
+          -110.56,
+          45.66
+        ],
+        [
+          -109.95,
+          45.83
+        ],
+        [
+          -109.25,
+          45.63
+        ],
+        [
+          -108.77,
+          45.67
+        ],
+        [
+          -108.5,
+          45.79
+        ],
+        [
+          -107.61,
+          45.73
+        ],
+        [
+          -107.46,
+          45.6
+        ],
+        [
+          -107.36,
+          45.31
+        ],
+        [
+          -107.32,
+          45.0
+        ]
+      ],
+      "note": "Lookout Pass->Missoula->Butte->Bozeman->Billings->WY"
+    },
+    {
+      "id": "15",
+      "points": [
+        [
+          -112.32,
+          44.56
+        ],
+        [
+          -112.63,
+          45.22
+        ],
+        [
+          -112.75,
+          45.75
+        ],
+        [
+          -112.53,
+          45.99
+        ],
+        [
+          -112.12,
+          46.24
+        ],
+        [
+          -112.03,
+          46.59
+        ],
+        [
+          -112.07,
+          47.0
+        ],
+        [
+          -111.3,
+          47.49
+        ],
+        [
+          -111.95,
+          48.17
+        ],
+        [
+          -111.86,
+          48.51
+        ],
+        [
+          -111.96,
+          48.99
+        ]
+      ],
+      "note": "Monida Pass->Dillon->Butte->Helena->Great Falls->Sweet Grass"
+    },
+    {
+      "id": "94",
+      "points": [
+        [
+          -108.42,
+          45.85
+        ],
+        [
+          -107.55,
+          46.14
+        ],
+        [
+          -106.68,
+          46.27
+        ],
+        [
+          -105.84,
+          46.41
+        ],
+        [
+          -105.31,
+          46.79
+        ],
+        [
+          -104.72,
+          47.1
+        ],
+        [
+          -104.19,
+          46.98
+        ],
+        [
+          -104.05,
+          46.93
+        ]
+      ],
+      "note": "Billings->Miles City->Glendive->ND"
+    }
+  ],
+  "glow_cities": [
+    "Billings",
+    "Missoula",
+    "Great Falls",
+    "Bozeman",
+    "Butte",
+    "Helena",
+    "Kalispell"
+  ],
+  "rivers": [
+    "Missouri",
+    "Yellowstone",
+    "Clark Fork",
+    "Flathead",
+    "Milk",
+    "Musselshell",
+    "Bitterroot",
+    "Marias",
+    "Kootenai",
+    "Madison"
+  ],
+  "data_states": [
+    "MT",
+    "ID",
+    "WY",
+    "ND",
+    "SD"
+  ]
+}

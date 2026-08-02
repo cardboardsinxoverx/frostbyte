@@ -1,0 +1,545 @@
+{
+  "state_name": "West Virginia",
+  "state_abbr": "WV",
+  "map_extent": [
+    -83.2,
+    -77.2,
+    36.8,
+    41.1
+  ],
+  "cities": [
+    {
+      "name": "Wheeling",
+      "lat": 40.175,
+      "lon": -80.6463,
+      "icao": "KHLG",
+      "note": "NORTHERN PANHANDLE"
+    },
+    {
+      "name": "Morgantown",
+      "lat": 39.6429,
+      "lon": -79.9163,
+      "icao": "KMGW",
+      "note": "MONONGAHELA VALLEY"
+    },
+    {
+      "name": "Clarksburg",
+      "lat": 39.2966,
+      "lon": -80.2281,
+      "icao": "KCKB",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Parkersburg",
+      "lat": 39.3395,
+      "lon": -81.4438,
+      "icao": "KPKB",
+      "note": "MID-OHIO VALLEY"
+    },
+    {
+      "name": "Petersburg",
+      "lat": 38.9949,
+      "lon": -79.1459,
+      "icao": "KW99",
+      "note": "POTOMAC HIGHLANDS"
+    },
+    {
+      "name": "Martinsburg",
+      "lat": 39.4019,
+      "lon": -77.9847,
+      "icao": "KMRB",
+      "note": "EASTERN PANHANDLE"
+    },
+    {
+      "name": "Elkins",
+      "lat": 38.8853,
+      "lon": -79.8528,
+      "icao": "KEKN",
+      "note": "TYGART VALLEY"
+    },
+    {
+      "name": "Sutton",
+      "lat": 38.687,
+      "lon": -80.6518,
+      "icao": "K48I",
+      "note": "MOUNTAIN LAKES"
+    },
+    {
+      "name": "Charleston",
+      "lat": 38.3794,
+      "lon": -81.59,
+      "icao": "KCRW",
+      "note": "KANAWHA VALLEY"
+    },
+    {
+      "name": "Huntington",
+      "lat": 38.365,
+      "lon": -82.555,
+      "icao": "KHTS",
+      "note": "METRO VALLEY"
+    },
+    {
+      "name": "Lewisburg",
+      "lat": 37.8583,
+      "lon": -80.3995,
+      "icao": "KLWB",
+      "note": "GREENBRIER VALLEY"
+    },
+    {
+      "name": "Logan",
+      "lat": 37.8557,
+      "lon": -81.9159,
+      "icao": "K6L4",
+      "note": "SOUTHERN COALFIELDS"
+    },
+    {
+      "name": "Pineville",
+      "lat": 37.6,
+      "lon": -81.56,
+      "icao": "KI16",
+      "note": "GUYANDOTTE VALLEY"
+    },
+    {
+      "name": "Beckley",
+      "lat": 37.7873,
+      "lon": -81.1242,
+      "icao": "KBKW",
+      "note": "NEW RIVER GORGE"
+    },
+    {
+      "name": "Bluefield",
+      "lat": 37.2958,
+      "lon": -81.2077,
+      "icao": "KBLF",
+      "note": "TWO VIRGINIAS"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Beaver Falls",
+      "lat": 40.7725,
+      "lon": -80.3914,
+      "icao": "KBVI",
+      "note": "PA"
+    },
+    {
+      "name": "Washington",
+      "lat": 40.1363,
+      "lon": -80.285,
+      "icao": "KAFJ",
+      "note": "PA"
+    },
+    {
+      "name": "Zanesville",
+      "lat": 39.9444,
+      "lon": -81.8921,
+      "icao": "KZZV",
+      "note": "OH"
+    },
+    {
+      "name": "Athens",
+      "lat": 39.2119,
+      "lon": -82.2293,
+      "icao": "KUNI",
+      "note": "OH"
+    },
+    {
+      "name": "Portsmouth",
+      "lat": 38.8405,
+      "lon": -82.8473,
+      "icao": "KPMH",
+      "note": "OH"
+    },
+    {
+      "name": "Cumberland",
+      "lat": 39.6154,
+      "lon": -78.7609,
+      "icao": "KCBE",
+      "note": "MD"
+    },
+    {
+      "name": "Winchester",
+      "lat": 39.1435,
+      "lon": -78.1444,
+      "icao": "KOKV",
+      "note": "VA"
+    },
+    {
+      "name": "Hot Springs",
+      "lat": 37.9514,
+      "lon": -79.8339,
+      "icao": "KHSP",
+      "note": "VA"
+    },
+    {
+      "name": "Blacksburg",
+      "lat": 37.2076,
+      "lon": -80.4078,
+      "icao": "KBCB",
+      "note": "VA"
+    },
+    {
+      "name": "Pikeville",
+      "lat": 37.5587,
+      "lon": -82.5674,
+      "icao": "KPBX",
+      "note": "KY"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Wheeling",
+      "pos": [
+        -81.2,
+        40.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Morgantown",
+      "pos": [
+        -79.72,
+        40.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Clarksburg",
+      "pos": [
+        -80.85,
+        39.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Parkersburg",
+      "pos": [
+        -82.15,
+        39.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Petersburg",
+      "pos": [
+        -78.62,
+        39.28
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Martinsburg",
+      "pos": [
+        -77.62,
+        39.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Elkins",
+      "pos": [
+        -79.55,
+        38.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sutton",
+      "pos": [
+        -80.85,
+        38.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Charleston",
+      "pos": [
+        -81.55,
+        38.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Huntington",
+      "pos": [
+        -82.3,
+        37.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lewisburg",
+      "pos": [
+        -80.1,
+        37.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Logan",
+      "pos": [
+        -82.0,
+        37.38
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Pineville",
+      "pos": [
+        -81.3,
+        37.98
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Beckley",
+      "pos": [
+        -81.0,
+        37.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bluefield",
+      "pos": [
+        -81.45,
+        36.92
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "64",
+      "points": [
+        [
+          -82.6,
+          38.42
+        ],
+        [
+          -82.3,
+          38.42
+        ],
+        [
+          -81.9,
+          38.42
+        ],
+        [
+          -81.63,
+          38.35
+        ],
+        [
+          -81.35,
+          38.05
+        ],
+        [
+          -81.19,
+          37.83
+        ],
+        [
+          -80.9,
+          37.8
+        ],
+        [
+          -80.45,
+          37.8
+        ],
+        [
+          -80.22,
+          37.78
+        ]
+      ],
+      "note": "Huntington->Charleston->Beckley->Lewisburg->VA"
+    },
+    {
+      "id": "77",
+      "points": [
+        [
+          -81.13,
+          37.22
+        ],
+        [
+          -81.1,
+          37.55
+        ],
+        [
+          -81.19,
+          37.83
+        ],
+        [
+          -81.35,
+          38.05
+        ],
+        [
+          -81.63,
+          38.35
+        ],
+        [
+          -81.72,
+          38.6
+        ],
+        [
+          -81.71,
+          38.85
+        ],
+        [
+          -81.6,
+          39.12
+        ],
+        [
+          -81.45,
+          39.4
+        ]
+      ],
+      "note": "Princeton->Beckley->Charleston->Parkersburg->OH"
+    },
+    {
+      "id": "79",
+      "points": [
+        [
+          -81.63,
+          38.35
+        ],
+        [
+          -81.35,
+          38.53
+        ],
+        [
+          -81.05,
+          38.56
+        ],
+        [
+          -80.85,
+          38.65
+        ],
+        [
+          -80.71,
+          38.76
+        ],
+        [
+          -80.47,
+          39.04
+        ],
+        [
+          -80.34,
+          39.28
+        ],
+        [
+          -80.14,
+          39.48
+        ],
+        [
+          -79.96,
+          39.64
+        ],
+        [
+          -79.93,
+          39.72
+        ]
+      ],
+      "note": "Charleston->Sutton->Clarksburg->Morgantown->PA"
+    },
+    {
+      "id": "68",
+      "points": [
+        [
+          -79.92,
+          39.65
+        ],
+        [
+          -79.75,
+          39.66
+        ],
+        [
+          -79.64,
+          39.66
+        ],
+        [
+          -79.48,
+          39.65
+        ],
+        [
+          -79.05,
+          39.62
+        ]
+      ],
+      "note": "Morgantown->Bruceton Mills->MD"
+    },
+    {
+      "id": "70",
+      "points": [
+        [
+          -80.85,
+          40.07
+        ],
+        [
+          -80.72,
+          40.07
+        ],
+        [
+          -80.6,
+          40.08
+        ],
+        [
+          -80.52,
+          40.1
+        ]
+      ],
+      "note": "OH->Wheeling->PA"
+    },
+    {
+      "id": "81",
+      "points": [
+        [
+          -78.13,
+          39.25
+        ],
+        [
+          -78.05,
+          39.35
+        ],
+        [
+          -77.96,
+          39.46
+        ],
+        [
+          -77.9,
+          39.57
+        ],
+        [
+          -77.87,
+          39.63
+        ]
+      ],
+      "note": "VA->Martinsburg->MD"
+    }
+  ],
+  "glow_cities": [
+    "Charleston",
+    "Huntington",
+    "Morgantown",
+    "Parkersburg",
+    "Wheeling",
+    "Martinsburg",
+    "Beckley"
+  ],
+  "rivers": [
+    "Ohio",
+    "Kanawha",
+    "Monongahela",
+    "Potomac",
+    "Greenbrier",
+    "Guyandotte",
+    "Big Sandy",
+    "Elk",
+    "New"
+  ],
+  "data_states": [
+    "WV",
+    "OH",
+    "PA",
+    "MD",
+    "VA",
+    "KY"
+  ]
+}
