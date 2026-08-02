@@ -298,5 +298,39 @@ try:
 finally:
     shutil.rmtree(_tmp, ignore_errors=True)
 
+# === 13. strip geometry never collapses =====================================
+# A nine-row board used to price n+1 gaps of 0.10 out of a 1.0-tall panel and
+# leave EXACTLY zero height: every strip, and every table chip sized from the
+# same number, silently vanished while the labels and the storm band still
+# drew. Any row count a storm can earn must leave real height.
+heights = {n: fb_impacts.strip_geometry(n)[1] for n in range(1, I.MAX_ROWS + 3)}
+check("every row count keeps positive strip height",
+      all(h > 0 for h in heights.values()),
+      f"min {min(heights, key=heights.get)} rows -> {min(heights.values()):.4f}")
+check("the nine-row board that collapsed now has real rows",
+      heights[9] > 0.04, f"h={heights[9]:.4f}")
+check("rows never fall below half the panel",
+      all(n * h >= 0.499 for n, h in heights.items()),
+      f"min fill {min(n * h for n, h in heights.items()):.3f}")
+check("stack always fits the panel (gaps + rows == 1)",
+      all(abs(fb_impacts.strip_geometry(n)[0] * (n + 1) + n * h - 1.0) < 1e-9
+          for n, h in heights.items()))
+check("the meteogram's four-category band is untouched",
+      abs(heights[4] - 0.125) < 1e-9 and
+      abs(fb_impacts.strip_geometry(4)[0] - 0.10) < 1e-9,
+      f"gap={fb_impacts.strip_geometry(4)[0]:.4f} h={heights[4]:.4f}")
+
+_tmp = tempfile.mkdtemp(prefix='tc_impacts_9row_')
+try:
+    _sel = I.select_places
+    I.select_places = lambda *a, **k: _sel(*a, **k)[:9]
+    out = asyncio.run(I.render_tc_impacts(
+        basin='atl', storm_id='AL072026', storm_name='Nine', storm_type='Hurricane',
+        official_forecast=demo, output_dir=_tmp))
+    check("a nine-row board still renders", bool(out) and os.path.isfile(out))
+finally:
+    I.select_places = _sel
+    shutil.rmtree(_tmp, ignore_errors=True)
+
 print(f"\n{'ALL PASS' if FAIL == 0 else f'{FAIL} FAILURE(S)'}")
 raise SystemExit(1 if FAIL else 0)

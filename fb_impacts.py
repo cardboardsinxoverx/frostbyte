@@ -69,6 +69,25 @@ IMPACT_CMAP = mcolors.LinearSegmentedColormap.from_list(
 # Severity at/above which a run of hours earns a driver tag on the strip.
 TAG_THRESH = 0.45
 
+# Row-stack geometry (axes fraction). The gap between strips is an absolute
+# fraction so the meteogram's four-or-five category band breathes -- but the
+# stack pays n+1 of them, so a fixed 0.10 eats the whole panel by NINE rows
+# (height lands on exactly 0.0 and every strip silently vanishes) and goes
+# negative past that. Capping the gap at a share of the row pitch keeps the
+# strips at half the panel no matter how many rows a storm board earns; the cap
+# only binds beyond five rows, so the meteogram band is untouched.
+STRIP_GAP = 0.10
+STRIP_GAP_BUDGET = 0.50        # total gap space, ceiling on n+1 gaps
+
+
+def strip_geometry(n):
+    """(gap, height) in axes fraction for a stack of `n` impact strips, so the
+    panel renderer and anything aligning to its rows share one source."""
+    n = max(int(n), 1)
+    gap = min(STRIP_GAP, STRIP_GAP_BUDGET / (n + 1))
+    return gap, (1.0 - gap * (n + 1)) / n
+
+
 # Category wind sensitivities (kt), shared with the TC landfall products
 # (tc_impacts) so the meteogram band and the storm boards can never disagree
 # on when wind alone moves a category. Ramp pairs are (amber-onset, full-red)
@@ -557,8 +576,7 @@ def draw_impacts_panel(ax, times, rows, accent='#00BFFF', text_outline=None):
     half = (x[-1] - x[0]) / (len(x) - 1) / 2.0 if len(x) > 1 else 1.0 / 48.0
     t0, t1 = float(x[0]) - half, float(x[-1]) + half
     n = len(rows)
-    gap = 0.10
-    h = (1.0 - gap * (n + 1)) / n
+    gap, h = strip_geometry(n)
     ax.set_ylim(0, 1)
 
     centers = []

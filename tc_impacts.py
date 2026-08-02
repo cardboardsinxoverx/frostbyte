@@ -879,8 +879,9 @@ def _render_board(board, *, basin, storm_id, storm_name, storm_type,
     for lbl in ax.get_yticklabels():
         if lbl.get_text() in landfall_towns:
             lbl.set_color(GLASS_ACCENT)
-    gap = 0.10
-    row_h = (1.0 - gap * (n + 1)) / n
+    # Same geometry the strip renderer used, so the table's chips wear the row
+    # height instead of a second copy of the formula that can drift from it.
+    _gap, row_h = fb_impacts.strip_geometry(n)
     _day_lines(ax, trk, x)
 
     # --- storm intensity band + shared time axis ----------------------------
