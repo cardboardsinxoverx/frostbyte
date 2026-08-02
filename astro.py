@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 from io import BytesIO
 import logging
 import os
+import contextlib
 
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -53,6 +54,7 @@ import matplotlib.colors as mcolors
 from matplotlib.patches import FancyBboxPatch, Rectangle, Circle
 import colorsys
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+from matplotlib.font_manager import FontProperties
 
 # --- Setup Logging ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -65,6 +67,12 @@ AXES_BG_COLOR = '#2B2B2B'
 GRIDLINE_COLOR = '#3932A0'
 
 TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
+
+# Save resolution of the main poster. Text metrics are hinted per pixel, so a
+# string measured at one dpi does not land glyph-for-glyph where it is drawn at
+# another -- anything that measures text in order to overlay it (see
+# _two_tone_text) has to measure at the dpi the figure is finally written at.
+POSTER_DPI = 150
 
 plt.rcParams.update({
     'text.color': 'white',
@@ -380,6 +388,126 @@ def _cyan_frame(ax, lw=2.2):
             sp.set_linewidth(lw)
     except Exception:
         pass
+
+
+def _color_segments(line, accent=GLASS_ACCENT, value_color='white'):
+    """Split one line into consecutive (text, color) segments.
+
+    A whitespace-delimited token carrying any digit is a VALUE (times, angles,
+    distances, percentages) and keeps `value_color`; everything else is a WORD
+    and wears the house accent. Neighbouring tokens of the same kind -- and the
+    blanks between them -- stay in one segment, so a line is drawn in as few
+    pieces as it has color changes."""
+    segs = []                       # [start, end, color] runs, in reading order
+    for m in re.finditer(r'\S+', line):
+        col = value_color if any(c.isdigit() for c in m.group()) else accent
+        if segs and segs[-1][2] == col:
+            segs[-1][1] = m.end()   # same kind: extend, blanks included
+        else:
+            segs.append([segs[-1][1] if segs else 0, m.end(), col])
+    return [(line[_s:_e], _c) for _s, _e, _c in segs]
+
+
+@contextlib.contextmanager
+def _measuring(fig, dpi=POSTER_DPI):
+    """Renderer for measuring text, at the dpi the figure will be SAVED at.
+
+    Two things matter here. The poster is expensive to draw, so this hands back
+    a renderer instead of forcing a full draw; and it pins the figure to the
+    save dpi while measuring, because hinted glyph advances are rounded in
+    pixels -- widths taken at 100 dpi drift a few pixels along a line rendered
+    at 150. Take any transform you need INSIDE the block: inverted() freezes
+    the matrix at the dpi it was called at."""
+    old = fig.get_dpi()
+    changed = abs(old - dpi) > 1e-6
+    if changed:
+        fig.set_dpi(dpi)
+    try:
+        try:
+            rend = fig.canvas.get_renderer()
+        except Exception:
+            fig.draw_without_rendering()
+            rend = fig.canvas.get_renderer()
+        yield rend
+    finally:
+        if changed:
+            fig.set_dpi(old)
+
+
+def _two_tone_text(ax, x, y, line, fontsize, accent=GLASS_ACCENT,
+                   value_color='white', ha='center', va='top', weight='bold',
+                   transform=None, zorder=6, rend=None):
+    """Draw one line of chrome text in the house two-tone: words in the cyan
+    accent, figures in `value_color` -- the split the polar dome uses.
+
+    A text artist carries one color, so a mixed line is drawn as one artist per
+    segment, laid end to end at their measured widths. Nothing is drawn twice.
+    If the line is all words or all figures it is a single artist, and if the
+    renderer can't be reached the line falls back to `value_color`. Pass `rend`
+    from an open _measuring() block when drawing many lines -- a renderer for a
+    poster this size is a big allocation, and one serves the whole block."""
+    transform = ax.transAxes if transform is None else transform
+    segs = _color_segments(line, accent, value_color)
+    kw = dict(fontsize=fontsize, weight=weight, va=va, transform=transform,
+              zorder=zorder, path_effects=TEXT_OUTLINE)
+    if len(segs) < 2:
+        return ax.text(x, y, line, ha=ha,
+                       color=(segs[0][1] if segs else value_color), **kw)
+    def _spots(_r):
+        prop = FontProperties(family=plt.rcParams['font.family'],
+                              size=fontsize, weight=weight)
+        widths = [_r.get_text_width_height_descent(t, prop, False)[0]
+                  for t, _c in segs]
+        px, py = transform.transform((x, y))
+        if ha == 'center':
+            px -= sum(widths) / 2.0
+        elif ha == 'right':
+            px -= sum(widths)
+        inv, out, run = transform.inverted(), [], 0.0
+        for w in widths:
+            out.append(inv.transform((px + run, py)))
+            run += w
+        return out
+
+    try:
+        if rend is not None:
+            spots = _spots(rend)
+        else:
+            with _measuring(ax.get_figure()) as _r:
+                spots = _spots(_r)
+    except Exception:
+        logging.debug("Two-tone line skipped; single-color text kept.",
+                      exc_info=True)
+        return ax.text(x, y, line, ha=ha, color=value_color, **kw)
+    drawn = [ax.text(_sx, _sy, _t, ha='left', color=_c, **kw)
+             for (_t, _c), (_sx, _sy) in zip(segs, spots)]
+    return drawn[0]
+
+
+def _two_tone_block(ax, x, text, fontsize, box_artist, **kw):
+    """Two-tone a whole multi-line block that `box_artist` already lays out.
+
+    The block keeps the glass box it came with: the original artist stays on as
+    the (now blank) master that sizes the frame, and its measured extent is
+    divided evenly among the lines, so the re-drawn text can never grow past
+    the border it was fitted to."""
+    lines = text.split("\n")
+    try:
+        with _measuring(ax.get_figure()) as rend:
+            inv = ax.transAxes.inverted()
+            bb = box_artist.get_window_extent(renderer=rend)
+            _, y_top = inv.transform((bb.x0, bb.y1))
+            _, y_bot = inv.transform((bb.x0, bb.y0))
+            step = (y_top - y_bot) / max(len(lines), 1)
+            box_artist.set_color('none')     # keep the frame, drop the glyphs
+            box_artist.set_path_effects([])
+            for _i, _ln in enumerate(lines):
+                if _ln.strip():
+                    _two_tone_text(ax, x, y_top - _i * step, _ln, fontsize,
+                                   rend=rend, **kw)
+    except Exception:
+        logging.debug("Two-tone block skipped; single-color text kept.",
+                      exc_info=True)
 
 
 def _moon_phase_name(illum_pct, waning):
@@ -3619,25 +3747,36 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                           width_ratios=[1, 1, 1],
                           left=_mL, right=_mR, top=_mT, bottom=_mB,
                           hspace=0.3, wspace=0.3)
+            # Row map: the dome carries its own legend inside the circle, so
+            # there is no sky-legend strip in this layout.
+            (_R_SKY, _R_SKYLEG, _R_TOP,
+             _R_SIDE, _R_LEG, _R_TXT) = 0, None, 1, 2, 3, 4
         else:
             # Tight outer margins + small row/col gaps so the sky strip and the
             # six solar-system panels fill the poster instead of floating small
             # in wide dark borders. Graph rows (1,2) grow relative to the sky
             # strip; the header bar is realigned to _mL/_mR below.
-            fig = plt.figure(figsize=(30, 36))
+            # Six rows: sky strip, its own full-width legend strip, the two
+            # solar-system panel rows, the panel legends, and the data band.
+            # The figure is tall enough that the two added bands (row 1 and the
+            # roomier data row) come out of new canvas rather than out of the
+            # panels -- the row unit stays ~3.2 in, as it was at 5 rows / 36 in.
+            fig = plt.figure(figsize=(30, 40.5))
             # Header rides near the top and the content band starts just under it
             # (top=0.925) so there's no dead strip above the title; a real bottom
             # margin (0.05) keeps the data box from spilling off the background.
-            _mL, _mR, _mT, _mB = 0.045, 0.965, 0.925, 0.05
+            _mL, _mR, _mT, _mB = 0.045, 0.965, 0.925, 0.033
             _hdr_by = 0.95
-            gs = GridSpec(5, 3,
-                          height_ratios=[2.3, 2.4, 2.4, 0.32, 0.82],
+            gs = GridSpec(6, 3,
+                          height_ratios=[2.3, 0.42, 2.4, 2.4, 0.32, 1.5],
                           width_ratios=[1, 1, 1],
                           left=_mL, right=_mR, top=_mT, bottom=_mB,
-                          hspace=0.24, wspace=0.10)
+                          hspace=0.26, wspace=0.10)
+            (_R_SKY, _R_SKYLEG, _R_TOP,
+             _R_SIDE, _R_LEG, _R_TXT) = 0, 1, 2, 3, 4, 5
         fig.set_facecolor(FIG_BG_COLOR)
         
-        ax1 = fig.add_subplot(gs[0, :])
+        ax1 = fig.add_subplot(gs[_R_SKY, :])
         ax1.set_facecolor(AXES_BG_COLOR)
         
         day_colors = ['#383838', AXES_BG_COLOR]
@@ -4231,12 +4370,58 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         for label in ax1.get_xticklabels() + ax1.get_yticklabels():
             label.set_path_effects(TEXT_OUTLINE)
 
-        leg1 = ax1.legend(fontsize=10, loc='upper right', fancybox=True)
-        _frost_legend(leg1)
-        for text in leg1.get_texts():
-            text.set_color('white')
-            text.set_path_effects(TEXT_OUTLINE)
-            
+        # --- Sky-map legend -------------------------------------------------
+        # Rectangular mode parks it on the poster background in its own strip
+        # UNDER the panel, matched to the sky map's exact width, so it stops
+        # covering the north-east sky. The dome (POLAR_SKY) keeps the in-panel
+        # legend -- it draws its own inside the circle anyway, and ax1.clear()
+        # below would drop a figure-level one on the floor.
+        if POLAR_SKY:
+            leg1 = ax1.legend(fontsize=10, loc='upper right', fancybox=True)
+            _frost_legend(leg1)
+        else:
+            leg1 = None
+            _sky_lh, _sky_ll = ax1.get_legend_handles_labels()
+            if _sky_lh:
+                _leg_cell = gs[_R_SKYLEG, :].get_position(fig)
+                _sky_pos = ax1.get_position()
+                _sky_leg_fs = 15.0
+                # bbox_to_anchor sizes the legend's CONTENT; the frosted frame
+                # then grows outward by its boxstyle pad (0.55 * fontsize, in
+                # points). Inset the anchor by that pad so the drawn frame lands
+                # exactly on the sky map's left and right edges.
+                _fw_in, _fh_in = fig.get_size_inches()
+                _lpad = 0.55 * _sky_leg_fs / 72.0
+                _lpx, _lpy = _lpad / _fw_in, _lpad / _fh_in
+                # Three rows of entries, however many that takes -- the strip is
+                # as wide as the whole sky map, so columns are never cramped.
+                _sky_ncol = max(1, -(-len(_sky_lh) // 3))
+                leg1 = fig.legend(_sky_lh, _sky_ll, fontsize=_sky_leg_fs,
+                                  ncol=_sky_ncol,
+                                  loc='upper left', mode='expand', frameon=True,
+                                  fancybox=True, borderaxespad=0.0,
+                                  columnspacing=1.6, handlelength=2.4,
+                                  labelspacing=0.55,
+                                  bbox_to_anchor=(_sky_pos.x0 + _lpx,
+                                                  _leg_cell.y1 - _lpy,
+                                                  _sky_pos.width - 2 * _lpx, 0.0),
+                                  bbox_transform=fig.transFigure)
+                _frost_legend(leg1)
+                # Now that the strip has a measured height, center it in its row
+                # so it clears both the axis label above and the titles below.
+                try:
+                    fig.draw_without_rendering()
+                    _lbb = leg1.get_window_extent().transformed(
+                        fig.transFigure.inverted())
+                    _ltop = (_leg_cell.y0
+                             + max(_leg_cell.height - _lbb.height, 0.0) / 2.0
+                             + _lbb.height - _lpy)
+                    leg1.set_bbox_to_anchor((_sky_pos.x0 + _lpx, _ltop,
+                                             _sky_pos.width - 2 * _lpx, 0.0),
+                                            transform=fig.transFigure)
+                except Exception:
+                    logging.debug("Sky legend centering skipped.", exc_info=True)
+
         ax1.grid(True, color='#555555', linestyle=':', alpha=0.5, zorder=0)
 
         # ---- Optional polar "dome" rendering of the top panel ---------------
@@ -4417,7 +4602,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 # equal-aspect auto-sizing. Square side = smaller of the row's
                 # width/height in inches; centered in the row's cell.
                 try:
-                    _pos = gs[0, :].get_position(fig)
+                    _pos = gs[_R_SKY, :].get_position(fig)
                     _fw, _fh = fig.get_size_inches()
                     _side = min(_pos.width * _fw, _pos.height * _fh)
                     _wf, _hf = _side / _fw, _side / _fh
@@ -4460,7 +4645,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         sideon_probes_data = {}
         
         # --- Inner Solar System (TOP-DOWN) ---
-        ax2 = fig.add_subplot(gs[1, 0], projection='polar') 
+        ax2 = fig.add_subplot(gs[_R_TOP, 0], projection='polar') 
         ax2.set_facecolor(AXES_BG_COLOR)
         
         max_r_ax2 = 3.5
@@ -4563,13 +4748,13 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax2.set_yticks([0.5, 1, 2, 3])
         ax2.set_yticklabels(['0.5 AU', '1 AU', '2 AU', '3 AU'], fontsize=14)
         ax2.tick_params(axis='x', labelsize=14)
-        ax2.set_title("Inner Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
+        ax2.set_title("Inner Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         
         for label in ax2.get_xticklabels() + ax2.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
 
         # --- Outer Solar System (TOP-DOWN) ---
-        ax3 = fig.add_subplot(gs[1, 1], projection='polar')
+        ax3 = fig.add_subplot(gs[_R_TOP, 1], projection='polar')
         ax3.set_facecolor(AXES_BG_COLOR)
 
         max_r_ax3 = 50
@@ -4626,13 +4811,13 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax3.set_yticks([5, 10, 20, 30, 40, 50])
         ax3.set_yticklabels(['5 AU', '10 AU', '20 AU', '30 AU', '40 AU', '50 AU'], fontsize=14)
         ax3.tick_params(axis='x', labelsize=14)
-        ax3.set_title("Outer Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
+        ax3.set_title("Outer Solar System (Top-Down)", fontsize=16, weight='bold', pad=10, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         
         for label in ax3.get_xticklabels() + ax3.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
 
         # --- Interstellar Probes (TOP-DOWN) ---
-        ax4 = fig.add_subplot(gs[1, 2], projection='polar')
+        ax4 = fig.add_subplot(gs[_R_TOP, 2], projection='polar')
         ax4.set_facecolor(AXES_BG_COLOR)
 
         max_r_ax4 = 200
@@ -4668,7 +4853,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         ax4.set_yticks([50, 100, 150, 200])
         ax4.set_yticklabels(['50 AU', '100 AU', '150 AU', '200 AU'], fontsize=14)
         ax4.tick_params(axis='x', labelsize=14)
-        ax4.set_title("Interstellar Probes (Top-Down)", fontsize=16, weight='bold', pad=10, path_effects=TEXT_OUTLINE)
+        ax4.set_title("Interstellar Probes (Top-Down)", fontsize=16, weight='bold', pad=10, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
 
         for label in ax4.get_xticklabels() + ax4.get_yticklabels(): 
             label.set_path_effects(TEXT_OUTLINE)
@@ -4676,7 +4861,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # --- Side-On Plots (Row 3) ---
         
         # --- Inner Solar System (SIDE-ON) ---
-        ax5 = fig.add_subplot(gs[2, 0])
+        ax5 = fig.add_subplot(gs[_R_SIDE, 0])
         ax5.set_facecolor(AXES_BG_COLOR)
         
         x_grad_ax5 = np.linspace(-max_r_ax2, max_r_ax2, 50)
@@ -4720,7 +4905,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         
         ax5.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax5.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
-        ax5.set_title("Inner Solar System (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax5.set_title("Inner Solar System (Side-On)", fontsize=16, weight='bold', pad=20, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax5.set_xlim(-max_r_ax2, max_r_ax2)
         ax5.set_ylim(-max_r_ax2, max_r_ax2)
         ax5.set_aspect('equal') 
@@ -4730,7 +4915,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             label.set_path_effects(TEXT_OUTLINE)
 
         # --- Outer Solar System (SIDE-ON) ---
-        ax6 = fig.add_subplot(gs[2, 1])
+        ax6 = fig.add_subplot(gs[_R_SIDE, 1])
         ax6.set_facecolor(AXES_BG_COLOR)
         
         x_grad_ax6 = np.linspace(-max_r_ax3, max_r_ax3, 50)
@@ -4755,7 +4940,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         
         ax6.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax6.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
-        ax6.set_title("Outer Solar System (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax6.set_title("Outer Solar System (Side-On)", fontsize=16, weight='bold', pad=20, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax6.set_xlim(-max_r_ax3, max_r_ax3)
         ax6.set_ylim(-max_r_ax3, max_r_ax3) 
         ax6.set_aspect('equal') 
@@ -4765,7 +4950,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             label.set_path_effects(TEXT_OUTLINE)
 
         # --- Interstellar Probes (SIDE-ON) ---
-        ax7 = fig.add_subplot(gs[2, 2])
+        ax7 = fig.add_subplot(gs[_R_SIDE, 2])
         ax7.set_facecolor(AXES_BG_COLOR)
         
         ax7.axhline(0, color='white', linestyle='--', lw=1, zorder=2, label='Ecliptic Plane')
@@ -4787,7 +4972,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
 
         ax7.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax7.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
-        ax7.set_title("Interstellar Probes (Side-On)", fontsize=16, weight='bold', pad=20, path_effects=TEXT_OUTLINE)
+        ax7.set_title("Interstellar Probes (Side-On)", fontsize=16, weight='bold', pad=20, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax7.set_xlim(-max_r_ax4, max_r_ax4)
         ax7.set_ylim(-max_r_ax4, max_r_ax4) 
         ax7.set_aspect('equal') 
@@ -4805,7 +4990,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             _cyan_frame(ax1)
 
         # --- Legends (Row 3) ---
-        leg_ax2 = fig.add_subplot(gs[3, 0])
+        leg_ax2 = fig.add_subplot(gs[_R_LEG, 0])
         leg_ax2.set_facecolor(AXES_BG_COLOR)
         handles, labels = ax2.get_legend_handles_labels()
         handles.append(plt.Line2D([0], [0], color=planet_colors['Ceres'], lw=1.5, linestyle='-'))
@@ -4816,12 +5001,9 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         labels.append('Lemmon Orbit')
         leg2 = leg_ax2.legend(handles, labels, loc='upper center', frameon=True, fancybox=True, ncol=3)
         _frost_legend(leg2)
-        for text in leg2.get_texts(): 
-            text.set_color('white')
-            text.set_path_effects(TEXT_OUTLINE)
         leg_ax2.axis('off')
         
-        leg_ax3 = fig.add_subplot(gs[3, 1])
+        leg_ax3 = fig.add_subplot(gs[_R_LEG, 1])
         leg_ax3.set_facecolor(AXES_BG_COLOR)
         handles, labels = ax3.get_legend_handles_labels()
         handles.append(plt.Line2D([0], [0], color=planet_colors['Pluto'], lw=1.5, linestyle='-'))
@@ -4836,24 +5018,18 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         labels.append('Lemmon Orbit')
         leg3 = leg_ax3.legend(handles, labels, loc='upper center', frameon=True, fancybox=True, ncol=3)
         _frost_legend(leg3)
-        for text in leg3.get_texts(): 
-            text.set_color('white')
-            text.set_path_effects(TEXT_OUTLINE)
         leg_ax3.axis('off')
         
-        leg_ax4 = fig.add_subplot(gs[3, 2])
+        leg_ax4 = fig.add_subplot(gs[_R_LEG, 2])
         leg_ax4.set_facecolor(AXES_BG_COLOR)
         handles, labels = ax4.get_legend_handles_labels()
         handles.append(plt.Line2D([0], [0], color=planet_colors['Eris'], lw=1.5, linestyle='-'))
         labels.append('Eris Orbit')
         leg4 = leg_ax4.legend(handles, labels, loc='upper center', frameon=True, fancybox=True, ncol=3)
         _frost_legend(leg4)
-        for text in leg4.get_texts(): 
-            text.set_color('white')
-            text.set_path_effects(TEXT_OUTLINE)
         leg_ax4.axis('off')
 
-        ax_text = fig.add_subplot(gs[4, :])
+        ax_text = fig.add_subplot(gs[_R_TXT, :])
         ax_text.set_facecolor(AXES_BG_COLOR)
         
         data_text = ax_text.text(0.5, 0.95, textstr, fontsize=12, weight='bold', va='top', ha='center',
@@ -4867,11 +5043,21 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 _bp.set_path_effects([_box_shadow(), pe.Normal()])
         except Exception:
             pass
+        # Labels in house cyan, readings in white -- the dome's data panel
+        # split, re-drawn line by line inside the frame data_text just sized.
+        _two_tone_block(ax_text, 0.5, textstr, 12, data_text)
         # --- Moon phase panel (left third): disc, phase name, next new/full ---
+        # The data row is sized to hold the (tall) data box, which is far more
+        # than the moon panel needs, so the panel keeps its own ~2.3 in height
+        # and hangs from the top of the row -- flush with the data box's top
+        # edge instead of stretching into a mostly-empty column.
+        _mp_h = min(0.90, 2.32 / max(ax_text.get_position().height
+                                     * fig.get_size_inches()[1], 0.1))
+        _mp_y0 = 0.95 - _mp_h
         try:
             _nn = pytz.utc.localize(ephem.next_new_moon(now_utc).datetime()).astimezone(timezone)
             _nf = pytz.utc.localize(ephem.next_full_moon(now_utc).datetime()).astimezone(timezone)
-            _mp_box = FancyBboxPatch((0.035, 0.05), 0.175, 0.88,
+            _mp_box = FancyBboxPatch((0.035, _mp_y0), 0.175, _mp_h,
                                      boxstyle="round,pad=0.008,rounding_size=0.02",
                                      transform=ax_text.transAxes, facecolor=GLASS_FILL,
                                      edgecolor=GLASS_ACCENT, alpha=0.85,
@@ -4880,15 +5066,15 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             ax_text.add_patch(_mp_box)
             _disc = make_moon_image(moon_phase / 100.0, moon_waning_view,
                                     px=420, with_glow=False)
-            _ab = AnnotationBbox(OffsetImage(_disc, zoom=0.58), (0.1225, 0.63),
+            _ab = AnnotationBbox(OffsetImage(_disc, zoom=0.58),
+                                 (0.1225, _mp_y0 + 0.659 * _mp_h),
                                  xycoords='axes fraction', frameon=False,
                                  box_alignment=(0.5, 0.5), zorder=5)
             ax_text.add_artist(_ab)
-            ax_text.text(0.1225, 0.30,
-                         f"{_moon_phase_name(moon_phase, moon_is_waning)}  —  {moon_phase:.0f}%",
-                         ha='center', va='top', fontsize=13, color='white',
-                         weight='bold', zorder=6, path_effects=TEXT_OUTLINE)
-            ax_text.text(0.1225, 0.16,
+            _two_tone_text(ax_text, 0.1225, _mp_y0 + 0.284 * _mp_h,
+                           f"{_moon_phase_name(moon_phase, moon_is_waning)}  —  {moon_phase:.0f}%",
+                           13, zorder=6)
+            ax_text.text(0.1225, _mp_y0 + 0.125 * _mp_h,
                          f"New: {_nn.strftime('%b %d')}    Full: {_nf.strftime('%b %d')}",
                          ha='center', va='top', fontsize=11, color='#BFEFFF',
                          weight='bold', zorder=6, path_effects=TEXT_OUTLINE)
@@ -4961,8 +5147,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 _sel = _sel + _iss_extra[:1]
             _ev_lines = "\n".join(e[1] for e in _sel)
             if _ev_lines:
-                _ev_text = ax_text.text(0.865, 0.50, "Upcoming Events\n\n" + _ev_lines,
-                             fontsize=14, weight='bold', va='center', ha='center',
+                # Top-aligned with the data box and the moon panel, so the three
+                # bottom cards share one clean top edge in the taller row.
+                _ev_text = ax_text.text(0.865, 0.95, "Upcoming Events\n\n" + _ev_lines,
+                             fontsize=14, weight='bold', va='top', ha='center',
                              color='white',
                              bbox=dict(boxstyle='round,pad=0.6', facecolor=GLASS_FILL,
                                        edgecolor=GLASS_ACCENT, alpha=0.85, linewidth=1.8),
@@ -4974,6 +5162,9 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                         _ev_bp.set_path_effects([_box_shadow(), pe.Normal()])
                 except Exception:
                     pass
+                # Body and verb in cyan, clock times in white.
+                _two_tone_block(ax_text, 0.865,
+                                "Upcoming Events\n\n" + _ev_lines, 14, _ev_text)
         except Exception:
             pass
         ax_text.axis('off')
