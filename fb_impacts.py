@@ -34,6 +34,16 @@ UTILITIES  -- the civilian add: the grid, the lines, low-lying roads
   TSTM  thunder prob 20 -> 70 %         FLOOD 6-hr QPF 1.5 -> 3.0 in
   HEAT  heat index 98 -> 112 F (capped amber: strain, not failure)
 
+MARINE     -- boat ops, harbor movement, deck work; drawn ONLY when the
+             caller flags the site coastal (is_coastal), so an inland
+             meteogram never grows a Marine row off a windy front
+  WIND  the small-craft ladder, not a straight ramp: SCA at 22 kt sustained
+        is amber, gale (34) 0.78, storm force (48) red; gusts walk 30/43/58
+  FOG   vis 3 -> 0.5 SM (pilotage/harbor transit)
+  TSTM  thunder prob 10 -> 60 % (deck, crane, and fueling ops)
+  SPRAY freezing spray: air <= 28 F with wind 15 -> 34 kt (red by the heavy
+        freezing-spray criterion, so cold gales read SPRAY, not WIND)
+
 The severity for a category is the max over its rules, and the winning rule is
 stamped on the strip wherever an amber-or-worse run persists -- as METAR/TAF
 coding, so the band reads like a forecast: the issued group straight from the
@@ -59,6 +69,21 @@ IMPACT_CMAP = mcolors.LinearSegmentedColormap.from_list(
 # Severity at/above which a run of hours earns a driver tag on the strip.
 TAG_THRESH = 0.45
 
+# Category wind sensitivities (kt), shared with the TC landfall products
+# (tc_impacts) so the meteogram band and the storm boards can never disagree
+# on when wind alone moves a category. Ramp pairs are (amber-onset, full-red)
+# fed to _ramp. Marine instead walks fixed severity stops down the
+# small-craft -> gale -> storm ladder, because one linear ramp cannot put SCA
+# at amber AND storm force at red.
+WIND_RAMPS = {
+    'Personnel': {'gust': (25, 45), 'sustained': (20, 35)},
+    'Logistics': {'gust': (30, 50)},
+    'Aviation':  {'gust': (20, 35), 'sustained': (18, 30)},
+    'Utilities': {'gust': (35, 55)},
+}
+MARINE_WIND_SUS = ([12.0, 22.0, 34.0, 48.0], [0.0, TAG_THRESH, 0.78, 1.0])
+MARINE_WIND_GST = ([20.0, 30.0, 43.0, 58.0], [0.0, TAG_THRESH, 0.78, 1.0])
+
 # Flight-restriction severities on the standard MVFR/IFR/LIFR breaks. Module
 # constants so the Aviation score and the tag that explains it can never drift
 # apart.
@@ -75,6 +100,93 @@ def _ramp(x, start, full):
         sev = (x - start) / (full - start)
     sev = np.where(np.isnan(sev), 0.0, np.clip(sev, 0.0, 1.0))
     return sev
+
+
+def _ladder(x, breaks):
+    """np.interp over fixed (kt, severity) stops with NaN scoring 0 -- interp
+    would otherwise propagate NaN, and missing data is never an impact."""
+    x = np.asarray(x, dtype=float)
+    return np.interp(np.where(np.isnan(x), -1e9, x), *breaks)
+
+
+def wind_rule_severity(name, gust, sustained=None):
+    """Severity 0..1 that wind ALONE gives category `name` -- the single
+    source of truth behind both the meteogram band and tc_impacts' landfall
+    boards. Ramp categories take the worse of their gust/sustained ramps;
+    Marine takes the worse of its two ladders."""
+    if name == 'Marine':
+        sev = _ladder(gust, MARINE_WIND_GST)
+        if sustained is not None:
+            sev = np.maximum(sev, _ladder(sustained, MARINE_WIND_SUS))
+        return sev
+    r = WIND_RAMPS[name]
+    sev = _ramp(gust, *r['gust'])
+    if sustained is not None and 'sustained' in r:
+        sev = np.maximum(sev, _ramp(sustained, *r['sustained']))
+    return sev
+
+
+_COASTAL_CACHE = {}
+_LAND_TEST = None      # lazy: STRtree-backed point-over-land test, or False
+
+
+def _own_land_test():
+    """Build (once) a land test from the cartopy-cached Natural Earth 10m land
+    polygons. Returns a callable or None; never raises -- without geometry the
+    Marine row simply stays off."""
+    global _LAND_TEST
+    if _LAND_TEST is not None:
+        return _LAND_TEST or None
+    try:
+        import cartopy.io.shapereader as shpreader
+        from shapely.strtree import STRtree
+        from shapely.geometry import Point
+        path = shpreader.natural_earth(resolution='10m', category='physical',
+                                       name='land')
+        tree = STRtree([g for g in shpreader.Reader(path).geometries()
+                        if g is not None])
+
+        def _test(lat, lon):
+            lon = ((float(lon) + 180.0) % 360.0) - 180.0
+            return len(tree.query(Point(lon, float(lat)),
+                                  predicate='intersects')) > 0
+        _LAND_TEST = _test
+    except Exception:
+        _LAND_TEST = False
+    return _LAND_TEST or None
+
+
+def is_coastal(lat, lon, ring_nm=12.0, over_land_fn=None):
+    """True when open water lies within `ring_nm` of the point -- the gate for
+    the Marine impacts row. Probes the point plus an 8-point ring against the
+    Natural Earth land polygons. `over_land_fn(lat, lon) -> bool` lets a
+    caller that already carries a land index (tc_impacts) inject it instead of
+    this module building a second one. No geometry available -> False."""
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return False
+    key = (round(lat, 2), round(lon, 2), float(ring_nm))
+    if over_land_fn is None and key in _COASTAL_CACHE:
+        return _COASTAL_CACHE[key]
+    test = over_land_fn or _own_land_test()
+    if test is None:
+        return False
+    try:
+        wet = not test(lat, lon)
+        if not wet:
+            dlat = ring_nm / 60.0
+            dlon = dlat / max(np.cos(np.deg2rad(lat)), 0.1)
+            for az in range(0, 360, 45):
+                a = np.deg2rad(az)
+                if not test(lat + dlat * np.cos(a), lon + dlon * np.sin(a)):
+                    wet = True
+                    break
+        if over_land_fn is None:
+            _COASTAL_CACHE[key] = wet
+        return wet
+    except Exception:
+        return False
 
 
 def _col(df, name, default=np.nan):
@@ -273,7 +385,7 @@ def _synth_code(driver, i, sev, ctx):
         return f"{s:.0f}KT" if not np.isnan(s) else 'WIND'
     if driver == 'ICING':
         return 'ICG'
-    return driver                                # HEAT / COLD / FLOOD
+    return driver                                # HEAT / COLD / FLOOD / SPRAY
 
 
 def _apply_codes(rows, times, ctx, taf):
@@ -294,12 +406,14 @@ def _apply_codes(rows, times, ctx, taf):
         row['tags'] = coded
 
 
-def compute_impact_rows(df, taf=None):
-    """Score the hourly forecast DataFrame into the four impact categories.
+def compute_impact_rows(df, taf=None, marine=False):
+    """Score the hourly forecast DataFrame into the impact categories.
     Returns a list of {'name', 'sev', 'tags'} dicts, display order top-first.
     `taf` is an fb_taf.fetch_nearest_taf() decode (or None): hours inside its
     validity take their tag codes from the issued TAF groups; everything else
-    gets a METAR-style synthesis from the grid."""
+    gets a METAR-style synthesis from the grid. `marine=True` (the caller's
+    is_coastal verdict) adds the Marine row between Aviation and Utilities --
+    surface, air, and sea modes first, then infrastructure."""
     hi = _col(df, 'heat_index')
     wc = _col(df, 'wind_chill')
     spd = _col(df, 'wind_speed')
@@ -336,7 +450,7 @@ def compute_impact_rows(df, taf=None):
     personnel = _category('Personnel', [
         ('HEAT', _ramp(hi, 85, 103)),
         ('COLD', _ramp(cold, 25, -10)),
-        ('WIND', np.maximum(_ramp(gst, 25, 45), _ramp(spd, 20, 35))),
+        ('WIND', wind_rule_severity('Personnel', gst, spd)),
         ('TSTM', np.maximum(_ramp(pot, 10, 60), wx['thunder'])),
         ('RAIN', np.minimum(_ramp(rain, 0.05, 0.35), 0.65)),
         ('SNOW', np.minimum(_ramp(snow, 0.10, 1.00), 0.70)),
@@ -348,7 +462,7 @@ def compute_impact_rows(df, taf=None):
         ('RAIN', _ramp(rain, 0.15, 0.50)),
         ('SNOW', _ramp(snow, 0.10, 0.75)),
         ('ICE',  np.maximum(_ramp(ice, 0.0, 0.04), wx['freezing'] * 0.9)),
-        ('WIND', _ramp(gst, 30, 50)),
+        ('WIND', wind_rule_severity('Logistics', gst, spd)),
     ])
 
     # Flight category stepped through the standard MVFR/IFR/LIFR breaks; the
@@ -363,7 +477,7 @@ def compute_impact_rows(df, taf=None):
     aviation = _category('Aviation', [
         ('IFR',   np.maximum(np.maximum(cig_sev, vis_sev), wx['fog'])),
         ('TSTM',  np.maximum(_ramp(pot, 10, 50), wx['thunder'])),
-        ('WIND',  np.maximum(_ramp(gst, 20, 35), _ramp(spd, 18, 30))),
+        ('WIND',  wind_rule_severity('Aviation', gst, spd)),
         ('ICING', icing),
         ('SNOW',  _ramp(snow, 0.05, 0.50)),
     ])
@@ -372,7 +486,7 @@ def compute_impact_rows(df, taf=None):
     # and next to satellite products that ambiguity is real. Also no wider
     # than "Logistics", so the left margin holds without a two-line wrap.
     infra = _category('Utilities', [
-        ('WIND',  _ramp(gst, 35, 55)),
+        ('WIND',  wind_rule_severity('Utilities', gst, spd)),
         ('ICE',   _ramp(ice6, 0.10, 0.40)),
         ('TSTM',  np.maximum(_ramp(pot, 20, 70), wx['thunder'] * 0.85)),
         ('FLOOD', _ramp(rain6, 1.5, 3.0)),
@@ -380,6 +494,21 @@ def compute_impact_rows(df, taf=None):
     ])
 
     rows = [personnel, logistics, aviation, infra]
+    if marine:
+        # Freezing spray needs cold AIR over open water plus wind to loft it;
+        # 28 F is where seawater spray starts to accrete on deck steel. The
+        # ramp pins red by 34 kt because ~30 kt in sub-28 F air is the heavy
+        # freezing-spray criterion (capsize-class icing) -- harsher than the
+        # plain wind ladder, so cold-gale hours tag SPRAY, not WIND.
+        spray = np.where(np.nan_to_num(t_f, nan=99.0) <= 28.0,
+                         _ramp(spd, 15, 34), 0.0)
+        marine_cat = _category('Marine', [
+            ('WIND',  wind_rule_severity('Marine', gst, spd)),
+            ('FOG',   np.maximum(_ramp(vis, 3.0, 0.5), wx['fog'] * 0.9)),
+            ('TSTM',  np.maximum(_ramp(pot, 10, 60), wx['thunder'])),
+            ('SPRAY', spray),
+        ])
+        rows.insert(3, marine_cat)      # ground / air / SEA modes, then infra
     times = [t.to_pydatetime() if hasattr(t, 'to_pydatetime') else t
              for t in df['time']] if 'time' in df.columns else [None] * len(df)
     # Wet bulb decides synthesized rain vs snow coding; dry bulb backs it the

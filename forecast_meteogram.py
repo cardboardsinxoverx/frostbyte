@@ -652,12 +652,21 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # follow, and the last row belongs to the summary block (its own row so a
     # longer summary can't walk into the tick labels).
     have_impacts = fb_impacts is not None and not df.empty
+    # Coastal sites grow a Marine row (small-craft ladder, spray, pilotage
+    # vis), so the band gets a fifth strip's worth of height. Geometry miss ->
+    # False -> the familiar four rows.
+    marine_row = False
+    if have_impacts:
+        try:
+            marine_row = fb_impacts.is_coastal(lat, lon)
+        except Exception:
+            marine_row = False
     n_rows = 9 if have_impacts else 8
     # 1.35 summary row: the box pins to the canvas bottom and grows upward,
     # so the row must be tall enough that a nine-line block tops out BELOW
     # the UTC label row hanging in the gutter above -- rim visible all
     # around, nothing overlapped.
-    ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [1.35]
+    ratios = [0.40] + ([0.98 if marine_row else 0.80] if have_impacts else []) + [1] * 6 + [1.35]
     gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
     first_panel = 2 if have_impacts else 1
     axs = []
@@ -865,7 +874,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     # the impact; the winning driver (HEAT, TSTM, IFR...) is stamped on runs.
     if impacts_ax is not None:
         try:
-            impact_rows = fb_impacts.compute_impact_rows(df, taf=taf)
+            impact_rows = fb_impacts.compute_impact_rows(df, taf=taf,
+                                                         marine=marine_row)
             handles, labels = fb_impacts.draw_impacts_panel(
                 impacts_ax, df['time'], impact_rows,
                 accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)
