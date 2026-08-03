@@ -320,6 +320,28 @@ COUNTY_BORDER_COLOR = "#00158D"# Medium Gray
 MAJOR_ROAD_COLOR = '#8B0000'   # *** DARK RED (The signature look) ***
 SECONDARY_ROAD_COLOR = "#6D3A00" # Lighter Red/Brown
 
+# --- Rain reflectivity ramp -------------------------------------------------
+# The stock NWS reflectivity table spans all four p-type hue families on its
+# own: cyan/blue at 10-15 dBZ (#01a0f6 / #0000f6 -- snow's blue), magenta at
+# 65 (freezing rain's pink), violet at 70 (ice/sleet's purple). So no choice
+# of snow colour could ever be unambiguous while rain used it -- the clash
+# was rain's, not snow's. Rain gives those hues up instead and keeps greens
+# through reds, which is all it needs: the HRRR p-type split already routes
+# frozen echo to the snow / ice / fzra ramps, so the rain layer never has to
+# stand for anything but rain. Stops are positioned by dBZ over Normalize(5,
+# 80), keeping the convention's green-heavy low end.
+RAIN_DBZ_CMAP = mcolors.LinearSegmentedColormap.from_list("rain_dbz", [
+    (0.00, '#B7F7B7'),   #  5 dBZ - barely-there echo
+    (0.20, '#00FF00'),   # 20 dBZ - light rain
+    (0.33, '#009000'),   # 30 dBZ - moderate
+    (0.40, '#FFFF00'),   # 35 dBZ - heavy
+    (0.53, '#FF9000'),   # 45 dBZ
+    (0.60, '#FF0000'),   # 50 dBZ - core
+    (0.73, '#C00000'),   # 60 dBZ
+    (1.00, '#8B0000'),   # 80 dBZ
+])
+
+
 # Mesonet air-temp squares and road-temp circles are REFERENCE clutter -- a
 # field of dozens of little chips whose job is the temperature gradient at a
 # glance, not any one reading. Held under the station cards at this alpha they
@@ -1471,7 +1493,7 @@ def add_radar_image_overlay(fig, ax, cache_duration, text_outline, clip_patch=No
         
         radar_img = ax.imshow(dbz_masked, origin='upper', extent=precise_extent, 
                               transform=ccrs.PlateCarree(),
-                              cmap=ctables.registry.get_colortable('NWSReflectivity'), 
+                              cmap=RAIN_DBZ_CMAP, 
                               vmin=5, vmax=80, zorder=4.0, alpha=0.75)
         
         if clip_patch:
@@ -4059,7 +4081,7 @@ def add_radar_stack_with_colorbars(fig, ax, clip_patch, extent=None,
         text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 
     # Same four colormaps the main map uses (rain = NWS reflectivity ramp).
-    rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+    rain_cmap = RAIN_DBZ_CMAP
     fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FF69B4', '#FF1493', '#C71585', '#A80038', '#8B0000'])
     ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#C77BD6', '#BA55D3', '#9400D3', '#6A0DAD', '#4B0082'])
     snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#8ECBFF', '#4DA6FF', '#1E90FF', '#1560E0', '#0000CD', '#00008B'])
@@ -4479,7 +4501,7 @@ def generate_missouri_weather_map():
     pos = ax.get_position()
     # (IR Satellite grayscale colorbar removed entirely.)
 
-    rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+    rain_cmap = RAIN_DBZ_CMAP
     fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FF69B4', '#FF1493', '#C71585', '#A80038', '#8B0000'])
     ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#C77BD6', '#BA55D3', '#9400D3', '#6A0DAD', '#4B0082'])
     snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#8ECBFF', '#4DA6FF', '#1E90FF', '#1560E0', '#0000CD', '#00008B'])

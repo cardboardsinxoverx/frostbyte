@@ -237,6 +237,28 @@ COUNTY_BORDER_COLOR = '#00158D'# Medium Gray
 MAJOR_ROAD_COLOR = '#8B0000'   # *** DARK RED (Signature look) ***
 SECONDARY_ROAD_COLOR = '#6D3A00' # Brown
 
+# --- Rain reflectivity ramp -------------------------------------------------
+# The stock NWS reflectivity table spans all four p-type hue families on its
+# own: cyan/blue at 10-15 dBZ (#01a0f6 / #0000f6 -- snow's blue), magenta at
+# 65 (freezing rain's pink), violet at 70 (ice/sleet's purple). So no choice
+# of snow colour could ever be unambiguous while rain used it -- the clash
+# was rain's, not snow's. Rain gives those hues up instead and keeps greens
+# through reds, which is all it needs: the HRRR p-type split already routes
+# frozen echo to the snow / ice / fzra ramps, so the rain layer never has to
+# stand for anything but rain. Stops are positioned by dBZ over Normalize(5,
+# 80), keeping the convention's green-heavy low end.
+RAIN_DBZ_CMAP = mcolors.LinearSegmentedColormap.from_list("rain_dbz", [
+    (0.00, '#B7F7B7'),   #  5 dBZ - barely-there echo
+    (0.20, '#00FF00'),   # 20 dBZ - light rain
+    (0.33, '#009000'),   # 30 dBZ - moderate
+    (0.40, '#FFFF00'),   # 35 dBZ - heavy
+    (0.53, '#FF9000'),   # 45 dBZ
+    (0.60, '#FF0000'),   # 50 dBZ - core
+    (0.73, '#C00000'),   # 60 dBZ
+    (1.00, '#8B0000'),   # 80 dBZ
+])
+
+
 FONT_FAMILY = 'DejaVu Sans'
 FONT_SIZE_CITY = 11
 FONT_SIZE_TEMP = 14
@@ -2117,7 +2139,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     temp_cmap = mcolors.LinearSegmentedColormap.from_list('custom', [((v - min(stop_vals))/(max(stop_vals)-min(stop_vals)), c) for v, c in color_stops])
     temp_norm = Normalize(min(stop_vals), max(stop_vals))
 
-    rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+    rain_cmap = RAIN_DBZ_CMAP
     
     if nam_overlays:
         if nam_overlays.get('clouds') is not None:
@@ -2196,7 +2218,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
 
     # (Satellite / IR grayscale colorbar removed per request.)
 
-    rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+    rain_cmap = RAIN_DBZ_CMAP
     fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FFC0CB', '#FF69B4', '#FF1493', '#C71585', '#8B0000'])
     ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#E6E6FA', '#D8BFD8', '#BA55D3', '#9400D3', '#4B0082'])
     snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#F0FFFF', '#E0FFFF', '#00BFFF', '#1E90FF', '#0000FF', '#00008B'])
