@@ -68,6 +68,35 @@ favorable for intensification, reds hostile.}{fig:shear}
 \shot[0.62]{tc_sst.png}{Sea-surface temperature and currents around a storm---warm water
 (reds/oranges) sustains a cyclone; the cool wake it leaves behind can weaken it.}{fig:sst}
 
+\section{Cumulative ACE}
+
+Accumulated cyclone energy is the season's odometer: the sum of
+$v_{\max}^{2}/10^{4}$ over every six-hourly synoptic best-track fix at
+tropical-storm strength or better ($\geq 34$\,kt). In the NHC basins only tropical and
+subtropical stages count---a gale-force remnant low adds nothing---while JTWC best tracks
+carry no stage column, so those basins gate on wind alone. One number captures how hard,
+and for how long, the atmosphere has been spinning.
+
+The \menu{Cumulative ACE} row draws it two ways. Type a \textbf{basin} (\texttt{WP},
+\texttt{atl}, \texttt{shem}) for the \textbf{season chart}: one running-ACE line per
+numbered storm, color-keyed to a legend carrying each storm's total and peak intensity,
+under the bold white staircase of the basin total; an active storm gets a cyan dot at its
+latest fix. Type a \textbf{storm} (\texttt{12W}, \texttt{AL052026}) for the \textbf{storm
+chart}: the best-track intensity trace over the Saffir--Simpson category bands with the
+storm's cumulative ACE climbing the twin axis, and any fix the ACE sum excludes ringed in
+gray. The mode selector follows whatever you typed, so either input just works.
+
+All six ATCF basins are covered---\texttt{AL}, \texttt{EP}, \texttt{CP}, \texttt{WP},
+\texttt{IO}, \texttt{SH}---and Southern Hemisphere seasons run July through June under
+the later year's name, exactly as the storm IDs do. Best tracks come from NOAA/NHC's live
+\texttt{btk} feed and the UCAR/RAL Tropical Cyclone Guidance Project's open b-decks; when
+a storm's deck is not publicly available, the chart says so by ID rather than quietly
+leaving it out of the total.
+
+\shot[0.9]{tc_ace.png}{The season chart for the 2026 West Pacific: each storm's running
+ACE in its own color, the basin total as the white staircase, and the on-chart note naming
+the one storm whose best track the public mirror has lost.}{fig:tcace}
+
 \section{Bathymetry}
 
 The \menu{Bathymetry} card (under \menu{Ocean \& Marine}) charts the seabed itself:
