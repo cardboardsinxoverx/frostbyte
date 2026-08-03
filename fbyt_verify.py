@@ -111,7 +111,7 @@ TC_STATES = {'TD', 'TS', 'HU', 'SD', 'SS', 'TY', 'ST'}
 # scores; ibias/ate/xte are the signed decomposition (ibias + = too strong;
 # ate + = fast, ahead of the verifying position along observed motion;
 # xte + = right of the observed track). phase = BEST state at init time.
-Rec = namedtuple('Rec', 'tech init tau terr ierr ibias ate xte phase')
+Rec = namedtuple('Rec', 'tech init tau terr ierr ibias ate xte phase trend')
 
 
 # ============================ fetching (a-deck / b-deck) ============================
@@ -716,6 +716,30 @@ def _along_cross_nm(best, valid, bla, blo, fla, flo):
     return float(ex * ux + ey * uy), float(ex * uy - ey * ux)
 
 
+def _obs_trend24(best, valid):
+    """Observed intensity trend (kt/24h) centered on the valid time, from the best
+    track: V(valid+12h) - V(valid-12h). Falls back to the one-sided 12-h change
+    (doubled) at the deck ends; NaN when no finite pair exists. This is the
+    lifecycle axis for the by-phase bias decomposition — the same storm
+    contributes intensifying records early and weakening ones late, so the
+    split is per-record, not per-storm."""
+    half = timedelta(hours=12)
+
+    def _v(dt):
+        fx = best.get(dt)
+        return (float(fx[2]) if fx is not None and np.isfinite(fx[2]) and fx[2] > 0
+                else None)
+
+    v0, vm, vp = _v(valid), _v(valid - half), _v(valid + half)
+    if vm is not None and vp is not None:
+        return vp - vm
+    if v0 is not None and vp is not None:
+        return (vp - v0) * 2.0
+    if v0 is not None and vm is not None:
+        return (v0 - vm) * 2.0
+    return np.nan
+
+
 def _score_storm(sid, techs, tc_only=False):
     """Score one storm. Returns [(tech, init, tau, track_err_nm, |vmax_err_kt|), ...].
 
@@ -793,7 +817,8 @@ def _score_storm(sid, techs, tc_only=False):
             ierr = abs(float(vv) - float(bvv)) if ok_v else np.nan
             ibias = float(vv) - float(bvv) if ok_v else np.nan
             if np.isfinite(terr) or np.isfinite(ierr):
-                recs.append(Rec(tech, init, tau, terr, ierr, ibias, ate, xte, phase))
+                recs.append(Rec(tech, init, tau, terr, ierr, ibias, ate, xte, phase,
+                                _obs_trend24(best, valid)))
     return recs
 
 
@@ -853,6 +878,9 @@ def cmd_report(args):
     _print_homogeneous(allrecs, order, base='FBYT')
     _print_homog_by_tau(allrecs, base='FBYT', vs='OFCL')
     _print_phase_block(allrecs, tech='FBYT')
+    byp = ([t.upper() for t in args.by_phase.split(',')] if args.by_phase
+           else ['FBYT'])
+    _print_lifecycle_block(allrecs, techs=[t for t in byp if t in pool])
 
     if args.csv:
         _write_csv(args.csv, pool, order)
@@ -1064,6 +1092,36 @@ def _print_phase_block(allrecs, tech='FBYT'):
     _print_table(pool, order, 'ibias', signed=True, w=14)
 
 
+PHASE_INT_KT24 = 10.0   # |observed trend| >= this splits intensifying/weakening from steady
+
+
+def _print_lifecycle_block(allrecs, techs=('FBYT',)):
+    """Signed-bias decomposition by what the storm was OBSERVED doing at the VALID
+    time — intensifying / steady / weakening at ±PHASE_INT_KT24 kt/24h from the
+    best track. The init-phase block above localizes the genesis balloon; this one
+    answers the follow-on question: in which part of the life cycle does the model
+    miss, and in which direction. Records with an undefined trend (deck ends,
+    missing vmax) drop out, so the phase n's sum to slightly less than the total."""
+    for tech in techs:
+        pool = {}
+        for recs in allrecs.values():
+            for r in recs:
+                if r.tech != tech or not np.isfinite(r.trend):
+                    continue
+                cls = ('intensifying' if r.trend >= PHASE_INT_KT24 else
+                       'weakening' if r.trend <= -PHASE_INT_KT24 else 'steady')
+                pool.setdefault(f"{tech}/{cls}", {}).setdefault(r.tau, []).append(r)
+        if not pool:
+            continue
+        order = [lbl for lbl in (f"{tech}/intensifying", f"{tech}/steady",
+                                 f"{tech}/weakening") if lbl in pool]
+        print(f"\n{tech} by observed phase at valid time (±{PHASE_INT_KT24:.0f} kt/24h)"
+              f" — intensity bias (kt, + too strong):")
+        _print_table(pool, order, 'ibias', signed=True, w=18)
+        print(f"\n{tech} by observed phase at valid time — intensity error (kt):")
+        _print_table(pool, order, 'ierr', w=18)
+
+
 def _write_csv(path, pool, order):
     cols = (('terr', 'mean_track_err_nm'), ('ierr', 'mean_intensity_err_kt'),
             ('ibias', 'mean_vmax_bias_kt'), ('ate', 'mean_along_bias_nm'),
@@ -1110,6 +1168,10 @@ def main():
     r.add_argument('--tc-only', action='store_true',
                    help="NHC convention: only score forecasts whose init AND valid "
                         "times fall on TC-state best-track fixes (drops genesis/remnant)")
+    r.add_argument('--by-phase',
+                   help="comma list of techs for the lifecycle bias decomposition "
+                        "(observed intensifying/steady/weakening at valid time; "
+                        "default FBYT)")
     r.set_defaults(func=cmd_report)
 
     f = sub.add_parser('refresh', help="re-pull best track for banked storms (incl. dead ones)")

@@ -307,6 +307,43 @@ VARIANTS = {
     'XS8': {'SHEAR_WEAK_MULT_A': 1.63, 'SHEAR_WEAK_MULT_B': 0.012, 'SHEAR_MULT_MIN': 0.65},
     'XS9': {'SHEAR_WEAK_MULT_A': 1.63, 'SHEAR_WEAK_MULT_B': 0.012, 'SHEAR_MULT_MIN': 0.65,
             'SHEAR_FACTOR_FLOOR': 0.35},                   # ...stacked with the XS3 floor
+    # Round 9 -- observed-trend gates (2026-08-03). fbyt_verify's by-phase block showed
+    # the intensity error is a LAG, not a level: -17/-28 kt while storms are observed
+    # intensifying, +5..+18 on WP12's decay. XS9's relief was aimed at the right storms
+    # in the wrong phase (WP12: barely helped RI, wrecked decay). XDV1 keeps XS9's
+    # relief but gates it on the storm being OBSERVED intensifying at init, fading over
+    # TREND_EFOLD_H; XDV2 instead boosts the relaxation rate (and RI cap) whenever the
+    # model's tendency agrees with the observed trend -- symmetric, so it also speeds
+    # decay; XDV3 stacks both. Trend comes from init['v_trend24'] (harvest_inits).
+    'XDV1': {'TREND_BRAKE_W': 1.0},
+    'XDV2': {'TREND_KAPPA_UP': 1.0, 'TREND_KAPPA_DOWN': 1.0},
+    'XDV3': {'TREND_BRAKE_W': 1.0, 'TREND_KAPPA_UP': 1.0, 'TREND_KAPPA_DOWN': 1.0},
+    # First 5-storm pass (2026-08-03): XDV1 neutralizes XS9's harm (AL02 22.1->19.6,
+    # WP12 18.5->15.3, ~= control) but loses most of EP06's win (12.0->17.0: EP06's
+    # deficit is during observed-STEADY shear resistance, which an intensification
+    # gate never opens on). XDV2 split cleanly: big wins where the target is right
+    # and only the rate lags (EP07 13.1->9.6, WP12 14.8->12.0) and a blowup where
+    # the target itself is wrong (AL02 18.8->25.9 -- boosting the rate toward a bogus
+    # MPI-144 target amplifies the target error; scaling the RI cap re-opened the
+    # genesis balloon). XDV4/5 tested the halves. An earlier read of this round said
+    # the DOWN half carried the wins -- XDV4 refuted that: down-only is a no-op on
+    # AL02/WP11, flat on WP12 (14.8->15.0), and the UP half owns both the wins
+    # (WP12/WP11/EP07) and the AL02 blowup. What separates them is trend MAGNITUDE:
+    # AL02's up-gate opened on a slow +5-10 kt/24h drift, the winners fired on
+    # 20-45 kt/24h RI signal. XDV6 adds a deadband (no boost below 10 kt/24h, full
+    # at 25) so a drifting invest can't open the gate.
+    'XDV4': {'TREND_KAPPA_DOWN': 1.0},
+    'XDV5': {'TREND_BRAKE_W': 1.0, 'TREND_KAPPA_DOWN': 1.0},
+    # XDV6 five-storm result (same day): the AL02 blowup is gone (int48 25.9 -> 19.6,
+    # +4% vs control; track +34.8% -> +3.5%), EP06 is byte-flat (its deficit is
+    # steady-phase shear resistance -- no trend gate can see it), EP07 13.1 -> 11.4,
+    # WP12 14.8 -> 12.3 (and int24 14.2 -> 11.3), WP11 37.0 -> 33.2 at f048 with an
+    # int24 cost (13.0 -> 16.9, n=5). Pooled f048 |int err| -7.2% vs control with no
+    # storm paying more than +4% -- a profile XS9 never had (its pooled win rode one
+    # storm against two paying big). Best round-9 candidate. The deadband/full points
+    # (10/25) were chosen against THIS bank, so it stays OFF pending an out-of-sample
+    # under- AND over-forecast storm -- the same bar XS9 was held to.
+    'XDV6': {'TREND_KAPPA_UP': 1.0, 'TREND_DEAD_KT24': 10.0, 'TREND_FULL_KT24': 25.0},
     # ZRF isolates the confound: ZRD's win on AL02 is mostly "storms that reached the mid
     # class get steered on the weak profile" (AL02 r=0.84 -> shift clamps to -0.5, and
     # d_base 0.5 - 0.5 = 0.0 == the weak row exactly). If a flat mid->weak demotion scores
@@ -363,13 +400,36 @@ def _live_env_cycles(sid):
     return out
 
 
+def _obs_pre_init_trend(best, idt):
+    """Observed 24-h intensity change ENDING at init (kt/24h) from the b-deck.
+    The operational analog is CARQ's t-24 row, so a live caller could supply the
+    same number at run time. One-sided 12/6-h fallback (scaled to /24h); None when
+    the deck has no usable pair (first-fix genesis inits). NOTE the mixed
+    provenance: tau-0 vmax comes from the working best track AS CAPTURED, this
+    trend from today's REVISED deck -- close enough for the gate experiment, but
+    a live implementation should derive both from CARQ for consistency."""
+    def _v(dt):
+        fx = best.get(dt)
+        v = fx[2] if fx is not None else np.nan
+        return float(v) if np.isfinite(v) and v > 0 else None
+
+    v0 = _v(idt)
+    if v0 is None:
+        return None
+    for back, mult in ((24, 1.0), (12, 2.0), (6, 4.0)):
+        vb = _v(idt - timedelta(hours=back))
+        if vb is not None:
+            return (v0 - vb) * mult
+    return None
+
+
 def harvest_inits(sid):
     """{dtg: init-dict} from the banked FBYT tau-0 rows -- the live runs' own initial
     conditions (b-deck fix as captured then, NOT today's revised best track).
 
     Each init also carries 'env_dtg' (the GFS cycle the live run actually integrated, see
-    _live_env_cycles) and 'env_src'. cmd_run loads THAT cycle so the control reproduces
-    live rather than quietly upgrading lagged runs to a fresher atmosphere."""
+    _live_env_cycles) and 'env_src', plus 'v_trend24' (observed pre-init 24-h intensity
+    change, for the round-9 trend-gated variants; inert for every other variant)."""
     sid = sid.upper()
     fc = {}
     fpath = os.path.join(fv.VERIFY_DIR, 'fbyt', sid, 'fbyt.dat')
@@ -386,6 +446,11 @@ def harvest_inits(sid):
     for txt in texts:
         fv._merge_forecasts(fc, fv.parse_forecasts(txt, techs={'FBYT'}))
     envmap = _live_env_cycles(sid)
+    bpath = os.path.join(fv.VERIFY_DIR, 'bdeck', sid, f"b{sid.lower()}.latest.dat")
+    best = {}
+    if os.path.exists(bpath):
+        with open(bpath, 'r', errors='ignore') as fh:
+            best = fv.parse_best(fh.read())
     inits = {}
     for (_tech, init), taus in fc.items():
         if 0 not in taus:
@@ -395,7 +460,8 @@ def harvest_inits(sid):
         env_dtg, src = envmap.get(dtg, (dtg, 'assumed'))
         inits[dtg] = {'dtg': dtg, 'lat': float(la), 'lon': float(lo),
                       'vmax': float(vv) if np.isfinite(vv) and vv > 0 else 25.0,
-                      'env_dtg': env_dtg, 'env_src': src}
+                      'env_dtg': env_dtg, 'env_src': src,
+                      'v_trend24': _obs_pre_init_trend(best, init)}
     return dict(sorted(inits.items()))
 
 
