@@ -2805,7 +2805,7 @@ def fetch_rap_data(extent):
     Fetches MSLP from the RAP model.
     Robustly handles variable name changes and forces Lat/Lon generation.
     """
-    logging.info("Fetching RAP model data for Isobars...")
+    logging.info("Fetching RAP model data (MSLP feeds the pressure centers)...")
     try:
         buffer = 3.0
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer] 
@@ -4304,29 +4304,6 @@ def generate_ohio_weather_map():
         except Exception as _e:
             logging.warning(f"METAR/buoy obs blend skipped: {_e}")
 
-    '''# ==========================================
-    # 2.5 PRESSURE GRID (Isobar Optimized - MOVED AFTER AX INIT)
-    # ==========================================
-    if grid_p is not None:
-        print("• Plotting Isobars...", end=" ", flush=True)
-        try:
-            # Thinned lines (0.7) and lowered alpha (0.6)
-            cs_iso_fine = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 0.5), 
-                                     colors="black", linewidths=0.7, alpha=0.6, 
-                                     zorder=1.6, transform=ccrs.PlateCarree())
-            if clip_patch: cs_iso_fine.set_clip_path(clip_patch)
-            
-            cs_iso_label = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 2.0), 
-                                      alpha=0, transform=ccrs.PlateCarree())
-            clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=9, fmt='%1.0f', 
-                                    use_clabeltext=True, zorder=1.7)
-            
-            for label in clabels_iso: 
-                label.set_color('white')
-                label.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-            print("Done. ✅")
-        except Exception as e:
-             print(f"Error plotting isobars: {e} ❌")'''
 
     # ==========================================
     # 3. PLOT INITIALIZATION & BASE GEOGRAPHY
@@ -4407,36 +4384,7 @@ def generate_ohio_weather_map():
     else:
         print("• Skipping Temp (No Data) ⚪")
     
-    # --- PLOT ISOBARS ---
-    if grid_p is not None:
-        print("• Plotting Isobars...", end=" ", flush=True)
-        try:
-            # The obs blend above injects raw METAR pressure into grid_p in
-            # place, so every reporting station sits as a local extremum. At a
-            # 0.5 mb interval each one closed into its own bullseye. Smooth
-            # immediately BEFORE contouring -- the same rule
-            # weather_maps.draw_isobars uses (sigma=3.0), which is why the CONUS
-            # maps running the same blend never showed them -- and draw at 2 mb
-            # so a residual wobble cannot close a ring.
-            _iso_p = gaussian_filter(grid_p, sigma=3.0)
-            cs_iso_fine = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 2.0),
-                                     colors="black", linewidths=0.8, alpha=1.0, zorder=1.6, transform=ccrs.PlateCarree())
-            if clip_patch: cs_iso_fine.set_clip_path(clip_patch)
-            
-            # Label every other drawn isobar so wide states do not carry a
-            # number on every line.
-            cs_iso_label = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 4.0), alpha=0, transform=ccrs.PlateCarree())
-            clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=10, fmt='%1.0f hPa', use_clabeltext=True, zorder=1.7)
-            
-            for label in clabels_iso: 
-                label.set_color('white')
-                label.set_path_effects([pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
-            print("Done. ✅")
-        except Exception as e:
-             print(f"Error: {e} ❌")
-             logging.warning(f"Isobar plotting error: {e}")
-    else:
-        print("• Skipping Isobars (No Data) ⚪")
+    # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
     # --- WPC PRESSURE CENTERS ---
     try: 
@@ -4834,7 +4782,6 @@ def generate_ohio_weather_map():
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='green', mew=1.5, ms=8, ls='None', label='Dew Pt / Feels Like'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='#4682B4', mew=1.5, ms=8, ls='None', label='Pressure / Wind'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='gray', mew=1.5, ms=8, ls='None', label='Condition'),
-        mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='Isobar (RAP Model)'),
         mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
         # Base-geography swatch for the GDOT/Census urban-area footprint that

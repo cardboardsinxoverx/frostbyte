@@ -2401,7 +2401,7 @@ def fetch_rap_data(extent):
     Fetches MSLP from the RAP model.
     Robustly handles variable name changes and forces Lat/Lon generation.
     """
-    logging.info("Fetching RAP model data for Isobars...")
+    logging.info("Fetching RAP model data (MSLP feeds the pressure centers)...")
     try:
         buffer = 3.0
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer] 
@@ -3316,15 +3316,7 @@ def generate_georgia_weather_map():
         except Exception as e:
             logging.error(f"Marine Plotting Error: {e}")
 
-    if grid_p is not None:
-        try:
-            cs_iso_fine = ax.contour(grid_px, grid_py, grid_p, levels=np.arange(900, 1100, 0.5), 
-                                     colors="#0E2914", linewidths=1.5, alpha=0.9, zorder=3.5, transform=ccrs.PlateCarree())
-            cs_iso_fine.set_clip_path(clip_patch)
-            cs_iso_label = ax.contour(grid_px, grid_py, grid_p, levels=np.arange(900, 1100, 2.0), alpha=0, transform=ccrs.PlateCarree())
-            clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=10, fmt='%1.0f', colors='white', use_clabeltext=True, zorder=3.6)
-            for label in clabels_iso: label.set_path_effects([pe.withStroke(linewidth=2.5, foreground="#0E2914")])
-        except: pass
+    # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
     try: 
         rap_pack = (rap_lat, rap_lon, rap_p)
@@ -3631,7 +3623,6 @@ def generate_georgia_weather_map():
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='green', mew=1.5, ms=8, ls='None', label='Dew Pt / Feels Like'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='#6495ED', mew=1.5, ms=8, ls='None', label='Pressure / Wind'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='gray', mew=1.5, ms=8, ls='None', label='Condition'),
-        mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='Isobar (RAP Model)'),
         mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
     ]

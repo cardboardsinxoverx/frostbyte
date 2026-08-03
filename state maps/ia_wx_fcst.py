@@ -2128,21 +2128,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             refl_vals = np.where(gaussian_filter(np.nan_to_num(refl.values), sigma=1.5) < 5, np.nan, gaussian_filter(np.nan_to_num(refl.values), sigma=1.5))
             safe_clip(ax.contourf(lons, lats, refl_vals, levels=np.arange(5, 80, 5), cmap=rain_cmap, alpha=0.6, zorder=2.0, transform=ccrs.PlateCarree(), extend='max'))
 
-        if nam_overlays.get('mslp') is not None:
-            mslp = nam_overlays['mslp'].squeeze()
-            
-            # --- FIX: MSLP ISOBAR MATH ---
-            raw_vals = mslp.values
-            if np.nanmax(raw_vals) > 2000:
-                raw_vals = raw_vals / 100.0
-                
-            mslp_smoothed = gaussian_filter(raw_vals, sigma=1.0)
-            
-            try: x, y = mslp.longitude, mslp.latitude
-            except: x, y = mslp.x, mslp.y
-            
-            cs_fine = ax.contour(x, y, mslp_smoothed, levels=np.arange(900, 1100, 0.5), colors="#0E2914", linewidths=0.7, alpha=0.6, zorder=1.6, transform=ccrs.PlateCarree())
-            safe_clip(cs_fine)
+        # (MSLP isobar contours removed -- the field still feeds the H/L pressure centers.)
 
     if forecast_data_dict.get('temp') is not None:
         t_data = forecast_data_dict['temp'].squeeze()
@@ -2363,7 +2349,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     #     corner of the map frame, Station Flight Rules flush bottom-right
     #     (watermark moves to 'tr' to match).  The legend corners are
     #     pre-reserved in plan_card_slots, so no card sits under them.
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
     leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=8, bbox_to_anchor=(0.0, 1.0), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.7, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
     leg.set_zorder(100)
     for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
