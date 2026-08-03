@@ -2153,10 +2153,15 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             nn_idx = distance_transform_edt(nan_mask, return_distances=False, return_indices=True)
             t_data = t_data.copy(data=t_vals[tuple(nn_idx)])
 
-        t_min = int(np.nanmin(t_data))
-        t_max = int(np.nanmax(t_data))
-        cf = ax.contourf(t_data.x, t_data.y, t_data, levels=np.arange(t_min, t_max + 2, 2),
-                         cmap=temp_cmap, norm=temp_norm, alpha=0.50, zorder=1.5, transform=sfc_crs, extend='both')
+        # A 2 degF band interval over this field meant dozens of stacked
+        # semi-transparent polygons; every shared band edge composited
+        # twice and read as a thin darker seam, so the fill came out a mat
+        # of squiggles instead of a gradient (neither antialiased=False nor
+        # edgecolor='face' helps -- the seam IS the overlap). One gouraud
+        # mesh paints the same cmap/norm as a continuous field: no band
+        # polygons, so no seams.
+        cf = ax.pcolormesh(t_data.x, t_data.y, t_data, cmap=temp_cmap, norm=temp_norm,
+                           shading='gouraud', alpha=0.50, zorder=1.5, transform=sfc_crs)
         safe_clip(cf)
         
         temp_lines = ax.contour(t_data.x, t_data.y, t_data, levels=np.arange(-100, 130, 10), 

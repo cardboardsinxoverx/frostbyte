@@ -320,6 +320,13 @@ COUNTY_BORDER_COLOR = "#00158D"# Medium Gray
 MAJOR_ROAD_COLOR = '#8B0000'   # *** DARK RED (The signature look) ***
 SECONDARY_ROAD_COLOR = "#6D3A00" # Lighter Red/Brown
 
+# Mesonet air-temp squares and road-temp circles are REFERENCE clutter -- a
+# field of dozens of little chips whose job is the temperature gradient at a
+# glance, not any one reading. Held under the station cards at this alpha they
+# still show the pattern, without a stray mesonet chip reading as loudly as a
+# city's own card sitting on top of it.
+MESO_MARKER_ALPHA = 0.55
+
 # Text & Box Styles
 FONT_FAMILY = 'DejaVu Sans'
 # The "City Badge" style (Black box, White text, Square corners)
@@ -4358,15 +4365,22 @@ def generate_south_carolina_weather_map():
     normalized_stops = [((v - min_val) / (max_val - min_val), c) for v, c in color_stops_data]
     cmap = mcolors.LinearSegmentedColormap.from_list('custom_cmap', normalized_stops)
     norm = Normalize(vmin=min_val, vmax=max_val)
-    boundaries = np.arange(-100, 131, 2)
     print("Done. ✅")
 
     # --- PLOT TEMPERATURE ---
     if grid_z is not None:
         print("• Plotting Temperature Contours...", end=" ", flush=True)
         try:
-            contour_plot = ax.contourf(grid_x, grid_y, grid_z, levels=boundaries, cmap=cmap, norm=norm, 
-                                       transform=ccrs.PlateCarree(), zorder=1.5, alpha=0.50, extend='both')
+            # A 2 degF band interval over this field meant dozens of stacked
+            # semi-transparent polygons; every shared band edge composited
+            # twice and read as a thin darker seam, so the fill came out a mat
+            # of squiggles instead of a gradient (neither antialiased=False nor
+            # edgecolor='face' helps -- the seam IS the overlap). One gouraud
+            # mesh paints the same cmap/norm as a continuous field: no band
+            # polygons, so no seams.
+            contour_plot = ax.pcolormesh(grid_x, grid_y, grid_z, cmap=cmap, norm=norm,
+                                         shading='gouraud', transform=ccrs.PlateCarree(),
+                                         zorder=1.5, alpha=0.50)
             if clip_patch: contour_plot.set_clip_path(clip_patch)
             
             # grid_z carries the same in-place METAR blend as the pressure
@@ -4400,8 +4414,13 @@ def generate_south_carolina_weather_map():
     # SPC convective/fire outlooks now live on the dedicated ga_spc.py map.
 
     if grid_u is not None:
+        # Black barb on a thin house-cyan outline: the black shaft reads against
+        # the pale terrain and radar greens the purple used to disappear into,
+        # and the blue rim keeps it legible where the fill goes dark.
         barb_plot = ax.barbs(grid_x[::30, ::30], grid_y[::30, ::30], grid_u[::30, ::30], grid_v[::30, ::30], 
-                             color="#8000A7", length=6, linewidth=2.0, transform=ccrs.PlateCarree(), zorder=6, alpha=0.7)
+                             color='black', length=6, linewidth=2.0, transform=ccrs.PlateCarree(), zorder=6, alpha=0.7)
+        barb_plot.set_path_effects([pe.withStroke(linewidth=3.4, foreground='#00BFFF'),
+                                    pe.Normal()])
         if clip_patch: barb_plot.set_clip_path(clip_patch)
 
     ax.add_feature(cfeature.COASTLINE, edgecolor='navy', linewidth=0.8, zorder=3)
@@ -4520,7 +4539,7 @@ def generate_south_carolina_weather_map():
         
         # Reduced linewidth to 0.4 for a cleaner look
         ax.scatter(lon, lat, s=73, c="#1900FF", marker='s', 
-                   edgecolors='black', linewidth=0.4, 
+                   edgecolors='black', linewidth=0.4, alpha=MESO_MARKER_ALPHA,
                    transform=ccrs.PlateCarree(), zorder=9.5)
 
         rgba = cmap(norm(temp))
@@ -4528,7 +4547,7 @@ def generate_south_carolina_weather_map():
 
         if temp_int not in glossy_icon_cache:
             icon_arr = create_glossy_square_icon(color_hex, size=MESO_ICON_SIZE_PX)
-            glossy_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MESO_ZOOM)
+            glossy_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MESO_ZOOM, alpha=MESO_MARKER_ALPHA)
         
         ab = AnnotationBbox(glossy_icon_cache[temp_int], (lon, lat), 
                             frameon=False, pad=0, zorder=10)
@@ -4538,7 +4557,7 @@ def generate_south_carolina_weather_map():
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
                           fontsize=3.5, fontweight='bold', color='white',
-                          ha='center', va='center', 
+                          ha='center', va='center', alpha=MESO_MARKER_ALPHA,
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke as well
         t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
@@ -4563,7 +4582,7 @@ def generate_south_carolina_weather_map():
         
         # Reduced linewidth to 0.4
         ax.scatter(lon, lat, s=73, c="#9C00A1", marker='o', 
-                   edgecolors='black', linewidth=0.4, 
+                   edgecolors='black', linewidth=0.4, alpha=MESO_MARKER_ALPHA,
                    transform=ccrs.PlateCarree(), zorder=9.5)
         
         rgba = cmap(norm(temp))
@@ -4571,7 +4590,7 @@ def generate_south_carolina_weather_map():
         
         if temp_int not in marble_icon_cache:
             icon_arr = create_glossy_round_icon(color_hex, size=MARBLE_SIZE_PX)
-            marble_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MARBLE_ZOOM)
+            marble_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MARBLE_ZOOM, alpha=MESO_MARKER_ALPHA)
             
         ab = AnnotationBbox(marble_icon_cache[temp_int], (lon, lat),
                             frameon=False, pad=0, zorder=10)
@@ -4581,7 +4600,7 @@ def generate_south_carolina_weather_map():
         
         t_label = ax.text(lon, lat, f"{temp_int}", 
                           fontsize=3.5, fontweight='bold', color='white',
-                          ha='center', va='center', 
+                          ha='center', va='center', alpha=MESO_MARKER_ALPHA,
                           transform=ccrs.PlateCarree(), zorder=11, clip_on=True)
         # Thinned out the stroke
         t_label.set_path_effects([pe.withStroke(linewidth=0.75, foreground='black'), pe.Normal()])
@@ -4798,7 +4817,8 @@ def generate_south_carolina_weather_map():
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='green', mew=1.5, ms=8, ls='None', label='Dew Pt / Feels Like'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='#4682B4', mew=1.5, ms=8, ls='None', label='Pressure / Wind'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='gray', mew=1.5, ms=8, ls='None', label='Condition'),
-        mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
+        mlines.Line2D([], [], color='black', marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)',
+                      path_effects=[pe.withStroke(linewidth=3.4, foreground='#00BFFF'), pe.Normal()]),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
         # Base-geography swatch for the GDOT/Census urban-area footprint that
         # tints the terrain under the cities (zorder 0.6). Drawn here a touch
