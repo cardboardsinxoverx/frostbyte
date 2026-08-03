@@ -5716,7 +5716,8 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(_section_header(
             "State Picker",
             "Click a bright state to aim the map cards at it, a dim one for "
-            "its climate report, or an amber dot for a city 7-day poster."), 1)
+            "its climate report, or an amber dot for a city 7-day poster. "
+            "Scroll to zoom, drag to pan, double-click to reset."), 1)
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)

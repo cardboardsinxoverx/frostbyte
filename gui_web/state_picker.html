@@ -63,18 +63,37 @@ var CITIES = [
   {city:"Biloxi, MS",       lat:30.40, lon:-88.89}
 ];
 var IDLE = "state picker &#8212; bright states carry the full suite; any state " +
-           "takes a climate report; amber dots are 7-day poster cities";
+           "takes a climate report; amber dots are 7-day poster cities " +
+           "&#183; scroll to zoom, drag to pan";
 
 /* --------------------------------------------------------------- geometry */
-var EXT = [-127, -64, 22, 52], GRAT = 10;
+/* EXT is the full CONUS frame; `view` is the zoomed/panned window the canvas
+   actually shows. Everything (drawing AND picking) goes through lon2x/x2lon,
+   so zooming is just mutating `view`. */
+var EXT = [-127, -64, 22, 52];
+var view = EXT.slice();
+var MAXZ = 8;                       // wheel zoom cap (full frame = 1x)
 var cv = document.getElementById("map");
 var readout = document.getElementById("readout");
 var ctx = cv.getContext("2d");
 var W = 0, H = 0, DPR = 1;
-function lon2x(lon){ return (lon - EXT[0]) / (EXT[1] - EXT[0]) * W; }
-function lat2y(lat){ return (EXT[3] - lat) / (EXT[3] - EXT[2]) * H; }
-function x2lon(px){ return EXT[0] + px / W * (EXT[1] - EXT[0]); }
-function y2lat(py){ return EXT[3] - py / H * (EXT[3] - EXT[2]); }
+function lon2x(lon){ return (lon - view[0]) / (view[1] - view[0]) * W; }
+function lat2y(lat){ return (view[3] - lat) / (view[3] - view[2]) * H; }
+function x2lon(px){ return view[0] + px / W * (view[1] - view[0]); }
+function y2lat(py){ return view[3] - py / H * (view[3] - view[2]); }
+function zoomLevel(){ return (EXT[1] - EXT[0]) / (view[1] - view[0]); }
+/* Gridline spacing follows the zoom so the graticule stays useful. */
+function gratStep(){
+  var span = view[1] - view[0];
+  return span > 40 ? 10 : span > 18 ? 5 : span > 8 ? 2 : 1;
+}
+function clampView(){
+  var sx = view[1] - view[0], sy = view[3] - view[2];
+  if (view[0] < EXT[0]) { view[0] = EXT[0]; view[1] = EXT[0] + sx; }
+  if (view[1] > EXT[1]) { view[1] = EXT[1]; view[0] = EXT[1] - sx; }
+  if (view[2] < EXT[2]) { view[2] = EXT[2]; view[3] = EXT[2] + sy; }
+  if (view[3] > EXT[3]) { view[3] = EXT[3]; view[2] = EXT[3] - sy; }
+}
 var CITY_R = 5;
 
 function fit() {
@@ -151,10 +170,11 @@ function render() {
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = "rgba(0,191,255,.07)"; ctx.lineWidth = 1;
   ctx.beginPath();
-  for (var lon = Math.ceil(EXT[0] / GRAT) * GRAT; lon <= EXT[1]; lon += GRAT) {
+  var grat = gratStep();
+  for (var lon = Math.ceil(view[0] / grat) * grat; lon <= view[1]; lon += grat) {
     ctx.moveTo(lon2x(lon), 0); ctx.lineTo(lon2x(lon), H);
   }
-  for (var lat = Math.ceil(EXT[2] / GRAT) * GRAT; lat <= EXT[3]; lat += GRAT) {
+  for (var lat = Math.ceil(view[2] / grat) * grat; lat <= view[3]; lat += grat) {
     ctx.moveTo(0, lat2y(lat)); ctx.lineTo(W, lat2y(lat));
   }
   ctx.stroke();
@@ -208,13 +228,64 @@ function pickAt(px, py) {
   return null;
 }
 
+function idleText(){
+  var z = zoomLevel();
+  if (z <= 1.01) return IDLE;
+  return "<span class='k'>zoom &#215;" + (z >= 3 ? Math.round(z) : z.toFixed(1)) +
+         "</span> &#8212; scroll to zoom, drag to pan, double-click to reset " +
+         "&#183; bright states carry the full suite; amber dots are 7-day cities";
+}
+
+/* --------------------------------------------------- zoom / pan / select */
+var panning = false, dragged = false, panX = 0, panY = 0;
+
+cv.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  var f = e.deltaY < 0 ? 1.25 : 0.8;
+  var z = zoomLevel() * f;
+  if (z < 1) f /= z;                       // never wider than the full frame
+  if (z > MAXZ) f *= MAXZ / z;             // cap how deep the wheel goes
+  if (Math.abs(f - 1) < 1e-3) return;
+  var lon = x2lon(e.offsetX), lat = y2lat(e.offsetY);
+  view[0] = lon - (lon - view[0]) / f;  view[1] = lon + (view[1] - lon) / f;
+  view[2] = lat - (lat - view[2]) / f;  view[3] = lat + (view[3] - lat) / f;
+  clampView();
+  readout.innerHTML = idleText();
+  render();
+}, {passive: false});
+
+cv.addEventListener("mousedown", function (e) {
+  if (e.button !== 0) return;
+  panning = true; dragged = false; panX = e.offsetX; panY = e.offsetY;
+});
+window.addEventListener("mouseup", function () { panning = false; });
+cv.addEventListener("dblclick", function () {
+  view = EXT.slice();
+  readout.innerHTML = IDLE;
+  render();
+});
+
 cv.addEventListener("mousemove", function (e) {
+  if (panning && zoomLevel() > 1.01) {
+    var dx = e.offsetX - panX, dy = e.offsetY - panY;
+    if (dragged || dx * dx + dy * dy > 16) {   // 4px before a click becomes a drag
+      dragged = true;
+      var sx = (view[1] - view[0]) / W, sy = (view[3] - view[2]) / H;
+      view[0] -= dx * sx; view[1] -= dx * sx;
+      view[2] += dy * sy; view[3] += dy * sy;
+      clampView();
+      panX = e.offsetX; panY = e.offsetY;
+      cv.style.cursor = "grabbing";
+      render();
+      return;
+    }
+  }
   var t = pickAt(e.offsetX, e.offsetY);
   var key = t ? t.key : null;
   if (key !== hover) {
     hover = key;
     cv.style.cursor = t ? "pointer" : "crosshair";
-    if (!t) readout.innerHTML = IDLE;
+    if (!t) readout.innerHTML = idleText();
     else if (t.kind === "city")
       readout.innerHTML = "<span class='amber'>&#9656; " + t.c.city +
         "</span>&nbsp; broadcast-style 7-day poster &#8212; click to select the city";
@@ -230,9 +301,11 @@ cv.addEventListener("mousemove", function (e) {
   }
 });
 cv.addEventListener("mouseleave", function () {
-  if (hover !== null) { hover = null; readout.innerHTML = IDLE; render(); }
+  panning = false;
+  if (hover !== null) { hover = null; readout.innerHTML = idleText(); render(); }
 });
 cv.addEventListener("click", function (e) {
+  if (dragged) { dragged = false; return; }   // a pan is not a pick
   var t = pickAt(e.offsetX, e.offsetY);
   if (!t) return;
   flash = t.key; flashT0 = performance.now();
