@@ -1097,6 +1097,36 @@ SCRIPT_FILES = {
     "oh_spc": "state maps/oh_spc.py",
     "oh_wwa": "state maps/oh_wwa.py",
     "oh_ndfd_fcst": "state maps/oh_wx_fcst.py",
+    "tx_md": "state maps/tx_md.py",
+    "tx_wpc": "state maps/tx_wpc.py",
+    "ca_md": "state maps/ca_md.py",
+    "ca_wpc": "state maps/ca_wpc.py",
+    "mt_md": "state maps/mt_md.py",
+    "mt_wpc": "state maps/mt_wpc.py",
+    "mn_md": "state maps/mn_md.py",
+    "mn_wpc": "state maps/mn_wpc.py",
+    "ok_md": "state maps/ok_md.py",
+    "ok_wpc": "state maps/ok_wpc.py",
+    "va_md": "state maps/va_md.py",
+    "va_wpc": "state maps/va_wpc.py",
+    "wv_md": "state maps/wv_md.py",
+    "wv_wpc": "state maps/wv_wpc.py",
+    "ks_md": "state maps/ks_md.py",
+    "ks_wpc": "state maps/ks_wpc.py",
+    "ne_md": "state maps/ne_md.py",
+    "ne_wpc": "state maps/ne_wpc.py",
+    "co_md": "state maps/co_md.py",
+    "co_wpc": "state maps/co_wpc.py",
+    "mo_md": "state maps/mo_md.py",
+    "mo_wpc": "state maps/mo_wpc.py",
+    "ar_md": "state maps/ar_md.py",
+    "ar_wpc": "state maps/ar_wpc.py",
+    "ia_md": "state maps/ia_md.py",
+    "ia_wpc": "state maps/ia_wpc.py",
+    "il_md": "state maps/il_md.py",
+    "il_wpc": "state maps/il_wpc.py",
+    "oh_md": "state maps/oh_md.py",
+    "oh_wpc": "state maps/oh_wpc.py",
     "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
@@ -5790,7 +5820,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
         # WWAs). Each is a drop-down menu-button: pick one of the split-suite
-        # states (GA, FL, AL, MS, LA) and it generates immediately, independent
+        # states and it generates immediately, independent
         # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
@@ -5803,7 +5833,7 @@ class WeatherLauncherApp(QMainWindow):
             _b = _menu_btn(f"SPC Outlook D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
                            lambda code, d=_d: self.on_generate_state_spc(code, d))
             _b.setToolTip(f"Day-{_d} SPC convective + fire-weather outlook, framed on "
-                          f"the state — pick a state (GA, FL, AL, MS, LA, PA)")
+                          f"the state — pick any state in the menu")
             spc_btns.append(_b)
         spc_b = spc_btns[0]
         wwa_b = _menu_btn("Convective  ▾", self._SPECIALTY_STATE_ITEMS,
@@ -5824,7 +5854,7 @@ class WeatherLauncherApp(QMainWindow):
         md_b = _menu_btn("Mesoscale Disc  ▾", self._SPECIALTY_STATE_ITEMS,
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
-                        "pick a state (GA, FL, AL, MS, LA, PA)")
+                        "pick any state in the menu")
         for _b in spc_btns:
             c2.addWidget(_b)
         c2.addWidget(wwa_b)
@@ -5840,7 +5870,7 @@ class WeatherLauncherApp(QMainWindow):
                               lambda code, d=_d: self.on_generate_state_ero(code, d))
             ero_b.setToolTip(
                 f"WPC Day-{_d} Excessive Rainfall Outlook (flash-flood risk), "
-                f"framed on the state — pick a state (GA, FL, AL, MS, LA, PA)")
+                f"framed on the state — pick any state in the menu")
             c2.addWidget(ero_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
         sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
