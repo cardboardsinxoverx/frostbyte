@@ -1,3 +1,8 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FrostByte &#183; Weather School</title>
 <style>
   :root{
@@ -437,6 +442,8 @@
     *{animation-duration:0.001ms !important;scroll-behavior:auto}
   }
 </style>
+</head>
+<body>
 
 <!-- ============ TOP BAR ============ -->
 <header class="topbar">
@@ -1368,7 +1375,7 @@
 
     <div class="prose">
       <h2>The mountain problem</h2>
-      <p>There's a catch. A barometer in Denver always reads about <code>850 hPa</code> &#8212; not because a permanent storm sits over Colorado, but because Denver is <b>1.6 km up the pressure ladder</b> from Module 01. Raw <b>station pressure</b> mostly measures <em>elevation</em>, not weather. To make a map where highs and lows actually mean something, every station's reading is corrected to what it <em>would be</em> at sea level: <b>mean sea-level pressure</b> (MSLP).</p>
+      <p>There's a catch. A barometer in Denver always reads about <code>835 hPa</code> &#8212; not because a permanent storm sits over Colorado, but because Denver is <b>1.6 km up the pressure ladder</b> from Module 01. Raw <b>station pressure</b> mostly measures <em>elevation</em>, not weather. To make a map where highs and lows actually mean something, every station's reading is corrected to what it <em>would be</em> at sea level: <b>mean sea-level pressure</b> (MSLP).</p>
     </div>
 
     <!-- ALTIMETRY LAB -->
@@ -2491,7 +2498,7 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+      <div class="seg"><button class="btn" data-goto="svort">Next: vorticity &amp; shortwaves &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -2543,7 +2550,7 @@
             <div class="seg" id="hh-act">
               <button data-a="rest" aria-pressed="true">Resting</button>
               <button data-a="work" aria-pressed="false">Working</button>
-              <button data-a="hard" aria-pressed="false">Hard labour</button>
+              <button data-a="hard" aria-pressed="false">Hard labor</button>
             </div>
           </div>
           <div class="readouts">
@@ -2720,7 +2727,7 @@
 
       <div class="defn">
         <span class="term">Frostbite is a clock, not a threshold</span>
-        <p>Wind chill charts have a second axis people miss: <b>time to frostbite on exposed skin</b>. At &#8722;15&#176;F wind chill you have about 30 minutes; at &#8722;35&#176;F, about 10; at &#8722;60&#176;F, five. The forecast isn't telling you whether it's dangerous &#8212; it's telling you <em>how long</em> you have.</p>
+        <p>Wind chill charts have a second axis people miss: <b>time to frostbite on exposed skin</b>. At &#8722;15&#176;F wind chill you have about 30 minutes; at &#8722;35&#176;F, about 10; at &#8722;50&#176;F, five. The forecast isn't telling you whether it's dangerous &#8212; it's telling you <em>how long</em> you have.</p>
       </div>
 
       <p>And the danger that actually fills emergency rooms: <b>cold + exertion + a heart</b>. Cold constricts vessels and raises blood pressure; heavy exertion (shoveling wet snow, pushing a car) spikes demand; cold air can also constrict coronary arteries. Snow-shoveling deaths spike within hours of heavy snowfall, and they are overwhelmingly <b>cardiac</b>, not hypothermic.</p>
@@ -3099,7 +3106,7 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Track complete &#8212; back to the map</button></div>
+      <div class="seg"><button class="btn" data-goto="rdual">Next: dual-pol &amp; hydrometeor ID &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -3182,7 +3189,106 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-back>&#8592; Synoptic track complete &#8212; back to the map</button></div>
+      <div class="seg"><button class="btn" data-goto="sfgen">Next: frontogenesis &amp; deformation &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SYNOPTIC S6: FRONTOGENESIS & DEFORMATION ============ -->
+<div class="view" id="view-sfgen">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">SYNOPTIC S6</span><span class="eyebrow">Kinematics</span></div>
+      <h1>Frontogenesis &amp; Deformation</h1>
+      <p class="sub">Fronts are not permanent features that drift around the map. The wind field builds them and the wind field destroys them, on a timescale of hours &#8212; and one angle decides which.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead">Module 08 taught you to <em>recognize</em> a front. This lesson asks the harder question: <b>where do fronts come from?</b> A front is nothing but a tight temperature gradient. Anything that packs the isotherms closer together is <b>frontogenesis</b>; anything that spreads them apart is <b>frontolysis</b>. The flow pattern that does this best is the one that looks, on a chart, like it is doing nothing at all.</p>
+
+      <div class="defn">
+        <span class="term">The col, and its two axes</span>
+        <p>Between two highs and two lows sits a <b>col</b> &#8212; a saddle point. There is no rotation there and no convergence into it, but the flow is far from idle: air is pulled apart along one axis and squeezed together along the perpendicular one. The stretching axis is the <b>axis of dilatation</b>; the squeezing one is the axis of contraction. This is <b>pure deformation</b>, and it is the most frontogenetic pattern in the atmosphere.</p>
+      </div>
+
+      <div class="defn">
+        <span class="term">The forty-five degree rule</span>
+        <p>Here is the part worth carrying around. Whether that deformation <em>builds</em> a front or <em>destroys</em> one depends entirely on the angle <b>&beta;</b> between the <b>isotherms</b> and the <b>axis of dilatation</b>:</p>
+      </div>
+
+      <div class="eqn">
+        <span class="ex">1/|&nabla;T| &#183; d|&nabla;T|/dt &nbsp;=&nbsp; (E/2) &#183; cos 2&beta;</span>
+        <span class="note">E is the deformation magnitude. The sign lives entirely in <b>cos 2&beta;</b>: isotherms within <b>45&#176;</b> of the dilatation axis are <b>sharpened</b>; beyond 45&#176; they are <b>smeared out</b>; at exactly 45&#176; the two effects cancel and the gradient is momentarily steady. Note the word <em>momentarily</em> &#8212; it matters more than it looks, and the lab below is about to make you care.</span>
+      </div>
+
+      <p>That is why two cols on the same chart, with identical wind patterns, can produce a sharpening front in one place and a dissolving one in the other. The wind field is the same. The isotherms are lying at a different angle across it.</p>
+
+      <div class="defn">
+        <span class="term">Why this forecasts weather and not just gradients</span>
+        <p>A sharpening temperature gradient throws the <b>thermal wind relationship</b> from Module S2 out of balance faster than geostrophic adjustment can keep up. The atmosphere's response is an <b>ageostrophic direct circulation</b> across the front: <b>rising on the warm side, sinking on the cold side</b>. That rising branch is narrow, it is forced, and it does not care whether the air is convectively unstable. It is the mechanism behind the intense banded precipitation on the cold side of a deepening low &#8212; the single band of heavy snow that sets up a hundred miles from the surface low and refuses to move.</p>
+      </div>
+    </div>
+
+    <!-- FRONTOGENESIS LAB -->
+    <div class="lab" id="lab-fg">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Deformation Table</span>
+        <span class="s">Instrument S6&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-fg" aria-label="A col-shaped deformation flow with its dilatation and contraction axes, overlaid with a family of isotherms that crowd together or spread apart as the isotherm angle is rotated relative to the dilatation axis."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Isotherm angle to the dilatation axis <span class="v" id="fg-b-v">20&#176;</span></label>
+            <input type="range" id="fg-b" min="0" max="90" step="1" value="20" aria-label="Angle between the isotherms and the axis of dilatation, degrees">
+          </div>
+          <div class="ctl">
+            <label>Hours of deformation <span class="v" id="fg-h-v">9 h</span></label>
+            <input type="range" id="fg-h" min="0" max="18" step="1" value="9" aria-label="Hours the deformation field has been acting">
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">&beta; now</span><span class="val" id="fg-bnow">&#8212;</span></div>
+            <div class="ro"><span class="k">cos 2&beta; now</span><span class="val" id="fg-cos">&#8212;</span></div>
+            <div class="ro"><span class="k">Gradient, elapsed</span><span class="val" id="fg-grad">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="fg-verdict"><b>Swing the isotherms through 45&#176;</b>Watch the sign of cos 2&beta; flip. Then watch what the angle itself does as the hours run &#8212; it will not stay where you put it.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Park the angle at <b>0&#176;</b> &#8212; isotherms lying right along the dilatation axis &#8212; and run the clock out: the gradient gains about half again its strength in twelve hours, which is how a frontal zone assembles itself out of a broad baroclinic region overnight.</p>
+
+      <div class="fieldnote">
+        <span class="ic">Now the interesting part</span>
+        <p>Set the angle to exactly <b>45&#176;</b> and run the clock. By the rule you just learned nothing should happen &#8212; and instead the gradient climbs about 18% in twelve hours. Watch the <b>&beta; now</b> readout to see why: <b>the isotherms do not hold the angle you gave them.</b> The same deformation that squeezes the gradient also rotates the isotherms, always toward the dilatation axis. Start at 45&#176; and within a few hours you are at 30&#176;, which is frontogenetic, and it runs away from there.</p>
+        <p>So the 45&#176; rule is an <b>instantaneous</b> test, and the thing it is testing keeps moving. The dilatation axis is an <em>attractor</em>: given enough time, pure deformation sharpens a gradient at every starting orientation except a perfect 90&#176;, and 90&#176; is an unstable balance that any real atmosphere will knock off. That is the honest reason deformation zones are such reliable places to look for fronts &#8212; not that they sometimes sharpen gradients, but that they are almost always in the process of getting around to it.</p>
+      </div>
+
+      <p>Set <b>90&#176;</b> to see the one exception: isotherms square across the dilatation axis get pulled apart and stay pulled apart, the gradient decaying toward nothing. That is a front being erased, and it is the configuration to look for when a model insists on a boundary your chart says is dissolving.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>Deformation is only one of the three terms in the full frontogenesis function &#8212; the others are <b>confluence</b> and the <b>tilting</b> of vertical temperature gradients into the horizontal, and there is a diabatic term on top of that for latent heat and surface fluxes. The reason deformation gets taught first is that it dominates in the mid-troposphere where fronts actually organize, and because the 45&#176; rule is something you can apply to a chart by eye in about two seconds. Look at the 850 mb chart, find the col, note which way the isotherms run through it, and you have the answer before the model tells you.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">850 hPa temperature and wind</span><span class="pd">The level where frontal zones organize &#8212; isotherms and the flow pattern on the same chart.</span></div>
+        <div class="prod"><span class="pn">Thickness overlay</span><span class="pd">Thickness lines are isotherms of the mean layer temperature; the same 45&#176; rule reads directly off them.</span></div>
+        <div class="prod"><span class="pn">Cross-section</span><span class="pd">Slice across a sharpening zone to see the direct circulation and the banded ascent it forces.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="sthick">Back to: thickness &amp; the thermal wind &#8594;</button><button class="btn" data-back>&#8592; Synoptic track complete</button></div>
     </div>
   </div>
 </div>
@@ -3659,7 +3765,7 @@
     <div class="prose">
       <p>A few groups deserve a closer look, because they hide more than they show.</p>
 
-      <p><b>Wind</b> is <span class="mono">dddffKT</span> &#8212; direction in tens of degrees <em>true</em> (not magnetic), speed in knots, with <span class="mono">G</span> plus a number for gusts. <span class="mono">00000KT</span> is calm. <span class="mono">VRB</span> means the direction won't settle, and a trailing <span class="mono">180V240</span> tells you the direction is swinging across a 60-degree arc &#8212; the signature of a light, unstable, or frontal wind.</p>
+      <p><b>Wind</b> is <span class="mono">dddffKT</span> &#8212; direction in degrees <em>true</em> (not magnetic), rounded to the nearest ten, speed in knots, with <span class="mono">G</span> plus a number for gusts. <span class="mono">00000KT</span> is calm. <span class="mono">VRB</span> means the direction won't settle, and a trailing <span class="mono">180V240</span> tells you the direction is swinging across a 60-degree arc &#8212; the signature of a light, unstable, or frontal wind.</p>
 
       <p><b>Visibility</b> in the US is statute miles, written as fractions when it's bad: <span class="mono">1/4SM</span>, <span class="mono">1/2SM</span>, <span class="mono">2SM</span>, and <span class="mono">10SM</span> for ten or more. Most of the world reports meters instead, where <span class="mono">9999</span> means ten kilometers or more and <span class="mono">0800</span> means 800 m of fog. <span class="mono">R15/2000FT</span> is <b>runway visual range</b>: a transmissometer looking down runway 15 measured 2000 feet &#8212; a machine's answer to a question a human eye can't answer precisely in fog.</p>
 
@@ -4099,7 +4205,7 @@
           </div>
           <div class="ctl">
             <label>Prevailing visibility <span class="v" id="no-vis-v">10 sm</span></label>
-            <input type="range" id="no-vis" min="0" max="20" step="1" value="20">
+            <input type="range" id="no-vis" min="0" max="100" step="1" value="100">
           </div>
           <div class="ctl">
             <label>Present weather</label>
@@ -5561,7 +5667,7 @@
 
       <div class="defn">
         <span class="term">K, Total Totals, and SWEAT</span>
-        <p><b>K Index</b> is about <b>moisture depth</b>, not buoyancy: it combines the 850&#8211;500 mb lapse rate, the 850 mb dew point, and the 700 mb dew point depression. High K means a deep moist column, which favors heavy rain and ordinary thunderstorms &#8212; and it deliberately punishes a dry layer at 700 mb. <b>Total Totals</b> adds a vertical totals term and a cross totals term to blend lapse rate with low-level moisture; above 50 means storms are likely, above 55 severe. <b>SWEAT</b> is the outlier: it folds in <b>wind shear and veering</b> as well as instability, which makes it the only classic index that knows anything about storm organization.</p>
+        <p><b>K Index</b> is about <b>moisture depth</b>, not buoyancy: it combines the 850&#8211;500 mb lapse rate, the 850 mb dew point, and the 700 mb dew point depression. High K means a deep moist column, which favors heavy rain and ordinary thunderstorms &#8212; and it deliberately punishes a dry layer at 700 mb. <b>Total Totals</b> adds a vertical totals term and a cross totals term to blend lapse rate with low-level moisture; 44 and up means thunderstorms, around 50 brings isolated severe into play, above 55 numerous severe. <b>SWEAT</b> is the outlier: it folds in <b>wind shear and veering</b> as well as instability, which makes it the only classic index that knows anything about storm organization.</p>
       </div>
 
       <p>The reason to learn all five rather than one is that they <b>disagree in informative ways</b>. A high K with a weak Lifted Index says deep moisture but little buoyancy &#8212; flooding rain, not hail. A strong Lifted Index with a low K says a skinny, explosive profile &#8212; high-based storms with wind. And a big SWEAT on a modest Total Totals is telling you that the shear, not the instability, is the story.</p>
@@ -5610,7 +5716,7 @@
 
     <div class="fieldnote">
       <span class="ic">Field note</span>
-      <p>Every one of these indices is <b>surface-parcel based</b> except Showalter, which means all of them are fooled by a shallow cold pool. On a morning after a storm complex, a stable 500-meter layer of outflow will produce a benign Lifted Index over a violently unstable atmosphere sitting just above it. That is the elevated-storm case, and it is why the schoolhouse teaches you to compute a <b>most-unstable parcel</b> rather than trust the surface. The index is a summary, and every summary discards something.</p>
+      <p>Only the <b>Lifted Index</b> lifts a surface parcel &#8212; which is exactly why a shallow cold pool fools it. On the morning after a storm complex, a stable 500-meter layer of outflow gives you a benign LI sitting over a violently unstable atmosphere just above it. But K, Total Totals and SWEAT never touch the surface at all: they are built from 850, 700 and 500 mb, so the outflow is invisible to them and they keep screaming. <b>That disagreement is the diagnosis.</b> A benign LI under a high K and TT is the signature of an <b>elevated storm</b>, and Showalter &#8212; lifting from 850 &#8212; sides with the indices that can still see the unstable air. It is also why the schoolhouse teaches you to compute a <b>most-unstable parcel</b> rather than trust the surface. The index is a summary, and every summary discards something.</p>
     </div>
 
     <div class="tiein">
@@ -6045,7 +6151,115 @@
     </div>
 
     <div class="prose" style="padding-bottom:40px">
-      <div class="seg"><button class="btn" data-goto="ltwilight">Next: sun, moon &amp; sea &#8594;</button></div>
+      <div class="seg"><button class="btn" data-goto="vwbgt">Next: WBGT &amp; flag conditions &#8594;</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ VALUES V4: WBGT & FLAG CONDITIONS ============ -->
+<div class="view" id="view-vwbgt">
+  <div class="wrap">
+    <div class="lesson-hero">
+      <button class="backlink" data-back>&#8592; Course map</button>
+      <div class="kicker"><span class="num">VALUES V4</span><span class="eyebrow">Computed value</span></div>
+      <h1>WBGT &amp; Flag Conditions</h1>
+      <p class="sub">The only weather number that routinely stops a training schedule. Three thermometers go in, one temperature comes out, and a colored flag tells several thousand people how long they are allowed to work.</p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="prose">
+      <p class="lead"><b>Wet Bulb Globe Temperature</b> is not a comfort index and it is not the heat index. It is a <b>work-authorization number</b>. The heat index asks what the weather feels like in the shade; WBGT asks whether a body doing a specific amount of work in this specific air, sun and wind can still shed the heat it is making. That is why the number is computed from three separate thermometers instead of one, and why the answer changes with the color of the sky.</p>
+
+      <div class="defn">
+        <span class="term">Three thermometers, three different jobs</span>
+        <p>The <b>dry bulb</b> is ordinary air temperature in the shade. The <b>natural wet bulb</b> is a wetted wick left in the actual wind and actual sun &#8212; deliberately <em>not</em> aspirated and <em>not</em> shaded, because it is meant to measure how well real sweat can really evaporate out there. The <b>black globe</b> is a matte black copper sphere with a thermometer at its center; it integrates everything radiating at you &#8212; sun, sky, and hot pavement. Weight them and you get the number.</p>
+      </div>
+
+      <div class="eqn">
+        <span class="ex">WBGT = 0.7 &times; T<sub>nwb</sub> &nbsp;+&nbsp; 0.2 &times; T<sub>globe</sub> &nbsp;+&nbsp; 0.1 &times; T<sub>dry</sub></span>
+        <span class="note">That is the outdoor form, with a solar load. With no sun &#8212; indoors, or outdoors after dark &#8212; the globe absorbs the sun's share and the dry bulb drops out entirely: <b>WBGT = 0.7 T<sub>nwb</sub> + 0.3 T<sub>globe</sub></b>.</span>
+      </div>
+
+      <div class="defn">
+        <span class="term">Why the wet bulb carries seventy percent</span>
+        <p>Once air temperature climbs past skin temperature, conduction, convection and radiation all stop cooling you and start <em>heating</em> you. <b>Evaporating sweat is the only cooling path left</b>, and the natural wet bulb is a direct measurement of how well that path is working. Close it &#8212; raise the humidity &#8212; and the body has nothing left. That is the whole reason a humid 88&#176;F day is more dangerous than a dry 100&#176;F day, and it is why air temperature alone gets only <b>ten percent</b> of the vote.</p>
+      </div>
+
+      <p>The globe's twenty percent is the sun. Move the same people from open ground into shade and the globe temperature falls twenty or thirty degrees while the air temperature barely moves &#8212; which is why "work in the shade" is a real mitigation and not just advice.</p>
+    </div>
+
+    <!-- WBGT LAB -->
+    <div class="lab" id="lab-wb">
+      <div class="lab-head">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="t">The Flag Deck</span>
+        <span class="s">Instrument V4&#183;A</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-canvas-wrap">
+          <canvas class="lab-canvas" id="cv-wb" aria-label="A vertical WBGT scale banded into the five heat-condition flag categories with a marker at the computed value, beside a stacked bar showing how much each of the three thermometers contributes to the total."></canvas>
+        </div>
+        <div class="lab-side">
+          <div class="ctl">
+            <label>Dry bulb <span class="v" id="wb-td-v">95 F</span></label>
+            <input type="range" id="wb-td" min="60" max="120" step="1" value="95" aria-label="Dry bulb air temperature, degrees Fahrenheit">
+          </div>
+          <div class="ctl">
+            <label>Natural wet bulb <span class="v" id="wb-tw-v">78 F</span></label>
+            <input type="range" id="wb-tw" min="50" max="95" step="1" value="78" aria-label="Natural wet bulb temperature, degrees Fahrenheit">
+          </div>
+          <div class="ctl">
+            <label>Black globe <span class="v" id="wb-tg-v">115 F</span></label>
+            <input type="range" id="wb-tg" min="60" max="150" step="1" value="115" aria-label="Black globe temperature, degrees Fahrenheit">
+          </div>
+          <div class="ctl">
+            <label>Solar load</label>
+            <div class="seg" id="wb-env">
+              <button data-e="0" aria-pressed="true">Outdoors, sun</button>
+              <button data-e="1" aria-pressed="false">Shade / indoors</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <label>Work rate</label>
+            <div class="seg" id="wb-work">
+              <button data-w="0" aria-pressed="false">Easy</button>
+              <button data-w="1" aria-pressed="true">Moderate</button>
+              <button data-w="2" aria-pressed="false">Hard</button>
+            </div>
+          </div>
+          <div class="readouts">
+            <div class="ro"><span class="k">WBGT</span><span class="val" id="wb-out">&#8212;</span></div>
+            <div class="ro"><span class="k">Flag</span><span class="val" id="wb-flag">&#8212;</span></div>
+            <div class="ro"><span class="k">Work / rest</span><span class="val" id="wb-wr">&#8212;</span></div>
+            <div class="ro"><span class="k">Water</span><span class="val" id="wb-h2o">&#8212;</span></div>
+          </div>
+          <div class="verdict" id="wb-verdict"><b>Hold the air still and raise the wet bulb</b>Leave the dry bulb where it is and walk the natural wet bulb up ten degrees. The air never got hotter &#8212; but the flag will climb, because you closed the only cooling path the body has left.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="prose">
+      <p>Two experiments worth running. First, set the dry bulb to 100&#176;F with the wet bulb down at 72&#176;F, then drop the dry bulb to 88&#176;F and push the wet bulb up to 84&#176;F: the reading goes from <b>84.4&#176;F green</b> to <b>88.6&#176;F red</b>. The air got twelve degrees <em>cooler</em> and the flag got two categories worse.</p>
+
+      <p>Second, and this one is a trap worth springing on yourself: switch the solar-load button to shade while leaving all three thermometers where they are. The number goes <em>up</em>. That is correct and it is the point &#8212; dropping the dry-bulb term and giving the globe 0.3 instead of 0.2 does not cool anybody down. <b>Shade works by lowering the globe reading</b>, not by changing the weights. So now walk the globe down toward the air temperature, which is what actually happens when you step under a tarp, and watch the flag fall back.</p>
+    </div>
+
+    <div class="fieldnote">
+      <span class="ic">Field note</span>
+      <p>The natural wet bulb is <b>not</b> the psychrometric wet bulb off a sling psychrometer, and the two are not interchangeable &#8212; a sling is whirled to force ventilation and is kept shaded, while the natural wet bulb is left exposed to whatever wind and sun actually exist. On a calm sunny day the natural wet bulb reads several degrees higher. Substituting one for the other is the most common way a WBGT gets computed wrong, and it errs on the <em>dangerous</em> side: it under-reports the stress. The flag ladder and work/rest cycles here follow <b>TB MED 507</b> heat-stress guidance for acclimatized personnel; unacclimatized troops, anyone in body armor or MOPP, and anyone in their first days in theater carry an effective penalty of several degrees on top of the measured number.</p>
+    </div>
+
+    <div class="tiein">
+      <div class="tiein-head"><span class="live">See it live</span><b>in FrostByte</b></div>
+      <div class="tiein-grid">
+        <div class="prod"><span class="pn">Surface analysis</span><span class="pd">Temperature and dew point across the region &#8212; the two fields the wet bulb depends on.</span></div>
+        <div class="prod"><span class="pn">Meteograms</span><span class="pd">Watch the heat build through the day and find the hour the flag is going to change.</span></div>
+        <div class="prod"><span class="pn">Impact thresholds</span><span class="pd">The same idea one lesson back: a forecast becomes a decision the moment it crosses a published number.</span></div>
+      </div>
+    </div>
+
+    <div class="prose" style="padding-bottom:40px">
+      <div class="seg"><button class="btn" data-goto="hheat">Related: heat &amp; the body &#8594;</button><button class="btn" data-goto="ltwilight">Next: sun, moon &amp; sea &#8594;</button></div>
     </div>
   </div>
 </div>
@@ -6428,7 +6642,8 @@
     {n:"S2", id:"sthick", title:"Thickness & the Thermal Wind", obj:"Why cold columns are short, warm columns are tall, and the jet stream has no choice but to exist.", tags:["Thickness","540 line","Shear"], ready:true},
     {n:"S3", id:"sjet", title:"Jet Streaks & Their Quadrants", obj:"The fast cores inside the jet, and the four quadrants that decide where surface lows are born.", tags:["Jet streak","Divergence"], ready:true},
     {n:"S4", id:"stopdown", title:"The Top-Down Method", obj:"The forecaster's workflow: start at 300 hPa and interrogate every level down to the surface.", tags:["300\u2192sfc","Workflow"], ready:true, flag:true},
-    {n:"S5", id:"svort", title:"Vorticity & Shortwaves", obj:"Spin in the flow, the waves that carry it, and why 'vort max' is forecaster shorthand for trouble.", tags:["Vorticity","Shortwaves","PVA"], ready:true}
+    {n:"S5", id:"svort", title:"Vorticity & Shortwaves", obj:"Spin in the flow, the waves that carry it, and why 'vort max' is forecaster shorthand for trouble.", tags:["Vorticity","Shortwaves","PVA"], ready:true},
+    {n:"S6", id:"sfgen", title:"Frontogenesis & Deformation", obj:"Where fronts actually come from. A col, two axes, and the forty-five degree rule that decides whether a front is being built or erased.", tags:["Deformation","45&#176; rule","Banded snow"], ready:true}
   ];
   renderCards(MODULES, document.getElementById("mapGrid"), "MODULE");
   renderCards(TROPICAL, document.getElementById("trackGrid"), "TROPICAL");
@@ -6496,7 +6711,8 @@
   var VALUES = [
     {n:"V1", id:"vdalt", title:"Density Altitude", obj:"The altitude the aircraft thinks it is at. Two corrections, and a hot afternoon that moves a mountain airfield four thousand feet uphill.", tags:["Pressure alt","Hot and high"], ready:true, flag:true},
     {n:"V2", id:"vwind", title:"Crosswind Components", obj:"Splitting a wind into the part that helps and the part that fights you &#8212; one trigonometric step that decides whether an airport is usable.", tags:["Headwind","30&#176; rule","Tailwind"], ready:true},
-    {n:"V3", id:"vimpact", title:"Impact Thresholds", obj:"The step that makes a forecast worth issuing: not what the weather will be, but at what number it stops someone from working.", tags:["Thresholds","Go / no-go"], ready:true}
+    {n:"V3", id:"vimpact", title:"Impact Thresholds", obj:"The step that makes a forecast worth issuing: not what the weather will be, but at what number it stops someone from working.", tags:["Thresholds","Go / no-go"], ready:true},
+    {n:"V4", id:"vwbgt", title:"WBGT &amp; Flag Conditions", obj:"Three thermometers weighted into one number, and the flag ladder that turns it into a work/rest cycle. The wet bulb gets seventy percent of the vote &#8212; here is why.", tags:["WBGT","Flag conditions","Work/rest"], ready:true}
   ];
   renderCards(VALUES, document.getElementById("valGrid"), "VALUES");
   var SEA = [
@@ -6578,6 +6794,7 @@
     svort:{code:"MOAF-1043 &middot; 1041", goal:"Analyze and interpret a vorticity chart.",
       std:"Complete requirement within 30 minutes of chart receipt. Explain meteorological reasoning for placement of features.",
       refs:[AHRENS,"Air Force Weather Training Package, Analysis and Prognosis",STULL]},
+    sfgen:{ext:true, note:"No standalone MOAF event. Frontal <i>analysis</i> is MOAF-1045 and forecasting mesoscale features is MOAF-1038, but neither one teaches the kinematics that put the front there. FrostByte adds it because the 45&#176; rule is the fastest way to read a col on an 850 mb chart, and because frontogenetic banding is the mechanism behind the snow band the model keeps moving."},
     hheat:{ext:true, note:"Human heat physiology sits outside the METOC syllabus &mdash; the schoolhouse teaches the atmosphere, not the body in it. FrostByte adds it because a WBGT number is useless if you cannot say what it does to a person."},
     hmeds:{ext:true, note:"No MOAF counterpart. General education, not medical advice."},
     hcold:{ext:true, note:"No MOAF counterpart. The cold-side companion to the heat lesson."},
@@ -6679,6 +6896,10 @@
     vwind:{code:"MSO-2202", goal:"Compute meteorological values &mdash; crosswind, headwind and tailwind components.",
       std:"Compute meteorological values without error.",
       refs:["NAVMETOCCOMINST 3141.2_ (Surface Meteorological Observation Procedures)","Aerographer&#8217;s Mate Third Class METOC Training Manual"],
+      phase:"Phase 2000 &middot; Meteorological Surface Observations stage"},
+    vwbgt:{code:"MSO-2202", goal:"Compute meteorological values &mdash; wet bulb globe temperature, and the heat condition flag it sets.",
+      std:"Compute meteorological values without error.",
+      refs:["NAVMETOCCOMINST 3141.2_ (Surface Meteorological Observation Procedures)","TB MED 507 / AFPAM 48-152 (Heat Stress Control and Heat Casualty Management)","Aerographer&#8217;s Mate Third Class METOC Training Manual"],
       phase:"Phase 2000 &middot; Meteorological Surface Observations stage"},
     vimpact:{code:"MIA-2950 &middot; 2952", goal:"State the physical METOC effect on the land and air domains and how they affect operations; identify METOC thresholds associated with mission/operations.",
       std:"Pass an exam with 80% accuracy.",
@@ -6880,7 +7101,7 @@
   })();
 
   /* ---------------- router ---------------- */
-  var CRUMB = {hub:"COURSE MAP", crosswalk:"REFERENCE \u00b7 KEESLER CROSSWALK", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF", aship:"MARINE \u00b7 A3 SHIP & BUOY", nanal:"ANALYSIS \u00b7 N1 HAND ANALYSIS", nobs:"ANALYSIS \u00b7 N2 OBSERVING", nsfc:"ANALYSIS \u00b7 N3 SURFACE CHART", nupper:"ANALYSIS \u00b7 N4 UPPER-AIR", nqc:"ANALYSIS \u00b7 N5 QUALITY CONTROL", nbrief:"ANALYSIS \u00b7 N6 BRIEFING", nraob:"ANALYSIS \u00b7 N7 RAWINSONDE CODE", mnwp:"MODELS \u00b7 M1 NWP", mmos:"MODELS \u00b7 M2 MOS", mregime:"MODELS \u00b7 M3 REGIME", mblock:"MODELS \u00b7 M4 BLOCKING", mglobal:"MODELS \u00b7 M5 CIRCULATION", mprog:"MODELS \u00b7 M6 PROGNOSIS", fturb:"HAZARDS \u00b7 F1 TURBULENCE", ficing:"HAZARDS \u00b7 F2 ICING", fobstr:"HAZARDS \u00b7 F3 OBSTRUCTIONS", fpirep:"HAZARDS \u00b7 F4 PIREPS", fwwa:"HAZARDS \u00b7 F5 WARNINGS", flocal:"HAZARDS \u00b7 F6 LOCAL CIRCULATIONS", uindices:"SOUNDING \u00b7 U1 INDICES", uconv:"SOUNDING \u00b7 U2 CONVECTIVE TEMP", uavia:"SOUNDING \u00b7 U3 AVIATION", vdalt:"VALUES \u00b7 V1 DENSITY ALTITUDE", vwind:"VALUES \u00b7 V2 CROSSWIND", vimpact:"VALUES \u00b7 V3 THRESHOLDS", ltwilight:"SUN &amp; SEA \u00b7 L1 TWILIGHT", lmoon:"SUN &amp; SEA \u00b7 L2 MOON", ltide:"SUN &amp; SEA \u00b7 L3 TIDES", lsurf:"SUN &amp; SEA \u00b7 L4 SURF"};
+  var CRUMB = {hub:"COURSE MAP", crosswalk:"REFERENCE \u00b7 KEESLER CROSSWALK", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", sfgen:"SYNOPTIC \u00b7 S6 FRONTOGENESIS", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF", aship:"MARINE \u00b7 A3 SHIP & BUOY", nanal:"ANALYSIS \u00b7 N1 HAND ANALYSIS", nobs:"ANALYSIS \u00b7 N2 OBSERVING", nsfc:"ANALYSIS \u00b7 N3 SURFACE CHART", nupper:"ANALYSIS \u00b7 N4 UPPER-AIR", nqc:"ANALYSIS \u00b7 N5 QUALITY CONTROL", nbrief:"ANALYSIS \u00b7 N6 BRIEFING", nraob:"ANALYSIS \u00b7 N7 RAWINSONDE CODE", mnwp:"MODELS \u00b7 M1 NWP", mmos:"MODELS \u00b7 M2 MOS", mregime:"MODELS \u00b7 M3 REGIME", mblock:"MODELS \u00b7 M4 BLOCKING", mglobal:"MODELS \u00b7 M5 CIRCULATION", mprog:"MODELS \u00b7 M6 PROGNOSIS", fturb:"HAZARDS \u00b7 F1 TURBULENCE", ficing:"HAZARDS \u00b7 F2 ICING", fobstr:"HAZARDS \u00b7 F3 OBSTRUCTIONS", fpirep:"HAZARDS \u00b7 F4 PIREPS", fwwa:"HAZARDS \u00b7 F5 WARNINGS", flocal:"HAZARDS \u00b7 F6 LOCAL CIRCULATIONS", uindices:"SOUNDING \u00b7 U1 INDICES", uconv:"SOUNDING \u00b7 U2 CONVECTIVE TEMP", uavia:"SOUNDING \u00b7 U3 AVIATION", vdalt:"VALUES \u00b7 V1 DENSITY ALTITUDE", vwind:"VALUES \u00b7 V2 CROSSWIND", vimpact:"VALUES \u00b7 V3 THRESHOLDS", vwbgt:"VALUES \u00b7 V4 WBGT & FLAGS", ltwilight:"SUN &amp; SEA \u00b7 L1 TWILIGHT", lmoon:"SUN &amp; SEA \u00b7 L2 MOON", ltide:"SUN &amp; SEA \u00b7 L3 TIDES", lsurf:"SUN &amp; SEA \u00b7 L4 SURF"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -11778,7 +11999,7 @@
      MARINE A3 -- shared marine helpers
      ===================================================================== */
   function beaufort(kt){
-    var B=[[1,0,"Calm"],[3,1,"Light air"],[6,2,"Light breeze"],[10,3,"Gentle breeze"],
+    var B=[[0.9,0,"Calm"],[3,1,"Light air"],[6,2,"Light breeze"],[10,3,"Gentle breeze"],
            [16,4,"Moderate breeze"],[21,5,"Fresh breeze"],[27,6,"Strong breeze"],
            [33,7,"Near gale"],[40,8,"Gale"],[47,9,"Strong gale"],[55,10,"Storm"],
            [63,11,"Violent storm"],[999,12,"Hurricane force"]];
@@ -12281,31 +12502,24 @@
     var COVER=["SKC","FEW","SCT","BKN","OVC"];
     var WX=[
       {c:"",     n:"none",         vis:null},
-      {c:"RA",   n:"rain",         vis:6},
-      {c:"TSRA", n:"thunderstorm", vis:4},
-      {c:"FG",   n:"fog",          vis:0},
-      {c:"SN",   n:"snow",         vis:2}
+      {c:"RA",   n:"rain",         vis:60},
+      {c:"TSRA", n:"thunderstorm", vis:40},
+      {c:"FG",   n:"fog",          vis:2},
+      {c:"SN",   n:"snow",         vis:20}
     ];
-    var st={sky:2, base:30, vis:20, wx:0}, bound=false, lastCat=null;
-    function visSM(){ var v=st.vis; return v>=20?10 : v>=16?(v-10) : v>=10?(v-8)/2 : v/10*1.5; }
+    // st.vis is TENTHS of a statute mile, so the slider and the encoded group cannot drift.
+    var st={sky:2, base:30, vis:100, wx:0}, bound=false, lastCat=null;
+    function visSM(){ return st.vis/10; }
     function ceiling(){ return (st.sky>=3) ? st.base*100 : null; }   // only BKN/OVC are ceilings
-    function category(){
-      var c = ceiling(), v = visSM();
-      var byC = c===null ? "VFR" : c<500 ? "LIFR" : c<1000 ? "IFR" : c<3000 ? "MVFR" : "VFR";
-      var byV = v<1 ? "LIFR" : v<3 ? "IFR" : v<5 ? "MVFR" : "VFR";
-      var rank={VFR:0,MVFR:1,IFR:2,LIFR:3};
-      return rank[byC]>=rank[byV] ? byC : byV;                        // whichever is worse
-    }
-    function catColor(c){
-      return c==="VFR"?"rgba(52,211,153,0.95)" : c==="MVFR"?"rgba(0,191,255,0.95)"
-           : c==="IFR"?"rgba(255,106,69,0.95)" : "rgba(255,80,140,0.95)";
-    }
+    // Category comes from the shared catVC/CATC the Decoder Bench uses -- one ladder, one answer.
     function visStr(){
       var v=visSM();
       if(v>=10) return "10SM";
       if(v>=1) return (Math.round(v*2)/2).toString().replace(".5"," 1/2")+"SM";
+      if(v>=0.75) return "3/4SM";
       if(v>=0.5) return "1/2SM";
-      return "1/4SM";
+      if(v>=0.25) return "1/4SM";
+      return "M1/4SM";
     }
     function groups(){
       var g=[{t:"METAR",d:"routine hourly report"},
@@ -12368,17 +12582,20 @@
       var skyG=g[WX[st.wx].c?6:5];
       ctx.font="10.5px ui-monospace, monospace"; ctx.fillStyle="rgba(157,179,201,0.9)";
       ctx.fillText(skyG.d, 12, y+26);
-      var cat=category();
-      ctx.fillStyle=catColor(cat); ctx.font="700 12px ui-monospace, monospace";
+      var cat=catVC(visSM(), ceiling());
+      ctx.fillStyle=CATC[cat]; ctx.font="700 12px ui-monospace, monospace";
       ctx.fillText(cat, 12, y+46);
       ctx.fillStyle="rgba(99,121,143,0.9)"; ctx.font="10px ui-monospace, monospace";
-      ctx.fillText("&#8212; set by "+((ceiling()!==null && (cat==="LIFR"||cat==="IFR"||cat==="MVFR") &&
-        ({VFR:0,MVFR:1,IFR:2,LIFR:3})[cat] >= ({VFR:0,MVFR:1,IFR:2,LIFR:3})[(visSM()<1?"LIFR":visSM()<3?"IFR":visSM()<5?"MVFR":"VFR")])
-        ? "the ceiling" : "visibility"), 12+ctx.measureText(cat).width+16, y+46);
+      // Which field is limiting? Ask the shared ladder twice -- once with the ceiling alone,
+      // once with the visibility alone -- instead of keeping a second copy of the thresholds.
+      var RANK={VFR:0,MVFR:1,IFR:2,LIFR:3};
+      var byC=catVC(10, ceiling()), byV=catVC(visSM(), null);
+      ctx.fillText("&#8212; set by "+(RANK[byC]>=RANK[byV] && RANK[byC]>0 ? "the ceiling" : "visibility"),
+        12+ctx.measureText(cat).width+16, y+46);
       // readouts
       var el, c=ceiling();
       if((el=document.getElementById("no-ceil"))) el.textContent = c===null ? "none" : c.toLocaleString()+" ft";
-      if((el=document.getElementById("no-cat"))){ el.textContent=cat; el.style.color=catColor(cat); }
+      if((el=document.getElementById("no-cat"))){ el.textContent=cat; el.style.color=CATC[cat]; }
       if((el=document.getElementById("no-sky-v"))) el.textContent=["clear","few","scattered","broken","overcast"][st.sky];
       if((el=document.getElementById("no-base-v"))) el.textContent=(st.base*100).toLocaleString()+" ft";
       if((el=document.getElementById("no-vis-v"))) el.textContent=visStr().replace("SM"," sm");
@@ -13466,10 +13683,12 @@
     var st={top:12, prof:0}, bound=false;
     function tempAt(kft){                              // deg C at a given thousand feet
       if(st.prof===0) return 15 - kft*2.0;
-      // warm nose: a thin above-freezing layer near 7 kft over a subfreezing surface layer
-      if(kft<3) return -4 + kft*0.3;
-      if(kft<9) return -3.1 + (kft-3)*1.4;             // rises through zero
-      return 5.3 - (kft-9)*2.6;
+      // warm nose: an above-freezing layer between about 2,500 and 7,000 ft, sitting on a
+      // shallow subfreezing surface layer. Shallow is the whole point -- deepen the cold
+      // layer and the drops have time to refreeze, which is sleet, not freezing rain.
+      if(kft<2.5) return -5 + kft*2.0;                 // -5 at the surface, 0 at 2,500 ft
+      if(kft<5)   return (kft-2.5)*1.2;                // the nose, peaking near +3 at 5 kft
+      return 3.0 - (kft-5)*1.4;                        // back through 0 near 7,100 ft
     }
     function draw(){
       var f=fit(cv,0.58), ctx=f.ctx, W=f.w, H=f.h;
@@ -13504,8 +13723,10 @@
       else if(tMid<-20){ type="none -- glaciated"; col="rgba(52,211,153,0.95)"; }
       else if(tMid>-8){ type="clear / mixed"; col="rgba(255,106,69,0.95)"; }
       else { type="rime"; col="rgba(255,176,32,0.95)"; }
-      var warmNose = st.prof===1 && base<9 && top>3;
-      if(warmNose && tMid>-10){ type="freezing rain (SLD)"; col="rgba(255,80,140,0.95)"; }
+      // SLD only when the aircraft is IN the subfreezing layer beneath the nose, with rain
+      // falling into it from the warm layer above. Above the nose it is ordinary icing.
+      var warmNose = st.prof===1 && base<2.5;
+      if(warmNose && tMid<0 && tMid>-10){ type="freezing rain (SLD)"; col="rgba(255,80,140,0.95)"; }
       ctx.font="9.5px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="middle";
       ctx.fillStyle=col; ctx.fillText(type, padL+6, Y(top)-9);
       // axes
@@ -14297,12 +14518,12 @@
       ctx.fillText(("0"+st.rwy).slice(-2), 0, L-18);
       // wind vector, from the wind's direction relative to the runway
       var rad=c.ang*Math.PI/180;
-      var wx=Math.sin(rad), wy=-Math.cos(rad);       // unit vector the wind blows TOWARD
+      var wx=Math.sin(rad), wy=-Math.cos(rad);       // unit vector the wind blows FROM
       var mag=L*0.85*(st.spd/45);
       ctx.strokeStyle="rgba(0,191,255,0.9)"; ctx.lineWidth=2.4;
-      ctx.beginPath(); ctx.moveTo(-wx*mag, -wy*mag); ctx.lineTo(0,0); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(wx*mag, wy*mag); ctx.lineTo(0,0); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0,0);
-      ctx.lineTo(-wx*10-wy*6, -wy*10+wx*6); ctx.lineTo(-wx*10+wy*6, -wy*10-wx*6);
+      ctx.lineTo(wx*10-wy*6, wy*10+wx*6); ctx.lineTo(wx*10+wy*6, wy*10-wx*6);
       ctx.closePath(); ctx.fillStyle="rgba(0,191,255,0.9)"; ctx.fill();
       // components
       var hwL=L*0.85*(c.hw/45), xwL=L*0.85*(c.xw/45);
@@ -14422,6 +14643,309 @@
         var r=document.getElementById("vi-"+k);
         if(r) r.addEventListener("input", function(){ st[k]=+this.value; draw(); });
       });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB S6 -- THE DEFORMATION TABLE (frontogenesis and the 45-degree rule)
+     Pure deformation u = A x, v = -A y. A passive scalar advected by it has
+     the exact solution T(x,y,t) = T0(x e^-At, y e^At), so the isotherm angle
+     and spacing below are solved, not sketched:
+       |grad T|(t)/|grad T|(0) = sqrt( e^-2At sin^2 b + e^2At cos^2 b )
+     whose t=0 derivative is A cos 2b -- the classic (E/2) cos 2b with E=2A.
+     ===================================================================== */
+  var Fgen = (function(){
+    var cv=document.getElementById("cv-fg");
+    var st={b:20, hr:9}, bound=false;
+    var A=1e-5;                                   // s^-1, a representative mid-level value
+    function At(){ return A*st.hr*3600; }
+    function ratio(){
+      var b=st.b*Math.PI/180, e=Math.exp(At());
+      return Math.sqrt(Math.sin(b)*Math.sin(b)/(e*e) + Math.cos(b)*Math.cos(b)*e*e);
+    }
+    // The isotherms do not hold their angle: deformation rotates them toward the
+    // dilatation axis. beta(t) is that angle now, and cos 2*beta(t) is exactly
+    // (1/G)dG/dt / A at time t -- so the 45-degree rule is an INSTANTANEOUS test,
+    // re-applied to a target that keeps moving.
+    function betaT(){
+      var b=st.b*Math.PI/180, e=Math.exp(At());
+      return Math.atan2(Math.sin(b)/e, e*Math.cos(b));
+    }
+    function draw(){
+      var f=fit(cv,0.62), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+      var cx=W*0.40, cy=H/2, R=Math.min(W*0.36, H*0.44);
+      var b=st.b*Math.PI/180, e=Math.exp(At()), bt=betaT(), c2=Math.cos(2*bt), rat=ratio();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(cx-R*1.15, cy-R*1.15, R*2.3, R*2.3); ctx.clip();
+      // --- the col: streamlines xy = const ---
+      ctx.strokeStyle="rgba(120,170,210,0.15)"; ctx.lineWidth=1;
+      [0.05,0.14,0.30,0.52,0.82].forEach(function(k){
+        [[1,1],[-1,1],[1,-1],[-1,-1]].forEach(function(s){
+          ctx.beginPath(); var first=true;
+          for(var x=0.04;x<=1.5;x+=0.02){
+            var y=k/x; if(y>1.5) { first=true; continue; }
+            var px=cx+s[0]*x*R, py=cy-s[1]*y*R;
+            if(first){ ctx.moveTo(px,py); first=false; } else ctx.lineTo(px,py);
+          }
+          ctx.stroke();
+        });
+      });
+      // --- isotherms: faint at t=0, solid at t ---
+      function family(dx,dy,spacing,style,width,dash){
+        var nx=-dy, ny=dx;                        // unit normal to the isotherms
+        ctx.strokeStyle=style; ctx.lineWidth=width; ctx.setLineDash(dash);
+        for(var k=-7;k<=7;k++){
+          var ox=nx*spacing*k, oy=ny*spacing*k;
+          ctx.beginPath();
+          ctx.moveTo(cx+ox-dx*R*1.7, cy-(oy-dy*R*1.7));
+          ctx.lineTo(cx+ox+dx*R*1.7, cy-(oy+dy*R*1.7));
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+      var sp0=R*0.30;
+      family(Math.cos(b), Math.sin(b), sp0, "rgba(142,164,186,0.30)", 1, [3,4]);
+      // deformed: direction (e cos b, sin b / e), renormalized; spacing shrinks by the gradient ratio
+      var ux=e*Math.cos(b), uy=Math.sin(b)/e, un=Math.hypot(ux,uy);
+      var warm = c2>0.02, cool = c2<-0.02;
+      family(ux/un, uy/un, sp0/rat,
+             warm ? "rgba(255,106,69,0.95)" : cool ? "rgba(0,191,255,0.90)" : "rgba(142,164,186,0.85)",
+             2.1, []);
+      ctx.restore();
+      // --- the two axes, drawn over the field ---
+      function axis(x0,y0,x1,y1,col,outward){
+        ctx.strokeStyle=col; ctx.lineWidth=1.8; ctx.setLineDash([6,4]);
+        ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.stroke(); ctx.setLineDash([]);
+        var dx=(x1-x0), dy=(y1-y0), L=Math.hypot(dx,dy); dx/=L; dy/=L;
+        [[x0,y0,-1],[x1,y1,1]].forEach(function(p){
+          var s=outward?p[2]:-p[2], hx=p[0]+dx*s*0, hy=p[1]+dy*s*0;
+          ctx.beginPath();
+          ctx.moveTo(hx+dx*s*9, hy+dy*s*9);
+          ctx.lineTo(hx-dy*5 , hy+dx*5);
+          ctx.lineTo(hx+dy*5 , hy-dx*5);
+          ctx.closePath(); ctx.fillStyle=col; ctx.fill();
+        });
+      }
+      axis(cx-R*1.05, cy, cx+R*1.05, cy, "rgba(52,211,153,0.85)", true);   // dilatation: air pulled apart
+      axis(cx, cy-R*1.05, cx, cy+R*1.05, "rgba(255,176,32,0.75)", false);  // contraction: air squeezed in
+      ctx.font="9px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(52,211,153,0.95)"; ctx.fillText("AXIS OF DILATATION", cx, cy+6);
+      // --- side panel ---
+      var bx=cx+R*1.22, bw=W-bx-12;
+      if(bw>96){
+        ctx.textAlign="left"; ctx.textBaseline="top";
+        ctx.font="9px ui-monospace, monospace"; ctx.fillStyle="rgba(142,164,186,0.95)";
+        ctx.fillText("GRADIENT AFTER "+st.hr+" H", bx, 16);
+        // a bar: 0.5x to 2x on a log scale
+        var by=34, bh=12, lo=Math.log(0.5), hi=Math.log(2.0);
+        var fr=clamp((Math.log(rat)-lo)/(hi-lo), 0, 1);
+        ctx.fillStyle="rgba(120,170,210,0.14)"; ctx.fillRect(bx,by,bw,bh);
+        var mid=bw*((0-lo)/(hi-lo));
+        ctx.fillStyle = warm?"rgba(255,106,69,0.9)":cool?"rgba(0,191,255,0.85)":"rgba(142,164,186,0.7)";
+        var x0=Math.min(mid,bw*fr), x1=Math.max(mid,bw*fr);
+        ctx.fillRect(bx+x0, by, Math.max(1,x1-x0), bh);
+        ctx.strokeStyle="rgba(228,238,248,0.55)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(bx+mid,by-3); ctx.lineTo(bx+mid,by+bh+3); ctx.stroke();
+        ctx.font="8.5px ui-monospace, monospace"; ctx.fillStyle="rgba(142,164,186,0.85)";
+        ctx.fillText("no change", bx+mid-24, by+bh+6);
+        ctx.font="700 15px ui-monospace, monospace";
+        ctx.fillStyle = warm?"rgba(255,106,69,0.95)":cool?"rgba(0,191,255,0.95)":"rgba(142,164,186,0.95)";
+        ctx.fillText(warm?"FRONTOGENESIS":cool?"FRONTOLYSIS":"NEUTRAL", bx, by+bh+26);
+        ctx.font="9.5px ui-monospace, monospace"; ctx.fillStyle="rgba(142,164,186,0.95)";
+        ctx.fillText("beta = "+st.b+" deg", bx, by+bh+48);
+        ctx.fillText("x"+rat.toFixed(2)+" gradient", bx, by+bh+62);
+      }
+      // --- readouts ---
+      var el;
+      var bdeg=bt*180/Math.PI, pct=(rat-1)*100;
+      if((el=document.getElementById("fg-b-v"))) el.innerHTML=st.b+"&#176;";
+      if((el=document.getElementById("fg-h-v"))) el.textContent=st.hr+" h";
+      if((el=document.getElementById("fg-bnow"))){
+        el.innerHTML=bdeg.toFixed(1)+"&#176;";
+        el.style.color = warm?"#ff6a45":cool?"#00bfff":"#8ea4ba";
+      }
+      if((el=document.getElementById("fg-cos"))){
+        el.textContent=(c2>=0?"+":"")+c2.toFixed(3);
+        el.style.color = warm?"#ff6a45":cool?"#00bfff":"#8ea4ba";
+      }
+      if((el=document.getElementById("fg-grad"))){
+        el.textContent=(pct>=0?"+":"")+pct.toFixed(0)+"%";
+        el.style.color = pct>0.5?"#ff6a45":pct<-0.5?"#00bfff":"#8ea4ba";
+      }
+      if((el=document.getElementById("fg-verdict"))){
+        var v, rot=(st.b-bdeg);
+        if(st.hr===0){
+          v="<b>The clock is at zero</b>The solid isotherms sit exactly on the dashed ones. cos 2&beta; is "+c2.toFixed(3)+", so at this instant the deformation "+(warm?"is sharpening":cool?"is smearing":"is doing nothing to")+" the gradient. Add hours and watch.";
+        } else if(Math.abs(c2)<=0.02){
+          v="<b>Balanced, for this instant only</b>cos 2&beta; is zero: stretching along one axis and squeezing along the other cancel exactly, and the gradient is momentarily steady. It will not stay that way &#8212; the same flow is already rotating the isotherms, and the moment they tip inside 45&#176; the balance breaks toward sharpening.";
+        } else if(warm){
+          v="<b>Frontogenesis</b>The isotherms now lie "+bdeg.toFixed(0)+"&#176; off the dilatation axis &#8212; inside 45&#176; &#8212; so stretching drags them along their own length while contraction packs them together. Over "+st.hr+" hours the gradient has "+(pct>=0?"strengthened "+pct.toFixed(0)+"%":"still net-weakened "+(-pct).toFixed(0)+"%")+". This is a front being built, and the ageostrophic circulation answering it is what puts the precipitation band on the cold side.";
+        } else {
+          v="<b>Frontolysis</b>At "+bdeg.toFixed(0)+"&#176; the geometry is inverted: stretching pulls the isotherms <em>apart</em> faster than contraction packs them in, and the gradient stands at "+(rat*100).toFixed(0)+"% of what it was. Note the angle though &#8212; you set "+st.b+"&#176; and it has already fallen "+rot.toFixed(0)+"&#176;. Only a perfect 90&#176; holds; everything else is being rotated toward the axis, and toward its own eventual sharpening.";
+        }
+        el.innerHTML=v;
+      }
+    }
+    function bind(){
+      ["b","hr"].forEach(function(k){
+        var r=document.getElementById("fg-"+(k==="hr"?"h":"b"));
+        if(r) r.addEventListener("input", function(){ st[k]=+this.value; draw(); });
+      });
+    }
+    return function(){ if(!bound){bind(); bound=true;} draw(); };
+  })();
+
+  /* =====================================================================
+     LAB V4 -- THE FLAG DECK (WBGT and the heat condition ladder)
+     Weights are the standard ones: 0.7/0.2/0.1 with a solar load, 0.7/0.3
+     without. Categories and the work/rest table follow TB MED 507 for
+     acclimatized personnel.
+     ===================================================================== */
+  var Wbgt = (function(){
+    var cv=document.getElementById("cv-wb");
+    var st={td:95, tw:78, tg:115, env:0, work:1}, bound=false;
+    // [ceiling degF, name, swatch, ink on the swatch]
+    var FLAG=[[78,"No flag","#5fd3ff","#04141f"],
+              [82,"White",  "#e4eef8","#04141f"],
+              [85,"Green",  "#34d399","#04141f"],
+              [88,"Yellow", "#ffb020","#04141f"],
+              [90,"Red",    "#ff6a45","#04141f"],
+              [999,"Black", "#12283b","#e4eef8"]];
+    // work/rest minutes and quarts per hour, indexed [work rate][category 0..5]
+    var WR=[["no limit","no limit","no limit","no limit","no limit","50/10"],
+            ["no limit","no limit","50/10","40/20","30/30","20/40"],
+            ["no limit","40/20","30/30","30/30","20/40","10/50"]];
+    var H2O=[["1/2","1/2","1/2","3/4","3/4","1"],
+             ["1/2","3/4","3/4","3/4","3/4","1"],
+             ["3/4","3/4","1","1","1","1"]];
+    var WORKN=["Easy","Moderate","Hard"];
+    function wetCap(){ return Math.min(st.tw, st.td); }   // a wet bulb cannot exceed the dry bulb
+    function wbgt(){
+      var tw=wetCap();
+      return st.env===0 ? 0.7*tw + 0.2*st.tg + 0.1*st.td
+                        : 0.7*tw + 0.3*st.tg;
+    }
+    function catOf(w){ for(var i=0;i<FLAG.length;i++) if(w<FLAG[i][0]) return i; return 5; }
+    function draw(){
+      var f=fit(cv,0.58), ctx=f.ctx, W=f.w, H=f.h;
+      ctx.clearRect(0,0,W,H);
+      ctx.fillStyle="rgba(8,19,31,0.45)"; ctx.fillRect(0,0,W,H);
+      var w=wbgt(), ci=catOf(w), capped = st.tw > st.td;
+      // ---- left: the flag ladder, 70 to 100 F ----
+      var LO=70, HI=100;
+      var padT=16, padB=26, lx=46, lw=Math.max(34, W*0.13), lh=H-padT-padB;
+      function Y(v){ return padT + lh*(1-(clamp(v,LO,HI)-LO)/(HI-LO)); }
+      var edges=[LO,78,82,85,88,90,HI];
+      for(var i=0;i<6;i++){
+        var y0=Y(edges[i+1]), y1=Y(edges[i]);
+        ctx.fillStyle=FLAG[i][2]; ctx.globalAlpha = (i===ci)?0.95:0.30;
+        ctx.fillRect(lx, y0, lw, y1-y0);
+        ctx.globalAlpha=1;
+        if(i===ci){ ctx.strokeStyle="rgba(228,238,248,0.9)"; ctx.lineWidth=1.6; ctx.strokeRect(lx,y0,lw,y1-y0); }
+      }
+      // scale ticks
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
+      ctx.fillStyle="rgba(142,164,186,0.9)";
+      [70,78,82,85,88,90,100].forEach(function(v){
+        ctx.fillText(v+"F", lx-6, Y(v));
+        ctx.strokeStyle="rgba(120,170,210,0.20)"; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(lx-4,Y(v)); ctx.lineTo(lx,Y(v)); ctx.stroke();
+      });
+      // the marker
+      var my=Y(w);
+      ctx.strokeStyle="rgba(228,238,248,0.95)"; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(lx-2,my); ctx.lineTo(lx+lw+10,my); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(lx+lw+10,my); ctx.lineTo(lx+lw+18,my-5); ctx.lineTo(lx+lw+18,my+5);
+      ctx.closePath(); ctx.fillStyle="rgba(228,238,248,0.95)"; ctx.fill();
+      // ---- right: how the three thermometers add up ----
+      var bx=lx+lw+30, bw=W-bx-14;
+      if(bw>90){
+        ctx.font="9px ui-monospace, monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
+        ctx.fillStyle="rgba(142,164,186,0.95)";
+        ctx.fillText("WHERE THE NUMBER COMES FROM", bx, padT);
+        var parts = st.env===0
+          ? [[0.7*wetCap(),"0.7 x wet bulb","#00bfff"],[0.2*st.tg,"0.2 x globe","#ffb020"],[0.1*st.td,"0.1 x dry bulb","#ff6a45"]]
+          : [[0.7*wetCap(),"0.7 x wet bulb","#00bfff"],[0.3*st.tg,"0.3 x globe","#ffb020"]];
+        var by=padT+20, bh=26, acc=0;
+        for(var p=0;p<parts.length;p++){
+          var frac=parts[p][0]/w, seg=bw*frac;
+          ctx.fillStyle=parts[p][2]; ctx.globalAlpha=0.85;
+          ctx.fillRect(bx+acc, by, seg, bh); ctx.globalAlpha=1;
+          acc+=seg;
+        }
+        ctx.strokeStyle="rgba(120,170,210,0.30)"; ctx.lineWidth=1; ctx.strokeRect(bx,by,bw,bh);
+        // legend
+        ctx.textBaseline="middle"; ctx.font="9px ui-monospace, monospace";
+        for(var q=0;q<parts.length;q++){
+          var ly=by+bh+16+q*15;
+          ctx.fillStyle=parts[q][2]; ctx.fillRect(bx, ly-4, 9, 9);
+          ctx.fillStyle="rgba(228,238,248,0.9)";
+          ctx.fillText(parts[q][1]+"  =  "+parts[q][0].toFixed(1)+"F", bx+15, ly);
+        }
+        // the verdict strip
+        var sy=by+bh+16+parts.length*15+14;
+        ctx.font="700 13px ui-monospace, monospace"; ctx.textBaseline="top";
+        ctx.fillStyle=FLAG[ci][2]==="#12283b" ? "#9db3c9" : FLAG[ci][2];
+        ctx.fillText(FLAG[ci][1].toUpperCase()+(ci===0?"":" FLAG"), bx, sy);
+        ctx.font="9.5px ui-monospace, monospace"; ctx.fillStyle="rgba(142,164,186,0.95)";
+        ctx.fillText(WORKN[st.work].toLowerCase()+" work  "+WR[st.work][ci], bx, sy+18);
+        if(capped){
+          ctx.fillStyle="rgba(255,106,69,0.95)";
+          ctx.fillText("wet bulb held at the dry bulb", bx, sy+32);
+        }
+      }
+      // axis label
+      ctx.font="8.5px ui-monospace, monospace"; ctx.textAlign="center"; ctx.textBaseline="top";
+      ctx.fillStyle="rgba(142,164,186,0.9)";
+      ctx.fillText("WBGT", lx+lw/2, padT+lh+6);
+      // ---- readouts ----
+      var el;
+      if((el=document.getElementById("wb-td-v"))) el.textContent=st.td+" F";
+      if((el=document.getElementById("wb-tw-v"))) el.textContent=st.tw+" F"+(capped?" (capped)":"");
+      if((el=document.getElementById("wb-tg-v"))) el.textContent=st.tg+" F";
+      if((el=document.getElementById("wb-out"))) el.textContent=w.toFixed(1)+" F";
+      if((el=document.getElementById("wb-flag"))){
+        el.textContent=FLAG[ci][1]; el.style.color = FLAG[ci][2]==="#12283b" ? "#9db3c9" : FLAG[ci][2];
+      }
+      if((el=document.getElementById("wb-wr"))) el.textContent=WR[st.work][ci];
+      if((el=document.getElementById("wb-h2o"))) el.textContent=H2O[st.work][ci]+" qt/hr";
+      if((el=document.getElementById("wb-verdict"))){
+        var v;
+        if(capped){
+          v="<b>Impossible air</b>You have set the natural wet bulb above the dry bulb. Evaporation cools &#8212; a wet thermometer cannot read hotter than the dry one beside it, so the lab is holding the wet bulb at the dry bulb. That state is the saturated limit: 100% relative humidity, no evaporative cooling left at all.";
+        } else if(ci>=5){
+          v="<b>Black flag</b>At "+w.toFixed(1)+"&#176;F all nonessential physical training stops. "+WORKN[st.work]+" work runs "+WR[st.work][ci]+" minutes work over rest, and water goes to "+H2O[st.work][ci]+" quart an hour. Note the ceiling on that: more than about 1&#189; quarts an hour or 12 a day is its own emergency &#8212; hyponatremia kills people who were trying to do the right thing.";
+        } else if(ci>=3){
+          v="<b>"+FLAG[ci][1]+" flag</b>"+w.toFixed(1)+"&#176;F. "+WORKN[st.work]+" work is limited to "+WR[st.work][ci]+" and water to "+H2O[st.work][ci]+" quart an hour. Walk the black globe down toward the dry bulb to see how much of this is the sun rather than the air &#8212; that difference is what shade actually buys you.";
+        } else if(ci===0){
+          v="<b>Below the ladder</b>Under 78&#176;F there is no flag to fly. Heat casualties still happen down here &#8212; in full gear, on the first hot day of the season, in troops who arrived last week &#8212; but the published cycles start above this line.";
+        } else {
+          v="<b>"+FLAG[ci][1]+" flag</b>"+w.toFixed(1)+"&#176;F, "+WORKN[st.work].toLowerCase()+" work: "+WR[st.work][ci]+", "+H2O[st.work][ci]+" quart an hour. Push the natural wet bulb up without touching the dry bulb and watch the category climb on humidity alone.";
+        }
+        el.innerHTML=v;
+      }
+    }
+    function seg(id, attr, key){
+      var g=document.getElementById(id);
+      if(!g) return;
+      g.addEventListener("click", function(e){
+        var b=e.target.closest("button["+attr+"]"); if(!b) return;
+        st[key]=+b.getAttribute(attr);
+        var bs=this.querySelectorAll("button");
+        for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
+        draw();
+      });
+    }
+    function bind(){
+      ["td","tw","tg"].forEach(function(k){
+        var r=document.getElementById("wb-"+k);
+        if(r) r.addEventListener("input", function(){ st[k]=+this.value; draw(); });
+      });
+      seg("wb-env","data-e","env");
+      seg("wb-work","data-w","work");
     }
     return function(){ if(!bound){bind(); bound=true;} draw(); };
   })();
@@ -14830,6 +15354,7 @@
     rsat:      function(){ Chan(); },
     rdual:     function(){ Dual(); },
     svort:     function(){ Vort(); },
+    sfgen:     function(){ Fgen(); },
     dspace:    function(){ SpaceWx(); },
     dionos:    function(){ SkyMir(); },
     dblack:    function(){ AbsMap(); },
@@ -14862,6 +15387,7 @@
     vdalt:     function(){ DensAlt(); },
     vwind:     function(){ Xwind(); },
     vimpact:   function(){ Thresholds(); },
+    vwbgt:     function(){ Wbgt(); },
     ltwilight: function(){ Twilight(); },
     lmoon:     function(){ MoonLab(); },
     ltide:     function(){ Tide(); },
@@ -14909,3 +15435,6 @@
 
 })();
 </script>
+
+</body>
+</html>

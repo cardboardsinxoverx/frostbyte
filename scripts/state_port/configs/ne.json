@@ -1,0 +1,585 @@
+{
+  "state_name": "Nebraska",
+  "state_abbr": "NE",
+  "map_extent": [
+    -104.6,
+    -94.8,
+    39.45,
+    43.5
+  ],
+  "cities": [
+    {
+      "name": "Chadron",
+      "lat": 42.8376,
+      "lon": -103.0954,
+      "icao": "KCDR",
+      "note": "PINE RIDGE"
+    },
+    {
+      "name": "Scottsbluff",
+      "lat": 41.874,
+      "lon": -103.5956,
+      "icao": "KBFF",
+      "note": "NORTH PANHANDLE"
+    },
+    {
+      "name": "Alliance",
+      "lat": 42.0573,
+      "lon": -102.8017,
+      "icao": "KAIA",
+      "note": "WESTERN SANDHILLS"
+    },
+    {
+      "name": "Sidney",
+      "lat": 41.0993,
+      "lon": -102.9864,
+      "icao": "KSNY",
+      "note": "SOUTH PANHANDLE"
+    },
+    {
+      "name": "Imperial",
+      "lat": 40.5103,
+      "lon": -101.6202,
+      "icao": "KIML",
+      "note": "SOUTHWEST CORNER"
+    },
+    {
+      "name": "Ogallala",
+      "lat": 41.1195,
+      "lon": -101.7697,
+      "icao": "KOGA",
+      "note": "LAKE MCCONAUGHY"
+    },
+    {
+      "name": "North Platte",
+      "lat": 41.1219,
+      "lon": -100.669,
+      "icao": "KLBF",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "McCook",
+      "lat": 40.2063,
+      "lon": -100.5921,
+      "icao": "KMCK",
+      "note": "REPUBLICAN VALLEY"
+    },
+    {
+      "name": "Valentine",
+      "lat": 42.8567,
+      "lon": -100.5489,
+      "icao": "KVTN",
+      "note": "SANDHILLS"
+    },
+    {
+      "name": "Broken Bow",
+      "lat": 41.4366,
+      "lon": -99.6385,
+      "icao": "KBBW",
+      "note": "CENTRAL SANDHILLS"
+    },
+    {
+      "name": "O'Neill",
+      "lat": 42.4697,
+      "lon": -98.6881,
+      "icao": "KONL",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Kearney",
+      "lat": 40.727,
+      "lon": -99.0068,
+      "icao": "KEAR",
+      "note": "TRI-CITIES"
+    },
+    {
+      "name": "Grand Island",
+      "lat": 40.9675,
+      "lon": -98.3096,
+      "icao": "KGRI",
+      "note": "TRI-CITIES"
+    },
+    {
+      "name": "Hastings",
+      "lat": 40.6053,
+      "lon": -98.4279,
+      "icao": "KHSI",
+      "note": "TRI-CITIES"
+    },
+    {
+      "name": "Norfolk",
+      "lat": 41.9855,
+      "lon": -97.4351,
+      "icao": "KOFK",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Columbus",
+      "lat": 41.448,
+      "lon": -97.3426,
+      "icao": "KOLU",
+      "note": "LOWER PLATTE"
+    },
+    {
+      "name": "Omaha",
+      "lat": 41.3103,
+      "lon": -95.8992,
+      "icao": "KOMA",
+      "note": "OMAHA METRO"
+    },
+    {
+      "name": "Lincoln",
+      "lat": 40.8312,
+      "lon": -96.7633,
+      "icao": "KLNK",
+      "note": "CAPITAL CITY"
+    },
+    {
+      "name": "Falls City",
+      "lat": 40.0788,
+      "lon": -95.592,
+      "icao": "KFNB",
+      "note": "SOUTHEAST CORNER"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Torrington",
+      "lat": 42.0647,
+      "lon": -104.1528,
+      "icao": "KTOR",
+      "note": "WY"
+    },
+    {
+      "name": "Pine Bluffs",
+      "lat": 41.1533,
+      "lon": -104.1302,
+      "icao": "82V",
+      "note": "WY"
+    },
+    {
+      "name": "Pine Ridge",
+      "lat": 43.0225,
+      "lon": -102.511,
+      "icao": "KIEN",
+      "note": "SD"
+    },
+    {
+      "name": "Winner",
+      "lat": 43.3903,
+      "lon": -99.8422,
+      "icao": "KICR",
+      "note": "SD"
+    },
+    {
+      "name": "Yankton",
+      "lat": 42.9167,
+      "lon": -97.3859,
+      "icao": "KYKN",
+      "note": "SD"
+    },
+    {
+      "name": "Sioux City",
+      "lat": 42.3917,
+      "lon": -96.3795,
+      "icao": "KSUX",
+      "note": "IA"
+    },
+    {
+      "name": "St. Joseph",
+      "lat": 39.7683,
+      "lon": -94.9095,
+      "icao": "KSTJ",
+      "note": "MO"
+    },
+    {
+      "name": "Concordia",
+      "lat": 39.55,
+      "lon": -97.65,
+      "icao": "KCNK",
+      "note": "KS"
+    },
+    {
+      "name": "Phillipsburg",
+      "lat": 39.7358,
+      "lon": -99.3171,
+      "icao": "KPHG",
+      "note": "KS"
+    },
+    {
+      "name": "St. Francis",
+      "lat": 39.7611,
+      "lon": -101.7959,
+      "icao": "KSYF",
+      "note": "KS"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Chadron",
+      "pos": [
+        -103.1,
+        43.28
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Scottsbluff",
+      "pos": [
+        -103.85,
+        41.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Alliance",
+      "pos": [
+        -102.45,
+        42.52
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sidney",
+      "pos": [
+        -102.99,
+        40.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Imperial",
+      "pos": [
+        -101.9,
+        40.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ogallala",
+      "pos": [
+        -101.8,
+        41.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "North Platte",
+      "pos": [
+        -100.72,
+        40.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "McCook",
+      "pos": [
+        -100.6,
+        39.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Valentine",
+      "pos": [
+        -100.55,
+        43.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Broken Bow",
+      "pos": [
+        -99.64,
+        41.92
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "O'Neill",
+      "pos": [
+        -98.69,
+        42.98
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Kearney",
+      "pos": [
+        -99.35,
+        40.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Grand Island",
+      "pos": [
+        -97.95,
+        41.32
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hastings",
+      "pos": [
+        -98.43,
+        40.1
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Norfolk",
+      "pos": [
+        -97.1,
+        42.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Columbus",
+      "pos": [
+        -96.85,
+        41.28
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Omaha",
+      "pos": [
+        -95.45,
+        41.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lincoln",
+      "pos": [
+        -97.25,
+        40.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Falls City",
+      "pos": [
+        -96.1,
+        40.3
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "80",
+      "points": [
+        [
+          -104.05,
+          41.13
+        ],
+        [
+          -103.66,
+          41.22
+        ],
+        [
+          -102.99,
+          41.11
+        ],
+        [
+          -102.08,
+          41.06
+        ],
+        [
+          -101.72,
+          41.13
+        ],
+        [
+          -100.77,
+          41.1
+        ],
+        [
+          -100.16,
+          40.93
+        ],
+        [
+          -99.74,
+          40.77
+        ],
+        [
+          -99.08,
+          40.69
+        ],
+        [
+          -98.35,
+          40.84
+        ],
+        [
+          -97.6,
+          40.83
+        ],
+        [
+          -96.7,
+          40.85
+        ],
+        [
+          -96.05,
+          41.22
+        ],
+        [
+          -95.86,
+          41.25
+        ]
+      ],
+      "note": "Wyoming line->Sidney->Ogallala->North Platte->Kearney->Grand Island->Lincoln->Omaha"
+    },
+    {
+      "id": "76",
+      "points": [
+        [
+          -102.08,
+          41.06
+        ],
+        [
+          -102.15,
+          41.0
+        ]
+      ],
+      "note": "Big Springs->Colorado line (Denver corridor)"
+    },
+    {
+      "id": "680",
+      "points": [
+        [
+          -96.15,
+          41.23
+        ],
+        [
+          -96.13,
+          41.33
+        ],
+        [
+          -95.98,
+          41.34
+        ],
+        [
+          -95.91,
+          41.34
+        ]
+      ],
+      "note": "West Omaha->Irvington->Missouri River->I-29 Iowa"
+    },
+    {
+      "id": "480",
+      "points": [
+        [
+          -96.01,
+          41.23
+        ],
+        [
+          -95.96,
+          41.26
+        ],
+        [
+          -95.92,
+          41.26
+        ]
+      ],
+      "note": "I-80->downtown Omaha->Council Bluffs"
+    },
+    {
+      "id": "180",
+      "points": [
+        [
+          -96.72,
+          40.84
+        ],
+        [
+          -96.71,
+          40.81
+        ]
+      ],
+      "note": "I-80->downtown Lincoln"
+    },
+    {
+      "id": "129",
+      "points": [
+        [
+          -96.39,
+          42.48
+        ],
+        [
+          -96.45,
+          42.46
+        ]
+      ],
+      "note": "Sioux City->South Sioux City"
+    },
+    {
+      "id": "29",
+      "points": [
+        [
+          -94.9,
+          39.78
+        ],
+        [
+          -95.2,
+          40.1
+        ],
+        [
+          -95.52,
+          40.41
+        ],
+        [
+          -95.75,
+          40.9
+        ],
+        [
+          -95.85,
+          41.26
+        ],
+        [
+          -95.93,
+          41.57
+        ],
+        [
+          -96.1,
+          42.03
+        ],
+        [
+          -96.39,
+          42.48
+        ],
+        [
+          -96.6,
+          42.6
+        ]
+      ],
+      "note": "Iowa side of the Missouri River -- in-frame eastern border corridor, St Joseph->Council Bluffs->Sioux City"
+    }
+  ],
+  "glow_cities": [
+    "Omaha",
+    "Lincoln",
+    "Grand Island",
+    "North Platte",
+    "Scottsbluff",
+    "Norfolk"
+  ],
+  "rivers": [
+    "Platte",
+    "Missouri",
+    "North Platte",
+    "South Platte",
+    "Niobrara",
+    "Republican",
+    "Loup",
+    "Elkhorn"
+  ],
+  "data_states": [
+    "NE",
+    "KS",
+    "IA",
+    "SD",
+    "WY",
+    "MO"
+  ]
+}

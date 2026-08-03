@@ -20,6 +20,33 @@ intensity, and asymmetric wind-radii swath, over your choice of satellite backdr
 \shot[0.62]{tc_cone.png}{An NHC-style forecast cone with the track, intensity labels, and
 the $34$-kt danger swath. The cone geometry is derived in the theory reference.}{fig:cone}
 
+\section{Landfall wind impacts}
+
+The cone says where the center is going. It does not say \emph{when the wind arrives at
+your town}---and that is the question a cone gets asked. The \textbf{landfall wind-impacts
+board} answers it, and it is produced automatically alongside the cone whenever a storm
+threatens land: no separate card, no second run.
+
+It reads the same official forecast the cone drew---the track plus the quadrant wind
+radii---interpolates it to hourly steps, and fits a wind profile anchored on the issued
+$34$, $50$, and $64$\,kt radii. Populated places in the storm's path then become stoplight
+time-severity rows, ordered by when each one first sees tropical-storm force, with coastal
+places carrying the Marine row as well (Chapter~\ref{ch:meteograms}). A second figure
+charts where those places are relative to the track.
+
+\shot[0.95]{tc_impacts.png}{The landfall wind-impacts board, on the built-in demonstration
+storm. Each row is a town, ordered by when tropical-storm force first arrives; the dashed
+lines are the two landfalls, annotated with time, place, and intensity. The right-hand
+columns give each place its peak wind, its $34$-kt onset, and its closest approach. The bar
+along the bottom is the storm's own intensity through the same window.}{fig:tcimpacts}
+
+\begin{tipbox}
+\textbf{No extra data is fetched.} Every number on the board comes off the forecast already
+in hand, so it costs nothing beyond the cone you asked for. Beyond $72$\,h the radii hand
+off to climatology continuously---no jump at the seam---and a storm that stays at sea
+simply produces no board rather than an empty one.
+\end{tipbox}
+
 \section{Intensity, shear, and ocean}
 
 Several cards diagnose \emph{why} a storm will strengthen or weaken:
@@ -77,6 +104,31 @@ vertical temperature, moisture, and wind structure through the storm.}{fig:recon
 The \menu{Trop Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
 probabilities and areas of interest for the chosen basin (Atlantic, East Pacific, or West
 Pacific).
+
+\section{TC discussion}
+
+The \menu{TC Discussion} row writes the reasoning \emph{behind} the cone: model spread by
+forecast hour, which guidance sits left or right of the official track, what the intensity
+aids support, and how the core is actually behaving. Type a storm (\texttt{Erin},
+\texttt{AL05}, \texttt{WP12}) or press \uikey{Active storms\ldots} to list every system
+under an active warning---NHC for the Atlantic and East/Central Pacific, JTWC for the West
+Pacific, Indian Ocean, and Southern Hemisphere.
+
+\begin{optbox}[Discussion controls]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Engine}     & Who drafts it. \emph{Automatic} follows \menu{Settings\,$\rightarrow$\,AI engine}, which is local-first: with the local model installed it uses that even when an API key is configured. Pin a Claude entry to override for this product.\\
+\uikey{Review first} & Read the draft as text and ask for changes before the image is made. Off goes straight to the image.\\
+\uikey{Microwave}  & Read the newest $89/37$\,GHz overpass for eyewall structure---how many eyewalls, whether there is a moat, the eye's shape. The only thing that sees the core through cirrus, and the only way to confirm an eyewall replacement cycle.\\
+\uikey{Infrared}   & Read two geostationary IR frames a few hours apart for cloud-top structure and the convective trend---whether convection is deepening or eroding right now.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Both satellite reads default on and cost an image fetch and a vision call each. Turn
+\uikey{Microwave} off for a weak or disorganized system---with no eyewall to find it spends
+the call to learn nothing---but \uikey{Infrared} is worth keeping on regardless, since
+pattern and trend still read fine on a storm with no core. Both require an API key: vision
+is Claude-only, and no local model can read an image.
 
 \begin{tipbox}
 \textbf{Basins.} Tropical products default to the Atlantic but carry a basin selector for

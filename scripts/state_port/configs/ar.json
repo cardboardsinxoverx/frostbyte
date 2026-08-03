@@ -1,0 +1,609 @@
+{
+  "state_name": "Arkansas",
+  "state_abbr": "AR",
+  "map_extent": [
+    -95.2,
+    -89.1,
+    32.4,
+    37.0
+  ],
+  "cities": [
+    {
+      "name": "Northwest Arkansas",
+      "lat": 36.282,
+      "lon": -94.307,
+      "icao": "KXNA",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Harrison",
+      "lat": 36.2615,
+      "lon": -93.1547,
+      "icao": "KHRO",
+      "note": "OZARKS"
+    },
+    {
+      "name": "Mountain Home",
+      "lat": 36.37,
+      "lon": -92.47,
+      "icao": "KBPK",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Blytheville",
+      "lat": 35.9378,
+      "lon": -89.8332,
+      "icao": "KHKA",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Jonesboro",
+      "lat": 35.8357,
+      "lon": -90.6442,
+      "icao": "KJBR",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Batesville",
+      "lat": 35.7261,
+      "lon": -91.6472,
+      "icao": "KBVX",
+      "note": "OZARK FOOTHILLS"
+    },
+    {
+      "name": "Fort Smith",
+      "lat": 35.3366,
+      "lon": -94.3674,
+      "icao": "KFSM",
+      "note": "RIVER VALLEY"
+    },
+    {
+      "name": "Russellville",
+      "lat": 35.2578,
+      "lon": -93.0947,
+      "icao": "KRUE",
+      "note": "RIVER VALLEY"
+    },
+    {
+      "name": "West Memphis",
+      "lat": 35.1351,
+      "lon": -90.2344,
+      "icao": "KAWM",
+      "note": "EAST DELTA"
+    },
+    {
+      "name": "Little Rock",
+      "lat": 34.7273,
+      "lon": -92.2357,
+      "icao": "KLIT",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Stuttgart",
+      "lat": 34.5995,
+      "lon": -91.575,
+      "icao": "KSGT",
+      "note": "GRAND PRAIRIE"
+    },
+    {
+      "name": "Mena",
+      "lat": 34.5454,
+      "lon": -94.2026,
+      "icao": "KMEZ",
+      "note": "OUACHITAS"
+    },
+    {
+      "name": "Hot Springs",
+      "lat": 34.4755,
+      "lon": -93.1041,
+      "icao": "KHOT",
+      "note": "OUACHITAS"
+    },
+    {
+      "name": "Pine Bluff",
+      "lat": 34.175,
+      "lon": -91.9347,
+      "icao": "KPBF",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Texarkana",
+      "lat": 33.4537,
+      "lon": -93.991,
+      "icao": "KTXK",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "El Dorado",
+      "lat": 33.221,
+      "lon": -92.8133,
+      "icao": "KELD",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Monticello",
+      "lat": 33.64,
+      "lon": -91.75,
+      "icao": "KLLQ",
+      "note": "SOUTHEAST DELTA"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "West Plains",
+      "lat": 36.8784,
+      "lon": -91.9027,
+      "icao": "KUNO",
+      "note": "MO"
+    },
+    {
+      "name": "Poplar Bluff",
+      "lat": 36.7739,
+      "lon": -90.3249,
+      "icao": "KPOF",
+      "note": "MO"
+    },
+    {
+      "name": "Branson",
+      "lat": 36.5321,
+      "lon": -93.2005,
+      "icao": "KBBG",
+      "note": "MO"
+    },
+    {
+      "name": "Dyersburg",
+      "lat": 35.998,
+      "lon": -89.4066,
+      "icao": "KDYR",
+      "note": "TN"
+    },
+    {
+      "name": "Memphis",
+      "lat": 35.0611,
+      "lon": -89.985,
+      "icao": "KMEM",
+      "note": "TN"
+    },
+    {
+      "name": "Sallisaw",
+      "lat": 35.4381,
+      "lon": -94.8028,
+      "icao": "KJSV",
+      "note": "OK"
+    },
+    {
+      "name": "Greenville",
+      "lat": 33.4829,
+      "lon": -90.9856,
+      "icao": "KGLH",
+      "note": "MS"
+    },
+    {
+      "name": "Mount Pleasant",
+      "lat": 33.0956,
+      "lon": -94.9614,
+      "icao": "KOSA",
+      "note": "TX"
+    },
+    {
+      "name": "Monroe",
+      "lat": 32.5109,
+      "lon": -92.0377,
+      "icao": "KMLU",
+      "note": "LA"
+    },
+    {
+      "name": "Shreveport",
+      "lat": 32.4472,
+      "lon": -93.8244,
+      "icao": "KSHV",
+      "note": "LA"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Northwest Arkansas",
+      "pos": [
+        -94.75,
+        36.62
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Harrison",
+      "pos": [
+        -93.15,
+        36.8
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mountain Home",
+      "pos": [
+        -92.15,
+        36.83
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Blytheville",
+      "pos": [
+        -89.45,
+        36.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Jonesboro",
+      "pos": [
+        -90.3,
+        36.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Batesville",
+      "pos": [
+        -91.25,
+        36.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fort Smith",
+      "pos": [
+        -94.95,
+        35.12
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Russellville",
+      "pos": [
+        -93.55,
+        35.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "West Memphis",
+      "pos": [
+        -89.65,
+        35.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Little Rock",
+      "pos": [
+        -92.55,
+        35.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Stuttgart",
+      "pos": [
+        -91.05,
+        34.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mena",
+      "pos": [
+        -94.9,
+        34.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hot Springs",
+      "pos": [
+        -93.7,
+        34.1
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Pine Bluff",
+      "pos": [
+        -91.45,
+        33.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Texarkana",
+      "pos": [
+        -94.65,
+        33.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "El Dorado",
+      "pos": [
+        -93.3,
+        32.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Monticello",
+      "pos": [
+        -91.7,
+        33.3
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "40",
+      "points": [
+        [
+          -94.43,
+          35.42
+        ],
+        [
+          -94.34,
+          35.46
+        ],
+        [
+          -94.22,
+          35.48
+        ],
+        [
+          -93.83,
+          35.49
+        ],
+        [
+          -93.47,
+          35.47
+        ],
+        [
+          -93.13,
+          35.29
+        ],
+        [
+          -92.74,
+          35.15
+        ],
+        [
+          -92.44,
+          35.09
+        ],
+        [
+          -92.26,
+          34.8
+        ],
+        [
+          -91.9,
+          34.8
+        ],
+        [
+          -91.19,
+          34.89
+        ],
+        [
+          -90.79,
+          35.01
+        ],
+        [
+          -90.18,
+          35.15
+        ]
+      ],
+      "note": "Fort Smith->Russellville->Little Rock->West Memphis"
+    },
+    {
+      "id": "30",
+      "points": [
+        [
+          -94.04,
+          33.42
+        ],
+        [
+          -93.59,
+          33.68
+        ],
+        [
+          -93.38,
+          33.81
+        ],
+        [
+          -93.05,
+          34.12
+        ],
+        [
+          -92.81,
+          34.36
+        ],
+        [
+          -92.58,
+          34.56
+        ],
+        [
+          -92.27,
+          34.74
+        ]
+      ],
+      "note": "Texarkana->Arkadelphia->Benton->Little Rock"
+    },
+    {
+      "id": "55",
+      "points": [
+        [
+          -90.18,
+          35.14
+        ],
+        [
+          -90.19,
+          35.21
+        ],
+        [
+          -90.27,
+          35.33
+        ],
+        [
+          -90.14,
+          35.5
+        ],
+        [
+          -90.04,
+          35.58
+        ],
+        [
+          -89.97,
+          35.7
+        ],
+        [
+          -89.92,
+          35.92
+        ],
+        [
+          -89.88,
+          36.03
+        ]
+      ],
+      "note": "West Memphis->Osceola->Blytheville->MO"
+    },
+    {
+      "id": "49",
+      "points": [
+        [
+          -94.22,
+          35.49
+        ],
+        [
+          -94.17,
+          35.66
+        ],
+        [
+          -94.14,
+          35.8
+        ],
+        [
+          -94.14,
+          36.05
+        ],
+        [
+          -94.18,
+          36.19
+        ],
+        [
+          -94.18,
+          36.32
+        ],
+        [
+          -94.24,
+          36.38
+        ],
+        [
+          -94.34,
+          36.5
+        ]
+      ],
+      "note": "Alma->Fayetteville->Springdale->Bentonville->MO"
+    },
+    {
+      "id": "530",
+      "points": [
+        [
+          -92.29,
+          34.7
+        ],
+        [
+          -92.2,
+          34.55
+        ],
+        [
+          -92.07,
+          34.38
+        ],
+        [
+          -92.0,
+          34.25
+        ],
+        [
+          -91.97,
+          34.18
+        ]
+      ],
+      "note": "Little Rock->Pine Bluff"
+    },
+    {
+      "id": "555",
+      "points": [
+        [
+          -90.7,
+          35.83
+        ],
+        [
+          -90.55,
+          35.67
+        ],
+        [
+          -90.42,
+          35.53
+        ],
+        [
+          -90.32,
+          35.4
+        ],
+        [
+          -90.27,
+          35.33
+        ]
+      ],
+      "note": "Jonesboro->Marked Tree->I-55 at Turrell"
+    },
+    {
+      "id": "540",
+      "points": [
+        [
+          -94.34,
+          35.46
+        ],
+        [
+          -94.36,
+          35.38
+        ],
+        [
+          -94.37,
+          35.3
+        ]
+      ],
+      "note": "Van Buren->Fort Smith spur"
+    }
+  ],
+  "glow_cities": [
+    "Little Rock",
+    "Northwest Arkansas",
+    "Fort Smith",
+    "Jonesboro",
+    "Hot Springs",
+    "Texarkana"
+  ],
+  "data_states": [
+    "AR",
+    "MO",
+    "TN",
+    "MS",
+    "LA",
+    "TX",
+    "OK"
+  ],
+  "rivers": [
+    "Arkansas",
+    "Mississippi",
+    "White",
+    "Ouachita",
+    "Red",
+    "St. Francis",
+    "Black",
+    "Buffalo",
+    "Saline"
+  ]
+}

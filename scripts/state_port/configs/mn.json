@@ -1,0 +1,677 @@
+{
+  "state_name": "Minnesota",
+  "state_abbr": "MN",
+  "map_extent": [
+    -97.75,
+    -88.95,
+    43.0,
+    49.85
+  ],
+  "cities": [
+    {
+      "name": "Roseau",
+      "lat": 48.856,
+      "lon": -95.6971,
+      "icao": "KROX",
+      "note": "NORTHERN BORDER"
+    },
+    {
+      "name": "International Falls",
+      "lat": 48.5595,
+      "lon": -93.3956,
+      "icao": "KINL",
+      "note": "BORDERLAND"
+    },
+    {
+      "name": "Thief River Falls",
+      "lat": 48.0657,
+      "lon": -96.185,
+      "icao": "KTVF",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Grand Marais",
+      "lat": 47.8383,
+      "lon": -90.3829,
+      "icao": "KCKC",
+      "note": "ARROWHEAD"
+    },
+    {
+      "name": "Bemidji",
+      "lat": 47.5094,
+      "lon": -94.9337,
+      "icao": "KBJI",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Hibbing",
+      "lat": 47.3866,
+      "lon": -92.839,
+      "icao": "KHIB",
+      "note": "IRON RANGE"
+    },
+    {
+      "name": "Park Rapids",
+      "lat": 46.8997,
+      "lon": -95.0668,
+      "icao": "KPKD",
+      "note": "HEADWATERS"
+    },
+    {
+      "name": "Duluth",
+      "lat": 46.8421,
+      "lon": -92.1936,
+      "icao": "KDLH",
+      "note": "NORTH SHORE"
+    },
+    {
+      "name": "Brainerd",
+      "lat": 46.4047,
+      "lon": -94.1308,
+      "icao": "KBRD",
+      "note": "BRAINERD LAKES"
+    },
+    {
+      "name": "Fergus Falls",
+      "lat": 46.2844,
+      "lon": -96.1567,
+      "icao": "KFFM",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Alexandria",
+      "lat": 45.8663,
+      "lon": -95.3947,
+      "icao": "KAXN",
+      "note": "LAKES COUNTRY"
+    },
+    {
+      "name": "St. Cloud",
+      "lat": 45.5433,
+      "lon": -94.0513,
+      "icao": "KSTC",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Minneapolis-St. Paul",
+      "lat": 44.8854,
+      "lon": -93.2313,
+      "icao": "KMSP",
+      "note": "TWIN CITIES"
+    },
+    {
+      "name": "Marshall",
+      "lat": 44.4503,
+      "lon": -95.8221,
+      "icao": "KMML",
+      "note": "BUFFALO RIDGE"
+    },
+    {
+      "name": "Mankato",
+      "lat": 44.2225,
+      "lon": -93.9187,
+      "icao": "KMKT",
+      "note": "MINNESOTA VALLEY"
+    },
+    {
+      "name": "Winona",
+      "lat": 44.0772,
+      "lon": -91.7083,
+      "icao": "KONA",
+      "note": "BLUFF COUNTRY"
+    },
+    {
+      "name": "Rochester",
+      "lat": 43.9041,
+      "lon": -92.4916,
+      "icao": "KRST",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Albert Lea",
+      "lat": 43.6815,
+      "lon": -93.3672,
+      "icao": "KAEL",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Worthington",
+      "lat": 43.6551,
+      "lon": -95.5792,
+      "icao": "KOTG",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Ely",
+      "lat": 47.8287,
+      "lon": -91.8371,
+      "icao": "KELO",
+      "note": "ARROWHEAD"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Grand Forks",
+      "lat": 47.9492,
+      "lon": -97.1761,
+      "icao": "KGFK",
+      "note": "ND"
+    },
+    {
+      "name": "Fargo",
+      "lat": 46.9253,
+      "lon": -96.8111,
+      "icao": "KFAR",
+      "note": "ND"
+    },
+    {
+      "name": "Watertown",
+      "lat": 44.914,
+      "lon": -97.1547,
+      "icao": "KATY",
+      "note": "SD"
+    },
+    {
+      "name": "Sioux Falls",
+      "lat": 43.5769,
+      "lon": -96.7536,
+      "icao": "KFSD",
+      "note": "SD"
+    },
+    {
+      "name": "Estherville",
+      "lat": 43.4008,
+      "lon": -94.7476,
+      "icao": "KEST",
+      "note": "IA"
+    },
+    {
+      "name": "Mason City",
+      "lat": 43.1578,
+      "lon": -93.3311,
+      "icao": "KMCW",
+      "note": "IA"
+    },
+    {
+      "name": "La Crosse",
+      "lat": 43.8792,
+      "lon": -91.253,
+      "icao": "KLSE",
+      "note": "WI"
+    },
+    {
+      "name": "Eau Claire",
+      "lat": 44.8658,
+      "lon": -91.4843,
+      "icao": "KEAU",
+      "note": "WI"
+    },
+    {
+      "name": "Hayward",
+      "lat": 46.0253,
+      "lon": -91.4442,
+      "icao": "KHYR",
+      "note": "WI"
+    },
+    {
+      "name": "Ashland",
+      "lat": 46.5487,
+      "lon": -90.9189,
+      "icao": "KASX",
+      "note": "WI"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Roseau",
+      "pos": [
+        -95.7,
+        49.42
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "International Falls",
+      "pos": [
+        -93.4,
+        49.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Thief River Falls",
+      "pos": [
+        -96.9,
+        47.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Grand Marais",
+      "pos": [
+        -89.8,
+        48.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bemidji",
+      "pos": [
+        -95.7,
+        47.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hibbing",
+      "pos": [
+        -93.25,
+        47.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Park Rapids",
+      "pos": [
+        -95.85,
+        46.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Duluth",
+      "pos": [
+        -91.45,
+        46.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Brainerd",
+      "pos": [
+        -93.55,
+        46.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fergus Falls",
+      "pos": [
+        -96.9,
+        46.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Alexandria",
+      "pos": [
+        -95.95,
+        45.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "St. Cloud",
+      "pos": [
+        -93.35,
+        45.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Minneapolis-St. Paul",
+      "pos": [
+        -92.55,
+        44.98
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Marshall",
+      "pos": [
+        -96.55,
+        44.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mankato",
+      "pos": [
+        -94.55,
+        44.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Winona",
+      "pos": [
+        -91.2,
+        44.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Rochester",
+      "pos": [
+        -92.85,
+        43.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Albert Lea",
+      "pos": [
+        -93.75,
+        43.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Worthington",
+      "pos": [
+        -96.3,
+        43.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ely",
+      "pos": [
+        -91.85,
+        48.35
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "35",
+      "points": [
+        [
+          -93.37,
+          43.5
+        ],
+        [
+          -93.26,
+          44.08
+        ],
+        [
+          -93.28,
+          44.45
+        ],
+        [
+          -93.24,
+          44.78
+        ],
+        [
+          -93.05,
+          45.28
+        ],
+        [
+          -92.95,
+          45.85
+        ],
+        [
+          -92.83,
+          46.32
+        ],
+        [
+          -92.45,
+          46.6
+        ],
+        [
+          -92.1,
+          46.78
+        ]
+      ],
+      "note": "Iowa line->Albert Lea->Twin Cities->Duluth"
+    },
+    {
+      "id": "94",
+      "points": [
+        [
+          -96.78,
+          46.87
+        ],
+        [
+          -96.1,
+          46.3
+        ],
+        [
+          -95.4,
+          45.9
+        ],
+        [
+          -94.95,
+          45.72
+        ],
+        [
+          -94.16,
+          45.55
+        ],
+        [
+          -93.8,
+          45.28
+        ],
+        [
+          -93.27,
+          44.98
+        ],
+        [
+          -93.09,
+          44.95
+        ],
+        [
+          -92.75,
+          44.97
+        ],
+        [
+          -91.55,
+          44.83
+        ]
+      ],
+      "note": "Moorhead->Alexandria->St. Cloud->Twin Cities->Wisconsin"
+    },
+    {
+      "id": "90",
+      "points": [
+        [
+          -96.45,
+          43.63
+        ],
+        [
+          -95.6,
+          43.64
+        ],
+        [
+          -94.99,
+          43.65
+        ],
+        [
+          -94.46,
+          43.65
+        ],
+        [
+          -93.37,
+          43.68
+        ],
+        [
+          -92.97,
+          43.7
+        ],
+        [
+          -92.48,
+          43.83
+        ],
+        [
+          -91.9,
+          43.85
+        ],
+        [
+          -91.3,
+          43.83
+        ]
+      ],
+      "note": "South Dakota line->Worthington->Albert Lea->Rochester->La Crosse"
+    },
+    {
+      "id": "35W",
+      "points": [
+        [
+          -93.29,
+          44.72
+        ],
+        [
+          -93.28,
+          44.86
+        ],
+        [
+          -93.26,
+          44.98
+        ],
+        [
+          -93.22,
+          45.16
+        ],
+        [
+          -93.06,
+          45.29
+        ]
+      ],
+      "note": "Burnsville->Minneapolis->Forest Lake"
+    },
+    {
+      "id": "35E",
+      "points": [
+        [
+          -93.29,
+          44.72
+        ],
+        [
+          -93.2,
+          44.83
+        ],
+        [
+          -93.09,
+          44.95
+        ],
+        [
+          -93.06,
+          45.08
+        ],
+        [
+          -92.99,
+          45.28
+        ]
+      ],
+      "note": "Burnsville->St. Paul->Forest Lake"
+    },
+    {
+      "id": "494",
+      "points": [
+        [
+          -92.93,
+          44.95
+        ],
+        [
+          -93.05,
+          44.86
+        ],
+        [
+          -93.22,
+          44.86
+        ],
+        [
+          -93.4,
+          44.86
+        ],
+        [
+          -93.48,
+          44.95
+        ],
+        [
+          -93.45,
+          45.05
+        ],
+        [
+          -93.42,
+          45.09
+        ]
+      ],
+      "note": "Woodbury->Bloomington->Minnetonka->Maple Grove south beltway"
+    },
+    {
+      "id": "694",
+      "points": [
+        [
+          -93.42,
+          45.09
+        ],
+        [
+          -93.3,
+          45.1
+        ],
+        [
+          -93.18,
+          45.08
+        ],
+        [
+          -93.06,
+          45.06
+        ],
+        [
+          -92.97,
+          45.0
+        ],
+        [
+          -92.93,
+          44.95
+        ]
+      ],
+      "note": "Maple Grove->Brooklyn Park->Vadnais Heights->Woodbury north beltway"
+    },
+    {
+      "id": "535",
+      "points": [
+        [
+          -92.1,
+          46.76
+        ],
+        [
+          -92.09,
+          46.72
+        ],
+        [
+          -92.08,
+          46.7
+        ]
+      ],
+      "note": "Duluth->Superior harbor crossing"
+    }
+  ],
+  "glow_cities": [
+    "Minneapolis-St. Paul",
+    "Duluth",
+    "Rochester",
+    "St. Cloud",
+    "Mankato",
+    "International Falls"
+  ],
+  "rivers": [
+    "Mississippi",
+    "Minnesota",
+    "St. Croix",
+    "Red",
+    "Rainy",
+    "St. Louis",
+    "Crow Wing",
+    "Root"
+  ],
+  "data_states": [
+    "MN",
+    "WI",
+    "IA",
+    "SD",
+    "ND"
+  ]
+}

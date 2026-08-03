@@ -739,6 +739,12 @@ class SectorMapView(QGraphicsView):
     """Fit-to-window view with wheel zoom, middle-drag pan, and a right-click
     menu listing every sector box under the cursor (smallest first)."""
 
+    # True while the view sits at the fitted default, False once a wheel zoom
+    # or a middle-drag pan has moved it. The Fit button rides this: refitting
+    # an already-fitted view is a no-op, and a button that silently does
+    # nothing reads as broken, so it grays out instead.
+    fitChanged = pyqtSignal(bool)
+
     def __init__(self, scene, owner):
         super().__init__(scene)
         self.owner = owner
@@ -757,8 +763,15 @@ class SectorMapView(QGraphicsView):
     def fit_all(self):
         r = self.scene().itemsBoundingRect().adjusted(-8, -8, 8, 8)
         self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
-        self._fitted = True
+        self._set_fitted(True)
         self._notify_zoom()
+
+    def _set_fitted(self, val):
+        """Assign _fitted, announcing real transitions to whoever is watching
+        (the Fit button). Silent on repeats -- fit_all runs on every resize."""
+        if bool(val) != self._fitted:
+            self._fitted = bool(val)
+            self.fitChanged.emit(self._fitted)
 
     def _notify_zoom(self):
         """Tell the owner the current magnification, for dialogs that thin out
@@ -777,7 +790,7 @@ class SectorMapView(QGraphicsView):
             self.fit_all()
 
     def wheelEvent(self, ev):
-        self._fitted = False
+        self._set_fitted(False)
         s = 1.18 if ev.angleDelta().y() > 0 else 1 / 1.18
         self.scale(s, s)
         self._notify_zoom()
@@ -813,7 +826,7 @@ class SectorMapView(QGraphicsView):
         if self._panning:
             d = ev.position() - self._pan_last
             self._pan_last = ev.position()
-            self._fitted = False
+            self._set_fitted(False)
             self.horizontalScrollBar().setValue(
                 self.horizontalScrollBar().value() - int(d.x()))
             self.verticalScrollBar().setValue(
@@ -878,6 +891,8 @@ class _BaseMapDialog(QDialog):
                 f"color:{PAL['text']}; border:1px solid {PAL['border']}; "
                 f"border-radius:6px; padding:4px 10px; }}"
                 f"QPushButton:hover {{ border-color:{PAL['cyan']}; }}"
+                f"QPushButton:disabled {{ color:{PAL['muted']}; "
+                f"background:{PAL['inset']}; }}"
                 f"QCheckBox {{ color:{PAL['text']}; }}")
         self.setStyleSheet(base_css)
 
@@ -932,9 +947,17 @@ class _BaseMapDialog(QDialog):
         self.generate_chk.setChecked(True)
         bottom.addWidget(self.generate_chk)
         bottom.addStretch(1)
-        fit_b = QPushButton("⤢ Fit")
-        fit_b.clicked.connect(self.view.fit_all)
-        bottom.addWidget(fit_b)
+        # Starts gray: the view fits itself on show, so until the user zooms
+        # or pans there is nothing for Fit to undo.
+        self.fit_btn = QPushButton("⤢ Fit")
+        self.fit_btn.setEnabled(False)
+        self.fit_btn.setToolTip(
+            "Reset the map to fit the pane.\nGrayed out while the map is "
+            "already fitted — wheel zooms, middle-drag pans.")
+        self.fit_btn.clicked.connect(self.view.fit_all)
+        self.view.fitChanged.connect(
+            lambda fitted: self.fit_btn.setEnabled(not fitted))
+        bottom.addWidget(self.fit_btn)
         # kept as an attribute so the embedded-panel mixin can hide it
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self.reject)

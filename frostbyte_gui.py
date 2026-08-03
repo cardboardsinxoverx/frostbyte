@@ -104,6 +104,14 @@ try:
     import fb_llm
 except Exception:
     fb_llm = None
+# Run narration. A product spawned as a subprocess narrates over stdout and the
+# job card's terminal picks it up for free; the draft/review loop runs the SAME
+# product code in-process, where there is no stdout to read, so the card
+# installs itself as fb_progress' sink instead. Guarded like the rest.
+try:
+    import fb_progress
+except Exception:
+    fb_progress = None
 
 # QtWebEngine (in-app HTML/JS panes: Weather School, interactive products).
 # Guarded: without it every HTML product falls back to the system browser, so
@@ -1024,21 +1032,102 @@ SCRIPT_FILES = {
     # Daily climate report — gauge-style NWS CLI posters, selectable by state
     # (one poster per CLI site; station catalog in fb_cli_stations.py).
     "climate_report": "climate_report.py",
-    # Temporarily disabled — these states have not been updated to the latest
-    # version and render differently from the GA/FL/AL/MS/LA suite. Re-enable
-    # once they've been ported.
-    # "mt_wx": "state maps/mt_wx.py",
-    # "tx_wx": "state maps/tx_wx.py",
-    # "nc_wx": "state maps/nc_wx.py",
-    # "ok_wx": "state maps/ok_wx.py",
-    # "mn_wx": "state maps/mn_wx.py",
-    # "sc_wx": "state maps/sc_wx.py",
-    # "ca_wx": "state maps/ca_wx.py",
-    # "tn_wx": "state maps/tn_wx.py",
-    # "va_wx": "state maps/va_wx.py",
-    # "wv_wx": "state maps/wv_wx.py",
+    # Ported to the current suite (same base map, header and station cards as
+    # GA/FL/AL/MS/LA), each with its full split suite: surface map, SPC outlook,
+    # WWA alerts and NDFD forecast. Built by scripts/state_port — see the README
+    # there before adding another, three of the state-specific fields fail
+    # silently rather than raising.
+    "tx_wx": "state maps/tx_wx.py",
+    "tx_spc": "state maps/tx_spc.py",
+    "tx_wwa": "state maps/tx_wwa.py",
+    "tx_ndfd_fcst": "state maps/tx_wx_fcst.py",
+    "ca_wx": "state maps/ca_wx.py",
+    "ca_spc": "state maps/ca_spc.py",
+    "ca_wwa": "state maps/ca_wwa.py",
+    "ca_ndfd_fcst": "state maps/ca_wx_fcst.py",
+    "mt_wx": "state maps/mt_wx.py",
+    "mt_spc": "state maps/mt_spc.py",
+    "mt_wwa": "state maps/mt_wwa.py",
+    "mt_ndfd_fcst": "state maps/mt_wx_fcst.py",
+    "mn_wx": "state maps/mn_wx.py",
+    "mn_spc": "state maps/mn_spc.py",
+    "mn_wwa": "state maps/mn_wwa.py",
+    "mn_ndfd_fcst": "state maps/mn_wx_fcst.py",
+    "ok_wx": "state maps/ok_wx.py",
+    "ok_spc": "state maps/ok_spc.py",
+    "ok_wwa": "state maps/ok_wwa.py",
+    "ok_ndfd_fcst": "state maps/ok_wx_fcst.py",
+    "va_wx": "state maps/va_wx.py",
+    "va_spc": "state maps/va_spc.py",
+    "va_wwa": "state maps/va_wwa.py",
+    "va_ndfd_fcst": "state maps/va_wx_fcst.py",
+    "wv_wx": "state maps/wv_wx.py",
+    "wv_spc": "state maps/wv_spc.py",
+    "wv_wwa": "state maps/wv_wwa.py",
+    "wv_ndfd_fcst": "state maps/wv_wx_fcst.py",
+    "ks_wx": "state maps/ks_wx.py",
+    "ks_spc": "state maps/ks_spc.py",
+    "ks_wwa": "state maps/ks_wwa.py",
+    "ks_ndfd_fcst": "state maps/ks_wx_fcst.py",
+    "ne_wx": "state maps/ne_wx.py",
+    "ne_spc": "state maps/ne_spc.py",
+    "ne_wwa": "state maps/ne_wwa.py",
+    "ne_ndfd_fcst": "state maps/ne_wx_fcst.py",
+    "co_wx": "state maps/co_wx.py",
+    "co_spc": "state maps/co_spc.py",
+    "co_wwa": "state maps/co_wwa.py",
+    "co_ndfd_fcst": "state maps/co_wx_fcst.py",
+    "mo_wx": "state maps/mo_wx.py",
+    "mo_spc": "state maps/mo_spc.py",
+    "mo_wwa": "state maps/mo_wwa.py",
+    "mo_ndfd_fcst": "state maps/mo_wx_fcst.py",
+    "ar_wx": "state maps/ar_wx.py",
+    "ar_spc": "state maps/ar_spc.py",
+    "ar_wwa": "state maps/ar_wwa.py",
+    "ar_ndfd_fcst": "state maps/ar_wx_fcst.py",
+    "ia_wx": "state maps/ia_wx.py",
+    "ia_spc": "state maps/ia_spc.py",
+    "ia_wwa": "state maps/ia_wwa.py",
+    "ia_ndfd_fcst": "state maps/ia_wx_fcst.py",
+    "il_wx": "state maps/il_wx.py",
+    "il_spc": "state maps/il_spc.py",
+    "il_wwa": "state maps/il_wwa.py",
+    "il_ndfd_fcst": "state maps/il_wx_fcst.py",
+    "oh_wx": "state maps/oh_wx.py",
+    "oh_spc": "state maps/oh_spc.py",
+    "oh_wwa": "state maps/oh_wwa.py",
+    "oh_ndfd_fcst": "state maps/oh_wx_fcst.py",
+    "tx_md": "state maps/tx_md.py",
+    "tx_wpc": "state maps/tx_wpc.py",
+    "ca_md": "state maps/ca_md.py",
+    "ca_wpc": "state maps/ca_wpc.py",
+    "mt_md": "state maps/mt_md.py",
+    "mt_wpc": "state maps/mt_wpc.py",
+    "mn_md": "state maps/mn_md.py",
+    "mn_wpc": "state maps/mn_wpc.py",
+    "ok_md": "state maps/ok_md.py",
+    "ok_wpc": "state maps/ok_wpc.py",
+    "va_md": "state maps/va_md.py",
+    "va_wpc": "state maps/va_wpc.py",
+    "wv_md": "state maps/wv_md.py",
+    "wv_wpc": "state maps/wv_wpc.py",
+    "ks_md": "state maps/ks_md.py",
+    "ks_wpc": "state maps/ks_wpc.py",
+    "ne_md": "state maps/ne_md.py",
+    "ne_wpc": "state maps/ne_wpc.py",
+    "co_md": "state maps/co_md.py",
+    "co_wpc": "state maps/co_wpc.py",
+    "mo_md": "state maps/mo_md.py",
+    "mo_wpc": "state maps/mo_wpc.py",
+    "ar_md": "state maps/ar_md.py",
+    "ar_wpc": "state maps/ar_wpc.py",
+    "ia_md": "state maps/ia_md.py",
+    "ia_wpc": "state maps/ia_wpc.py",
+    "il_md": "state maps/il_md.py",
+    "il_wpc": "state maps/il_wpc.py",
+    "oh_md": "state maps/oh_md.py",
+    "oh_wpc": "state maps/oh_wpc.py",
     "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
-    "awa_wx": "awa_wx.py",
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
     "eu_maps": "eu_weather_maps.py",
@@ -3773,17 +3862,10 @@ class WeatherLauncherApp(QMainWindow):
         loop; one cached dialog per guide."""
         pages = _guide_pages(base)
         if not any(os.path.exists(p) for p in pages):
-            # The bathymetry guide is built by a shell script in its own project
-            # rather than a make_*.py here, so it gets the command it needs
-            # instead of a "python <script>" line that would not work.
-            if base == "bathy":
-                self._info("Guide not built yet",
-                           "The guide images are missing.\n\nBuild them with:\n"
-                           "    /media/evan/Main/bathy/docs/build_guide.sh\n\n"
-                           "then copy bathy_guide.pdf and bathy_guide_p1..p4.png "
-                           f"into {GUIDES_DIR}.")
-                return
-            builder = ("make_radio_guide.py" if base == "radiowx"
+            # radiowx and bathy are typeset from docs/guides/*.tex in the
+            # user-guide style; make_styled_guides.py rebuilds both and
+            # installs the PDF + page PNGs into GUIDES/ itself.
+            builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
                        else "make_rgb_guides.py")
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
@@ -4042,6 +4124,51 @@ class WeatherLauncherApp(QMainWindow):
         worker.start()
         return worker
 
+    # -- AI: narrate an in-process product into its job card ------------------
+    def _progress_sink(self, card):
+        """An fb_progress sink that writes into `card`'s terminal.
+
+        Why this exists: a product run as a subprocess narrates over stdout and
+        ScriptRunner turns each PROGRESS line into a bar move, a status and a
+        terminal entry. The draft/review loop runs the SAME product code
+        in-process — there is no stdout to read — so the identical calls have
+        to be delivered by hand, and the card ends up looking the same either
+        way.
+
+        Every delivery hops back to the GUI thread through `sig_invoke`: the
+        sink is called from the AI worker thread, and touching a widget from
+        there is a crash waiting to happen.
+        """
+        def _sink(frac, msg, kind):
+            def _apply():
+                if kind == "step":
+                    card.set_busy(False)
+                    card.set_progress(frac)
+                    card.set_status(msg)
+                    card.append_log(f"  -> {msg}\n")
+                else:
+                    card.append_log(f"     - {msg}\n")
+            self.sig_invoke.emit(_apply)
+        return _sink
+
+    def _narrated(self, card, fn):
+        """Wrap a worker callable so its narration lands in `card`.
+
+        The sink is installed INSIDE the wrapper, not around the call: it is
+        per-thread, and the thread that matters is the worker's, not this one.
+        Cleared in a finally — a sink left behind on a pooled thread would
+        narrate the next job into a card that is already closed.
+        """
+        def _run():
+            if fb_progress is not None:
+                fb_progress.set_sink(self._progress_sink(card))
+            try:
+                return fn()
+            finally:
+                if fb_progress is not None:
+                    fb_progress.reset()
+        return _run
+
     # -- AI: draft / review / approve loop ----------------------------------
     def _review_discussion(self, title, sections, gather_fn, draft_fn,
                            revise_fn, render_fn):
@@ -4079,7 +4206,7 @@ class WeatherLauncherApp(QMainWindow):
                 self, title, discussion_to_text(draft, sections),
                 engine=draft.get("engine", ""),
                 on_revise=lambda note, done: self._revise_turn(
-                    state, sections, revise_fn, note, done))
+                    state, sections, revise_fn, note, done, card))
             dlg.exec()
             if not dlg.approved:
                 card.set_status("Discarded — nothing written")
@@ -4096,9 +4223,9 @@ class WeatherLauncherApp(QMainWindow):
             draft = draft_fn(payload)
             return (payload, draft) if draft else None
 
-        self._run_ai(_work, _drafted)
+        self._run_ai(self._narrated(card, _work), _drafted)
 
-    def _revise_turn(self, state, sections, revise_fn, note, done_cb):
+    def _revise_turn(self, state, sections, revise_fn, note, done_cb, card=None):
         """One review round. Keeps the previous draft on any failure — a bad
         round must never destroy work the user already accepted."""
         def _work():
@@ -4115,7 +4242,7 @@ class WeatherLauncherApp(QMainWindow):
             done_cb((discussion_to_text(state['draft'], sections), verdict,
                      response, revised.get("engine", "")))
 
-        self._run_ai(_work, _finished)
+        self._run_ai(self._narrated(card, _work) if card else _work, _finished)
 
     def _spawn_from_draft(self, script_key, payload, draft, extra_args=()):
         """Write {payload, discussion} to the scratch dir and spawn the script's
@@ -5636,13 +5763,18 @@ class WeatherLauncherApp(QMainWindow):
         c0.addWidget(_section_header(
             "States", "Full current-conditions weather map for a state "
             "(radar, temps, winds)."))
-        # Only the states updated to the latest version are exposed. The rest
-        # (CA, MN, MT, OK, TX, VA, WV) are temporarily removed until
-        # they're ported — their maps do not match the current suite.
+        # Every state here renders on the current suite. The nine original
+        # states also carry the split SPC / WWA / NDFD products; the fifteen
+        # ported later are surface-map only (see _SPECIALTY_STATES).
         self.combo_states = _combo(
-            ["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-             "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
-             "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"],
+            ["Alabama (AL)", "Arkansas (AR)", "California (CA)",
+             "Colorado (CO)", "Florida (FL)", "Georgia (GA)", "Illinois (IL)",
+             "Iowa (IA)", "Kansas (KS)", "Louisiana (LA)", "Minnesota (MN)",
+             "Mississippi (MS)", "Missouri (MO)", "Montana (MT)",
+             "Nebraska (NE)", "North Carolina (NC)", "Ohio (OH)",
+             "Oklahoma (OK)", "Pennsylvania (PA)", "South Carolina (SC)",
+             "Tennessee (TN)", "Texas (TX)", "Virginia (VA)",
+             "West Virginia (WV)"],
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
@@ -5659,9 +5791,16 @@ class WeatherLauncherApp(QMainWindow):
         c1.addWidget(_section_header(
             "NDFD Forecasts", "Official National Weather Service forecast — "
             "highs, lows and rain chances for a state."))
-        self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-                                  "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
-                                  "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"], default="Georgia (GA)")
+        self.combo_ndfd = _combo(
+            ["Alabama (AL)", "Arkansas (AR)", "California (CA)",
+             "Colorado (CO)", "Florida (FL)", "Georgia (GA)", "Illinois (IL)",
+             "Iowa (IA)", "Kansas (KS)", "Louisiana (LA)", "Minnesota (MN)",
+             "Mississippi (MS)", "Missouri (MO)", "Montana (MT)",
+             "Nebraska (NE)", "North Carolina (NC)", "Ohio (OH)",
+             "Oklahoma (OK)", "Pennsylvania (PA)", "South Carolina (SC)",
+             "Tennessee (TN)", "Texas (TX)", "Virginia (VA)",
+             "West Virginia (WV)"],
+            default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
@@ -5674,7 +5813,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
         # WWAs). Each is a drop-down menu-button: pick one of the split-suite
-        # states (GA, FL, AL, MS, LA) and it generates immediately, independent
+        # states and it generates immediately, independent
         # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
         c2 = QVBoxLayout(col2)
@@ -5687,7 +5826,7 @@ class WeatherLauncherApp(QMainWindow):
             _b = _menu_btn(f"SPC Outlook D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
                            lambda code, d=_d: self.on_generate_state_spc(code, d))
             _b.setToolTip(f"Day-{_d} SPC convective + fire-weather outlook, framed on "
-                          f"the state — pick a state (GA, FL, AL, MS, LA, PA)")
+                          f"the state — pick any state in the menu")
             spc_btns.append(_b)
         spc_b = spc_btns[0]
         wwa_b = _menu_btn("Convective  ▾", self._SPECIALTY_STATE_ITEMS,
@@ -5708,7 +5847,7 @@ class WeatherLauncherApp(QMainWindow):
         md_b = _menu_btn("Mesoscale Disc  ▾", self._SPECIALTY_STATE_ITEMS,
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
-                        "pick a state (GA, FL, AL, MS, LA, PA)")
+                        "pick any state in the menu")
         for _b in spc_btns:
             c2.addWidget(_b)
         c2.addWidget(wwa_b)
@@ -5724,7 +5863,7 @@ class WeatherLauncherApp(QMainWindow):
                               lambda code, d=_d: self.on_generate_state_ero(code, d))
             ero_b.setToolTip(
                 f"WPC Day-{_d} Excessive Rainfall Outlook (flash-flood risk), "
-                f"framed on the state — pick a state (GA, FL, AL, MS, LA, PA)")
+                f"framed on the state — pick any state in the menu")
             c2.addWidget(ero_b)
         sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
         sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
@@ -5823,8 +5962,14 @@ class WeatherLauncherApp(QMainWindow):
         "Tip: press Ctrl+K (or click the search bar up top) to find any "
         "map by plain-English name — try \u201churricane\u201d, \u201crain\u201d, or \u201caurora\u201d.")
 
-    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa", "tn", "sc", "nc"}
-    # Ordered (label, code) pairs for the State Specialty menu-buttons.
+    _SPECIALTY_STATES = {
+        "ga", "fl", "la", "ms", "al", "pa", "tn", "sc", "nc",
+        "tx", "ca", "mt", "mn", "ok", "va", "wv", "ks", "ne", "co", "mo",
+        "ar", "ia", "il", "oh",
+    }
+    # Ordered (label, code) pairs for the State Specialty menu-buttons: the
+    # original nine first, in their established order, then the ported states
+    # alphabetically so the menu does not reshuffle under anyone.
     _SPECIALTY_STATE_ITEMS = [
         ("Georgia (GA)", "ga"),
         ("Florida (FL)", "fl"),
@@ -5835,6 +5980,21 @@ class WeatherLauncherApp(QMainWindow):
         ("Tennessee (TN)", "tn"),
         ("South Carolina (SC)", "sc"),
         ("North Carolina (NC)", "nc"),
+        ("Arkansas (AR)", "ar"),
+        ("California (CA)", "ca"),
+        ("Colorado (CO)", "co"),
+        ("Illinois (IL)", "il"),
+        ("Iowa (IA)", "ia"),
+        ("Kansas (KS)", "ks"),
+        ("Minnesota (MN)", "mn"),
+        ("Missouri (MO)", "mo"),
+        ("Montana (MT)", "mt"),
+        ("Nebraska (NE)", "ne"),
+        ("Ohio (OH)", "oh"),
+        ("Oklahoma (OK)", "ok"),
+        ("Texas (TX)", "tx"),
+        ("Virginia (VA)", "va"),
+        ("West Virginia (WV)", "wv"),
     ]
 
     def on_generate_ndfd_map(self):
@@ -9815,7 +9975,7 @@ class WeatherLauncherApp(QMainWindow):
         """The Guides tab collects the illustrated 'how do I read this?' reference
         guides — the satellite RGB products plus the Radio Wx chart guide. Each
         button pops a scrollable page view with an Open-PDF button; the guides
-        themselves are built by make_rgb_guides.py / make_radio_guide.py. (The
+        themselves are built by make_rgb_guides.py / make_styled_guides.py. (The
         User Guide and Theory & Math PDFs keep their own buttons on the Jobs
         bar, per Evan's request.)"""
         page = self._tab_pages["Guides"]
@@ -9894,7 +10054,7 @@ class WeatherLauncherApp(QMainWindow):
         sv.addWidget(sb)
         lay.addWidget(scard)
 
-        # --- Radio Wx reading guide (built by make_radio_guide.py) ---
+        # --- Radio Wx reading guide (built by make_styled_guides.py) ---
         rcard = QFrame(); rcard.setObjectName("Card")
         rv = QVBoxLayout(rcard)
         rv.setContentsMargins(10, 8, 10, 8)
@@ -9912,7 +10072,7 @@ class WeatherLauncherApp(QMainWindow):
         rv.addWidget(rb)
         lay.addWidget(rcard)
 
-        # --- Bathymetry reading guide (built by bathy/docs/build_guide.sh) ---
+        # --- Bathymetry reading guide (built by make_styled_guides.py) ---
         bcard = QFrame(); bcard.setObjectName("Card")
         bv = QVBoxLayout(bcard)
         bv.setContentsMargins(10, 8, 10, 8)
@@ -9931,6 +10091,27 @@ class WeatherLauncherApp(QMainWindow):
         bb.setMinimumHeight(38)
         bv.addWidget(bb)
         lay.addWidget(bcard)
+
+        # --- Landfall Wind Impacts reading guide (make_tcimpacts_guide.py) ---
+        tcard = QFrame(); tcard.setObjectName("Card")
+        tv = QVBoxLayout(tcard)
+        tv.setContentsMargins(10, 8, 10, 8)
+        tv.addWidget(_section_header(
+            "Landfall Wind Impacts Reading Guide",
+            "How to read the tropical impacts board — the wind-to-severity "
+            "ladder, what PEAK, 34-kt onset and CPA each mean, which places "
+            "earn a row, and the timing caveat that decides when you actually "
+            "have to be finished."))
+        tb = _btn("🌀  Landfall Wind Impacts (who gets what wind, and when)",
+                  lambda _=False: self._show_guide("tcimpacts",
+                                                   "Landfall Wind Impacts"),
+                  kind="outline")
+        tb.setToolTip("Four-page guide: reading a row, where the numbers come "
+                      "from, how places are selected, and what the board does "
+                      "NOT cover.")
+        tb.setMinimumHeight(38)
+        tv.addWidget(tb)
+        lay.addWidget(tcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):

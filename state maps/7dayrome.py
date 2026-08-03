@@ -1635,6 +1635,12 @@ def draw_full_graphic():
     if want_discussion:
         try:
             import city_discussion
+            import fb_progress
+            # The discussion is the TAIL of this job, so squeeze its own 0-1
+            # narration into the back half of the bar — otherwise its first
+            # step yanks the job card back to 10% after the poster already
+            # saved. Its terminal lines are unaffected.
+            fb_progress.span(0.5, 1.0)
             payload = city_discussion.build_payload(
                 CITIES[CITY_KEY], data, hourly=hourly_data, alerts=alerts,
                 metar=live_now, extras=extras)

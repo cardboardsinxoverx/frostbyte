@@ -881,12 +881,21 @@ def generate_meteogram(icao, hoursback):
         # column since the wind colorbar was retired -- the panels get that
         # width back.
         have_impacts = fb_impacts is not None and not df.empty
+        # Coastal stations grow a Marine row (small-craft ladder, spray,
+        # pilotage vis); the band gets a fifth strip's worth of height. No
+        # station position or no geometry -> False -> the familiar four rows.
+        marine_row = False
+        if have_impacts and stn_lat is not None:
+            try:
+                marine_row = fb_impacts.is_coastal(stn_lat, stn_lon)
+            except Exception:
+                marine_row = False
         n_rows = 9 if have_impacts else 8
         # 1.35 summary row: the box pins to the canvas bottom and grows
         # upward, so the row must be tall enough that the block tops out
         # BELOW the UTC label row in the gutter above (matches
         # forecast_meteogram).
-        ratios = [0.40] + ([0.80] if have_impacts else []) + [1] * 6 + [1.35]
+        ratios = [0.40] + ([0.98 if marine_row else 0.80] if have_impacts else []) + [1] * 6 + [1.35]
         gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios)
         first_panel = 2 if have_impacts else 1
         axs = []
@@ -1111,7 +1120,8 @@ def generate_meteogram(icao, hoursback):
         if impacts_ax is not None:
             try:
                 idf = _hourly_impacts_frame(df)
-                impact_rows = fb_impacts.compute_impact_rows(idf, taf=None)
+                impact_rows = fb_impacts.compute_impact_rows(idf, taf=None,
+                                                             marine=marine_row)
                 handles, labels = fb_impacts.draw_impacts_panel(
                     impacts_ax, idf['time'], impact_rows,
                     accent=GLASS_ACCENT, text_outline=TEXT_OUTLINE)

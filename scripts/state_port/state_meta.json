@@ -1,0 +1,63 @@
+{
+  "_comment": "Per-state pieces the cartography agents do not author: the rivers the map labels, and the IEM fetch list (home state + the neighbours whose METARs frame the interpolation). Merged into each config at build time.",
+  "TX": {
+    "rivers": ["Rio Grande", "Brazos", "Colorado", "Trinity", "Pecos", "Red", "Sabine", "Nueces", "Neches", "Guadalupe"],
+    "data_states": ["TX", "OK", "NM", "LA", "AR"]
+  },
+  "CA": {
+    "rivers": ["Sacramento", "San Joaquin", "Klamath", "Colorado", "Feather", "Kern", "Salinas", "Eel", "Pit", "Trinity"],
+    "data_states": ["CA", "NV", "OR", "AZ"]
+  },
+  "MT": {
+    "rivers": ["Missouri", "Yellowstone", "Clark Fork", "Flathead", "Milk", "Musselshell", "Bitterroot", "Marias", "Kootenai", "Madison"],
+    "data_states": ["MT", "ID", "WY", "ND", "SD"]
+  },
+  "MN": {
+    "rivers": ["Mississippi", "Minnesota", "St. Croix", "Red", "Rainy", "St. Louis", "Crow Wing", "Root"],
+    "data_states": ["MN", "WI", "IA", "SD", "ND"]
+  },
+  "OK": {
+    "rivers": ["Arkansas", "Red", "Canadian", "Cimarron", "Washita", "North Canadian", "Neosho", "Verdigris"],
+    "data_states": ["OK", "TX", "KS", "AR", "MO", "NM"]
+  },
+  "VA": {
+    "rivers": ["Potomac", "James", "Shenandoah", "Rappahannock", "York", "Roanoke", "New", "Appomattox", "Chowan"],
+    "data_states": ["VA", "NC", "TN", "WV", "MD", "KY"]
+  },
+  "WV": {
+    "rivers": ["Ohio", "Kanawha", "Monongahela", "Potomac", "Greenbrier", "Guyandotte", "Big Sandy", "Elk", "New"],
+    "data_states": ["WV", "OH", "PA", "MD", "VA", "KY"]
+  },
+  "KS": {
+    "rivers": ["Arkansas", "Kansas", "Missouri", "Republican", "Smoky Hill", "Solomon", "Neosho", "Cimarron", "Saline"],
+    "data_states": ["KS", "NE", "MO", "OK", "CO"]
+  },
+  "NE": {
+    "rivers": ["Platte", "Missouri", "North Platte", "South Platte", "Niobrara", "Republican", "Loup", "Elkhorn"],
+    "data_states": ["NE", "KS", "IA", "SD", "WY", "MO"]
+  },
+  "CO": {
+    "rivers": ["Colorado", "Arkansas", "Rio Grande", "South Platte", "North Platte", "Gunnison", "Yampa", "San Juan", "Dolores"],
+    "data_states": ["CO", "WY", "NE", "KS", "NM", "UT"]
+  },
+  "MO": {
+    "rivers": ["Missouri", "Mississippi", "Osage", "Gasconade", "Meramec", "White", "Current", "Grand", "Chariton"],
+    "data_states": ["MO", "KS", "IA", "IL", "AR", "OK", "NE", "TN", "KY"]
+  },
+  "AR": {
+    "rivers": ["Arkansas", "Mississippi", "White", "Ouachita", "Red", "St. Francis", "Black", "Buffalo", "Saline"],
+    "data_states": ["AR", "MO", "TN", "MS", "LA", "TX", "OK"]
+  },
+  "IA": {
+    "rivers": ["Mississippi", "Missouri", "Des Moines", "Cedar", "Iowa", "Wapsipinicon", "Skunk", "Raccoon", "Big Sioux"],
+    "data_states": ["IA", "MN", "WI", "IL", "MO", "NE", "SD"]
+  },
+  "IL": {
+    "rivers": ["Mississippi", "Illinois", "Ohio", "Wabash", "Rock", "Kaskaskia", "Sangamon", "Fox", "Embarras"],
+    "data_states": ["IL", "WI", "IA", "MO", "KY", "IN"]
+  },
+  "OH": {
+    "rivers": ["Ohio", "Scioto", "Muskingum", "Maumee", "Cuyahoga", "Great Miami", "Hocking", "Sandusky", "Tuscarawas"],
+    "data_states": ["OH", "MI", "IN", "KY", "WV", "PA"]
+  }
+}

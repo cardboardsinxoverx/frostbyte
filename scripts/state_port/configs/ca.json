@@ -1,0 +1,749 @@
+{
+  "state_name": "California",
+  "state_abbr": "CA",
+  "map_extent": [
+    -125.0,
+    -113.6,
+    32.1,
+    42.5
+  ],
+  "cities": [
+    {
+      "name": "Crescent City",
+      "lat": 41.7802,
+      "lon": -124.2366,
+      "icao": "KCEC",
+      "note": "NORTH COAST"
+    },
+    {
+      "name": "Eureka",
+      "lat": 40.9781,
+      "lon": -124.1086,
+      "icao": "KACV",
+      "note": "REDWOOD COAST"
+    },
+    {
+      "name": "Redding",
+      "lat": 40.509,
+      "lon": -122.2934,
+      "icao": "KRDD",
+      "note": "SHASTA CASCADE"
+    },
+    {
+      "name": "Sacramento",
+      "lat": 38.6954,
+      "lon": -121.5908,
+      "icao": "KSMF",
+      "note": "SACRAMENTO VALLEY"
+    },
+    {
+      "name": "South Lake Tahoe",
+      "lat": 38.8939,
+      "lon": -119.9953,
+      "icao": "KTVL",
+      "note": "SIERRA NEVADA"
+    },
+    {
+      "name": "San Francisco",
+      "lat": 37.6189,
+      "lon": -122.375,
+      "icao": "KSFO",
+      "note": "BAY AREA"
+    },
+    {
+      "name": "San Jose",
+      "lat": 37.3626,
+      "lon": -121.9291,
+      "icao": "KSJC",
+      "note": "SOUTH BAY"
+    },
+    {
+      "name": "Monterey",
+      "lat": 36.587,
+      "lon": -121.8429,
+      "icao": "KMRY",
+      "note": "CENTRAL COAST"
+    },
+    {
+      "name": "Fresno",
+      "lat": 36.7762,
+      "lon": -119.7181,
+      "icao": "KFAT",
+      "note": "SAN JOAQUIN VALLEY"
+    },
+    {
+      "name": "Bishop",
+      "lat": 37.3731,
+      "lon": -118.3636,
+      "icao": "KBIH",
+      "note": "EASTERN SIERRA"
+    },
+    {
+      "name": "Bakersfield",
+      "lat": 35.4336,
+      "lon": -119.0568,
+      "icao": "KBFL",
+      "note": "SOUTHERN SAN JOAQUIN"
+    },
+    {
+      "name": "Santa Maria",
+      "lat": 34.8989,
+      "lon": -120.4569,
+      "icao": "KSMX",
+      "note": "CENTRAL COAST"
+    },
+    {
+      "name": "Santa Barbara",
+      "lat": 34.4262,
+      "lon": -119.8415,
+      "icao": "KSBA",
+      "note": "SOUTH COAST"
+    },
+    {
+      "name": "Los Angeles",
+      "lat": 33.9381,
+      "lon": -118.3886,
+      "icao": "KLAX",
+      "note": "LOS ANGELES BASIN"
+    },
+    {
+      "name": "Palmdale",
+      "lat": 34.6294,
+      "lon": -118.0847,
+      "icao": "KPMD",
+      "note": "ANTELOPE VALLEY"
+    },
+    {
+      "name": "Ontario",
+      "lat": 34.056,
+      "lon": -117.6012,
+      "icao": "KONT",
+      "note": "INLAND EMPIRE"
+    },
+    {
+      "name": "Daggett",
+      "lat": 34.8536,
+      "lon": -116.7866,
+      "icao": "KDAG",
+      "note": "MOJAVE DESERT"
+    },
+    {
+      "name": "Palm Springs",
+      "lat": 33.8297,
+      "lon": -116.5067,
+      "icao": "KPSP",
+      "note": "COACHELLA VALLEY"
+    },
+    {
+      "name": "San Diego",
+      "lat": 32.7336,
+      "lon": -117.1831,
+      "icao": "KSAN",
+      "note": "SAN DIEGO"
+    },
+    {
+      "name": "Imperial",
+      "lat": 32.8342,
+      "lon": -115.5786,
+      "icao": "KIPL",
+      "note": "IMPERIAL VALLEY"
+    },
+    {
+      "name": "Stockton",
+      "lat": 37.8942,
+      "lon": -121.2383,
+      "icao": "KSCK",
+      "note": "NORTHERN SAN JOAQUIN"
+    },
+    {
+      "name": "Susanville",
+      "lat": 40.3757,
+      "lon": -120.5727,
+      "icao": "KSVE",
+      "note": "NORTHEAST PLATEAU"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Brookings",
+      "lat": 42.0745,
+      "lon": -124.29,
+      "icao": "KBOK",
+      "note": "OR"
+    },
+    {
+      "name": "Medford",
+      "lat": 42.3742,
+      "lon": -122.8735,
+      "icao": "KMFR",
+      "note": "OR"
+    },
+    {
+      "name": "Klamath Falls",
+      "lat": 42.1561,
+      "lon": -121.7331,
+      "icao": "KLMT",
+      "note": "OR"
+    },
+    {
+      "name": "Reno",
+      "lat": 39.4991,
+      "lon": -119.7681,
+      "icao": "KRNO",
+      "note": "NV"
+    },
+    {
+      "name": "Lovelock",
+      "lat": 40.0664,
+      "lon": -118.5656,
+      "icao": "KLOL",
+      "note": "NV"
+    },
+    {
+      "name": "Tonopah",
+      "lat": 38.0601,
+      "lon": -117.0876,
+      "icao": "KTPH",
+      "note": "NV"
+    },
+    {
+      "name": "Las Vegas",
+      "lat": 36.0719,
+      "lon": -115.1634,
+      "icao": "KLAS",
+      "note": "NV"
+    },
+    {
+      "name": "Bullhead City",
+      "lat": 35.1573,
+      "lon": -114.5595,
+      "icao": "KIFP",
+      "note": "AZ"
+    },
+    {
+      "name": "Yuma",
+      "lat": 32.6566,
+      "lon": -114.606,
+      "icao": "KNYL",
+      "note": "AZ"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Crescent City",
+      "pos": [
+        -124.9,
+        41.78
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Eureka",
+      "pos": [
+        -124.8,
+        40.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Redding",
+      "pos": [
+        -122.3,
+        41.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sacramento",
+      "pos": [
+        -121.2,
+        39.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "South Lake Tahoe",
+      "pos": [
+        -119.3,
+        38.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "San Francisco",
+      "pos": [
+        -123.15,
+        37.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "San Jose",
+      "pos": [
+        -121.3,
+        37.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Monterey",
+      "pos": [
+        -122.55,
+        36.35
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fresno",
+      "pos": [
+        -119.2,
+        37.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bishop",
+      "pos": [
+        -117.7,
+        37.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Bakersfield",
+      "pos": [
+        -119.75,
+        35.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Santa Maria",
+      "pos": [
+        -121.2,
+        34.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Santa Barbara",
+      "pos": [
+        -120.35,
+        33.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Los Angeles",
+      "pos": [
+        -118.85,
+        33.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Palmdale",
+      "pos": [
+        -118.6,
+        34.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ontario",
+      "pos": [
+        -117.1,
+        33.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Daggett",
+      "pos": [
+        -116.6,
+        35.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Palm Springs",
+      "pos": [
+        -115.85,
+        33.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "San Diego",
+      "pos": [
+        -117.9,
+        32.55
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Imperial",
+      "pos": [
+        -114.95,
+        32.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Stockton",
+      "pos": [
+        -121.3,
+        38.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Susanville",
+      "pos": [
+        -120.6,
+        40.95
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "5",
+      "points": [
+        [
+          -117.05,
+          32.55
+        ],
+        [
+          -117.6,
+          33.42
+        ],
+        [
+          -118.05,
+          33.85
+        ],
+        [
+          -118.26,
+          34.07
+        ],
+        [
+          -118.62,
+          34.5
+        ],
+        [
+          -118.95,
+          35.05
+        ],
+        [
+          -119.7,
+          35.62
+        ],
+        [
+          -120.35,
+          36.2
+        ],
+        [
+          -121.05,
+          37.05
+        ],
+        [
+          -121.35,
+          37.8
+        ],
+        [
+          -121.5,
+          38.58
+        ],
+        [
+          -122.15,
+          39.15
+        ],
+        [
+          -122.25,
+          40.2
+        ],
+        [
+          -122.38,
+          40.9
+        ],
+        [
+          -122.6,
+          41.95
+        ]
+      ],
+      "note": "San Diego->Los Angeles->Central Valley->Sacramento->Redding->OR"
+    },
+    {
+      "id": "80",
+      "points": [
+        [
+          -122.4,
+          37.79
+        ],
+        [
+          -122.26,
+          37.87
+        ],
+        [
+          -122.24,
+          38.1
+        ],
+        [
+          -122.04,
+          38.25
+        ],
+        [
+          -121.74,
+          38.55
+        ],
+        [
+          -121.49,
+          38.58
+        ],
+        [
+          -121.29,
+          38.75
+        ],
+        [
+          -121.08,
+          38.9
+        ],
+        [
+          -120.95,
+          39.1
+        ],
+        [
+          -120.32,
+          39.32
+        ],
+        [
+          -120.18,
+          39.33
+        ],
+        [
+          -119.85,
+          39.5
+        ]
+      ],
+      "note": "San Francisco->Sacramento->Donner Summit->Reno"
+    },
+    {
+      "id": "10",
+      "points": [
+        [
+          -118.49,
+          34.02
+        ],
+        [
+          -118.25,
+          34.04
+        ],
+        [
+          -117.9,
+          34.07
+        ],
+        [
+          -117.3,
+          34.07
+        ],
+        [
+          -116.9,
+          33.92
+        ],
+        [
+          -116.45,
+          33.85
+        ],
+        [
+          -116.2,
+          33.72
+        ],
+        [
+          -115.4,
+          33.65
+        ],
+        [
+          -114.6,
+          33.6
+        ]
+      ],
+      "note": "Santa Monica->San Bernardino->Palm Springs->Blythe->AZ"
+    },
+    {
+      "id": "15",
+      "points": [
+        [
+          -117.15,
+          32.8
+        ],
+        [
+          -117.08,
+          33.12
+        ],
+        [
+          -117.15,
+          33.49
+        ],
+        [
+          -117.55,
+          33.87
+        ],
+        [
+          -117.55,
+          34.06
+        ],
+        [
+          -117.44,
+          34.3
+        ],
+        [
+          -117.29,
+          34.53
+        ],
+        [
+          -117.02,
+          34.9
+        ],
+        [
+          -116.08,
+          35.27
+        ],
+        [
+          -115.39,
+          35.61
+        ]
+      ],
+      "note": "San Diego->Riverside->Cajon Pass->Barstow->Baker->NV"
+    },
+    {
+      "id": "40",
+      "points": [
+        [
+          -117.02,
+          34.9
+        ],
+        [
+          -116.2,
+          34.85
+        ],
+        [
+          -115.4,
+          34.83
+        ],
+        [
+          -114.6,
+          34.76
+        ]
+      ],
+      "note": "Barstow->Needles->AZ"
+    },
+    {
+      "id": "8",
+      "points": [
+        [
+          -117.15,
+          32.72
+        ],
+        [
+          -116.9,
+          32.78
+        ],
+        [
+          -116.3,
+          32.72
+        ],
+        [
+          -115.85,
+          32.78
+        ],
+        [
+          -115.55,
+          32.79
+        ],
+        [
+          -114.7,
+          32.72
+        ]
+      ],
+      "note": "San Diego->Pine Valley->El Centro->Yuma AZ"
+    },
+    {
+      "id": "580",
+      "points": [
+        [
+          -122.3,
+          37.8
+        ],
+        [
+          -122.1,
+          37.7
+        ],
+        [
+          -121.85,
+          37.7
+        ],
+        [
+          -121.55,
+          37.72
+        ],
+        [
+          -121.28,
+          37.8
+        ]
+      ],
+      "note": "Oakland->Livermore->Altamont Pass->Tracy"
+    },
+    {
+      "id": "405",
+      "points": [
+        [
+          -117.83,
+          33.66
+        ],
+        [
+          -118.2,
+          33.82
+        ],
+        [
+          -118.4,
+          33.94
+        ],
+        [
+          -118.47,
+          34.1
+        ],
+        [
+          -118.47,
+          34.28
+        ]
+      ],
+      "note": "Irvine->Long Beach->LAX->Sepulveda Pass->San Fernando"
+    }
+  ],
+  "glow_cities": [
+    "Los Angeles",
+    "San Francisco",
+    "San Diego",
+    "Sacramento",
+    "San Jose",
+    "Fresno"
+  ],
+  "rivers": [
+    "Sacramento",
+    "San Joaquin",
+    "Klamath",
+    "Colorado",
+    "Feather",
+    "Kern",
+    "Salinas",
+    "Eel",
+    "Pit",
+    "Trinity"
+  ],
+  "data_states": [
+    "CA",
+    "NV",
+    "OR",
+    "AZ"
+  ]
+}

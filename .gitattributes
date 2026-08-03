@@ -1,0 +1,16 @@
+# ============================================================================
+# Paths tracked in git but NOT shipped in the app package.
+#
+# `git archive HEAD` builds the stage/ tree for both installers (see
+# packaging/linux/build_deb_local.sh and .github/workflows/build-windows.yml),
+# so export-ignore is how something lives in the repo without riding along
+# into every .deb and .exe.
+# ============================================================================
+
+# The hand-restyled v2 of the Radio Wx guide (HTML->print, 2026-07-27). Its
+# HTML source is gone, so this PDF is the ONLY copy of that styling -- tracked
+# so a `git clean` cannot take it, export-ignored so it does not ship. The
+# shipped guide is the regenerated matplotlib build, which is what
+# make_radio_guide.py produces and what stays in step with the products.
+GUIDES/.restyled-v2-backup export-ignore
+GUIDES/.restyled-v2-backup/** export-ignore

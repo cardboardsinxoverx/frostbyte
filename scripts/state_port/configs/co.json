@@ -1,0 +1,638 @@
+{
+  "state_name": "Colorado",
+  "state_abbr": "CO",
+  "map_extent": [
+    -109.6,
+    -101.5,
+    36.5,
+    41.55
+  ],
+  "cities": [
+    {
+      "name": "Denver",
+      "lat": 39.8328,
+      "lon": -104.6575,
+      "icao": "KDEN",
+      "note": "DENVER METRO"
+    },
+    {
+      "name": "Fort Collins",
+      "lat": 40.4518,
+      "lon": -105.0113,
+      "icao": "KFNL",
+      "note": "NORTHERN FRONT RANGE"
+    },
+    {
+      "name": "Greeley",
+      "lat": 40.4374,
+      "lon": -104.6332,
+      "icao": "KGXY",
+      "note": "SOUTH PLATTE VALLEY"
+    },
+    {
+      "name": "Colorado Springs",
+      "lat": 38.8058,
+      "lon": -104.7008,
+      "icao": "KCOS",
+      "note": "PIKES PEAK REGION"
+    },
+    {
+      "name": "Pueblo",
+      "lat": 38.29,
+      "lon": -104.4983,
+      "icao": "KPUB",
+      "note": "ARKANSAS VALLEY"
+    },
+    {
+      "name": "Trinidad",
+      "lat": 37.2594,
+      "lon": -104.3407,
+      "icao": "KTAD",
+      "note": "RATON MESA"
+    },
+    {
+      "name": "Lamar",
+      "lat": 38.07,
+      "lon": -102.6881,
+      "icao": "KLAA",
+      "note": "SOUTHEAST PLAINS"
+    },
+    {
+      "name": "Burlington",
+      "lat": 39.2425,
+      "lon": -102.2854,
+      "icao": "KITR",
+      "note": "EASTERN PLAINS"
+    },
+    {
+      "name": "Limon",
+      "lat": 39.2748,
+      "lon": -103.6659,
+      "icao": "KLIC",
+      "note": "PALMER DIVIDE"
+    },
+    {
+      "name": "Sterling",
+      "lat": 40.6153,
+      "lon": -103.2648,
+      "icao": "KSTK",
+      "note": "NORTHEAST PLAINS"
+    },
+    {
+      "name": "Alamosa",
+      "lat": 37.4389,
+      "lon": -105.8614,
+      "icao": "KALS",
+      "note": "SAN LUIS VALLEY"
+    },
+    {
+      "name": "Durango",
+      "lat": 37.1515,
+      "lon": -107.7538,
+      "icao": "KDRO",
+      "note": "SAN JUAN BASIN"
+    },
+    {
+      "name": "Cortez",
+      "lat": 37.303,
+      "lon": -108.6281,
+      "icao": "KCEZ",
+      "note": "FOUR CORNERS"
+    },
+    {
+      "name": "Montrose",
+      "lat": 38.5054,
+      "lon": -107.8981,
+      "icao": "KMTJ",
+      "note": "UNCOMPAHGRE VALLEY"
+    },
+    {
+      "name": "Grand Junction",
+      "lat": 39.1342,
+      "lon": -108.54,
+      "icao": "KGJT",
+      "note": "GRAND VALLEY"
+    },
+    {
+      "name": "Craig",
+      "lat": 40.493,
+      "lon": -107.524,
+      "icao": "KCAG",
+      "note": "YAMPA VALLEY"
+    },
+    {
+      "name": "Gunnison",
+      "lat": 38.5339,
+      "lon": -106.933,
+      "icao": "KGUC",
+      "note": "GUNNISON BASIN"
+    },
+    {
+      "name": "Aspen",
+      "lat": 39.2232,
+      "lon": -106.8689,
+      "icao": "KASE",
+      "note": "ROARING FORK"
+    },
+    {
+      "name": "Eagle",
+      "lat": 39.6426,
+      "lon": -106.9177,
+      "icao": "KEGE",
+      "note": "VAIL VALLEY"
+    },
+    {
+      "name": "Leadville",
+      "lat": 39.2281,
+      "lon": -106.3161,
+      "icao": "KLXV",
+      "note": "CONTINENTAL DIVIDE"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Cheyenne",
+      "lat": 41.1556,
+      "lon": -104.8105,
+      "icao": "KCYS",
+      "note": "WY"
+    },
+    {
+      "name": "Laramie",
+      "lat": 41.3121,
+      "lon": -105.675,
+      "icao": "KLAR",
+      "note": "WY"
+    },
+    {
+      "name": "Sidney",
+      "lat": 41.0993,
+      "lon": -102.9864,
+      "icao": "KSNY",
+      "note": "NE"
+    },
+    {
+      "name": "Goodland",
+      "lat": 39.3672,
+      "lon": -101.6933,
+      "icao": "KGLD",
+      "note": "KS"
+    },
+    {
+      "name": "Elkhart",
+      "lat": 37.0008,
+      "lon": -101.88,
+      "icao": "KEHA",
+      "note": "KS"
+    },
+    {
+      "name": "Raton",
+      "lat": 36.7415,
+      "lon": -104.5022,
+      "icao": "KRTN",
+      "note": "NM"
+    },
+    {
+      "name": "Farmington",
+      "lat": 36.7435,
+      "lon": -108.2293,
+      "icao": "KFMN",
+      "note": "NM"
+    },
+    {
+      "name": "Vernal",
+      "lat": 40.4409,
+      "lon": -109.5099,
+      "icao": "KVEL",
+      "note": "UT"
+    },
+    {
+      "name": "Blanding",
+      "lat": 37.5828,
+      "lon": -109.4831,
+      "icao": "KBDG",
+      "note": "UT"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Denver",
+      "pos": [
+        -104.05,
+        39.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Fort Collins",
+      "pos": [
+        -105.55,
+        40.72
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Greeley",
+      "pos": [
+        -104.28,
+        40.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Colorado Springs",
+      "pos": [
+        -103.95,
+        38.8
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Pueblo",
+      "pos": [
+        -103.95,
+        38.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Trinidad",
+      "pos": [
+        -104.05,
+        36.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lamar",
+      "pos": [
+        -102.15,
+        38.1
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Burlington",
+      "pos": [
+        -101.85,
+        39.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Limon",
+      "pos": [
+        -103.3,
+        39.7
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Sterling",
+      "pos": [
+        -102.8,
+        40.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Alamosa",
+      "pos": [
+        -105.55,
+        36.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Durango",
+      "pos": [
+        -108.25,
+        36.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cortez",
+      "pos": [
+        -109.1,
+        37.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Montrose",
+      "pos": [
+        -108.6,
+        38.4
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Grand Junction",
+      "pos": [
+        -109.15,
+        39.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Craig",
+      "pos": [
+        -108.2,
+        40.75
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Gunnison",
+      "pos": [
+        -106.7,
+        38.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Aspen",
+      "pos": [
+        -107.35,
+        39.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Eagle",
+      "pos": [
+        -107.45,
+        39.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Leadville",
+      "pos": [
+        -105.85,
+        39.35
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "25",
+      "points": [
+        [
+          -104.5,
+          36.99
+        ],
+        [
+          -104.51,
+          37.26
+        ],
+        [
+          -104.78,
+          37.66
+        ],
+        [
+          -104.62,
+          38.28
+        ],
+        [
+          -104.72,
+          38.83
+        ],
+        [
+          -104.83,
+          39.2
+        ],
+        [
+          -104.99,
+          39.74
+        ],
+        [
+          -105.02,
+          40.15
+        ],
+        [
+          -104.98,
+          40.58
+        ],
+        [
+          -104.86,
+          41.0
+        ]
+      ],
+      "note": "Raton Pass->Trinidad->Pueblo->Colorado Springs->Denver->Fort Collins->WY"
+    },
+    {
+      "id": "70",
+      "points": [
+        [
+          -109.05,
+          39.17
+        ],
+        [
+          -108.55,
+          39.09
+        ],
+        [
+          -108.21,
+          39.33
+        ],
+        [
+          -107.78,
+          39.53
+        ],
+        [
+          -107.32,
+          39.55
+        ],
+        [
+          -106.83,
+          39.65
+        ],
+        [
+          -106.38,
+          39.63
+        ],
+        [
+          -106.22,
+          39.53
+        ],
+        [
+          -106.07,
+          39.63
+        ],
+        [
+          -105.9,
+          39.68
+        ],
+        [
+          -105.51,
+          39.74
+        ],
+        [
+          -105.2,
+          39.71
+        ],
+        [
+          -104.99,
+          39.74
+        ],
+        [
+          -104.6,
+          39.75
+        ],
+        [
+          -104.23,
+          39.71
+        ],
+        [
+          -104.04,
+          39.62
+        ],
+        [
+          -103.98,
+          39.45
+        ],
+        [
+          -103.69,
+          39.27
+        ],
+        [
+          -103.28,
+          39.28
+        ],
+        [
+          -102.87,
+          39.3
+        ],
+        [
+          -102.27,
+          39.3
+        ],
+        [
+          -102.05,
+          39.32
+        ]
+      ],
+      "note": "UT line->Grand Junction->Glenwood->Vail->Eisenhower Tunnel->Denver->Limon->Burlington->KS"
+    },
+    {
+      "id": "76",
+      "points": [
+        [
+          -105.03,
+          39.78
+        ],
+        [
+          -104.92,
+          39.83
+        ],
+        [
+          -104.77,
+          39.96
+        ],
+        [
+          -104.64,
+          40.07
+        ],
+        [
+          -104.33,
+          40.18
+        ],
+        [
+          -104.07,
+          40.23
+        ],
+        [
+          -103.8,
+          40.25
+        ],
+        [
+          -103.63,
+          40.26
+        ],
+        [
+          -103.21,
+          40.6
+        ],
+        [
+          -102.8,
+          40.85
+        ],
+        [
+          -102.26,
+          40.98
+        ],
+        [
+          -102.05,
+          40.99
+        ]
+      ],
+      "note": "Denver->Fort Morgan->Sterling->Julesburg->NE"
+    },
+    {
+      "id": "225",
+      "points": [
+        [
+          -104.9,
+          39.6
+        ],
+        [
+          -104.85,
+          39.68
+        ],
+        [
+          -104.81,
+          39.79
+        ]
+      ],
+      "note": "Denver Tech Center->Aurora->I-70"
+    },
+    {
+      "id": "270",
+      "points": [
+        [
+          -105.01,
+          39.8
+        ],
+        [
+          -104.93,
+          39.81
+        ],
+        [
+          -104.85,
+          39.79
+        ]
+      ],
+      "note": "I-76->Commerce City->I-70"
+    }
+  ],
+  "glow_cities": [
+    "Denver",
+    "Colorado Springs",
+    "Fort Collins",
+    "Greeley",
+    "Pueblo",
+    "Grand Junction"
+  ],
+  "rivers": [
+    "Colorado",
+    "Arkansas",
+    "Rio Grande",
+    "South Platte",
+    "North Platte",
+    "Gunnison",
+    "Yampa",
+    "San Juan",
+    "Dolores"
+  ],
+  "data_states": [
+    "CO",
+    "WY",
+    "NE",
+    "KS",
+    "NM",
+    "UT"
+  ]
+}

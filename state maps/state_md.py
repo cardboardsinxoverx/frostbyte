@@ -46,6 +46,21 @@ _STATES = {
     "tn": ("tn_wx",     "build_tn_base_map", "get_tennessee_polygon",      "Tennessee"),
     "sc": ("sc_wx",     "build_sc_base_map", "get_south_carolina_polygon", "South Carolina"),
     "nc": ("nc_wx",     "build_nc_base_map", "get_north_carolina_polygon", "North Carolina"),
+    "tx": ("tx_wx",     "build_tx_base_map",   "get_texas_polygon",            "Texas"),
+    "ca": ("ca_wx",     "build_ca_base_map",   "get_california_polygon",       "California"),
+    "mt": ("mt_wx",     "build_mt_base_map",   "get_montana_polygon",          "Montana"),
+    "mn": ("mn_wx",     "build_mn_base_map",   "get_minnesota_polygon",        "Minnesota"),
+    "ok": ("ok_wx",     "build_ok_base_map",   "get_oklahoma_polygon",         "Oklahoma"),
+    "va": ("va_wx",     "build_va_base_map",   "get_virginia_polygon",         "Virginia"),
+    "wv": ("wv_wx",     "build_wv_base_map",   "get_west_virginia_polygon",    "West Virginia"),
+    "ks": ("ks_wx",     "build_ks_base_map",   "get_kansas_polygon",           "Kansas"),
+    "ne": ("ne_wx",     "build_ne_base_map",   "get_nebraska_polygon",         "Nebraska"),
+    "co": ("co_wx",     "build_co_base_map",   "get_colorado_polygon",         "Colorado"),
+    "mo": ("mo_wx",     "build_mo_base_map",   "get_missouri_polygon",         "Missouri"),
+    "ar": ("ar_wx",     "build_ar_base_map",   "get_arkansas_polygon",         "Arkansas"),
+    "ia": ("ia_wx",     "build_ia_base_map",   "get_iowa_polygon",             "Iowa"),
+    "il": ("il_wx",     "build_il_base_map",   "get_illinois_polygon",         "Illinois"),
+    "oh": ("oh_wx",     "build_oh_base_map",   "get_ohio_polygon",             "Ohio"),
 }
 
 

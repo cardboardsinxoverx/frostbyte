@@ -15,16 +15,13 @@ D-RAP / tropo colormaps, contour levels, band-condition rating colors and the
 Kp -> G-scale ladder are imported, not copied), so if a ramp or threshold ever
 changes in the products, re-running this script keeps the guide honest.
 
-Writes GUIDES/radiowx_guide.pdf plus one PNG per page
-(GUIDES/radiowx_guide_p1.png ...) so the GUI's Guides-tab dialog can show them.
-
-!!! The copy currently shipped in GUIDES/ is Evan's RESTYLED v2 (HTML->print,
-!!! 2026-07-27) with this script's content re-set in the fancier layout.
-!!! Re-running this script OVERWRITES it with the plainer matplotlib build —
-!!! only do that to draft new content for a future restyle (the page PNGs are
-!!! then re-cut from the styled PDF with:
-!!!     pdftoppm -png -r 150 GUIDES/radiowx_guide.pdf GUIDES/radiowx_guide_p
-!!!     ... and renaming -1..-4 to p1..p4).
+This is the CONTENT DRAFT, not the shipped guide. The shipped copy in
+GUIDES/ is typeset in the user-guide style from docs/guides/radiowx_guide.tex
+by make_styled_guides.py. Draft wording changes here first if that helps, but
+they only ship once carried into the .tex — and this script writes to
+GUIDES/drafts/ precisely so a re-run can never overwrite the styled build
+again (that is how restyled v2 was lost; see commit c2fbce3 and
+GUIDES/.restyled-v2-backup).
 
 Run:  .venv-1/bin/python make_radio_guide.py
 """
@@ -57,7 +54,9 @@ MUTED   = "#9db2c4"
 AMBER   = "#ffc233"
 OUTLINE = [pe.withStroke(linewidth=2.2, foreground="#000000")]
 
-GUIDE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
+# Drafts only — the shipped GUIDES/ copy belongs to make_styled_guides.py.
+GUIDE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "GUIDES", "drafts")
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +233,8 @@ def page1(pdf, save_png):
     fig.text(0.045, 0.052, "All products are keyless live nowcasts (kc2g / NOAA SWPC / "
              "N0NBH) except tropo, which is model-derived and also has forecast hours.",
              color=MUTED, fontsize=9, va="top", style="italic")
+    fig.text(0.045, 0.022, "FrostByte Radio Wx reading guide  ·  © 2026 Evan J. Lane",
+             color=MUTED, fontsize=8.5, va="top")
 
     save_png(fig, 1)
     pdf.savefig(fig, facecolor=BG)

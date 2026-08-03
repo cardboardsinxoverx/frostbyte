@@ -32,6 +32,43 @@ Tropical sub-tab's \menu{Waves / Swell} card)---combined seas, swell and wind-se
 periods, and swell direction through time. The \menu{Ens Plume} meteogram instead draws
 all 31 GEFS members so you can read the forecast uncertainty directly.}{fig:plume}
 
+\section{The impacts band}
+
+Both meteograms carry a \textbf{stoplight impacts band} across the top: a strip per
+category, one cell per hour, colored green through amber to red for how hard that hour
+hits that category. It answers the operational question the panels below only imply---not
+``what is the wind speed'' but ``does this hour stop the job.''
+
+\begin{optbox}[Impact categories]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Personnel} & Working outdoors---heat and cold stress, wind, thunderstorms, and rain, snow, or ice on the ground.\\
+\menu{Logistics} & Moving things---fog and visibility first, then rain, snow, ice, and wind.\\
+\menu{Aviation}  & Ceiling and visibility against the standard MVFR/IFR/LIFR breaks, thunderstorms, wind, and airframe icing.\\
+\menu{Marine}    & \emph{Coastal sites only}: the small-craft / gale / storm-force ladder, freezing spray, and pilotage visibility.\\
+\menu{Utilities} & Wind loading on lines and structures, ice accretion, thunderstorms, flooding rain, and heat on the load.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.95]{impacts_band.png}{The impacts band on a coastal station---Keesler AFB,
+Biloxi. Five rows because the site is on the water: \menu{Marine} sits between
+\menu{Aviation} and \menu{Utilities}. \texttt{HEAT} drove the amber and red on
+\menu{Personnel} through two afternoons; the narrow red columns late are a thunderstorm
+line, tagged \texttt{TS} on \menu{Aviation}.}{fig:impacts}
+
+\noindent
+Whichever hazard drove a cell's color is stamped on the run as a short tag
+(\texttt{HEAT}, \texttt{TSTM}, \texttt{IFR}, \texttt{G58KT}\ldots), so a red block always
+explains itself. The forecast meteogram scores the model hours and lets the nearest TAF do
+the talking where one is available; the observed meteogram scores the METARs that actually
+happened, taking the worst conditions in each hour.
+
+\begin{tipbox}
+\textbf{The Marine row appears on its own.} FrostByte puts a 12\,nautical-mile ring around
+the point and asks whether any of it is water. If so the band grows a fifth row, slotted
+between \menu{Aviation} and \menu{Utilities}---you do not select it, and an inland station
+never shows it.
+\end{tipbox}
+
 \section{Wind rose}
 
 The \menu{Windrose} sub-tab summarizes wind climatology at a station: a polar histogram

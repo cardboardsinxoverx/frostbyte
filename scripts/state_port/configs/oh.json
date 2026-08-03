@@ -1,0 +1,627 @@
+{
+  "state_name": "Ohio",
+  "state_abbr": "OH",
+  "map_extent": [
+    -85.4,
+    -80.0,
+    38.0,
+    42.5
+  ],
+  "cities": [
+    {
+      "name": "Toledo",
+      "lat": 41.5868,
+      "lon": -83.8078,
+      "icao": "KTOL",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Findlay",
+      "lat": 41.0136,
+      "lon": -83.6687,
+      "icao": "KFDY",
+      "note": "MAUMEE VALLEY"
+    },
+    {
+      "name": "Lima",
+      "lat": 40.7069,
+      "lon": -84.0267,
+      "icao": "KAOH",
+      "note": "WEST CENTRAL"
+    },
+    {
+      "name": "Port Clinton",
+      "lat": 41.5164,
+      "lon": -82.8686,
+      "icao": "KPCW",
+      "note": "WESTERN LAKE ERIE"
+    },
+    {
+      "name": "Cleveland",
+      "lat": 41.4053,
+      "lon": -81.8519,
+      "icao": "KCLE",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Ashtabula",
+      "lat": 41.7778,
+      "lon": -80.6956,
+      "icao": "KHZY",
+      "note": "SNOWBELT"
+    },
+    {
+      "name": "Youngstown",
+      "lat": 41.2544,
+      "lon": -80.6791,
+      "icao": "KYNG",
+      "note": "MAHONING VALLEY"
+    },
+    {
+      "name": "Akron-Canton",
+      "lat": 40.9161,
+      "lon": -81.4422,
+      "icao": "KCAK",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Mansfield",
+      "lat": 40.8214,
+      "lon": -82.5166,
+      "icao": "KMFD",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Columbus",
+      "lat": 39.995,
+      "lon": -82.8833,
+      "icao": "KCMH",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Dayton",
+      "lat": 39.9022,
+      "lon": -84.2194,
+      "icao": "KDAY",
+      "note": "MIAMI VALLEY"
+    },
+    {
+      "name": "Cincinnati",
+      "lat": 39.1033,
+      "lon": -84.4186,
+      "icao": "KLUK",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Wilmington",
+      "lat": 39.4281,
+      "lon": -83.7921,
+      "icao": "KILN",
+      "note": "SOUTHWEST INTERIOR"
+    },
+    {
+      "name": "Zanesville",
+      "lat": 39.9444,
+      "lon": -81.8922,
+      "icao": "KZZV",
+      "note": "EAST CENTRAL"
+    },
+    {
+      "name": "New Philadelphia",
+      "lat": 40.47,
+      "lon": -81.4197,
+      "icao": "KPHD",
+      "note": "TUSCARAWAS VALLEY"
+    },
+    {
+      "name": "Athens",
+      "lat": 39.211,
+      "lon": -82.2313,
+      "icao": "KUNI",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Portsmouth",
+      "lat": 38.8404,
+      "lon": -82.8472,
+      "icao": "KPMH",
+      "note": "OHIO VALLEY"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Adrian",
+      "lat": 41.8675,
+      "lon": -84.0774,
+      "icao": "KADG",
+      "note": "MI"
+    },
+    {
+      "name": "Detroit",
+      "lat": 42.2125,
+      "lon": -83.3534,
+      "icao": "KDTW",
+      "note": "MI"
+    },
+    {
+      "name": "Fort Wayne",
+      "lat": 40.9785,
+      "lon": -85.1951,
+      "icao": "KFWA",
+      "note": "IN"
+    },
+    {
+      "name": "Richmond",
+      "lat": 39.7572,
+      "lon": -84.8425,
+      "icao": "KRID",
+      "note": "IN"
+    },
+    {
+      "name": "Covington",
+      "lat": 39.0446,
+      "lon": -84.672,
+      "icao": "KCVG",
+      "note": "KY"
+    },
+    {
+      "name": "Huntington",
+      "lat": 38.3667,
+      "lon": -82.558,
+      "icao": "KHTS",
+      "note": "WV"
+    },
+    {
+      "name": "Parkersburg",
+      "lat": 39.3451,
+      "lon": -81.4392,
+      "icao": "KPKB",
+      "note": "WV"
+    },
+    {
+      "name": "Pittsburgh",
+      "lat": 40.4915,
+      "lon": -80.2329,
+      "icao": "KPIT",
+      "note": "PA"
+    },
+    {
+      "name": "Erie",
+      "lat": 42.0831,
+      "lon": -80.1762,
+      "icao": "KERI",
+      "note": "PA"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Toledo",
+      "pos": [
+        -84.35,
+        41.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Findlay",
+      "pos": [
+        -84.3,
+        41.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lima",
+      "pos": [
+        -84.75,
+        40.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Port Clinton",
+      "pos": [
+        -82.85,
+        41.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cleveland",
+      "pos": [
+        -81.85,
+        41.9
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Ashtabula",
+      "pos": [
+        -80.35,
+        42.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Youngstown",
+      "pos": [
+        -80.25,
+        41.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Akron-Canton",
+      "pos": [
+        -80.95,
+        40.8
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Mansfield",
+      "pos": [
+        -83.05,
+        41.0
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Columbus",
+      "pos": [
+        -83.6,
+        40.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Dayton",
+      "pos": [
+        -84.85,
+        40.15
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Cincinnati",
+      "pos": [
+        -85.05,
+        38.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Wilmington",
+      "pos": [
+        -84.15,
+        38.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Zanesville",
+      "pos": [
+        -81.25,
+        39.7
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "New Philadelphia",
+      "pos": [
+        -80.65,
+        40.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Athens",
+      "pos": [
+        -81.75,
+        38.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Portsmouth",
+      "pos": [
+        -83.4,
+        38.45
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "71",
+      "points": [
+        [
+          -84.5,
+          39.1
+        ],
+        [
+          -83.95,
+          39.5
+        ],
+        [
+          -83.45,
+          39.72
+        ],
+        [
+          -82.99,
+          39.96
+        ],
+        [
+          -82.65,
+          40.35
+        ],
+        [
+          -82.52,
+          40.76
+        ],
+        [
+          -82.15,
+          41.0
+        ],
+        [
+          -81.75,
+          41.4
+        ]
+      ],
+      "note": "Cincinnati->Columbus->Mansfield->Cleveland"
+    },
+    {
+      "id": "75",
+      "points": [
+        [
+          -84.51,
+          39.07
+        ],
+        [
+          -84.3,
+          39.55
+        ],
+        [
+          -84.2,
+          39.85
+        ],
+        [
+          -84.15,
+          40.2
+        ],
+        [
+          -84.1,
+          40.75
+        ],
+        [
+          -83.64,
+          41.15
+        ],
+        [
+          -83.6,
+          41.6
+        ],
+        [
+          -83.52,
+          41.72
+        ]
+      ],
+      "note": "Cincinnati->Dayton->Lima->Toledo->MI"
+    },
+    {
+      "id": "70",
+      "points": [
+        [
+          -84.8,
+          39.83
+        ],
+        [
+          -84.3,
+          39.85
+        ],
+        [
+          -83.8,
+          39.9
+        ],
+        [
+          -83.3,
+          39.93
+        ],
+        [
+          -82.99,
+          39.95
+        ],
+        [
+          -82.5,
+          39.95
+        ],
+        [
+          -81.9,
+          39.95
+        ],
+        [
+          -81.35,
+          40.02
+        ],
+        [
+          -80.72,
+          40.07
+        ]
+      ],
+      "note": "IN->Dayton->Columbus->Zanesville->Wheeling"
+    },
+    {
+      "id": "77",
+      "points": [
+        [
+          -81.45,
+          39.42
+        ],
+        [
+          -81.53,
+          39.75
+        ],
+        [
+          -81.58,
+          40.03
+        ],
+        [
+          -81.44,
+          40.48
+        ],
+        [
+          -81.4,
+          40.8
+        ],
+        [
+          -81.52,
+          41.08
+        ],
+        [
+          -81.68,
+          41.49
+        ]
+      ],
+      "note": "Marietta->Cambridge->Canton->Akron->Cleveland"
+    },
+    {
+      "id": "80",
+      "points": [
+        [
+          -84.8,
+          41.63
+        ],
+        [
+          -84.0,
+          41.62
+        ],
+        [
+          -83.4,
+          41.53
+        ],
+        [
+          -82.7,
+          41.42
+        ],
+        [
+          -82.1,
+          41.35
+        ],
+        [
+          -81.5,
+          41.28
+        ],
+        [
+          -80.9,
+          41.15
+        ],
+        [
+          -80.52,
+          41.1
+        ]
+      ],
+      "note": "Ohio Turnpike: IN->Toledo->Youngstown->PA"
+    },
+    {
+      "id": "90",
+      "points": [
+        [
+          -82.1,
+          41.4
+        ],
+        [
+          -81.8,
+          41.45
+        ],
+        [
+          -81.68,
+          41.5
+        ],
+        [
+          -81.3,
+          41.6
+        ],
+        [
+          -80.9,
+          41.75
+        ],
+        [
+          -80.52,
+          41.9
+        ]
+      ],
+      "note": "Cleveland->Painesville->Ashtabula->PA"
+    },
+    {
+      "id": "76",
+      "points": [
+        [
+          -82.0,
+          41.02
+        ],
+        [
+          -81.6,
+          41.04
+        ],
+        [
+          -81.2,
+          41.02
+        ],
+        [
+          -80.85,
+          41.05
+        ],
+        [
+          -80.52,
+          41.07
+        ]
+      ],
+      "note": "Lodi->Akron->Youngstown->PA"
+    },
+    {
+      "id": "74",
+      "points": [
+        [
+          -84.52,
+          39.16
+        ],
+        [
+          -84.72,
+          39.25
+        ],
+        [
+          -84.82,
+          39.3
+        ]
+      ],
+      "note": "Cincinnati->IN"
+    }
+  ],
+  "glow_cities": [
+    "Cleveland",
+    "Columbus",
+    "Cincinnati",
+    "Dayton",
+    "Toledo",
+    "Akron-Canton"
+  ],
+  "data_states": [
+    "OH",
+    "MI",
+    "IN",
+    "KY",
+    "WV",
+    "PA"
+  ],
+  "rivers": [
+    "Ohio",
+    "Scioto",
+    "Muskingum",
+    "Maumee",
+    "Cuyahoga",
+    "Great Miami",
+    "Hocking",
+    "Sandusky",
+    "Tuscarawas"
+  ]
+}

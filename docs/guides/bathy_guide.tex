@@ -1,0 +1,328 @@
+%=======================================================================
+%  FrostByte — Bathymetry reading guide, in the user-guide style.
+%  Build:  python make_styled_guides.py   (repo root)
+%
+%  The copy is carried over from the bathy project's dark HTML guide
+%  (/media/evan/Main/bathy/docs/bathy_guide.html, not a git repo — which
+%  is exactly why this typeset source lives HERE). The three figures in
+%  img/ (fig-profile, fig-area, fig-ramp) are built from live data by
+%  that project's make_figures.py; the builder refreshes the copies
+%  whenever the drive is mounted.
+%=======================================================================
+\documentclass[11pt]{article}
+
+\newcommand{\guidename}{Bathymetry --- reading guide}
+\newcommand{\guidefooter}{FrostByte Bathymetry Reading Guide\
+  \textperiodcentered\ \ \copyright\ 2026 Evan J. Lane}
+
+\input{_frostguide}
+
+\usepackage[hidelinks]{hyperref}
+\hypersetup{colorlinks=true, linkcolor=frostblue, urlcolor=frostblue,
+  pdftitle={FrostByte --- Bathymetry (reading guide)},
+  pdfauthor={Evan J. Lane},
+  pdfsubject={Reading guide for the FrostByte bathymetry products ---
+  spot depths, route profiles, and area statistics},
+  pdfcreator={FrostByte project}}
+
+\begin{document}
+
+%=======================================================================
+%  PAGE 1 — what it is, the three modes, the caveats that matter
+%=======================================================================
+\guidetitle{Bathymetry}{How deep the sea is, how it slopes, and how much
+of what you are reading is actually measured.}
+
+\noindent Bathymetry answers three questions about the seabed --- how deep
+is it \emph{here}, what does it look like \emph{along this route}, and what
+is the shape of it \emph{across this area}. Give it a location, typed in
+almost any format or clicked straight on the map, and it returns depths,
+cross-sections and area statistics from NOAA's official compilations.
+
+\section{The three modes --- pick by the shape of your question}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{} l l >{\raggedright\arraybackslash}X @{}}
+\toprule
+{\sffamily\bfseries Mode} & {\sffamily\bfseries Ask it} &
+{\sffamily\bfseries What comes back} \\
+\midrule
+\textbf{Point}   & one depth      & Click the water. The depth, the dataset
+  that answered, its grid cell size, and a cross-check against a second
+  independent dataset. \\
+\textbf{Profile} & along a route  & Click a route, or load a GPS track.
+  Samples the seabed at even intervals and draws the cross-section, with
+  length and shallowest / deepest / mean depth. \\
+\textbf{Area}    & across a box   & Shift-drag a box. Depth statistics,
+  water volume, contours on the map, a hypsometric curve, and how rough the
+  seabed is. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{minipage}[t]{0.475\textwidth}
+\begin{stepbox}[Your first depth, in three clicks]
+\begin{enumerate}[leftmargin=2.2em]
+\item Leave it on \textbf{Point} --- that is where it starts.
+\item Click anywhere on the water. That is the whole interaction.
+\item Read the panel: depth, coordinates, source, cell size, cross-check.
+  Then try typing \uikey{Monterey Bay} instead.
+\end{enumerate}
+\end{stepbox}
+
+\begin{tipbox}
+\textbf{Resolution is the number that matters.} The data is
+multi-resolution, and every result tells you which grid answered ---
+that single field decides whether you are reading a survey or an average.
+\uikey{$\sim$3--10\,m} is US coastal waters, a genuine \textbf{spot depth};
+\uikey{$\sim$450\,m} is the rest of the world --- one cell larger than most
+harbors, a \textbf{regional average}.
+\end{tipbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.475\textwidth}
+\begin{optbox}[Referenced to MSL --- not for navigation]
+Depths are referenced to approximately \textbf{mean sea level},
+\emph{not} to a chart datum such as MLLW or LAT --- so at low water the
+real depth can be \textbf{less than shown}, which is the direction that
+grounds a vessel. Every source is a \textbf{gridded, interpolated model}
+from surveys of mixed age and quality; errors exceed the grid spacing and
+are worst near shore, where it matters most. This is an analysis product,
+\textbf{not for navigation} --- navigate on \textbf{ENC / S-57} charts.
+\end{optbox}
+
+\begin{findbox}
+All depths are live from NOAA NCEI and GMRT --- nothing is bundled, and
+the first lookup in an area fetches before it draws.
+\end{findbox}
+\end{minipage}
+
+\newpage
+%=======================================================================
+%  PAGE 2 — entering a location
+%=======================================================================
+\section{Entering a location}
+
+Type it in whatever form you already have. The one thing the product will
+not do is quietly guess.
+
+\vspace{2pt}
+\noindent
+\begin{minipage}[t]{0.50\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily Every accepted form}}
+\begin{tabularx}{\textwidth}{@{} >{\raggedright\arraybackslash}X l @{}}
+\toprule
+{\sffamily\bfseries What you have} & {\sffamily\bfseries Type this} \\
+\midrule
+Decimal degrees & \texttt{33.5, -118.5} \\
+Degrees + decimal minutes & \texttt{33 30.0N 118 30.0W} \\
+Degrees minutes seconds & \texttt{33°30'00"N 118°30'00"W} \\
+UTM & \texttt{utm:11S 385745 3768365} \\
+Plus code (8 chars before the +) & \texttt{849VCWC8+R9} \\
+A box $\rightarrow$ area query & \texttt{bbox:-118.7,33.3,-118.2,33.8} \\
+A sea, trench or bank by name & \texttt{Mariana Trench} \\
+A coastal place by name & \texttt{Monterey Bay} \\
+A track, route or point file & \texttt{@track.gpx} · \texttt{@points.csv} \\
+\bottomrule
+\end{tabularx}
+
+\vspace{6pt}
+For files, type \uikey{@} then the full path. Coordinates are
+\textbf{WGS84} --- convert from GDA2020 or NAD27 first; the offset reaches
+hundreds of meters.
+
+\vspace{4pt}
+\textbf{MGRS is refused on purpose} --- a subtly wrong reading of its
+100\,km square lettering puts you kilometers off \emph{with no error at
+all}. Convert to UTM or latitude/longitude first.
+
+\begin{findbox}
+\textbf{Running it in FrostByte.} \menu{Specialty Plots} $\rightarrow$
+\menu{Tropical} $\rightarrow$ \menu{Ocean \& Marine} $\rightarrow$
+Bathymetry: any form on this page goes in the location field, or an
+open-ocean click on the Specialty Hub map fills it. \textbf{Spot depth} is
+the Point mode, \textbf{Profile (route)} the Profile mode, and
+\textbf{Depth / Slope / Ruggedness} the Area maps --- \uikey{span °} sets
+the box for a single-point location (0.5° default, 0.2° for a spot depth).
+\textbf{Generate} renders a briefing image; \textbf{Map} opens the
+interactive map in its own window. Once the map is showing a point, route
+or box, \textbf{Render this in FrostByte} hands it straight to the product
+and the image arrives in the Jobs panel.
+\end{findbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.455\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily Why it shows you its reading}}
+Drop a minus sign and 118°W becomes 118°E --- a valid position returning a
+plausible depth on the far side of the planet. So every lookup shows a
+\textbf{``Read as''} line, and anything ambiguous offers alternatives you
+click.
+
+\vspace{6pt}
+\begin{tabularx}{\textwidth}{@{} l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\uikey{45, 30} & Truly ambiguous. Resolves to 45°N 30°E, offers 30°N 45°E.
+  One is the \textbf{Black Sea}, the other the \textbf{Persian Gulf}. \\
+\addlinespace
+\uikey{200, 30} & 200 cannot be a latitude, so the order is swapped ---
+  and it \textbf{says so}. \\
+\addlinespace
+\uikey{utm:11S} & \texttt{S} is latitude \textbf{band} S --- the
+  \textbf{northern} hemisphere. \texttt{utm:11 S}, with a space, is
+  southern. Confusing them moves you \textbf{7,500\,km}. \\
+\addlinespace
+\uikey{Mariana Trench} & Returns \textbf{every} match, best marine hit
+  first. Also matches a wildlife refuge --- and a hotel in Azerbaijan. \\
+\addlinespace
+\uikey{On land} & Reports \textbf{``12\,m above sea level''}, never a
+  depth of zero, and suggests checking your longitude sign. \\
+\bottomrule
+\end{tabularx}
+
+\begin{tipbox}
+If a depth ever looks impossible, read the ``Read as'' line first --- it is
+almost always the answer.
+\end{tipbox}
+\end{minipage}
+
+\newpage
+%=======================================================================
+%  PAGE 3 — point & profile
+%=======================================================================
+\section{Point \& profile}
+
+One depth with its evidence, and the seabed along a route.
+
+\vspace{2pt}
+\noindent
+\begin{minipage}[t]{0.42\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily The Point card, field by field}}
+\begin{tabularx}{\textwidth}{@{} l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\textbf{Large figure} & Depth in meters. Shown in amber as an
+  \emph{elevation} if the point is on land. \\
+\textbf{Source} & Which dataset answered. \\
+\textbf{Cell size} & \uikey{$\sim$9\,m} is a spot depth.
+  \uikey{$\sim$450\,m} is an average, and it says so. \\
+\textbf{Cross-check} & The same point from a separately built dataset, and
+  the gap between them. \\
+\bottomrule
+\end{tabularx}
+
+\begin{tipbox}
+\textbf{Why the cross-check is the useful line.} One depth from one model
+gives you no way to judge it. Two datasets, compiled by different
+institutions from different surveys, agreeing to within a meter is strong
+evidence both are right. Off Los Angeles NOAA reports \texttt{-467.1\,m}
+from a 9\,m cell; the independent check says \texttt{-468.0\,m}. When they
+disagree by more than their resolutions can explain, the depth is flagged
+\textbf{uncertain} rather than one being picked for you. Usually that means
+a steep slope, where a coarse and a fine grid genuinely describe different
+things --- zoom in and prefer the finer source.
+\end{tipbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.535\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily Reading a profile}}
+\begin{center}\framedgraphic{fig-profile}\end{center}
+\rampcap{\textbf{Santa Monica Bay to Palos Verdes} --- 53.6\,km, 200
+samples. Cyan is the seabed, the shaded body above it the water column; the
+amber stretch at right is the coast above sea level. Only the extreme is
+labeled --- hover anywhere on the live chart for exact values, or open
+\textbf{Table view} beneath it for every sample as text.}
+
+\vspace{4pt}
+\begin{optbox}[Two messages worth reading]
+\textbf{``N samples are on land''} --- the route crosses a shoreline.
+Usually exactly what you meant --- occasionally the first sign the route is
+wrong. \quad\textbf{``Spacing finer than the grid''} --- you asked for more
+detail than the data holds; the curve looks smoother and more confident
+than the survey justifies. Lower the sample count.
+\end{optbox}
+
+\begin{tipbox}
+\textbf{Getting the numbers out.} Every chart has a \textbf{Table view}
+under it --- distance, coordinates and depth for each sample, as selectable
+text you can paste into a spreadsheet. It is there so no value is ever
+locked behind a hover, which also makes the charts readable without relying
+on color. Profile spacing is measured across the curve of the Earth, so
+long transects and high-latitude routes do not drift.
+\end{tipbox}
+\end{minipage}
+
+\newpage
+%=======================================================================
+%  PAGE 4 — area & color
+%=======================================================================
+\section{Area \& color}
+
+The shape of a whole box, and how to read the ramp.
+
+\vspace{2pt}
+\noindent
+\begin{minipage}[t]{0.40\textwidth}
+\begin{center}\framedgraphic{fig-area}\end{center}
+\rampcap{\textbf{San Pedro Basin.} Santa Catalina Island bottom-center,
+Palos Verdes and the LA breakwater top-right, the basin past 1,300\,m
+between. 3,057\,km$^2$, 86\% water, about 1,581\,km$^3$.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.565\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily What an area query reports}}
+\begin{tabularx}{\textwidth}{@{} l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\textbf{Slope \& aspect} & Steepness in degrees and the downslope compass
+  direction the seabed faces. \\
+\textbf{Ruggedness (TRI)} & Roughness in meters. Scales with cell size ---
+  only compare areas measured at the \emph{same} resolution. \\
+\textbf{Ruggedness (VRM)} & 0--1, roughness independent of steepness: a
+  smooth steep slope scores low. \\
+\textbf{Water volume} & Cell area is recomputed per grid row, as a degree
+  of longitude narrows away from the equator. \\
+\textbf{Hypsometric curve} & Area at or below each elevation --- deep
+  basin, shelf, or evenly graded, at a glance. \\
+\bottomrule
+\end{tabularx}
+
+\begin{optbox}[Resolution is not precision]
+A large box is fitted to a fixed grid budget, so it is coarser than the
+best data inside it. Slope and ruggedness depend directly on cell size ---
+the same seabed at 10\,m and at 450\,m gives different numbers, and neither
+is wrong. Compare only at a matching grid.
+\end{optbox}
+\end{minipage}
+
+\vspace{8pt}
+\noindent
+\begin{minipage}[t]{0.475\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily Reading the color ramp}}
+\begin{center}\framedgraphic{fig-ramp}\end{center}
+\vspace{2pt}
+Elevation has a real zero, so it uses two opposite colors meeting at a
+neutral gray exactly at the waterline --- that midpoint is what makes a
+coastline register: \textbf{cyan} seabed, \textbf{amber} land,
+\textbf{slate} sea level. Absent by design is the rainbow scale of older
+seabed maps: many hues invent boundaries the data does not contain, and
+cannot be ranked by eye.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.475\textwidth}
+\subsection*{\textcolor{frostblue}{\sffamily Sources, in the order they
+are asked}}
+\begin{tabularx}{\textwidth}{@{} l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\uikey{NCEI best} & Multi-resolution. $\sim$3--10\,m in US coastal waters,
+  $\sim$450\,m globally. \\
+\addlinespace
+\uikey{NCEI global} & Fallback, used only where the first returns
+  nothing. \\
+\addlinespace
+\uikey{GMRT} & Not a fallback --- the independent second opinion. \\
+\bottomrule
+\end{tabularx}
+
+\vspace{4pt}
+A failed request says so --- never ``no data''.
+
+\begin{tipbox}
+Downloaded data is cached and never expires --- the seabed does not change.
+Clearing the cache is always safe.
+\end{tipbox}
+\end{minipage}
+
+\end{document}

@@ -4541,7 +4541,12 @@ def generate_florida_weather_map():
                                        transform=ccrs.PlateCarree(), zorder=1.5, alpha=0.50, extend='both')
             if clip_patch: contour_plot.set_clip_path(clip_patch)
             
-            temp_lines = ax.contour(grid_x, grid_y, grid_z, levels=np.arange(-100, 131, 10), 
+            # grid_z carries the same in-place METAR blend as the pressure
+            # field, so the isotherms squiggle around individual stations.
+            # Smooth a COPY for the line contour only -- the filled shading
+            # above stays on the raw grid, so the obs still drive the colours.
+            _iso_t = gaussian_filter(grid_z, sigma=2.0)
+            temp_lines = ax.contour(grid_x, grid_y, _iso_t, levels=np.arange(-100, 131, 10),
                                     colors='white', linewidths=0.5, alpha=0.75, transform=ccrs.PlateCarree(), zorder=1.55)
             if clip_patch: temp_lines.set_clip_path(clip_patch)
             
@@ -4557,11 +4562,21 @@ def generate_florida_weather_map():
     if grid_p is not None:
         print("• Plotting Isobars...", end=" ", flush=True)
         try:
-            cs_iso_fine = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 0.5), 
-                                     colors="black", linewidths=1.5, alpha=1.0, zorder=1.6, transform=ccrs.PlateCarree())
+            # The obs blend above injects raw METAR pressure into grid_p in
+            # place, so every reporting station sits as a local extremum. At a
+            # 0.5 mb interval each one closed into its own bullseye. Smooth
+            # immediately BEFORE contouring -- the same rule
+            # weather_maps.draw_isobars uses (sigma=3.0), which is why the CONUS
+            # maps running the same blend never showed them -- and draw at 2 mb
+            # so a residual wobble cannot close a ring.
+            _iso_p = gaussian_filter(grid_p, sigma=3.0)
+            cs_iso_fine = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 2.0),
+                                     colors="black", linewidths=0.8, alpha=1.0, zorder=1.6, transform=ccrs.PlateCarree())
             if clip_patch: cs_iso_fine.set_clip_path(clip_patch)
             
-            cs_iso_label = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 2.0), alpha=0, transform=ccrs.PlateCarree())
+            # Label every other drawn isobar so wide states do not carry a
+            # number on every line.
+            cs_iso_label = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 4.0), alpha=0, transform=ccrs.PlateCarree())
             clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=10, fmt='%1.0f hPa', use_clabeltext=True, zorder=1.7)
             
             for label in clabels_iso: 
@@ -4791,12 +4806,20 @@ def generate_florida_weather_map():
     
     GLOW_CITIES = ["Miami", "Tampa", "Orlando", "Jacksonville", "Tallahassee"]
 
+    # Card text is sized in POINTS (physical inches), but a wide state packs
+    # far more map into the same slot -- Texas draws 0.94 in/deg against
+    # Georgia's 2.18 -- so an unscaled 10pt label covers twice the ground and
+    # reads as though the font grew. Scale by how much map there is per inch,
+    # sqrt-damped, floored so it stays legible. >= reference zoom is unchanged.
+    _ipd = (fig.get_size_inches()[0] * 0.83) / (MAP_EXTENT[1] - MAP_EXTENT[0])
+    _CARD_FS = min(1.0, max(0.62, (_ipd / 2.2) ** 0.5))
+
     def get_text_props(color_hex, fsize=10, is_bold=True):
         """Generates properties with internal padding optimized for ring visibility.
         Compact sizing so the town cards stay small and fit without colliding."""
         return dict(
             color='black',
-            fontsize=fsize,
+            fontsize=fsize * _CARD_FS,
             fontweight='bold' if is_bold else 'normal',
             path_effects=[
                 pe.SimplePatchShadow(offset=(1.2, -1.2), shadow_rgbFace='black', alpha=0.4),
@@ -4818,7 +4841,7 @@ def generate_florida_weather_map():
     props_cond = get_text_props('#555555', 9.5, is_bold=False)
 
     pill_bbox = dict(boxstyle="round,pad=0.22,rounding_size=0.8", facecolor='#555555', edgecolor='none', alpha=0.9)
-    props_footer = dict(color='white', fontsize=9, fontweight='bold',
+    props_footer = dict(color='white', fontsize=9 * _CARD_FS, fontweight='bold',
                         path_effects=[pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()],
                         bbox=pill_bbox)
 
@@ -4848,7 +4871,7 @@ def generate_florida_weather_map():
         # --- CITY BADGE ---
         if city_name in GLOW_CITIES:
             name_props = dict(
-                color='white', fontsize=10, fontweight='bold',
+                color='white', fontsize=10 * _CARD_FS, fontweight='bold',
                 path_effects=[
                     pe.SimplePatchShadow(offset=(1.5, -1.5), shadow_rgbFace='black', alpha=0.5),
                     pe.withStroke(linewidth=4, foreground="#FF0044", alpha=0.8),
@@ -4860,7 +4883,7 @@ def generate_florida_weather_map():
             )
         else:
             name_props = dict(
-                color='white', fontsize=10, fontweight='bold',
+                color='white', fontsize=10 * _CARD_FS, fontweight='bold',
                 path_effects=[
                     pe.SimplePatchShadow(offset=(1.2, -1.2), shadow_rgbFace='black', alpha=0.5),
                     pe.withStroke(linewidth=2.5, foreground='black'),
@@ -4993,8 +5016,8 @@ def generate_florida_weather_map():
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
-    leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=12,
-                    bbox_to_anchor=(0.01, 0.01), facecolor='white', framealpha=0.9,
+    leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=7,
+                    bbox_to_anchor=(0.0, 0.0), facecolor='white', framealpha=0.9,
                     edgecolor=HEADER_ACCENT, fancybox=True, ncol=2,
                     handletextpad=0.5, borderpad=0.4, columnspacing=1.0)
     leg.set_zorder(100)
@@ -5023,9 +5046,18 @@ def generate_florida_weather_map():
         arrow_icon 
     ]
 
-    leg_flight = ax.legend(handles=flight_handles, loc='upper right', fontsize=10,
+        # Both legends stack in the BOTTOM-LEFT so neither covers the state: the
+    # big data key on the bottom, Station Flight Rules directly above it. The
+    # offset is measured from the drawn key -- its height changes with the row
+    # count, so a hardcoded gap overlaps on some states and floats on others.
+    try:
+        _fl_y = ax.transAxes.inverted().transform(
+            leg.get_window_extent(renderer=fig.canvas.get_renderer()).p1)[1] + 0.012
+    except Exception:
+        _fl_y = 0.22
+    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=7,
                            title="Station Flight Rules",
-                           bbox_to_anchor=(0.99, 0.99), facecolor='white',
+                           bbox_to_anchor=(0.0, _fl_y), facecolor='white',
                            framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True)
     leg_flight.set_zorder(100)
 

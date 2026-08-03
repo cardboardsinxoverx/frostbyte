@@ -65,6 +65,11 @@ import matplotlib.pyplot as plt
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 log = logging.getLogger("tc_discussion")
+# Run narration — see fb_progress. Every step()/note() below lands in the GUI
+# job card's terminal whether this runs as a subprocess or in-process under the
+# review loop, which is the only way a two-minute gather is distinguishable
+# from a hang.
+import fb_progress as P
 try:
     import fb_paths
     OUTPUT_DIR = fb_paths.OUTPUT_DIR
@@ -2091,9 +2096,13 @@ def _watches_warnings(advisory_text):
 def gather(storm, microwave=True, infrared=True):
     """Everything the discussion reasons over, for one storm."""
     sid = storm['id']
+    P.step(0.08, f"Downloading the ATCF decks for {sid}")
     a_txt, b_txt = fetch_adeck(sid), fetch_bdeck(sid)
     a_rows = parse_atcf(a_txt) if a_txt else []
     b_rows = parse_atcf(b_txt) if b_txt else []
+    P.note(f"a-deck (model guidance): {len(a_rows)} rows")
+    P.note(f"b-deck (best track): {len(b_rows)} rows"
+           if b_rows else "b-deck (best track): nothing posted yet")
     if not a_rows:
         raise RuntimeError(f"No model guidance (a-deck) available for {sid}.")
 
@@ -2116,6 +2125,12 @@ def gather(storm, microwave=True, infrared=True):
     ofcl = official_forecast(a_rows, cycle)
     basin2 = sid[:2]
     agency = 'JTWC' if basin2 in ('WP', 'IO', 'SH') else 'NHC'
+    _tail = (f"official track out to "
+             f"{max((f['tau_h'] for f in ofcl), default=0)} h" if ofcl
+             else "no official track in this deck")
+    P.note(f"guidance cycle {cycle:%Y-%m-%d %HZ} — {_tail}")
+
+    P.step(0.16, f"Reading the {agency} advisory and forecast reasoning")
     adv = ("" if agency == 'JTWC'
            else fetch_advisory_text(storm.get('advisory_url', '')))
     jtwc_txt = fetch_jtwc_warning(sid) if agency == 'JTWC' else ""
@@ -2123,6 +2138,14 @@ def gather(storm, microwave=True, infrared=True):
     # that FrostByte cannot compute — agency Dvorak, CIMSS, ocean heat content,
     # scatterometer and SAR — never for its conclusions. Rules are in _SYS.
     official = fetch_official_reasoning(sid, agency, storm)
+    if official:
+        age = _product_age_h(official)
+        P.note("{} read, {}".format(
+            "JTWC Prognostic Reasoning" if agency == 'JTWC'
+            else "NHC Forecast Discussion",
+            f"issued {age:.1f} h ago" if age is not None else "age unknown"))
+    else:
+        P.warn(f"no {agency} reasoning product available")
 
     # No OFCL in a JTWC deck — the official forecast lives in the warning
     # prose. Parse it and re-base it onto the guidance cycle's valid times so
@@ -2135,6 +2158,8 @@ def gather(storm, microwave=True, infrared=True):
             ofcl_note = (f"official forecast parsed from the JTWC warning "
                          f"(base {base_dtg}Z) and interpolated to the "
                          f"guidance cycle's valid times")
+            P.note(f"official track parsed out of the JTWC warning "
+                   f"(base {base_dtg}Z)")
     obs = observed_history(b_rows) if b_rows else None
 
     # Current state: NHC's advisory feed when it has one; any field it
@@ -2143,6 +2168,10 @@ def gather(storm, microwave=True, infrared=True):
     # Intensity aids: the guidance cycle first; JTWC decks post their sole
     # mapped aid (CHIPS) on JTWC's own cycles, so walk to the newest cycle
     # that has ANY intensity aid and accept a single-model read there.
+    P.step(0.22, "Working the track and intensity guidance spread")
+    # Hoisted out of the returned dict purely so the run can say how many aids
+    # it actually found — a thin deck is the usual reason a discussion hedges.
+    track = guidance_spread(a_rows, cycle, ofcl)
     intens = intensity_guidance(a_rows, cycle)
     intens_cycle, intens_note = cycle, ""
     if not intens:
@@ -2158,28 +2187,67 @@ def gather(storm, microwave=True, infrared=True):
                                f"cycle carried none")
     # CHIPS members ride the same cycle as the deterministic CHIP run.
     chips = chips_ensemble(a_rows, intens_cycle)
+    if track:
+        P.note(f"track spread from {max(t['n_models'] for t in track)} aids — "
+               f"{track[-1]['spread_nm']} nm at {track[-1]['tau_h']} h")
+    else:
+        P.warn("no usable track spread — fewer than two aids at every tau")
+    P.note(f"intensity aids at {len(intens)} tau(s)" if intens
+           else "no mapped intensity aids in this deck")
+    if intens_note:
+        P.note(intens_note)
 
     # Environment. SHIPS first (it carries ocean heat content and potential
     # intensity, which GFS alone cannot give); the derived set always runs,
     # because only it covers the JTWC basins and only it has steering flow.
+    if agency == 'NHC':
+        P.step(0.26, "Fetching the SHIPS diagnostics")
     ships = fetch_ships(sid, cycle)
-    print("PROGRESS: 25 Sampling the environment along the official track",
-          flush=True)
-    env = fetch_env_derived(ofcl, cycle)
+    if agency == 'NHC':
+        P.note("SHIPS read" if ships
+               else "no SHIPS file posted for this cycle")
+
+    # The GFS sampling is the longest leg of the gather — a GRIB subset per
+    # forecast hour — so it narrates per tau rather than going quiet for a
+    # minute and a half. 0.30 -> 0.42 is that leg's share of the bar.
+    P.step(0.30, "Sampling the GFS environment along the official track")
+    _n_tau = max(len(ofcl or ()), 1)
+    _seen = [0]
+
+    def _env_progress(tau):
+        _seen[0] += 1
+        P.step(0.30 + 0.12 * min(_seen[0] / _n_tau, 1.0),
+               f"Sampling the GFS environment — {tau} h "
+               f"({_seen[0]}/{_n_tau} forecast hours)")
+
+    env = fetch_env_derived(ofcl, cycle, progress=_env_progress)
+    if env:
+        P.note("shear, mid-level RH, SST and steering at "
+               f"{len(env.get('taus') or ())} forecast hours")
+    else:
+        P.warn("derived environment unavailable — the discussion will write "
+               "without shear, SST or steering")
 
     # Core structure. The b-deck half is free and always attempted; the
     # microwave half costs a fetch and a vision call, so it is skippable.
     struct = core_structure(b_rows) if b_rows else None
     mw = None
     if microwave:
-        print("PROGRESS: 35 Checking microwave imagery for eyewall structure",
-              flush=True)
+        P.step(0.44, "Checking microwave imagery for eyewall structure")
         mw = microwave_structure(sid)
+        P.note(f"read {mw.get('products')} — {mw.get('age_hours')} h old" if mw
+               else "no recent enough microwave pass — skipped")
+    else:
+        P.note("microwave read switched off for this run")
     ir = None
     if infrared:
-        print("PROGRESS: 40 Reading infrared imagery for the convective trend",
-              flush=True)
+        P.step(0.47, "Reading infrared imagery for the convective trend")
         ir = infrared_structure(sid)
+        P.note(f"read {ir.get('product')} — {ir.get('pattern')}, "
+               f"{ir.get('convective_trend')}" if ir
+               else "no usable infrared frames — skipped")
+    else:
+        P.note("infrared read switched off for this run")
 
     cur = {'lat': storm.get('lat'), 'lon': storm.get('lon'),
            'vmax_kt': storm.get('vmax_kt'), 'mslp_mb': storm.get('mslp_mb'),
@@ -2204,6 +2272,7 @@ def gather(storm, microwave=True, infrared=True):
             continue
         if bdeck_wins or cur.get(k) is None:
             cur[k] = v
+    P.step(0.50, "Guidance gathered")
 
     return {
         'storm': {'id': sid, 'name': storm.get('name', ''),
@@ -2224,7 +2293,7 @@ def gather(storm, microwave=True, infrared=True):
             'motion_kt': cur['movement_kt'],
         },
         'official_forecast': ofcl,
-        'track_guidance': guidance_spread(a_rows, cycle, ofcl),
+        'track_guidance': track,
         'intensity_guidance': intens,
         # The environmental diagnostics are what let the discussion explain WHY
         # rather than just tabulate the spread. Two independent sources, both
@@ -2631,6 +2700,12 @@ def llm_discussion(data, model_id=None, backend=None):
     under-budgeted request does not error, it quietly ships empty strings
     for the later sections to fit.
     """
+    # Narrated here, not at the call sites, so the CLI run and the GUI's
+    # in-process review loop both say the same thing before the long silence.
+    P.step(0.55, "Writing the discussion — engine: " + (
+        f"pinned {backend}" + (f" ({model_id})" if model_id else "") if backend
+        else "auto — " + (fb_llm.engine_label("text") if fb_llm else "?")))
+    _t0 = time.time()
     # max_tokens is sized for Claude here; fb_llm clamps it down to whatever is
     # left of the local context window when the local backend serves it.
     res = fb_llm.complete(
@@ -2643,10 +2718,13 @@ def llm_discussion(data, model_id=None, backend=None):
         schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
+        P.warn("the write failed — see the log above")
         return None
     out = res["data"]
+    P.note(f"{res['engine']} returned the draft in {time.time() - _t0:.0f} s")
     missing = [lbl for k, lbl in SECTIONS if not (out.get(k) or "").strip()]
     if missing:
+        P.warn("empty section(s) returned: " + ", ".join(missing))
         log.warning("empty section(s) returned: %s", ", ".join(missing))
     # The pack fields were checked by nothing at all, so a response that
     # omitted them looked identical to a good one until you went hunting for
@@ -2667,9 +2745,18 @@ def revise(data, current, note, model_id=None):
     declined rather than written, which matters more here than anywhere else in
     FrostByte: a TC discussion is the product most likely to be read as
     authoritative."""
-    return fb_ai.revise(_SYS, _SCHEMA, data, current, note, model_id=model_id,
-                        max_tokens=32000,
-                        data_label="guidance") if fb_ai else None
+    if fb_ai is None:
+        return None
+    P.step(0.55, "Applying your note to the draft")
+    _t0 = time.time()
+    out = fb_ai.revise(_SYS, _SCHEMA, data, current, note, model_id=model_id,
+                       max_tokens=32000, data_label="guidance")
+    if out:
+        P.note("revision {} in {:.0f} s".format(out.get("verdict", "applied"),
+                                                time.time() - _t0))
+    else:
+        P.warn("the revision request failed")
+    return out
 
 
 # ===========================================================================
@@ -2877,6 +2964,10 @@ def main(argv=None):
                          "how the GUI's review loop hands work back.")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    # --json's stdout belongs to the payload alone; a narration line ahead of
+    # it is what makes `--json | jq` fail.
+    if args.json:
+        P.mute()
 
     # Same idiom as preflight_wpac.py: name the missing piece AND the
     # interpreter that has it, because "wrong python" is the cause every time.
@@ -2909,13 +3000,16 @@ def main(argv=None):
             OUTPUT_DIR, "tc_discussion",
             f"{data['storm']['id']}_discussion_"
             f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
-        print("PROGRESS: 60 Rendering the approved draft", flush=True)
+        P.step(0.30, f"Rendering the approved draft for "
+                     f"{data['storm'].get('name') or data['storm']['id']}")
         render_card(data, disc, out)
+        P.step(0.80, "Writing the X post pack")
         _emit_x_pack(data, disc, out)
-        print("PROGRESS: 100 Done")
+        P.step(1.0, "Done")
         print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
         return 0
 
+    P.step(0.02, "Looking up active storms (NHC and JTWC)")
     storms = list_active_storms_worldwide()
     if args.list or not args.storm:
         if not storms:
@@ -2937,8 +3031,11 @@ def main(argv=None):
               f"Run with --list to see what's out there.", file=sys.stderr)
         return 2
 
-    print(f"PROGRESS: 10 Gathering guidance for {storm['name']} ({storm['id']})",
-          flush=True)
+    P.step(0.05, f"Gathering guidance for {storm['name']} ({storm['id']})")
+    P.note("{} {} — {} kt / {} mb, {} advisory {}".format(
+        storm.get('classification') or '', storm.get('name') or storm['id'],
+        storm.get('vmax_kt') or '—', storm.get('mslp_mb') or '—',
+        storm.get('agency', 'NHC'), storm.get('advisory') or '—'))
     data = gather(storm, microwave=not args.no_microwave,
                   infrared=not args.no_infrared)
     if args.json:
@@ -2950,14 +3047,9 @@ def main(argv=None):
               "AI features are unavailable in this install.", file=sys.stderr)
         return 3
 
-    # Say WHICH engine before the tokens start — a pinned engine that isn't
-    # honored should be visible in the job terminal, not a card-footer surprise.
-    if args.engine:
-        eng = (f"pinned {args.engine}"
-               + (f" ({args.model})" if args.model else ""))
-    else:
-        eng = "auto — " + (fb_llm.engine_label("text") if fb_llm else "?")
-    print(f"PROGRESS: 45 Writing the discussion — engine: {eng}", flush=True)
+    # WHICH engine is announced by llm_discussion itself, so the CLI run and
+    # the GUI's in-process review loop report it identically — a pinned engine
+    # that isn't honored belongs in the job terminal, not in a card footer.
     disc = llm_discussion(data, args.model, backend=args.engine)
     if not disc:
         print("The discussion request failed — see the log above.",
@@ -2968,10 +3060,11 @@ def main(argv=None):
         OUTPUT_DIR, "tc_discussion",
         f"{storm['id']}_discussion_"
         f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
-    print("PROGRESS: 80 Rendering the card", flush=True)
+    P.step(0.85, "Rendering the discussion card")
     render_card(data, disc, out)
+    P.step(0.95, "Writing the X post pack")
     _emit_x_pack(data, disc, out)
-    print(f"PROGRESS: 100 Done")
+    P.step(1.0, "Done")
     # The ✅ marker is what the GUI's product harvester looks for.
     print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
     return 0

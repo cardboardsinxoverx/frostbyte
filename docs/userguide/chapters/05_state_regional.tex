@@ -13,11 +13,28 @@ county lines, and local observations.
 
 \section{State surface maps}
 
-On the \menu{States} card, pick a state (Alabama, Florida, Georgia, Louisiana,
-Mississippi, or Pennsylvania) and press \uikey{Generate Map}. You get a detailed surface
-analysis with the state's mesonet and METAR observations, winterized radar, and local
-geography (Figure~\ref{fig:sample} on page~\pageref{fig:sample} is one of these). The
+On the \menu{States} card, pick a state and press \uikey{Generate Map}. You get a detailed
+surface analysis with the state's mesonet and METAR observations, winterized radar, and
+local geography (Figure~\ref{fig:sample} on page~\pageref{fig:sample} is one of these). The
 map-picker button lets you click the state on a locator instead.
+
+Twenty-four states render on the current suite:
+
+\begin{optbox}[States on the surface-map suite]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Southeast}   & Alabama, Florida, Georgia, Louisiana, Mississippi, North Carolina, South Carolina, Tennessee.\\
+\textbf{Plains}      & Kansas, Nebraska, Oklahoma, Texas.\\
+\textbf{Midwest}     & Illinois, Iowa, Minnesota, Missouri, Ohio.\\
+\textbf{West}        & California, Colorado, Montana.\\
+\textbf{East}        & Pennsylvania, Virginia, West Virginia.\\
+\textbf{South}       & Arkansas.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Every station in each state is checked against the live IEM ASOS network, so the surface
+analysis is not interpolating across a hole where an airport was assumed but never
+reported.
 
 \section{NDFD forecasts}
 
@@ -28,7 +45,8 @@ authoritative public forecast, rendered in FrostByte's style.
 \section{SPC outlooks and hazards}
 
 The \menu{State Specialty} card carries five dropdown buttons, each opening a state
-list:
+list. Every state on the surface-map suite carries these too---the same four products
+across all twenty-four.
 
 \begin{optbox}[State specialty products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -61,8 +79,18 @@ percent-of-normal rainfall. Unlike the state maps, this card is \textbf{nationwi
 pick any state, then either \emph{All stations} (one poster per reporting airport) or
 a single site.
 
+Beneath the precipitation bars run \textbf{humidity and dew point strips}, laid out like
+the temperature gauge's instrument face flattened: dim comfort bands make the track, the
+day's min--max span lights them in live color, white ticks pin the extremes, and a yellow
+cursor rides the mean. Relative humidity runs critical-dry to saturated, dew point arid to
+oppressive. The humidity comes from a block in the raw \texttt{CLI} text that the usual
+parse discards, with the site's hourly observations as the fallback for offices that omit
+it; dew point comes from those same observations, sliced by the station's own local
+calendar day.
+
 \begin{tipbox}
-\textbf{Six states are wired up} for the full state-map suites in this build (AL, FL,
-GA, LA, MS, PA). The state engine is shared, so more can be switched on as they are
-validated---and the climate-report card already covers every state.
+\textbf{Coverage.} All twenty-four states carry the whole set---surface analysis, SPC
+outlooks, watches and warnings, and the NDFD forecast---and the \menu{Daily Climate Report}
+card goes further still, covering \emph{every} state. The state engine is shared, so more
+can be switched on as they are validated.
 \end{tipbox}

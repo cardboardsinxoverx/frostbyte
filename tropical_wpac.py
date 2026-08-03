@@ -6605,6 +6605,25 @@ async def spaghetti_WPAC(storm_id: str):
                 else:
                     print(f"[ERROR] No data available to plot for {storm_name} ({storm_id}). The lists were empty after parsing.")
 
+            # --- Bundled LANDFALL WIND IMPACTS board -----------------------------------
+            # Who gets what when: populated places in the storm's path as stoplight
+            # time-severity rows, wind timing derived offline from the SAME official
+            # forecast (track + quadrant radii) the cone drew -- no extra fetches.
+            # Always attempted, non-fatal, and silently no product for a fish storm
+            # (no landfall and no charted place reaching 34 kt). Dateline-crossing
+            # tracks are unwrapped internally, so the WPac frame needs no folding here.
+            try:
+                print("[DEBUG] Dispatching Landfall Wind Impacts board...")
+                from tc_impacts import render_tc_impacts
+                await render_tc_impacts(
+                    basin='wpac', storm_id=storm_id, storm_name=storm_name,
+                    storm_type=storm_type, lat=lat, lon=lon, vmax=vmax,
+                    official_forecast=official_forecast,
+                    obs_lons=obs_lons, obs_lats=obs_lats, output_dir=OUTPUT_DIR,
+                    session=session)
+            except Exception as _e:
+                print(f"[DEBUG] Landfall-impacts product failed (continuing): {_e}")
+
             # --- Bundled deep-layer shear CLOSE-UP (storm-centered) --------------------
             # Rendered LAST so it lands as the previewed slide, and unconditionally so a
             # bare invest with a position but no model guidance still gets one. Non-fatal.

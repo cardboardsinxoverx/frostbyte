@@ -1,0 +1,651 @@
+{
+  "state_name": "Kansas",
+  "state_abbr": "KS",
+  "map_extent": [
+    -102.65,
+    -94.14,
+    36.5,
+    40.45
+  ],
+  "cities": [
+    {
+      "name": "Goodland",
+      "lat": 39.3706,
+      "lon": -101.6994,
+      "icao": "KGLD",
+      "note": "HIGH PLAINS"
+    },
+    {
+      "name": "Hill City",
+      "lat": 39.3787,
+      "lon": -99.8314,
+      "icao": "KHLC",
+      "note": "NORTHWEST"
+    },
+    {
+      "name": "Hays",
+      "lat": 38.8422,
+      "lon": -99.2732,
+      "icao": "KHYS",
+      "note": "SMOKY HILLS"
+    },
+    {
+      "name": "Garden City",
+      "lat": 37.9275,
+      "lon": -100.7244,
+      "icao": "KGCK",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Dodge City",
+      "lat": 37.7634,
+      "lon": -99.9656,
+      "icao": "KDDC",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Liberal",
+      "lat": 37.0442,
+      "lon": -100.96,
+      "icao": "KLBL",
+      "note": "SOUTHWEST"
+    },
+    {
+      "name": "Great Bend",
+      "lat": 38.3443,
+      "lon": -98.8592,
+      "icao": "KGBD",
+      "note": "GOLDEN BELT"
+    },
+    {
+      "name": "Salina",
+      "lat": 38.791,
+      "lon": -97.6522,
+      "icao": "KSLN",
+      "note": "CENTRAL"
+    },
+    {
+      "name": "Concordia",
+      "lat": 39.5493,
+      "lon": -97.6522,
+      "icao": "KCNK",
+      "note": "NORTH CENTRAL"
+    },
+    {
+      "name": "Hutchinson",
+      "lat": 38.0655,
+      "lon": -97.8606,
+      "icao": "KHUT",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Pratt",
+      "lat": 37.7016,
+      "lon": -98.7469,
+      "icao": "KPTT",
+      "note": "RED HILLS"
+    },
+    {
+      "name": "Wichita",
+      "lat": 37.6499,
+      "lon": -97.4331,
+      "icao": "KICT",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Winfield",
+      "lat": 37.1687,
+      "lon": -97.0375,
+      "icao": "KWLD",
+      "note": "SOUTH CENTRAL"
+    },
+    {
+      "name": "Emporia",
+      "lat": 38.332,
+      "lon": -96.1912,
+      "icao": "KEMP",
+      "note": "FLINT HILLS"
+    },
+    {
+      "name": "Manhattan",
+      "lat": 39.1409,
+      "lon": -96.6708,
+      "icao": "KMHK",
+      "note": "FLINT HILLS"
+    },
+    {
+      "name": "Topeka",
+      "lat": 39.0687,
+      "lon": -95.6225,
+      "icao": "KTOP",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Lawrence",
+      "lat": 39.0111,
+      "lon": -95.2164,
+      "icao": "KLWC",
+      "note": "NORTHEAST"
+    },
+    {
+      "name": "Olathe",
+      "lat": 38.8474,
+      "lon": -94.7378,
+      "icao": "KOJC",
+      "note": "KANSAS CITY METRO"
+    },
+    {
+      "name": "Chanute",
+      "lat": 37.6688,
+      "lon": -95.485,
+      "icao": "KCNU",
+      "note": "SOUTHEAST"
+    },
+    {
+      "name": "Coffeyville",
+      "lat": 37.094,
+      "lon": -95.5722,
+      "icao": "KCFV",
+      "note": "SOUTHEAST"
+    }
+  ],
+  "silent_stations": [
+    {
+      "name": "Burlington",
+      "lat": 39.2425,
+      "lon": -102.2854,
+      "icao": "KITR",
+      "note": "CO"
+    },
+    {
+      "name": "Springfield",
+      "lat": 37.2758,
+      "lon": -102.6142,
+      "icao": "KSPD",
+      "note": "CO"
+    },
+    {
+      "name": "Guymon",
+      "lat": 36.6851,
+      "lon": -101.5079,
+      "icao": "KGUY",
+      "note": "OK"
+    },
+    {
+      "name": "Alva",
+      "lat": 36.7732,
+      "lon": -98.67,
+      "icao": "KAVK",
+      "note": "OK"
+    },
+    {
+      "name": "Ponca City",
+      "lat": 36.7302,
+      "lon": -97.0999,
+      "icao": "KPNC",
+      "note": "OK"
+    },
+    {
+      "name": "Bartlesville",
+      "lat": 36.7625,
+      "lon": -96.0111,
+      "icao": "KBVO",
+      "note": "OK"
+    },
+    {
+      "name": "Joplin",
+      "lat": 37.1518,
+      "lon": -94.4983,
+      "icao": "KJLN",
+      "note": "MO"
+    },
+    {
+      "name": "St. Joseph",
+      "lat": 39.7719,
+      "lon": -94.9097,
+      "icao": "KSTJ",
+      "note": "MO"
+    },
+    {
+      "name": "Hebron",
+      "lat": 40.1523,
+      "lon": -97.587,
+      "icao": "KHJH",
+      "note": "NE"
+    },
+    {
+      "name": "McCook",
+      "lat": 40.2063,
+      "lon": -100.5921,
+      "icao": "KMCK",
+      "note": "NE"
+    }
+  ],
+  "custom_layouts": [
+    {
+      "name": "Goodland",
+      "pos": [
+        -101.75,
+        39.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hill City",
+      "pos": [
+        -99.9,
+        39.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hays",
+      "pos": [
+        -99.3,
+        38.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Garden City",
+      "pos": [
+        -100.8,
+        38.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Dodge City",
+      "pos": [
+        -99.95,
+        37.25
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Liberal",
+      "pos": [
+        -101.45,
+        36.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Great Bend",
+      "pos": [
+        -98.85,
+        38.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Salina",
+      "pos": [
+        -97.6,
+        38.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Concordia",
+      "pos": [
+        -97.65,
+        40.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Hutchinson",
+      "pos": [
+        -98.35,
+        37.95
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Pratt",
+      "pos": [
+        -98.75,
+        37.2
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Wichita",
+      "pos": [
+        -96.85,
+        37.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Winfield",
+      "pos": [
+        -97.1,
+        36.7
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Emporia",
+      "pos": [
+        -96.2,
+        37.85
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Manhattan",
+      "pos": [
+        -96.7,
+        39.65
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Topeka",
+      "pos": [
+        -95.85,
+        39.6
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Lawrence",
+      "pos": [
+        -94.95,
+        39.5
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Olathe",
+      "pos": [
+        -94.4,
+        38.45
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Chanute",
+      "pos": [
+        -95.15,
+        38.05
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Coffeyville",
+      "pos": [
+        -95.35,
+        36.68
+      ],
+      "ha": "center"
+    }
+  ],
+  "interstates": [
+    {
+      "id": "70",
+      "points": [
+        [
+          -102.05,
+          39.03
+        ],
+        [
+          -101.71,
+          39.33
+        ],
+        [
+          -101.05,
+          39.39
+        ],
+        [
+          -100.85,
+          39.13
+        ],
+        [
+          -100.24,
+          39.07
+        ],
+        [
+          -99.88,
+          39.03
+        ],
+        [
+          -99.32,
+          38.88
+        ],
+        [
+          -98.86,
+          38.89
+        ],
+        [
+          -98.1,
+          38.8
+        ],
+        [
+          -97.61,
+          38.84
+        ],
+        [
+          -97.21,
+          38.92
+        ],
+        [
+          -96.83,
+          38.99
+        ],
+        [
+          -96.17,
+          39.06
+        ],
+        [
+          -95.68,
+          39.04
+        ],
+        [
+          -95.23,
+          38.97
+        ],
+        [
+          -94.88,
+          39.06
+        ],
+        [
+          -94.61,
+          39.1
+        ]
+      ],
+      "note": "Kanorado->Goodland->Hays->Salina->Topeka->Kansas City"
+    },
+    {
+      "id": "35",
+      "points": [
+        [
+          -97.38,
+          36.99
+        ],
+        [
+          -97.4,
+          37.27
+        ],
+        [
+          -97.29,
+          37.55
+        ],
+        [
+          -97.14,
+          37.7
+        ],
+        [
+          -96.86,
+          37.87
+        ],
+        [
+          -96.55,
+          38.08
+        ],
+        [
+          -96.18,
+          38.41
+        ],
+        [
+          -95.75,
+          38.48
+        ],
+        [
+          -95.27,
+          38.61
+        ],
+        [
+          -94.9,
+          38.83
+        ],
+        [
+          -94.63,
+          39.02
+        ]
+      ],
+      "note": "OK line->Wichita->Emporia->Ottawa->Kansas City"
+    },
+    {
+      "id": "135",
+      "points": [
+        [
+          -97.34,
+          37.66
+        ],
+        [
+          -97.34,
+          37.9
+        ],
+        [
+          -97.35,
+          38.06
+        ],
+        [
+          -97.52,
+          38.28
+        ],
+        [
+          -97.66,
+          38.4
+        ],
+        [
+          -97.63,
+          38.62
+        ],
+        [
+          -97.61,
+          38.8
+        ]
+      ],
+      "note": "Wichita->Newton->McPherson->Salina"
+    },
+    {
+      "id": "335",
+      "points": [
+        [
+          -96.18,
+          38.41
+        ],
+        [
+          -95.95,
+          38.63
+        ],
+        [
+          -95.78,
+          38.85
+        ],
+        [
+          -95.72,
+          38.95
+        ]
+      ],
+      "note": "Emporia->Topeka turnpike"
+    },
+    {
+      "id": "470",
+      "points": [
+        [
+          -95.78,
+          39.03
+        ],
+        [
+          -95.8,
+          38.97
+        ],
+        [
+          -95.72,
+          38.95
+        ],
+        [
+          -95.62,
+          38.98
+        ],
+        [
+          -95.57,
+          39.03
+        ]
+      ],
+      "note": "Topeka south bypass"
+    },
+    {
+      "id": "435",
+      "points": [
+        [
+          -94.6,
+          38.85
+        ],
+        [
+          -94.82,
+          38.83
+        ],
+        [
+          -94.92,
+          38.93
+        ],
+        [
+          -94.93,
+          39.06
+        ],
+        [
+          -94.88,
+          39.15
+        ],
+        [
+          -94.72,
+          39.2
+        ]
+      ],
+      "note": "Kansas City metro outer loop"
+    }
+  ],
+  "glow_cities": [
+    "Wichita",
+    "Topeka",
+    "Olathe",
+    "Lawrence",
+    "Manhattan",
+    "Salina",
+    "Dodge City"
+  ],
+  "rivers": [
+    "Arkansas",
+    "Kansas",
+    "Missouri",
+    "Republican",
+    "Smoky Hill",
+    "Solomon",
+    "Neosho",
+    "Cimarron",
+    "Saline"
+  ],
+  "data_states": [
+    "KS",
+    "NE",
+    "MO",
+    "OK",
+    "CO"
+  ]
+}

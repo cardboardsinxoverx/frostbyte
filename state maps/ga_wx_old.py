@@ -4806,8 +4806,6 @@ def generate_georgia_weather_map():
         city_name = data.get("name")
         if not city_name or city_name not in CUSTOM_LAYOUTS: continue
         
-        layout = CUSTOM_LAYOUTS[city_name]
-        box_x, box_y = layout['pos']
         base_lat, base_lon = data["lat"], data["lon"]
         
         
@@ -4915,9 +4913,6 @@ def generate_georgia_weather_map():
         # Final stack with the City Name badge at the top
         master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=7)
 
-        # Seed the card at its hand-tuned CUSTOM_LAYOUTS position (box_x, box_y);
-        # anchor stays on the station dot so the leader line + the bounded placer
-        # know where the town actually is.
         # Seed the card adjacent to its station, biased toward the map INTERIOR
         # (away from the nearest frame edge) so coastal/corner stations put their
         # card inland and adjacent, never off-map; the placer then nudges it just
