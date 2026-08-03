@@ -135,18 +135,18 @@
       "note": "HAMPTON ROADS"
     },
     {
-      "name": "Melfa",
-      "lat": 37.6469,
-      "lon": -75.7611,
-      "icao": "KMFV",
-      "note": "EASTERN SHORE"
-    },
-    {
       "name": "Wallops Island",
       "lat": 37.9406,
       "lon": -75.4631,
       "icao": "KWAL",
       "note": "EASTERN SHORE"
+    },
+    {
+      "name": "Farmville",
+      "lat": 37.3575,
+      "lon": -78.4378,
+      "icao": "KFVX",
+      "note": "SOUTHSIDE"
     }
   ],
   "silent_stations": [
@@ -367,18 +367,18 @@
       "ha": "center"
     },
     {
-      "name": "Melfa",
-      "pos": [
-        -75.25,
-        37.45
-      ],
-      "ha": "center"
-    },
-    {
       "name": "Wallops Island",
       "pos": [
         -75.1,
         38.3
+      ],
+      "ha": "center"
+    },
+    {
+      "name": "Farmville",
+      "pos": [
+        -78.44,
+        37.85
       ],
       "ha": "center"
     }

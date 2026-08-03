@@ -1103,8 +1103,8 @@ CITIES = {
     "Richmond":        (37.5115, -77.3234, "KRIC"),  # CAPITAL REGION
     "Newport News":    (37.1319, -76.4930, "KPHF"),  # VIRGINIA PENINSULA
     "Norfolk":         (36.9033, -76.1922, "KORF"),  # HAMPTON ROADS
-    "Melfa":           (37.6469, -75.7611, "KMFV"),  # EASTERN SHORE
     "Wallops Island":  (37.9406, -75.4631, "KWAL"),  # EASTERN SHORE
+    "Farmville":       (37.3575, -78.4378, "KFVX"),  # SOUTHSIDE
 }
 
 # --- SILENT STATIONS (Small Dot + ICAO Only) ---
@@ -1148,8 +1148,8 @@ CUSTOM_LAYOUTS = {
     "Richmond":        {'pos': (-77.80, 37.62), 'ha': 'center'},
     "Newport News":    {'pos': (-76.85, 37.55), 'ha': 'center'},
     "Norfolk":         {'pos': (-76.05, 36.45), 'ha': 'center'},
-    "Melfa":           {'pos': (-75.25, 37.45), 'ha': 'center'},
     "Wallops Island":  {'pos': (-75.10, 38.30), 'ha': 'center'},
+    "Farmville":       {'pos': (-78.44, 37.85), 'ha': 'center'},
 }
 
 # --- AVIATION CONSTANTS ---
@@ -3802,7 +3802,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
     logging.info(f"Successfully plotted {count} production {source_label} segments.")
 
 # ===========================================================================
-# SHARED HELPERS FOR THE SINGLE-PURPOSE SC MAPS (sc_spc.py / sc_wwa.py)
+# SHARED HELPERS FOR THE SINGLE-PURPOSE SC MAPS (va_spc.py / va_wwa.py)
 # These let the focused maps reuse the exact FrostByte GA base geography +
 # header + save convention without duplicating it, so they stay visually
 # identical to the main map minus the busy data layers.
