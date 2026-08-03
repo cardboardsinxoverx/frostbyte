@@ -8786,7 +8786,11 @@ def _cbar_rect_under_map(ax, y=0.08, h=0.025, inset=0.004):
     return [p.x0 + inset, y, p.width - 2 * inset, h]
 
 
-def add_clean_colorbar(fig, ax, cf, label):
+def add_clean_colorbar(fig, ax, cf, label, ticks=None):
+    """House colorbar under the map. `ticks` overrides the label-keyword tick
+    ladder below — pass it when a product's units don't match any of the fixed
+    ramps (the anomaly maps rescale their levels per run, so the ladder can't
+    know them)."""
     if cf is not None:
         # Dynamically grab the map's exact position on the figure. apply_aspect()
         # first so the position reflects cartopy's equal-aspect shrink (matters
@@ -8808,7 +8812,8 @@ def add_clean_colorbar(fig, ax, cf, label):
         cb.set_label(label, fontsize=13, fontweight='bold', color=GLASS_ACCENT, labelpad=10, path_effects=TEXT_OUTLINE)
         cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
         
-        if 'Temperature Advection' in label: ticks = np.arange(-3, 3.1, 1)
+        if ticks is not None: pass
+        elif 'Temperature Advection' in label: ticks = np.arange(-3, 3.1, 1)
         elif 'g/kg' in label: ticks = np.arange(-3, 3.1, 1)
         elif 'Temperature' in label or 'Dewpoint' in label: ticks = np.arange(-40, 131, 10)
         elif 'Relative Humidity' in label: ticks = np.arange(10, 101, 10)
