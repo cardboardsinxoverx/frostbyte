@@ -3669,7 +3669,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
 # identical to the main map minus the busy data layers.
 # ===========================================================================
 def _plot_reference_cities(ax, clip_patch=None):
-    """Lightweight city reference stars + cyan name badges (no data boxes / no
+    """Lightweight city reference stars + white name badges (no data boxes / no
     collision solver) so the single-purpose SPC/WWA maps stay oriented without
     the heavy station-label machinery of the main map."""
     for city_name, (lat, lon, icao) in CITIES.items():
@@ -3677,11 +3677,19 @@ def _plot_reference_cities(ax, clip_patch=None):
                    marker='*', transform=ccrs.PlateCarree(), zorder=20)
         ha = CUSTOM_LAYOUTS.get(city_name, {}).get('ha', 'left')
         dx = 0.06 if ha == 'left' else -0.06
+        # Same badge the station cards wear: white on opaque black with a
+        # drop shadow, no rim. The cyan-on-translucent-black version drifted
+        # from the card badges, and on the WWA/SPC gray base its rim was one
+        # more thin line competing with the county net underneath.
         ax.text(lon + dx, lat, city_name.upper(), ha=ha, va='center',
-                color=HEADER_ACCENT, fontsize=10, fontweight='bold',
+                color='white', fontsize=10, fontweight='bold',
                 transform=ccrs.PlateCarree(), zorder=21, clip_on=True,
                 bbox=dict(boxstyle="round,pad=0.25", facecolor='black',
-                          edgecolor=HEADER_ACCENT, linewidth=1, alpha=0.9),
+                          edgecolor='none', linewidth=0, alpha=1.0,
+                          path_effects=[pe.SimplePatchShadow(offset=(1.6, -1.6),
+                                                             shadow_rgbFace='black',
+                                                             alpha=0.55),
+                                        pe.Normal()]),
                 path_effects=[pe.withStroke(linewidth=2, foreground='black'), pe.Normal()])
 
 
