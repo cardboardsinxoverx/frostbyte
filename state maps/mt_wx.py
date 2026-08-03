@@ -666,20 +666,15 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
     sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
     legacy_img = None if fb_signs else generate_base_shield_image()
-    # Registry of stamped shields on the axes. Nothing consults it since the
-    # city cards moved to fixed city_cards slots; kept as a cheap handle to
-    # the drawn markers.
-    stamped = []
-    ax._fb_shield_artists = stamped
 
     for kind, route_label, clon, clat in fb_shields.place_shields(
             ext, sep, avoid_boxes=avoid_boxes, fallback_locs=INTERSTATE_LOCS):
 
         if fb_signs is None:                        # drawn-shield fallback
-            stamped.append(ax.add_artist(
+            ax.add_artist(
                 AnnotationBbox(OffsetImage(legacy_img, zoom=SHIELD_ZOOM),
                                (clon, clat), frameon=False, pad=0.0,
-                               zorder=zorder)))
+                               zorder=zorder))
             ax.text(clon, clat - 0.02, route_label, color='white', fontsize=7,
                     fontweight='bold', ha='center', va='center',
                     transform=ccrs.PlateCarree(), zorder=zorder + 0.1,
@@ -691,9 +686,9 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
         img, meta = fb_signs.shield_image(kind)
         k_pts = pts * (0.92 if kind == 'us' else 1.0)
         h_deg = (k_pts / 72.0) * dpi_deg            # icon height, in degrees
-        stamped.append(ax.add_artist(AnnotationBbox(
+        ax.add_artist(AnnotationBbox(
             OffsetImage(img, zoom=fb_signs.zoom_for_points(k_pts)),
-            (clon, clat), frameon=False, pad=0.0, zorder=zorder)))
+            (clon, clat), frameon=False, pad=0.0, zorder=zorder))
         # Number sized to the shield and dropped where the sign puts it; 3-digit
         # routes squeeze so the numerals still fit inside the shield.
         ax.text(clon, clat + meta['num_dy'] * h_deg, route_label,
@@ -703,7 +698,6 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
                 zorder=zorder + 0.1,
                 path_effects=[pe.withStroke(linewidth=1.0,
                                             foreground=meta['num_outline'])])
-    return stamped
 
 
 def calculate_feels_like(temp_f, dew_f, wind_speed_kts):
