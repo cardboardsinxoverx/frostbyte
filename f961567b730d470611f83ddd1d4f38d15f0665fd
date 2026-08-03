@@ -1,0 +1,11 @@
+Message/content mismatch -- this commit does NOT contain the state_port work.
+
+Its actual contents are the two deletions:
+  astroclassic.py
+  state maps/ga_wx_fcst2.py
+
+The scripts/state_port/ work described by the subject line is in e566a11,
+committed two minutes later with the same message.
+
+Cause: this commit was created while those two deletions were staged in the
+index, so it captured them instead of the intended state_port files.
