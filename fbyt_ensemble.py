@@ -167,11 +167,17 @@ def _fetch_member_frame(cyc, mem, fhr, boxq, hdrs, gate=None, retries=1):
     for attempt in range(retries + 1):
         if gate is not None:
             gate.wait()
-        r = requests.get(_GEFS_FILTER + q, headers=hdrs, timeout=45)
-        if r.status_code in (403, 429) or r.status_code >= 500:
-            # Throttle/server-side, NOT missing. Back the whole pool off, then give this
-            # frame one more go through the (now slower) gate -- a wider pool trades a few
-            # more transient 5xx for speed, and one member frame lost drops a whole member.
+        # allow_redirects=False: when NOMADS rate-limits, it answers 302 -> an HTML
+        # holding page. Followed silently, that reads as a short/HTML body below and the
+        # frame gets mislabeled 'not posted' -- and cycles get walked back for nothing.
+        r = requests.get(_GEFS_FILTER + q, headers=hdrs, timeout=45,
+                         allow_redirects=False)
+        if (300 <= r.status_code < 400 or r.status_code in (403, 429)
+                or r.status_code >= 500):
+            # Throttle/server-side (3xx = the rate-limit holding page), NOT missing.
+            # Back the whole pool off, then give this frame one more go through the
+            # (now slower) gate -- a wider pool trades a few more transient 5xx for
+            # speed, and one member frame lost drops a whole member.
             if gate is not None:
                 new_rps = gate.penalize()
                 if attempt < retries:
@@ -313,9 +319,9 @@ def fetch_fbyt_ens_atcf(storm_id, init, budget_s=BUDGET_S):
                 chosen = cyc
                 break
             except ConnectionError as e:
-                # 403/429/5xx = NOMADS throttling us (instant errors), not a missing cycle.
-                # Walking older cycles would just hammer the block. One 25s backoff retry,
-                # then bow out cleanly -- it self-heals by the next product run.
+                # 3xx holding page / 403/429/5xx = NOMADS throttling us, not a missing
+                # cycle. Walking older cycles would just hammer the block. One 25s backoff
+                # retry, then bow out cleanly -- it self-heals by the next product run.
                 if not _throttled_once:
                     _throttled_once = True
                     print(f"[DEBUG] FBYT-ens: NOMADS answering {e} (rate-limited?); "

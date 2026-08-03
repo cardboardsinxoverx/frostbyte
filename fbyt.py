@@ -459,6 +459,7 @@ class Environment:
     # every 12 h (the classic BAM cadence) keep it to 11 polite requests; Environment.sample
     # interpolates linearly between frames. Decoded with cfgrib (already in the FrostByte venv).
     GRIB_STEP_H = 12
+    THROTTLE_COOLDOWN_S = 60   # quiet time that lets NOMADS' rolling rate window clear
     _FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 
     @classmethod
@@ -555,7 +556,9 @@ class Environment:
             now = datetime.now(timezone.utc)
             cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
             cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
-        for _back in range(max_lookback_cycles):
+        _back = 0
+        _cooldowns_left = 1     # one quiet wait-out of the NOMADS rate window per call
+        while _back < max_lookback_cycles:
             try:
                 print(f"[DEBUG] FBYT: probing GFS {cyc:%Y%m%d/%Hz} via grib filter "
                       f"(f{FCST_HOURS:03d} first)...")
@@ -614,14 +617,25 @@ class Environment:
                 return env
             except _Throttled as e:
                 # NOMADS is blocking us, not missing data. Walking older cycles just
-                # hammers the block (they're all "unavailable" for the same reason).
-                # Bail cleanly -- it self-heals once the rate-limit window clears.
-                print(f"[DEBUG] FBYT: GFS grib filter is throttling us ({e}); "
-                      f"NOT a missing cycle. Skipping FBYT this run (self-heals next run).")
+                # hammers the block (they're all "unavailable" for the same reason),
+                # and every request inside the window EXTENDS it -- the only cure is
+                # silence. Go quiet once for the length of the rolling rate window and
+                # retry this same cycle; a second throttle means the block outlives a
+                # full window, so bail cleanly (self-heals next run).
+                if _cooldowns_left:
+                    _cooldowns_left -= 1
+                    print(f"[DEBUG] FBYT: GFS grib filter is throttling us ({e}); "
+                          f"NOT a missing cycle. Going quiet {cls.THROTTLE_COOLDOWN_S}s "
+                          f"to let the rate window clear, then retrying {cyc:%Y%m%d/%Hz}...")
+                    time.sleep(cls.THROTTLE_COOLDOWN_S)
+                    continue
+                print(f"[DEBUG] FBYT: still throttled after a {cls.THROTTLE_COOLDOWN_S}s "
+                      f"cooldown ({e}); skipping FBYT this run (self-heals next run).")
                 return None
             except Exception as e:
                 print(f"[DEBUG] FBYT: cycle {cyc:%Y%m%d/%Hz} unusable ({e}); trying older.")
                 cyc -= timedelta(hours=6)
+                _back += 1
         print(f"[DEBUG] FBYT: no complete GFS cycle after {max_lookback_cycles} cycles x retries "
               "(newest cycle's long f-hrs not posted yet AND older cycles' frames kept failing "
               "-- likely NOMADS load; self-heals next run).")
