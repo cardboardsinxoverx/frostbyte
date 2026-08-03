@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.3.3 (Beta)
+                              Version 0.3.4 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -83,10 +83,10 @@ accompanying "FrostByte_User_Guide.pdf".
 
   The window is organized into tabs:
 
-  STATE MAPS      Detailed single-state weather packages (current suite:
-                  Georgia, Florida, Alabama, Mississippi, Louisiana) — detailed
-                  conditions, forecast highs/lows, SPC severe outlook overlays,
-                  and NWS watch/warning/advisory maps.
+  STATE MAPS      Detailed single-state weather packages for 24 states —
+                  detailed conditions, forecast highs/lows, SPC severe outlook
+                  overlays, and NWS watch/warning/advisory maps. The daily
+                  climate report card covers every state.
 
   REGIONAL MAPS   Analysis and forecast maps for large domains: CONUS, the
                   Atlantic, West Pacific, Australia, Europe, the Middle East,

@@ -4,7 +4,7 @@
 ; on install. Per-user install (no admin needed). Paths are relative to this
 ; .iss file, which lives in packaging\windows\.
 ; ============================================================================
-#define AppVer "0.3.3"
+#define AppVer "0.3.4"
 
 [Setup]
 AppName=FrostByte
