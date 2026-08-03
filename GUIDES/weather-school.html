@@ -625,11 +625,20 @@
       <div class="sec-head" style="margin-top:46px">
         <div>
           <p class="eyebrow">Beyond the core &#183; specialty track</p>
-          <h2>The Aviation &amp; Marine Track</h2>
-          <p>Coded observations are the raw language of weather. The <b>METAR</b> says what the sky is doing at an airport right now, the <b>TAF</b> says what it will do next, and out where there are no airports at all, <b>ship and buoy reports</b> are the only in-situ truth there is. Learn to read all three cold, group by group, and every station plot in FrostByte starts speaking to you.</p>
+          <h2>The Aviation Track</h2>
+          <p>Coded observations are the raw language of weather. The <b>METAR</b> says what the sky is doing at an airport right now and the <b>TAF</b> says what it will do next. Learn to read both cold, group by group, and every station plot in FrostByte starts speaking to you.</p>
         </div>
       </div>
       <div class="map-grid" id="aviGrid"></div>
+
+      <div class="sec-head" style="margin-top:46px">
+        <div>
+          <p class="eyebrow">Beyond the core &#183; specialty track</p>
+          <h2>The Marine Track</h2>
+          <p>Out where there are no airports at all, <b>ship and buoy reports</b> are the only in-situ truth there is &#8212; and they carry fields that exist nowhere on land. Then the forecast itself changes shape: at sea the product is not a ceiling and a visibility, it is a <b>sea state</b>, built from wind, fetch and duration.</p>
+        </div>
+      </div>
+      <div class="map-grid" id="marGrid"></div>
 
       <div class="sec-head" style="margin-top:46px">
         <div>
@@ -8172,7 +8181,8 @@
     {n:"07", id:"clouds", title:"Clouds &amp; Precipitation", obj:"How cloud droplets grow, and the two paths water takes to reach the ground.", tags:["Cloud types","Precip type"], ready:true},
     {n:"08", id:"fronts", title:"Air Masses &amp; Fronts", obj:"Source regions, cold and warm fronts, and how to read a frontal passage.", tags:["Fronts","Air masses"], ready:true},
     {n:"09", id:"severe", title:"Severe Weather &amp; Storm Systems", obj:"Cyclones, thunderstorms, and how the earlier blocks combine into big weather.", tags:["Ingredients","Storm mode","Cyclones"], ready:true},
-        {n:"10", id:"fscales", title:"Scales of Motion", obj:"Micro, meso, synoptic and planetary \u2014 the length and time scales that go together, and why the size of a feature decides which sensor and which model grid can see it at all.", tags:["Micro \u2192 planetary","Rossby number","Effective resolution"], ready:true}
+    {n:"10", id:"flocal", title:"Local Circulations", obj:"Sea breezes, valley winds and the daily reversal &#8212; tertiary circulations that decide the forecast on the days the pattern says nothing will happen.", tags:["Sea breeze","Drainage","Convergence"], ready:true},
+    {n:"11", id:"fscales", title:"Scales of Motion", obj:"Micro, meso, synoptic and planetary \u2014 the length and time scales that go together, and why the size of a feature decides which sensor and which model grid can see it at all.", tags:["Micro \u2192 planetary","Rossby number","Effective resolution"], ready:true}
   ];
 
   var TROPICAL = [
@@ -8239,21 +8249,24 @@
   renderCards(REMOTE, document.getElementById("remGrid"), "REMOTE");
   var AVIATION = [
     {n:"A1", id:"ametar", title:"Reading a METAR", obj:"The hourly airport observation decoded group by group \u2014 wind, visibility, weather, sky, and the remarks where the good stuff hides.", tags:["METAR","Ceiling","Flight categories"], ready:true, flag:true},
-    {n:"A2", id:"ataf", title:"Reading a TAF", obj:"The terminal forecast and its change groups \u2014 FM, BECMG, TEMPO, PROB \u2014 and how to answer \u201cwhat does it say at 1800Z?\u201d", tags:["TAF","TEMPO","Timeline"], ready:true},
-    {n:"A3", id:"aship", title:"Ship &amp; Buoy Reports", obj:"How the ocean reports itself \u2014 buoy tables, ship synoptic code, sea state, and the swell that warns you days ahead.", tags:["Buoy","SHIP code","Sea state"], ready:true},
-    {n:"A4", id:"awave", title:"Wave Forecasting: Wind, Fetch & Duration", obj:"Significant wave height is set by wind speed, fetch and duration \u2014 and capped by whichever one runs out first. Plus the highest wave in a thousand.", tags:["Fetch","Duration","Significant height"], ready:true}
+    {n:"A2", id:"ataf", title:"Reading a TAF", obj:"The terminal forecast and its change groups \u2014 FM, BECMG, TEMPO, PROB \u2014 and how to answer \u201cwhat does it say at 1800Z?\u201d", tags:["TAF","TEMPO","Timeline"], ready:true}
+  ];
+  var MARINE = [
+    {n:"B1", id:"aship", title:"Ship &amp; Buoy Reports", obj:"How the ocean reports itself \u2014 buoy tables, ship synoptic code, sea state, and the swell that warns you days ahead.", tags:["Buoy","SHIP code","Sea state"], ready:true},
+    {n:"B2", id:"awave", title:"Wave Forecasting: Wind, Fetch & Duration", obj:"Significant wave height is set by wind speed, fetch and duration \u2014 and capped by whichever one runs out first. Plus the highest wave in a thousand.", tags:["Fetch","Duration","Significant height"], ready:true}
   ];
   renderCards(RADIO, document.getElementById("radGrid"), "RADIO");
   renderCards(AVIATION, document.getElementById("aviGrid"), "AVIATION");
+  renderCards(MARINE, document.getElementById("marGrid"), "MARINE");
   var ANALYSIS = [
     {n:"N1", id:"nanal", title:"Hand Analysis", obj:"Turning a scatter of observations into a field: the three-step process, the rules that make a contour legal, and how the interval you choose decides what you are able to see.", tags:["Isopleths","Contour interval","Continuity"], ready:true, flag:true},
     {n:"N2", id:"nobs", title:"Taking an Observation", obj:"The other direction from A1 &#8212; standing under the sky and encoding it. Oktas, ceilings, prevailing visibility, and the criteria that force a special report.", tags:["Sky condition","Ceiling","SPECI"], ready:true},
     {n:"N3", id:"nsfc", title:"The Surface Chart", obj:"Everything drawn on a surface analysis beyond isobars &#8212; isallobars, dry lines, outflow boundaries, isodrosotherms, and the nephanalysis.", tags:["Isallobars","Dry line","Outflow"], ready:true},
     {n:"N4", id:"nupper", title:"Upper-Air Chart Analysis", obj:"The mandatory-level stack, level by level: what each chart is for, and the features you are required to find on it.", tags:["850&#8211;200 mb","Shortwaves","Upper fronts"], ready:true},
-    {n:"N5", id:"nqc", title:"Quality Control", obj:"How a bad observation gets caught before it becomes a feature &#8212; and what happens downstream when it doesn't.", tags:["QA","Verification","Gross error"], ready:true},
-    {n:"N6", id:"nbrief", title:"Briefing the Chart Set", obj:"The event the whole phase builds toward: standing up with an analyzed chart set and explaining the atmosphere out loud.", tags:["Briefing","Sequence"], ready:true},
+    {n:"N5", id:"nstream", title:"Streamline & Isotach Analysis", obj:"Where the Coriolis parameter runs out, the pressure field stops meaning anything and you analyze the wind itself. The singular points that organize a tropical chart, and why the asymptote of convergence is the first line you draw.", tags:["Streamlines","Asymptotes","Singular points"], ready:true},
+    {n:"N6", id:"nqc", title:"Quality Control", obj:"How a bad observation gets caught before it becomes a feature &#8212; and what happens downstream when it doesn't.", tags:["QA","Verification","Gross error"], ready:true},
     {n:"N7", id:"nraob", title:"The Rawinsonde Code", obj:"What a balloon actually transmits before anything plots it &#8212; TTAA, TTBB and PPBB, decoded by hand.", tags:["TTAA","TTBB","PPBB"], ready:true},
-    {n:"N8", id:"nstream", title:"Streamline & Isotach Analysis", obj:"Where the Coriolis parameter runs out, the pressure field stops meaning anything and you analyze the wind itself. The singular points that organize a tropical chart, and why the asymptote of convergence is the first line you draw.", tags:["Streamlines","Asymptotes","Singular points"], ready:true}
+    {n:"N8", id:"nbrief", title:"Briefing the Chart Set", obj:"The event the whole phase builds toward: standing up with an analyzed chart set and explaining the atmosphere out loud.", tags:["Briefing","Sequence"], ready:true}
   ];
   renderCards(ANALYSIS, document.getElementById("anaGrid"), "ANALYSIS");
   var MODELS = [
@@ -8272,8 +8285,7 @@
     {n:"F3", id:"fobstr", title:"Obstructions to Vision", obj:"Fog by type, each with its own tell &#8212; and why dead calm protects an airport for a completely different reason than strong wind.", tags:["Radiation fog","Advection","Haze"], ready:true},
     {n:"F4", id:"fpirep", title:"PIREPs", obj:"The only sensor that reports turbulence and icing is an aircraft that already flew through. Decode the report, field by field.", tags:["UA / UUA","Urgent","Negative"], ready:true},
     {n:"F5", id:"fwwa", title:"Warnings &amp; Advisories", obj:"Watch, warning, advisory, AIRMET, SIGMET &#8212; a vocabulary that encodes confidence and timing, not just severity.", tags:["Watch vs warning","SIGMET"], ready:true},
-    {n:"F6", id:"flocal", title:"Local Circulations", obj:"Sea breezes, valley winds and the daily reversal &#8212; tertiary circulations that decide the forecast on the days the pattern says nothing will happen.", tags:["Sea breeze","Drainage","Convergence"], ready:true},
-        {n:"F7", id:"fshear", title:"Microbursts & Low-Level Wind Shear", obj:"A headwind, then a downdraft, then a tailwind &#8212; arranged so the airspeed loss arrives lowest, slowest and last. The first indication is performance increasing.", tags:["Microburst","F-factor","Dry vs wet"], ready:true}
+    {n:"F6", id:"fshear", title:"Microbursts & Low-Level Wind Shear", obj:"A headwind, then a downdraft, then a tailwind &#8212; arranged so the airspeed loss arrives lowest, slowest and last. The first indication is performance increasing.", tags:["Microburst","F-factor","Dry vs wet"], ready:true}
   ];
   renderCards(HAZARDS, document.getElementById("hazGrid"), "HAZARDS");
   var SOUNDING = [
@@ -8698,7 +8710,7 @@
   })();
 
   /* ---------------- router ---------------- */
-  var CRUMB = {lice:"SUN &amp; SEA \u00b7 L5 SEA ICE", vhumid:"VALUES \u00b7 V5 HUMIDITY", uhodo:"SOUNDING \u00b7 U4 HODOGRAPHS", fshear:"HAZARDS \u00b7 F7 WIND SHEAR", mverify:"MODELS \u00b7 M7 VERIFICATION", nstream:"ANALYSIS \u00b7 N8 STREAMLINES", awave:"MARINE \u00b7 A4 WAVE FORECASTING", dgray:"RADIO \u00b7 D5 GRAY LINE", rmicro:"REMOTE \u00b7 R4 MICROWAVE", hhypox:"APPLIED \u00b7 H5 ALTITUDE & HYPOXIA", socclude:"SYNOPTIC \u00b7 S7 OCCLUSION", tetrans:"TROPICAL \u00b7 T7 TRANSITION", fscales:"MOD 10 \u00b7 SCALES", hub:"COURSE MAP", crosswalk:"REFERENCE \u00b7 KEESLER CROSSWALK", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", sfgen:"SYNOPTIC \u00b7 S6 FRONTOGENESIS", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF", aship:"MARINE \u00b7 A3 SHIP & BUOY", nanal:"ANALYSIS \u00b7 N1 HAND ANALYSIS", nobs:"ANALYSIS \u00b7 N2 OBSERVING", nsfc:"ANALYSIS \u00b7 N3 SURFACE CHART", nupper:"ANALYSIS \u00b7 N4 UPPER-AIR", nqc:"ANALYSIS \u00b7 N5 QUALITY CONTROL", nbrief:"ANALYSIS \u00b7 N6 BRIEFING", nraob:"ANALYSIS \u00b7 N7 RAWINSONDE CODE", mnwp:"MODELS \u00b7 M1 NWP", mmos:"MODELS \u00b7 M2 MOS", mregime:"MODELS \u00b7 M3 REGIME", mblock:"MODELS \u00b7 M4 BLOCKING", mglobal:"MODELS \u00b7 M5 CIRCULATION", mprog:"MODELS \u00b7 M6 PROGNOSIS", fturb:"HAZARDS \u00b7 F1 TURBULENCE", ficing:"HAZARDS \u00b7 F2 ICING", fobstr:"HAZARDS \u00b7 F3 OBSTRUCTIONS", fpirep:"HAZARDS \u00b7 F4 PIREPS", fwwa:"HAZARDS \u00b7 F5 WARNINGS", flocal:"HAZARDS \u00b7 F6 LOCAL CIRCULATIONS", uindices:"SOUNDING \u00b7 U1 INDICES", uconv:"SOUNDING \u00b7 U2 CONVECTIVE TEMP", uavia:"SOUNDING \u00b7 U3 AVIATION", vdalt:"VALUES \u00b7 V1 DENSITY ALTITUDE", vwind:"VALUES \u00b7 V2 CROSSWIND", vimpact:"VALUES \u00b7 V3 THRESHOLDS", vwbgt:"VALUES \u00b7 V4 WBGT & FLAGS", ltwilight:"SUN &amp; SEA \u00b7 L1 TWILIGHT", lmoon:"SUN &amp; SEA \u00b7 L2 MOON", ltide:"SUN &amp; SEA \u00b7 L3 TIDES", lsurf:"SUN &amp; SEA \u00b7 L4 SURF"};
+  var CRUMB = {lice:"SUN &amp; SEA \u00b7 L5 SEA ICE", vhumid:"VALUES \u00b7 V5 HUMIDITY", uhodo:"SOUNDING \u00b7 U4 HODOGRAPHS", fshear:"HAZARDS \u00b7 F6 WIND SHEAR", mverify:"MODELS \u00b7 M7 VERIFICATION", nstream:"ANALYSIS \u00b7 N5 STREAMLINES", awave:"MARINE \u00b7 B2 WAVES", dgray:"RADIO \u00b7 D5 GRAY LINE", rmicro:"REMOTE \u00b7 R4 MICROWAVE", hhypox:"APPLIED \u00b7 H5 ALTITUDE & HYPOXIA", socclude:"SYNOPTIC \u00b7 S7 OCCLUSION", tetrans:"TROPICAL \u00b7 T7 TRANSITION", fscales:"MOD 11 \u00b7 SCALES OF MOTION", hub:"COURSE MAP", crosswalk:"REFERENCE \u00b7 KEESLER CROSSWALK", atmosphere:"MOD 01 \u00b7 ATMOSPHERE", heat:"MOD 02 \u00b7 HEAT", moisture:"MOD 03 \u00b7 MOISTURE", pressure:"MOD 04 \u00b7 PRESSURE", wind:"MOD 05 \u00b7 WIND", stability:"MOD 06 \u00b7 STABILITY", clouds:"MOD 07 \u00b7 CLOUDS", fronts:"MOD 08 \u00b7 FRONTS", severe:"MOD 09 \u00b7 SEVERE", tengine:"TROPICAL \u00b7 T1 ENGINE", tgenesis:"TROPICAL \u00b7 T2 GENESIS", tshear:"TROPICAL \u00b7 T3 SHEAR & RI", tcone:"TROPICAL \u00b7 T4 THE CONE", twater:"TROPICAL \u00b7 T5 WATER", trecon:"TROPICAL \u00b7 T6 RECON", sbaro:"SYNOPTIC \u00b7 S1 ENERGY", sthick:"SYNOPTIC \u00b7 S2 THICKNESS", sjet:"SYNOPTIC \u00b7 S3 JET STREAKS", stopdown:"SYNOPTIC \u00b7 S4 TOP-DOWN", hheat:"APPLIED \u00b7 H1 HEAT", hmeds:"APPLIED \u00b7 H2 MEDICATIONS", hcold:"APPLIED \u00b7 H3 COLD", hair:"APPLIED \u00b7 H4 AIR & PRESSURE", rradar:"REMOTE \u00b7 R1 RADAR", rsat:"REMOTE \u00b7 R2 SATELLITE", rdual:"REMOTE \u00b7 R3 DUAL-POL", svort:"SYNOPTIC \u00b7 S5 VORTICITY", sfgen:"SYNOPTIC \u00b7 S6 FRONTOGENESIS", dspace:"RADIO \u00b7 D1 SPACE WEATHER", dionos:"RADIO \u00b7 D2 IONOSPHERE", dblack:"RADIO \u00b7 D3 BLACKOUTS", dtropo:"RADIO \u00b7 D4 DUCTING", ametar:"AVIATION \u00b7 A1 METAR", ataf:"AVIATION \u00b7 A2 TAF", aship:"MARINE \u00b7 B1 SHIP & BUOY", nanal:"ANALYSIS \u00b7 N1 HAND ANALYSIS", nobs:"ANALYSIS \u00b7 N2 OBSERVING", nsfc:"ANALYSIS \u00b7 N3 SURFACE CHART", nupper:"ANALYSIS \u00b7 N4 UPPER-AIR", nqc:"ANALYSIS \u00b7 N6 QUALITY CONTROL", nbrief:"ANALYSIS \u00b7 N8 BRIEFING", nraob:"ANALYSIS \u00b7 N7 RAWINSONDE CODE", mnwp:"MODELS \u00b7 M1 NWP", mmos:"MODELS \u00b7 M2 MOS", mregime:"MODELS \u00b7 M3 REGIME", mblock:"MODELS \u00b7 M4 BLOCKING", mglobal:"MODELS \u00b7 M5 CIRCULATION", mprog:"MODELS \u00b7 M6 PROGNOSIS", fturb:"HAZARDS \u00b7 F1 TURBULENCE", ficing:"HAZARDS \u00b7 F2 ICING", fobstr:"HAZARDS \u00b7 F3 OBSTRUCTIONS", fpirep:"HAZARDS \u00b7 F4 PIREPS", fwwa:"HAZARDS \u00b7 F5 WARNINGS", flocal:"MOD 10 \u00b7 LOCAL CIRCULATIONS", uindices:"SOUNDING \u00b7 U1 INDICES", uconv:"SOUNDING \u00b7 U2 CONVECTIVE TEMP", uavia:"SOUNDING \u00b7 U3 AVIATION", vdalt:"VALUES \u00b7 V1 DENSITY ALTITUDE", vwind:"VALUES \u00b7 V2 CROSSWIND", vimpact:"VALUES \u00b7 V3 THRESHOLDS", vwbgt:"VALUES \u00b7 V4 WBGT & FLAGS", ltwilight:"SUN &amp; SEA \u00b7 L1 TWILIGHT", lmoon:"SUN &amp; SEA \u00b7 L2 MOON", ltide:"SUN &amp; SEA \u00b7 L3 TIDES", lsurf:"SUN &amp; SEA \u00b7 L4 SURF"};
   var shownOnce = {};
   function showView(name){
     var target = (name==="hub") ? "view-hub" : "view-"+name;
@@ -8752,13 +8764,15 @@
 
   /* one row per rendered grid, so a new track joins the meters automatically */
   var TRACKS = [
-    {label:"Foundations",       list:MODULES,  grid:"mapGrid"},
+    {label:"Foundations",       list:MODULES,  grid:"mapGrid",
+     eyebrow:"Phase 1000 &#183; core skill introduction"},
     {label:"Tropical",          list:TROPICAL, grid:"trackGrid"},
     {label:"Synoptic",          list:SYNOPTIC, grid:"synGrid"},
     {label:"Applied & human",   list:HUMAN,    grid:"humGrid"},
     {label:"Remote sensing",    list:REMOTE,   grid:"remGrid"},
     {label:"Radio",             list:RADIO,    grid:"radGrid"},
-    {label:"Aviation & marine", list:AVIATION, grid:"aviGrid"},
+    {label:"Aviation",          list:AVIATION, grid:"aviGrid"},
+    {label:"Marine",            list:MARINE,   grid:"marGrid"},
     {label:"Analysis",          list:ANALYSIS, grid:"anaGrid"},
     {label:"Models",            list:MODELS,   grid:"modGrid"},
     {label:"Hazards",           list:HAZARDS,  grid:"hazGrid"},
@@ -8767,8 +8781,53 @@
     {label:"Sun, moon & sea",   list:SEA,      grid:"seaGrid"}
   ];
 
+  /* ---- the Next chain is DERIVED from each track's array, never hand-keyed ----
+     Hand-keyed links had drifted in sixteen places: tracks that dead-ended one
+     lesson short, "track complete" printed mid-track, and lessons whose only
+     inbound link was the hub grid. Generating it means adding a lesson to an
+     array is the whole edit -- the chain repairs itself.                    */
+  TRACKS.forEach(function(t){
+    t.list.forEach(function(m,i){
+      var v=document.getElementById("view-"+m.id); if(!v) return;
+      var segs=v.querySelectorAll(".prose .seg"), seg=segs[segs.length-1];
+      if(!seg) return;
+      var nx=t.list[i+1];
+      seg.innerHTML = nx
+        ? '<button class="btn" data-goto="'+nx.id+'">Next: '+nx.title+' &#8594;</button>'
+        : '<button class="btn" data-back>&#8592; '+t.label+' track complete &#8212; back to the map</button>';
+    });
+  });
+
+  /* ---- track eyebrows come from the MOAF registry, not from hand-typed copy ----
+     Nine sections read "Beyond the core - specialty track" while holding forty
+     lessons of Phase 1000 Keesler content, which told a reader the schoolhouse
+     was ten lessons and the rest were extras. Exactly backwards.            */
+  TRACKS.forEach(function(t){
+    if(t.eyebrow===false) return;
+    var g=document.getElementById(t.grid); if(!g) return;
+    var p=g.previousElementSibling;
+    while(p && !p.classList.contains("sec-head")) p=p.previousElementSibling;
+    var eb=p && p.querySelector(".eyebrow"); if(!eb) return;
+    var core=0, phase=null, ext=0;
+    t.list.forEach(function(m){
+      var e=MOAF[m.id]; if(!e) return;
+      if(e.ext){ ext++; return; }
+      if(/MOAF-10/.test(e.code||"")) core++;
+      if(e.phase) phase=e.phase;
+    });
+    // Say what the track actually IS. A single schoolhouse event among four
+    // extensions is not "the Keesler schoolhouse", and five extensions are not
+    // "beyond the core" of anything -- both readings mislead in opposite ways.
+    eb.innerHTML = t.eyebrow ? t.eyebrow
+      : ext===t.list.length      ? "FrostByte extension &#183; beyond the syllabus"
+      : core > t.list.length/2   ? "Phase 1000 &#183; Keesler schoolhouse"
+      : core > 0                 ? "Phase 1000 core, extended by FrostByte"
+      : phase                    ? phase
+                                 : "Specialty track";
+  });
+
   /* a meter above every grid, and a mark-complete control in every lesson --
-     both generated, so lesson #66 gets them without touching the markup */
+     both generated, so lesson #79 gets them without touching the markup */
   TRACKS.forEach(function(t,i){
     var g=document.getElementById(t.grid); if(!g||!g.parentNode) return;
     var m=document.createElement("div");
