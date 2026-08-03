@@ -46,10 +46,24 @@ the build if South-Carolina-only content survives.
 figure has to carry the extent's own lon/lat ratio or the map letterboxes inside
 its slot. `inject_state.canvas_for()` derives it — do not hand-set `figsize`.
 
-**`CUSTOM_LAYOUTS['pos']` is currently inert.** The drawing loop unpacks it and
-never reads it again; cards are seeded on the station dot with an interior-biased
-alignment. Only `'ha'` is live. Tuning `pos` will not move a label, and card
-collisions are the bounded placer's problem, not this table's.
+**`CUSTOM_LAYOUTS['pos']` is inert in the current suite.** Cards are seeded on the
+station dot with an interior-biased alignment and then moved by the bounded
+placer; `pos` is not read. What IS live in that table is `'ha'` and *membership* —
+a city absent from `CUSTOM_LAYOUTS` draws no card at all, so every city needs an
+entry even though its `pos` does nothing.
+
+The values are still generated and kept: they are hand-tuned and would be the
+starting point if the anchor is ever wired back up. `validate_state.py` still
+checks them for collisions for that reason. Note that if you do re-enable it,
+~35 anchors across the ported states currently sit closer to a *neighbouring*
+city's dot than their own, so it would need retuning first.
+
+Two older modules — `ga_wx.py` and `se_conus_wx.py` — do honour `pos`, feeding it
+straight to the `AnnotationBbox` anchor. They are not part of the ported suite;
+do not assume the suite's behaviour applies to them.
+
+Tuning `pos` will not move a label. Card collisions are the bounded placer's
+problem, not this table's.
 
 ## Config format
 

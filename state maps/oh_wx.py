@@ -1119,7 +1119,13 @@ SILENT_STATIONS = {
     "Erie":        (42.0831, -80.1762, "KERI"),  # PA
 }
 
-# --- CITY LABEL LAYOUTS (hand-tuned anchor positions, lon/lat) ---
+# --- CITY LABEL LAYOUTS ---
+# 'ha' is live (it decides which way the reference-city badge reads) and so
+# is membership: a city absent from here draws no card at all. 'pos' is NOT
+# read by anything -- cards are seeded on the station dot with an
+# interior-biased alignment and then moved by the bounded placer. The values
+# are kept because they are hand-tuned and would be the starting point if the
+# anchor is ever wired back up; they do not affect the map today.
 CUSTOM_LAYOUTS = {
     "Toledo":           {'pos': (-84.35, 41.85), 'ha': 'center'},
     "Findlay":          {'pos': (-84.30, 41.05), 'ha': 'center'},
@@ -4816,8 +4822,6 @@ def generate_ohio_weather_map():
         city_name = data.get("name")
         if not city_name or city_name not in CUSTOM_LAYOUTS: continue
         
-        layout = CUSTOM_LAYOUTS[city_name]
-        box_x, box_y = layout['pos']
         base_lat, base_lon = data["lat"], data["lon"]
         
         
@@ -4925,9 +4929,6 @@ def generate_ohio_weather_map():
         # Final stack with the City Name badge at the top
         master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=7)
 
-        # Seed the card at its hand-tuned CUSTOM_LAYOUTS position (box_x, box_y);
-        # anchor stays on the station dot so the leader line + the bounded placer
-        # know where the town actually is.
         # Seed the card adjacent to its station, biased toward the map INTERIOR
         # (away from the nearest frame edge) so coastal/corner stations put their
         # card inland and adjacent, never off-map; the placer then nudges it just
