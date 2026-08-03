@@ -234,6 +234,8 @@ def page1(pdf, save_png):
     fig.text(0.045, 0.052, "All products are keyless live nowcasts (kc2g / NOAA SWPC / "
              "N0NBH) except tropo, which is model-derived and also has forecast hours.",
              color=MUTED, fontsize=9, va="top", style="italic")
+    fig.text(0.045, 0.022, "FrostByte Radio Wx reading guide  ·  © 2026 Evan J. Lane",
+             color=MUTED, fontsize=8.5, va="top")
 
     save_png(fig, 1)
     pdf.savefig(fig, facecolor=BG)

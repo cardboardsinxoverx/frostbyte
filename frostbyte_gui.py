@@ -10098,6 +10098,27 @@ class WeatherLauncherApp(QMainWindow):
         bb.setMinimumHeight(38)
         bv.addWidget(bb)
         lay.addWidget(bcard)
+
+        # --- Landfall Wind Impacts reading guide (make_tcimpacts_guide.py) ---
+        tcard = QFrame(); tcard.setObjectName("Card")
+        tv = QVBoxLayout(tcard)
+        tv.setContentsMargins(10, 8, 10, 8)
+        tv.addWidget(_section_header(
+            "Landfall Wind Impacts Reading Guide",
+            "How to read the tropical impacts board — the wind-to-severity "
+            "ladder, what PEAK, 34-kt onset and CPA each mean, which places "
+            "earn a row, and the timing caveat that decides when you actually "
+            "have to be finished."))
+        tb = _btn("🌀  Landfall Wind Impacts (who gets what wind, and when)",
+                  lambda _=False: self._show_guide("tcimpacts",
+                                                   "Landfall Wind Impacts"),
+                  kind="outline")
+        tb.setToolTip("Four-page guide: reading a row, where the numbers come "
+                      "from, how places are selected, and what the board does "
+                      "NOT cover.")
+        tb.setMinimumHeight(38)
+        tv.addWidget(tb)
+        lay.addWidget(tcard)
         lay.addStretch(1)
 
     def setup_settings_tab(self):

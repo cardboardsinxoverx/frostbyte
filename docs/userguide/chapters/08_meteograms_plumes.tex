@@ -41,12 +41,19 @@ hits that category. It answers the operational question the panels below only im
 
 \begin{optbox}[Impact categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Personnel} & Working outdoors---wind, heat and cold, lightning, and reduced visibility.\\
-\menu{Aviation}  & Ceiling and visibility against the flight-rule tiers, crosswind, gusts, and low-level wind shear.\\
+\menu{Personnel} & Working outdoors---heat and cold stress, wind, thunderstorms, and rain, snow, or ice on the ground.\\
+\menu{Logistics} & Moving things---fog and visibility first, then rain, snow, ice, and wind.\\
+\menu{Aviation}  & Ceiling and visibility against the standard MVFR/IFR/LIFR breaks, thunderstorms, wind, and airframe icing.\\
 \menu{Marine}    & \emph{Coastal sites only}: the small-craft / gale / storm-force ladder, freezing spray, and pilotage visibility.\\
-\menu{Utilities} & Wind loading on lines and structures---the tier that decides whether crews roll.\\
+\menu{Utilities} & Wind loading on lines and structures, ice accretion, thunderstorms, flooding rain, and heat on the load.\\
 \end{tabularx}
 \end{optbox}
+
+\shot[0.95]{impacts_band.png}{The impacts band on a coastal station---Keesler AFB,
+Biloxi. Five rows because the site is on the water: \menu{Marine} sits between
+\menu{Aviation} and \menu{Utilities}. \texttt{HEAT} drove the amber and red on
+\menu{Personnel} through two afternoons; the narrow red columns late are a thunderstorm
+line, tagged \texttt{TS} on \menu{Aviation}.}{fig:impacts}
 
 \noindent
 Whichever hazard drove a cell's color is stamped on the run as a short tag
@@ -57,8 +64,9 @@ happened, taking the worst conditions in each hour.
 
 \begin{tipbox}
 \textbf{The Marine row appears on its own.} FrostByte puts a 12\,nautical-mile ring around
-the point and asks whether any of it is water. If so the band grows a fourth row---you do
-not select it, and an inland station never shows it.
+the point and asks whether any of it is water. If so the band grows a fifth row, slotted
+between \menu{Aviation} and \menu{Utilities}---you do not select it, and an inland station
+never shows it.
 \end{tipbox}
 
 \section{Wind rose}

@@ -306,7 +306,7 @@ def on_page(canv, doc):
     canv.line(MARGIN, 26, PAGE_W - MARGIN, 26)
     canv.setFillColor(MUTED)
     canv.setFont("Helvetica", 7.5)
-    canv.drawString(MARGIN, 16, "Generated from skewt.py — frostbyte_project")
+    canv.drawString(MARGIN, 16, "Generated from skewt.py — FrostByte · © 2026 Evan J. Lane")
     canv.drawRightString(PAGE_W - MARGIN, 16, str(page))
     canv.restoreState()
 
