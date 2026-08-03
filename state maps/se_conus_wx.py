@@ -3513,7 +3513,7 @@ def generate_georgia_weather_map():
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
-        MAP_EXTENT, ax=ax, card_pt=(150.0, 95.0), gap_pt=12.0,
+        MAP_EXTENT, ax=ax, card_pt=(160.0, 104.0), gap_pt=12.0,
         priority=GLOW_CITIES,
         reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
                              (0.70, 0.88, 1.0, 1.0)],

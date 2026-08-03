@@ -4655,14 +4655,14 @@ def generate_georgia_weather_map():
             )
         else:
             name_props = dict(
-                color=HEADER_ACCENT, fontsize=10, fontweight='bold',
+                color='white', fontsize=10, fontweight='bold',
                 path_effects=[
                     pe.SimplePatchShadow(offset=(1.2, -1.2), shadow_rgbFace='black', alpha=0.5),
                     pe.withStroke(linewidth=2.5, foreground='black'),
                     pe.Normal()
                 ],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black',
-                          edgecolor=HEADER_ACCENT, linewidth=1, alpha=1.0)
+                          edgecolor='none', linewidth=0, alpha=1.0)
             )
         
         name_box = TextArea(city_name.upper(), textprops=name_props)

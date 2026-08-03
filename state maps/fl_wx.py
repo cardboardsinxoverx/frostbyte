@@ -4652,7 +4652,7 @@ def generate_florida_weather_map():
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
         MAP_EXTENT, ax=ax,
-        card_pt=(170.0 * _CARD_FS, 80.0 * _CARD_FS), gap_pt=12.0,
+        card_pt=(182.0 * _CARD_FS, 88.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
         reserved_axes_fracs=[(0.0, 0.0, 0.40, 0.30)],
     )

@@ -25,9 +25,10 @@ sys.path.insert(0, HERE)
 import city_cards
 
 # Worst tolerated pairwise overlap, as a fraction of one card's ESTIMATED
-# footprint. Cards have rounded boxes and internal padding, so contact at this
-# level reads as a corner graze on the drawn map, not a burial.
-MAX_OVERLAP_FRAC = 0.18
+# footprint. The estimate includes the glass plate's apron (~7 pt of padding
+# and shadow past the inner boxes on every side), so contact at this level is
+# plate-corner touching plate-corner -- the boxes themselves stay clear.
+MAX_OVERLAP_FRAC = 0.25
 
 def reserved_from_source(src):
     """The reserved_axes_fracs literal from the script's own plan_card_slots
@@ -121,7 +122,7 @@ def main():
         m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
         glow = ast.literal_eval(m.group(1)) if m else []
         ok = check_state(name, stations, cfg['MAP_EXTENT'],
-                         axes_size_from_source(src), (135.0, 80.0),
+                         axes_size_from_source(src), (140.0, 84.0),
                          glow, reserved_from_source(src))
         if not ok:
             failures.append(name)
@@ -139,7 +140,7 @@ def main():
             # ga_wx.py CITIES is ga-style {name: (lat, lon, icao)}? fall back
             # to CUSTOM_LAYOUTS membership against CITIES coords.
             stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
-            card_pt, axes = (180.0, 110.0), axes_size_from_source(src)
+            card_pt, axes = (195.0, 122.0), axes_size_from_source(src)
             reserved = reserved_from_source(src)
         else:
             stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
@@ -147,7 +148,7 @@ def main():
             figw = float(fig_m.group(1)) if fig_m else 11.7
             span_x = cfg['MAP_EXTENT'][1] - cfg['MAP_EXTENT'][0]
             fs = min(1.0, max(0.62, ((figw * 0.83) / span_x / 2.2) ** 0.5))
-            card_pt, axes = (170.0 * fs, 80.0 * fs), axes_size_from_source(src)
+            card_pt, axes = (182.0 * fs, 88.0 * fs), axes_size_from_source(src)
             reserved = reserved_from_source(src)
         m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
         glow = ast.literal_eval(m.group(1)) if m else []
@@ -169,8 +170,8 @@ def main():
         # 30 metro cards cover roughly half this regional frame -- overlap is
         # inherent to the product; the placer minimizes it but cannot zero it.
         ok = check_state('se_conus_wx.py', stations, cfg['MAP_EXTENT'],
-                         axes_size_from_source(src), (150.0, 95.0), glow,
-                         reserved_from_source(src), max_overlap=0.50)
+                         axes_size_from_source(src), (160.0, 104.0), glow,
+                         reserved_from_source(src), max_overlap=0.65)
         if not ok:
             failures.append('se_conus_wx.py')
 

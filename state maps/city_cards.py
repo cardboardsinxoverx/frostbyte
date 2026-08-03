@@ -263,11 +263,15 @@ def plan_card_slots(stations, extent, ax=None, axes_size_in=None,
     return {name: cand_slot(c) for name, c in chosen.items()}
 
 
-def make_card_annotation(offsetbox, lonlat, slot, zorder=26):
+def make_card_annotation(offsetbox, lonlat, slot, zorder=26, plate=True):
     """Build the dot-anchored AnnotationBbox for a card. A card pushed to an
     outer ring (tier >= 1, only under cluster pressure) gets a dotted leader
     line back to its station dot, in the classic broadcast style. A missing
-    slot (station not planned) falls back to hugging the dot from the north."""
+    slot (station not planned) falls back to hugging the dot from the north.
+
+    `plate` draws a translucent dark glass panel (thin house-cyan rim, soft
+    drop shadow) behind the whole card, so it separates from busy map fills
+    -- radar, mesonet clutter, terrain -- instead of dissolving into them."""
     from matplotlib.offsetbox import AnnotationBbox
     import matplotlib.patheffects as pe
     if not slot:
@@ -280,8 +284,18 @@ def make_card_annotation(offsetbox, lonlat, slot, zorder=26):
             shrinkA=0.0, shrinkB=4.0,
             path_effects=[pe.withStroke(linewidth=4, foreground='white',
                                         alpha=0.7), pe.Normal()])
-    return AnnotationBbox(offsetbox, lonlat, xybox=slot['xybox'],
-                          xycoords='data', boxcoords='offset points',
-                          box_alignment=slot['box_alignment'],
-                          frameon=False, pad=0.0, zorder=zorder,
-                          arrowprops=arrowprops)
+    ab = AnnotationBbox(offsetbox, lonlat, xybox=slot['xybox'],
+                        xycoords='data', boxcoords='offset points',
+                        box_alignment=slot['box_alignment'],
+                        frameon=bool(plate), pad=0.42, zorder=zorder,
+                        arrowprops=arrowprops)
+    if plate:
+        ab.patch.set_boxstyle("round,pad=0.42,rounding_size=0.65")
+        ab.patch.set_facecolor((0.02, 0.075, 0.13, 0.55))   # dark navy glass
+        ab.patch.set_edgecolor((0.0, 0.75, 1.0, 0.38))      # faint house-cyan rim
+        ab.patch.set_linewidth(1.0)
+        ab.patch.set_path_effects([
+            pe.SimplePatchShadow(offset=(2.2, -2.2), shadow_rgbFace='black',
+                                 alpha=0.55),
+            pe.Normal()])
+    return ab

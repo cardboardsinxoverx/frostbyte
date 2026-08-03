@@ -4626,7 +4626,7 @@ def generate_ohio_weather_map():
                 facecolor='white',
                 edgecolor=color_hex,
                 linewidth=1.0,
-                alpha=0.85
+                alpha=0.95
             )
         )
 
@@ -4648,7 +4648,7 @@ def generate_ohio_weather_map():
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
         MAP_EXTENT, ax=ax,
-        card_pt=(170.0 * _CARD_FS, 80.0 * _CARD_FS), gap_pt=12.0,
+        card_pt=(182.0 * _CARD_FS, 88.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
         reserved_axes_fracs=[(0.0, 0.0, 0.40, 0.30)],
     )
@@ -4682,14 +4682,14 @@ def generate_ohio_weather_map():
             )
         else:
             name_props = dict(
-                color=HEADER_ACCENT, fontsize=10 * _CARD_FS, fontweight='bold',
+                color='white', fontsize=10 * _CARD_FS, fontweight='bold',
                 path_effects=[
                     pe.SimplePatchShadow(offset=(1.2, -1.2), shadow_rgbFace='black', alpha=0.5),
                     pe.withStroke(linewidth=2.5, foreground='black'),
                     pe.Normal()
                 ],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black',
-                          edgecolor=HEADER_ACCENT, linewidth=1, alpha=1.0)
+                          edgecolor='none', linewidth=0, alpha=1.0)
             )
         
         name_box = TextArea(city_name.upper(), textprops=name_props)
