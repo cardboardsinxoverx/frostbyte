@@ -140,7 +140,11 @@ def main():
             # ga_wx.py CITIES is ga-style {name: (lat, lon, icao)}? fall back
             # to CUSTOM_LAYOUTS membership against CITIES coords.
             stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
-            card_pt, axes = (195.0, 122.0), axes_size_from_source(src)
+            axes = axes_size_from_source(src)
+            gfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
+                                            axes_size_in=axes,
+                                            card_pt=(195.0, 122.0))
+            card_pt = (195.0 * gfs, 122.0 * gfs)
             reserved = reserved_from_source(src)
         else:
             stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
@@ -148,7 +152,11 @@ def main():
             figw = float(fig_m.group(1)) if fig_m else 11.7
             span_x = cfg['MAP_EXTENT'][1] - cfg['MAP_EXTENT'][0]
             fs = min(1.0, max(0.62, ((figw * 0.83) / span_x / 2.2) ** 0.5))
-            card_pt, axes = (182.0 * fs, 88.0 * fs), axes_size_from_source(src)
+            axes = axes_size_from_source(src)
+            fs *= city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
+                                            axes_size_in=axes,
+                                            card_pt=(182.0 * fs, 88.0 * fs))
+            card_pt = (182.0 * fs, 88.0 * fs)
             reserved = reserved_from_source(src)
         m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
         glow = ast.literal_eval(m.group(1)) if m else []
@@ -169,8 +177,12 @@ def main():
         glow = ast.literal_eval(m.group(1)) if m else []
         # 30 metro cards cover roughly half this regional frame -- overlap is
         # inherent to the product; the placer minimizes it but cannot zero it.
+        axes = axes_size_from_source(src)
+        sfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
+                                        axes_size_in=axes,
+                                        card_pt=(160.0, 104.0))
         ok = check_state('se_conus_wx.py', stations, cfg['MAP_EXTENT'],
-                         axes_size_from_source(src), (160.0, 104.0), glow,
+                         axes, (160.0 * sfs, 104.0 * sfs), glow,
                          reserved_from_source(src), max_overlap=0.65)
         if not ok:
             failures.append('se_conus_wx.py')

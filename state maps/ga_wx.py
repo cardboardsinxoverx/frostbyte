@@ -98,7 +98,7 @@ from fb_legend import attach_legend   # single-draw legend attach
 # Deterministic sat.py-style card slots: a pure function of the static
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
-from city_cards import plan_card_slots, make_card_annotation
+from city_cards import plan_card_slots, make_card_annotation, fit_card_scale
 
 # LOCAL
 
@@ -3447,14 +3447,22 @@ def generate_georgia_weather_map():
             bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='white', edgecolor=color_hex, linewidth=2.5, alpha=0.95)
         )
     
-    props_temp = get_text_props('#FF0000', 15) # Red Glow
-    props_dew  = get_text_props('#32CD32', 12) # Green Glow
-    props_alt  = get_text_props('#4682B4', 12) # Blue Glow
-    props_cond = get_text_props('#555555', 12, is_bold=False) # Gray Glow
+    # Density fit: GA's big broadcast cards cover well over half the frame at
+    # full size; shrink them together (fonts + placement estimate) until the
+    # deterministic slots can lay them out without burying one another.
+    _CARD_FS = fit_card_scale(
+        len({d["name"] for d in all_station_data.values()
+             if d.get("name") in CUSTOM_LAYOUTS}),
+        MAP_EXTENT, ax=ax, card_pt=(195.0, 122.0))
+
+    props_temp = get_text_props('#FF0000', 15 * _CARD_FS) # Red Glow
+    props_dew  = get_text_props('#32CD32', 12 * _CARD_FS) # Green Glow
+    props_alt  = get_text_props('#4682B4', 12 * _CARD_FS) # Blue Glow
+    props_cond = get_text_props('#555555', 12 * _CARD_FS, is_bold=False) # Gray Glow
     
     # Footer props (Pill)
     pill_bbox = dict(boxstyle="round,pad=0.2,rounding_size=0.8", facecolor='#555555', edgecolor='none', alpha=0.9)
-    props_footer = dict(color='white', fontsize=11, fontweight='bold', 
+    props_footer = dict(color='white', fontsize=11 * _CARD_FS, fontweight='bold', 
                         path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()], bbox=pill_bbox)
 
     from metpy.calc import wind_components
@@ -3467,7 +3475,7 @@ def generate_georgia_weather_map():
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
-        MAP_EXTENT, ax=ax, card_pt=(195.0, 122.0), gap_pt=12.0,
+        MAP_EXTENT, ax=ax, card_pt=(195.0 * _CARD_FS, 122.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
         reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
                              (0.70, 0.88, 1.0, 1.0)],
@@ -3507,7 +3515,7 @@ def generate_georgia_weather_map():
         # Determine style (Glow vs Standard)
         if city_name in GLOW_CITIES:
             name_props = dict(
-                color='white', fontsize=13, fontweight='bold',
+                color='white', fontsize=13 * _CARD_FS, fontweight='bold',
                 path_effects=[pe.withStroke(linewidth=5, foreground="#FF0044", alpha=0.8), 
                               pe.withStroke(linewidth=1.5, foreground='black'), pe.Normal()],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black', 
@@ -3515,7 +3523,7 @@ def generate_georgia_weather_map():
             )
         else:
             name_props = dict(
-                color='white', fontsize=13, fontweight='bold',
+                color='white', fontsize=13 * _CARD_FS, fontweight='bold',
                 path_effects=[pe.withStroke(linewidth=3, foreground='black'), pe.Normal()],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black', 
                           edgecolor='none', linewidth=0, alpha=1.0)
@@ -3549,7 +3557,7 @@ def generate_georgia_weather_map():
             cat_rgb = mcolors.to_rgb(cat_color)
             cat_rgba_int = (int(cat_rgb[0]*255), int(cat_rgb[1]*255), int(cat_rgb[2]*255), 220)
             glowing_icon = apply_glow_effect(icon_img, glow_color=cat_rgba_int, blur_radius=12)
-            icon_box = OffsetImage(glowing_icon, zoom=0.38)
+            icon_box = OffsetImage(glowing_icon, zoom=0.38 * _CARD_FS)
         else:
             from matplotlib.offsetbox import AuxTransformBox
             icon_box = TextArea(" ", textprops=dict(alpha=0)) 

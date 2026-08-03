@@ -126,7 +126,7 @@ from scipy.interpolate import NearestNDInterpolator
 # Deterministic sat.py-style card slots: a pure function of the static
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
-from city_cards import plan_card_slots, make_card_annotation
+from city_cards import plan_card_slots, make_card_annotation, fit_card_scale
 from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
@@ -4612,6 +4612,12 @@ def generate_florida_weather_map():
     # sqrt-damped, floored so it stays legible. >= reference zoom is unchanged.
     _ipd = (fig.get_size_inches()[0] * 0.83) / (MAP_EXTENT[1] - MAP_EXTENT[0])
     _CARD_FS = min(1.0, max(0.62, (_ipd / 2.2) ** 0.5))
+    # Density fit: a state whose cards would cover too much of the frame
+    # shrinks them a notch so the no-burying layout has room (see city_cards).
+    _CARD_FS *= fit_card_scale(
+        len({d["name"] for d in all_station_data.values()
+             if d.get("name") in CUSTOM_LAYOUTS}),
+        MAP_EXTENT, ax=ax, card_pt=(182.0 * _CARD_FS, 88.0 * _CARD_FS))
 
     def get_text_props(color_hex, fsize=10, is_bold=True):
         """Generates properties with internal padding optimized for ring visibility.

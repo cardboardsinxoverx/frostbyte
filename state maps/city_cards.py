@@ -58,15 +58,14 @@ _PREFERENCE = ('N', 'NE', 'NW', 'E', 'W', 'SE', 'SW', 'S')
 _OUTER_BEARINGS = 16     # ring resolution for the pushed-out tiers
 _PUSH_FRAC = 0.6         # ring step, as a fraction of the card diagonal
 
-# Cost weights. Overlap dominates, off-frame is near-forbidden, the soft terms
-# only arbitrate between otherwise-clean slots. The tier/overlap ratio sets
-# how much burying is tolerated before a card leaves its dot: ring 1 beats a
-# ~6% overlap, but the far second ring is only worth taking over a >16%
-# burial -- so a card keeps a modest graze rather than fly away trailing a
-# long leader (the old hand-tuned maps made the same trade).
-_W_OVERLAP = 8.0                # per fraction of card area overlapped
-_W_OFFFRAME = 60.0              # per fraction of card area outside the frame
-_TIER_COST = (0.0, 0.45, 1.3)   # cost of hugging / ring 1 / ring 2
+# Cost weights. Since the cards grew opaque glass plates, one card burying
+# another reads as a bug, while a card on a dotted leader reads fine -- so
+# overlap is priced near-forbidden and four escape rings are offered instead:
+# a card takes ring 1 over a ~1.5% graze and even the far fourth ring over a
+# ~10% burial. Off-frame stays the one thing dearer than overlap.
+_W_OVERLAP = 24.0               # per fraction of card area overlapped
+_W_OFFFRAME = 80.0              # per fraction of card area outside the frame
+_TIER_COST = (0.0, 0.35, 0.8, 1.5, 2.4)   # hugging, then rings 1-4
 _W_INTERIOR = 0.9               # edge-pinned stations want their card inland
 _W_NEIGHBOR = 0.6               # clustered stations fan their cards apart
 _W_PREF = 0.02                  # per step down the fixed bearing preference
@@ -125,6 +124,31 @@ def points_per_degree(extent, axes_size_in):
     span_x = max(extent[1] - extent[0], 1e-9)
     span_y = max(extent[3] - extent[2], 1e-9)
     return 72.0 * min(axes_size_in[0] / span_x, axes_size_in[1] / span_y)
+
+
+def fit_card_scale(n_cards, extent, ax=None, axes_size_in=None,
+                   card_pt=(150.0, 108.0), max_fill=0.40, floor=0.72):
+    """Density fit: the font-scale factor (<= 1) that keeps `n_cards` cards of
+    estimated size `card_pt` under `max_fill` of the drawn map's area, floored
+    so a very crowded state shrinks a notch rather than becoming unreadable.
+    Pure static geometry -- same every run -- so callers fold it into their
+    card font scale and the estimate together, and a state that is over
+    capacity at full size (GA's big cards, 60% of the frame) gets the room
+    the no-burying layout needs."""
+    if not n_cards:
+        return 1.0
+    if axes_size_in is None:
+        if ax is None:
+            raise ValueError("fit_card_scale needs ax or axes_size_in")
+        fw, fh = ax.figure.get_size_inches()
+        pos = ax.get_position()
+        axes_size_in = (pos.width * fw, pos.height * fh)
+    ppd = points_per_degree(extent, axes_size_in)
+    map_area = (extent[1] - extent[0]) * ppd * (extent[3] - extent[2]) * ppd
+    fill = n_cards * card_pt[0] * card_pt[1] / max(map_area, 1e-9)
+    if fill <= max_fill:
+        return 1.0
+    return max(floor, math.sqrt(max_fill / fill))
 
 
 def plan_card_slots(stations, extent, ax=None, axes_size_in=None,
@@ -247,7 +271,7 @@ def plan_card_slots(stations, extent, ax=None, axes_size_in=None,
     # Refinement: re-pick each slot against the FINAL layout (a greedy early
     # pick can graze a later neighbor's corner). Only strict improvements are
     # accepted, so this converges and never worsens the layout.
-    for _ in range(3):
+    for _ in range(8):
         changed = False
         for name in names:
             others = [slot_rect(*stations[o], cand_slot(chosen[o]), ppd, card_pt)
@@ -258,6 +282,43 @@ def plan_card_slots(stations, extent, ax=None, axes_size_in=None,
                 chosen[name] = c
                 changed = True
         if not changed:
+            break
+
+    # Pair rescue: a mutually-overlapped pair can be a two-body equilibrium
+    # the one-at-a-time pass cannot leave (each card's best lone move still
+    # collides with the other). For each still-overlapping pair, worst first,
+    # search BOTH cards' candidate sets jointly (~48 x 48) against the rest of
+    # the layout and take the best combination. Deterministic, bounded.
+    def rect_of(name):
+        return slot_rect(*stations[name], cand_slot(chosen[name]), ppd, card_pt)
+
+    for _ in range(6):
+        worst, pair = 0.0, None
+        for i, a in enumerate(names):
+            ra = rect_of(a)
+            for b in names[i + 1:]:
+                ov = _rect_overlap(ra, rect_of(b)) / card_area
+                if ov > worst:
+                    worst, pair = ov, (a, b)
+        if pair is None or worst < 0.02:
+            break
+        a, b = pair
+        others = reserved + [rect_of(o) for o in names if o not in pair]
+        best = None
+        for ca in cands:
+            ra = slot_rect(*stations[a], cand_slot(ca), ppd, card_pt)
+            cost_a = slot_cost(a, ca, others)
+            for cb in cands:
+                rb = slot_rect(*stations[b], cand_slot(cb), ppd, card_pt)
+                cost = (cost_a + slot_cost(b, cb, others) +
+                        _W_OVERLAP * _rect_overlap(ra, rb) / card_area)
+                if best is None or cost < best[2] - 1e-12:
+                    best = (ca, cb, cost)
+        cur = (slot_cost(a, chosen[a], others) + slot_cost(b, chosen[b], others) +
+               _W_OVERLAP * worst)
+        if best[2] < cur - 1e-9:
+            chosen[a], chosen[b] = best[0], best[1]
+        else:
             break
 
     return {name: cand_slot(c) for name, c in chosen.items()}
