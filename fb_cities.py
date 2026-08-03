@@ -85,6 +85,51 @@ CITIES = {
     "tricities": {"title": "TRI-CITIES, TN", "station": "KTRI",
                   "lat": "36.4797", "lon": "-82.3989",
                   "loc": "Tri-Cities", "state": "TN", "tz": "US/Eastern"},
+    # --- NW Georgia batch (2026-08-03). Stations are the nearest ICAO that
+    # actually reports a current METAR on api.weather.gov, checked at add time —
+    # several in-town fields here (9A5 LaFayette, 4A4 Cedartown) have no obs.
+    "summerville": {"title": "SUMMERVILLE, GA", "station": "KRMG",
+                    "lat": "34.4806", "lon": "-85.3478",
+                    "loc": "Summerville", "state": "GA", "tz": "US/Eastern"},
+    "lafayette": {"title": "LAFAYETTE, GA", "station": "KCHA",
+                  "lat": "34.7048", "lon": "-85.2816",
+                  "loc": "LaFayette", "state": "GA", "tz": "US/Eastern"},
+    "calhoun": {"title": "CALHOUN, GA", "station": "KCZL",
+                "lat": "34.5023", "lon": "-84.9511",
+                "loc": "Calhoun", "state": "GA", "tz": "US/Eastern"},
+    "ringgold": {"title": "RINGGOLD, GA", "station": "KCHA",
+                 "lat": "34.9159", "lon": "-85.1091",
+                 "loc": "Ringgold", "state": "GA", "tz": "US/Eastern"},
+    "cedartown": {"title": "CEDARTOWN, GA", "station": "KRMG",
+                  "lat": "34.0110", "lon": "-85.2569",
+                  "loc": "Cedartown", "state": "GA", "tz": "US/Eastern"},
+    # --- NE Alabama batch (2026-08-03). KPYP (Centre), K8A1 (Guntersville),
+    # K8A0 (Albertville) and even KGAD were all silent when checked, so Centre
+    # leans on Fort Payne's field and Guntersville on Scottsboro's.
+    "scottsboro": {"title": "SCOTTSBORO, AL", "station": "K4A6",
+                   "lat": "34.6723", "lon": "-86.0341",
+                   "loc": "Scottsboro", "state": "AL", "tz": "US/Central"},
+    "fortpayne": {"title": "FORT PAYNE, AL", "station": "K4A9",
+                  "lat": "34.4443", "lon": "-85.7197",
+                  "loc": "Fort Payne", "state": "AL", "tz": "US/Central"},
+    "centre": {"title": "CENTRE, AL", "station": "K4A9",
+               "lat": "34.1520", "lon": "-85.6786",
+               "loc": "Centre", "state": "AL", "tz": "US/Central"},
+    "guntersville": {"title": "GUNTERSVILLE, AL", "station": "K4A6",
+                     "lat": "34.3581", "lon": "-86.2947",
+                     "loc": "Guntersville", "state": "AL", "tz": "US/Central"},
+    # --- SE Tennessee batch (2026-08-03). Jasper is Marion County — west of
+    # the Eastern/Central line, unlike Chattanooga and Cleveland. KAPT (Marion
+    # County's own field) reports no obs, so Jasper reads KCHA.
+    "chattanooga": {"title": "CHATTANOOGA, TN", "station": "KCHA",
+                    "lat": "35.0456", "lon": "-85.3097",
+                    "loc": "Chattanooga", "state": "TN", "tz": "US/Eastern"},
+    "cleveland": {"title": "CLEVELAND, TN", "station": "KRZR",
+                  "lat": "35.1595", "lon": "-84.8766",
+                  "loc": "Cleveland", "state": "TN", "tz": "US/Eastern"},
+    "jasper": {"title": "JASPER, TN", "station": "KCHA",
+               "lat": "35.0745", "lon": "-85.6266",
+               "loc": "Jasper", "state": "TN", "tz": "US/Central"},
 }
 
 STATE_NAMES = {
