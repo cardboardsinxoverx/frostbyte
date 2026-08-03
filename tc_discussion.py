@@ -30,10 +30,22 @@ DATA (all public, no credentials):
                               sense: Claude-only, intermittent, and skipped
                               entirely with --no-microwave.
 
+OUTPUT — one run writes four files off the same stem:
+  <stem>.png              the discussion card
+  <stem>.txt              the discussion as editable text, section by section
+  <stem>_bundle.json      {payload, discussion} — the inputs, kept for re-renders
+  <stem>_x_pack.txt       the copy-paste X post pack, lengths verified
+
+EDITING: the card is a PNG, so the text file is how you change a word without
+another API call. Edit <stem>.txt, then `--from-text <stem>.txt` re-renders the
+card, the pack and the bundle from your prose. It reads the sibling bundle for
+the storm and cycle the header needs, so keep the two together.
+
 USAGE:
   python3 tc_discussion.py --list
   python3 tc_discussion.py <storm-id|name> [out.png] [--model ID] [--json]
   python3 tc_discussion.py <storm-id|name> --no-microwave
+  python3 tc_discussion.py --from-text <stem>.txt   # re-render your edits
   python3 tc_discussion.py --preflight     # can this interpreter decode GRIB?
 
 INTERPRETER: the environmental diagnostics decode GFS GRIB through cfgrib, so
@@ -144,8 +156,13 @@ CHIPS_TECHS = ('CHIP', 'CHP2', 'CHP3', 'CHP4', 'CHP5', 'CHP6', 'CHP7')
 SECTIONS = [
     ("headline", "Headline"),
     ("current_state", "Current Intensity and Motion"),
-    ("track", "Track Forecast and Guidance Spread"),
+    ("track", "Track Forecast"),
     ("intensity", "Intensity Forecast"),
+    # The guidance argument used to live inside track and intensity, which made
+    # both of them fight two jobs at once: the atmosphere and the scoreboard.
+    # Split out, the forecast paragraphs stay prognostic reasoning and the model
+    # comparison gets the room to be an argument about which aid to believe.
+    ("model_discussion", "Model Discussion"),
     ("hazards", "Hazards"),
     ("confidence", "Confidence and Key Uncertainties"),
 ]
@@ -2384,7 +2401,17 @@ _SYS = (
     "change for the forecast to bust. Guidance numbers are EVIDENCE for that "
     "argument, never the argument itself. Every model comparison you make "
     "must be followed by, or folded into, a physical statement of what the "
-    "disagreement implies.\n\n"
+    "disagreement implies.\n"
+    "  THE PRODUCT SPLITS THOSE TWO JOBS INTO SEPARATE PARAGRAPHS, and you "
+    "must respect the split. `track` and `intensity` are the FORECAST "
+    "reasoning — the atmosphere and the ocean, argued from the diagnostic "
+    "fields. `model_discussion` is where the guidance itself is weighed: which "
+    "aids are where, how far apart they are, which one the environment "
+    "supports, and where the official forecast sits among them. Do not write "
+    "the spread twice. A model may be NAMED in the forecast paragraphs when "
+    "the physics is the point — 'the aids that keep it south of the ridge axis "
+    "hold it moving west' — but the tally of who is left of whom by how many "
+    "nautical miles belongs in the model paragraph and nowhere else.\n\n"
     "YOUR PHYSICS SUBSTRATE. Two diagnostic blocks may be present; use "
     "whichever you get, and say which is missing.\n"
     "  `environment_derived` — FrostByte's own sampling of GFS fields along "
@@ -2628,18 +2655,33 @@ _SYS = (
     "`infrared_structure` to say what has happened since. That sequence is the "
     "point of carrying both instruments; a stale microwave read stated as "
     "present tense is the error to avoid. "
-    "track: LEAD WITH THE STEERING — what the deep-layer flow says is moving "
-    "this cyclone, what that implies about the ridge or weakness governing "
-    "it, and when that pattern changes. Then use the guidance spread as "
-    "evidence: who is left or right of the official track, by how far, and "
-    "whether the environment explains the split. "
-    "intensity: LEAD WITH THE ENVIRONMENT — shear magnitude and trend, "
-    "moisture, ocean, and any thermodynamic ceiling — then the core structure "
-    "where the storm is strong enough for it to matter, including an eyewall "
-    "replacement cycle where the evidence supports one and what it implies for "
-    "the timing of the next intensity change. Then say what the "
-    "aids support and whether the environment backs the official forecast "
-    "or argues against it. "
+    "track: THE FORECAST TRACK AND WHY THE ATMOSPHERE PUTS IT THERE. Lead "
+    "with the steering — what the deep-layer flow says is moving this cyclone, "
+    "what that implies about the ridge or weakness governing it, when that "
+    "pattern changes, and where the official track goes as a result. Keep it "
+    "physical; the guidance tally goes in `model_discussion`. "
+    "intensity: THE FORECAST INTENSITY AND WHY. Lead with the environment — "
+    "shear magnitude and trend, moisture, ocean, and any thermodynamic ceiling "
+    "— then the core structure where the storm is strong enough for it to "
+    "matter, including an eyewall replacement cycle where the evidence "
+    "supports one and what it implies for the timing of the next intensity "
+    "change. Say what the environment supports as a peak and a timing. Save "
+    "the aid-by-aid comparison for `model_discussion`. "
+    "model_discussion: THE GUIDANCE, WEIGHED. This is the one place the "
+    "scoreboard belongs, and it is still an argument rather than a table. "
+    "Cover the track aids first — who is left or right of the official track "
+    "and by how far at which tau, whether the envelope is tightening or "
+    "fanning, and which side the steering fields argue for — then the "
+    "intensity aids, including the CHIPS ensemble envelope and where the "
+    "deterministic run sits inside it where the deck carries them. Say where "
+    "the official forecast lies relative to the spread and whether it leans "
+    "toward an aid or splits them. Then do the part that makes this a "
+    "discussion: name which guidance you believe and WHY, from the "
+    "environmental fields — a model whose solution requires a ridge the "
+    "steering does not show is the one to discount, and say so in those terms. "
+    "Where the aids agree, say the agreement is itself a confidence "
+    "statement. Where the payload gives you no useful spread, say that plainly "
+    "instead of padding. "
     "hazards: land threats implied by the track and any watches/warnings given. "
     "A broadening wind field matters here even when the peak wind falls — it "
     "widens the footprint of damaging wind and surge. "
@@ -2757,6 +2799,193 @@ def revise(data, current, note, model_id=None):
     else:
         P.warn("the revision request failed")
     return out
+
+
+# ===========================================================================
+# EDITABLE TEXT (the discussion as a file you can work on)
+# ===========================================================================
+# The card is a PNG, which means the only way to change a word used to be the
+# GUI review dialog or another API call. This pair of functions makes the
+# discussion a text file you can open in any editor and hand back: write_
+# discussion_text lays it out with labeled sections, read_discussion_text
+# parses that same layout, and `--from-text` re-renders the card from it.
+#
+# The labels ARE the format. They are matched case-insensitively against
+# SECTIONS, so renaming a section here renames it in the file and the parser
+# follows; anything before the first bracketed label is preamble and ignored.
+_TXT_RULE = "=" * 72
+_THREAD_SEP = "---"
+# The post pack rides along in the same file so a too-long post can be trimmed
+# and re-verified on the way back through — see write_x_pack, which recounts
+# every post rather than trusting what wrote it.
+_PACK_LABELS = [("x_lead", "X LEAD POST"), ("x_thread", "X THREAD"),
+                ("alt_text", "IMAGE ALT TEXT")]
+
+
+def _txt_labels():
+    """key -> label for everything the text file round-trips."""
+    return list(SECTIONS) + _PACK_LABELS
+
+
+def write_discussion_text(data, disc, output):
+    """Write the discussion as an editable text file. Returns the path.
+
+    Companion to the card, not a substitute for it: same sections, same order,
+    wrapped for reading rather than for the figure. The header carries the
+    provenance the card footer carries, so a file that has been moved still
+    says which storm and which guidance cycle it came from.
+    """
+    st = data['storm']
+    name = st.get('name') or st['id']
+    cur = data.get('current_from_advisory') or {}
+
+    lines = [
+        f"FrostByte — TC forecast discussion: {name} ({st['id']})",
+        f"{st.get('basin', '')}  ·  {st.get('agency', 'NHC')}"
+        f"  ·  advisory {st.get('advisory_number') or '—'}"
+        f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb",
+        f"guidance {data.get('guidance_cycle', '')}"
+        f"  ·  {disc.get('engine', 'template')}"
+        f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}",
+        _TXT_RULE, "",
+        "Edit the prose below, then rebuild the card from this file:",
+        f"    {os.path.basename(__file__)} --from-text "
+        f"{os.path.basename(output)}",
+        "",
+        "Keep the [LABEL] lines exactly as they are — they are how the file is",
+        "read back, and a section whose label is gone is a section that will be",
+        "dropped. Blank lines inside a section become paragraph breaks. Lines",
+        "up here, above the first label, are ignored.",
+        "",
+        f"The X thread is one post per block, separated by a line of "
+        f"'{_THREAD_SEP}'. Post",
+        f"lengths are re-counted against the {X_POST_CHARS}-character limit "
+        f"when the pack is",
+        "rewritten, so trim here and the pack file will tell you whether it",
+        "worked.",
+        _TXT_RULE, "",
+    ]
+
+    for key, label in SECTIONS:
+        body = (disc.get(key) or "").strip()
+        lines += [f"[{label.upper()}]", ""]
+        lines += _wrap(body, 78) if body else ["(this section came back empty)"]
+        lines += [""]
+
+    lines += [_TXT_RULE, ""]
+    lead = (disc.get('x_lead') or "").strip()
+    lines += [f"[{dict(_PACK_LABELS)['x_lead']}]", ""] + _wrap(lead, 78) + [""]
+    lines += [f"[{dict(_PACK_LABELS)['x_thread']}]", ""]
+    posts = [p.strip() for p in (disc.get('x_thread') or []) if p.strip()]
+    for i, p in enumerate(posts):
+        if i:
+            lines += [_THREAD_SEP]
+        lines += _wrap(p, 78)
+    lines += [""]
+    lines += [f"[{dict(_PACK_LABELS)['alt_text']}]", ""]
+    lines += _wrap((disc.get('alt_text') or "").strip(), 78) + [""]
+
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return output
+
+
+def _unwrap(block):
+    """Join the wrapped lines of one section back into paragraphs.
+
+    The file is wrapped at 78 columns for reading, so a single newline is
+    presentation and a blank line is the author's paragraph break. Rejoining on
+    that rule is what lets you edit a sentence without rewrapping the block by
+    hand — and what stops a hard-wrapped file from reaching the card as a
+    column of fragments.
+    """
+    paras, cur = [], []
+    for ln in block:
+        if ln.strip():
+            cur.append(ln.strip())
+        elif cur:
+            paras.append(" ".join(cur))
+            cur = []
+    if cur:
+        paras.append(" ".join(cur))
+    return "\n\n".join(paras).strip()
+
+
+def read_discussion_text(path):
+    """Parse a file written by write_discussion_text back into a discussion.
+
+    Returns {key: text} for whichever labeled sections are present, so the
+    caller overlays it on the draft it came from and a label you deleted by
+    accident falls back to what was there rather than vanishing. To drop a
+    section on purpose, empty its body and leave the label: render_card skips
+    a section with nothing in it. Raises ValueError when no label is found at
+    all, because that means the file is not one of ours and silently rendering
+    an empty card would be worse.
+    """
+    with open(path, encoding="utf-8") as f:
+        raw = f.read().splitlines()
+
+    by_label = {label.upper(): key for key, label in _txt_labels()}
+    out, key, block = {}, None, []
+
+    def _flush():
+        if key is None:
+            return
+        if key == 'x_thread':
+            posts, cur = [], []
+            for ln in block:
+                if ln.strip() == _THREAD_SEP:
+                    posts.append(_unwrap(cur))
+                    cur = []
+                else:
+                    cur.append(ln)
+            posts.append(_unwrap(cur))
+            out[key] = [p for p in posts if p]
+        else:
+            out[key] = _unwrap(block)
+
+    for ln in raw:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]") and s[1:-1].upper() in by_label:
+            _flush()
+            key, block = by_label[s[1:-1].upper()], []
+        elif s and set(s) == {"="}:
+            # A rule is layout, not prose. Without this the divider ahead of
+            # the post pack lands at the foot of the last section and prints
+            # on the card as a row of equals signs.
+            continue
+        elif key is not None:
+            block.append(ln)
+    _flush()
+
+    if not out:
+        raise ValueError(
+            f"{path} has no [SECTION] labels — it does not look like a "
+            f"FrostByte discussion text file. Expected labels: "
+            + ", ".join(f"[{l.upper()}]" for _k, l in _txt_labels()))
+    # The placeholder write_discussion_text leaves for an empty section is
+    # prose, not content: passing it through would print it on the card.
+    for k, v in list(out.items()):
+        if isinstance(v, str) and v == "(this section came back empty)":
+            out[k] = ""
+    return out
+
+
+def write_bundle(data, disc, output):
+    """Write {payload, discussion} beside the card.
+
+    This is what makes an edited text file renderable: the text carries the
+    prose, and the bundle carries the storm, the cycle and the diagnostics the
+    card's header and the post pack are built from. It is the same shape
+    --from-json already takes, so a bundle is also a way to re-render or
+    re-review a draft without fetching anything again.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        json.dump({"payload": data, "discussion": disc}, f, indent=1,
+                  default=str, ensure_ascii=False)
+    return output
 
 
 # ===========================================================================
@@ -2926,6 +3155,47 @@ def _emit_x_pack(data, disc, card_path):
     return path
 
 
+def text_path_for(card_path):
+    """The editable discussion text that belongs to a card."""
+    return os.path.splitext(card_path)[0] + ".txt"
+
+
+def bundle_path_for(text_or_card):
+    """The {payload, discussion} bundle that belongs to a card or its text."""
+    return os.path.splitext(text_or_card)[0] + "_bundle.json"
+
+
+def _emit_text(data, disc, card_path):
+    """Write the editable text and its bundle. Never fatal, same rule as the
+    post pack — the card is the product and a failed side file should not take
+    a good render down with it."""
+    try:
+        txt = write_discussion_text(data, disc, text_path_for(card_path))
+        write_bundle(data, disc, bundle_path_for(card_path))
+    except Exception as e:                                # noqa: BLE001
+        log.warning("discussion text not written (%s: %s)", type(e).__name__, e)
+        print("⚠ the editable discussion text was not written — "
+              f"{type(e).__name__}: {e}", flush=True)
+        return None
+    print(f"✅ Saved: {os.path.abspath(txt)}", flush=True)
+    return txt
+
+
+def _emit_all(data, disc, out):
+    """Card, editable text, bundle, post pack — the whole delivery, in the one
+    order both CLI paths use so a re-render drops nothing the first run made."""
+    P.step(0.85, "Rendering the discussion card")
+    render_card(data, disc, out)
+    P.step(0.92, "Writing the editable discussion text")
+    _emit_text(data, disc, out)
+    P.step(0.96, "Writing the X post pack")
+    _emit_x_pack(data, disc, out)
+    P.step(1.0, "Done")
+    # The ✅ marker is what the GUI's product harvester looks for, and the card
+    # is announced last so it is the line the eye lands on.
+    print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="FrostByte TC forecast discussion")
     ap.add_argument("storm", nargs="?", help="storm id (AL052026) or name")
@@ -2962,6 +3232,15 @@ def main(argv=None):
                     help="render an approved draft: a JSON file holding "
                          "{payload, discussion}. No fetch, no AI call — this is "
                          "how the GUI's review loop hands work back.")
+    ap.add_argument("--from-text", default=None, metavar="PATH",
+                    help="re-render the card from an edited discussion text "
+                         "file (the .txt written beside the card). No fetch, "
+                         "no AI call. Reads the sibling *_bundle.json for the "
+                         "storm and guidance the card header needs, so keep "
+                         "the two together or pass --bundle.")
+    ap.add_argument("--bundle", default=None, metavar="PATH",
+                    help="the {payload, discussion} bundle --from-text should "
+                         "use, when it is not the file's sibling")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     # --json's stdout belongs to the payload alone; a narration line ahead of
@@ -2992,6 +3271,39 @@ def main(argv=None):
         # the gather rather than after two minutes of fetching.
         print(f"⚠ {_ENV_HINT}", file=sys.stderr)
 
+    if args.from_text:
+        # The text carries your prose; the bundle carries the storm, the cycle
+        # and the diagnostics the header and the pack are built from. Rendering
+        # in place by default is deliberate — the point of editing the text is
+        # to fix THAT card, not to accumulate a numbered pile of near-copies.
+        bpath = args.bundle or bundle_path_for(args.from_text)
+        if not os.path.exists(bpath):
+            print(f"No bundle beside {args.from_text} — expected "
+                  f"{os.path.basename(bpath)}. It is written next to every "
+                  f"card; pass --bundle if you keep them apart.",
+                  file=sys.stderr)
+            return 5
+        with open(bpath, encoding="utf-8") as f:
+            bundle = json.load(f)
+        data, disc = bundle["payload"], dict(bundle["discussion"])
+        try:
+            edited = read_discussion_text(args.from_text)
+        except (OSError, ValueError) as e:
+            print(str(e), file=sys.stderr)
+            return 5
+        # Overlay rather than replace: the engine label and anything the file
+        # does not round-trip stay as the draft had them.
+        disc.update(edited)
+        out = args.out or args.output or (
+            os.path.splitext(args.from_text)[0] + ".png")
+        P.step(0.30, "Re-rendering {} from your edits ({} section(s))".format(
+            data['storm'].get('name') or data['storm']['id'], len(edited)))
+        # _emit_all rewrites the text and the bundle as well as the card, so
+        # the bundle beside the new card carries your edits — an edit that is
+        # not saved back is an edit you lose on the next --from-text.
+        _emit_all(data, disc, out)
+        return 0
+
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:
             bundle = json.load(f)
@@ -3002,11 +3314,7 @@ def main(argv=None):
             f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
         P.step(0.30, f"Rendering the approved draft for "
                      f"{data['storm'].get('name') or data['storm']['id']}")
-        render_card(data, disc, out)
-        P.step(0.80, "Writing the X post pack")
-        _emit_x_pack(data, disc, out)
-        P.step(1.0, "Done")
-        print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
+        _emit_all(data, disc, out)
         return 0
 
     P.step(0.02, "Looking up active storms (NHC and JTWC)")
@@ -3060,13 +3368,7 @@ def main(argv=None):
         OUTPUT_DIR, "tc_discussion",
         f"{storm['id']}_discussion_"
         f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.png")
-    P.step(0.85, "Rendering the discussion card")
-    render_card(data, disc, out)
-    P.step(0.95, "Writing the X post pack")
-    _emit_x_pack(data, disc, out)
-    P.step(1.0, "Done")
-    # The ✅ marker is what the GUI's product harvester looks for.
-    print(f"✅ Saved: {os.path.abspath(out)}", flush=True)
+    _emit_all(data, disc, out)
     return 0
 
 
