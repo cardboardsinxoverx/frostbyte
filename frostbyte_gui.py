@@ -6250,7 +6250,8 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(_section_header(
             "World Region Picker",
             "Hover a box to see what that region carries — click it to jump "
-            "to the matching product row below."), 1)
+            "to the matching product row below. Scroll to zoom, drag to pan, "
+            "double-click to reset."), 1)
         # _toggle is defined below the view; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")

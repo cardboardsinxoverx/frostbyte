@@ -86,14 +86,37 @@ var DISCS = [
 ];
 
 /* --------------------------------------------------------------- geometry */
+/* FEXT is the full world frame; `view` is the zoomed/panned window the canvas
+   shows. Drawing AND picking go through lon2x/x2lon, so zoom = mutating view. */
 var LAT_TOP = 85, LAT_BOT = -85;
+var FEXT = [-180, 180, LAT_BOT, LAT_TOP];
+var view = FEXT.slice();
+var MAXZ = 8;                       // wheel zoom cap (full frame = 1x)
 var cv = document.getElementById("map");
 var readout = document.getElementById("readout");
 var ctx = cv.getContext("2d");
 var W = 0, H = 0, DPR = 1;
-function lon2x(lon){ return (lon + 180) / 360 * W; }
-function lat2y(lat){ return (LAT_TOP - lat) / (LAT_TOP - LAT_BOT) * H; }
+function lon2x(lon){ return (lon - view[0]) / (view[1] - view[0]) * W; }
+function lat2y(lat){ return (view[3] - lat) / (view[3] - view[2]) * H; }
+function x2lon(px){ return view[0] + px / W * (view[1] - view[0]); }
+function y2lat(py){ return view[3] - py / H * (view[3] - view[2]); }
+function zoomLevel(){ return (FEXT[1] - FEXT[0]) / (view[1] - view[0]); }
+function gratStep(){
+  var span = view[1] - view[0];
+  return span > 180 ? 30 : span > 80 ? 15 : span > 30 ? 5 : 2;
+}
+function clampView(){
+  var sx = view[1] - view[0], sy = view[3] - view[2];
+  if (view[0] < FEXT[0]) { view[0] = FEXT[0]; view[1] = FEXT[0] + sx; }
+  if (view[1] > FEXT[1]) { view[1] = FEXT[1]; view[0] = FEXT[1] - sx; }
+  if (view[2] < FEXT[2]) { view[2] = FEXT[2]; view[3] = FEXT[2] + sy; }
+  if (view[3] > FEXT[3]) { view[3] = FEXT[3]; view[2] = FEXT[3] - sy; }
+}
+/* The polar overview discs are instrument badges pinned near the right edge
+   at their band's latitude; when that latitude pans out of view they simply
+   leave the canvas and stop picking. */
 function discXY(d){ return [W - 46, lat2y(d.lat)]; }
+function discVisible(d){ var y = lat2y(d.lat); return y > -DISC_R && y < H + DISC_R; }
 var DISC_R = 15;
 
 function fit() {
@@ -164,8 +187,13 @@ function render() {
   /* graticule */
   ctx.strokeStyle = "rgba(0,191,255,.07)"; ctx.lineWidth = 1;
   ctx.beginPath();
-  for (var lon = -150; lon <= 150; lon += 30) { ctx.moveTo(lon2x(lon), 0); ctx.lineTo(lon2x(lon), H); }
-  for (var lat = -60; lat <= 60; lat += 30) { ctx.moveTo(0, lat2y(lat)); ctx.lineTo(W, lat2y(lat)); }
+  var grat = gratStep();
+  for (var lon = Math.ceil(view[0] / grat) * grat; lon <= view[1]; lon += grat) {
+    ctx.moveTo(lon2x(lon), 0); ctx.lineTo(lon2x(lon), H);
+  }
+  for (var lat = Math.ceil(view[2] / grat) * grat; lat <= view[3]; lat += grat) {
+    ctx.moveTo(0, lat2y(lat)); ctx.lineTo(W, lat2y(lat));
+  }
   ctx.stroke();
   /* equator slightly brighter */
   ctx.strokeStyle = "rgba(0,191,255,.13)";
@@ -190,12 +218,14 @@ function render() {
   for (k = 0; k < REGIONS.length; k++)
     if (REGIONS[k].key !== hover && REGIONS[k].key !== flash) drawBox(REGIONS[k], false, 0);
   for (k = 0; k < DISCS.length; k++)
-    if (DISCS[k].key !== hover && DISCS[k].key !== flash) drawDisc(DISCS[k], false, 0);
+    if (discVisible(DISCS[k]) && DISCS[k].key !== hover && DISCS[k].key !== flash)
+      drawDisc(DISCS[k], false, 0);
   for (k = 0; k < REGIONS.length; k++) {
     if (REGIONS[k].key === hover) drawBox(REGIONS[k], true, .6);
     else if (REGIONS[k].key === flash && fGlow > 0) drawBox(REGIONS[k], true, fGlow);
   }
   for (k = 0; k < DISCS.length; k++) {
+    if (!discVisible(DISCS[k])) continue;
     if (DISCS[k].key === hover) drawDisc(DISCS[k], true, .6);
     else if (DISCS[k].key === flash && fGlow > 0) drawDisc(DISCS[k], true, fGlow);
   }
@@ -207,12 +237,13 @@ function render() {
 function pickAt(px, py) {
   /* discs first -- they sit on top of the polar bands */
   for (var d = 0; d < DISCS.length; d++) {
+    if (!discVisible(DISCS[d])) continue;
     var xy = discXY(DISCS[d]);
     if ((px - xy[0]) * (px - xy[0]) + (py - xy[1]) * (py - xy[1]) <= (DISC_R + 4) * (DISC_R + 4))
       return DISCS[d];
   }
-  var lon = px / W * 360 - 180;
-  var lat = LAT_TOP - py / H * (LAT_TOP - LAT_BOT);
+  var lon = x2lon(px);
+  var lat = y2lat(py);
   var best = null, bestArea = 1e9;
   for (var i = 0; i < REGIONS.length; i++) {
     var b = REGIONS[i].box;
@@ -224,7 +255,59 @@ function pickAt(px, py) {
   return best;
 }
 
+var IDLE = "world region picker &#8212; hover a box, click to jump to that " +
+           "product row &#183; scroll to zoom, drag to pan";
+function idleText(){
+  var z = zoomLevel();
+  if (z <= 1.01) return IDLE;
+  return "<span class='k'>zoom &#215;" + (z >= 3 ? Math.round(z) : z.toFixed(1)) +
+         "</span> &#8212; scroll to zoom, drag to pan, double-click to reset";
+}
+
+/* --------------------------------------------------- zoom / pan / select */
+var panning = false, dragged = false, panX = 0, panY = 0;
+
+cv.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  var f = e.deltaY < 0 ? 1.25 : 0.8;
+  var z = zoomLevel() * f;
+  if (z < 1) f /= z;                       // never wider than the full frame
+  if (z > MAXZ) f *= MAXZ / z;             // cap how deep the wheel goes
+  if (Math.abs(f - 1) < 1e-3) return;
+  var lon = x2lon(e.offsetX), lat = y2lat(e.offsetY);
+  view[0] = lon - (lon - view[0]) / f;  view[1] = lon + (view[1] - lon) / f;
+  view[2] = lat - (lat - view[2]) / f;  view[3] = lat + (view[3] - lat) / f;
+  clampView();
+  readout.innerHTML = idleText();
+  render();
+}, {passive: false});
+
+cv.addEventListener("mousedown", function (e) {
+  if (e.button !== 0) return;
+  panning = true; dragged = false; panX = e.offsetX; panY = e.offsetY;
+});
+window.addEventListener("mouseup", function () { panning = false; });
+cv.addEventListener("dblclick", function () {
+  view = FEXT.slice();
+  readout.innerHTML = IDLE;
+  render();
+});
+
 cv.addEventListener("mousemove", function (e) {
+  if (panning && zoomLevel() > 1.01) {
+    var dx = e.offsetX - panX, dy = e.offsetY - panY;
+    if (dragged || dx * dx + dy * dy > 16) {   // 4px before a click becomes a drag
+      dragged = true;
+      var sx = (view[1] - view[0]) / W, sy = (view[3] - view[2]) / H;
+      view[0] -= dx * sx; view[1] -= dx * sx;
+      view[2] += dy * sy; view[3] += dy * sy;
+      clampView();
+      panX = e.offsetX; panY = e.offsetY;
+      cv.style.cursor = "grabbing";
+      render();
+      return;
+    }
+  }
   var r = pickAt(e.offsetX, e.offsetY);
   var key = r ? r.key : null;
   if (key !== hover) {
@@ -233,18 +316,16 @@ cv.addEventListener("mousemove", function (e) {
     readout.innerHTML = r
       ? "<span class='" + (r.lat !== undefined ? "amber" : "k") + "'>&#9656; " + r.label +
         "</span>&nbsp; " + r.tip + " &nbsp;&#8212;&nbsp; click to jump to the row"
-      : "world region picker &#8212; hover a box, click to jump to that product row";
+      : idleText();
     render();
   }
 });
 cv.addEventListener("mouseleave", function () {
-  if (hover !== null) {
-    hover = null;
-    readout.innerHTML = "world region picker &#8212; hover a box, click to jump to that product row";
-    render();
-  }
+  panning = false;
+  if (hover !== null) { hover = null; readout.innerHTML = idleText(); render(); }
 });
 cv.addEventListener("click", function (e) {
+  if (dragged) { dragged = false; return; }   // a pan is not a pick
   var r = pickAt(e.offsetX, e.offsetY);
   if (!r) return;
   flash = r.key; flashT0 = performance.now();
