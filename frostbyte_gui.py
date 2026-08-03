@@ -179,10 +179,44 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
     HAVE_WEBENGINE = True
 except Exception:
     QWebEngineView = None
+    QWebEngineProfile = None
+    QWebEnginePage = None
     HAVE_WEBENGINE = False
+
+# One named, on-disk web profile for every in-app pane.
+#
+# QWebEngineProfile.defaultProfile() is OFF-THE-RECORD (verified on Qt 6.11:
+# isOffTheRecord() is True, storage path .../QtWebEngine/OffTheRecord). Pages
+# get an in-memory localStorage, so setItem SUCCEEDS and is then thrown away
+# with the process — which silently discarded the Weather School's lesson
+# progress and its instructor-view toggle on every restart. A named profile is
+# persistent by default, so this is the whole fix.
+_FB_WEB_PROFILE = None
+
+
+def _fb_web_profile():
+    """Return the shared persistent profile, or None without QtWebEngine.
+
+    The module-level reference is load-bearing: a garbage-collected profile
+    takes every page built on it down too, so this must outlive the windows.
+    """
+    global _FB_WEB_PROFILE
+    if _FB_WEB_PROFILE is None and QWebEngineProfile is not None:
+        prof = QWebEngineProfile("frostbyte")
+        # Keep it on the M.2 beside the rest of the cache rather than ~/.local.
+        store = os.path.join(fb_paths.CACHE_DIR, "webstore")
+        try:
+            os.makedirs(store, exist_ok=True)
+            prof.setPersistentStoragePath(store)
+            prof.setCachePath(os.path.join(store, "http"))
+        except Exception:
+            pass  # a read-only cache dir is not worth failing the GUI over
+        _FB_WEB_PROFILE = prof
+    return _FB_WEB_PROFILE
 # JS->Python bridge for embedded control panels (region picker). Ships in the
 # base PyQt6 package, but guard anyway so a stripped env degrades cleanly.
 try:
@@ -647,6 +681,7 @@ PLAIN_ENGLISH = {
     "Tropical Wind Shear": "Wind shear across a hurricane basin — high shear tears storms apart.",
     "Ocean Temps & Currents (SST)": "Sea-surface temperatures and currents — the warm water that fuels hurricanes.",
     "Hurricane Diagnostics": "Intensity and shear trend charts for an active tropical cyclone.",
+    "Cumulative ACE (Season)": "How active the hurricane season has been — accumulated cyclone energy, storm by storm.",
     "Hurricane Hunter Recon": "Aircraft reconnaissance data and dropsondes from inside a storm.",
     "Skew-T Sounding": "A vertical profile of the atmosphere at one spot — temperature, moisture and winds with height.",
     "Cross-Section": "A vertical slice of the atmosphere along a line between points.",
@@ -695,6 +730,7 @@ PLAIN_ENGLISH = {
 # the gloss above. The search index unions these with tokens from the label +
 # gloss, so a beginner can find a jargon product by the word they'd actually type.
 PRODUCT_SYNONYMS = {
+    "Cumulative ACE (Season)": ["ace", "accumulated cyclone energy", "season activity", "hurricane season", "busy season"],
     "Precipitable Water (PWAT)": ["moisture", "humid", "muggy", "tropical moisture", "atmospheric river"],
     "Surface 2 m Dewpoint": ["muggy", "sticky", "humidity", "comfort"],
     "1000-500 mb Thickness": ["rain snow line", "snow", "cold air"],
@@ -1182,6 +1218,7 @@ SCRIPT_FILES = {
     "auto_briefing": "auto_briefing.py",
     "locator": "locator_map.py",
     "tc_diag": "tc_diagnostics.py",
+    "tc_ace": "tc_ace.py",
     "tc_discussion": "tc_discussion.py",
     # Render-only path for an approved city discussion (--from-json); the
     # unreviewed path runs inside the poster script instead.
@@ -2288,6 +2325,13 @@ class HtmlWindow(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self._view = QWebEngineView()
+        # Persistent profile, so the Weather School's progress survives a
+        # restart. self._page is held deliberately — a page whose only
+        # reference is the C++ side gets collected out from under the view.
+        _prof = _fb_web_profile()
+        if _prof is not None and QWebEnginePage is not None:
+            self._page = QWebEnginePage(_prof, self._view)
+            self._view.setPage(self._page)
         lay.addWidget(self._view, 1)
         self.reload_page()
 
@@ -4843,6 +4887,7 @@ class WeatherLauncherApp(QMainWindow):
             ("Tropical Wind Shear", "Specialty Plots", "shear_basin", "on_run_atl_shear"),
             ("Ocean Temps & Currents (SST)", "Specialty Plots", "sst_basin", "on_run_sst_currents"),
             ("Hurricane Diagnostics", "Specialty Plots", "tcdiag_product", "on_run_tc_diag"),
+            ("Cumulative ACE (Season)", "Specialty Plots", "tcace_product", "on_run_tc_ace"),
             ("Hurricane Hunter Recon", "Specialty Plots", "recon_product", "on_run_recon"),
             ("Skew-T Sounding", "Specialty Plots", "skewt_icao", "on_run_skewt"),
             ("Cross-Section", "Specialty Plots", "cross_model", "on_run_cross_section"),
@@ -4889,6 +4934,7 @@ class WeatherLauncherApp(QMainWindow):
     _PALETTE_ARG_FIELDS = {
         "Storm Tracker / Hurricanes": "trop_storm_id",
         "Hurricane Diagnostics": "tcdiag_storm",
+        "Cumulative ACE (Season)": "tcace_target",
         "Mesoscale (W. Pacific)": "meso_storm",
         "Hurricane Hunter Recon": "recon_storm",
         "Skew-T Sounding": "skewt_icao",
@@ -11158,6 +11204,24 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_tc_diag, width=60))
         self._active_storm_rows.append(r.parentWidget())
 
+        # Cumulative ACE: season-to-date basin ACE or a single storm's running
+        # ACE from the best track (tc_ace.py). Not an active-storm row -- the
+        # season chart is useful even with nothing on the map.
+        r = _hrow(trop)
+        r.addWidget(_bold("Cumulative ACE"))
+        self.tcace_target = _entry("Basin (WP) or TC (12W)", width=140)
+        r.addWidget(self.tcace_target)
+        self.tcace_product = _combo(["Season ACE (Basin)", "Storm ACE"],
+                                    "Season ACE (Basin)", width=240)
+        r.addWidget(self.tcace_product)
+        self.tcace_product.setToolTip(
+            "Season: one running-ACE line per numbered storm plus the basin total "
+            "(AL EP CP WP IO SH; atl/epac/wpac aliases work).\n"
+            "Storm: best-track intensity over the Saffir-Simpson bands with the "
+            "storm's cumulative ACE on a twin axis.")
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_tc_ace, width=60))
+
         # AI TC discussion (tc_discussion.py): the reasoning BEHIND the cone —
         # model spread by tau, who's left/right of the official track, what the
         # intensity aids support. Needs an Anthropic key, so the Generate button
@@ -12173,6 +12237,43 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script, mode, storm_id]
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
+    def on_run_tc_ace(self):
+        script = SCRIPT_FILES.get("tc_ace")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        target = self.tcace_target.text().strip()
+        basin = {"AL": "AL", "ATL": "AL", "ATLANTIC": "AL",
+                 "EP": "EP", "EPAC": "EP", "EASTPAC": "EP",
+                 "CP": "CP", "CPAC": "CP", "WP": "WP", "WPAC": "WP",
+                 "WESTPAC": "WP", "IO": "IO", "NIO": "IO",
+                 "SH": "SH", "SHEM": "SH"}.get(target.upper())
+        storm_id, _sb = self._normalize_storm_id(target) if target else (None, None)
+        season = self.tcace_product.currentText().startswith("Season")
+        # One target box takes both shapes; when the text clearly means the
+        # other mode, aim the combo so Generate does what the input meant
+        # (palette runs land here with the combo still at its default).
+        if season and not basin and storm_id:
+            season = False
+            self.tcace_product.setCurrentText("Storm ACE")
+        elif not season and not storm_id and basin:
+            season = True
+            self.tcace_product.setCurrentText("Season ACE (Basin)")
+        if season:
+            if not basin:
+                self._error("Enter a basin: AL, EP, CP, WP, IO, or SH "
+                            "(atl/epac/cpac/wpac/nio/shem also work) — or a "
+                            "storm ID like 12W for the storm chart.")
+                return
+            cmd = [sys.executable, script, "season", basin]
+        else:
+            if not storm_id:
+                self._error("Enter a storm ID like 12W, WP122026, AL05, or "
+                            "AL052026 — or a basin like WP for the season chart.")
+                return
+            cmd = [sys.executable, script, "storm", storm_id]
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+
     # -- AI TC discussion ---------------------------------------------------
     def _tc_discussion_ready(self):
         """(ok, why-not) for the TC-discussion controls."""
@@ -12264,6 +12365,10 @@ class WeatherLauncherApp(QMainWindow):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
         for entry in (self.trop_storm_id, self.meso_storm, self.tcdiag_storm):
             entry.setText(sid)
+        if self.tcace_product.currentText().startswith("Storm"):
+            # ACE row only when it's already in Storm mode — in season mode
+            # the box holds a basin, not a storm id.
+            self.tcace_target.setText(sid)
         basin = sid[:2]
         try:
             num = int(sid[2:4])
