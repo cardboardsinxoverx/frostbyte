@@ -3780,8 +3780,8 @@ def generate_georgia_weather_map():
         if 'MDT' in active_spc_risks or 'CRIT' in active_spc_risks: add_spc_leg('SPC Mod/Crit', '#FF0000', 2.0)
         if 'HIGH' in active_spc_risks or 'EXT' in active_spc_risks: add_spc_leg('SPC High/Ext', '#FF00FF', 2.0)
 
-    leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=8, 
-                    bbox_to_anchor=(0.0, 1.0), facecolor='white', framealpha=0.9, 
+    leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=7, 
+                    bbox_to_anchor=(0.0, 0.0), facecolor='white', framealpha=0.9, 
                     edgecolor='lightgray', fancybox=True, ncol=2,
                     handletextpad=0.5, borderpad=0.4, columnspacing=1.0)
     leg.set_zorder(100)
@@ -3795,8 +3795,17 @@ def generate_georgia_weather_map():
         mlines.Line2D([], [], color='black', marker='|', linestyle='None', markersize=10, label='Wind Barb (Knots)'),
     ]
 
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=9, title="Station Flight Rules",
-                        bbox_to_anchor=(0.02, 0.02), facecolor='white', framealpha=0.9, edgecolor='black')
+        # Both legends stack in the BOTTOM-LEFT so neither covers the state: the
+    # big data key on the bottom, Station Flight Rules directly above it. The
+    # offset is measured from the drawn key -- its height changes with the row
+    # count, so a hardcoded gap overlaps on some states and floats on others.
+    try:
+        _fl_y = ax.transAxes.inverted().transform(
+            leg.get_window_extent(renderer=fig.canvas.get_renderer()).p1)[1] + 0.012
+    except Exception:
+        _fl_y = 0.22
+    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=7, title="Station Flight Rules",
+                        bbox_to_anchor=(0.0, _fl_y), facecolor='white', framealpha=0.9, edgecolor='black')
     leg_flight.set_zorder(100)
 
     white_stroke = [pe.withStroke(linewidth=3, foreground='white'), pe.Normal()]
