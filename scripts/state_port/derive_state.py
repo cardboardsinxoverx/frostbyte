@@ -42,6 +42,16 @@ def derive(src_text, src_name, src_ab, dst_name, dst_ab):
         # SPC/WWA siblings draw alerts for somewhere else entirely.
         (f'load_nws_zone_lookup(state="{src_ab}")',
          f'load_nws_zone_lookup(state="{dst_ab}")'),
+        # --- sibling modules (spc / wwa / wx_fcst) ---
+        # `{s}_wx` also rewrites `{s}_wx_fcst`, which is what we want: the
+        # siblings import the base module by name, so getting this wrong makes
+        # a state's SPC map draw on top of the template state's base map.
+        (f"{s_lo}_wx", f"{d_lo}_wx"),
+        (f"{s_lo}_spc", f"{d_lo}_spc"),
+        (f"{s_lo}_wwa", f"{d_lo}_wwa"),
+        (f"{s_lo}_forecast_", f"{d_lo}_forecast_"),
+        (f"{src_ab} base map", f"{dst_ab} base map"),
+        (f"{src_ab} surface map", f"{dst_ab} surface map"),
     ]
 
     out = src_text

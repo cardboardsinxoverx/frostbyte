@@ -1033,23 +1033,70 @@ SCRIPT_FILES = {
     # (one poster per CLI site; station catalog in fb_cli_stations.py).
     "climate_report": "climate_report.py",
     # Ported to the current suite (same base map, header and station cards as
-    # GA/FL/AL/MS/LA). Surface map only so far — none of these carry the split
-    # SPC / WWA / NDFD siblings yet, so they stay out of _SPECIALTY_STATES.
+    # GA/FL/AL/MS/LA), each with its full split suite: surface map, SPC outlook,
+    # WWA alerts and NDFD forecast. Built by scripts/state_port — see the README
+    # there before adding another, three of the state-specific fields fail
+    # silently rather than raising.
     "tx_wx": "state maps/tx_wx.py",
+    "tx_spc": "state maps/tx_spc.py",
+    "tx_wwa": "state maps/tx_wwa.py",
+    "tx_ndfd_fcst": "state maps/tx_wx_fcst.py",
     "ca_wx": "state maps/ca_wx.py",
+    "ca_spc": "state maps/ca_spc.py",
+    "ca_wwa": "state maps/ca_wwa.py",
+    "ca_ndfd_fcst": "state maps/ca_wx_fcst.py",
     "mt_wx": "state maps/mt_wx.py",
+    "mt_spc": "state maps/mt_spc.py",
+    "mt_wwa": "state maps/mt_wwa.py",
+    "mt_ndfd_fcst": "state maps/mt_wx_fcst.py",
     "mn_wx": "state maps/mn_wx.py",
+    "mn_spc": "state maps/mn_spc.py",
+    "mn_wwa": "state maps/mn_wwa.py",
+    "mn_ndfd_fcst": "state maps/mn_wx_fcst.py",
     "ok_wx": "state maps/ok_wx.py",
+    "ok_spc": "state maps/ok_spc.py",
+    "ok_wwa": "state maps/ok_wwa.py",
+    "ok_ndfd_fcst": "state maps/ok_wx_fcst.py",
     "va_wx": "state maps/va_wx.py",
+    "va_spc": "state maps/va_spc.py",
+    "va_wwa": "state maps/va_wwa.py",
+    "va_ndfd_fcst": "state maps/va_wx_fcst.py",
     "wv_wx": "state maps/wv_wx.py",
+    "wv_spc": "state maps/wv_spc.py",
+    "wv_wwa": "state maps/wv_wwa.py",
+    "wv_ndfd_fcst": "state maps/wv_wx_fcst.py",
     "ks_wx": "state maps/ks_wx.py",
+    "ks_spc": "state maps/ks_spc.py",
+    "ks_wwa": "state maps/ks_wwa.py",
+    "ks_ndfd_fcst": "state maps/ks_wx_fcst.py",
     "ne_wx": "state maps/ne_wx.py",
+    "ne_spc": "state maps/ne_spc.py",
+    "ne_wwa": "state maps/ne_wwa.py",
+    "ne_ndfd_fcst": "state maps/ne_wx_fcst.py",
     "co_wx": "state maps/co_wx.py",
+    "co_spc": "state maps/co_spc.py",
+    "co_wwa": "state maps/co_wwa.py",
+    "co_ndfd_fcst": "state maps/co_wx_fcst.py",
     "mo_wx": "state maps/mo_wx.py",
+    "mo_spc": "state maps/mo_spc.py",
+    "mo_wwa": "state maps/mo_wwa.py",
+    "mo_ndfd_fcst": "state maps/mo_wx_fcst.py",
     "ar_wx": "state maps/ar_wx.py",
+    "ar_spc": "state maps/ar_spc.py",
+    "ar_wwa": "state maps/ar_wwa.py",
+    "ar_ndfd_fcst": "state maps/ar_wx_fcst.py",
     "ia_wx": "state maps/ia_wx.py",
+    "ia_spc": "state maps/ia_spc.py",
+    "ia_wwa": "state maps/ia_wwa.py",
+    "ia_ndfd_fcst": "state maps/ia_wx_fcst.py",
     "il_wx": "state maps/il_wx.py",
+    "il_spc": "state maps/il_spc.py",
+    "il_wwa": "state maps/il_wwa.py",
+    "il_ndfd_fcst": "state maps/il_wx_fcst.py",
     "oh_wx": "state maps/oh_wx.py",
+    "oh_spc": "state maps/oh_spc.py",
+    "oh_wwa": "state maps/oh_wwa.py",
+    "oh_ndfd_fcst": "state maps/oh_wx_fcst.py",
     "ga_ndfd_fcst": "state maps/ga_wx_fcst.py",
     "atl_maps": "atl_weather_maps.py",
     "conus_maps": "weather_maps.py",
@@ -5721,9 +5768,16 @@ class WeatherLauncherApp(QMainWindow):
         c1.addWidget(_section_header(
             "NDFD Forecasts", "Official National Weather Service forecast — "
             "highs, lows and rain chances for a state."))
-        self.combo_ndfd = _combo(["Alabama (AL)", "Florida (FL)", "Georgia (GA)",
-                                  "Louisiana (LA)", "Mississippi (MS)", "North Carolina (NC)",
-                                  "Pennsylvania (PA)", "South Carolina (SC)", "Tennessee (TN)"], default="Georgia (GA)")
+        self.combo_ndfd = _combo(
+            ["Alabama (AL)", "Arkansas (AR)", "California (CA)",
+             "Colorado (CO)", "Florida (FL)", "Georgia (GA)", "Illinois (IL)",
+             "Iowa (IA)", "Kansas (KS)", "Louisiana (LA)", "Minnesota (MN)",
+             "Mississippi (MS)", "Missouri (MO)", "Montana (MT)",
+             "Nebraska (NE)", "North Carolina (NC)", "Ohio (OH)",
+             "Oklahoma (OK)", "Pennsylvania (PA)", "South Carolina (SC)",
+             "Tennessee (TN)", "Texas (TX)", "Virginia (VA)",
+             "West Virginia (WV)"],
+            default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
@@ -5885,8 +5939,14 @@ class WeatherLauncherApp(QMainWindow):
         "Tip: press Ctrl+K (or click the search bar up top) to find any "
         "map by plain-English name — try \u201churricane\u201d, \u201crain\u201d, or \u201caurora\u201d.")
 
-    _SPECIALTY_STATES = {"ga", "fl", "la", "ms", "al", "pa", "tn", "sc", "nc"}
-    # Ordered (label, code) pairs for the State Specialty menu-buttons.
+    _SPECIALTY_STATES = {
+        "ga", "fl", "la", "ms", "al", "pa", "tn", "sc", "nc",
+        "tx", "ca", "mt", "mn", "ok", "va", "wv", "ks", "ne", "co", "mo",
+        "ar", "ia", "il", "oh",
+    }
+    # Ordered (label, code) pairs for the State Specialty menu-buttons: the
+    # original nine first, in their established order, then the ported states
+    # alphabetically so the menu does not reshuffle under anyone.
     _SPECIALTY_STATE_ITEMS = [
         ("Georgia (GA)", "ga"),
         ("Florida (FL)", "fl"),
@@ -5897,6 +5957,21 @@ class WeatherLauncherApp(QMainWindow):
         ("Tennessee (TN)", "tn"),
         ("South Carolina (SC)", "sc"),
         ("North Carolina (NC)", "nc"),
+        ("Arkansas (AR)", "ar"),
+        ("California (CA)", "ca"),
+        ("Colorado (CO)", "co"),
+        ("Illinois (IL)", "il"),
+        ("Iowa (IA)", "ia"),
+        ("Kansas (KS)", "ks"),
+        ("Minnesota (MN)", "mn"),
+        ("Missouri (MO)", "mo"),
+        ("Montana (MT)", "mt"),
+        ("Nebraska (NE)", "ne"),
+        ("Ohio (OH)", "oh"),
+        ("Oklahoma (OK)", "ok"),
+        ("Texas (TX)", "tx"),
+        ("Virginia (VA)", "va"),
+        ("West Virginia (WV)", "wv"),
     ]
 
     def on_generate_ndfd_map(self):
