@@ -125,7 +125,7 @@ from scipy.interpolate import NearestNDInterpolator
 # Deterministic sat.py-style card slots: a pure function of the static
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
-from city_cards import plan_card_slots, make_card_annotation, fit_card_scale
+from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
 from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
@@ -3044,7 +3044,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
             
             text_area = TextArea(label_text, textprops=dict(
                 color='black', fontsize=11, fontweight='bold',
-                path_effects=[pe.withStroke(linewidth=2.5, foreground='white')]
+                path_effects=[pe.SimplePatchShadow(offset=(1.4, -1.4),
+                                                   shadow_rgbFace='black', alpha=0.5),
+                              pe.withStroke(linewidth=2.5, foreground='white'),
+                              pe.Normal()]
             ))
             
             # Try to load the Custom Icon
@@ -3054,6 +3057,28 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
             if icon_path and os.path.exists(icon_path):
                 try:
                     img_arr = plt.imread(icon_path)
+                    # Drop shadow, so the stamp sits ON the map like every other
+                    # element instead of reading as flat pasted-on artwork. A
+                    # path effect cannot shadow an image, so the shadow is a
+                    # second copy of the glyph painted solid black at partial
+                    # alpha, offset a couple of points and stamped underneath.
+                    try:
+                        _sh = np.array(img_arr, dtype=float)
+                        if _sh.ndim == 3 and _sh.shape[2] == 4:
+                            if _sh.max() > 1.0:
+                                _sh = _sh / 255.0
+                            _sh[..., :3] = 0.0
+                            _sh[..., 3] = _sh[..., 3] * 0.45
+                            ax.add_artist(AnnotationBbox(
+                                VPacker(children=[
+                                    OffsetImage(_sh, zoom=ICON_ZOOM),
+                                    TextArea(" ", textprops=dict(alpha=0, fontsize=11))],
+                                    align="center", pad=0, sep=2),
+                                (plot_lon, plot_lat), xybox=(2.2, -2.2),
+                                xycoords='data', boxcoords='offset points',
+                                frameon=False, pad=0.0, zorder=15.9))
+                    except Exception:
+                        pass
                     image_box = OffsetImage(img_arr, zoom=ICON_ZOOM)
                     packed_box = VPacker(children=[image_box, text_area], align="center", pad=0, sep=2)
                     final_artist = AnnotationBbox(packed_box, (plot_lon, plot_lat), 
@@ -4555,6 +4580,13 @@ def generate_montana_weather_map():
     # ==========================================
     # 5. PLOT MESONET SQUARES (Border Optimized)
     # ==========================================
+    # Dense states painted a solid mat of chips that buried the base map --
+    # California alone plotted ~1400, with OK / TX / AR not far behind -- while
+    # a sparse state looked right at the same chip size. Thinning by ON-SCREEN
+    # spacing rather than a per-state cap keeps the drawn density the same
+    # everywhere and only cuts where chips were actually stacked on each other.
+    valid_mesonet_for_plot = thin_by_spacing(valid_mesonet_for_plot,
+                                             MAP_EXTENT, ax=ax)
     print(f"• Plotting {len(valid_mesonet_for_plot)} sanitized mesonet stations...", end=" ", flush=True)
 
     glossy_icon_cache = {}

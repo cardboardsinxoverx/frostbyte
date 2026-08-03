@@ -97,7 +97,7 @@ from fb_legend import attach_legend   # single-draw legend attach
 # Deterministic sat.py-style card slots: a pure function of the static
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
-from city_cards import plan_card_slots, make_card_annotation, fit_card_scale
+from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
 
 # LOCAL
 
@@ -2633,7 +2633,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
             # Define Text Style
             text_area = TextArea(label_text, textprops=dict(
                 color='black', fontsize=11, fontweight='bold',
-                path_effects=[pe.withStroke(linewidth=2.5, foreground='white')]
+                path_effects=[pe.SimplePatchShadow(offset=(1.4, -1.4),
+                                                   shadow_rgbFace='black', alpha=0.5),
+                              pe.withStroke(linewidth=2.5, foreground='white'),
+                              pe.Normal()]
             ))
             
             # Try to load the Custom Icon
@@ -2644,6 +2647,28 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
                 try:
                     # Load Image
                     img_arr = plt.imread(icon_path)
+                    # Drop shadow, so the stamp sits ON the map like every other
+                    # element instead of reading as flat pasted-on artwork. A path
+                    # effect cannot shadow an image, so the shadow is a second copy
+                    # of the glyph painted solid black at partial alpha, offset a
+                    # couple of points and stamped underneath.
+                    try:
+                        _sh = np.array(img_arr, dtype=float)
+                        if _sh.ndim == 3 and _sh.shape[2] == 4:
+                            if _sh.max() > 1.0:
+                                _sh = _sh / 255.0
+                            _sh[..., :3] = 0.0
+                            _sh[..., 3] = _sh[..., 3] * 0.45
+                            ax.add_artist(AnnotationBbox(
+                                VPacker(children=[
+                                    OffsetImage(_sh, zoom=ICON_ZOOM),
+                                    TextArea(" ", textprops=dict(alpha=0, fontsize=11))],
+                                    align="center", pad=0, sep=2),
+                                (plot_lon, plot_lat), xybox=(2.2, -2.2),
+                                xycoords='data', boxcoords='offset points',
+                                frameon=False, pad=0.0, zorder=15.9))
+                    except Exception:
+                        pass
                     image_box = OffsetImage(img_arr, zoom=ICON_ZOOM)
                     
                     # Stack Image (Top) and Text (Bottom)
@@ -3428,12 +3453,12 @@ def generate_georgia_weather_map():
     gl.ylabel_style = {'size': 10, 'path_effects': text_outline, 'fontweight': 'bold', 'color': 'white'}
 
     # --- COLORBARS ---
+    # The IR satellite scale used to live here, drawn unconditionally -- so on
+    # any run where the GOES fetch failed the map still carried a full-width
+    # bar labelling a layer that was not on it. The overlay is a background
+    # grayscale wash nobody reads off a scale, so the bar is gone rather than
+    # made conditional.
     pos = ax.get_position()
-    cax_ir = fig.add_axes([pos.x0, 0.04, pos.width, 0.04]) 
-    cbar_ir = fig.colorbar(plt.cm.ScalarMappable(cmap='gray', norm=Normalize(vmin=-90, vmax=50)), cax=cax_ir, orientation='horizontal', extend='both')
-    cbar_ir.set_label('IR Satellite Overlay (Grayscale)', fontsize=12, fontweight='bold', color='#00BFFF', path_effects=text_outline)
-    cbar_ir.ax.tick_params(labelsize=10, colors='white')
-    for label in cbar_ir.ax.get_xticklabels(): label.set_path_effects(text_outline)
 
     rain_cmap = RAIN_DBZ_CMAP
     fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FFC0CB', '#FF69B4', '#FF1493', '#C71585', '#8B0000'])
@@ -3464,6 +3489,13 @@ def generate_georgia_weather_map():
     # ==========================================
     # 5. PLOT MESONET SQUARES
     # ==========================================
+    # Dense states painted a solid mat of chips that buried the base map --
+    # California alone plotted ~1400, with OK / TX / AR not far behind -- while
+    # a sparse state looked right at the same chip size. Thinning by ON-SCREEN
+    # spacing rather than a per-state cap keeps the drawn density the same
+    # everywhere and only cuts where chips were actually stacked on each other.
+    valid_mesonet_for_plot = thin_by_spacing(valid_mesonet_for_plot,
+                                             MAP_EXTENT, ax=ax)
     logging.info(f"Plotting {len(valid_mesonet_for_plot)} sanitized mesonet stations...")
     MESO_ICON_SIZE_PX = 12; MESO_ZOOM = 0.5; glossy_icon_cache = {}
     main_city_locs = [(d['lat'], d['lon']) for d in all_station_data.values()]

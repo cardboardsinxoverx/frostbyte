@@ -354,3 +354,67 @@ def make_card_annotation(offsetbox, lonlat, slot, zorder=26):
                           box_alignment=slot['box_alignment'],
                           frameon=False, pad=0.0, zorder=zorder,
                           arrowprops=arrowprops)
+
+
+def thin_by_spacing(stations, extent, ax=None, axes_size_in=None,
+                    min_sep_pt=17.0, key=None):
+    """Thin a dense point field to at most one point per `min_sep_pt` of DRAWN
+    map, and return the kept subset.
+
+    The mesonet chip field runs from ~200 stations in a sparse state to ~1400
+    in California, and the plotted chip is the same size either way -- so the
+    dense states paint a solid mat of chips that buries the base map and
+    competes with the station cards, while the sparse ones look right. Spacing
+    the cut in POINTS rather than degrees means the on-screen density is the
+    same everywhere: a state only loses chips if it actually had them stacked.
+
+    Deterministic -- points are sorted before bucketing, so the same input
+    always yields the same subset. `key` extracts (lat, lon) from an item;
+    the default reads dict entries the mesonet lists use.
+    """
+    if not stations:
+        return stations
+    if key is None:
+        def key(s):
+            return (s['lat'], s['lon'])
+    if axes_size_in is None:
+        if ax is None:
+            raise ValueError("thin_by_spacing needs ax or axes_size_in")
+        fw, fh = ax.figure.get_size_inches()
+        pos = ax.get_position()
+        axes_size_in = (pos.width * fw, pos.height * fh)
+
+    ppd = points_per_degree(extent, axes_size_in)
+    cell = min_sep_pt / ppd          # bucket edge, in degrees
+    if cell <= 0:
+        return stations
+
+    ordered = sorted(stations, key=lambda s: (round(key(s)[0], 6),
+                                              round(key(s)[1], 6)))
+    # Greedy min-distance, with a spatial hash so the neighbour test stays O(1).
+    # One-per-bucket alone is not enough: two points either side of a shared
+    # bucket edge can be arbitrarily close, which is exactly how the stacked
+    # pairs survived. Buckets are min_sep wide, so any point closer than
+    # min_sep must fall in this bucket or one of the eight around it.
+    grid = {}
+    kept = []
+    sep2 = cell * cell
+    for s in ordered:
+        lat, lon = key(s)
+        bi, bj = int(math.floor(lat / cell)), int(math.floor(lon / cell))
+        clash = False
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for (olat, olon) in grid.get((bi + di, bj + dj), ()):
+                    if (lat - olat) ** 2 + (lon - olon) ** 2 < sep2:
+                        clash = True
+                        break
+                if clash:
+                    break
+            if clash:
+                break
+        if clash:
+            continue
+        grid.setdefault((bi, bj), []).append((lat, lon))
+        kept.append(s)
+    return kept

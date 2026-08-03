@@ -1831,7 +1831,10 @@ def fetch_and_plot_forecast_pressure(ax, model_data=None, day_offset=1):
             # Define Text Area
             text_area = TextArea(label_text, textprops=dict(
                 color='black', fontsize=11, fontweight='bold',
-                path_effects=[pe.withStroke(linewidth=2.5, foreground='white')]
+                path_effects=[pe.SimplePatchShadow(offset=(1.4, -1.4),
+                                                   shadow_rgbFace='black', alpha=0.5),
+                              pe.withStroke(linewidth=2.5, foreground='white'),
+                              pe.Normal()]
             ))
             
             # Try to load Custom Icon
@@ -1841,6 +1844,28 @@ def fetch_and_plot_forecast_pressure(ax, model_data=None, day_offset=1):
             if icon_path and os.path.exists(icon_path):
                 try:
                     img_arr = plt.imread(icon_path)
+                    # Drop shadow, so the stamp sits ON the map like every other
+                    # element instead of reading as flat pasted-on artwork. A path
+                    # effect cannot shadow an image, so the shadow is a second copy
+                    # of the glyph painted solid black at partial alpha, offset a
+                    # couple of points and stamped underneath.
+                    try:
+                        _sh = np.array(img_arr, dtype=float)
+                        if _sh.ndim == 3 and _sh.shape[2] == 4:
+                            if _sh.max() > 1.0:
+                                _sh = _sh / 255.0
+                            _sh[..., :3] = 0.0
+                            _sh[..., 3] = _sh[..., 3] * 0.45
+                            ax.add_artist(AnnotationBbox(
+                                VPacker(children=[
+                                    OffsetImage(_sh, zoom=ICON_ZOOM),
+                                    TextArea(" ", textprops=dict(alpha=0, fontsize=11))],
+                                    align="center", pad=0, sep=2),
+                                (plot_lon, plot_lat), xybox=(2.2, -2.2),
+                                xycoords='data', boxcoords='offset points',
+                                frameon=False, pad=0.0, zorder=15.9))
+                    except Exception:
+                        pass
                     image_box = OffsetImage(img_arr, zoom=ICON_ZOOM)
                     # Stack: Image Top, Text Bottom
                     packed_box = VPacker(children=[image_box, text_area], align="center", pad=0, sep=2)
