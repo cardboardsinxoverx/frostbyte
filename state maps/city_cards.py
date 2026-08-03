@@ -58,11 +58,12 @@ _PREFERENCE = ('N', 'NE', 'NW', 'E', 'W', 'SE', 'SW', 'S')
 _OUTER_BEARINGS = 16     # ring resolution for the pushed-out tiers
 _PUSH_FRAC = 0.6         # ring step, as a fraction of the card diagonal
 
-# Cost weights. Since the cards grew opaque glass plates, one card burying
-# another reads as a bug, while a card on a dotted leader reads fine -- so
-# overlap is priced near-forbidden and four escape rings are offered instead:
-# a card takes ring 1 over a ~1.5% graze and even the far fourth ring over a
-# ~10% burial. Off-frame stays the one thing dearer than overlap.
+# Cost weights. One card burying another reads as a bug -- the chips are
+# opaque, so the one underneath is simply gone -- while a card on a dotted
+# leader reads as deliberate broadcast styling. So overlap is priced
+# near-forbidden and four escape rings are offered instead: a card takes ring 1
+# over a ~1.5% graze and even the far fourth ring over a ~10% burial.
+# Off-frame stays the one thing dearer than overlap.
 _W_OVERLAP = 24.0               # per fraction of card area overlapped
 _W_OFFFRAME = 80.0              # per fraction of card area outside the frame
 _TIER_COST = (0.0, 0.35, 0.8, 1.5, 2.4)   # hugging, then rings 1-4
@@ -324,15 +325,18 @@ def plan_card_slots(stations, extent, ax=None, axes_size_in=None,
     return {name: cand_slot(c) for name, c in chosen.items()}
 
 
-def make_card_annotation(offsetbox, lonlat, slot, zorder=26, plate=True):
+def make_card_annotation(offsetbox, lonlat, slot, zorder=26):
     """Build the dot-anchored AnnotationBbox for a card. A card pushed to an
     outer ring (tier >= 1, only under cluster pressure) gets a dotted leader
     line back to its station dot, in the classic broadcast style. A missing
     slot (station not planned) falls back to hugging the dot from the north.
 
-    `plate` draws a translucent dark glass panel (thin house-cyan rim, soft
-    drop shadow) behind the whole card, so it separates from busy map fills
-    -- radar, mesonet clutter, terrain -- instead of dissolving into them."""
+    The card carries NO backing panel. A panel around the whole card adds a
+    second rectangle outline on top of the value chips' own rims, and on a
+    busy map those competing edges read as clutter. Separation comes from the
+    chips themselves instead -- opaque fills and a drop shadow per chip (see
+    each script's get_text_props), which lifts them off radar and terrain
+    without drawing a single extra line."""
     from matplotlib.offsetbox import AnnotationBbox
     import matplotlib.patheffects as pe
     if not slot:
@@ -345,18 +349,8 @@ def make_card_annotation(offsetbox, lonlat, slot, zorder=26, plate=True):
             shrinkA=0.0, shrinkB=4.0,
             path_effects=[pe.withStroke(linewidth=4, foreground='white',
                                         alpha=0.7), pe.Normal()])
-    ab = AnnotationBbox(offsetbox, lonlat, xybox=slot['xybox'],
-                        xycoords='data', boxcoords='offset points',
-                        box_alignment=slot['box_alignment'],
-                        frameon=bool(plate), pad=0.42, zorder=zorder,
-                        arrowprops=arrowprops)
-    if plate:
-        ab.patch.set_boxstyle("round,pad=0.42,rounding_size=0.65")
-        ab.patch.set_facecolor((0.02, 0.075, 0.13, 0.55))   # dark navy glass
-        ab.patch.set_edgecolor((0.0, 0.75, 1.0, 0.38))      # faint house-cyan rim
-        ab.patch.set_linewidth(1.0)
-        ab.patch.set_path_effects([
-            pe.SimplePatchShadow(offset=(2.2, -2.2), shadow_rgbFace='black',
-                                 alpha=0.55),
-            pe.Normal()])
-    return ab
+    return AnnotationBbox(offsetbox, lonlat, xybox=slot['xybox'],
+                          xycoords='data', boxcoords='offset points',
+                          box_alignment=slot['box_alignment'],
+                          frameon=False, pad=0.0, zorder=zorder,
+                          arrowprops=arrowprops)

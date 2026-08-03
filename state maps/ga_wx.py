@@ -3444,7 +3444,9 @@ def generate_georgia_weather_map():
             fontsize=fsize, 
             fontweight='bold' if is_bold else 'normal',
             path_effects=[pe.withStroke(linewidth=2.5, foreground=color_hex), pe.Normal()],
-            bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='white', edgecolor=color_hex, linewidth=2.5, alpha=0.95)
+            bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='white',
+                      edgecolor=color_hex, linewidth=2.5, alpha=1.0,
+                      path_effects=[pe.SimplePatchShadow(offset=(1.6, -1.6), shadow_rgbFace='black', alpha=0.55), pe.Normal()])
         )
     
     # Density fit: GA's big broadcast cards cover well over half the frame at
@@ -3453,7 +3455,7 @@ def generate_georgia_weather_map():
     _CARD_FS = fit_card_scale(
         len({d["name"] for d in all_station_data.values()
              if d.get("name") in CUSTOM_LAYOUTS}),
-        MAP_EXTENT, ax=ax, card_pt=(195.0, 122.0))
+        MAP_EXTENT, ax=ax, card_pt=(180.0, 112.0))
 
     props_temp = get_text_props('#FF0000', 15 * _CARD_FS) # Red Glow
     props_dew  = get_text_props('#32CD32', 12 * _CARD_FS) # Green Glow
@@ -3475,7 +3477,7 @@ def generate_georgia_weather_map():
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
-        MAP_EXTENT, ax=ax, card_pt=(195.0 * _CARD_FS, 122.0 * _CARD_FS), gap_pt=12.0,
+        MAP_EXTENT, ax=ax, card_pt=(180.0 * _CARD_FS, 112.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
         reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
                              (0.70, 0.88, 1.0, 1.0)],

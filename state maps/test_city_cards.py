@@ -25,9 +25,9 @@ sys.path.insert(0, HERE)
 import city_cards
 
 # Worst tolerated pairwise overlap, as a fraction of one card's ESTIMATED
-# footprint. The estimate includes the glass plate's apron (~7 pt of padding
-# and shadow past the inner boxes on every side), so contact at this level is
-# plate-corner touching plate-corner -- the boxes themselves stay clear.
+# footprint. The estimate is a generous box around the value chips (the cards
+# carry no backing panel), so contact at this level is corner-of-estimate
+# touching corner-of-estimate -- the drawn chips themselves stay clear.
 MAX_OVERLAP_FRAC = 0.25
 
 def reserved_from_source(src):
@@ -143,8 +143,8 @@ def main():
             axes = axes_size_from_source(src)
             gfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
                                             axes_size_in=axes,
-                                            card_pt=(195.0, 122.0))
-            card_pt = (195.0 * gfs, 122.0 * gfs)
+                                            card_pt=(180.0, 112.0))
+            card_pt = (180.0 * gfs, 112.0 * gfs)
             reserved = reserved_from_source(src)
         else:
             stations = {c: (v[1], v[0]) for c, v in cities.items() if c in layouts}
@@ -155,8 +155,8 @@ def main():
             axes = axes_size_from_source(src)
             fs *= city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
                                             axes_size_in=axes,
-                                            card_pt=(182.0 * fs, 88.0 * fs))
-            card_pt = (182.0 * fs, 88.0 * fs)
+                                            card_pt=(170.0 * fs, 80.0 * fs))
+            card_pt = (170.0 * fs, 80.0 * fs)
             reserved = reserved_from_source(src)
         m = re.search(r'GLOW_CITIES = (\[.*?\])', src)
         glow = ast.literal_eval(m.group(1)) if m else []
@@ -180,9 +180,9 @@ def main():
         axes = axes_size_from_source(src)
         sfs = city_cards.fit_card_scale(len(stations), cfg['MAP_EXTENT'],
                                         axes_size_in=axes,
-                                        card_pt=(160.0, 104.0))
+                                        card_pt=(150.0, 96.0))
         ok = check_state('se_conus_wx.py', stations, cfg['MAP_EXTENT'],
-                         axes, (160.0 * sfs, 104.0 * sfs), glow,
+                         axes, (150.0 * sfs, 96.0 * sfs), glow,
                          reserved_from_source(src), max_overlap=0.65)
         if not ok:
             failures.append('se_conus_wx.py')

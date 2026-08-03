@@ -2220,10 +2220,14 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         return dict(
             color='black', fontsize=fsize, fontweight='bold' if is_bold else 'normal',
             path_effects=[
-                pe.SimplePatchShadow(offset=(1.2, -1.2), shadow_rgbFace='black', alpha=0.4),
                 pe.withStroke(linewidth=2.0, foreground=color_hex), pe.Normal()
             ],
-            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.2", facecolor='white', edgecolor=color_hex, linewidth=1.8, alpha=0.95)
+            # Opaque fill + a soft drop shadow: the chip lifts off radar fill
+            # and terrain on its own, so the card needs no backing panel (a
+            # panel would just add a second outline around these rims).
+            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.2", facecolor='white',
+                      edgecolor=color_hex, linewidth=1.8, alpha=1.0,
+                      path_effects=[pe.SimplePatchShadow(offset=(1.6, -1.6), shadow_rgbFace='black', alpha=0.55), pe.Normal()])
         )
 
     props_temp = get_text_props('#FF0000', 11)
@@ -2250,7 +2254,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         # card hides under them.
         _card_slots = plan_card_slots(
             {c: tuple(ld['pos']) for c, ld in CITIES.items()},
-            MAP_EXTENT, ax=ax, card_pt=(140.0, 84.0), gap_pt=12.0,
+            MAP_EXTENT, ax=ax, card_pt=(135.0, 80.0), gap_pt=12.0,
             priority=GLOW_CITIES,
             reserved_axes_fracs=[(0.0, 0.86, 0.32, 1.0),   # main legend (upper left)
                                  (0.78, 0.0, 1.0, 0.18)],  # flight rules (lower right)
