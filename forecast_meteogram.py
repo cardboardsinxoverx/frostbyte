@@ -339,9 +339,17 @@ def draw_frostbyte_header(fig, title, x0=0.05, x1=0.95, band_bottom=0.955,
 # ====================================================================
 
 
+def _legend_color(label):
+    """Worded entries take the accent, entries carrying a number stay white --
+    the same call fb_meteogram makes for the caption legends."""
+    if fbm:
+        return fbm.legend_text_color(label, accent=GLASS_ACCENT)
+    return 'white' if any(ch.isdigit() for ch in label) else GLASS_ACCENT
+
+
 def style_legend(legend):
     """Theme dynamic legends with the frosted-glass look (cyan rim, translucent
-    slate body, rounded corners) plus outlined white text."""
+    slate body, rounded corners) plus outlined accent text."""
     if not legend: return
     fr = legend.get_frame()
     fr.set_facecolor(GLASS_FILL)
@@ -353,11 +361,11 @@ def style_legend(legend):
     except Exception:
         pass
     if legend.get_title():
-        legend.get_title().set_color("white")
+        legend.get_title().set_color(_legend_color(legend.get_title().get_text()))
         legend.get_title().set_path_effects(TEXT_OUTLINE)
         legend.get_title().set_fontweight('bold')
     for text in legend.get_texts():
-        text.set_color("white")
+        text.set_color(_legend_color(text.get_text()))
         text.set_path_effects(TEXT_OUTLINE)
         text.set_fontweight('bold')
 
@@ -597,6 +605,8 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     min_temp = df['tempF'].min()
     
     # --- NEW PARAMETERS ---
+    max_dew = df['dewF'].max()
+    min_dew = df['dewF'].min()
     max_wet_bulb = df['wet_bulb'].max()
     min_wet_bulb = df['wet_bulb'].min()
     max_heat_index = df['heat_index'].max()
@@ -696,6 +706,16 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     if fbm:
         fbm.annotate_extremes(axs[0], df['time'], df['tempF'], color='#FF6B6B',
                               fmt='{:.0f}°F', text_outline=TEXT_OUTLINE)
+        # Every trace on the panel calls its own extremes, in plot order, so
+        # the dodge stacks coincident labels the way the legend reads them.
+        if not df['dewF'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['dewF'],
+                                  color='#6BCB77', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
+        if not df['wet_bulb'].isnull().all():
+            fbm.annotate_extremes(axs[0], df['time'], df['wet_bulb'],
+                                  color='#4D96FF', fmt='{:.0f}°F',
+                                  text_outline=TEXT_OUTLINE)
         # The apparent-temperature traces get their own high/low callouts --
         # the number a briefer actually reads off this panel in a heat or cold
         # regime. Guarded: the series are all-NaN outside their regimes.
@@ -908,6 +928,7 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
             f"--- Forecast Summary ({hours_forward} hrs) ---\n"
             f"Total Precipitation (QPF): {total_precip:.2f}\"\n"
             f"Temperature:  Max {fmt_t(max_temp)}  |  Min {fmt_t(min_temp)}\n"
+            f"Dewpoint:  Max {fmt_t(max_dew)}  |  Min {fmt_t(min_dew)}\n"
             f"Wet Bulb:  Max {fmt_t(max_wet_bulb)}  |  Min {fmt_t(min_wet_bulb)}\n"
         )
         

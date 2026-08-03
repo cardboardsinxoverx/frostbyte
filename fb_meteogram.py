@@ -78,8 +78,91 @@ def _as_utc(t):
 
 
 # ====================================================================
+# TWO-TONE TEXT
+# ====================================================================
+# Words in the chart's accent, numbers in white. Matplotlib paints a Text in a
+# single colour, so a line that mixes the two -- "Max 89.0 °F" -- has to be
+# rebuilt out of one TextArea per run of characters and packed back together.
+def _text_runs(text):
+    """[(chunk, is_word), ...] -- letters in one bucket, digits and punctuation
+    in the other. 'Max 89.0' -> [('Max', True), (' 89.0', False)]."""
+    runs = []
+    for ch in text:
+        word = ch.isalpha()
+        if runs and runs[-1][1] is word:
+            runs[-1][0] += ch
+        else:
+            runs.append([ch, word])
+    # A unit glued to a degree sign goes back to the number it belongs to:
+    # splitting '89.0 °F' hands the F to the word colour and strands the
+    # degree sign on the far side of a colour change.
+    merged = []
+    for chunk, word in runs:
+        if (word and len(chunk) == 1 and merged and not merged[-1][1]
+                and merged[-1][0].endswith('°')):
+            merged[-1][0] += chunk
+            continue
+        merged.append([chunk, word])
+    return [(chunk, word) for chunk, word in merged]
+
+
+# The temperature panel's traces, keyed by the label its summary line leads
+# with, so a figure in the summary box can be painted the colour of the line it
+# was read off.
+TRACE_COLORS = {
+    'Temperature': '#FF6B6B',
+    'Dewpoint': '#6BCB77',
+    'Wet Bulb': '#4D96FF',
+    'Heat Index': '#C780FA',
+    'Wind Chill': 'cyan',
+}
+
+
+def two_tone_block(text, *, word_color=GLASS_ACCENT, number_color='white',
+                   fontsize=11, weight='bold', text_outline=None,
+                   linesep=None, number_colors=None):
+    """A packed offsetbox for a block of text, one row per line, each row split
+    into its accent and white runs. Blank lines are dropped: they'd pack as
+    empty rows and pad the block out past what the text needs.
+
+    `number_colors` overrides the number colour per line, keyed on whatever the
+    line leads with up to its first colon -- that's how the temperature block's
+    figures end up in their own trace colours.
+    """
+    from matplotlib.offsetbox import HPacker, TextArea, VPacker
+    props = dict(fontsize=fontsize, fontweight=weight,
+                 path_effects=text_outline)
+    rows = []
+    for line in text.split('\n'):
+        if not line.strip():
+            continue
+        figures = (number_colors or {}).get(line.split(':', 1)[0].strip(),
+                                            number_color)
+        rows.append(HPacker(pad=0, sep=0, align='baseline', children=[
+            TextArea(chunk, textprops={
+                **props, 'color': word_color if word else figures})
+            for chunk, word in _text_runs(line)]))
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    return VPacker(children=rows, align='center', pad=0,
+                   sep=fontsize * 0.30 if linesep is None else linesep)
+
+
+# ====================================================================
 # CAPTION LEGENDS
 # ====================================================================
+def legend_text_color(label, *, accent=GLASS_ACCENT, number_color='white'):
+    """Accent for a worded entry, white for one carrying a number.
+
+    Matplotlib paints a legend entry as a single Text, so the colour has to be
+    decided for the whole label: any digit in it and the entry stays white,
+    which keeps a number reading as a number rather than as chrome.
+    """
+    return number_color if any(ch.isdigit() for ch in label) else accent
+
+
 def caption_legend(ax, handles=None, labels=None, *, ncol=None, fontsize=9,
                    accent=GLASS_ACCENT, fill=GLASS_FILL, text_outline=None,
                    y=1.09, loc='lower left', x=0.0):
@@ -119,7 +202,7 @@ def caption_legend(ax, handles=None, labels=None, *, ncol=None, fontsize=9,
         except Exception:                                # noqa: BLE001
             pass
         for text in leg.get_texts():
-            text.set_color('white')
+            text.set_color(legend_text_color(text.get_text(), accent=accent))
             text.set_fontweight('bold')
             if text_outline:
                 text.set_path_effects(text_outline)
@@ -395,8 +478,10 @@ def mark_gaps(axes, gaps, *, label_ax=None, color='#8899AA', alpha=0.22,
 # ====================================================================
 # PANEL OVERLAYS
 # ====================================================================
-def _style_twin(ax, accent, text_outline, label, color):
-    ax.set_ylabel(label, color=color, weight='bold', fontsize=10,
+def _style_twin(ax, accent, text_outline, label):
+    # Accent, not the trace colour: the right-hand ylabel is naming an axis,
+    # same job as the left-hand one, and it should read as the same furniture.
+    ax.set_ylabel(label, color=accent, weight='bold', fontsize=10,
                   path_effects=text_outline)
     ax.tick_params(axis='y', colors='white', labelsize=9)
     for label_obj in ax.get_yticklabels():
@@ -494,7 +579,7 @@ def speed_axis(ax, times, sustained, gusts=None, *, accent=GLASS_ACCENT,
                 # the two peaks land on the same observation.
                 _peak_callout(twin, times, s, i, f"{s[i]:.0f}",
                               speed_color, text_outline, -12)
-        _style_twin(twin, accent, text_outline, label, speed_color)
+        _style_twin(twin, accent, text_outline, label)
         return twin
     except Exception:                                    # noqa: BLE001
         return None
@@ -520,7 +605,7 @@ def accumulation_axis(ax, times, amounts, *, accent=GLASS_ACCENT,
         twin.plot(times, cumulative, color=color, linewidth=2.2,
                   drawstyle='steps-post', zorder=4)
         twin.set_ylim(0, max(0.05, total * 1.35))
-        _style_twin(twin, accent, text_outline, label, color)
+        _style_twin(twin, accent, text_outline, label)
         if annotate:
             t_last = list(times)[-1]
             twin.annotate(f"{total:.2f}\"",
@@ -551,10 +636,44 @@ def freezing_line(ax, *, value=32.0, color='#9FE8FF', text_outline=None,
         pass
 
 
+def _dodge_callout(ax, t, value, dy):
+    """Push a callout further off its point until it clears the ones already
+    placed on this panel.
+
+    Coincident extremes are the norm, not the exception: at saturation the
+    temperature, wet bulb and dewpoint minima are the same reading at the same
+    hour, and stacked labels there are worse than either one alone.
+    """
+    try:
+        scale = 72.0 / ax.figure.dpi          # display px -> points
+        x_pt, y_pt = ax.transData.transform(
+            (mdates.date2num(t), float(value))) * scale
+        placed = getattr(ax, '_fb_callout_anchors', None)
+        if placed is None:
+            placed = ax._fb_callout_anchors = []
+        for _ in range(4):
+            if not any(abs(px - x_pt) < 34.0
+                       and abs((py + pdy) - (y_pt + dy)) < 13.0
+                       for px, py, pdy in placed):
+                break
+            dy += 13.0 if dy > 0 else -13.0
+        placed.append((x_pt, y_pt, dy))
+    except Exception:                                    # noqa: BLE001
+        pass
+    return dy
+
+
 def annotate_extremes(ax, times, values, *, color='#FF6B6B', fmt='{:.0f}°',
                       text_outline=None, marker_size=55):
     """Dot and label the high and low of a trace, so the two numbers a reader
-    always looks for don't have to be eyeballed off the grid."""
+    always looks for don't have to be eyeballed off the grid.
+
+    The label carries the trace's own colour, same as the dot: on a panel
+    running five traces, a white number leaves the reader guessing which one it
+    belongs to. The black stroke keeps it legible over the dark panel.
+
+    Call these in the order you want them stacked -- a callout that would land
+    on one already placed is pushed further off its point."""
     try:
         t = pd.Series(list(times))
         v = pd.to_numeric(pd.Series(list(values)), errors='coerce')
@@ -566,9 +685,10 @@ def annotate_extremes(ax, times, values, *, color='#FF6B6B', fmt='{:.0f}°',
                             (int(v.idxmin()), -11, 'top')):
             ax.scatter([t[idx]], [v[idx]], s=marker_size, facecolor=color,
                        edgecolor='white', linewidth=1.2, zorder=6)
+            dy = _dodge_callout(ax, t[idx], v[idx], dy)
             ax.annotate(fmt.format(v[idx]), xy=(t[idx], v[idx]),
                         xytext=(0, dy), textcoords='offset points',
-                        ha='center', va=va, color='white', fontsize=10,
+                        ha='center', va=va, color=color, fontsize=10,
                         weight='bold', path_effects=text_outline, zorder=7)
     except Exception:                                    # noqa: BLE001
         pass
@@ -674,12 +794,15 @@ def astro_line(lat, lon, tz=None, when=None):
 
 
 def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
-                  text_outline=None, fontsize=11):
+                  text_outline=None, fontsize=11, number_colors=None):
     """Render the run summary into its own gridspec row.
 
     It used to hang off the bottom panel at a hard-coded ``transAxes`` offset,
     which collided with the tick labels whenever the block grew a heat-index or
     wind-chill line. Its own row can't collide with anything.
+
+    Figures on a temperature line take their trace's colour by default, so the
+    89 in the box and the 89 on the panel are visibly the same reading.
     """
     try:
         ax.set_facecolor('none')
@@ -692,10 +815,38 @@ def summary_panel(ax, text, *, accent=GLASS_ACCENT, fill=GLASS_FILL,
         # the natural-extent save clips at the canvas edge -- so the bottom
         # rim pins just above that edge and the box grows upward only as far
         # as it needs, using the row and its gutter as headroom.
-        ax.figure.text(0.5, 0.012, text, fontsize=fontsize,
-                       ha='center', va='bottom', color='white', weight='bold',
-                       bbox=dict(boxstyle='round,pad=0.6', facecolor=fill,
-                                 alpha=0.88, edgecolor=accent, linewidth=2.0),
-                       path_effects=text_outline, zorder=5)
+        #
+        # Built as a packed box rather than one Text so the labels can carry
+        # the accent while the figures they introduce keep a colour of their
+        # own -- every line in here is a word and a number, and a wall of one
+        # colour makes the reader hunt for the number.
+        from matplotlib.offsetbox import AnnotationBbox
+        box = two_tone_block(
+            text, word_color=accent, fontsize=fontsize,
+            text_outline=text_outline,
+            number_colors=TRACE_COLORS if number_colors is None
+            else number_colors)
+        if box is None:
+            return
+        ab = AnnotationBbox(box, (0.5, 0.012), xycoords='figure fraction',
+                            box_alignment=(0.5, 0.0), pad=0.6,
+                            fontsize=fontsize, annotation_clip=False,
+                            zorder=5)
+        ab.patch.set_boxstyle('round,pad=0.6')
+        ab.patch.set_facecolor(fill)
+        ab.patch.set_edgecolor(accent)
+        ab.patch.set_alpha(0.88)
+        ab.patch.set_linewidth(2.0)
+        ax.figure.add_artist(ab)
     except Exception:                                    # noqa: BLE001
-        pass
+        # Chrome must never take a product down: fall back to the plain block.
+        try:
+            ax.figure.text(0.5, 0.012, text, fontsize=fontsize,
+                           ha='center', va='bottom', color='white',
+                           weight='bold',
+                           bbox=dict(boxstyle='round,pad=0.6', facecolor=fill,
+                                     alpha=0.88, edgecolor=accent,
+                                     linewidth=2.0),
+                           path_effects=text_outline, zorder=5)
+        except Exception:                                # noqa: BLE001
+            pass

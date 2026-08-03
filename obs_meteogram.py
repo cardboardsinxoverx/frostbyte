@@ -805,6 +805,8 @@ def generate_meteogram(icao, hoursback):
         max_temp = df['tempF'].max()
         min_temp = df['tempF'].min()
 
+        max_dew = df['dewF'].max()
+        min_dew = df['dewF'].min()
         max_wet_bulb = df['wet_bulb'].max()
         min_wet_bulb = df['wet_bulb'].min()
         max_heat_index = df['heat_index'].max()
@@ -929,6 +931,17 @@ def generate_meteogram(icao, hoursback):
                 fbm.annotate_extremes(axs[0], df['time'], df['tempF'],
                                       color='#FF6B6B', fmt='{:.0f}°F',
                                       text_outline=TEXT_OUTLINE)
+                # Every trace on the panel calls its own extremes, in plot
+                # order (matches forecast_meteogram), so the dodge stacks
+                # coincident labels the way the legend reads them.
+                if not df['dewF'].isnull().all():
+                    fbm.annotate_extremes(axs[0], df['time'], df['dewF'],
+                                          color='#6BCB77', fmt='{:.0f}°F',
+                                          text_outline=TEXT_OUTLINE)
+                if not df['wet_bulb'].isnull().all():
+                    fbm.annotate_extremes(axs[0], df['time'], df['wet_bulb'],
+                                          color='#4D96FF', fmt='{:.0f}°F',
+                                          text_outline=TEXT_OUTLINE)
                 # The apparent-temperature traces call their own high/low --
                 # the number a briefer reads in a heat or cold regime
                 # (matches forecast_meteogram). All-NaN outside their regimes.
@@ -1152,6 +1165,7 @@ def generate_meteogram(icao, hoursback):
                 f"--- Meteogram Summary ---\n"
                 f"Precipitation:  Sum {total_precip:.2f}\"  |  Rain {total_rain:.2f}\"  |  Snow {total_snow:.2f}\"  |  Ice {total_freezing_rain:.2f}\"  |  Sleet {total_sleet:.2f}\"\n"
                 f"Temperature:  Max {fmt_t(max_temp)}  |  Min {fmt_t(min_temp)}\n"
+                f"Dewpoint:  Max {fmt_t(max_dew)}  |  Min {fmt_t(min_dew)}\n"
                 f"Wet Bulb:  Max {fmt_t(max_wet_bulb)}  |  Min {fmt_t(min_wet_bulb)}\n"
             )
 
