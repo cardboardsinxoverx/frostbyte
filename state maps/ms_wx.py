@@ -4560,11 +4560,21 @@ def generate_mississippi_weather_map():
     if grid_p is not None:
         print("• Plotting Isobars...", end=" ", flush=True)
         try:
-            cs_iso_fine = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 0.5), 
-                                     colors="black", linewidths=1.5, alpha=1.0, zorder=1.6, transform=ccrs.PlateCarree())
+            # The obs blend above injects raw METAR pressure into grid_p in
+            # place, so every reporting station sits as a local extremum. At a
+            # 0.5 mb interval each one closed into its own bullseye. Smooth
+            # immediately BEFORE contouring -- the same rule
+            # weather_maps.draw_isobars uses (sigma=3.0), which is why the CONUS
+            # maps running the same blend never showed them -- and draw at 2 mb
+            # so a residual wobble cannot close a ring.
+            _iso_p = gaussian_filter(grid_p, sigma=3.0)
+            cs_iso_fine = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 2.0),
+                                     colors="black", linewidths=0.8, alpha=1.0, zorder=1.6, transform=ccrs.PlateCarree())
             if clip_patch: cs_iso_fine.set_clip_path(clip_patch)
             
-            cs_iso_label = ax.contour(grid_x, grid_y, grid_p, levels=np.arange(900, 1100, 2.0), alpha=0, transform=ccrs.PlateCarree())
+            # Label every other drawn isobar so wide states do not carry a
+            # number on every line.
+            cs_iso_label = ax.contour(grid_x, grid_y, _iso_p, levels=np.arange(900, 1100, 4.0), alpha=0, transform=ccrs.PlateCarree())
             clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=10, fmt='%1.0f hPa', use_clabeltext=True, zorder=1.7)
             
             for label in clabels_iso: 
