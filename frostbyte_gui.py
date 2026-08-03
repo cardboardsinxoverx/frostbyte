@@ -3862,17 +3862,10 @@ class WeatherLauncherApp(QMainWindow):
         loop; one cached dialog per guide."""
         pages = _guide_pages(base)
         if not any(os.path.exists(p) for p in pages):
-            # The bathymetry guide is built by a shell script in its own project
-            # rather than a make_*.py here, so it gets the command it needs
-            # instead of a "python <script>" line that would not work.
-            if base == "bathy":
-                self._info("Guide not built yet",
-                           "The guide images are missing.\n\nBuild them with:\n"
-                           "    /media/evan/Main/bathy/docs/build_guide.sh\n\n"
-                           "then copy bathy_guide.pdf and bathy_guide_p1..p4.png "
-                           f"into {GUIDES_DIR}.")
-                return
-            builder = ("make_radio_guide.py" if base == "radiowx"
+            # radiowx and bathy are typeset from docs/guides/*.tex in the
+            # user-guide style; make_styled_guides.py rebuilds both and
+            # installs the PDF + page PNGs into GUIDES/ itself.
+            builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
                        else "make_rgb_guides.py")
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
@@ -9982,7 +9975,7 @@ class WeatherLauncherApp(QMainWindow):
         """The Guides tab collects the illustrated 'how do I read this?' reference
         guides — the satellite RGB products plus the Radio Wx chart guide. Each
         button pops a scrollable page view with an Open-PDF button; the guides
-        themselves are built by make_rgb_guides.py / make_radio_guide.py. (The
+        themselves are built by make_rgb_guides.py / make_styled_guides.py. (The
         User Guide and Theory & Math PDFs keep their own buttons on the Jobs
         bar, per Evan's request.)"""
         page = self._tab_pages["Guides"]
@@ -10061,7 +10054,7 @@ class WeatherLauncherApp(QMainWindow):
         sv.addWidget(sb)
         lay.addWidget(scard)
 
-        # --- Radio Wx reading guide (built by make_radio_guide.py) ---
+        # --- Radio Wx reading guide (built by make_styled_guides.py) ---
         rcard = QFrame(); rcard.setObjectName("Card")
         rv = QVBoxLayout(rcard)
         rv.setContentsMargins(10, 8, 10, 8)
@@ -10079,7 +10072,7 @@ class WeatherLauncherApp(QMainWindow):
         rv.addWidget(rb)
         lay.addWidget(rcard)
 
-        # --- Bathymetry reading guide (built by bathy/docs/build_guide.sh) ---
+        # --- Bathymetry reading guide (built by make_styled_guides.py) ---
         bcard = QFrame(); bcard.setObjectName("Card")
         bv = QVBoxLayout(bcard)
         bv.setContentsMargins(10, 8, 10, 8)

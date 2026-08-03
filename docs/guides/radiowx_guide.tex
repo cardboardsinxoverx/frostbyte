@@ -1,0 +1,252 @@
+%=======================================================================
+%  FrostByte — Radio Wx reading guide, in the user-guide style.
+%  Build:  python make_styled_guides.py   (repo root — regenerates the
+%  live-code figures in img/ first, then compiles with Tectonic and cuts
+%  the GUIDES/radiowx_guide_p1..p4.png pages for the GUI.)
+%
+%  The words are drafted in make_radio_guide.py (the plain matplotlib
+%  build, now writing to GUIDES/drafts/); this file re-sets that copy in
+%  the typeset style of docs/userguide. Everything color- or threshold-
+%  critical arrives through img/fig-radio-*.pdf and img/_radio_live.tex,
+%  both regenerated from the LIVE product code on every build — if a
+%  ramp or threshold changes in radio_hf / space_wx / weather_maps,
+%  rebuilding keeps this guide honest.
+%=======================================================================
+\documentclass[11pt]{article}
+
+\newcommand{\guidename}{Radio Wx --- reading guide}
+\newcommand{\guidefooter}{FrostByte Radio Wx Reading Guide\
+  \textperiodcentered\ \ \copyright\ 2026 Evan J. Lane}
+
+\input{_frostguide}
+\input{img/_radio_live}   % generated: live chip colors + thresholds
+
+\usepackage[hidelinks]{hyperref}
+\hypersetup{colorlinks=true, linkcolor=frostblue, urlcolor=frostblue,
+  pdftitle={FrostByte --- Radio Wx Charts (reading guide)},
+  pdfauthor={Evan J. Lane},
+  pdfsubject={Reading guide for the FrostByte Radio Wx chart suite ---
+  HF propagation, space weather, and VHF/UHF tropo ducting},
+  pdfcreator={FrostByte project}}
+
+\begin{document}
+
+%=======================================================================
+%  PAGE 1 — the big picture
+%=======================================================================
+\guidetitle{Radio Wx Charts}{How space weather and the lower atmosphere
+set radio propagation --- and which chart answers which question.}
+
+\noindent Radio propagation is weather twice over. \textbf{HF} (shortwave,
+3--30\,MHz) rides the ionosphere --- layers of the upper atmosphere ionized
+by the Sun, so solar activity sets which frequencies refract back to Earth
+and which are absorbed or punch through to space. \textbf{VHF/UHF} normally
+stops at the horizon, but ordinary tropospheric weather (temperature
+inversions) can bend it hundreds of km farther. The Radio Wx suite maps both
+chains end to end.
+
+\section{The propagation chain}
+
+Every chart sits at the end of one arrow:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{} l l >{\raggedright\arraybackslash}X @{}}
+\toprule
+{\sffamily\bfseries Driver} & {\sffamily\bfseries Mechanism} &
+{\sffamily\bfseries The chart at the end of the arrow} \\
+\midrule
+Sun --- X-ray flares & ionize the D layer &
+  \chart{drap} --- HF blackout: D-layer absorption, sunlit side only \\
+Sun --- solar wind / CME & geomagnetic storms (Kp) &
+  \chart{aurora} + \chart{swx} dashboard --- storms, aurora, polar HF flutter \\
+Sun --- EUV / solar flux & builds the F2 layer &
+  \chart{fof2} + \chart{muf} maps --- the HF ceiling: NVIS and DX \\
+Weather --- sharp inversion & refractivity lapse &
+  \chart{tropo} --- VHF/UHF ducting: beyond-horizon corridors \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Which chart do I open?}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{} l >{\raggedright\arraybackslash}X
+                                 l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\chart{muf}      & Which HF band will span a long DX path right now? &
+\chart{swx}      & What are the Sun and geomagnetic field doing overall? \\
+\chart{fof2}     & Will 80/60/40\,m cover my region (NVIS, 0--650\,km)? &
+\chart{bands}    & One-glance go/no-go per HF band, day vs night? \\
+\chart{drap}     & A flare just fired --- what is blacked out, and where? &
+\chart{aurora}   & Can I see --- or work VHF scatter off --- the aurora? \\
+\chart{grayline} & When do 160/80/40\,m peak toward dawn/dusk DX? &
+\chart{tropo}    & Any VHF/UHF ducting for the grid chase tonight? \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{findbox}
+All products are keyless live nowcasts (kc2g / NOAA SWPC / N0NBH) except
+\chart{tropo}, which is model-derived and also has forecast hours. Find them
+under \menu{Specialty Plots} --- the HF maps in \menu{Radio}, the dashboard,
+bands and aurora in \menu{Space Wx}, and \chart{tropo} with the forecast
+charts.
+\end{findbox}
+
+\newpage
+%=======================================================================
+%  PAGE 2 — MUF & foF2, the HF ceilings
+%=======================================================================
+\section{MUF(3000\,km) --- the DX ceiling}
+
+The Maximum Usable Frequency is the highest frequency the F2 layer will
+refract back to Earth on a single $\sim$3000\,km hop. Above it your signal
+escapes to space; below it (down to the absorption floor) the band is open.
+The map is contoured in MHz with the ham band edges emphasized, so you read
+it as \emph{``which bands are open where''}:
+
+\rampfig{fig-radio-muf}
+\rampcap{The live MUF ramp and contour levels --- cool colors: only low
+bands open; warm colors: high bands open. The dashed marks are the 40 / 20 /
+15 / 10\,m band edges.}
+
+\begin{optbox}[How to apply it]
+\begin{itemize}
+\item \textbf{Read at the path midpoint}, not at your station --- the
+  refraction happens where the hop tops out. For multi-hop paths check
+  $\sim$1500\,km in from each end (the control points).
+\item \textbf{Work below the ceiling} --- the band nearest $\sim$85\% of the
+  midpoint MUF is usually the most reliable (classic FOT rule); right at the
+  MUF, signals fade in and out.
+\item \textbf{Follow the Sun} --- the MUF crests on the sunlit side (peaking
+  after local noon) and collapses at night: 10/15\,m are day bands, 40/80\,m
+  carry the night.
+\end{itemize}
+\end{optbox}
+
+\section{foF2 --- the NVIS ceiling}
+
+foF2 is the F2-layer critical frequency: fired straight up, anything below
+foF2 comes straight back down. That is \textbf{NVIS} --- blanket coverage
+from 0 to $\sim$650\,km with no skip zone, the regional-net and
+emergency-comms mode. Pick the band just below the foF2 contour over your
+area; above it your vertical signal pierces the layer and the region goes
+silent.
+
+\rampfig{fig-radio-fof2}
+\rampcap{The live foF2 ramp --- the dashed marks are the 80 / 60 / 40 /
+30\,m NVIS edges.}
+
+\begin{tipbox}
+\textbf{Gotchas.} These are \textbf{nowcasts}, not forecasts --- conditions
+at render time; a \textsf{(CACHED)} tag in the subtitle means the feed was
+stale. Ionosondes are land-based, so mid-ocean values are interpolated.
+Sporadic-E openings do \textbf{not} appear here --- check the E-skip row on
+the \chart{bands} panel instead. The gold dashed line on the maps is the
+day/night terminator.
+\end{tipbox}
+
+\newpage
+%=======================================================================
+%  PAGE 3 — blackouts, gray line, situation board
+%=======================================================================
+\section{drap --- HF radio blackout (D-RAP)}
+
+Flares and proton events over-ionize the D layer, which absorbs HF instead
+of refracting it --- lowest frequencies hit hardest, sunlit side only. The
+shading is the \textbf{Highest Affected Frequency}: if your band is at or
+below the shaded HAF anywhere along the sunlit part of the path, expect it
+gone. Escape upward in frequency, wait it out (flares: minutes--hours;
+polar-cap proton events: days), or route the path away from the sub-solar
+bullseye and the poles.
+
+\rampfig{fig-radio-drap}
+\rampcap{Highest Affected Frequency --- the note chip on the map says
+``quiet baseline'' or ``ELEVATED --- flare/proton absorption in progress''.}
+
+\vspace{2pt}
+\noindent
+\begin{minipage}[t]{0.475\textwidth}
+\section{grayline --- the twilight DX window}
+At dawn and dusk the D layer (which needs direct sunlight) evaporates
+minutes ahead of the F layer's decay: absorption drops while refraction
+persists. The amber civil-twilight band is where 160/80/40\,m long-path DX
+peaks --- best when \textbf{both} ends of the path sit in the band, and
+along it (paths that run down the terminator). The window moves fast; plan
+on $\sim$30--60 minutes per end.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.475\textwidth}
+\section{swx dashboard + bands}
+The dashboard stacks the drivers: NOAA R/S/G status chips, GOES X-ray flux
+(flare class), planetary Kp with the 3-day forecast, solar wind speed + IMF
+Bz, and $\ge$10\,MeV protons. Rules of thumb: \textbf{R-scale up} = check
+\chart{drap} now. \textbf{Kp $\ge$ 5 or Bz strongly south} = storm --- polar
+HF degrades, aurora likely. \textbf{Higher solar flux} = fatter F2 layer =
+high bands open. The \chart{bands} panel condenses it into a day/night
+go/no-go grid (plus E-skip and aurora rows for VHF).
+\end{minipage}
+
+\vspace{10pt}
+\noindent
+\begin{minipage}[t]{0.475\textwidth}
+\centering\fbratingchips
+\rampcap{\centering The band-cell ratings --- green cells: band open for
+that half of the day.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.475\textwidth}
+\centering\fbkpladder
+\rampcap{\centering The Kp chip's storm ladder (quiet $\rightarrow$ G4+).}
+\end{minipage}
+
+\newpage
+%=======================================================================
+%  PAGE 4 — aurora, tropo, the operator's loop
+%=======================================================================
+\noindent
+\begin{minipage}[t]{0.475\textwidth}
+\section{aurora --- the OVATION disc}
+Probability of visible aurora $\sim$30--90 minutes ahead on a polar disc,
+with the night side shaded in twilight bands --- aurora is only visible
+where it is dark, so look where high probability overlaps the shading. For
+radio: a hot oval means \textbf{auroral-E scatter} on VHF (beam north
+regardless of the other station; CW/SSB arrives raspy and Doppler-smeared)
+and flutter/absorption on HF paths crossing the polar cap. The corner chip
+carries the estimated Kp driving it.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.475\textwidth}
+\section{tropo --- VHF/UHF ducting index}
+The fill is the steepest refractivity lapse ($-\mathrm{d}N/\mathrm{d}z$) in
+the lowest $\sim$2\,km --- how hard the boundary layer bends VHF/UHF back
+toward Earth. It sharpens under warm, dry air atop cool, moist air:
+\textbf{marine layers, nocturnal inversions, and subsidence under summer
+highs} (evenings and overnight are prime).
+\end{minipage}
+
+\rampfig{fig-radio-tropo}
+\rampcap{Below 79: modestly enhanced range. 79--\fbtropoduct:
+superrefraction, strong beyond-horizon signals. Past the magenta dash
+(\fbtropoduct): a duct --- signals guided hundreds of km.}
+
+\vspace{2pt}
+\noindent Work \textbf{along} the shaded corridors: you, the far station,
+and the path between need the enhancement. Coastal and over-water shapes are
+the classic long hauls. A forecast variant and regional sectors exist for
+planning ahead.
+
+\begin{stepbox}[The operator's loop]
+\begin{enumerate}[leftmargin=2.2em]
+\item \chart{swx} dashboard --- any R/S/G scales lit? Kp trend? Bz south?
+\item \chart{bands} --- the quick go/no-go grid for your band, day vs night.
+\item \chart{muf} (DX) or \chart{fof2} (NVIS) --- pick the working band at the
+  path midpoint.
+\item Flare on the X-ray panel? Open \chart{drap} before blaming your
+  antenna.
+\item \chart{grayline} --- schedule the low-band windows at dawn/dusk.
+\item Kp at 5 or more? \chart{aurora} disc: sky-watching and VHF aurora
+  scatter; expect polar-path HF flutter.
+\item VHF/UHF: \chart{tropo} for ducting corridors, plus the E-skip row on
+  \chart{bands}.
+\end{enumerate}
+\end{stepbox}
+
+\end{document}

@@ -1,0 +1,150 @@
+%=======================================================================
+%  _frostguide.tex — shared preamble for the FrostByte reading guides.
+%
+%  One source of truth for the "user guide look" (docs/userguide/
+%  frostbyte_userguide.tex): same palette, same TeX Gyre fonts, same
+%  callout boxes, same header/footer treatment — condensed for a
+%  four-page landscape reading guide instead of a book.
+%
+%  Differences from the book, and why:
+%    - letterpaper (not A4): the GUI's Guides tab renders each page PNG
+%      at 150 dpi and expects exactly 1650x1275 — Letter landscape.
+%    - article class, sections numbered 1..N with the book's styling.
+%    - footer carries the guide name and the © citation (the book puts
+%      its citation in the colophon; a 4-pager has no colophon).
+%
+%  Used by:  radiowx_guide.tex, bathy_guide.tex   (built by
+%  make_styled_guides.py — do not compile the .tex alone for shipping;
+%  the builder also regenerates the live-code figures first).
+%=======================================================================
+
+%---- Fonts (by bundle filename; Tectonic fontconfig can't find by name) ----
+\usepackage{fontspec}
+\setmainfont{texgyrepagella-regular.otf}[
+  BoldFont=texgyrepagella-bold.otf, ItalicFont=texgyrepagella-italic.otf,
+  BoldItalicFont=texgyrepagella-bolditalic.otf]
+\setsansfont{texgyreheros-regular.otf}[
+  BoldFont=texgyreheros-bold.otf, ItalicFont=texgyreheros-italic.otf,
+  BoldItalicFont=texgyreheros-bolditalic.otf, Scale=0.92]
+\setmonofont{texgyrecursor-regular.otf}[BoldFont=texgyrecursor-bold.otf, Scale=0.90]
+
+\usepackage[letterpaper,landscape,margin=0.72in,top=0.95in,bottom=0.80in,
+            headheight=22pt]{geometry}
+\usepackage{microtype}
+\emergencystretch=3.2em
+\usepackage[english]{babel}
+
+%---- Palette (identical to the user guide / theory reference) ----
+\usepackage{xcolor}
+\definecolor{frostnavy}{HTML}{0B1E33}
+\definecolor{frostdeep}{HTML}{12314F}
+\definecolor{frostblue}{HTML}{1C6FB0}
+\definecolor{frostcyan}{HTML}{00BFFF}
+\definecolor{frostice}{HTML}{BFE7FF}
+\definecolor{frostmist}{HTML}{EAF4FB}
+\definecolor{frostslate}{HTML}{2E3B47}
+\definecolor{frostgold}{HTML}{E0A526}
+\definecolor{frostgreen}{HTML}{2E9E5B}
+\definecolor{frostrule}{HTML}{9CC6E4}
+\definecolor{frostink}{HTML}{16202B}
+
+\usepackage{graphicx}
+\graphicspath{{img/}}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{booktabs}
+\usepackage{tabularx}
+% Same rationale as the user guide: narrow X columns cannot always justify,
+% and the resulting underfull \hbox noise buries real warnings.
+\usepackage{etoolbox}
+\AtBeginEnvironment{tabularx}{\hbadness=10000\relax}
+\usepackage{array}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt,parsep=0pt}
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{skins,breakable}
+
+%---- Callout boxes (verbatim from the user guide) ----
+% "Find it" breadcrumb — where a product lives in the GUI
+\newtcolorbox{findbox}{
+  enhanced, breakable, colback=frostnavy, colframe=frostnavy, boxrule=0pt,
+  arc=2pt, left=10pt,right=10pt,top=6pt,bottom=6pt, coltext=frostice,
+  fontupper=\small, before skip=6pt, after skip=8pt}
+
+% Numbered walkthrough
+\newtcolorbox{stepbox}[1][Steps]{
+  enhanced, breakable, colback=frostmist, colframe=frostblue, boxrule=0.9pt,
+  arc=2pt, left=10pt,right=10pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\sffamily\color{white},
+  attach boxed title to top left={xshift=8pt,yshift=-2pt},
+  boxed title style={colback=frostblue,arc=1pt,boxrule=0pt}, title={#1}}
+
+% Tip / note
+\newtcolorbox{tipbox}{
+  enhanced, breakable, colback=frostgreen!8, colframe=frostgreen!80!black,
+  boxrule=0.7pt, arc=1.5pt, left=8pt,right=8pt,top=5pt,bottom=5pt,
+  borderline west={2.5pt}{0pt}{frostgreen}, fontupper=\small}
+
+% Options / key controls / cautions
+\newtcolorbox{optbox}[1][Key options]{
+  enhanced, breakable, colback=frostgold!8, colframe=frostgold!85!black,
+  boxrule=0.7pt, arc=1.5pt, left=8pt,right=8pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=frostgold!35!black, title={#1}}
+
+%---- Sectioning (the user guide's \section, reused at guide scale) ----
+\usepackage[explicit]{titlesec}
+\titleformat{\section}
+  {\normalfont\sffamily\Large\bfseries\color{frostdeep}}
+  {\color{frostcyan}\thesection}{0.7em}{#1}
+\titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{6pt}
+\titleformat{\subsection}
+  {\normalfont\sffamily\large\bfseries\color{frostblue}}
+  {\color{frostcyan}\thesubsection}{0.6em}{#1}
+\titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{4pt}
+
+%---- Title block (stands in for the book's chapter opener) ----
+% \guidetitle{Radio Wx Charts}{subtitle line}
+\newcommand{\guidetitle}[2]{%
+  \noindent{\sffamily\bfseries\color{frostdeep}\fontsize{30}{34}\selectfont #1\par}
+  \vspace{5pt}\noindent{\color{frostcyan}\rule{\textwidth}{2pt}}\par
+  \vspace{7pt}\noindent{\large\itshape\color{frostslate}#2\par}
+  \vspace{12pt}}
+
+%---- Headers / footers ----
+% \guidename and \guidefooter are defined by each guide before \input of
+% this file's pagestyle can use them.
+\usepackage{fancyhdr}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{frostblue}\guidename}
+\fancyhead[R]{\footnotesize\sffamily\color{frostslate}page \thepage\,/\,4}
+\fancyfoot[C]{\footnotesize\sffamily\color{frostrule}\guidefooter}
+\renewcommand{\headrule}{\color{frostrule}\rule{\headwidth}{0.4pt}}
+\renewcommand{\headrulewidth}{0.4pt}
+
+%---- Small helpers ----
+% UI-key / chip macro (verbatim from the user guide)
+% (text=frostink added: inside the navy findbox the node would otherwise
+% inherit the box's frostice text color — light-on-light.)
+\newcommand{\uikey}[1]{\tikz[baseline=(k.base)]{\node[draw=frostrule,fill=frostmist,
+  text=frostink,rounded corners=2pt,inner sep=2pt,
+  font=\footnotesize\sffamily] (k) {#1};}}
+\newcommand{\menu}[1]{\textsf{\textbf{#1}}}   % menu/tab names
+% Product tag: how chart names (muf, fof2, drap ...) read in running text
+\newcommand{\chart}[1]{\texttt{\bfseries\color{frostblue}#1}}
+% Live-colored chip — fill/text colors come from _radio_live.tex, which
+% make_styled_guides.py regenerates from the running product code.
+\newcommand{\livechip}[3]{\tikz[baseline=(c.base)]{\node[fill=#1,text=#2,
+  rounded corners=3pt,inner xsep=7pt,inner ysep=2.5pt,
+  font=\footnotesize\sffamily\bfseries] (c) {#3};}}
+% Framed figure, the user guide's \shot look at guide scale
+\newcommand{\framedgraphic}[2][\textwidth]{%
+  {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.7pt}%
+   \color{frostrule}\fbox{\includegraphics[width=#1]{#2}}}}
+% Ramp figure row: full text width, no center-environment slack
+\newcommand{\rampfig}[1]{\par\vspace{4pt}%
+  \noindent\includegraphics[width=\textwidth]{#1}\par}
+% Muted caption line under ramps and figures
+\newcommand{\rampcap}[1]{\par\vspace{1pt}
+  {\footnotesize\sffamily\color{frostslate}#1\par}}
+
+\raggedbottom

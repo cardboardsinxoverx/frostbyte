@@ -134,3 +134,11 @@ Thumbs.db
 # backup, and you delete it once a render has been verified.
 .shapefile_shrink/
 .shapefile_originals/
+
+# --- make_radio_guide.py content drafts ---
+# The plain matplotlib build of the Radio Wx guide drafts wording only; the
+# shipped GUIDES/ copy is typeset by make_styled_guides.py from docs/guides/.
+GUIDES/drafts/
+
+# tectonic build outputs in docs/guides — the shipped copies live in GUIDES/
+docs/guides/*.pdf
