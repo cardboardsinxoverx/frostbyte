@@ -469,10 +469,22 @@ def _bottom_glass_legend(fig, ax, handles, labels, colors):
     return leg
 
 
-def _credit(ax):
-    ax.text(0.995, 0.005, "Best-track data: NOAA/NHC · UCAR/RAL TCGP",
-            transform=ax.transAxes, ha="right", va="bottom", fontsize=7,
-            color=BYLINE_GRAY, path_effects=TEXT_OUTLINE, zorder=12)
+def _credit(fig, ax, leg=None):
+    """Data credit in the figure margin, out of the data panel: right-aligned
+    just below the legend strip (or below the axes when there is no legend)."""
+    text = "Best-track data: NOAA/NHC · UCAR/RAL TCGP"
+    y = None
+    if leg is not None:
+        try:
+            fig.canvas.draw()
+            bb = leg.get_window_extent()
+            y = fig.transFigure.inverted().transform((0, bb.y0 - 6))[1]
+        except Exception:
+            y = None
+    if y is None:
+        y = max(ax.get_position().y0 - 0.115, 0.005)
+    fig.text(ax.get_position().x1, y, text, ha="right", va="top", fontsize=7,
+             color=BYLINE_GRAY, path_effects=TEXT_OUTLINE, zorder=12)
 
 
 def _save(fig, ax, out_path):
@@ -511,8 +523,8 @@ def _plot_empty_season(basin, year, out_path):
     ax.text(0.5, 0.47, f"Season ACE 0.0 through {end:%b %d %Y}",
             transform=ax.transAxes, ha="center", color="#D9D9D9", fontsize=10,
             path_effects=TEXT_OUTLINE)
-    _credit(ax)
     _outline_ticks(ax)
+    _credit(fig, ax)
     _apply_header(fig, f"{year} {BASIN_LONG[basin]} Cumulative ACE")
     _save(fig, ax, out_path)
     print(f"Success: season ACE {basin} {year} (0 storms, total 0.0) -> {out_path}")
@@ -640,9 +652,9 @@ def plot_season(basin, year, out_path, reflines=None):
                 color="#D9D9D9", fontsize=8.8, va="top",
                 path_effects=TEXT_OUTLINE)
 
-    _credit(ax)
     _outline_ticks(ax)
-    _bottom_glass_legend(fig, ax, handles, labels, colors)
+    leg = _bottom_glass_legend(fig, ax, handles, labels, colors)
+    _credit(fig, ax, leg)
     _apply_header(fig, f"{year} {BASIN_LONG[basin]} Cumulative ACE")
     _save(fig, ax, out_path)
     print(f"Success: season ACE {basin} {year} ({len(storms)} storms, "
@@ -732,9 +744,9 @@ def plot_storm(ids, out_path):
     ax.text(0.02, 0.98, hdr, transform=ax.transAxes, color="white",
             fontsize=12, va="top", path_effects=TEXT_OUTLINE, zorder=9)
 
-    _credit(ax)
     _outline_ticks(ax, ax2)
-    _bottom_glass_legend(fig, ax, handles, labels, colors)
+    leg = _bottom_glass_legend(fig, ax, handles, labels, colors)
+    _credit(fig, ax, leg)
     disp = (name or "INVEST").title()
     _apply_header(fig, f"{disp} Cumulative ACE ({sid})")
     _save(fig, ax, out_path)
