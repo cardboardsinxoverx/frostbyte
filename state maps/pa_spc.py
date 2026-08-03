@@ -14,7 +14,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (pa_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (pa_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pa_wx as base
 from pa_wx import (build_pa_base_map, fetch_and_plot_spc_outlooks,

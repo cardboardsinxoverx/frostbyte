@@ -16,7 +16,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (ms_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (ms_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ms_wx as base
 from ms_wx import (build_ms_base_map, load_nws_zone_lookup, get_nws_alerts,

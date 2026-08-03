@@ -16,7 +16,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (tn_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (tn_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tn_wx as base
 from tn_wx import (build_tn_base_map, load_nws_zone_lookup, get_nws_alerts,

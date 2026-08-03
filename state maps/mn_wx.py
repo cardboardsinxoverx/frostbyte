@@ -123,7 +123,10 @@ import pickle
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
 
-from smart_placement import resolve_label_placement, place_city_labels
+# Deterministic sat.py-style card slots: a pure function of the static
+# station geometry and the frame, never of the day's data or the drawn
+# card sizes -- so every run puts every card in the same place.
+from city_cards import plan_card_slots, make_card_annotation
 from fb_legend import attach_legend   # single-draw legend attach
 
 # LOCAL
@@ -668,10 +671,9 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
     sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
     legacy_img = None if fb_signs else generate_base_shield_image()
-    # Every stamped shield is hung off the axes so the city-card placer can
-    # treat them as fixed obstacles -- the cards are laid out at the very end
-    # of the map, long after this runs, and would otherwise settle on top of
-    # a marker that has nowhere left to slide.
+    # Registry of stamped shields on the axes. Nothing consults it since the
+    # city cards moved to fixed city_cards slots; kept as a cheap handle to
+    # the drawn markers.
     stamped = []
     ax._fb_shield_artists = stamped
 
@@ -1126,8 +1128,8 @@ SILENT_STATIONS = {
 # --- CITY LABEL LAYOUTS ---
 # 'ha' is live (it decides which way the reference-city badge reads) and so
 # is membership: a city absent from here draws no card at all. 'pos' is NOT
-# read by anything -- cards are seeded on the station dot with an
-# interior-biased alignment and then moved by the bounded placer. The values
+# read by anything -- cards take deterministic
+# slots hugging the station dot (see city_cards.plan_card_slots). The values
 # are kept because they are hand-tuned and would be the starting point if the
 # anchor is ever wired back up; they do not affect the map today.
 CUSTOM_LAYOUTS = {
@@ -2138,149 +2140,6 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None, day=1):
         logging.info(f"SPC categories active nationally but outside the frame: "
                      f"{sorted(active_labels - drawn_labels)}")
     return drawn_labels
-
-# --- Text Collision Resolver ---
-def _resolve_text_collisions(fig, ax, items, padding_px=2, max_iter=1000, pixel_step=2):
-    """
-    Iterative solver with a 'Leash'.
-    Moves text small amounts (2px) and refuses to move them if they
-    wander more than 40px from their original spot.
-    """
-    if not items:
-        return
-
-    # 1. Get renderer
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        return
-
-    # 2. Store original positions (The Leash Anchor)
-    # We map the artist object to its starting (x, y)
-    origins = {}
-    for entry in items:
-        artist = entry['item']
-        if isinstance(artist, AnnotationBbox):
-            origins[artist] = artist.xy
-        else:
-            origins[artist] = artist.get_position()
-
-    MAX_DIST = 40.0 # Maximum pixels an item can wander
-
-    # 3. Helper to get boxes
-    def get_box(item):
-        return item.get_window_extent(renderer=renderer).expanded(1.0, 1.0)
-
-    def boxes_overlap(b1, b2, pad=0):
-        return not (b1.x1 + pad < b2.x0 or b1.x0 - pad > b2.x1 or 
-                    b1.y1 + pad < b2.y0 or b1.y0 - pad > b2.y1)
-
-    # 4. Iteration Loop
-    for _ in range(max_iter):
-        moved = False
-        cached_boxes = [get_box(x['item']) for x in items]
-        
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                item_a = items[i]
-                item_b = items[j]
-                
-                # If both are fixed, skip
-                if item_a.get('fixed', False) and item_b.get('fixed', False):
-                    continue
-
-                b1 = cached_boxes[i]
-                b2 = cached_boxes[j]
-                
-                if boxes_overlap(b1, b2, pad=padding_px):
-                    # Calculate vector
-                    c1 = ((b1.x0 + b1.x1) / 2.0, (b1.y0 + b1.y1) / 2.0)
-                    c2 = ((b2.x0 + b2.x1) / 2.0, (b2.y0 + b2.y1) / 2.0)
-                    dx = c1[0] - c2[0]
-                    dy = c1[1] - c2[1]
-                    
-                    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
-                        dx, dy = np.random.uniform(-1, 1), np.random.uniform(-1, 1)
-                    
-                    norm = (dx**2 + dy**2)**0.5
-                    if norm == 0: norm = 1
-                    ux, uy = dx / norm, dy / norm
-                    
-                    # Logic: Determine who moves
-                    inv = ax.transData.inverted()
-                    
-                    # Target index and direction
-                    targets = [] # List of (index, dir_x, dir_y)
-                    
-                    if item_a.get('fixed', False):
-                        targets.append((j, -ux, -uy)) # Move B away
-                    elif item_b.get('fixed', False):
-                        targets.append((i, ux, uy))   # Move A away
-                    else:
-                        targets.append((i, ux/2, uy/2))   # Move A half
-                        targets.append((j, -ux/2, -uy/2)) # Move B half
-
-                    # Apply moves ONLY if within Leash
-                    for idx, dir_x, dir_y in targets:
-                        artist = items[idx]['item']
-                        
-                        # Calculate proposed move
-                        # Convert pixel step to data coordinates approx
-                        # Note: This is rough, but effective enough for repulsion
-                        # We use the inverse transform to get a delta
-                        
-                        # Current pos
-                        if isinstance(artist, AnnotationBbox): cur_pos = artist.xy
-                        else: cur_pos = artist.get_position()
-
-                        # Get shift in data coords
-                        p0 = inv.transform((0, 0))
-                        p1 = inv.transform((dir_x * pixel_step, dir_y * pixel_step))
-                        d_data_x, d_data_y = p1[0] - p0[0], p1[1] - p0[1]
-                        
-                        prop_x = cur_pos[0] + d_data_x
-                        prop_y = cur_pos[1] + d_data_y
-
-                        # CHECK LEASH (Distance from origin)
-                        orig_pos = origins[artist]
-                        # We compare in Data coords (rough approximation of distance)
-                        dist_sq = (prop_x - orig_pos[0])**2 + (prop_y - orig_pos[1])**2
-                        
-                        # 40 pixels in map coords is roughly 0.5 degrees, adjust as needed
-                        # Or just check simple boundary:
-                        if dist_sq < 0.5: # 0.5 degree leash (approx 35 miles)
-                            _apply_move(artist, (d_data_x, d_data_y))
-                            moved = True
-
-        if not moved:
-            break
-
-def _apply_move(artist, diff_data):
-    """Helper to apply movement to Text or AnnotationBbox and update leader lines."""
-    try:
-        if isinstance(artist, AnnotationBbox):
-            old_x, old_y = artist.xy
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.xy = new_pos
-        else:
-            old_x, old_y = artist.get_position()
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.set_position(new_pos)
-
-        # *** LEADER LINE UPDATE ***
-        # Checks if the artist has a 'leader_line' attribute attached
-        if hasattr(artist, 'leader_line'):
-            line = artist.leader_line
-            # Update the END point of the line (index 1) to the new box position
-            # The START point (index 0) remains at the station lat/lon
-            xdata = line.get_xdata()
-            ydata = line.get_ydata()
-            line.set_xdata([xdata[0], new_pos[0]])
-            line.set_ydata([ydata[0], new_pos[1]])
-            
-    except Exception as e:
-        pass
 
 def fetch_hrrr_ptype(extent):
     """
@@ -4707,7 +4566,6 @@ def generate_minnesota_weather_map():
     add_non_mn_veil(ax, MAP_EXTENT, clip_patch)
     print("Done. ✅")
 
-    _collision_items = []
 
     # ==========================================
     # 5. PLOT MESONET SQUARES (Border Optimized)
@@ -4801,7 +4659,6 @@ def generate_minnesota_weather_map():
         text_content = TextArea(icao, textprops=dict(fontsize=7, fontweight='bold', color='black', path_effects=[pe.withStroke(linewidth=2, foreground='white')]))
         ab = AnnotationBbox(text_content, (lon, lat), xybox=(0, -10), xycoords='data', boxcoords="offset points", frameon=False, pad=0.1, zorder=31)
         ax.add_artist(ab)
-        _collision_items.append({'item': ab, 'fixed': True})
 
     # ==========================================
     # 6. MAIN STATION LABELS (Full Ring Visibility Mode)
@@ -4848,6 +4705,19 @@ def generate_minnesota_weather_map():
                         path_effects=[pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()],
                         bbox=pill_bbox)
 
+    # Deterministic sat.py-style card slots: a pure function of the
+    # static station geometry and the frame, so each card lands in the
+    # same place on every run. The bottom-left corner is reserved for
+    # the two legends built below.
+    _card_slots = plan_card_slots(
+        {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
+         if d.get("name") in CUSTOM_LAYOUTS},
+        MAP_EXTENT, ax=ax,
+        card_pt=(170.0 * _CARD_FS, 80.0 * _CARD_FS), gap_pt=12.0,
+        priority=GLOW_CITIES,
+        reserved_axes_fracs=[(0.0, 0.0, 0.40, 0.30)],
+    )
+
     for icao, data in all_station_data.items():
         city_name = data.get("name")
         if not city_name or city_name not in CUSTOM_LAYOUTS: continue
@@ -4861,10 +4731,6 @@ def generate_minnesota_weather_map():
         circle = ax.scatter(base_lon, base_lat, facecolor=cat_color, edgecolor='black', s=175, lw=1.5, 
                             transform=ccrs.PlateCarree(), zorder=20, alpha=1.0, marker='o')
 
-        # 3. Collision Blocker
-        blocker = mpatches.Rectangle((base_lon - 0.1, base_lat - 0.1), 0.2, 0.2, transform=ccrs.PlateCarree(), alpha=0)
-        ax.add_patch(blocker)
-        _collision_items.append({'item': blocker, 'fixed': True})
 
         # --- CITY BADGE ---
         if city_name in GLOW_CITIES:
@@ -4959,25 +4825,12 @@ def generate_minnesota_weather_map():
         # Final stack with the City Name badge at the top
         master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=7)
 
-        # Seed the card adjacent to its station, biased toward the map INTERIOR
-        # (away from the nearest frame edge) so coastal/corner stations put their
-        # card inland and adjacent, never off-map; the placer then nudges it just
-        # off its own dot. No leader line.
-        _e = MAP_EXTENT
-        _fx = (base_lon - (_e[0] + _e[1]) / 2.0) / (_e[1] - _e[0])
-        _fy = (base_lat - (_e[2] + _e[3]) / 2.0) / (_e[3] - _e[2])
-        _bax = min(1.0, max(0.0, 0.5 + _fx * 1.6))
-        _bay = min(1.0, max(0.0, 0.5 + _fy * 1.6))
-        grid_ab = AnnotationBbox(master_packer, (base_lon, base_lat), xybox=(0, 0), xycoords='data',
-                                 boxcoords='offset points', box_alignment=(_bax, _bay),
-                                 frameon=False, pad=0.0, zorder=26)
-        grid_ab.anchor = (base_lon, base_lat)   # station dot = leader-line origin
+        # Deterministic slot: the card hugs its own station dot, direction
+        # chosen once from static geometry (see city_cards.plan_card_slots).
+        grid_ab = make_card_annotation(master_packer, (base_lon, base_lat),
+                                       _card_slots.get(city_name), zorder=26)
         ax.add_artist(grid_ab)
-        _collision_items.append({'item': grid_ab, 'fixed': False})
 
-    # Bounded, deterministic placement happens AFTER the two legends are built
-    # (below), so the placer can treat them as obstacles and never drop a city
-    # card under a legend.
 
     # WWA (Watches/Warnings/Advisories) polygons + the "Active Alerts" legend now
     # live on the dedicated ga_wwa.py map. Alerts are still fetched above so the
@@ -5014,7 +4867,7 @@ def generate_minnesota_weather_map():
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
-    # Registered as a fixed obstacle below so city cards reflow around it.
+    # Its corner is pre-reserved in plan_card_slots.
     leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=7,
                     bbox_to_anchor=(0.0, 0.0), facecolor='white', framealpha=0.9,
                     edgecolor=HEADER_ACCENT, fancybox=True, ncol=2,
@@ -5081,18 +4934,6 @@ def generate_minnesota_weather_map():
     attach_legend(ax, leg)
     attach_legend(ax, leg_flight)
 
-    # Both legends now exist: register them as fixed obstacles and run the
-    # bounded placer so no city card lands under a legend, and dense clusters
-    # get declumped (the refinement passes re-seat any card that still overlaps).
-    _collision_items.append({'item': leg, 'fixed': True})
-    _collision_items.append({'item': leg_flight, 'fixed': True})
-    # Highway shields join the layout as fixed obstacles (see
-    # draw_interstate_shields), so a town card slides off a marker
-    # instead of burying it.
-    _fixed_shields = [{'item': _a, 'fixed': True}
-                      for _a in getattr(ax, '_fb_shield_artists', [])]
-    place_city_labels(fig, ax, _collision_items + _fixed_shields, verbose=True,
-                      max_shift_frac=0.7, reserved_axes_fracs=[])
 
     # --- SAVE LOGIC ---
     try: 

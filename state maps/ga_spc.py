@@ -14,7 +14,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (ga_wx_old, smart_placement) importable no matter the CWD.
+# Make sibling modules (ga_wx_old, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ga_wx_old as base
 from ga_wx_old import (build_ga_base_map, fetch_and_plot_spc_outlooks,

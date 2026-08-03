@@ -14,7 +14,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (il_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (il_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import il_wx as base
 from il_wx import (build_il_base_map, fetch_and_plot_spc_outlooks,

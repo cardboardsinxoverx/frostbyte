@@ -93,6 +93,10 @@ import time
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
 from fb_legend import attach_legend   # single-draw legend attach
+# Deterministic sat.py-style card slots: a pure function of the static
+# station geometry and the frame, never of the day's data or the drawn
+# card sizes -- so every run puts every card in the same place.
+from city_cards import plan_card_slots, make_card_annotation
 
 # LOCAL
 
@@ -882,10 +886,9 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
     sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
     legacy_img = None if fb_signs else generate_base_shield_image()
-    # Every stamped shield is hung off the axes so the city-card placer can
-    # treat them as fixed obstacles -- the cards are laid out at the very end
-    # of the map, long after this runs, and would otherwise settle on top of
-    # a marker that has nowhere left to slide.
+    # Registry of stamped shields on the axes. Nothing consults it since the
+    # city cards moved to fixed city_cards slots; kept as a cheap handle to
+    # the drawn markers.
     stamped = []
     ax._fb_shield_artists = stamped
 
@@ -2156,133 +2159,6 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
 
     return active_labels
 
-# --- Text Collision Resolver ---
-def _resolve_text_collisions(fig, ax, items, padding_px=5, max_iter=1000, pixel_step=15):
-    """
-    Iterative solver to push text boxes apart and away from fixed points (Station Dots).
-    items: list of dicts {'item': artist, 'fixed': bool}
-    """
-    if not items:
-        return
-
-    # 1. Get renderer
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        # Fallback if canvas isn't ready
-        return
-
-    # 2. Helper to get display-space bounding boxes
-    def get_box(item):
-        return item.get_window_extent(renderer=renderer).expanded(1.0, 1.0)
-
-    def boxes_overlap(b1, b2, pad=0):
-        return not (b1.x1 + pad < b2.x0 or b1.x0 - pad > b2.x1 or 
-                    b1.y1 + pad < b2.y0 or b1.y0 - pad > b2.y1)
-
-    # 3. Iteration Loop
-    for _ in range(max_iter):
-        moved = False
-        
-        # Cache boxes for this iteration to speed up checks
-        cached_boxes = [get_box(x['item']) for x in items]
-        
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                item_a = items[i]
-                item_b = items[j]
-                
-                # If both are fixed, we can't do anything, skip
-                if item_a.get('fixed', False) and item_b.get('fixed', False):
-                    continue
-
-                b1 = cached_boxes[i]
-                b2 = cached_boxes[j]
-                
-                if boxes_overlap(b1, b2, pad=padding_px):
-                    # Calculate overlap center vectors
-                    c1 = ((b1.x0 + b1.x1) / 2.0, (b1.y0 + b1.y1) / 2.0)
-                    c2 = ((b2.x0 + b2.x1) / 2.0, (b2.y0 + b2.y1) / 2.0)
-                    
-                    dx = c1[0] - c2[0]
-                    dy = c1[1] - c2[1]
-                    
-                    # Add tiny jitter if perfectly stacked to force separation
-                    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
-                        dx, dy = np.random.uniform(-1, 1), np.random.uniform(-1, 1)
-                    
-                    norm = (dx**2 + dy**2)**0.5
-                    if norm == 0: norm = 1
-                    
-                    ux, uy = dx / norm, dy / norm
-                    
-                    # Logic: Determine who moves
-                    inv = ax.transData.inverted()
-                    
-                    # Case A: Item A is Fixed (Station Dot), Item B is Mobile (Text) -> Move B full step away
-                    if item_a.get('fixed', False):
-                        move_x, move_y = -ux * pixel_step, -uy * pixel_step
-                        target_idx = j
-                    
-                    # Case B: Item B is Fixed, Item A is Mobile -> Move A full step away
-                    elif item_b.get('fixed', False):
-                        move_x, move_y = ux * pixel_step, uy * pixel_step
-                        target_idx = i
-                        
-                    # Case C: Both Mobile -> Move both apart half step
-                    else:
-                        # Move A
-                        disp_a = inv.transform((c1[0] + ux * pixel_step/2, c1[1] + uy * pixel_step/2)) - inv.transform(c1)
-                        _apply_move(items[i]['item'], disp_a)
-                        
-                        # Move B
-                        disp_b = inv.transform((c2[0] - ux * pixel_step/2, c2[1] - uy * pixel_step/2)) - inv.transform(c2)
-                        _apply_move(items[j]['item'], disp_b)
-                        moved = True
-                        continue # Skip single move logic below
-
-                    # Apply Single Move (for Fixed vs Mobile cases)
-                    # Convert pixel displacement to data coordinates
-                    current_center_disp = (c1 if target_idx == i else c2)
-                    new_center_disp = (current_center_disp[0] + move_x, current_center_disp[1] + move_y)
-                    
-                    p0 = inv.transform(current_center_disp)
-                    p1 = inv.transform(new_center_disp)
-                    diff_data = (p1[0] - p0[0], p1[1] - p0[1])
-                    
-                    _apply_move(items[target_idx]['item'], diff_data)
-                    moved = True
-
-        if not moved:
-            break
-
-def _apply_move(artist, diff_data):
-    """Helper to apply movement to Text or AnnotationBbox and update leader lines."""
-    try:
-        if isinstance(artist, AnnotationBbox):
-            old_x, old_y = artist.xy
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.xy = new_pos
-        else:
-            old_x, old_y = artist.get_position()
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.set_position(new_pos)
-
-        # *** LEADER LINE UPDATE ***
-        # Checks if the artist has a 'leader_line' attribute attached
-        if hasattr(artist, 'leader_line'):
-            line = artist.leader_line
-            # Update the END point of the line (index 1) to the new box position
-            # The START point (index 0) remains at the station lat/lon
-            xdata = line.get_xdata()
-            ydata = line.get_ydata()
-            line.set_xdata([xdata[0], new_pos[0]])
-            line.set_ydata([ydata[0], new_pos[1]])
-            
-    except Exception as e:
-        pass
-
 def fetch_hrrr_ptype(extent):
     """
     Fetches HRRR 'Categorical' precipitation types.
@@ -3208,6 +3084,8 @@ def generate_georgia_weather_map():
         if station_blob: station_blob['station_id'] = icao
         if station_blob and station_blob.get('temp_f') is not None:
             merged = station_blob.copy(); merged['name'] = city_name
+            merged['lat'] = lat   # pin the dot to the known city coordinate, not the
+            merged['lon'] = lon   # API blob's lat/lon (which can be wrong/stale and drag the label off)
             all_station_data[icao] = merged
             city_ids_found.add(icao); city_ids_found.add(short_id)
 
@@ -3616,7 +3494,6 @@ def generate_georgia_weather_map():
     # ==========================================
     print("\n--- PLOTTING BROADCAST STYLE LABELS (STACKED VPACKER FIX) ---")
     logging.info("Plotting station text boxes...")
-    _collision_items = []
     GLOW_CITIES = ["Atlanta", "Savannah", "Augusta", "Columbus", "Macon"]
 
     # --- HELPERS FOR COLOR GLOW TEXT ---
@@ -3643,21 +3520,25 @@ def generate_georgia_weather_map():
     from metpy.calc import wind_components
     from metpy.units import units
 
+    # Deterministic sat.py-style card slots: a pure function of the
+    # static station geometry and the frame, so each card lands in the
+    # same place on every run. The lower-left legend stack and the
+    # upper-right Active Alerts corner are reserved.
+    _card_slots = plan_card_slots(
+        {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
+         if d.get("name") in CUSTOM_LAYOUTS},
+        MAP_EXTENT, ax=ax, card_pt=(150.0, 95.0), gap_pt=12.0,
+        priority=GLOW_CITIES,
+        reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
+                             (0.70, 0.88, 1.0, 1.0)],
+    )
+
     for icao, data in all_station_data.items():
         city_name = data.get("name")
         if not city_name or city_name not in CUSTOM_LAYOUTS: continue
-        
-        # --- 1. COORDINATES & LEADER LINES ---
-        layout = CUSTOM_LAYOUTS[city_name]
-        box_x, box_y = layout['pos']; box_ha = layout['ha']
+
+        # --- 1. COORDINATES ---
         base_lat, base_lon = data["lat"], data["lon"]
-        
-        # Draw Leader Line (Dotted Black with White Outline)
-        leader_line, = ax.plot([base_lon, box_x], [base_lat, box_y], 
-                               color='black', ls=':', lw=2.5, zorder=25,
-                               path_effects=[pe.withStroke(linewidth=4, foreground='white', alpha=0.7)])
-        
-        if clip_patch: leader_line.set_clip_path(clip_patch)
         
         # --- 2. STATION DOT (FLIGHT CATEGORY) ---
         f_cat = data.get("flight_cat", "N/A")
@@ -3666,11 +3547,6 @@ def generate_georgia_weather_map():
         circle = ax.scatter(base_lon, base_lat, facecolor=cat_color, edgecolor='black', s=175, lw=1.5, 
                             transform=ccrs.PlateCarree(), zorder=20, alpha=1.0, marker='o')
         if clip_patch: circle.set_clip_path(clip_patch)
-
-        # Invisible blocker for collision detection at the station point
-        blocker = mpatches.Rectangle((base_lon - 0.1, base_lat - 0.1), 0.2, 0.2, transform=ccrs.PlateCarree(), alpha=0)
-        ax.add_patch(blocker)
-        _collision_items.append({'item': blocker, 'fixed': True})
 
         # --- 3. WIND BARBS ---
         current_wind_spd = data.get("wind_spd") or 0 
@@ -3707,14 +3583,19 @@ def generate_georgia_weather_map():
         name_box = TextArea(city_name.upper(), textprops=name_props)
 
         # --- B. DATA BOX COMPONENTS ---
+        # 'M' placeholders for missing obs, matching the other state maps: a
+        # station that skips one field this hour still gets its card.
         temp_val = data.get("temp_f")
-        temp_str = f" {temp_val:.0f}° "
+        temp_str = f" {temp_val:.0f}° " if temp_val is not None else " M "
         temp_box = TextArea(temp_str, textprops=props_temp)
-        
-        dp_box = TextArea(f" DP {data.get('dew_point_f'):.0f}° ", textprops=props_dew)
-        
+
+        dwp_val = data.get("dew_point_f")
+        dp_box = TextArea(f" DP {dwp_val:.0f}° " if dwp_val is not None else " DP M ",
+                          textprops=props_dew)
+
         alt = data.get("alt_inHg"); tend_arrow = data.get("press_arrow", "")
-        alt_box = TextArea(f" {alt:.2f}\" {tend_arrow} ", textprops=props_alt)
+        alt_box = TextArea(f" {alt:.2f}\" {tend_arrow} " if alt is not None else f" M {tend_arrow}",
+                           textprops=props_alt)
 
         # Sky Condition
         cond = data.get("condition", " "); cond_short = cond.replace("Partially", "Partly").replace("Mostly", "Msly").replace("Storming", "Storms")
@@ -3758,22 +3639,11 @@ def generate_georgia_weather_map():
         master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=2)
 
         # --- E. DRAW ANNOTATION ---
-        grid_ab = AnnotationBbox(master_packer, (box_x, box_y), xybox=(0,0), xycoords='data', 
-                                 boxcoords='offset points', frameon=False, pad=0.0, zorder=26)
-        grid_ab.leader_line = leader_line
+        # Deterministic slot: the card hugs its own station dot, direction
+        # chosen once from static geometry (see city_cards.plan_card_slots).
+        grid_ab = make_card_annotation(master_packer, (base_lon, base_lat),
+                                       _card_slots.get(city_name), zorder=26)
         ax.add_artist(grid_ab)
-        
-        # Add to collision detection
-        _collision_items.append({'item': grid_ab, 'fixed': False})
-
-    # Run collision resolution after the loop finishes
-    # try:
-    #     _resolve_text_collisions(fig, ax, _collision_items, padding_px=10, pixel_step=20) 
-    #     if clip_patch: 
-    #         for it in _collision_items: 
-    #             try: it['item'].set_clip_path(clip_patch)
-    #             except: pass
-    # except: pass
 
     # ==========================================
     # 7. LEGENDS & SAVE

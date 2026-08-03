@@ -130,9 +130,10 @@ from shapely.geometry import Polygon, LineString
 from shapely.ops import unary_union
 from matplotlib.path import Path
 from matplotlib.patches import PathPatch
-# Bounded, hard-capped town-label placer (shared with ga_wx_old); replaces the
-# old resolve_label_placement that could fling cards into the wrong region.
-from smart_placement import place_city_labels
+# Deterministic sat.py-style card slots: a pure function of the static
+# station geometry and the frame, never of the day's data or the drawn
+# card sizes -- so every run puts every card in the same place.
+from city_cards import plan_card_slots, make_card_annotation
 from cartopy.mpl.path import shapely_to_path
 
 import pickle
@@ -1038,10 +1039,9 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
     sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
     legacy_img = None if fb_signs else generate_base_shield_image()
-    # Every stamped shield is hung off the axes so the city-card placer can
-    # treat them as fixed obstacles -- the cards are laid out at the very end
-    # of the map, long after this runs, and would otherwise settle on top of
-    # a marker that has nowhere left to slide.
+    # Registry of stamped shields on the axes. Nothing consults it since the
+    # city cards moved to fixed city_cards slots; kept as a cheap handle to
+    # the drawn markers.
     stamped = []
     ax._fb_shield_artists = stamped
 
@@ -1446,102 +1446,6 @@ def fetch_model_data(target_time_utc):
 
     return None
 
-def _resolve_text_collisions(fig, ax, items, padding_px=15, max_iter=1500, pixel_step=20):
-    """
-    Iterative solver to push text boxes apart. 
-    Aggressive settings: 15px padding, 20px step size.
-    """
-    if not items:
-        return
-
-    # 1. Get renderer
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        return
-
-    # 2. Helper to get boxes
-    def get_box(item):
-        return item.get_window_extent(renderer=renderer).expanded(1.0, 1.0)
-
-    def boxes_overlap(b1, b2, pad=0):
-        return not (b1.x1 + pad < b2.x0 or b1.x0 - pad > b2.x1 or 
-                    b1.y1 + pad < b2.y0 or b1.y0 - pad > b2.y1)
-
-    flattened = [{'item': it['item'], 'fixed': it.get('fixed', False)} for it in items]
-
-    for _ in range(max_iter):
-        moved = False
-        current_boxes = [get_box(f['item']) for f in flattened]
-
-        for i in range(len(flattened)):
-            for j in range(i + 1, len(flattened)):
-                item_a = flattened[i]
-                item_b = flattened[j]
-                
-                # If both fixed, skip
-                if item_a['fixed'] and item_b['fixed']: continue
-
-                b1 = current_boxes[i]
-                b2 = current_boxes[j]
-                
-                if boxes_overlap(b1, b2, pad=padding_px):
-                    # Calculate repulsion vector
-                    c1 = ((b1.x0 + b1.x1) / 2.0, (b1.y0 + b1.y1) / 2.0)
-                    c2 = ((b2.x0 + b2.x1) / 2.0, (b2.y0 + b2.y1) / 2.0)
-                    
-                    dx = c1[0] - c2[0]
-                    dy = c1[1] - c2[1]
-                    
-                    # Jitter if perfectly stacked
-                    if abs(dx) < 1e-3 and abs(dy) < 1e-3: 
-                        dx = np.random.uniform(-1, 1)
-                        dy = np.random.uniform(-1, 1)
-                    
-                    norm = (dx**2 + dy**2)**0.5
-                    if norm == 0: norm = 1
-                    ux, uy = dx / norm, dy / norm
-                    
-                    # Logic: Who moves?
-                    inv = ax.transData.inverted()
-                    
-                    # A is Fixed -> Move B away
-                    if item_a['fixed']:
-                        move_x, move_y = -ux * pixel_step, -uy * pixel_step
-                        target_idx = j
-                        
-                    # B is Fixed -> Move A away
-                    elif item_b['fixed']:
-                        move_x, move_y = ux * pixel_step, uy * pixel_step
-                        target_idx = i
-                        
-                    # Both Mobile -> Move both
-                    else:
-                        # Move A
-                        p0_a = inv.transform(c1)
-                        p1_a = inv.transform((c1[0] + ux * pixel_step/2, c1[1] + uy * pixel_step/2))
-                        _apply_move(item_a['item'], (p1_a[0]-p0_a[0], p1_a[1]-p0_a[1]))
-                        
-                        # Move B
-                        p0_b = inv.transform(c2)
-                        p1_b = inv.transform((c2[0] - ux * pixel_step/2, c2[1] - uy * pixel_step/2))
-                        _apply_move(item_b['item'], (p1_b[0]-p0_b[0], p1_b[1]-p0_b[1]))
-                        
-                        moved = True
-                        continue
-
-                    # Apply Single Move
-                    curr_c = c1 if target_idx == i else c2
-                    p0 = inv.transform(curr_c)
-                    p1 = inv.transform((curr_c[0] + move_x, curr_c[1] + move_y))
-                    
-                    _apply_move(flattened[target_idx]['item'], (p1[0]-p0[0], p1[1]-p0[1]))
-                    moved = True
-        
-        if not moved:
-            break
-
 # --- FEELS LIKE CALCULATOR ---
 def calculate_feels_like(temp_f, dew_f, wind_speed_kts):
     """Calculates Heat Index or Wind Chill based on simplified NWS formulas."""
@@ -1629,411 +1533,6 @@ def calculate_flight_category(sky_cover_pct, precip_prob):
         return "MVFR"
         
     return "VFR"
-
-# ======================================================================
-# SMART LABEL PLACEMENT ENGINE (candidate-slot solver) -- inlined
-# Replaces the force-directed _resolve_text_collisions approach.
-# Uses numpy (np) and AnnotationBbox already imported above.
-# ======================================================================
-# ----------------------------------------------------------------------
-# small rectangle helpers (everything is [x0, y0, x1, y1] in display px)
-# ----------------------------------------------------------------------
-def _rect_from_extent(ext):
-    return [ext.x0, ext.y0, ext.x1, ext.y1]
-
-
-def _overlap_area(a, b, pad=0.0):
-    """Overlap area of two rects, inflating each by `pad` px. 0 if disjoint."""
-    ax0, ay0, ax1, ay1 = a[0] - pad, a[1] - pad, a[2] + pad, a[3] + pad
-    bx0, by0, bx1, by1 = b
-    dx = min(ax1, bx1) - max(ax0, bx0)
-    dy = min(ay1, by1) - max(ay0, by0)
-    if dx <= 0 or dy <= 0:
-        return 0.0
-    return dx * dy
-
-
-def _inside(rect, frame):
-    """True if rect is fully inside frame."""
-    return (rect[0] >= frame[0] and rect[1] >= frame[1] and
-            rect[2] <= frame[2] and rect[3] <= frame[3])
-
-
-def _centered_rect(cx, cy, w, h):
-    return [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0]
-
-
-def _display_box(item, renderer):
-    """Window extent in display coords for Text / AnnotationBbox / Patch."""
-    try:
-        return _rect_from_extent(item.get_window_extent(renderer=renderer))
-    except Exception:
-        # Fallback for patches that don't implement get_window_extent cleanly
-        try:
-            tb = item.get_path().get_extents()
-            disp = item.get_transform().transform(
-                [(tb.x0, tb.y0), (tb.x1, tb.y1)])
-            x0, y0 = disp[0]
-            x1, y1 = disp[1]
-            return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
-        except Exception:
-            return None
-
-
-# ----------------------------------------------------------------------
-# main entry point
-# ----------------------------------------------------------------------
-def resolve_label_placement(
-    fig, ax, items,
-    margin_px=8,            # keep this many px between any box and the frame edge
-    pad_px=6,               # min gap enforced between any two boxes
-    n_directions=16,        # candidate ring resolution around each station
-    radius_steps=(0.55, 0.9, 1.35, 1.9, 2.6),  # ring radii (× base offset)
-    w_station=1.0,          # cost weight: distance of box from its station
-    w_pref=0.7,             # cost weight: distance of box from your hand-tuned pos
-    keep_preferred_if_clear=True,
-    reserved_axes_fracs=None,
-    refine_passes=1,
-    verbose=False,
-):
-    """
-    items: list of dicts {'item': artist, 'fixed': bool}. Movable items
-           (fixed=False) should be AnnotationBbox and SHOULD carry:
-              artist.anchor   = (lon, lat)  -> station the label belongs to
-              artist.leader_line (optional) -> dotted line to update
-           If artist.anchor is missing it's read from the leader line origin,
-           and failing that from the box's current position.
-
-    reserved_axes_fracs: list of (x0, y0, x1, y1) rectangles in AXES-FRACTION
-           (0..1) that boxes must avoid — use this to fence off your legends.
-           Defaults below match the three corner legends on the GA map; tune to
-           taste. Set to [] to disable.
-    """
-    if not items:
-        return
-
-    if reserved_axes_fracs is None:
-        reserved_axes_fracs = [
-            (0.575, 0.795, 1.0, 1.0),   # upper-right: static symbol key
-            (0.0, 0.93, 0.175, 1.0),    # upper-left: Active Alerts box
-            (0.0, 0.0, 0.205, 0.175),   # lower-left: Station Flight Rules box
-        ]
-
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        return
-
-    # --- frame (allowed region) in display coords, shrunk by margin ---
-    fext = ax.get_window_extent(renderer=renderer)
-    frame = [fext.x0 + margin_px, fext.y0 + margin_px,
-             fext.x1 - margin_px, fext.y1 - margin_px]
-
-    # --- static forbidden rects: legend corners + every fixed item ---
-    forbidden = []
-    for (fx0, fy0, fx1, fy1) in reserved_axes_fracs:
-        (dx0, dy0) = ax.transAxes.transform((fx0, fy0))
-        (dx1, dy1) = ax.transAxes.transform((fx1, fy1))
-        forbidden.append([min(dx0, dx1), min(dy0, dy1),
-                          max(dx0, dx1), max(dy0, dy1)])
-
-    for entry in items:
-        if entry.get('fixed', False):
-            box = _display_box(entry['item'], renderer)
-            if box is not None:
-                forbidden.append(box)
-
-    # --- gather movable labels ---
-    movers = []
-    for entry in items:
-        if entry.get('fixed', False):
-            continue
-        art = entry['item']
-        box = _display_box(art, renderer)
-        if box is None:
-            continue
-        w = box[2] - box[0]
-        h = box[3] - box[1]
-
-        # TRUE box center (from the rendered extent) in display coords
-        center_meas = np.array([(box[0] + box[2]) / 2.0,
-                                (box[1] + box[3]) / 2.0])
-
-        # The artist's .xy/.position is the alignment ANCHOR, which is only the
-        # center when box_alignment is (0.5, 0.5). For left/right-aligned boxes
-        # it sits on an edge. Capture the constant anchor->center offset so we
-        # can place by center and write back the correct anchor.
-        if isinstance(art, AnnotationBbox):
-            anchor_pt = np.array(ax.transData.transform(art.xy), dtype=float)
-        else:
-            anchor_pt = np.array(ax.transData.transform(art.get_position()),
-                                 dtype=float)
-        align_offset = center_meas - anchor_pt
-        pref_disp = center_meas
-
-        # anchor (station) in display coords
-        anchor = getattr(art, 'anchor', None)
-        if anchor is None and hasattr(art, 'leader_line'):
-            xd = art.leader_line.get_xdata()
-            yd = art.leader_line.get_ydata()
-            anchor = (xd[0], yd[0])
-        if anchor is None:
-            anchor = art.xy if isinstance(art, AnnotationBbox) else art.get_position()
-        anchor_disp = ax.transData.transform(anchor)
-
-        movers.append({
-            'art': art, 'w': w, 'h': h,
-            'pref': np.array(pref_disp, dtype=float),
-            'anchor': np.array(anchor_disp, dtype=float),
-            'align_offset': align_offset,
-        })
-
-    if not movers:
-        return
-
-    # --- place hardest first: densest neighbourhoods, then biggest boxes ---
-    def density(m):
-        return sum(1 for o in movers
-                   if o is not m and np.hypot(*(o['anchor'] - m['anchor'])) < 140)
-    movers.sort(key=lambda m: (density(m), m['w'] * m['h']), reverse=True)
-
-    placed = list(forbidden)        # rects already occupied
-    assignments = {}                # id(art) -> chosen center (display)
-
-    def candidates(m):
-        """Yield candidate centers (display coords), best-intent first."""
-        base = max(np.hypot(*(m['pref'] - m['anchor'])),  # honour hand-tuned dist
-                   0.6 * np.hypot(m['w'], m['h']))        # ...but at least clear the dot
-        pref_dir = m['pref'] - m['anchor']
-        nrm = np.hypot(*pref_dir)
-        start_ang = np.arctan2(pref_dir[1], pref_dir[0]) if nrm > 1e-6 else 0.0
-
-        # 1) the user's hand-tuned spot first
-        yield m['pref']
-        # 2) a ring, swept outward from the preferred direction
-        for r in radius_steps:
-            for k in range(n_directions):
-                # alternate +/- around the preferred bearing so we stay close to intent
-                step = ((k + 1) // 2) * (2 * np.pi / n_directions)
-                ang = start_ang + (step if k % 2 else -step)
-                cx = m['anchor'][0] + base * r * np.cos(ang)
-                cy = m['anchor'][1] + base * r * np.sin(ang)
-                yield np.array([cx, cy])
-
-    def cost(m, center):
-        return (w_station * np.hypot(*(center - m['anchor'])) +
-                w_pref * np.hypot(*(center - m['pref'])))
-
-    def best_slot(m, occupied):
-        best, best_cost = None, None
-        soft_best, soft_cost = None, None   # least-bad fallback if nothing is clean
-        for c in candidates(m):
-            rect = _centered_rect(c[0], c[1], m['w'], m['h'])
-            if not _inside(rect, frame):
-                continue  # never allow off-frame
-            ov = sum(_overlap_area(rect, p, pad=pad_px) for p in occupied)
-            cst = cost(m, c)
-            if ov == 0:
-                if best_cost is None or cst < best_cost:
-                    best, best_cost = c, cst
-            penalised = cst + ov * 5.0
-            if soft_cost is None or penalised < soft_cost:
-                soft_best, soft_cost = c, penalised
-        if best is not None:
-            return best, True
-        return soft_best, False
-
-    for m in movers:
-        c, clean = best_slot(m, placed)
-        if c is None:
-            c = m['pref']            # absolute last resort
-        if keep_preferred_if_clear and clean:
-            # if the original preferred slot itself is clean, keep it verbatim
-            pref_rect = _centered_rect(m['pref'][0], m['pref'][1], m['w'], m['h'])
-            if _inside(pref_rect, frame) and \
-               sum(_overlap_area(pref_rect, p, pad=pad_px) for p in placed) == 0:
-                c = m['pref']
-        assignments[id(m['art'])] = c
-        placed.append(_centered_rect(c[0], c[1], m['w'], m['h']))
-
-    # --- optional refinement: re-seat each label against the FINAL layout ---
-    for _ in range(max(0, refine_passes)):
-        changed = False
-        for m in movers:
-            others = [r for k, r in
-                      ((id(o['art']), _centered_rect(*assignments[id(o['art'])],
-                                                     o['w'], o['h']))
-                       for o in movers) if k != id(m['art'])]
-            c, clean = best_slot(m, forbidden + others)
-            if c is not None:
-                old = assignments[id(m['art'])]
-                if np.hypot(*(c - old)) > 0.5:
-                    assignments[id(m['art'])] = c
-                    changed = True
-        if not changed:
-            break
-
-    # --- write positions back to the artists + fix the leader lines ---
-    inv = ax.transData.inverted()
-    for m in movers:
-        c = assignments[id(m['art'])]
-        # convert desired CENTER back to the artist's anchor by removing offset
-        anchor_disp = c - m['align_offset']
-        new_xy = inv.transform(anchor_disp)
-        art = m['art']
-        try:
-            if isinstance(art, AnnotationBbox):
-                art.xy = (new_xy[0], new_xy[1])
-            else:
-                art.set_position((new_xy[0], new_xy[1]))
-            if hasattr(art, 'leader_line'):
-                ln = art.leader_line
-                xd, yd = ln.get_xdata(), ln.get_ydata()
-                ln.set_xdata([xd[0], new_xy[0]])
-                ln.set_ydata([yd[0], new_xy[1]])
-        except Exception:
-            pass
-
-    if verbose:
-        # report any residual overlaps so you can see it actually worked
-        rects = [_centered_rect(*assignments[id(m['art'])], m['w'], m['h'])
-                 for m in movers]
-        bad = 0
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                if _overlap_area(rects[i], rects[j]) > 1:
-                    bad += 1
-        offframe = sum(0 if _inside(r, frame) else 1 for r in rects)
-        print(f"[placement] {len(movers)} labels, "
-              f"{bad} residual overlaps, {offframe} off-frame")
-
-
-def _resolve_text_collisions(fig, ax, items, padding_px=5, max_iter=1000, pixel_step=15):
-    """
-    Iterative solver to push text boxes apart and away from fixed points (Station Dots).
-    items: list of dicts {'item': artist, 'fixed': bool}
-    """
-    if not items:
-        return
-
-    # 1. Get renderer
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        # Fallback if canvas isn't ready
-        return
-
-    # 2. Helper to get display-space bounding boxes
-    def get_box(item):
-        return item.get_window_extent(renderer=renderer).expanded(1.0, 1.0)
-
-    def boxes_overlap(b1, b2, pad=0):
-        return not (b1.x1 + pad < b2.x0 or b1.x0 - pad > b2.x1 or 
-                    b1.y1 + pad < b2.y0 or b1.y0 - pad > b2.y1)
-
-    # 3. Iteration Loop
-    for _ in range(max_iter):
-        moved = False
-        
-        # Cache boxes for this iteration to speed up checks
-        cached_boxes = [get_box(x['item']) for x in items]
-        
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                item_a = items[i]
-                item_b = items[j]
-                
-                # If both are fixed, we can't do anything, skip
-                if item_a.get('fixed', False) and item_b.get('fixed', False):
-                    continue
-
-                b1 = cached_boxes[i]
-                b2 = cached_boxes[j]
-                
-                if boxes_overlap(b1, b2, pad=padding_px):
-                    # Calculate overlap center vectors
-                    c1 = ((b1.x0 + b1.x1) / 2.0, (b1.y0 + b1.y1) / 2.0)
-                    c2 = ((b2.x0 + b2.x1) / 2.0, (b2.y0 + b2.y1) / 2.0)
-                    
-                    dx = c1[0] - c2[0]
-                    dy = c1[1] - c2[1]
-                    
-                    # Add tiny jitter if perfectly stacked to force separation
-                    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
-                        dx, dy = np.random.uniform(-1, 1), np.random.uniform(-1, 1)
-                    
-                    norm = (dx**2 + dy**2)**0.5
-                    if norm == 0: norm = 1
-                    
-                    ux, uy = dx / norm, dy / norm
-                    
-                    # Logic: Determine who moves
-                    inv = ax.transData.inverted()
-                    
-                    # Case A: Item A is Fixed (Station Dot), Item B is Mobile (Text) -> Move B full step away
-                    if item_a.get('fixed', False):
-                        move_x, move_y = -ux * pixel_step, -uy * pixel_step
-                        target_idx = j
-                    
-                    # Case B: Item B is Fixed, Item A is Mobile -> Move A full step away
-                    elif item_b.get('fixed', False):
-                        move_x, move_y = ux * pixel_step, uy * pixel_step
-                        target_idx = i
-                        
-                    # Case C: Both Mobile -> Move both apart half step
-                    else:
-                        # Move A
-                        disp_a = inv.transform((c1[0] + ux * pixel_step/2, c1[1] + uy * pixel_step/2)) - inv.transform(c1)
-                        _apply_move(items[i]['item'], disp_a)
-                        
-                        # Move B
-                        disp_b = inv.transform((c2[0] - ux * pixel_step/2, c2[1] - uy * pixel_step/2)) - inv.transform(c2)
-                        _apply_move(items[j]['item'], disp_b)
-                        moved = True
-                        continue # Skip single move logic below
-
-                    # Apply Single Move (for Fixed vs Mobile cases)
-                    # Convert pixel displacement to data coordinates
-                    current_center_disp = (c1 if target_idx == i else c2)
-                    new_center_disp = (current_center_disp[0] + move_x, current_center_disp[1] + move_y)
-                    
-                    p0 = inv.transform(current_center_disp)
-                    p1 = inv.transform(new_center_disp)
-                    diff_data = (p1[0] - p0[0], p1[1] - p0[1])
-                    
-                    _apply_move(items[target_idx]['item'], diff_data)
-                    moved = True
-
-        if not moved:
-            break
-
-def _apply_move(artist, diff_data):
-    """Helper to apply movement to Text or AnnotationBbox and update leader lines."""
-    try:
-        if isinstance(artist, AnnotationBbox):
-            old_x, old_y = artist.xy
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.xy = new_pos
-        else:
-            old_x, old_y = artist.get_position()
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.set_position(new_pos)
-
-        # *** LEADER LINE UPDATE ***
-        # Checks if the artist has a 'leader_line' attribute attached
-        if hasattr(artist, 'leader_line'):
-            line = artist.leader_line
-            # Update the END point of the line (index 1) to the new box position
-            # The START point (index 0) remains at the station lat/lon
-            xdata = line.get_xdata()
-            ydata = line.get_ydata()
-            line.set_xdata([xdata[0], new_pos[0]])
-            line.set_ydata([ydata[0], new_pos[1]])
-            
-    except Exception as e:
-        pass
 
 def fetch_and_plot_topography(ax, extent):
     """
@@ -2563,7 +2062,6 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     warnings.filterwarnings("ignore")
     
     GLOW_CITIES = ["Denver", "Colorado Springs", "Fort Collins", "Greeley", "Pueblo", "Grand Junction"]
-    _collision_items = [] 
     
     ICON_DIR = _os.path.join(fb_paths.BASE_DIR, 'icons', 'new icons')
     CONDITION_TO_FILENAME = {
@@ -2771,6 +2269,18 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         t_da = forecast_data_dict['temp'].squeeze()
         data_crs = t_da.metpy.cartopy_crs
         
+        # Deterministic sat.py-style card slots: a pure function of the
+        # static city geometry and the frame, so each card lands in the
+        # same place on every run. The legend corners are reserved so no
+        # card hides under them.
+        _card_slots = plan_card_slots(
+            {c: tuple(ld['pos']) for c, ld in CITIES.items()},
+            MAP_EXTENT, ax=ax, card_pt=(135.0, 80.0), gap_pt=12.0,
+            priority=GLOW_CITIES,
+            reserved_axes_fracs=[(0.0, 0.86, 0.32, 1.0),   # main legend (upper left)
+                                 (0.78, 0.0, 1.0, 0.18)],  # flight rules (lower right)
+        )
+
         for city, layout_data in CITIES.items():
             lon, lat = layout_data['pos']
             if not (MAP_EXTENT[0]-0.5 < lon < MAP_EXTENT[1]+0.5 and MAP_EXTENT[2]-0.5 < lat < MAP_EXTENT[3]+0.5): 
@@ -2793,8 +2303,6 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             w_dir = get_val('wind_dir')
             sky = get_val('sky')
             dew = get_val('dew')
-            bx, by = layout_data['pos']
-            ha = layout_data['ha']
             
             
             f_cat = calculate_flight_category(sky, pop)
@@ -2807,9 +2315,6 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
                 safe_clip(ax.barbs(lon, lat, u.m, v.m, length=7, pivot='tip', zorder=21, color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree()))
             except: pass
             
-            blocker = mpatches.Rectangle((lon-0.125, lat-0.125), 0.25, 0.25, transform=ccrs.PlateCarree(), alpha=0)
-            ax.add_patch(blocker)
-            _collision_items.append({'item': blocker, 'fixed': True})
 
             if city in GLOW_CITIES:
                 name_props = dict(color='white', fontsize=10, fontweight='bold', path_effects=[pe.SimplePatchShadow(offset=(1.5, -1.5), shadow_rgbFace='black', alpha=0.5), pe.withStroke(linewidth=4, foreground="#FF0044", alpha=0.8), pe.withStroke(linewidth=1.2, foreground='black'), pe.Normal()], bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black', edgecolor='#FF0044', linewidth=2.0, alpha=1.0))
@@ -2861,41 +2366,22 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
 
             master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=7)
 
-            # Seed the card adjacent to its station, biased toward the map INTERIOR
-            # (away from the nearest frame edge) so coastal/corner stations put their
-            # card inland and adjacent, never off-map; the placer then nudges it just
-            # off its own dot. No leader line.
-            _e = MAP_EXTENT
-            _fx = (lon - (_e[0] + _e[1]) / 2.0) / (_e[1] - _e[0])
-            _fy = (lat - (_e[2] + _e[3]) / 2.0) / (_e[3] - _e[2])
-            _bax = min(1.0, max(0.0, 0.5 + _fx * 1.6))
-            _bay = min(1.0, max(0.0, 0.5 + _fy * 1.6))
-            grid_ab = AnnotationBbox(master_packer, (bx, by), xybox=(0,0), xycoords='data',
-                                     boxcoords='offset points', box_alignment=(_bax, _bay),
-                                     frameon=False, pad=0.0, zorder=26)
-            grid_ab.anchor = (lon, lat)   # station for smart placement
+            # Deterministic slot: the card hugs its own station dot, direction
+            # chosen once from static geometry (see city_cards.plan_card_slots).
+            grid_ab = make_card_annotation(master_packer, (lon, lat),
+                                           _card_slots.get(city), zorder=26)
             ax.add_artist(grid_ab)
-            _collision_items.append({'item': grid_ab, 'fixed': False})
 
     # --- LEGENDS: mirror co_wx.py's layout -- main key flush in the top-left
     #     corner of the map frame, Station Flight Rules flush bottom-right
-    #     (watermark moves to 'tr' to match).  Extents are MEASURED after
-    #     placement and fed to the city-card placer as keep-out rects.
+    #     (watermark moves to 'tr' to match).  The legend corners are
+    #     pre-reserved in plan_card_slots, so no card sits under them.
     legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='MSLP (NAM)'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
     leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=8, bbox_to_anchor=(0.0, 1.0), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.7, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
     leg.set_zorder(100)
     for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
     attach_legend(ax, leg)
 
-    # Renderer for measuring legend extents (keep-out rects below).
-    try:
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    inv = ax.transAxes.inverted()
-    mb = leg.get_window_extent(renderer)
-    (m_x0, m_y0), (m_x1, m_y1) = inv.transform([(mb.x0, mb.y0), (mb.x1, mb.y1)])
 
     flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=10, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
     flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=10, mec='black', mfc='black', label='Wind Direction'))
@@ -2907,22 +2393,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
     attach_legend(ax, leg_flight)
 
-    fb = leg_flight.get_window_extent(renderer)
-    (f_x0, f_y0), (f_x1, f_y1) = inv.transform([(fb.x0, fb.y0), (fb.x1, fb.y1)])
 
-    try:
-        # Bounded, deterministic placement: each card starts at its hand-tuned
-        # CITIES['pos'] and is only nudged a small, hard-capped amount to clear
-        # overlaps, so a card can never drift into the wrong part of the state.
-        # Legend keep-out rects come from the measured extents above.
-        pad = 0.005
-        place_city_labels(
-            fig, ax, _collision_items, verbose=True, max_shift_frac=0.7,
-            reserved_axes_fracs=[(m_x0 - pad, m_y0 - pad, m_x1 + pad, m_y1 + pad),   # main legend (top-left)
-                                 (f_x0 - pad, f_y0 - pad, f_x1 + pad, f_y1 + pad)],  # flight rules (bottom-right)
-        )
-    except Exception as e:
-        logging.warning(f"Collision resolution failed: {e}")
 
     # FrostByte watermark: top-right (same as co_wx.py) -- the Station Flight
     # Rules legend owns this map's bottom-right corner now.

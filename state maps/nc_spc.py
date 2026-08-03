@@ -14,7 +14,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (nc_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (nc_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nc_wx as base
 from nc_wx import (build_nc_base_map, fetch_and_plot_spc_outlooks,
