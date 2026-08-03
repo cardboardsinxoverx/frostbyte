@@ -8550,8 +8550,37 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
     (dry-white BuGn, seismic's center) and read as one more road among the
     white interstates, and one consistent rule -- the solid black-on-white
     line is always pressure/height -- beats per-chart conventions. The old
-    white-on-black look remains available via the color knobs."""
+    white-on-black look remains available via the color knobs.
+
+    The caller's ``levels`` set the interval and phase only; the span is
+    extended here to cover the smoothed field. Every product passes a fixed
+    climatological band, and any center deeper (or higher) than the band's end
+    simply lost its inner contours -- a sub-980 typhoon core drew as a blank
+    eye on the WPac surface chart."""
     smoothed_p = gaussian_filter(grid_p, sigma=3.0)
+
+    levels = np.asarray(levels, dtype=float)
+    if levels.size >= 2 and np.isfinite(smoothed_p).any():
+        step = levels[1] - levels[0]
+        lo, hi = np.nanmin(smoothed_p), np.nanmax(smoothed_p)
+
+        def _rungs(gap):
+            # Beyond-band rungs keep the caller's step, doubling it while the
+            # extension would run past 8 lines: a 946 mb typhoon core under a
+            # 980-floored 2 mb band means 17 extra rings inside ~1.5 deg,
+            # which merges into a solid disc at chart scale. Analysts drop
+            # intermediate isobars in tight gradients; same rule here.
+            s = step
+            while gap / s > 8:
+                s *= 2
+            return s, int(np.ceil(gap / s))
+
+        if lo < levels[0]:
+            s, n = _rungs(levels[0] - lo)
+            levels = np.concatenate([levels[0] - s * np.arange(n, 0, -1), levels])
+        if hi > levels[-1]:
+            s, n = _rungs(hi - levels[-1])
+            levels = np.concatenate([levels, levels[-1] + s * np.arange(1, n + 1)])
 
     cs = ax.contour(grid_x, grid_y, smoothed_p, levels=levels,
                     colors=line_color, linewidths=linewidth, zorder=2.0, transform=ccrs.PlateCarree())
