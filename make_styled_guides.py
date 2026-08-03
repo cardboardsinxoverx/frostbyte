@@ -57,9 +57,12 @@ GUIDE_DIR = os.path.join(ROOT, "GUIDES")
 BATHY_DOCS = "/media/evan/Main/bathy/docs"
 
 # The user-guide palette values the figures need (docs/guides/_frostguide.tex).
-INK = "#16202B"      # frostink
-SLATE = "#2E3B47"    # frostslate
-RULE = "#9CC6E4"     # frostrule
+# These MUST track the \definecolor values there: the ramps are dropped into
+# the page as figures, so a stale value here shows up as tick labels and
+# hairlines in the old palette sitting inside a retuned page.
+INK = "#1E1E1E"      # frostink
+SLATE = "#47535F"    # frostslate
+RULE = "#8FB6F2"     # frostrule
 MAGENTA = "#B3238D"  # the tropo duct marker, readable on white
 
 GUIDES = ["radiowx_guide", "bathy_guide"]

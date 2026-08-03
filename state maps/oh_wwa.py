@@ -16,7 +16,7 @@ import os
 import sys
 import logging
 
-# Make sibling modules (oh_wx, smart_placement) importable no matter the CWD.
+# Make sibling modules (oh_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oh_wx as base
 from oh_wx import (build_oh_base_map, load_nws_zone_lookup, get_nws_alerts,

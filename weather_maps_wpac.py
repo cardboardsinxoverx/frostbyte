@@ -1031,6 +1031,7 @@ def run_mslp():
 
     if g_p is not None:
         # Tropical MSLP is a tight band; 2 mb isobars from ~996-1016 read well.
+        # draw_isobars extends the span itself when a TC core runs deeper.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(980, 1040, 2), fmt='%d mb')
 
     if g_temp is not None:

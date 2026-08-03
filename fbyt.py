@@ -319,6 +319,34 @@ SPINUP_FLOOR = 0.25            # floor on the up-rate fraction at invest strengt
 # mature storm's RI headroom (>= 55 kt by V=75) stays effectively unlimited in practice.
 # RI_CAP_MAX_KT_D = None disables the cap entirely (pre-2026-07-24 behavior).
 RI_CAP_BASE_KT_D = 8.0         # max kt/day at/below SPINUP_V0 (genesis consolidation pace)
+# --- observed-trend gates (round 9: the phase-decomposition fix) ----------------------
+# The 2026-08-03 by-phase decomposition (fbyt_verify report --by-phase, 10 storms / 137
+# FBYT forecasts) shows the intensity error is a LAG, not a level: -17/-28 kt bias at
+# f036-f048 on records where the storm was OBSERVED intensifying, while WP12's decay
+# phase verifies +5..+18 too strong. One brake constant cannot carry both signs at the
+# same V -- XS5 (global) and XS9 (V-pivot) proved that empirically. These knobs instead
+# gate TRANSIENT corrections on the storm's observed pre-init 24-h trend
+# (init['v_trend24'], kt/24h; b-deck in replay, CARQ t-24 operationally), fading with
+# lead (e-fold TREND_EFOLD_H) as persistence information dies. All OFF by default
+# (None): an init without the key -- every live caller today -- is byte-identical.
+TREND_EFOLD_H = 36.0           # persistence e-folding (h) shared by every trend gate
+TREND_DEAD_KT24 = 0.0          # |observed trend| at/below which every gate stays CLOSED
+                               #   (XDV6: a slow-drifting invest -- AL02 +5-10 kt/24h --
+                               #   must not open a gate built for 20-45 kt/24h RI signal)
+TREND_FULL_KT24 = 15.0         # |observed trend| at which a gate reaches full strength
+TREND_BRAKE_W = None           # XDV1: blend weight toward the XS9-pivot brake, applied
+TREND_BRAKE_A = 1.63           #   only while observed intensifying. Endpoint params ==
+TREND_BRAKE_B = 0.012          #   XS9 (pivot about V=40, tripled slope, floor 0.35) --
+TREND_BRAKE_MIN = 0.65         #   the relief XS9 applied unconditionally, now gated on
+TREND_BRAKE_FLOOR = 0.35       #   the storm demonstrating organization. None = off.
+TREND_KAPPA_UP = None          # XDV2/4/5: relaxation-rate boost (and RI-cap scale, up
+TREND_KAPPA_DOWN = None        #   side only) when the model tendency AGREES with the
+                               #   observed trend. Split by branch because the round-9
+                               #   replays showed the two halves are different bets: the
+                               #   up boost amplifies a WRONG target (AL02 int48 +38%),
+                               #   the down boost speeds decay the model already wants
+                               #   (WP12/EP07 wins). 1.0 => up to 2x at full trend;
+                               #   None = off.
 RI_CAP_SLOPE_PER_KT = 0.9      # +kt/day of headroom per kt of V above SPINUP_V0
 RI_CAP_MAX_KT_D = 60.0         # absolute ceiling (extreme-RI territory); None = off
 COOL_MAX_C = 2.5               # cap on the storm-induced SST cooling feedback
@@ -431,6 +459,7 @@ class Environment:
     # every 12 h (the classic BAM cadence) keep it to 11 polite requests; Environment.sample
     # interpolates linearly between frames. Decoded with cfgrib (already in the FrostByte venv).
     GRIB_STEP_H = 12
+    THROTTLE_COOLDOWN_S = 60   # quiet time that lets NOMADS' rolling rate window clear
     _FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 
     @classmethod
@@ -527,7 +556,9 @@ class Environment:
             now = datetime.now(timezone.utc)
             cyc = (now - timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
             cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
-        for _back in range(max_lookback_cycles):
+        _back = 0
+        _cooldowns_left = 1     # one quiet wait-out of the NOMADS rate window per call
+        while _back < max_lookback_cycles:
             try:
                 print(f"[DEBUG] FBYT: probing GFS {cyc:%Y%m%d/%Hz} via grib filter "
                       f"(f{FCST_HOURS:03d} first)...")
@@ -586,14 +617,25 @@ class Environment:
                 return env
             except _Throttled as e:
                 # NOMADS is blocking us, not missing data. Walking older cycles just
-                # hammers the block (they're all "unavailable" for the same reason).
-                # Bail cleanly -- it self-heals once the rate-limit window clears.
-                print(f"[DEBUG] FBYT: GFS grib filter is throttling us ({e}); "
-                      f"NOT a missing cycle. Skipping FBYT this run (self-heals next run).")
+                # hammers the block (they're all "unavailable" for the same reason),
+                # and every request inside the window EXTENDS it -- the only cure is
+                # silence. Go quiet once for the length of the rolling rate window and
+                # retry this same cycle; a second throttle means the block outlives a
+                # full window, so bail cleanly (self-heals next run).
+                if _cooldowns_left:
+                    _cooldowns_left -= 1
+                    print(f"[DEBUG] FBYT: GFS grib filter is throttling us ({e}); "
+                          f"NOT a missing cycle. Going quiet {cls.THROTTLE_COOLDOWN_S}s "
+                          f"to let the rate window clear, then retrying {cyc:%Y%m%d/%Hz}...")
+                    time.sleep(cls.THROTTLE_COOLDOWN_S)
+                    continue
+                print(f"[DEBUG] FBYT: still throttled after a {cls.THROTTLE_COOLDOWN_S}s "
+                      f"cooldown ({e}); skipping FBYT this run (self-heals next run).")
                 return None
             except Exception as e:
                 print(f"[DEBUG] FBYT: cycle {cyc:%Y%m%d/%Hz} unusable ({e}); trying older.")
                 cyc -= timedelta(hours=6)
+                _back += 1
         print(f"[DEBUG] FBYT: no complete GFS cycle after {max_lookback_cycles} cycles x retries "
               "(newest cycle's long f-hrs not posted yet AND older cycles' frames kept failing "
               "-- likely NOMADS load; self-heals next run).")
@@ -803,17 +845,31 @@ def _spinup_gain(v_kt):
     return float(np.clip(SPINUP_FLOOR + (1.0 - SPINUP_FLOOR) * f, SPINUP_FLOOR, 1.0))
 
 
-def _shear_factor(shr_kt, v_kt):
-    """Multiplicative shear brake on the target intensity, in [SHEAR_FACTOR_FLOOR, 1].
+def _trend_gate_w(mag_kt24):
+    """Round-9 gate weight in [0,1] for an observed-trend magnitude: 0 at/below
+    TREND_DEAD_KT24, 1 at/above TREND_FULL_KT24, linear ramp between. The default
+    deadband of 0 reduces to the original clip(|trend|/FULL, 0, 1) ramp."""
+    span = max(TREND_FULL_KT24 - TREND_DEAD_KT24, 1e-6)
+    return min(max((mag_kt24 - TREND_DEAD_KT24) / span, 0.0), 1.0)
+
+
+def _shear_factor(shr_kt, v_kt, weak_mult=None):
+    """Multiplicative shear brake on the target intensity, in [floor, 1].
     Nonlinear in shear and scaled by storm strength: a weak/forming vortex loses more of its
     ceiling per kt of shear than a mature one. The strength multiplier was softened alongside
     the knee/scale (see the SHEAR_* block) -- the old 1.7-0.007V (1.53x at 25 kt) inflated a
     routine 15 kt of shear into an effective ~23 kt and drove the ceiling to the floor, killing
-    development the rest of the guidance carried through. Now ~1.23x at 25 kt, ~0.95x at 120."""
-    mult = float(np.clip(SHEAR_WEAK_MULT_A - SHEAR_WEAK_MULT_B * v_kt,
-                         SHEAR_MULT_MIN, SHEAR_WEAK_MULT_A))   # dflt: V=25->1.23, V=120->clip 0.85
+    development the rest of the guidance carried through. Now ~1.23x at 25 kt, ~0.95x at 120.
+    weak_mult=(A, B, MIN, FLOOR) overrides the strength-multiplier params for one
+    evaluation (the trend gate's relief endpoint); None = the module knobs."""
+    if weak_mult is None:
+        a, b, mn, fl = (SHEAR_WEAK_MULT_A, SHEAR_WEAK_MULT_B,
+                        SHEAR_MULT_MIN, SHEAR_FACTOR_FLOOR)
+    else:
+        a, b, mn, fl = weak_mult
+    mult = float(np.clip(a - b * v_kt, mn, a))   # dflt: V=25->1.23, V=120->clip 0.85
     se = max(shr_kt * mult - SHEAR_KNEE_KT, 0.0)
-    return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, SHEAR_FACTOR_FLOOR, 1.0))
+    return float(np.clip(1.0 - (se / SHEAR_SCALE_KT) ** SHEAR_EXP, fl, 1.0))
 
 
 def _ri_cap_kt_day(v_kt):
@@ -865,6 +921,13 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
     physics fixed and isolates the intensity change. None = self-consistent (legacy)."""
     la, lo = float(init['lat']), float(init['lon'])
     V = max(float(init.get('vmax', 35.0)), V_FLOOR_KT)
+    # Observed pre-init 24-h trend (kt/24h) for the round-9 gates; absent/garbage -> the
+    # gates are inert and the integration is byte-identical to pre-round-9 output.
+    try:
+        trend = init.get('v_trend24')
+        trend = float(trend) if trend is not None and np.isfinite(float(trend)) else None
+    except (TypeError, ValueError):
+        trend = None
     lag = None if isinstance(env_lag_h, str) else env_lag_h
     if lag is None:
         lag = 0.0
@@ -949,11 +1012,36 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
             # LOWER it -- never a super-MPI bonus) and braked nonlinearly for shear, harder on
             # weak storms. This is what keeps a sheared marginal invest from relaxing toward a
             # warm-SST MPI it can never reach.
-            v_tgt = max(vpot * min(rhf, 1.0) * _shear_factor(shr, V), V_FLOOR_KT)
+            shrF = _shear_factor(shr, V)
+            if trend is not None and TREND_BRAKE_W is not None and trend > 0.0:
+                # XDV1: blend toward the XS9-pivot brake, weighted by how hard the storm
+                # was OBSERVED intensifying and fading as persistence information dies.
+                # XS9 unconditional was refuted on AL02/WP12 (decay phase); the bet here
+                # is that the relief was right and only the gate was missing.
+                w = TREND_BRAKE_W * _trend_gate_w(trend) * math.exp(-t / TREND_EFOLD_H)
+                if w > 0.0:
+                    relief = _shear_factor(shr, V, weak_mult=(
+                        TREND_BRAKE_A, TREND_BRAKE_B, TREND_BRAKE_MIN, TREND_BRAKE_FLOOR))
+                    shrF += w * (relief - shrF)
+            v_tgt = max(vpot * min(rhf, 1.0) * shrF, V_FLOOR_KT)
+            kfac = 1.0
             if v_tgt > V:
                 kappa = KAPPA_UP_PER_DAY * _spinup_gain(V)   # organization-gated spin-up
+                if trend is not None and TREND_KAPPA_UP is not None and trend > 0.0:
+                    # Trend-agreement boost, up branch: the decomposition says the model
+                    # LAGS observed intensification -- when its own tendency already
+                    # agrees, let it move faster (transiently; persistence fade).
+                    kfac = 1.0 + TREND_KAPPA_UP * _trend_gate_w(trend) \
+                        * math.exp(-t / TREND_EFOLD_H)
+                    kappa *= kfac
             else:
                 kappa = KAPPA_DOWN_PER_DAY
+                if trend is not None and TREND_KAPPA_DOWN is not None and trend < 0.0:
+                    # ...and the down branch: observed weakening + model tendency down =>
+                    # faster decay. Separate knob -- this half carried the WP12/EP07 wins
+                    # while the up half was what wrecked AL02.
+                    kappa *= 1.0 + TREND_KAPPA_DOWN * _trend_gate_w(-trend) \
+                        * math.exp(-t / TREND_EFOLD_H)
             if dry_air_aware and np.isfinite(_up) and _up < DRY_VENT_RH and v_tgt < V:
                 # Dry air in the upshear inflow doesn't just lower the ceiling, it speeds
                 # the collapse toward it (ventilation flushes the warm core). Boost the
@@ -961,7 +1049,10 @@ def run_model(env, init, verbose=True, dry_air_aware=False, mpi_coeffs=None,
                 kappa *= float(np.clip(1.0 + 0.8 * (DRY_VENT_RH - _up) / DRY_VENT_RH, 1.0, 1.8))
             dV = (v_tgt - V) * (1.0 - math.exp(-kappa * DT_H / 24.0))
             if dV > 0.0 and RI_CAP_MAX_KT_D is not None:
-                dV = min(dV, _ri_cap_kt_day(V) * DT_H / 24.0)   # rate cap: see RI_CAP_* block
+                # Rate cap (see RI_CAP_* block). Scaled by the XDV2 factor so a
+                # trend-boosted rate isn't clipped straight back off; kfac == 1.0
+                # (x*1.0 bit-exact) whenever the gate is inert.
+                dV = min(dV, _ri_cap_kt_day(V) * kfac * DT_H / 24.0)
             V += dV
         V = max(V, V_FLOOR_KT)
         was_land = on_land

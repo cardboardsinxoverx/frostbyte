@@ -31,6 +31,7 @@ Output filename gets a _YYYY_MM_DD_HHMMZ timestamp like the outlooks.
 """
 import os
 import sys
+import time
 import logging
 import asyncio
 import tempfile
@@ -123,7 +124,10 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
     box_q = (f"&subregion=&leftlon={lon0:.1f}&rightlon={lon1:.1f}"
              f"&toplat={lat1:.1f}&bottomlat={lat0:.1f}")
 
-    for k in range(5):
+    throttle_retry_left = 1    # one quiet backoff per call; requests inside the window extend it
+    net_ok = True              # once persistently throttled, stop issuing requests (cache only)
+    k = 0
+    while k < 5:
         cyc = newest - timedelta(hours=6 * k)
         key = cyc.strftime("%Y%m%d%H")
         cache_path = os.path.join(temp_dir, f"fb_shear_{cache_tag}_{key}.npz")
@@ -137,19 +141,46 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
                 return res
         except Exception as e:
             logging.info(f"GFS shear: unreadable grid cache ({e}); refetching.")
+        if not net_ok:
+            k += 1
+            continue
 
         q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
              f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000&var_UGRD=on&var_VGRD=on"
              f"{lev_q}{box_q}")
         logging.info(f"GFS shear: trying {key} f000 via grib filter...")
         try:
+            # allow_redirects=False: a NOMADS rate-limit answers 302 -> an HTML holding
+            # page; followed silently it would read as a short body and the posted cycle
+            # would be mislabeled 'not available'.
             r = requests.get(NOMADS_FILTER + q,
-                             headers={"User-Agent": "FrostByte/1.0"}, timeout=timeout)
+                             headers={"User-Agent": "FrostByte/1.0"}, timeout=timeout,
+                             allow_redirects=False)
         except Exception as e:
             logging.warning(f"GFS shear: {key} request failed ({e}).")
+            k += 1
             continue
-        if r.status_code != 200 or len(r.content) < 1500 or r.content[:1] == b"<":
+        if (300 <= r.status_code < 400 or r.status_code in (403, 429)
+                or r.status_code >= 500
+                or (r.status_code == 200 and r.content[:1] == b"<")):
+            # NOMADS is refusing us (rate-limit holding page / server-side error), NOT a
+            # missing cycle -- this fetch runs at the tail of a NOMADS-heavy product run.
+            # One quiet backoff, then retry this same cycle; still blocked -> walk the
+            # older cycles on cached grids only instead of hammering the block.
+            if throttle_retry_left:
+                throttle_retry_left -= 1
+                logging.info(f"GFS shear: NOMADS is throttling us (HTTP {r.status_code}), "
+                             f"not a missing cycle; going quiet 25s, then retrying {key}.")
+                time.sleep(25)
+                continue
+            logging.info(f"GFS shear: still throttled (HTTP {r.status_code}); "
+                         f"checking older cycles' cached grids only.")
+            net_ok = False
+            k += 1
+            continue
+        if r.status_code != 200 or len(r.content) < 1500:
             logging.info(f"GFS shear: {key} not available (HTTP {r.status_code}).")
+            k += 1
             continue
 
         import xarray as xr
@@ -169,6 +200,7 @@ def fetch_gfs_shear(extent, timeout=90, cache_tag="atl"):
         except Exception as e:
             logging.warning(f"Couldn't read the {key} GFS wind file ({e}); "
                             f"trying an earlier run.")
+            k += 1
             continue
         finally:
             try:

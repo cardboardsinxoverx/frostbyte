@@ -85,7 +85,6 @@ from xarray.backends import NetCDF4DataStore
 from datetime import datetime as dt 
 import metpy
 from netCDF4 import num2date
-from metpy.plots import ctables 
 from PIL import Image
 import rasterio # <-- *** NEW: For GeoTIFF ***
 from siphon.radarserver import TDSCatalog as RadarCatalog
@@ -95,6 +94,10 @@ import time
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
 from fb_legend import attach_legend   # single-draw legend attach
+# Deterministic sat.py-style card slots: a pure function of the static
+# station geometry and the frame, never of the day's data or the drawn
+# card sizes -- so every run puts every card in the same place.
+from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
 
 # LOCAL
 
@@ -651,6 +654,35 @@ COUNTY_BORDER_COLOR = "#00158D"# Medium Gray
 MAJOR_ROAD_COLOR = '#8B0000'   # *** DARK RED (The signature look) ***
 SECONDARY_ROAD_COLOR = "#6D3A00" # Lighter Red/Brown
 
+# --- Rain reflectivity ramp -------------------------------------------------
+# The stock NWS reflectivity table spans all four p-type hue families on its
+# own: cyan/blue at 10-15 dBZ (#01a0f6 / #0000f6 -- snow's blue), magenta at
+# 65 (freezing rain's pink), violet at 70 (ice/sleet's purple). So no choice
+# of snow colour could ever be unambiguous while rain used it -- the clash
+# was rain's, not snow's. Rain gives those hues up instead and keeps greens
+# through reds, which is all it needs: the HRRR p-type split already routes
+# frozen echo to the snow / ice / fzra ramps, so the rain layer never has to
+# stand for anything but rain. Stops are positioned by dBZ over Normalize(5,
+# 80), keeping the convention's green-heavy low end.
+RAIN_DBZ_CMAP = mcolors.LinearSegmentedColormap.from_list("rain_dbz", [
+    (0.00, '#B7F7B7'),   #  5 dBZ - barely-there echo
+    (0.20, '#00FF00'),   # 20 dBZ - light rain
+    (0.33, '#009000'),   # 30 dBZ - moderate
+    (0.40, '#FFFF00'),   # 35 dBZ - heavy
+    (0.53, '#FF9000'),   # 45 dBZ
+    (0.60, '#FF0000'),   # 50 dBZ - core
+    (0.73, '#C00000'),   # 60 dBZ
+    (1.00, '#8B0000'),   # 80 dBZ
+])
+
+
+# Mesonet air-temp squares and road-temp circles are REFERENCE clutter -- a
+# field of dozens of little chips whose job is the temperature gradient at a
+# glance, not any one reading. Held under the station cards at this alpha they
+# still show the pattern, without a stray mesonet chip reading as loudly as a
+# city's own card sitting on top of it.
+MESO_MARKER_ALPHA = 0.55
+
 # Text & Box Styles
 FONT_FAMILY = 'DejaVu Sans'
 # The "City Badge" style (Black box, White text, Square corners)
@@ -884,21 +916,15 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
     pts = SHIELD_IMG_PX * SHIELD_ZOOM              # shield height, in points
     sep = SHIELD_GAP * (pts / 72.0) * dpi_deg
     legacy_img = None if fb_signs else generate_base_shield_image()
-    # Every stamped shield is hung off the axes so the city-card placer can
-    # treat them as fixed obstacles -- the cards are laid out at the very end
-    # of the map, long after this runs, and would otherwise settle on top of
-    # a marker that has nowhere left to slide.
-    stamped = []
-    ax._fb_shield_artists = stamped
 
     for kind, route_label, clon, clat in fb_shields.place_shields(
             ext, sep, avoid_boxes=avoid_boxes, fallback_locs=INTERSTATE_LOCS):
 
         if fb_signs is None:                        # drawn-shield fallback
-            stamped.append(ax.add_artist(
+            ax.add_artist(
                 AnnotationBbox(OffsetImage(legacy_img, zoom=SHIELD_ZOOM),
                                (clon, clat), frameon=False, pad=0.0,
-                               zorder=zorder)))
+                               zorder=zorder))
             ax.text(clon, clat - 0.02, route_label, color='white', fontsize=7,
                     fontweight='bold', ha='center', va='center',
                     transform=ccrs.PlateCarree(), zorder=zorder + 0.1,
@@ -910,9 +936,9 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
         img, meta = fb_signs.shield_image(kind)
         k_pts = pts * (0.92 if kind == 'us' else 1.0)
         h_deg = (k_pts / 72.0) * dpi_deg            # icon height, in degrees
-        stamped.append(ax.add_artist(AnnotationBbox(
+        ax.add_artist(AnnotationBbox(
             OffsetImage(img, zoom=fb_signs.zoom_for_points(k_pts)),
-            (clon, clat), frameon=False, pad=0.0, zorder=zorder)))
+            (clon, clat), frameon=False, pad=0.0, zorder=zorder))
         # Number sized to the shield and dropped where the sign puts it; 3-digit
         # routes squeeze so the numerals still fit inside the shield.
         ax.text(clon, clat + meta['num_dy'] * h_deg, route_label,
@@ -922,7 +948,6 @@ def draw_interstate_shields(ax, zorder=3.5, avoid_boxes=None, extent=None):
                 zorder=zorder + 0.1,
                 path_effects=[pe.withStroke(linewidth=1.0,
                                             foreground=meta['num_outline'])])
-    return stamped
 
 
 def calculate_feels_like(temp_f, dew_f, wind_speed_kts):
@@ -1521,7 +1546,7 @@ def add_radar_image_overlay(fig, ax, cache_duration, text_outline, clip_patch=No
         radar_proj = ccrs.PlateCarree()
 
         # 1. RAIN (Standard NWS Reflectivity)
-        rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+        rain_cmap = RAIN_DBZ_CMAP
         ax.imshow(dbz_rain, origin='upper', extent=precise_extent, transform=radar_proj,
                   cmap=rain_cmap, vmin=5, vmax=80, zorder=4.0, alpha=0.75)
         
@@ -1826,11 +1851,26 @@ def map_metar_weather_to_condition(weather_codes, cloud_layers, is_day):
     return 'Sunny' if is_day else 'Moonlight'
 
 def is_daytime(lat, lon):
-    """Determines if it's daytime based on sunrise/sunset times."""
-    location = LocationInfo(latitude=lat, longitude=lon, timezone='UTC')
-    s = sun(location.observer, date=datetime.now(timezone.utc).date())
-    now = datetime.now(timezone.utc)
-    return s['sunrise'] < now < s['sunset']
+    """Determines if it's daytime based on sunrise/sunset times.
+
+    The calendar math runs in US/Eastern, not UTC. Asking astral for a UTC
+    date gives back the sunset that falls on that UTC day -- and CONUS sunsets
+    land after 00:00 UTC, so sunset came back EARLIER in the day than sunrise
+    and 'sunrise < now < sunset' could never be true. Every clear or partly
+    cloudy station then drew its night variant ("Moonlight", "Partly Cloudy
+    (Moon)") around the clock, at noon included. Eastern is the easternmost
+    CONUS zone, so sunrise and sunset for any station in the country both fall
+    inside one Eastern calendar day and the comparison holds. This matches the
+    other 24 state maps."""
+    import pytz
+
+    local_tz = pytz.timezone('US/Eastern')
+    local_now = datetime.now(local_tz)
+
+    location = LocationInfo(latitude=lat, longitude=lon, timezone='US/Eastern')
+    s = sun(location.observer, date=local_now.date(), tzinfo=local_tz)
+
+    return s['sunrise'] < local_now < s['sunset']
 
 def load_nws_zone_lookup(state="GA"):
     """
@@ -2123,133 +2163,6 @@ def fetch_and_plot_spc_outlooks(ax, clip_patch=None):
 
     return active_labels
 
-# --- Text Collision Resolver ---
-def _resolve_text_collisions(fig, ax, items, padding_px=5, max_iter=1000, pixel_step=15):
-    """
-    Iterative solver to push text boxes apart and away from fixed points (Station Dots).
-    items: list of dicts {'item': artist, 'fixed': bool}
-    """
-    if not items:
-        return
-
-    # 1. Get renderer
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception:
-        # Fallback if canvas isn't ready
-        return
-
-    # 2. Helper to get display-space bounding boxes
-    def get_box(item):
-        return item.get_window_extent(renderer=renderer).expanded(1.0, 1.0)
-
-    def boxes_overlap(b1, b2, pad=0):
-        return not (b1.x1 + pad < b2.x0 or b1.x0 - pad > b2.x1 or 
-                    b1.y1 + pad < b2.y0 or b1.y0 - pad > b2.y1)
-
-    # 3. Iteration Loop
-    for _ in range(max_iter):
-        moved = False
-        
-        # Cache boxes for this iteration to speed up checks
-        cached_boxes = [get_box(x['item']) for x in items]
-        
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                item_a = items[i]
-                item_b = items[j]
-                
-                # If both are fixed, we can't do anything, skip
-                if item_a.get('fixed', False) and item_b.get('fixed', False):
-                    continue
-
-                b1 = cached_boxes[i]
-                b2 = cached_boxes[j]
-                
-                if boxes_overlap(b1, b2, pad=padding_px):
-                    # Calculate overlap center vectors
-                    c1 = ((b1.x0 + b1.x1) / 2.0, (b1.y0 + b1.y1) / 2.0)
-                    c2 = ((b2.x0 + b2.x1) / 2.0, (b2.y0 + b2.y1) / 2.0)
-                    
-                    dx = c1[0] - c2[0]
-                    dy = c1[1] - c2[1]
-                    
-                    # Add tiny jitter if perfectly stacked to force separation
-                    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
-                        dx, dy = np.random.uniform(-1, 1), np.random.uniform(-1, 1)
-                    
-                    norm = (dx**2 + dy**2)**0.5
-                    if norm == 0: norm = 1
-                    
-                    ux, uy = dx / norm, dy / norm
-                    
-                    # Logic: Determine who moves
-                    inv = ax.transData.inverted()
-                    
-                    # Case A: Item A is Fixed (Station Dot), Item B is Mobile (Text) -> Move B full step away
-                    if item_a.get('fixed', False):
-                        move_x, move_y = -ux * pixel_step, -uy * pixel_step
-                        target_idx = j
-                    
-                    # Case B: Item B is Fixed, Item A is Mobile -> Move A full step away
-                    elif item_b.get('fixed', False):
-                        move_x, move_y = ux * pixel_step, uy * pixel_step
-                        target_idx = i
-                        
-                    # Case C: Both Mobile -> Move both apart half step
-                    else:
-                        # Move A
-                        disp_a = inv.transform((c1[0] + ux * pixel_step/2, c1[1] + uy * pixel_step/2)) - inv.transform(c1)
-                        _apply_move(items[i]['item'], disp_a)
-                        
-                        # Move B
-                        disp_b = inv.transform((c2[0] - ux * pixel_step/2, c2[1] - uy * pixel_step/2)) - inv.transform(c2)
-                        _apply_move(items[j]['item'], disp_b)
-                        moved = True
-                        continue # Skip single move logic below
-
-                    # Apply Single Move (for Fixed vs Mobile cases)
-                    # Convert pixel displacement to data coordinates
-                    current_center_disp = (c1 if target_idx == i else c2)
-                    new_center_disp = (current_center_disp[0] + move_x, current_center_disp[1] + move_y)
-                    
-                    p0 = inv.transform(current_center_disp)
-                    p1 = inv.transform(new_center_disp)
-                    diff_data = (p1[0] - p0[0], p1[1] - p0[1])
-                    
-                    _apply_move(items[target_idx]['item'], diff_data)
-                    moved = True
-
-        if not moved:
-            break
-
-def _apply_move(artist, diff_data):
-    """Helper to apply movement to Text or AnnotationBbox and update leader lines."""
-    try:
-        if isinstance(artist, AnnotationBbox):
-            old_x, old_y = artist.xy
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.xy = new_pos
-        else:
-            old_x, old_y = artist.get_position()
-            new_pos = (old_x + diff_data[0], old_y + diff_data[1])
-            artist.set_position(new_pos)
-
-        # *** LEADER LINE UPDATE ***
-        # Checks if the artist has a 'leader_line' attribute attached
-        if hasattr(artist, 'leader_line'):
-            line = artist.leader_line
-            # Update the END point of the line (index 1) to the new box position
-            # The START point (index 0) remains at the station lat/lon
-            xdata = line.get_xdata()
-            ydata = line.get_ydata()
-            line.set_xdata([xdata[0], new_pos[0]])
-            line.set_ydata([ydata[0], new_pos[1]])
-            
-    except Exception as e:
-        pass
-
 def fetch_hrrr_ptype(extent):
     """
     Fetches HRRR 'Categorical' precipitation types.
@@ -2531,7 +2444,7 @@ def fetch_rap_data(extent):
     Fetches MSLP from the RAP model.
     Robustly handles variable name changes and forces Lat/Lon generation.
     """
-    logging.info("Fetching RAP model data for Isobars...")
+    logging.info("Fetching RAP model data (MSLP feeds the pressure centers)...")
     try:
         buffer = 3.0
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer] 
@@ -2720,7 +2633,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
             # Define Text Style
             text_area = TextArea(label_text, textprops=dict(
                 color='black', fontsize=11, fontweight='bold',
-                path_effects=[pe.withStroke(linewidth=2.5, foreground='white')]
+                path_effects=[pe.SimplePatchShadow(offset=(1.4, -1.4),
+                                                   shadow_rgbFace='black', alpha=0.5),
+                              pe.withStroke(linewidth=2.5, foreground='white'),
+                              pe.Normal()]
             ))
             
             # Try to load the Custom Icon
@@ -2731,6 +2647,28 @@ def fetch_and_plot_wpc_pressure_centers(ax, rap_data=None):
                 try:
                     # Load Image
                     img_arr = plt.imread(icon_path)
+                    # Drop shadow, so the stamp sits ON the map like every other
+                    # element instead of reading as flat pasted-on artwork. A path
+                    # effect cannot shadow an image, so the shadow is a second copy
+                    # of the glyph painted solid black at partial alpha, offset a
+                    # couple of points and stamped underneath.
+                    try:
+                        _sh = np.array(img_arr, dtype=float)
+                        if _sh.ndim == 3 and _sh.shape[2] == 4:
+                            if _sh.max() > 1.0:
+                                _sh = _sh / 255.0
+                            _sh[..., :3] = 0.0
+                            _sh[..., 3] = _sh[..., 3] * 0.45
+                            ax.add_artist(AnnotationBbox(
+                                VPacker(children=[
+                                    OffsetImage(_sh, zoom=ICON_ZOOM),
+                                    TextArea(" ", textprops=dict(alpha=0, fontsize=11))],
+                                    align="center", pad=0, sep=2),
+                                (plot_lon, plot_lat), xybox=(2.2, -2.2),
+                                xycoords='data', boxcoords='offset points',
+                                frameon=False, pad=0.0, zorder=15.9))
+                    except Exception:
+                        pass
                     image_box = OffsetImage(img_arr, zoom=ICON_ZOOM)
                     
                     # Stack Image (Top) and Text (Bottom)
@@ -3175,6 +3113,8 @@ def generate_georgia_weather_map():
         if station_blob: station_blob['station_id'] = icao
         if station_blob and station_blob.get('temp_f') is not None:
             merged = station_blob.copy(); merged['name'] = city_name
+            merged['lat'] = lat   # pin the dot to the known city coordinate, not the
+            merged['lon'] = lon   # API blob's lat/lon (which can be wrong/stale and drag the label off)
             all_station_data[icao] = merged
             city_ids_found.add(icao); city_ids_found.add(short_id)
 
@@ -3379,11 +3319,18 @@ def generate_georgia_weather_map():
     normalized_stops = [((v - min_val) / (max_val - min_val), c) for v, c in color_stops_data]
     cmap = mcolors.LinearSegmentedColormap.from_list('custom_cmap', normalized_stops)
     norm = Normalize(vmin=min_val, vmax=max_val)
-    boundaries = np.arange(-100, 131, 2)
 
     if grid_z is not None:
-        contour_plot = ax.contourf(grid_x, grid_y, grid_z, levels=boundaries, cmap=cmap, norm=norm, 
-                                   transform=ccrs.PlateCarree(), zorder=1.5, alpha=0.50, extend='both')
+        # A 2 degF band interval over this field meant dozens of stacked
+        # semi-transparent polygons; every shared band edge composited twice
+        # and read as a thin darker seam, so the fill came out a mat of
+        # squiggles instead of a gradient (neither antialiased=False nor
+        # edgecolor='face' helps -- the seam IS the overlap). One gouraud mesh
+        # paints the same cmap/norm as a continuous field: no band polygons,
+        # so no seams.
+        contour_plot = ax.pcolormesh(grid_x, grid_y, grid_z, cmap=cmap, norm=norm,
+                                     shading='gouraud', transform=ccrs.PlateCarree(),
+                                     zorder=1.5, alpha=0.50)
         contour_plot.set_clip_path(clip_patch)
         temp_lines = ax.contour(grid_x, grid_y, grid_z, levels=np.arange(-100, 131, 10), 
                                 colors='white', linewidths=0.5, alpha=0.75, transform=ccrs.PlateCarree(), zorder=1.55)
@@ -3444,15 +3391,7 @@ def generate_georgia_weather_map():
         except Exception as e:
             logging.error(f"Marine Plotting Error: {e}")
 
-    if grid_p is not None:
-        try:
-            cs_iso_fine = ax.contour(grid_px, grid_py, grid_p, levels=np.arange(900, 1100, 0.5), 
-                                     colors="#0E2914", linewidths=1.5, alpha=0.9, zorder=3.5, transform=ccrs.PlateCarree())
-            cs_iso_fine.set_clip_path(clip_patch)
-            cs_iso_label = ax.contour(grid_px, grid_py, grid_p, levels=np.arange(900, 1100, 2.0), alpha=0, transform=ccrs.PlateCarree())
-            clabels_iso = ax.clabel(cs_iso_label, inline=True, fontsize=10, fmt='%1.0f', colors='white', use_clabeltext=True, zorder=3.6)
-            for label in clabels_iso: label.set_path_effects([pe.withStroke(linewidth=2.5, foreground="#0E2914")])
-        except: pass
+    # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
     try: 
         rap_pack = (rap_lat, rap_lon, rap_p)
@@ -3465,8 +3404,13 @@ def generate_georgia_weather_map():
     except: pass
 
     if grid_u is not None:
+        # Black barb on a thin house-cyan outline: the black shaft reads against
+        # the pale terrain and radar greens the purple used to disappear into,
+        # and the blue rim keeps it legible where the fill goes dark.
         barb_plot = ax.barbs(grid_x[::30, ::30], grid_y[::30, ::30], grid_u[::30, ::30], grid_v[::30, ::30], 
-                             color="#8000A7", length=6, linewidth=2.0, transform=ccrs.PlateCarree(), zorder=6, alpha=0.7)
+                             color='black', length=6, linewidth=2.0, transform=ccrs.PlateCarree(), zorder=6, alpha=0.7)
+        barb_plot.set_path_effects([pe.withStroke(linewidth=3.4, foreground='#00BFFF'),
+                                    pe.Normal()])
         barb_plot.set_clip_path(clip_patch)
 
     ax.add_feature(cfeature.COASTLINE, edgecolor='navy', linewidth=0.8, zorder=3)
@@ -3509,14 +3453,14 @@ def generate_georgia_weather_map():
     gl.ylabel_style = {'size': 10, 'path_effects': text_outline, 'fontweight': 'bold', 'color': 'white'}
 
     # --- COLORBARS ---
+    # The IR satellite scale used to live here, drawn unconditionally -- so on
+    # any run where the GOES fetch failed the map still carried a full-width
+    # bar labelling a layer that was not on it. The overlay is a background
+    # grayscale wash nobody reads off a scale, so the bar is gone rather than
+    # made conditional.
     pos = ax.get_position()
-    cax_ir = fig.add_axes([pos.x0, 0.04, pos.width, 0.04]) 
-    cbar_ir = fig.colorbar(plt.cm.ScalarMappable(cmap='gray', norm=Normalize(vmin=-90, vmax=50)), cax=cax_ir, orientation='horizontal', extend='both')
-    cbar_ir.set_label('IR Satellite Overlay (Grayscale)', fontsize=12, fontweight='bold', color='#00BFFF', path_effects=text_outline)
-    cbar_ir.ax.tick_params(labelsize=10, colors='white')
-    for label in cbar_ir.ax.get_xticklabels(): label.set_path_effects(text_outline)
 
-    rain_cmap = ctables.registry.get_colortable('NWSReflectivity')
+    rain_cmap = RAIN_DBZ_CMAP
     fzra_cmap = mcolors.LinearSegmentedColormap.from_list("fzra", ['#FFC0CB', '#FF69B4', '#FF1493', '#C71585', '#8B0000'])
     ice_cmap  = mcolors.LinearSegmentedColormap.from_list("ice", ['#E6E6FA', '#D8BFD8', '#BA55D3', '#9400D3', '#4B0082'])
     snow_cmap = mcolors.LinearSegmentedColormap.from_list("snow_map", ['#F0FFFF', '#E0FFFF', '#00BFFF', '#1E90FF', '#0000FF', '#00008B'])
@@ -3545,6 +3489,13 @@ def generate_georgia_weather_map():
     # ==========================================
     # 5. PLOT MESONET SQUARES
     # ==========================================
+    # Dense states painted a solid mat of chips that buried the base map --
+    # California alone plotted ~1400, with OK / TX / AR not far behind -- while
+    # a sparse state looked right at the same chip size. Thinning by ON-SCREEN
+    # spacing rather than a per-state cap keeps the drawn density the same
+    # everywhere and only cuts where chips were actually stacked on each other.
+    valid_mesonet_for_plot = thin_by_spacing(valid_mesonet_for_plot,
+                                             MAP_EXTENT, ax=ax)
     logging.info(f"Plotting {len(valid_mesonet_for_plot)} sanitized mesonet stations...")
     MESO_ICON_SIZE_PX = 12; MESO_ZOOM = 0.5; glossy_icon_cache = {}
     main_city_locs = [(d['lat'], d['lon']) for d in all_station_data.values()]
@@ -3561,7 +3512,8 @@ def generate_georgia_weather_map():
             temp_int = int(round(temp_val))
             if temp_int not in glossy_icon_cache:
                 icon_arr = create_glossy_square_icon(color_hex, size=MESO_ICON_SIZE_PX)
-                glossy_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MESO_ZOOM)
+                glossy_icon_cache[temp_int] = OffsetImage(icon_arr, zoom=MESO_ZOOM,
+                                                           alpha=MESO_MARKER_ALPHA)
             ab = AnnotationBbox(glossy_icon_cache[temp_int], (lon, lat), frameon=False, pad=0.0, zorder=19)
             ax.add_artist(ab)
         except: continue
@@ -3571,7 +3523,6 @@ def generate_georgia_weather_map():
     # ==========================================
     print("\n--- PLOTTING BROADCAST STYLE LABELS (STACKED VPACKER FIX) ---")
     logging.info("Plotting station text boxes...")
-    _collision_items = []
     GLOW_CITIES = ["Atlanta", "Savannah", "Augusta", "Columbus", "Macon"]
 
     # --- HELPERS FOR COLOR GLOW TEXT ---
@@ -3581,36 +3532,52 @@ def generate_georgia_weather_map():
             fontsize=fsize, 
             fontweight='bold' if is_bold else 'normal',
             path_effects=[pe.withStroke(linewidth=2.5, foreground=color_hex), pe.Normal()],
-            bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='white', edgecolor=color_hex, linewidth=2.5, alpha=0.95)
+            bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='white',
+                      edgecolor=color_hex, linewidth=2.5, alpha=1.0,
+                      path_effects=[pe.SimplePatchShadow(offset=(1.6, -1.6), shadow_rgbFace='black', alpha=0.55), pe.Normal()])
         )
     
-    props_temp = get_text_props('#FF0000', 15) # Red Glow
-    props_dew  = get_text_props('#32CD32', 12) # Green Glow
-    props_alt  = get_text_props('#4682B4', 12) # Blue Glow
-    props_cond = get_text_props('#555555', 12, is_bold=False) # Gray Glow
+    # Density fit: GA's big broadcast cards cover well over half the frame at
+    # full size; shrink them together (fonts + placement estimate) until the
+    # deterministic slots can lay them out without burying one another.
+    _CARD_FS = fit_card_scale(
+        len({d["name"] for d in all_station_data.values()
+             if d.get("name") in CUSTOM_LAYOUTS}),
+        MAP_EXTENT, ax=ax, card_pt=(180.0, 112.0))
+
+    props_temp = get_text_props('#FF0000', 15 * _CARD_FS) # Red Glow
+    props_dew  = get_text_props('#32CD32', 12 * _CARD_FS) # Green Glow
+    props_alt  = get_text_props('#4682B4', 12 * _CARD_FS) # Blue Glow
+    props_cond = get_text_props('#555555', 12 * _CARD_FS, is_bold=False) # Gray Glow
     
     # Footer props (Pill)
     pill_bbox = dict(boxstyle="round,pad=0.2,rounding_size=0.8", facecolor='#555555', edgecolor='none', alpha=0.9)
-    props_footer = dict(color='white', fontsize=11, fontweight='bold', 
+    props_footer = dict(color='white', fontsize=11 * _CARD_FS, fontweight='bold', 
                         path_effects=[pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()], bbox=pill_bbox)
 
     from metpy.calc import wind_components
     from metpy.units import units
 
+    # Deterministic sat.py-style card slots: a pure function of the
+    # static station geometry and the frame, so each card lands in the
+    # same place on every run. The lower-left legend stack and the
+    # upper-right Active Alerts corner are reserved.
+    _card_slots = plan_card_slots(
+        {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
+         if d.get("name") in CUSTOM_LAYOUTS},
+        MAP_EXTENT, ax=ax, card_pt=(180.0 * _CARD_FS, 112.0 * _CARD_FS), gap_pt=12.0,
+        priority=GLOW_CITIES,
+        reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
+                             (0.70, 0.88, 1.0, 1.0)],
+    )
+
     for icao, data in all_station_data.items():
         city_name = data.get("name")
         if not city_name or city_name not in CUSTOM_LAYOUTS: continue
-        
-        # --- 1. COORDINATES & LEADER LINES ---
-        layout = CUSTOM_LAYOUTS[city_name]
-        box_x, box_y = layout['pos']; box_ha = layout['ha']
+
+        # --- 1. COORDINATES ---
         base_lat, base_lon = data["lat"], data["lon"]
-        
-        # Draw Leader Line
-        leader_line, = ax.plot([base_lon, box_x], [base_lat, box_y], color='black', ls=':', lw=2.5, zorder=25,
-                               path_effects=[pe.withStroke(linewidth=4, foreground='white', alpha=0.7)])
-        if clip_patch: leader_line.set_clip_path(clip_patch)
-        
+
         # --- 2. STATION DOT (FLIGHT CATEGORY) ---
         f_cat = data.get("flight_cat", "N/A")
         cat_color = FLIGHT_CATEGORY_COLORS.get(f_cat, "white")
@@ -3618,11 +3585,6 @@ def generate_georgia_weather_map():
         circle = ax.scatter(base_lon, base_lat, facecolor=cat_color, edgecolor='black', s=175, lw=1.5, 
                             transform=ccrs.PlateCarree(), zorder=20, alpha=1.0, marker='o')
         if clip_patch: circle.set_clip_path(clip_patch)
-
-        # Invisible blocker for collision detection at the station point
-        blocker = mpatches.Rectangle((base_lon - 0.1, base_lat - 0.1), 0.2, 0.2, transform=ccrs.PlateCarree(), alpha=0)
-        ax.add_patch(blocker)
-        _collision_items.append({'item': blocker, 'fixed': True})
 
         # --- 3. WIND BARBS ---
         current_wind_spd = data.get("wind_spd") or 0 
@@ -3643,7 +3605,7 @@ def generate_georgia_weather_map():
         # Determine style (Glow vs Standard)
         if city_name in GLOW_CITIES:
             name_props = dict(
-                color='white', fontsize=13, fontweight='bold',
+                color='white', fontsize=13 * _CARD_FS, fontweight='bold',
                 path_effects=[pe.withStroke(linewidth=5, foreground="#FF0044", alpha=0.8), 
                               pe.withStroke(linewidth=1.5, foreground='black'), pe.Normal()],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black', 
@@ -3651,7 +3613,7 @@ def generate_georgia_weather_map():
             )
         else:
             name_props = dict(
-                color='white', fontsize=13, fontweight='bold',
+                color='white', fontsize=13 * _CARD_FS, fontweight='bold',
                 path_effects=[pe.withStroke(linewidth=3, foreground='black'), pe.Normal()],
                 bbox=dict(boxstyle="round,pad=0.3,rounding_size=0.2", facecolor='black', 
                           edgecolor='none', linewidth=0, alpha=1.0)
@@ -3660,14 +3622,19 @@ def generate_georgia_weather_map():
         name_box = TextArea(city_name.upper(), textprops=name_props)
 
         # --- B. DATA BOX COMPONENTS ---
+        # 'M' placeholders for missing obs, matching the other state maps: a
+        # station that skips one field this hour still gets its card.
         temp_val = data.get("temp_f")
-        temp_str = f" {temp_val:.0f}° "
+        temp_str = f" {temp_val:.0f}° " if temp_val is not None else " M "
         temp_box = TextArea(temp_str, textprops=props_temp)
-        
-        dp_box = TextArea(f" DP {data.get('dew_point_f'):.0f}° ", textprops=props_dew)
-        
+
+        dwp_val = data.get("dew_point_f")
+        dp_box = TextArea(f" DP {dwp_val:.0f}° " if dwp_val is not None else " DP M ",
+                          textprops=props_dew)
+
         alt = data.get("alt_inHg"); tend_arrow = data.get("press_arrow", "")
-        alt_box = TextArea(f" {alt:.2f}\" {tend_arrow} ", textprops=props_alt)
+        alt_box = TextArea(f" {alt:.2f}\" {tend_arrow} " if alt is not None else f" M {tend_arrow}",
+                           textprops=props_alt)
 
         # Sky Condition
         cond = data.get("condition", " "); cond_short = cond.replace("Partially", "Partly").replace("Mostly", "Msly").replace("Storming", "Storms")
@@ -3680,7 +3647,7 @@ def generate_georgia_weather_map():
             cat_rgb = mcolors.to_rgb(cat_color)
             cat_rgba_int = (int(cat_rgb[0]*255), int(cat_rgb[1]*255), int(cat_rgb[2]*255), 220)
             glowing_icon = apply_glow_effect(icon_img, glow_color=cat_rgba_int, blur_radius=12)
-            icon_box = OffsetImage(glowing_icon, zoom=0.38)
+            icon_box = OffsetImage(glowing_icon, zoom=0.38 * _CARD_FS)
         else:
             from matplotlib.offsetbox import AuxTransformBox
             icon_box = TextArea(" ", textprops=dict(alpha=0)) 
@@ -3711,22 +3678,11 @@ def generate_georgia_weather_map():
         master_packer = VPacker(children=[name_box, data_assembly], align="center", pad=0, sep=2)
 
         # --- E. DRAW ANNOTATION ---
-        grid_ab = AnnotationBbox(master_packer, (box_x, box_y), xybox=(0,0), xycoords='data', 
-                                 boxcoords='offset points', frameon=False, pad=0.0, zorder=26)
-        grid_ab.leader_line = leader_line
+        # Deterministic slot: the card hugs its own station dot, direction
+        # chosen once from static geometry (see city_cards.plan_card_slots).
+        grid_ab = make_card_annotation(master_packer, (base_lon, base_lat),
+                                       _card_slots.get(city_name), zorder=26)
         ax.add_artist(grid_ab)
-        
-        # Add to collision detection
-        _collision_items.append({'item': grid_ab, 'fixed': False})
-
-    # Run collision resolution after the loop finishes
-    # try:
-    #     _resolve_text_collisions(fig, ax, _collision_items, padding_px=10, pixel_step=20) 
-    #     if clip_patch: 
-    #         for it in _collision_items: 
-    #             try: it['item'].set_clip_path(clip_patch)
-    #             except: pass
-    # except: pass
 
     # ==========================================
     # 7. LEGENDS & SAVE
@@ -3765,8 +3721,8 @@ def generate_georgia_weather_map():
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='green', mew=1.5, ms=8, ls='None', label='Dew Pt / Feels Like'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='#6495ED', mew=1.5, ms=8, ls='None', label='Pressure / Wind'),
         mlines.Line2D([], [], color='white', marker='s', mfc='white', mec='gray', mew=1.5, ms=8, ls='None', label='Condition'),
-        mlines.Line2D([], [], color='#222222', ls='-', lw=0.6, label='Isobar (RAP Model)'),
-        mlines.Line2D([], [], color="#750099", marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)'),
+        mlines.Line2D([], [], color='black', marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)',
+                      path_effects=[pe.withStroke(linewidth=3.4, foreground='#00BFFF'), pe.Normal()]),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
     ]
 
