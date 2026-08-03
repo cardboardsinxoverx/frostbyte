@@ -85,7 +85,6 @@ from xarray.backends import NetCDF4DataStore
 from datetime import datetime as dt 
 import metpy
 from netCDF4 import num2date
-from metpy.plots import ctables 
 from PIL import Image
 import rasterio # <-- *** NEW: For GeoTIFF ***
 from siphon.radarserver import TDSCatalog as RadarCatalog
@@ -1852,11 +1851,26 @@ def map_metar_weather_to_condition(weather_codes, cloud_layers, is_day):
     return 'Sunny' if is_day else 'Moonlight'
 
 def is_daytime(lat, lon):
-    """Determines if it's daytime based on sunrise/sunset times."""
-    location = LocationInfo(latitude=lat, longitude=lon, timezone='UTC')
-    s = sun(location.observer, date=datetime.now(timezone.utc).date())
-    now = datetime.now(timezone.utc)
-    return s['sunrise'] < now < s['sunset']
+    """Determines if it's daytime based on sunrise/sunset times.
+
+    The calendar math runs in US/Eastern, not UTC. Asking astral for a UTC
+    date gives back the sunset that falls on that UTC day -- and CONUS sunsets
+    land after 00:00 UTC, so sunset came back EARLIER in the day than sunrise
+    and 'sunrise < now < sunset' could never be true. Every clear or partly
+    cloudy station then drew its night variant ("Moonlight", "Partly Cloudy
+    (Moon)") around the clock, at noon included. Eastern is the easternmost
+    CONUS zone, so sunrise and sunset for any station in the country both fall
+    inside one Eastern calendar day and the comparison holds. This matches the
+    other 24 state maps."""
+    import pytz
+
+    local_tz = pytz.timezone('US/Eastern')
+    local_now = datetime.now(local_tz)
+
+    location = LocationInfo(latitude=lat, longitude=lon, timezone='US/Eastern')
+    s = sun(location.observer, date=local_now.date(), tzinfo=local_tz)
+
+    return s['sunrise'] < local_now < s['sunset']
 
 def load_nws_zone_lookup(state="GA"):
     """

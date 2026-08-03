@@ -85,7 +85,7 @@ except Exception:
 import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
-from metpy.plots import USCOUNTIES, ctables
+from metpy.plots import USCOUNTIES
 from metpy.units import units
 from metpy.calc import wind_components
 import logging

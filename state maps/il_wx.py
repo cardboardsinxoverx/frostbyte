@@ -116,7 +116,6 @@ from xarray.backends import NetCDF4DataStore
 from datetime import datetime as dt 
 import metpy
 from netCDF4 import num2date
-from metpy.plots import ctables 
 from siphon.radarserver import TDSCatalog as RadarCatalog
 # --- NEW IMPORTS FOR CACHING ---
 import pickle
