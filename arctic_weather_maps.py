@@ -1312,7 +1312,7 @@ COMMANDS = {
 }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="FROSTBYTE Arctic Map Generator")
 
     # --domain must live on each SUBparser: the GUI calls
@@ -1391,7 +1391,10 @@ def main():
     ]:
         sub.add_parser(name, help=help_text, parents=[common])
 
-    args = parser.parse_args(['mslp'] if len(sys.argv) == 1 else None)
+    # argv is None on the command line and a list from the GUI's
+    # interactive hook, so both paths dispatch through this one parser.
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    args = parser.parse_args(raw or ['mslp'])
 
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
@@ -1512,6 +1515,15 @@ def main():
             _finish_animation(frames_dir, frames, fps)
         else:
             logging.error("Animation produced fewer than 2 frames; nothing to play.")
+
+
+def render_interactive(argv):
+    """FrostByte interactive hook: run the SAME pipeline this script's command
+    line runs and hand the GUI the live figures instead of writing PNGs. See
+    fb_figcapture — the capture rides on the plt.close() every chart already
+    ends with, so there is no second rendering path to keep in step."""
+    import fb_figcapture
+    return fb_figcapture.run(main, argv)
 
 
 if __name__ == "__main__":

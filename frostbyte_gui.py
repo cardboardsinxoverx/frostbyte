@@ -1592,8 +1592,19 @@ class ProductRenderWorker(QObject):
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
+        import contextlib
+        # Importing a product resolves (and creates) its output folder as a
+        # side effect, so even the import happens with fb_paths pointed at the
+        # interactive scratch — looking at a chart must not leave an empty
+        # dated folder in the output tree.
         try:
-            mod = _import_product(self.script_path)
+            import fb_figcapture
+            paths = fb_figcapture.paths_to_scratch()
+        except Exception:
+            paths = contextlib.nullcontext()
+        try:
+            with paths:
+                mod = _import_product(self.script_path)
         except Exception as e:
             self.sig_log.emit(f"Interactive import failed: {e}\n")
             self.sig_unsupported.emit()
@@ -3644,6 +3655,7 @@ class WeatherLauncherApp(QMainWindow):
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
         self._skewt_windows = []       # keep skew-T dialogs alive
         self._viewer = None            # the one reusable InteractiveViewer
+        self._interactive_switches = []   # every switch onto the same mode
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
@@ -5619,20 +5631,33 @@ class WeatherLauncherApp(QMainWindow):
         thread at launch — nothing here touches Qt, and a scratch sweep must
         never be a reason the window is slow to come up."""
         cutoff = time.time() - PREVIEW_KEEP_DAYS * 86400
+
+        def _drop_if_stale(path):
+            try:
+                if os.path.getmtime(path) >= cutoff:
+                    return
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+
         try:
-            for product in os.listdir(PREVIEW_ROOT):
-                pdir = os.path.join(PREVIEW_ROOT, product)
-                if not os.path.isdir(pdir):
-                    continue
-                for day in os.listdir(pdir):
-                    ddir = os.path.join(pdir, day)
+            for name in os.listdir(PREVIEW_ROOT):
+                top = os.path.join(PREVIEW_ROOT, name)
+                # <product>/<YYYYMMDD>/ for the static runs, loose files for the
+                # interactive scratch — age each of them on its own.
+                if os.path.isdir(top):
+                    for entry in os.listdir(top):
+                        _drop_if_stale(os.path.join(top, entry))
                     try:
-                        if os.path.getmtime(ddir) < cutoff:
-                            shutil.rmtree(ddir, ignore_errors=True)
+                        if not os.listdir(top):
+                            os.rmdir(top)
                     except OSError:
-                        continue
-                if not os.listdir(pdir):
-                    os.rmdir(pdir)
+                        pass
+                else:
+                    _drop_if_stale(top)
         except (OSError, FileNotFoundError):
             pass                          # no scratch yet, or one we can't read
 
@@ -5794,8 +5819,7 @@ class WeatherLauncherApp(QMainWindow):
         est = self._duration_estimate(card._dur_key)
         if est:
             card.set_eta(est)
-        if (getattr(self, "interactive_mode", None) is not None
-                and self.interactive_mode.isChecked() and not want_anim):
+        if getattr(self, "_interactive_pref", False) and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
             self._attach_runner(card, command, output_image_name, want_anim)
@@ -5889,6 +5913,37 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_done.connect(lambda _ok, r=runner: self._runners.discard(r))
         runner.start()
 
+    # --- live-figure mode ---------------------------------------------------
+    # One mode, more than one switch. It started as a single toggle in the
+    # Specialty tab's storm-tracker row, which was fine while the tropical
+    # products were the only ones with a hook; now that every regional engine
+    # has one, a global mode whose only switch lives on another tab is a
+    # feature nobody finds. Every switch shows and sets the same state.
+    def _make_interactive_switch(self, label):
+        sw = _switch(label)
+        sw.setToolTip(
+            "Render the chart as a live figure in the app — pan, zoom and hover "
+            "it — instead of writing a PNG. Nothing is saved: press 💾 in the "
+            "viewer, or turn this off, to get a file. Products that don't draw "
+            "their own charts (the SPC/WPC outlooks) fall back to a normal run.")
+        sw.setChecked(self._interactive_pref)
+        sw.toggled.connect(self._set_interactive)
+        self._interactive_switches.append(sw)
+        return sw
+
+    def _set_interactive(self, on):
+        on = bool(on)
+        self._interactive_pref = on
+        for sw in self._interactive_switches:
+            if sw.isChecked() != on:
+                sw.blockSignals(True)
+                sw.setChecked(on)
+                sw.blockSignals(False)
+        try:
+            self._update_config(interactive_mode=on)
+        except Exception:
+            pass
+
     def _interactive_viewer(self):
         if self._viewer is None:
             self._viewer = InteractiveViewer(self)
@@ -5911,9 +5966,13 @@ class WeatherLauncherApp(QMainWindow):
             card.set_progress(1.0)
             n = len(pages or [])
             if not n:
-                card.set_status("No figures returned.")
-                card.append_log("Interactive render returned no figures.\n")
-                card.mark_done(False)
+                # A hook that draws nothing isn't a failure: the SPC/WPC
+                # outlooks and the other fetch-someone-else's-PNG products have
+                # no figure to hand over. Run them the static way instead of
+                # marking the card failed for doing exactly what they do.
+                card.append_log("This product doesn't draw its own figures — "
+                                "running static.\n")
+                self._attach_runner(card, command, output_image_name, want_anim)
                 return
             self._interactive_viewer().show_pages(pages, title)
             card.set_status(f"Interactive: {n} figure(s) — see viewer.")
@@ -6584,6 +6643,14 @@ class WeatherLauncherApp(QMainWindow):
         # widget to flash/scroll, first picker widget to focus). Populated as
         # the rows are built below.
         self._region_rows = {}
+        # Every engine on this tab renders live figures now, so the switch for
+        # it belongs here rather than only on the Specialty tab.
+        modes = QHBoxLayout()
+        modes.setContentsMargins(2, 0, 2, 0)
+        modes.addWidget(self._make_interactive_switch(
+            "Live figures — view the chart in the app instead of saving a PNG"))
+        modes.addStretch(1)
+        lay.addLayout(modes)
         self._build_region_picker_panel(lay)
 
         # --- Grouped product catalogs (drive the two-stage pickers) -------
@@ -11535,14 +11602,7 @@ class WeatherLauncherApp(QMainWindow):
         # Global "Interactive" toggle, placed here beside the storm-tracker
         # switches. It governs every product that has an interactive hook (not
         # just storm tracks); unsupported products fall back to static rendering.
-        self.interactive_mode = _switch("Interactive")
-        self.interactive_mode.setToolTip(
-            "Global: render any supported product as live, hover-able figures in "
-            "one reusable viewer (pan/zoom + hover). Static PNGs are still saved; "
-            "unsupported products fall back to the normal static render.")
-        self.interactive_mode.setChecked(self._interactive_pref)
-        self.interactive_mode.toggled.connect(
-            lambda on: self._update_config(interactive_mode=bool(on)))
+        self.interactive_mode = self._make_interactive_switch("Interactive")
         r.addWidget(self.interactive_mode)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_tropical, width=60))
