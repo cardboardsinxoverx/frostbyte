@@ -47,6 +47,7 @@ import sys
 import json
 import time
 import atexit
+import shutil
 import pathlib
 import webbrowser
 import signal
@@ -1263,6 +1264,23 @@ try:
 except OSError:
     pass
 
+# --- Preview scratch --------------------------------------------------------
+# Where a render lands while you are still deciding whether you want it. Runs
+# write here instead of the output tree, the result deck shows them exactly as
+# before, and 💾 Save copies the ones worth keeping across — same
+# <product>/<YYYYMMDD>/<name> layout on both sides, so a save is a straight
+# copy of the path relative to the root and the output tree only ever holds
+# files someone asked to keep.
+#
+# It lives under the cache dir rather than the output tree deliberately: a
+# scratch folder is not output, and putting it there would show up in the file
+# browser next to the real thing (see the output-tree scheme).
+PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
+# Unsaved renders older than this are swept at launch. Long enough to relaunch
+# and still find yesterday's chart, short enough that the scratch never becomes
+# a second output tree.
+PREVIEW_KEEP_DAYS = 3
+
 # ============================================================================
 # Script runner — the CTk run_script_in_thread, re-expressed with Qt signals.
 # The subprocess-reading loop is byte-for-byte the same; only the UI marshaling
@@ -1283,12 +1301,16 @@ class ScriptRunner(QObject):
     sig_done = pyqtSignal(bool)
 
     def __init__(self, command, output_image_name=None, want_anim=False,
-                 want_preview=True):
+                 want_preview=True, out_root=None):
         super().__init__()
         self.command = command
         self.output_image_name = output_image_name
         self.want_anim = want_anim
         self.want_preview = want_preview
+        # Output root for THIS job. None = the product's own default (the real
+        # output tree); the GUI passes the preview scratch when a render is
+        # meant to be looked at before it is kept.
+        self.out_root = out_root
         self.process = None            # live Popen handle (its own process group)
         self.cancelled = False
         self._progress_re = re.compile(r'^PROGRESS\s+([0-9.]+)\s+(.*)$')
@@ -1374,6 +1396,11 @@ class ScriptRunner(QObject):
             # the GUI itself was launched. No-op on Linux (already UTF-8).
             child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
                          "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            # fb_paths reads this, so every product — the ones the GUI hands an
+            # explicit --out and the ones that pick their own path — writes
+            # under the same root without knowing anything about previewing.
+            if self.out_root:
+                child_env["FROSTBYTE_OUTPUT"] = self.out_root
             # Wrap in a resource-capped cgroup scope so the whole job tree (this
             # script + every frame-pool worker) shares one hard MemoryMax and can
             # never OOM the desktop; no-op if scopes are unavailable. `--scope`
@@ -2913,6 +2940,14 @@ class ProductPreviewWindow(QWidget):
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
+        # One run, one decision: a stack of products (cone + spaghetti + shear +
+        # closeup) is worth keeping or it isn't, and paging through four windows
+        # pressing Save four times is not a choice anyone wants to make.
+        self.save_btn = _btn("💾 Save all", self._save_all, width=96,
+                             kind="outline")
+        self.save_btn.setToolTip("Keep every product from this run: copy them "
+                                 "into your output folder")
+        self.save_btn.setVisible(bool(owner._preview_paths(paths)))
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
@@ -2920,6 +2955,7 @@ class ProductPreviewWindow(QWidget):
         bl.addWidget(self.name_lbl, 1)
         bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
+        bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
         root.addWidget(bar)
 
@@ -3006,6 +3042,28 @@ class ProductPreviewWindow(QWidget):
         path = self._current()
         if path and os.path.exists(path):
             self.owner._reveal_in_file_browser(path)
+
+    def _save_all(self):
+        """Keep this run's whole stack. The window then works off the kept
+        copies, so Folder and GIS land in the output tree from here on."""
+        kept = []
+        for i, path in enumerate(self._paths):
+            if not self.owner._is_preview_path(path):
+                continue
+            try:
+                self._paths[i] = self.owner._keep_preview(path)
+                kept.append(self._paths[i])
+            except OSError as e:
+                self.owner._error(f"Could not save to your output folder:\n{e}")
+                break
+        if kept:
+            self.owner._last_product_batch = (self._run_title, list(self._paths))
+            self.save_btn.setText("✓ Saved")
+            self.save_btn.setEnabled(False)
+            self.owner._flash_status(
+                f"💾 Saved {len(kept)} product(s) to "
+                f"{os.path.dirname(kept[0])}")
+            self._render()
 
     def _on_map_click(self, fx, fy):
         ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
@@ -3796,6 +3854,9 @@ class WeatherLauncherApp(QMainWindow):
         # fields) so regulars pick up exactly where they left off.
         self._restore_ui_state()
         self._reset_slow_startup_bird()
+        # Sweep unsaved renders from previous sessions. Daemon thread, no Qt:
+        # a scratch sweep is never a reason the window is slow to come up.
+        threading.Thread(target=self._sweep_preview_scratch, daemon=True).start()
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -3865,6 +3926,16 @@ class WeatherLauncherApp(QMainWindow):
                                         "specific product/date subfolder, with "
                                         "the file selected")
         self.deck_folder_btn.setEnabled(False)
+        # Renders land in the preview scratch; this is what puts one in the
+        # output folder. Hidden entirely when preview-first is off — then a
+        # render is already saved and a Save button would be a lie.
+        self.deck_save_btn = _btn("💾 Save", self._save_current_result,
+                                  width=84, kind="outline")
+        self.deck_save_btn.setToolTip(
+            "Keep this result: copy it into your output folder "
+            "(product/date subfolder). Until you do, it lives in the preview "
+            "scratch and is swept after a few days.")
+        self.deck_save_btn.setEnabled(False)
         self.deck_close_btn = _btn("✕ this", self._result_remove_current,
                                    width=66, kind="outline")
         self.deck_close_btn.setToolTip("Remove the slide currently on screen")
@@ -3881,6 +3952,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_title, 1)
         dbl.addWidget(self.deck_explain_btn)
         dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_save_btn)
         dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
         dbl.addWidget(self.deck_clear_btn)
@@ -4434,6 +4506,18 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
+        # Exporting a chart to QGIS is a decision to keep it, so a preview
+        # keeps itself on the way out — otherwise the GeoTIFF would land in
+        # the scratch beside it and be swept a few days later.
+        if self._is_preview_path(path):
+            try:
+                self._keep_preview(path + ".geo.json")
+                kept = self._keep_preview(path)
+            except OSError as e:
+                self._error(f"Could not save this map before exporting:\n{e}")
+                return
+            self._mark_result_saved(path, kept)
+            path = kept
         outdir = os.path.join(os.path.dirname(path) or ".", "gis")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -4654,8 +4738,10 @@ class WeatherLauncherApp(QMainWindow):
             self.deck_title.setText("")
             for b in (self.deck_prev_btn, self.deck_next_btn,
                       self.deck_close_btn, self.deck_clear_btn,
-                      self.deck_folder_btn, self.deck_explain_btn):
+                      self.deck_folder_btn, self.deck_explain_btn,
+                      self.deck_save_btn):
                 b.setEnabled(False)
+            self._refresh_save_btn(None)
             self._update_explain_tip()
             self._set_deck_badge(False)
             return
@@ -4677,8 +4763,39 @@ class WeatherLauncherApp(QMainWindow):
             and fb_ai is not None and fb_ai.available("vision"))
         self._update_explain_tip()
         self.deck_title.setText(cur.get("title", ""))
+        self._refresh_save_btn(cur)
         # Badge when newer slides exist to the right of the one on screen.
         self._set_deck_badge(0 <= i < n - 1)
+
+    def _refresh_save_btn(self, desc):
+        """Three states, and only one of them is a button worth pressing:
+        offered for an unkept preview, spent once it has been kept, and gone
+        entirely when preview-first is off (the render is already in the output
+        tree, so there is nothing to save)."""
+        btn = getattr(self, "deck_save_btn", None)
+        if btn is None:
+            return
+        if not getattr(self, "preview_first", True):
+            btn.setVisible(False)
+            return
+        btn.setVisible(True)
+        desc = desc or {}
+        if desc.get("saved"):
+            btn.setText("✓ Saved")
+            btn.setEnabled(False)
+            return
+        src = desc.get("dir") if desc.get("kind") == "anim" else desc.get("path")
+        unkept = bool(src and self._is_preview_path(src) and os.path.exists(src))
+        btn.setText("💾 Save")
+        btn.setEnabled(unkept)
+        # Say where Folder actually lands while a result is still a preview —
+        # it opens the scratch, which is a surprise if the strip claims it is
+        # the output folder.
+        self.deck_folder_btn.setToolTip(
+            "Open this result where it currently lives — the preview scratch. "
+            "Press 💾 Save first to put it in your output folder." if unkept else
+            "Open the folder for this result — the specific product/date "
+            "subfolder, with the file selected")
 
     def _set_deck_badge(self, on):
         col = C("cyan") if on else C("text_muted")
@@ -5421,6 +5538,132 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
 
+    # --- preview scratch: look first, keep on purpose -----------------------
+    # A render used to land in the output tree whether or not it was any good,
+    # so the folder filled with attempts and the keepers had to be picked out
+    # of them afterwards. Now a run writes to PREVIEW_ROOT, the deck and the
+    # pop-out show it from there unchanged, and 💾 Save is what puts a copy in
+    # the output tree. Turning the Settings switch off restores the old
+    # behavior wholesale — runs go straight to output and no Save button
+    # appears, because there is nothing left to decide.
+    def _job_out_root(self):
+        """Output root for a job about to start: the scratch, or None for the
+        product's own default (which is the real output tree)."""
+        if not getattr(self, "preview_first", True):
+            return None
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+        except OSError:
+            return None                  # unwritable scratch: keep the old path
+        return PREVIEW_ROOT
+
+    def _out_dir(self, product):
+        """Dated per-product folder for a path the GUI computes itself (the
+        --out flags). Mirrors fb_paths.output_dir under whichever root this run
+        is writing to, so the two sides of a save always line up."""
+        root = self._job_out_root()
+        if root is None:
+            return fb_paths.output_dir(product)
+        d = os.path.join(root, str(product), datetime.now().strftime("%Y%m%d"))
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            return fb_paths.output_dir(product)
+        return d
+
+    @staticmethod
+    def _is_preview_path(path):
+        """True for a file still sitting in the scratch, i.e. not kept yet."""
+        if not path:
+            return False
+        try:
+            return os.path.commonpath([os.path.abspath(path), PREVIEW_ROOT]) \
+                == PREVIEW_ROOT
+        except ValueError:               # different drive on Windows
+            return False
+
+    def _preview_paths(self, paths):
+        """Which of `paths` are still unkept previews."""
+        return [p for p in (paths or []) if self._is_preview_path(p)]
+
+    def _mark_result_saved(self, src, kept):
+        """Record that the deck slide backed by `src` now has a copy at `kept`,
+        so its Save button reads ✓ Saved and Folder reveals the real file. Used
+        by the paths that keep a preview as a side effect of something else
+        (GIS export)."""
+        for d in self._results:
+            if d.get("path") == src or d.get("dir") == src or d.get("mp4") == src:
+                d["saved"] = kept
+        self._update_deck_nav()
+
+    @staticmethod
+    def _keep_preview(path):
+        """Copy one previewed file (or an animation's whole frames folder) into
+        the output tree at the matching path. Returns the kept path.
+
+        The relative path is what carries <product>/<YYYYMMDD>/<name> across, so
+        a kept file is indistinguishable from one a pre-preview build wrote —
+        same folder, same name, and the Folder button lands on it."""
+        src = os.path.abspath(path)
+        rel = os.path.relpath(src, PREVIEW_ROOT)
+        dst = os.path.join(OUTPUT_DIR, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        return dst
+
+    def _sweep_preview_scratch(self):
+        """Drop unsaved renders older than PREVIEW_KEEP_DAYS. Runs in a daemon
+        thread at launch — nothing here touches Qt, and a scratch sweep must
+        never be a reason the window is slow to come up."""
+        cutoff = time.time() - PREVIEW_KEEP_DAYS * 86400
+        try:
+            for product in os.listdir(PREVIEW_ROOT):
+                pdir = os.path.join(PREVIEW_ROOT, product)
+                if not os.path.isdir(pdir):
+                    continue
+                for day in os.listdir(pdir):
+                    ddir = os.path.join(pdir, day)
+                    try:
+                        if os.path.getmtime(ddir) < cutoff:
+                            shutil.rmtree(ddir, ignore_errors=True)
+                    except OSError:
+                        continue
+                if not os.listdir(pdir):
+                    os.rmdir(pdir)
+        except (OSError, FileNotFoundError):
+            pass                          # no scratch yet, or one we can't read
+
+    def _save_current_result(self):
+        """💾 Save: keep the slide on screen. Animations keep their whole frames
+        folder (the MP4 lives inside it), so the deck's player still works off
+        the copy the next time it is opened."""
+        if not (0 <= self._result_idx < len(self._results)):
+            return
+        d = self._results[self._result_idx]
+        src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
+        if not (src and self._is_preview_path(src) and os.path.exists(src)):
+            return
+        try:
+            kept = self._keep_preview(src)
+        except OSError as e:
+            self._error(f"Could not save to your output folder:\n{e}")
+            return
+        d["saved"] = kept
+        self._update_deck_nav()
+        self._flash_status(f"💾 Saved to {kept}")
+
+    def _flash_status(self, msg, seconds=6):
+        """Say something on the always-on helper strip, then hand the strip
+        back to whatever it was describing."""
+        try:
+            self._pe_helper.setText(msg)
+            QTimer.singleShot(int(seconds * 1000), self._refresh_product_helper)
+        except Exception:
+            pass
+
     def _current_result_path(self):
         """Filesystem path backing the slide currently on screen, or None.
 
@@ -5430,6 +5673,11 @@ class WeatherLauncherApp(QMainWindow):
             return None
         d = self._results[self._result_idx]
         kind = d.get("kind")
+        # Once a preview has been kept, every path-shaped action (Folder, GIS)
+        # points at the copy in the output tree rather than the scratch.
+        kept = d.get("saved")
+        if kept and os.path.exists(kept):
+            return kept
         if kind == "image":
             return d.get("path") or None
         if kind == "anim":
@@ -5621,7 +5869,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _attach_runner(self, card, command, output_image_name, want_anim):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
-        runner = ScriptRunner(command, output_image_name, want_anim=want_anim)
+        runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
+                              out_root=self._job_out_root())
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -9648,7 +9897,7 @@ class WeatherLauncherApp(QMainWindow):
                 fps = 5
             fps = max(1, min(30, fps))
             safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
-            out_dir = os.path.join(fb_paths.output_dir("sat"), f"anim_{region}_{safe_prod}")
+            out_dir = os.path.join(self._out_dir("sat"), f"anim_{region}_{safe_prod}")
             cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, out_dir,
                    "true" if self.glm_switch.isChecked() else "false",
                    "--frames", str(n), "--fps", str(fps)] + slider_args + mw_args
@@ -9674,7 +9923,7 @@ class WeatherLauncherApp(QMainWindow):
         # --no-archive: this IS the archive.
         safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_file = os.path.join(fb_paths.output_dir("sat"),
+        output_file = os.path.join(self._out_dir("sat"),
                                    f"sat_{region}_{safe_prod}_{stamp}.jpg")
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
@@ -9942,6 +10191,11 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
+        # Look before you keep. On by default: a render is worth seeing before
+        # it is worth filing, and the old behavior filled the output tree with
+        # every attempt. Off sends runs straight to the output tree, exactly as
+        # builds before this did.
+        self.preview_first = bool(data.get("preview_first", True))
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         # Which local model to serve when more than one is installed — a
@@ -10439,6 +10693,35 @@ class WeatherLauncherApp(QMainWindow):
             lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
 
+        # --- Preview before saving ------------------------------------------
+        vframe = QFrame(); vframe.setObjectName("Surface")
+        vframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        vv = QVBoxLayout(vframe); vv.setContentsMargins(12, 12, 12, 12)
+        vtitle = QLabel("Preview before saving  —  keep the charts you want")
+        vtitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        vv.addWidget(vtitle)
+        vdesc = QLabel(
+            "Every chart you generate shows up in the app first, and lands in "
+            "your output folder only when you press Save.\n"
+            "  •  Renders go to a scratch area while you look at them; the "
+            "Preview deck and the pop-out windows work exactly as before\n"
+            "  •  💾 Save copies the chart into output/<product>/<date>/ — the "
+            "same place, the same filename, as if it had gone straight there\n"
+            f"  •  Anything you don't save is swept after {PREVIEW_KEEP_DAYS} "
+            "days\n"
+            "  •  Turn this off to send every render straight to the output "
+            "folder, the way older builds did")
+        vdesc.setObjectName("Muted")
+        vv.addWidget(vdesc)
+        self.preview_first_switch = _switch(
+            "Show renders in the app first, save the ones I want")
+        self.preview_first_switch.setChecked(self.preview_first)
+        vv.addWidget(self.preview_first_switch)
+        lay.addWidget(vframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.preview_first_switch.toggled.connect(self._save_preview_pref)
+
         # --- Satellite pre-fetch (background cache warming) -----------------
         pframe = QFrame(); pframe.setObjectName("Surface")
         pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
@@ -10723,6 +11006,23 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._prefetch_stop.set()
         self._refresh_prefetch_status()
+
+    def _save_preview_pref(self, on):
+        """Preview-first switch. Takes effect on the NEXT run — a job already
+        in flight keeps writing where it was told to, and results already in
+        the deck keep whatever Save state they have."""
+        on = bool(on)
+        self.preview_first = on
+        try:
+            self._update_config(preview_first=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._update_deck_nav()
+        self._flash_status(
+            "Renders will show in the app first — press 💾 Save to keep one."
+            if on else
+            "Renders will go straight to your output folder.")
 
     def _refresh_prefetch_status(self):
         lbl = getattr(self, "prefetch_status", None)
@@ -12890,7 +13190,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12906,7 +13206,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12922,7 +13222,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12937,7 +13237,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        out_dir = fb_paths.output_dir("gfswave_maps")
+        out_dir = self._out_dir("gfswave_maps")
         if _prod == "point":
             # lat/lon from the point field ("34.0/-73.0", "34,-73", "34 -73").
             parts = [p for p in re.split(r'[,/\s]+', self.wave_pt.text().strip()) if p]
@@ -13088,7 +13388,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        out_dir = fb_paths.output_dir("bathymetry")
+        out_dir = self._out_dir("bathymetry")
         output_name = os.path.join(out_dir, f"bathy_{prod}.png")
         cmd = [sys.executable, script_name, prod, output_name]
         # Waypoints go in as --route; everything else is free text for the
@@ -13150,7 +13450,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("climate_indices"), f"climate_{prod}.png")
+        out = os.path.join(self._out_dir("climate_indices"), f"climate_{prod}.png")
         cmd = [sys.executable, script, prod, out]
         if prod == "mjo":
             days = self.climate_days.text().strip()
@@ -13168,7 +13468,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("anomaly_maps"),
+        out = os.path.join(self._out_dir("anomaly_maps"),
                            f"anomaly_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
@@ -13185,7 +13485,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("hydro_maps"),
+        out = os.path.join(self._out_dir("hydro_maps"),
                            f"hydro_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
@@ -13231,7 +13531,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("snow_maps"),
+        out = os.path.join(self._out_dir("snow_maps"),
                            f"snow_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         if prod in ("snowfall", "snow10"):
@@ -13473,12 +13773,12 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 fps = 5
             fps = max(1, min(30, fps))
-            out_dir = os.path.join(fb_paths.output_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
+            out_dir = os.path.join(self._out_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
-            out = os.path.join(fb_paths.output_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
+            out = os.path.join(self._out_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)
@@ -13501,13 +13801,13 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 fps = 5
             fps = max(1, min(30, fps))
-            out_dir = os.path.join(fb_paths.output_dir("radar_world"),
+            out_dir = os.path.join(self._out_dir("radar_world"),
                                    f"anim_radar_world_{region}")
             cmd = [sys.executable, script, region,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
-            out = os.path.join(fb_paths.output_dir("radar_world"),
+            out = os.path.join(self._out_dir("radar_world"),
                                f"radar_world_{region}.png")
             cmd = [sys.executable, script, region, "--out", out]
             self._spawn_job(cmd, output_image_name=out)
