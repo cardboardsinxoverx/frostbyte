@@ -3816,163 +3816,181 @@ async def fetch_nhc_atcf(storm_id, session, aids=True):
             except Exception as _re:
                 print(f"[DEBUG] OFCL radii harvest skipped: {_re}")
         else:
-            print("[DEBUG] Official forecast not in A-Deck. Attempting NHC Forecast/Advisory (TCM) fetch...")
-            success_cone = False
-            try:
-                _tcm_text = await asyncio.to_thread(fetch_nhc_tcm, storm_id)
-                parsed_tcm = parse_nhc_tcm_text(_tcm_text) if _tcm_text else None
-                if parsed_tcm is not None and len(parsed_tcm['fhr']) >= 2:
-                    # Staleness gate: the TCM product slots keep serving a storm's FINAL
-                    # advisory long after it dies, so a match alone isn't proof of currency.
-                    # FB_ALLOW_STALE=1 bypasses this (testing against archived storms).
-                    _age_h = (datetime.now(timezone.utc) - parsed_tcm['init']).total_seconds() / 3600.0
-                    if _age_h > 36 and os.environ.get('FB_ALLOW_STALE', '') != '1':
-                        print(f"[DEBUG] NHC TCM found but is {_age_h:.0f}h old -> treating as "
-                              f"stale (set FB_ALLOW_STALE=1 to accept).")
-                    else:
-                        official_forecast = parsed_tcm
-                        print(f"[DEBUG] NHC official forecast parsed from TCM: "
-                              f"{len(parsed_tcm['fhr'])} pts, fhr {parsed_tcm['fhr'].astype(int).tolist()}, "
-                              f"vmax {np.nan_to_num(parsed_tcm['vmax']).astype(int).tolist()} "
-                              f"(advisory {parsed_tcm.get('adv_nr')}).")
-                        success_cone = True
-            except Exception as _tce:
-                print(f"[DEBUG] NHC TCM fetch/parse failed: {_tce}")
+            print("[DEBUG] Official forecast not in A-Deck.")
 
-            if not success_cone:
-                print("[DEBUG] Could not parse an official forecast from the A-Deck "
-                      "or the NHC TCM text; will rely on KMZ geometry / consensus "
-                      "centerline below.")
+        print(f"[DEBUG] Successfully parsed A-Deck models.")
+    else:
+        print("[DEBUG] Failed to fetch A-Deck. Models will not be plotted.")
 
-        # --- NHC official CONE polygon + TRACK line (KMZ), fetched INDEPENDENTLY --------
-        # The cone map wants NHC's real uncertainty polygon and official centerline. Those
-        # live in the storm_graphics API KMZ products -- never in the A-deck or the TCM text --
-        # so they must be fetched on their own. We always try, and only ATTACH geometry: an
-        # existing TCM/A-deck forecast (which carries per-tau winds) is kept as the
-        # centerline/labels.
-        if not (official_forecast and official_forecast.get('cone_polys')):
-            try:
-                _cone_polys, _kpts, _klines = [], [], []
-                _cone_url = f"https://www.nhc.noaa.gov/storm_graphics/api/{storm_id.upper()}_CONE_latest.kmz"
-                print(f"[DEBUG] Fetching NHC official cone KMZ: {_cone_url}")
-                _cr = requests.get(_cone_url, timeout=15, headers={'User-Agent': 'Mozilla/5.0'})
-                if _cr.status_code == 200 and len(_cr.content) > 1000 and _cr.content[:2] == b'PK':
-                    _cp = os.path.join(OUTPUT_DIR, f"{storm_id}_NHC_official_cone.kmz")
-                    with open(_cp, 'wb') as _f:
-                        _f.write(_cr.content)
-                    kmz_file = _cp
-                    _pc = parse_nhc_kmz(_cp) or {}
-                    _cone_adv = _pc.get('adv_nr')
-                    _cone_polys = _pc.get('polys', []) or []
-                    _kpts = _pc.get('points', []) or []
-                    _klines = _pc.get('lines', []) or []
-                    print(f"[DEBUG] Cone KMZ: {len(_cone_polys)} polygon(s), {len(_kpts)} pt(s), {len(_klines)} line(s).")
+    # --- OFFICIAL FORECAST: A-deck -> TCM text -> KMZ, each tried INDEPENDENTLY -----------
+    # This chain used to live INSIDE `if atcf_a_data:`, so the fallback written for "the
+    # a-deck exists but carries no OFCL rows" could never fire for "there is no a-deck at
+    # all". That is not hypothetical: on 2026-08-04 every WPac a-deck mirror was down at
+    # once (RAL served a 0-byte 200, metoc 403'd, NHC 404'd) and the marine chart drew
+    # "No official forecast track issued yet" over a 110-kt typhoon whose warning was live
+    # the whole time. NHC's aid_public mirror is far steadier than JTWC's, so this is the
+    # rarer failure here -- but the forecast should not be hostage to the guidance deck.
+    # Ported from tropical_wpac.py; see that file for the full write-up.
+    if not _forecast_has_track(official_forecast):
+        print("[DEBUG] No official forecast from the A-Deck. Attempting NHC Forecast/Advisory (TCM) fetch...")
+        success_cone = False
+        try:
+            _tcm_text = await asyncio.to_thread(fetch_nhc_tcm, storm_id)
+            parsed_tcm = parse_nhc_tcm_text(_tcm_text) if _tcm_text else None
+            if parsed_tcm is not None and len(parsed_tcm['fhr']) >= 2:
+                # Staleness gate: the TCM product slots keep serving a storm's FINAL
+                # advisory long after it dies, so a match alone isn't proof of currency.
+                # FB_ALLOW_STALE=1 bypasses this (testing against archived storms).
+                _age_h = (datetime.now(timezone.utc) - parsed_tcm['init']).total_seconds() / 3600.0
+                if _age_h > 36 and os.environ.get('FB_ALLOW_STALE', '') != '1':
+                    print(f"[DEBUG] NHC TCM found but is {_age_h:.0f}h old -> treating as "
+                          f"stale (set FB_ALLOW_STALE=1 to accept).")
                 else:
-                    print(f"[DEBUG] Cone KMZ returned no usable ZIP (status={_cr.status_code}, {len(_cr.content)} bytes).")
+                    official_forecast = parsed_tcm
+                    print(f"[DEBUG] NHC official forecast parsed from TCM: "
+                          f"{len(parsed_tcm['fhr'])} pts, fhr {parsed_tcm['fhr'].astype(int).tolist()}, "
+                          f"vmax {np.nan_to_num(parsed_tcm['vmax']).astype(int).tolist()} "
+                          f"(advisory {parsed_tcm.get('adv_nr')}).")
+                    success_cone = True
+        except Exception as _tce:
+            print(f"[DEBUG] NHC TCM fetch/parse failed: {_tce}")
 
-                # Companion TRACK KMZ -> the official centerline ("the line") plus the
-                # forecast-point placemarks (each carries 'Valid at:'/'Maximum Wind:' labels).
-                # The CONE KMZ is polygon-only, so this is where the track comes from.
-                if not _klines and not _kpts:
-                    for _turl in (
-                        f"https://www.nhc.noaa.gov/storm_graphics/api/{storm_id.upper()}_TRACK_latest.kmz",
-                    ):
-                        try:
-                            print(f"[DEBUG] Fetching companion track KMZ: {_turl}")
-                            _tr = requests.get(_turl, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
-                            if _tr.status_code == 200 and len(_tr.content) > 500 and _tr.content[:2] == b'PK':
-                                _tp = os.path.join(OUTPUT_DIR, f"{storm_id}_NHC_official_track.kmz")
-                                with open(_tp, 'wb') as _tf:
-                                    _tf.write(_tr.content)
-                                _tpar = parse_nhc_kmz(_tp) or {}
-                                _kpts = _tpar.get('points', []) or _kpts
-                                _klines = _tpar.get('lines', []) or _klines
-                                _cone_polys = _cone_polys or (_tpar.get('polys', []) or [])
-                                if _cone_adv is None:
-                                    _cone_adv = _tpar.get('adv_nr')
-                                print(f"[DEBUG] Track KMZ: {len(_kpts)} pt(s), {len(_klines)} line(s).")
-                                break
-                        except Exception:
-                            pass
+        if not success_cone:
+            print("[DEBUG] Could not parse an official forecast from the A-Deck "
+                  "or the NHC TCM text; will rely on KMZ geometry / consensus "
+                  "centerline below.")
 
-                if _forecast_has_track(official_forecast):
-                    # Keep the warning/A-deck forecast (per-tau winds); only add the geometry.
-                    if _cone_polys:
-                        official_forecast['cone_polys'] = _cone_polys
-                        official_forecast['cone_adv_nr'] = _cone_adv
-                        print(f"[DEBUG] Attached {len(_cone_polys)} official cone polygon(s) to existing forecast "
-                              f"(KMZ advisory {official_forecast.get('cone_adv_nr')}).")
-                    if _klines:
-                        official_forecast['official_line'] = _klines
-                        print(f"[DEBUG] Stored {len(_klines)} official track line(s) from KMZ.")
+    # --- NHC official CONE polygon + TRACK line (KMZ), fetched INDEPENDENTLY --------
+    # The cone map wants NHC's real uncertainty polygon and official centerline. Those
+    # live in the storm_graphics API KMZ products -- never in the A-deck or the TCM text --
+    # so they must be fetched on their own. We always try, and only ATTACH geometry: an
+    # existing TCM/A-deck forecast (which carries per-tau winds) is kept as the
+    # centerline/labels.
+    if not (official_forecast and official_forecast.get('cone_polys')):
+        try:
+            _cone_polys, _kpts, _klines = [], [], []
+            _cone_url = f"https://www.nhc.noaa.gov/storm_graphics/api/{storm_id.upper()}_CONE_latest.kmz"
+            print(f"[DEBUG] Fetching NHC official cone KMZ: {_cone_url}")
+            _cr = requests.get(_cone_url, timeout=15, headers={'User-Agent': 'Mozilla/5.0'})
+            if _cr.status_code == 200 and len(_cr.content) > 1000 and _cr.content[:2] == b'PK':
+                _cp = os.path.join(OUTPUT_DIR, f"{storm_id}_NHC_official_cone.kmz")
+                with open(_cp, 'wb') as _f:
+                    _f.write(_cr.content)
+                kmz_file = _cp
+                _pc = parse_nhc_kmz(_cp) or {}
+                _cone_adv = _pc.get('adv_nr')
+                _cone_polys = _pc.get('polys', []) or []
+                _kpts = _pc.get('points', []) or []
+                _klines = _pc.get('lines', []) or []
+                print(f"[DEBUG] Cone KMZ: {len(_cone_polys)} polygon(s), {len(_kpts)} pt(s), {len(_klines)} line(s).")
+            else:
+                print(f"[DEBUG] Cone KMZ returned no usable ZIP (status={_cr.status_code}, {len(_cr.content)} bytes).")
+
+            # Companion TRACK KMZ -> the official centerline ("the line") plus the
+            # forecast-point placemarks (each carries 'Valid at:'/'Maximum Wind:' labels).
+            # The CONE KMZ is polygon-only, so this is where the track comes from.
+            if not _klines and not _kpts:
+                for _turl in (
+                    f"https://www.nhc.noaa.gov/storm_graphics/api/{storm_id.upper()}_TRACK_latest.kmz",
+                ):
+                    try:
+                        print(f"[DEBUG] Fetching companion track KMZ: {_turl}")
+                        _tr = requests.get(_turl, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
+                        if _tr.status_code == 200 and len(_tr.content) > 500 and _tr.content[:2] == b'PK':
+                            _tp = os.path.join(OUTPUT_DIR, f"{storm_id}_NHC_official_track.kmz")
+                            with open(_tp, 'wb') as _tf:
+                                _tf.write(_tr.content)
+                            _tpar = parse_nhc_kmz(_tp) or {}
+                            _kpts = _tpar.get('points', []) or _kpts
+                            _klines = _tpar.get('lines', []) or _klines
+                            _cone_polys = _cone_polys or (_tpar.get('polys', []) or [])
+                            if _cone_adv is None:
+                                _cone_adv = _tpar.get('adv_nr')
+                            print(f"[DEBUG] Track KMZ: {len(_kpts)} pt(s), {len(_klines)} line(s).")
+                            break
+                    except Exception:
+                        pass
+
+            if _forecast_has_track(official_forecast):
+                # Keep the warning/A-deck forecast (per-tau winds); only add the geometry.
+                if _cone_polys:
+                    official_forecast['cone_polys'] = _cone_polys
+                    official_forecast['cone_adv_nr'] = _cone_adv
+                    print(f"[DEBUG] Attached {len(_cone_polys)} official cone polygon(s) to existing forecast "
+                          f"(KMZ advisory {official_forecast.get('cone_adv_nr')}).")
+                if _klines:
+                    official_forecast['official_line'] = _klines
+                    print(f"[DEBUG] Stored {len(_klines)} official track line(s) from KMZ.")
+            else:
+                # No usable forecast points yet -> build one from the KMZ geometry.
+                _iv = float(vmax) if ((not isinstance(vmax, str)) and np.isfinite(vmax)) else 35.0
+                if _kpts or _klines:
+                    _of_kmz = kmz_official_forecast({'points': _kpts, 'lines': _klines, 'polys': _cone_polys}, _iv, None)
+                    if _of_kmz is not None:
+                        _of_kmz['cone_polys'] = _cone_polys
+                        _of_kmz['cone_adv_nr'] = _cone_adv
+                        official_forecast = _of_kmz
+                        print(f"[DEBUG] Full official forecast from KMZ: {len(_of_kmz['fhr'])} pt(s) + {len(_cone_polys)} polygon(s).")
+                elif _cone_polys:
+                    official_forecast = {'lat': np.array([]), 'lon': np.array([]), 'fhr': np.array([]),
+                                         'vmax': np.array([]), 'mslp': np.array([]),
+                                         'init': synoptic_floor(datetime.now(timezone.utc)),
+                                         'cone_polys': _cone_polys, 'source': 'kmz-cone-only'}
+                    print(f"[DEBUG] Official cone polygon(s) only ({len(_cone_polys)}); centerline stays consensus.")
                 else:
-                    # No usable forecast points yet -> build one from the KMZ geometry.
-                    _iv = float(vmax) if ((not isinstance(vmax, str)) and np.isfinite(vmax)) else 35.0
-                    if _kpts or _klines:
-                        _of_kmz = kmz_official_forecast({'points': _kpts, 'lines': _klines, 'polys': _cone_polys}, _iv, None)
-                        if _of_kmz is not None:
-                            _of_kmz['cone_polys'] = _cone_polys
-                            _of_kmz['cone_adv_nr'] = _cone_adv
-                            official_forecast = _of_kmz
-                            print(f"[DEBUG] Full official forecast from KMZ: {len(_of_kmz['fhr'])} pt(s) + {len(_cone_polys)} polygon(s).")
-                    elif _cone_polys:
-                        official_forecast = {'lat': np.array([]), 'lon': np.array([]), 'fhr': np.array([]),
-                                             'vmax': np.array([]), 'mslp': np.array([]),
-                                             'init': synoptic_floor(datetime.now(timezone.utc)),
-                                             'cone_polys': _cone_polys, 'source': 'kmz-cone-only'}
-                        print(f"[DEBUG] Official cone polygon(s) only ({len(_cone_polys)}); centerline stays consensus.")
-                    else:
-                        print("[DEBUG] No official KMZ geometry available -> self-drawn cone will be used.")
-            except Exception as _ke:
-                print(f"[DEBUG] Official cone/track KMZ fetch skipped: {_ke}")
+                    print("[DEBUG] No official KMZ geometry available -> self-drawn cone will be used.")
+        except Exception as _ke:
+            print(f"[DEBUG] Official cone/track KMZ fetch skipped: {_ke}")
 
-        # --- Fill in the advisory's issuance time, advisory number, 12-ft-seas radii and
-        #     TCM wind radii for the advisory panel. The A-deck and KMZ paths don't carry
-        #     these, so read them from the NHC Forecast/Advisory text (best-effort, guarded;
-        #     skipped when the forecast itself already CAME from the TCM). ---
-        if official_forecast is not None and official_forecast.get('source') != 'tcm' \
-                and (not official_forecast.get('disseminated')
-                     or official_forecast.get('seas12') is None
-                     or not official_forecast.get('radii')):
-            try:
-                _tcm_text2 = await asyncio.to_thread(fetch_nhc_tcm, storm_id)
-                _tcm2 = parse_nhc_tcm_text(_tcm_text2) if _tcm_text2 else None
-                if _tcm2 is not None:
-                    # Only trust headers from the advisory matching this forecast's cycle
-                    # (the TCM slots serve a dead storm's final advisory indefinitely).
-                    _dt_gap_h = abs((_tcm2['init'] - official_forecast.get(
-                        'init', _tcm2['init'])).total_seconds()) / 3600.0
-                    if _dt_gap_h <= 9 or os.environ.get('FB_ALLOW_STALE', '') == '1':
-                        if _tcm2.get('disseminated') and not official_forecast.get('disseminated'):
-                            official_forecast['disseminated'] = _tcm2['disseminated']
-                            print(f"[DEBUG] NHC advisory issued: {_tcm2['disseminated'].strftime('%d%H%MZ %b %Y')}")
-                        if _tcm2.get('adv_nr') is not None and official_forecast.get('adv_nr') is None:
-                            official_forecast['adv_nr'] = _tcm2['adv_nr']
-                        if _tcm2.get('seas12') and official_forecast.get('seas12') is None:
-                            official_forecast['seas12'] = _tcm2['seas12']
-                            print(f"[DEBUG] NHC 12-ft seas radii (hour 0): {_tcm2['seas12']} nm")
-                        if _tcm2.get('radii') and not official_forecast.get('radii'):
-                            official_forecast['radii'] = _tcm2['radii']
-                            print(f"[DEBUG] NHC TCM wind radii attached ({len(_tcm2['radii'])} taus).")
-                        if _tcm2['init'] and official_forecast.get('source') in ('kmz', 'kmz-cone-only'):
-                            official_forecast['init'] = _tcm2['init']
-                    else:
-                        print(f"[DEBUG] NHC TCM header cycle differs by {_dt_gap_h:.0f}h from "
-                              f"the forecast init -> header fill skipped.")
-            except Exception as _de:
-                print(f"[DEBUG] advisory-header lookup skipped: {_de}")
+    # --- Fill in the advisory's issuance time, advisory number, 12-ft-seas radii and
+    #     TCM wind radii for the advisory panel. The A-deck and KMZ paths don't carry
+    #     these, so read them from the NHC Forecast/Advisory text (best-effort, guarded;
+    #     skipped when the forecast itself already CAME from the TCM). ---
+    if official_forecast is not None and official_forecast.get('source') != 'tcm' \
+            and (not official_forecast.get('disseminated')
+                 or official_forecast.get('seas12') is None
+                 or not official_forecast.get('radii')):
+        try:
+            _tcm_text2 = await asyncio.to_thread(fetch_nhc_tcm, storm_id)
+            _tcm2 = parse_nhc_tcm_text(_tcm_text2) if _tcm_text2 else None
+            if _tcm2 is not None:
+                # Only trust headers from the advisory matching this forecast's cycle
+                # (the TCM slots serve a dead storm's final advisory indefinitely).
+                _dt_gap_h = abs((_tcm2['init'] - official_forecast.get(
+                    'init', _tcm2['init'])).total_seconds()) / 3600.0
+                if _dt_gap_h <= 9 or os.environ.get('FB_ALLOW_STALE', '') == '1':
+                    if _tcm2.get('disseminated') and not official_forecast.get('disseminated'):
+                        official_forecast['disseminated'] = _tcm2['disseminated']
+                        print(f"[DEBUG] NHC advisory issued: {_tcm2['disseminated'].strftime('%d%H%MZ %b %Y')}")
+                    if _tcm2.get('adv_nr') is not None and official_forecast.get('adv_nr') is None:
+                        official_forecast['adv_nr'] = _tcm2['adv_nr']
+                    if _tcm2.get('seas12') and official_forecast.get('seas12') is None:
+                        official_forecast['seas12'] = _tcm2['seas12']
+                        print(f"[DEBUG] NHC 12-ft seas radii (hour 0): {_tcm2['seas12']} nm")
+                    if _tcm2.get('radii') and not official_forecast.get('radii'):
+                        official_forecast['radii'] = _tcm2['radii']
+                        print(f"[DEBUG] NHC TCM wind radii attached ({len(_tcm2['radii'])} taus).")
+                    if _tcm2['init'] and official_forecast.get('source') in ('kmz', 'kmz-cone-only'):
+                        official_forecast['init'] = _tcm2['init']
+                else:
+                    print(f"[DEBUG] NHC TCM header cycle differs by {_dt_gap_h:.0f}h from "
+                          f"the forecast init -> header fill skipped.")
+        except Exception as _de:
+            print(f"[DEBUG] advisory-header lookup skipped: {_de}")
 
-        # --- Reconcile the initial fix against the A-deck (current & authoritative) ---
-        # Model guidance initializes from the current analysis, so the A-deck fhr=0 rows
-        # are the reliable "current position/intensity". Tropycal's b-deck can hand back a
-        # STALE, recycled invest sharing the same ID (e.g. an old WP95 from months ago) —
-        # that is what placed the marker ~25 deg from the guidance at the wrong intensity.
-        # Prefer the A-deck fix outright; only keep Tropycal's values if there's no t=0 row.
-        # fhr=0 rows exist at EVERY historical cycle in the deck (CARQ writes one per 6 h
-        # since genesis), so a median across ALL of them lands mid-track -- e.g. 12.0N/158.5E
-        # while the storm was really at 12.7N/152.2E -- and that phantom "current" fix then
-        # discarded the REAL b-deck observations as stale. Restrict to the NEWEST cycle first
-        # so a_lat/a_lon/a_vmax below are the actual current analysis.
+    # --- Reconcile the initial fix against the A-deck (current & authoritative) ---
+    # Model guidance initializes from the current analysis, so the A-deck fhr=0 rows
+    # are the reliable "current position/intensity". Tropycal's b-deck can hand back a
+    # STALE, recycled invest sharing the same ID (e.g. an old WP95 from months ago) —
+    # that is what placed the marker ~25 deg from the guidance at the wrong intensity.
+    # Prefer the A-deck fix outright; only keep Tropycal's values if there's no t=0 row.
+    # fhr=0 rows exist at EVERY historical cycle in the deck (CARQ writes one per 6 h
+    # since genesis), so a median across ALL of them lands mid-track -- e.g. 12.0N/158.5E
+    # while the storm was really at 12.7N/152.2E -- and that phantom "current" fix then
+    # discarded the REAL b-deck observations as stale. Restrict to the NEWEST cycle first
+    # so a_lat/a_lon/a_vmax below are the actual current analysis.
+    _fix_src = None
+    if not df_a.empty:
         init_rows = df_a[df_a['fhr'] == 0]
         if not init_rows.empty:
             _d0 = pd.to_numeric(init_rows['date'].astype(str).str.strip(), errors='coerce')
@@ -4018,35 +4036,32 @@ async def fetch_nhc_atcf(storm_id, session, aids=True):
             _bmslp_ok = (not isinstance(mslp, str)) and np.isfinite(mslp) and len(obs_lats) > 0
             if np.isfinite(a_mslp) and not _bmslp_ok:
                 mslp = a_mslp
-
-            # JTWC's official warning analysis (KMZ hour-0) is the AUTHORITY for the current
-            # position AND intensity. Prefer it over the A-deck CARQ / b-deck: it doesn't depend
-            # on the b-deck fetch (which can time out -> a real 40-kt TS was being drawn as a
-            # 32-kt TD), and anchoring to it puts the current-position marker ON the official
-            # track instead of ~1 deg behind it at the offset aid fix.
             _fix_src = 'b-deck/official' if _bdeck_ok else 'A-deck CARQ'
-            _o0 = _official_fhr0(official_forecast)
-            if _o0 is not None:
-                _o_lat, _o_lon, _o_vmax, _o_mslp = _o0
-                lat, lon = _o_lat, _o_lon
-                if np.isfinite(_o_vmax) and _o_vmax > 0:
-                    vmax = _o_vmax
-                if np.isfinite(_o_mslp) and _o_mslp > 0:
-                    mslp = _o_mslp
-                _fix_src = 'NHC official advisory (hour-0)'
-
-            try:
-                _vtxt = f"{int(round(float(vmax)))}kt"
-            except Exception:
-                _vtxt = f"{vmax}kt"
-            print(f"[DEBUG] Initial fix: {lat:.1f}N {lon:.1f}E {_vtxt} "
-                  f"(position + intensity: {_fix_src})")
         elif np.isnan(lat):
             print("[DEBUG] No A-deck fhr=0 rows and no Tropycal fix; initial position unknown.")
 
-        print(f"[DEBUG] Successfully parsed A-Deck models.")
-    else:
-        print("[DEBUG] Failed to fetch A-Deck. Models will not be plotted.")
+    # NHC's official advisory analysis (hour 0) is the AUTHORITY for the current position
+    # AND intensity: prefer it over the A-deck CARQ / b-deck. Anchoring here puts the
+    # current-position marker ON the official track instead of ~1 deg behind it at the
+    # offset aid fix. This sits OUTSIDE the A-deck guard above -- it must still apply when
+    # there is no a-deck at all, which is the whole point of the fallback chain.
+    _o0 = _official_fhr0(official_forecast)
+    if _o0 is not None:
+        _o_lat, _o_lon, _o_vmax, _o_mslp = _o0
+        lat, lon = _o_lat, _o_lon
+        if np.isfinite(_o_vmax) and _o_vmax > 0:
+            vmax = _o_vmax
+        if np.isfinite(_o_mslp) and _o_mslp > 0:
+            mslp = _o_mslp
+        _fix_src = 'NHC official advisory (hour-0)'
+    if _fix_src is not None and np.isfinite(lat) and np.isfinite(lon):
+        try:
+            _vtxt = f"{int(round(float(vmax)))}kt"
+        except Exception:
+            _vtxt = f"{vmax}kt"
+        print(f"[DEBUG] Initial fix: {lat:.1f}N {lon:.1f}E {_vtxt} "
+              f"(position + intensity: {_fix_src})")
+
 
     print("[DEBUG] --- ATCF PARSING COMPLETE ---\n")
 
