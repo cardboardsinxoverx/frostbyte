@@ -1873,7 +1873,11 @@ def parse_jtwc_warning_text(text):
         return None
     lat_re  = re.compile(r'(\d{6})Z\s*-+\s*(?:NEAR\s+)?(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])', re.I)
     tau_re  = re.compile(r'\b(\d{1,3})\s+HRS?,\s+VALID\s+AT', re.I)
-    wind_re = re.compile(r'MAX\s+SUSTAINED\s+WINDS\s*-?\s*(\d+)\s*KT', re.I)
+    # JTWC writes 'MAX SUSTAINED WINDS - 110 KT, GUSTS 135 KT'. Capture the GUST too: it is
+    # the forecaster's issued value, and the products used to synthesize one from vmax*1.2
+    # rounded to 5 kt -- which put "gusts to 130 kt" on a chart for an advisory that says 135.
+    wind_re = re.compile(r'MAX\s+SUSTAINED\s+WINDS\s*-?\s*(\d+)\s*KT'
+                         r'(?:\s*,?\s*GUSTS?\s*(?:TO\s*)?(\d+)\s*KT)?', re.I)
     warn_re = re.compile(r'WARNING\s+POSITION', re.I)
     hdr_re  = re.compile(r'\bPGTW\s+(\d{6})')          # WMO transmission (dissemination) DTG
     # Wind radii: 'RADIUS OF 0XX KT WINDS - NNN NM NORTHEAST QUADRANT' with the other three
@@ -1896,14 +1900,16 @@ def parse_jtwc_warning_text(text):
             lo = float(ml.group(4)) * (1 if ml.group(5).upper() == 'E' else -1)
             if cur == 0 and init_dtg is None:
                 init_dtg = ml.group(1)                 # hour-0 analysis DTG = synoptic init
-            pts.setdefault(cur, [None, None, None])
+            pts.setdefault(cur, [None, None, None, None])
             pts[cur][0], pts[cur][1] = la, lo
             continue
         mw = wind_re.search(line)
         if mw and cur is not None:
-            pts.setdefault(cur, [None, None, None])
+            pts.setdefault(cur, [None, None, None, None])
             if pts[cur][2] is None:          # first (max-sustained) wind for this tau only
                 pts[cur][2] = float(mw.group(1))
+                if mw.group(2):
+                    pts[cur][3] = float(mw.group(2))     # advisory gust, same line
         # wind-radii header sets the active threshold; header line + continuation lines carry
         # 'NNN NM <QUADRANT>' pairs. Threshold persists until the next header or tau change.
         mh = rad_hdr_re.search(line)
@@ -1921,6 +1927,7 @@ def parse_jtwc_warning_text(text):
     lat  = np.array([v[0] for _, v in valid], dtype=float)
     lon  = np.array([v[1] for _, v in valid], dtype=float)
     vmax = np.array([(v[2] if v[2] is not None else np.nan) for _, v in valid], dtype=float)
+    gust = np.array([(v[3] if v[3] is not None else np.nan) for _, v in valid], dtype=float)
     # Clean radii: NaN->0 per quadrant, keep only thresholds with a real (>0) value somewhere.
     radii_out = {}
     for tau, thr_map in radii.items():
@@ -1937,10 +1944,32 @@ def parse_jtwc_warning_text(text):
     # Same fix as fetch_jtwc_dissemination: JTWC writes 'WAVE HEIGHT AT 031800Z IS 40 FEET.'
     _wv = re.search(r'MAX(?:IMUM)?\s+SIG(?:NIFICANT)?\.?\s+WAVE\s+HEIGHT'
                     r'(?:\s+AT\s+\d{6}Z?)?(?:\s+IS)?[:\s]+(\d+)\s*F(?:EE)?T', text, re.I)
-    return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax,
+    return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax, 'gust': gust,
             'mslp': np.full(len(fhr), np.nan), 'init': _init, 'disseminated': _diss,
             'radii': radii_out, 'wave_ft': (int(_wv.group(1)) if _wv else None),
             'warn_nr': (int(_wn.group(1)) if (_wn := re.search(r'WARNING\s+NR\s+(\d+)', text, re.I)) else None)}
+
+
+def _advisory_gust(off, fhr, vmax_kt):
+    """JTWC's ISSUED gust for tau `fhr`, as (gust_kt, is_issued).
+
+    Falls back to the over-water 1.2x factor rounded to 5 kt -- and flags that it did --
+    when the advisory carried no gust for that tau. Every product used to synthesize
+    unconditionally, which put gusts 5 kt BELOW the warning at nearly every tau (Dolphin
+    warning 035: 110 kt / GUSTS 135 KT rendered as 'G 130 kt' at tau 0, and 80 kt /
+    GUSTS 100 KT as 'G 95 kt' at tau 120). The forecaster's number wins where we have it."""
+    try:
+        _g = np.asarray((off or {}).get('gust', []), dtype=float)
+        _f = np.asarray((off or {}).get('fhr', []), dtype=float)
+        if _g.size and _g.size == _f.size:
+            _m = np.isclose(_f, float(fhr))
+            if _m.any():
+                _v = float(_g[_m][0])
+                if np.isfinite(_v) and _v > 0:
+                    return int(round(_v)), True
+    except Exception:
+        pass
+    return int(round(float(vmax_kt) * 1.2 / 5.0)) * 5, False
 
 
 def _official_fhr0(off):
@@ -3163,163 +3192,181 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
             }
             print(f"[DEBUG] Successfully extracted Official JTWC Forecast Cone from A-Deck.")
         else:
-            print("[DEBUG] Official forecast not in A-Deck. Attempting direct JTWC Warning fetch...")
-            import subprocess
+            print("[DEBUG] Official forecast not in A-Deck.")
 
-            b_n = storm_id[:4].lower()          # e.g. 'wp10'
+        print(f"[DEBUG] Successfully parsed A-Deck models.")
+    else:
+        print("[DEBUG] Failed to fetch A-Deck. Models will not be plotted.")
+
+    # --- OFFICIAL FORECAST: A-deck -> warning text -> KMZ, each tried INDEPENDENTLY -------
+    # This chain used to live INSIDE `if atcf_a_data:`, so the fallback written for "the
+    # a-deck exists but carries no OFCL rows" could never fire for "there is no a-deck at
+    # all". When every a-deck mirror is down at once -- RAL serves a 0-byte 200, metoc
+    # 403s (S3 AccessDenied), NHC 404s, all four on 2026-08-04 for WP122026 -- a fully
+    # issued JTWC warning holding a 120-h forecast AND the 34/50/64-kt radii was ignored,
+    # and the marine/cone/track products printed "No official forecast track issued yet"
+    # over a 110-kt typhoon. The observed track still arrived (RAL b-deck, fetched
+    # separately up top), which is why the charts looked populated but carried no forecast,
+    # no radii, no seas envelope and no category fix dots.
+    if not _forecast_has_track(official_forecast):
+        print("[DEBUG] No official forecast from the A-Deck. Attempting direct JTWC Warning fetch...")
+        import subprocess
+        b_n = storm_id[:4].lower()          # e.g. 'wp10'
+        try:
+            yy = f"{int(storm_id[-4:]) % 100:02d}"   # 2-digit year from the storm id
+        except Exception:
+            yy = storm_id[6:8]
+
+        # JTWC publishes a text warning for EVERY active storm (unlike the NWS-Guam KMZ,
+        # which only covers Guam's sub-region). Try the known product paths/namings; the
+        # first that returns a warning body wins.
+        warning_urls = [
+            f"https://www.metoc.navy.mil/jtwc/products/{b_n}{yy}web.txt",
+            f"https://www.metoc.navy.mil/jtwc/products/warnings/{b_n}{yy}web.txt",
+            f"https://www.metoc.navy.mil/jtwc/products/{b_n}{yy}.tcw",
+            f"https://www.metoc.navy.mil/jtwc/products/{b_n}web.txt",
+        ]
+
+        headers_curl = ['-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36']
+        success_cone = False
+
+        for w_url in warning_urls:
+            if success_cone: break
             try:
-                yy = f"{int(storm_id[-4:]) % 100:02d}"   # 2-digit year from the storm id
+                w_res = subprocess.run(['curl', '-s', '-k'] + headers_curl + [w_url], capture_output=True, text=True, timeout=10)
+                if w_res.returncode == 0 and w_res.stdout and 'MAX SUSTAINED WINDS' in w_res.stdout.upper():
+                    parsed_warn = parse_jtwc_warning_text(w_res.stdout)
+                    if parsed_warn is not None and len(parsed_warn['fhr']) >= 2:
+                        official_forecast = parsed_warn
+                        print(f"[DEBUG] Found JTWC warning at: {w_url}")
+                        print(f"[DEBUG] JTWC official forecast parsed from warning text: "
+                              f"{len(parsed_warn['fhr'])} pts, fhr {parsed_warn['fhr'].astype(int).tolist()}, "
+                              f"vmax {parsed_warn['vmax'].astype(int).tolist()}")
+                        success_cone = True
             except Exception:
-                yy = storm_id[6:8]
+                pass
 
-            # JTWC publishes a text warning for EVERY active storm (unlike the NWS-Guam KMZ,
-            # which only covers Guam's sub-region). Try the known product paths/namings; the
-            # first that returns a warning body wins.
-            warning_urls = [
-                f"https://www.metoc.navy.mil/jtwc/products/{b_n}{yy}web.txt",
-                f"https://www.metoc.navy.mil/jtwc/products/warnings/{b_n}{yy}web.txt",
-                f"https://www.metoc.navy.mil/jtwc/products/{b_n}{yy}.tcw",
-                f"https://www.metoc.navy.mil/jtwc/products/{b_n}web.txt",
-            ]
+        if not success_cone:
+            print("[DEBUG] Could not parse an official forecast from the A-Deck "
+                  "or JTWC warning text; will rely on KMZ geometry / consensus "
+                  "centerline below.")
 
-            headers_curl = ['-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36']
-            success_cone = False
+    # --- JTWC official CONE polygon + TRACK line (KMZ), fetched INDEPENDENTLY --------
+    # The cone map wants JTWC's real uncertainty polygon and official centerline. Those
+    # live only in the NWS-Guam KMZ products -- never in the A-deck or the text warning --
+    # so they must be fetched on their own. Previously this sat inside `if not success_cone`,
+    # so a successful warning-text parse skipped the KMZ entirely and the cone map fell back
+    # to the self-drawn envelope. Now we always try, and only ATTACH geometry: an existing
+    # warning/A-deck forecast (which carries per-tau winds) is kept as the centerline/labels.
+    if not (official_forecast and official_forecast.get('cone_polys')):
+        try:
+            _cone_polys, _kpts, _klines = [], [], []
+            _cone_url = f"https://www.weather.gov/source/gum/tropical/{storm_id}_CONE_latest.kmz"
+            print(f"[DEBUG] Fetching JTWC official cone KMZ: {_cone_url}")
+            _cr = requests.get(_cone_url, timeout=15, headers={'User-Agent': 'Mozilla/5.0'})
+            if _cr.status_code == 200 and len(_cr.content) > 1000 and _cr.content[:2] == b'PK':
+                _cp = os.path.join(OUTPUT_DIR, f"{storm_id}_JTWC_official_cone.kmz")
+                with open(_cp, 'wb') as _f:
+                    _f.write(_cr.content)
+                kmz_file = _cp
+                _pc = parse_jtwc_kmz(_cp) or {}
+                _cone_adv = _pc.get('adv_nr')
+                _cone_polys = _pc.get('polys', []) or []
+                _kpts = _pc.get('points', []) or []
+                _klines = _pc.get('lines', []) or []
+                print(f"[DEBUG] Cone KMZ: {len(_cone_polys)} polygon(s), {len(_kpts)} pt(s), {len(_klines)} line(s).")
+            else:
+                print(f"[DEBUG] Cone KMZ returned no usable ZIP (status={_cr.status_code}, {len(_cr.content)} bytes).")
 
-            for w_url in warning_urls:
-                if success_cone: break
-                try:
-                    w_res = subprocess.run(['curl', '-s', '-k'] + headers_curl + [w_url], capture_output=True, text=True, timeout=10)
-                    if w_res.returncode == 0 and w_res.stdout and 'MAX SUSTAINED WINDS' in w_res.stdout.upper():
-                        parsed_warn = parse_jtwc_warning_text(w_res.stdout)
-                        if parsed_warn is not None and len(parsed_warn['fhr']) >= 2:
-                            official_forecast = parsed_warn
-                            print(f"[DEBUG] Found JTWC warning at: {w_url}")
-                            print(f"[DEBUG] JTWC official forecast parsed from warning text: "
-                                  f"{len(parsed_warn['fhr'])} pts, fhr {parsed_warn['fhr'].astype(int).tolist()}, "
-                                  f"vmax {parsed_warn['vmax'].astype(int).tolist()}")
-                            success_cone = True
-                except Exception:
-                    pass
+            # Companion TRACK/PTS/FORECAST KMZ -> the official centerline ("the line").
+            # The CONE KMZ is usually polygon-only, so this is where the track comes from.
+            if not _klines and not _kpts:
+                for _turl in (
+                    f"https://www.weather.gov/source/gum/tropical/{storm_id}_TRACK_latest.kmz",
+                    f"https://www.weather.gov/source/gum/tropical/{storm_id}_PTS_latest.kmz",
+                    f"https://www.weather.gov/source/gum/tropical/{storm_id}_FORECAST_latest.kmz",
+                ):
+                    try:
+                        print(f"[DEBUG] Fetching companion track KMZ: {_turl}")
+                        _tr = requests.get(_turl, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
+                        if _tr.status_code == 200 and len(_tr.content) > 500 and _tr.content[:2] == b'PK':
+                            _tp = os.path.join(OUTPUT_DIR, f"{storm_id}_JTWC_official_track.kmz")
+                            with open(_tp, 'wb') as _tf:
+                                _tf.write(_tr.content)
+                            _tpar = parse_jtwc_kmz(_tp) or {}
+                            _kpts = _tpar.get('points', []) or _kpts
+                            _klines = _tpar.get('lines', []) or _klines
+                            _cone_polys = _cone_polys or (_tpar.get('polys', []) or [])
+                            if _cone_adv is None:
+                                _cone_adv = _tpar.get('adv_nr')
+                            print(f"[DEBUG] Track KMZ: {len(_kpts)} pt(s), {len(_klines)} line(s).")
+                            break
+                    except Exception:
+                        pass
 
-            if not success_cone:
-                print("[DEBUG] Could not parse an official forecast from the A-Deck "
-                      "or JTWC warning text; will rely on KMZ geometry / consensus "
-                      "centerline below.")
-
-        # --- JTWC official CONE polygon + TRACK line (KMZ), fetched INDEPENDENTLY --------
-        # The cone map wants JTWC's real uncertainty polygon and official centerline. Those
-        # live only in the NWS-Guam KMZ products -- never in the A-deck or the text warning --
-        # so they must be fetched on their own. Previously this sat inside `if not success_cone`,
-        # so a successful warning-text parse skipped the KMZ entirely and the cone map fell back
-        # to the self-drawn envelope. Now we always try, and only ATTACH geometry: an existing
-        # warning/A-deck forecast (which carries per-tau winds) is kept as the centerline/labels.
-        if not (official_forecast and official_forecast.get('cone_polys')):
-            try:
-                _cone_polys, _kpts, _klines = [], [], []
-                _cone_url = f"https://www.weather.gov/source/gum/tropical/{storm_id}_CONE_latest.kmz"
-                print(f"[DEBUG] Fetching JTWC official cone KMZ: {_cone_url}")
-                _cr = requests.get(_cone_url, timeout=15, headers={'User-Agent': 'Mozilla/5.0'})
-                if _cr.status_code == 200 and len(_cr.content) > 1000 and _cr.content[:2] == b'PK':
-                    _cp = os.path.join(OUTPUT_DIR, f"{storm_id}_JTWC_official_cone.kmz")
-                    with open(_cp, 'wb') as _f:
-                        _f.write(_cr.content)
-                    kmz_file = _cp
-                    _pc = parse_jtwc_kmz(_cp) or {}
-                    _cone_adv = _pc.get('adv_nr')
-                    _cone_polys = _pc.get('polys', []) or []
-                    _kpts = _pc.get('points', []) or []
-                    _klines = _pc.get('lines', []) or []
-                    print(f"[DEBUG] Cone KMZ: {len(_cone_polys)} polygon(s), {len(_kpts)} pt(s), {len(_klines)} line(s).")
+            if _forecast_has_track(official_forecast):
+                # Keep the warning/A-deck forecast (per-tau winds); only add the geometry.
+                if _cone_polys:
+                    official_forecast['cone_polys'] = _cone_polys
+                    official_forecast['cone_adv_nr'] = _cone_adv
+                    print(f"[DEBUG] Attached {len(_cone_polys)} official cone polygon(s) to existing forecast "
+                          f"(KMZ advisory {official_forecast.get('cone_adv_nr')}).")
+                if _klines:
+                    official_forecast['official_line'] = _klines
+                    print(f"[DEBUG] Stored {len(_klines)} official track line(s) from KMZ.")
+            else:
+                # No usable forecast points yet -> build one from the KMZ geometry.
+                _iv = float(vmax) if ((not isinstance(vmax, str)) and np.isfinite(vmax)) else 35.0
+                if _kpts or _klines:
+                    _of_kmz = kmz_official_forecast({'points': _kpts, 'lines': _klines, 'polys': _cone_polys}, _iv, None)
+                    if _of_kmz is not None:
+                        _of_kmz['cone_polys'] = _cone_polys
+                        _of_kmz['cone_adv_nr'] = _cone_adv
+                        official_forecast = _of_kmz
+                        print(f"[DEBUG] Full official forecast from KMZ: {len(_of_kmz['fhr'])} pt(s) + {len(_cone_polys)} polygon(s).")
+                elif _cone_polys:
+                    official_forecast = {'lat': np.array([]), 'lon': np.array([]), 'fhr': np.array([]),
+                                         'vmax': np.array([]), 'mslp': np.array([]),
+                                         'init': synoptic_floor(datetime.now(timezone.utc)),
+                                         'cone_polys': _cone_polys, 'source': 'kmz-cone-only'}
+                    print(f"[DEBUG] Official cone polygon(s) only ({len(_cone_polys)}); centerline stays consensus.")
                 else:
-                    print(f"[DEBUG] Cone KMZ returned no usable ZIP (status={_cr.status_code}, {len(_cr.content)} bytes).")
+                    print("[DEBUG] No official KMZ geometry available -> self-drawn cone will be used.")
+        except Exception as _ke:
+            print(f"[DEBUG] Official cone/track KMZ fetch skipped: {_ke}")
 
-                # Companion TRACK/PTS/FORECAST KMZ -> the official centerline ("the line").
-                # The CONE KMZ is usually polygon-only, so this is where the track comes from.
-                if not _klines and not _kpts:
-                    for _turl in (
-                        f"https://www.weather.gov/source/gum/tropical/{storm_id}_TRACK_latest.kmz",
-                        f"https://www.weather.gov/source/gum/tropical/{storm_id}_PTS_latest.kmz",
-                        f"https://www.weather.gov/source/gum/tropical/{storm_id}_FORECAST_latest.kmz",
-                    ):
-                        try:
-                            print(f"[DEBUG] Fetching companion track KMZ: {_turl}")
-                            _tr = requests.get(_turl, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
-                            if _tr.status_code == 200 and len(_tr.content) > 500 and _tr.content[:2] == b'PK':
-                                _tp = os.path.join(OUTPUT_DIR, f"{storm_id}_JTWC_official_track.kmz")
-                                with open(_tp, 'wb') as _tf:
-                                    _tf.write(_tr.content)
-                                _tpar = parse_jtwc_kmz(_tp) or {}
-                                _kpts = _tpar.get('points', []) or _kpts
-                                _klines = _tpar.get('lines', []) or _klines
-                                _cone_polys = _cone_polys or (_tpar.get('polys', []) or [])
-                                if _cone_adv is None:
-                                    _cone_adv = _tpar.get('adv_nr')
-                                print(f"[DEBUG] Track KMZ: {len(_kpts)} pt(s), {len(_klines)} line(s).")
-                                break
-                        except Exception:
-                            pass
+    # --- Fill in JTWC's dissemination (transmission) time + a clean synoptic init for the
+    #     advisory panel, plus the warning's MAX SIGNIFICANT WAVE HEIGHT. The A-deck and
+    #     KMZ paths don't carry these, so read them straight from the text warning's
+    #     headers (best-effort, guarded). ---
+    if official_forecast is not None and (not official_forecast.get('disseminated')
+                                          or official_forecast.get('wave_ft') is None):
+        try:
+            _w_init, _w_diss, _w_wave = fetch_jtwc_dissemination(storm_id)
+            if _w_diss and not official_forecast.get('disseminated'):
+                official_forecast['disseminated'] = _w_diss
+                print(f"[DEBUG] JTWC/NWS Guam update disseminated: {_w_diss.strftime('%d%H%MZ %b %Y')}")
+            if _w_wave and official_forecast.get('wave_ft') is None:
+                official_forecast['wave_ft'] = _w_wave
+                print(f"[DEBUG] JTWC max significant wave height: {_w_wave} ft")
+            if _w_init and official_forecast.get('source') in ('kmz', 'kmz-cone-only'):
+                official_forecast['init'] = _w_init
+        except Exception as _de:
+            print(f"[DEBUG] dissemination-time lookup skipped: {_de}")
 
-                if _forecast_has_track(official_forecast):
-                    # Keep the warning/A-deck forecast (per-tau winds); only add the geometry.
-                    if _cone_polys:
-                        official_forecast['cone_polys'] = _cone_polys
-                        official_forecast['cone_adv_nr'] = _cone_adv
-                        print(f"[DEBUG] Attached {len(_cone_polys)} official cone polygon(s) to existing forecast "
-                              f"(KMZ advisory {official_forecast.get('cone_adv_nr')}).")
-                    if _klines:
-                        official_forecast['official_line'] = _klines
-                        print(f"[DEBUG] Stored {len(_klines)} official track line(s) from KMZ.")
-                else:
-                    # No usable forecast points yet -> build one from the KMZ geometry.
-                    _iv = float(vmax) if ((not isinstance(vmax, str)) and np.isfinite(vmax)) else 35.0
-                    if _kpts or _klines:
-                        _of_kmz = kmz_official_forecast({'points': _kpts, 'lines': _klines, 'polys': _cone_polys}, _iv, None)
-                        if _of_kmz is not None:
-                            _of_kmz['cone_polys'] = _cone_polys
-                            _of_kmz['cone_adv_nr'] = _cone_adv
-                            official_forecast = _of_kmz
-                            print(f"[DEBUG] Full official forecast from KMZ: {len(_of_kmz['fhr'])} pt(s) + {len(_cone_polys)} polygon(s).")
-                    elif _cone_polys:
-                        official_forecast = {'lat': np.array([]), 'lon': np.array([]), 'fhr': np.array([]),
-                                             'vmax': np.array([]), 'mslp': np.array([]),
-                                             'init': synoptic_floor(datetime.now(timezone.utc)),
-                                             'cone_polys': _cone_polys, 'source': 'kmz-cone-only'}
-                        print(f"[DEBUG] Official cone polygon(s) only ({len(_cone_polys)}); centerline stays consensus.")
-                    else:
-                        print("[DEBUG] No official KMZ geometry available -> self-drawn cone will be used.")
-            except Exception as _ke:
-                print(f"[DEBUG] Official cone/track KMZ fetch skipped: {_ke}")
-
-        # --- Fill in JTWC's dissemination (transmission) time + a clean synoptic init for the
-        #     advisory panel, plus the warning's MAX SIGNIFICANT WAVE HEIGHT. The A-deck and
-        #     KMZ paths don't carry these, so read them straight from the text warning's
-        #     headers (best-effort, guarded). ---
-        if official_forecast is not None and (not official_forecast.get('disseminated')
-                                              or official_forecast.get('wave_ft') is None):
-            try:
-                _w_init, _w_diss, _w_wave = fetch_jtwc_dissemination(storm_id)
-                if _w_diss and not official_forecast.get('disseminated'):
-                    official_forecast['disseminated'] = _w_diss
-                    print(f"[DEBUG] JTWC/NWS Guam update disseminated: {_w_diss.strftime('%d%H%MZ %b %Y')}")
-                if _w_wave and official_forecast.get('wave_ft') is None:
-                    official_forecast['wave_ft'] = _w_wave
-                    print(f"[DEBUG] JTWC max significant wave height: {_w_wave} ft")
-                if _w_init and official_forecast.get('source') in ('kmz', 'kmz-cone-only'):
-                    official_forecast['init'] = _w_init
-            except Exception as _de:
-                print(f"[DEBUG] dissemination-time lookup skipped: {_de}")
-
-        # --- Reconcile the initial fix against the A-deck (current & authoritative) ---
-        # Model guidance initializes from the current analysis, so the A-deck fhr=0 rows
-        # are the reliable "current position/intensity". Tropycal's b-deck can hand back a
-        # STALE, recycled invest sharing the same ID (e.g. an old WP95 from months ago) —
-        # that is what placed the marker ~25 deg from the guidance at the wrong intensity.
-        # Prefer the A-deck fix outright; only keep Tropycal's values if there's no t=0 row.
-        # fhr=0 rows exist at EVERY historical cycle in the deck (CARQ writes one per 6 h
-        # since genesis), so a median across ALL of them lands mid-track -- e.g. 12.0N/158.5E
-        # while the storm was really at 12.7N/152.2E -- and that phantom "current" fix then
-        # discarded the REAL b-deck observations as stale. Restrict to the NEWEST cycle first
-        # so a_lat/a_lon/a_vmax below are the actual current analysis.
+    # --- Reconcile the initial fix against the A-deck (current & authoritative) ---
+    # Model guidance initializes from the current analysis, so the A-deck fhr=0 rows
+    # are the reliable "current position/intensity". Tropycal's b-deck can hand back a
+    # STALE, recycled invest sharing the same ID (e.g. an old WP95 from months ago) —
+    # that is what placed the marker ~25 deg from the guidance at the wrong intensity.
+    # Prefer the A-deck fix outright; only keep Tropycal's values if there's no t=0 row.
+    # fhr=0 rows exist at EVERY historical cycle in the deck (CARQ writes one per 6 h
+    # since genesis), so a median across ALL of them lands mid-track -- e.g. 12.0N/158.5E
+    # while the storm was really at 12.7N/152.2E -- and that phantom "current" fix then
+    # discarded the REAL b-deck observations as stale. Restrict to the NEWEST cycle first
+    # so a_lat/a_lon/a_vmax below are the actual current analysis.
+    _fix_src = None
+    if not df_a.empty:
         init_rows = df_a[df_a['fhr'] == 0]
         if not init_rows.empty:
             _d0 = pd.to_numeric(init_rows['date'].astype(str).str.strip(), errors='coerce')
@@ -3366,35 +3413,32 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
             _bmslp_ok = (not isinstance(mslp, str)) and np.isfinite(mslp) and len(obs_lats) > 0
             if np.isfinite(a_mslp) and not _bmslp_ok:
                 mslp = a_mslp
-
-            # JTWC's official warning analysis (KMZ hour-0) is the AUTHORITY for the current
-            # position AND intensity. Prefer it over the A-deck CARQ / b-deck: it doesn't depend
-            # on the b-deck fetch (which can time out -> a real 40-kt TS was being drawn as a
-            # 32-kt TD), and anchoring to it puts the current-position marker ON the official
-            # track instead of ~1 deg behind it at the offset aid fix.
             _fix_src = 'b-deck/official' if _bdeck_ok else 'A-deck CARQ'
-            _o0 = _official_fhr0(official_forecast)
-            if _o0 is not None:
-                _o_lat, _o_lon, _o_vmax, _o_mslp = _o0
-                lat, lon = _o_lat, _o_lon
-                if np.isfinite(_o_vmax) and _o_vmax > 0:
-                    vmax = _o_vmax
-                if np.isfinite(_o_mslp) and _o_mslp > 0:
-                    mslp = _o_mslp
-                _fix_src = 'JTWC official warning (KMZ hour-0)'
-
-            try:
-                _vtxt = f"{int(round(float(vmax)))}kt"
-            except Exception:
-                _vtxt = f"{vmax}kt"
-            print(f"[DEBUG] Initial fix: {lat:.1f}N {lon:.1f}E {_vtxt} "
-                  f"(position + intensity: {_fix_src})")
         elif np.isnan(lat):
             print("[DEBUG] No A-deck fhr=0 rows and no Tropycal fix; initial position unknown.")
 
-        print(f"[DEBUG] Successfully parsed A-Deck models.")
-    else:
-        print("[DEBUG] Failed to fetch A-Deck. Models will not be plotted.")
+    # JTWC's official warning analysis (hour 0) is the AUTHORITY for the current position
+    # AND intensity: prefer it over the A-deck CARQ / b-deck. Anchoring here puts the
+    # current-position marker ON the official track instead of ~1 deg behind it at the
+    # offset aid fix. This sits OUTSIDE the A-deck guard above -- it must still apply when
+    # there is no a-deck at all, which is the whole point of the fallback chain.
+    _o0 = _official_fhr0(official_forecast)
+    if _o0 is not None:
+        _o_lat, _o_lon, _o_vmax, _o_mslp = _o0
+        lat, lon = _o_lat, _o_lon
+        if np.isfinite(_o_vmax) and _o_vmax > 0:
+            vmax = _o_vmax
+        if np.isfinite(_o_mslp) and _o_mslp > 0:
+            mslp = _o_mslp
+        _fix_src = 'JTWC official warning (hour-0)'
+    if _fix_src is not None and np.isfinite(lat) and np.isfinite(lon):
+        try:
+            _vtxt = f"{int(round(float(vmax)))}kt"
+        except Exception:
+            _vtxt = f"{vmax}kt"
+        print(f"[DEBUG] Initial fix: {lat:.1f}N {lon:.1f}E {_vtxt} "
+              f"(position + intensity: {_fix_src})")
+
 
     print("[DEBUG] --- ATCF PARSING COMPLETE ---\n")
 
@@ -4802,7 +4846,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                            f"{abs(f_lon):.2f}\u00b0{'E' if f_lon >= 0 else 'W'}")
                     _lines = [_l1, _l2]
                     if np.isfinite(f_vmax):
-                        _g = int(round(f_vmax * 1.2 / 5.0)) * 5
+                        _g, _ = _advisory_gust(cone_fc, f_fhr, f_vmax)
                         _lines.append(f"{int(round(f_vmax))} kt, G {_g} kt")
                         _leg_winds = f"  {int(round(f_vmax)):3d} kt, G {_g:3d} kt"
                     else:
@@ -4847,7 +4891,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                         f"{abs(lon):.2f}\u00b0{'E' if lon >= 0 else 'W'}")
                 _ilines = [_il1, _il2]
                 if np.isfinite(initial_vmax):
-                    _ig = int(round(initial_vmax * 1.2 / 5.0)) * 5
+                    _ig, _ = _advisory_gust(cone_fc, 0, initial_vmax)
                     _ilines.append(f"{int(round(initial_vmax))} kt, G {_ig} kt")
                     _ileg_winds = f"  {int(round(initial_vmax)):3d} kt, G {_ig:3d} kt"
                 else:
@@ -5483,10 +5527,16 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _pla = np.asarray(cone_lats, dtype=float)
             _plo = np.asarray(cone_lons, dtype=float)
             _okp = np.isfinite(_pv) & np.isfinite(_pf) & np.isfinite(_pla) & np.isfinite(_plo)
+            # tau 0 is the ANALYSIS. Searching it for the peak makes a steady/weakening storm
+            # quote its own current fix back as a "forecast peak" -- Dolphin (110 kt weakening
+            # to 80 kt by 120 h) read "FORECAST PEAK INTENSITY 110 kt ... at 04/12Z (tau 0h)",
+            # which is the current intensity, not a forecast. Same fix as the marine chart's
+            # peak-intensity key message; the two products stay consistent.
+            _okp &= (_pf > 0)
             if _okp.any():
                 _pi = int(np.nanargmax(np.where(_okp, _pv, -np.inf)))
                 _pkv = int(round(_pv[_pi]))
-                _pkg = int(round(_pkv * 1.2 / 5.0)) * 5     # JTWC over-water gust factor
+                _pkg, _ = _advisory_gust(official_forecast, _pf[_pi], _pkv)
                 _pos = (f"{abs(_pla[_pi]):.2f}\u00b0{'N' if _pla[_pi] >= 0 else 'S'} "
                         f"{abs(_plo[_pi]):.2f}\u00b0{'E' if _plo[_pi] >= 0 else 'W'}")
                 _when = f"{int(round(_pf[_pi]))}h"
@@ -5494,8 +5544,20 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 if _idt is not None:
                     _vdt = _idt + timedelta(hours=float(_pf[_pi]))
                     _when = f"{_vdt:%d/%HZ} (tau {int(round(_pf[_pi]))}h)"
-                _peak_s = (f"FORECAST PEAK INTENSITY  {_pkv} kt, GUSTS {_pkg} kt"
-                           f"   at {_when}   near {_pos}")
+                _cur_kt = None
+                try:
+                    _z = np.isclose(np.asarray(cone_fhrs, dtype=float), 0.0)
+                    if _z.any():
+                        _cur_kt = float(np.asarray(cone_vmaxs, dtype=float)[_z][0])
+                except Exception:
+                    _cur_kt = None
+                if _cur_kt is not None and _pkv <= _cur_kt:
+                    _peak_s = (f"NO FURTHER INTENSIFICATION FORECAST  "
+                               f"{int(round(_pv[_okp][-1]))} kt by "
+                               f"{int(round(_pf[_okp][-1]))}h")
+                else:
+                    _peak_s = (f"FORECAST PEAK INTENSITY  {_pkv} kt, GUSTS {_pkg} kt"
+                               f"   at {_when}   near {_pos}")
         except Exception:
             _peak_s = None
 
@@ -6865,7 +6927,13 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             _MAR_EXT = frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,
                                            _BASE_EXT, _LON_CLAMP, _LAT_CLAMP)
             _mph = int(round(current_winds_kt * 1.15078))
-            _gust = int(round(current_winds_kt * 1.2 / 5.0)) * 5     # JTWC over-water gust factor
+            # Gusts: use the value JTWC ISSUED (warning hour-0) whenever the advisory gives one.
+            # This used to always synthesize vmax*1.2 rounded to 5 kt, which printed "gusts to
+            # 130 kt" against an advisory reading GUSTS 135 KT -- a number JTWC never issued, on
+            # a product mariners plan around. The 1.2 factor stays only as a labeled estimate
+            # for the (rare) case where no advisory gust reached us.
+            _gust, _gust_issued = _advisory_gust(official_forecast, 0, current_winds_kt)
+            _gust_est = not _gust_issued
             _q34 = (r34 or {}).get(0) or []
             _r34_max = int(max([v for v in _q34 if v and v > 0], default=0))
             # 50-kt quadrant radii aren't in fetch_jtwc_atcf's return tuple (only 34/64),
@@ -6900,14 +6968,28 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             if _has_fcst:
                 try:
                     _fv = np.asarray(official_forecast['vmax'], dtype=float)
-                    _ok = np.isfinite(_fv)
+                    # tau 0 is the ANALYSIS, not a forecast. Searching it for the peak makes a
+                    # steady/weakening storm quote its own current intensity back as a "peak
+                    # intensity forecast" -- Dolphin (110 kt weakening to 80 kt by 120 h) read
+                    # "Peak intensity forecast 110 kt at Tue 04/12Z", which is just the fix.
+                    _ok = np.isfinite(_fv) & np.isfinite(fc_fhrs) & (fc_fhrs > 0)
                     if _ok.any():
+                        _idt = synoptic_floor(official_forecast.get('init'))
+
+                        def _tau_when(_i):
+                            return (f"{(_idt + timedelta(hours=float(fc_fhrs[_i]))):%a %d/%HZ}"
+                                    if _idt is not None else f"tau {int(fc_fhrs[_i])}h")
+
                         _pi = int(np.nanargmax(np.where(_ok, _fv, -np.inf)))
                         _pk_kt = int(round(_fv[_pi]))
-                        _idt = synoptic_floor(official_forecast.get('init'))
-                        _when = (f"{(_idt + timedelta(hours=float(fc_fhrs[_pi]))):%a %d/%HZ}"
-                                 if _idt is not None else f"tau {int(fc_fhrs[_pi])}h")
-                        _pk_txt = f"Peak intensity forecast {_pk_kt} kt at {_when}."
+                        if _pk_kt > current_winds_kt:
+                            _pk_txt = f"Peak intensity forecast {_pk_kt} kt at {_tau_when(_pi)}."
+                        else:
+                            # No intensification in the forecast -> give the mariner the trend
+                            # endpoint instead of a "peak" that is just the current analysis.
+                            _li = int(np.max(np.nonzero(_ok)[0]))
+                            _pk_txt = (f"No further intensification forecast — "
+                                       f"{int(round(_fv[_li]))} kt by {_tau_when(_li)}.")
                 except Exception:
                     _pk_txt = None
             else:
@@ -6928,7 +7010,8 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             _office = "JTWC"
             _agency_tag = _office.split()[0]   # 'NHC' / 'CPHC' / 'JTWC'
             key_messages = [
-                f"Maximum sustained winds {current_winds_kt} kt ({_mph} mph), gusts to {_gust} kt.",
+                (f"Maximum sustained winds {current_winds_kt} kt ({_mph} mph), gusts to {_gust} kt"
+                 + (" (estimated)." if _gust_est else ".")),
                 _mv,
                 _pk_txt,
                 (f"34-kt winds extend up to {_r34_max} nm from the center."
@@ -7062,7 +7145,13 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             except Exception as _e:
                 print(f"[DEBUG] Marine wind-field flush skipped: {_e}")
 
-            ax_map.scatter(lon, lat, marker='o', color='red', s=150, edgecolor='black',
+            # Current fix in its CATEGORY color, not a hard-coded red. The map key carries the
+            # full Saffir-Simpson swatch block, so a fixed red dot silently claimed "Cat 3
+            # (96-112 kt)" at every intensity -- it only looked right here because Dolphin
+            # happens to be 110 kt. Cat 5's fill is black, so the edge flips to white to read.
+            _cur_col, _cur_mk = get_category_color(current_winds_kt)
+            ax_map.scatter(lon, lat, marker=_cur_mk, color=_cur_col, s=150,
+                           edgecolor=('white' if str(_cur_col).lower() in ('#000000', 'black') else 'black'),
                            linewidth=1.5, transform=ccrs.PlateCarree(), zorder=6)
             ax_map.text(lon + 0.6, lat + 0.6, f'{storm_name}\n{current_winds_kt} kt', color='white',
                         path_effects=_txt_pe, fontweight='bold', transform=ccrs.PlateCarree(),
@@ -7153,17 +7242,33 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             # Ladder runs two steps further down than it used to: the category section adds
             # eight fixed rows on top of the variable hazard rows, so a storm that lights up
             # every layer needs the smaller sizes to clear the last message.
-            for _lfs in (9, 8.2, 7.4, 6.6, 6.0, 5.4):
+            #
+            # ...and when even 5.4 pt didn't fit, the old ladder just fell out of the loop and
+            # drew the overlap anyway: a fully-populated storm (every hazard layer + a wrapped
+            # 8-message block) put the key straight through the last message. So the ladder now
+            # falls back to TWO COLUMNS -- half the rows at a legible size beats one column at
+            # 5 pt on a chart mariners read -- and the fit is asserted at the end rather than
+            # assumed. The panel is 5.10 in wide, so two columns fit comfortably.
+            _fit = False
+            for _lfs, _ncol in ((9, 1), (8.2, 1), (7.4, 1), (6.6, 1),
+                                (8.2, 2), (7.4, 2), (6.6, 2), (6.0, 2), (5.4, 2)):
                 _leg = ax_text.legend(handles=_handles, labels=_labels, loc='lower center',
-                                      bbox_to_anchor=(0.5, _gap_bot),
+                                      bbox_to_anchor=(0.5, _gap_bot), ncol=_ncol,
                                       fontsize=_lfs, facecolor=BG_COLOR, edgecolor=GLASS_ACCENT,
                                       framealpha=1.0, fancybox=True, labelspacing=0.45,
                                       borderpad=0.7, handlelength=2.2,
-                                      title='Map key')
+                                      columnspacing=1.4, title='Map key')
                 fig.canvas.draw()
                 _lh = _leg.get_window_extent(fig.canvas.get_renderer()).height / _panel_h_px
                 if _gap_bot + _lh <= _gap_top:
+                    _fit = True
+                    print(f"[DEBUG] Marine map key: {len(_labels)} rows fit at {_lfs}pt "
+                          f"x{_ncol} col ({_lh:.3f} of panel, gap {_gap_top - _gap_bot:.3f}).")
                     break
+            if not _fit:
+                print(f"[DEBUG] Marine map key: {len(_labels)} rows do NOT fit the "
+                      f"{_gap_top - _gap_bot:.3f} gap even at 5.4pt x2 -- key may overlap the "
+                      f"last message. Shorten the key messages or the map key.")
             style_glass_legend(_leg, alpha=1.0)
             _leg.set_zorder(20)
             _leg.get_title().set_color(GLASS_ACCENT)
