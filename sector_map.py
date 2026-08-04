@@ -1603,6 +1603,12 @@ _SLIDER_GEO = {
 _SLIDER_UA = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 _SLIDER_TIMES_TTL = 240.0     # re-check latest_times.json at most this often
 _SLIDER_TILE_CAP = 36         # decoded tiles kept (LRU); ~1.4 MB each
+# Tiles are fetched this many at a time (see _slider_fetch_tiles). One block is
+# up to 16 tiles and each request costs the better part of a second, so fetching
+# them one after another put a sector map 10-15 s behind the moment it was asked
+# for — long enough that the boot window gave up on it. Six is the same ceiling
+# a browser uses per host, against a block size that is already capped.
+_SLIDER_TILE_WORKERS = 6
 _slider_lock = threading.Lock()
 _slider_times = {}            # sat_id -> (monotonic, [newest_ts_ints...])
 _slider_tiles = OrderedDict() # (sat, ts, zoom, ty, tx) -> np uint8 RGB
@@ -1640,35 +1646,61 @@ def _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1, timeout=12):
     import numpy as _np
     import requests
     from PIL import Image as _PILImage
+    from concurrent.futures import ThreadPoolExecutor
     tsS = str(ts)
     tiles, tile_px = {}, None
-    for ty in range(ty0, ty1 + 1):
-        for tx in range(tx0, tx1 + 1):
-            key = (sat_id, ts, zoom, ty, tx)
-            with _slider_lock:
-                arr = _slider_tiles.get(key)
-                if arr is not None:
-                    _slider_tiles.move_to_end(key)
-            if arr is None:
-                url = (f"{_SLIDER_BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
-                       f"{sat_id}---full_disk/geocolor/{tsS}/{zoom:02d}/"
-                       f"{ty:03d}_{tx:03d}.png")
-                try:
-                    r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
-                except Exception:
-                    return None
-                if (r.status_code != 200 or
-                        not r.headers.get("Content-Type", "").startswith("image")):
-                    return None
-                arr = _np.asarray(
-                    _PILImage.open(BytesIO(r.content)).convert("RGB"))
+    want = [(ty, tx) for ty in range(ty0, ty1 + 1)
+            for tx in range(tx0, tx1 + 1)]
+    # Cache first, on this thread: a re-fetch of the same slot (a zoom that
+    # lands on the same block, the 10-minute auto-reload) then costs nothing
+    # and never spins up a pool.
+    missing = []
+    for ty, tx in want:
+        key = (sat_id, ts, zoom, ty, tx)
+        with _slider_lock:
+            arr = _slider_tiles.get(key)
+            if arr is not None:
+                _slider_tiles.move_to_end(key)
+        if arr is None:
+            missing.append((ty, tx))
+        else:
+            tiles[(ty, tx)] = arr
+
+    def _one(cell):
+        """Fetch and decode one tile. None means this timeslot is incomplete —
+        the caller falls back to an older one rather than drawing black wedges."""
+        ty, tx = cell
+        url = (f"{_SLIDER_BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
+               f"{sat_id}---full_disk/geocolor/{tsS}/{zoom:02d}/"
+               f"{ty:03d}_{tx:03d}.png")
+        try:
+            r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
+        except Exception:
+            return cell, None
+        if (r.status_code != 200 or
+                not r.headers.get("Content-Type", "").startswith("image")):
+            return cell, None
+        try:
+            return cell, _np.asarray(
+                _PILImage.open(BytesIO(r.content)).convert("RGB"))
+        except Exception:
+            return cell, None
+
+    if missing:
+        with ThreadPoolExecutor(
+                max_workers=min(_SLIDER_TILE_WORKERS, len(missing))) as pool:
+            for cell, arr in pool.map(_one, missing):
+                if arr is None:
+                    return None         # incomplete slot; the rest is wasted
+                tiles[cell] = arr
+                key = (sat_id, ts, zoom, cell[0], cell[1])
                 with _slider_lock:
                     _slider_tiles[key] = arr
                     while len(_slider_tiles) > _SLIDER_TILE_CAP:
                         _slider_tiles.popitem(last=False)
-            tiles[(ty, tx)] = arr
-            tile_px = arr.shape[0]
-    if tile_px is None:
+    for arr in tiles.values():
+        tile_px = arr.shape[0]
+    if tile_px is None or len(tiles) != len(want):
         return None
     canvas = _np.zeros(((ty1 - ty0 + 1) * tile_px,
                         (tx1 - tx0 + 1) * tile_px, 3), _np.uint8)
@@ -2137,6 +2169,18 @@ class _MapImageryMixin:
             threading.Thread(target=_work, daemon=True).start()
         self._gate("imagery", _go)
 
+    def _settle_imagery(self, caption):
+        """Nothing to fetch: say why on the caption and count as landed.
+
+        Some selections have no live imagery at all (the NRL microwave
+        floaters are polar orbiters; a bird can have no fixed-geography map).
+        Those paths never reach _start_imagery, so without this the boot
+        window would wait out its whole satellite budget on a fetch that was
+        never going to happen.
+        """
+        self._img_landed = True
+        self._set_caption(base=caption)
+
     def _emit_imagery(self, pairs, caption, token):
         """Worker-thread helper for multi-map fetches (the radar insets): drape
         what has landed so far without waiting for the rest."""
@@ -2206,6 +2250,21 @@ class _MapImageryMixin:
 
     def _rehighlight(self):
         self._highlight(getattr(self, "_sel_key", None))
+
+
+def bird_preview_is_slow(bird):
+    """True when this bird's map preview comes from EUMETView.
+
+    The SLIDER birds (GOES, Himawari) answer in a second or two; the EUMETView
+    ones walk back through WMS time slots for a populated frame and were
+    measured sitting past two minutes without answering at all. That is a
+    tolerable wait for a map you asked to look at and an intolerable one for a
+    launch, so the GUI uses this to keep a EUMETView bird from being the one
+    the app opens on (see _reset_slow_startup_bird). The composites count as
+    slow too — their fetch delivers both disks or neither.
+    """
+    return any(sid in _EUMETVIEW_LAYERS
+               for sid in SatSectorMapDialog._imagery_ids_for_bird(bird))
 
 
 # ---------------------------------------------------------------------------
@@ -2426,15 +2485,15 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         bird = self.bird_combo.currentText()
         panel = self._geo_panel
         if panel is None:
-            self._set_caption(
-                base="This bird has no fixed-geography sectors \u2014 pick a "
-                     "full-disk or floater view from the list.")
+            self._settle_imagery(
+                "This bird has no fixed-geography sectors \u2014 pick a "
+                "full-disk or floater view from the list.")
             return
         ids = self._imagery_ids_for_bird(bird)
         if not ids:
-            self._set_caption(
-                base="No live imagery for this bird \u2014 the NRL microwave "
-                     "floaters are polar orbiters.")
+            self._settle_imagery(
+                "No live imagery for this bird \u2014 the NRL microwave "
+                "floaters are polar orbiters.")
             return
         want = (tuple(ids), tuple(round(v, 3) for v in panel.extent))
         fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
@@ -2815,6 +2874,7 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     def _refresh_imagery(self, force=False):
         main = getattr(self, "_main", None)
         if main is None:
+            self._img_landed = True     # no map to drape; nothing to wait for
             return
         ext = list(main.extent)
         want = tuple(round(v, 3) for v in ext)

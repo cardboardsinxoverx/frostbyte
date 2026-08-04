@@ -311,7 +311,7 @@ if _BOOT:
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
-                        GaugeMapDialog,
+                        GaugeMapDialog, bird_preview_is_slow,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
@@ -3795,6 +3795,7 @@ class WeatherLauncherApp(QMainWindow):
         # Restore last session's picker selections (combos/switches/station
         # fields) so regulars pick up exactly where they left off.
         self._restore_ui_state()
+        self._reset_slow_startup_bird()
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -7138,6 +7139,29 @@ class WeatherLauncherApp(QMainWindow):
         self._sync_sat_panel()
         self._sync_radar_panel()
 
+    _DEFAULT_SAT_BIRD = "GOES-East (GOES-19)"
+
+    def _reset_slow_startup_bird(self):
+        """Open on a bird whose map imagery actually arrives.
+
+        Session restore hands back whichever bird was selected last time, and
+        that one combo decides how long the boot window sits there. Measured
+        cold, over the whole menu: the SLIDER birds land in a couple of seconds
+        now that their tiles are fetched in parallel, while the EUMETView ones
+        (Meteosat-0°, IODC, and the composite that pairs one with GOES) are a
+        coin flip — 8 s on a good run, 45 s to well past two minutes on a bad
+        one, with no imagery at all to show for it. So a slow bird is dropped
+        back to the GOES default for the launch; picking it again from the
+        combo works exactly as it always did.
+        """
+        try:
+            bird = self.sat_bird.currentText()
+            if bird and bird_preview_is_slow(bird) \
+                    and self.sat_bird.findText(self._DEFAULT_SAT_BIRD) >= 0:
+                self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
+        except Exception:
+            pass
+
     def prewarm_imagery(self, boot):
         """Fetch the Satellite & Radar tab's live imagery while the boot window
         is still up, so the tab opens with the sky already on it.
@@ -7152,12 +7176,15 @@ class WeatherLauncherApp(QMainWindow):
         hasn't landed by then finishes behind the open window exactly as before.
         """
         # (status line, panel attribute, own cap, bar milestone). The caps are
-        # measured, not guessed: RainViewer's mosaic lands in ~2 s, while a
-        # EUMETView bird (Meteosat/IODC) can sit past two minutes without ever
-        # answering — waiting that out on every launch would be worse than the
-        # loading caption this replaces, so it gets a short leash.
-        stages = [("Fetching live satellite imagery…", "sat_map_panel", 5.0, 0.80),
-                  ("Fetching live radar echoes…", "radar_map_panel", 4.0, 0.97)]
+        # measured cold, over the whole bird menu: RainViewer's mosaic lands in
+        # ~2 s and every SLIDER bird in ~5 s, so the leashes are set where a
+        # normal launch never reaches them. What they exist for is the
+        # EUMETView birds (19 s to well past two minutes, erratic) — the app no
+        # longer OPENS on one (_reset_slow_startup_bird), but it can still be
+        # the live selection on a relaunch, and a bad day upstream must not be
+        # able to hold the launcher shut.
+        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0, 0.80),
+                  ("Fetching live radar echoes…", "radar_map_panel", 6.0, 0.97)]
         live = [(text, getattr(self, attr, None), cap, upto)
                 for text, attr, cap, upto in stages]
         # Warm both first so the two fetches overlap; the waits below are just
@@ -7168,7 +7195,7 @@ class WeatherLauncherApp(QMainWindow):
                     panel.warm()
                 except Exception:
                     pass                    # a dead panel is not a dead launch
-        deadline = time.monotonic() + 8.0   # hard ceiling on the whole warm-up
+        deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
         for text, panel, cap, upto in live:
             if panel is None:
                 continue
@@ -7768,7 +7795,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_mw_fresh.toggled.connect(lambda _c: self._apply_mw_availability())
         # Product change repopulates the platform list for that product.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_mw_platforms())
-        self.sat_bird.setCurrentText("GOES-East (GOES-19)")
+        self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
         self._on_sat_change()
 
     def _build_radar_card(self, lay):
