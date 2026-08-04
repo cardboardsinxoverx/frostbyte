@@ -2120,8 +2120,32 @@ def gather(storm, microwave=True, infrared=True):
     P.note(f"a-deck (model guidance): {len(a_rows)} rows")
     P.note(f"b-deck (best track): {len(b_rows)} rows"
            if b_rows else "b-deck (best track): nothing posted yet")
+    # A missing a-deck is NOT "nothing to discuss", and this used to raise. The
+    # b-deck still carries the observed history, and for a JTWC storm the official
+    # forecast lives in the WARNING PROSE (parsed below) -- never in an OFCL tech,
+    # which is why this function already knows how to build one without a deck.
+    # Every guidance helper below returns empty on empty input, so the spread
+    # sections degrade to "not available" instead of the whole run dying.
+    #
+    # The hard raise killed the discussion for TY DOLPHIN (WP122026) at 105 kt with
+    # a live warning and 36 b-deck fixes, purely because RAL's aggregated deck was
+    # serving a 0-byte 200 that day. Same false premise as the GUI pre-flight gate:
+    # the aggregated a-deck stopped being the sole guidance source once the plotter
+    # started splicing HAFS/GFS/COAMPS/ECMWF/DeepMind/GenCast from their own feeds.
+    guidance_note = ""
+    if not a_rows and not b_rows:
+        raise RuntimeError(
+            f"Nothing posted yet for {sid}: no a-deck (model guidance) and no "
+            f"b-deck (best track), so there is no storm history to write from.")
     if not a_rows:
-        raise RuntimeError(f"No model guidance (a-deck) available for {sid}.")
+        guidance_note = ("no model guidance (a-deck) was posted for this cycle, so "
+                         "there is NO track or intensity spread to reason over -- "
+                         "do not describe model agreement, spread or a consensus; "
+                         "work from the best track, the official forecast and the "
+                         "imagery, and say plainly that guidance was unavailable")
+        P.warn(f"no model guidance (a-deck) for {sid} — track and intensity spread "
+               f"omitted; running on the best track, the official forecast and the "
+               f"imagery")
 
     # Newest cycle that actually carries an official track — the last cycle in
     # the deck is sometimes a partial post where only a few aids have landed.
@@ -2129,15 +2153,23 @@ def gather(storm, microwave=True, infrared=True):
     # newest cycle with a usable model suite (a fresh WP cycle is often
     # CARQ-only until the aids land).
     cycles = sorted({r['cycle'] for r in a_rows}, reverse=True)
-    cycle = next((c for c in cycles
-                  if any(r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == c
-                         for r in a_rows)), None)
-    if cycle is None:
-        def _aid_count(c):
-            return len({TRACK_MODELS[r['tech']] for r in a_rows
-                        if r['cycle'] == c and r['tech'] in TRACK_MODELS
-                        and r['tech'] not in CONSENSUS_TECHS})
-        cycle = next((c for c in cycles if _aid_count(c) >= 2), cycles[0])
+    if cycles:
+        cycle = next((c for c in cycles
+                      if any(r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == c
+                             for r in a_rows)), None)
+        if cycle is None:
+            def _aid_count(c):
+                return len({TRACK_MODELS[r['tech']] for r in a_rows
+                            if r['cycle'] == c and r['tech'] in TRACK_MODELS
+                            and r['tech'] not in CONSENSUS_TECHS})
+            cycle = next((c for c in cycles if _aid_count(c) >= 2), cycles[0])
+    else:
+        # No deck at all -> anchor on the newest best-track fix, floored to the 6-h
+        # synoptic time, so the warning-parsed official track below still has a sane
+        # base to interpolate onto (and `guidance_cycle` stays a real time).
+        _newest = max((r['cycle'] for r in b_rows), default=datetime.now(timezone.utc))
+        cycle = _newest.replace(hour=(_newest.hour // 6) * 6,
+                                minute=0, second=0, microsecond=0)
 
     ofcl = official_forecast(a_rows, cycle)
     basin2 = sid[:2]
@@ -2363,6 +2395,10 @@ def gather(storm, microwave=True, infrared=True):
             } if official else {}),
         **({'official_forecast_note': ofcl_note} if ofcl_note else {}),
         **({'intensity_guidance_note': intens_note} if intens_note else {}),
+        # Absent guidance is stated, not silently omitted: an empty spread section
+        # with no explanation is exactly the shape that invites the model to invent
+        # model agreement it never saw.
+        **({'guidance_note': guidance_note} if guidance_note else {}),
     }
 
 

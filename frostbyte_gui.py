@@ -1218,6 +1218,7 @@ SCRIPT_FILES = {
     "trop_epac": "tropical_epac.py",
     "trop_wpac": "tropical_wpac.py",
     "preflight_wpac": "preflight_wpac.py",
+    "preflight_atl": "preflight_atl.py",
     "meso_wpac": "meso_wpac.py",
     "trop_outlook": "tropical_outlook_atl.py",
     "trop_outlook_epac": "tropical_outlook_epac.py",
@@ -5825,11 +5826,25 @@ class WeatherLauncherApp(QMainWindow):
             self._attach_runner(card, command, output_image_name, want_anim)
 
     def _preflight_then_spaghetti(self, storm_id, command):
-        """Fast a-deck pre-flight before the ~60s spaghetti run. If no model
-        guidance is posted yet (typical for a bare invest), say so on the card and
-        let the user decide, instead of launching a run that just fails. The check
-        runs off the UI thread and reports on a job card the whole time."""
-        preflight = SCRIPT_FILES.get("preflight_wpac")
+        """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
+        storm yet? If nothing is, say so on the card and let the user decide instead
+        of launching a run that produces nothing. The check runs off the UI thread and
+        reports on a job card the whole time.
+
+        This used to gate on the a-deck alone and warn that the run "will likely
+        produce nothing" whenever RAL had not posted one -- which is false for any
+        storm already being warned on: the plotter splices HAFS/GFS/COAMPS/ECMWF/
+        DeepMind/GenCast from their own feeds and takes the official forecast from the
+        warning. TY DOLPHIN (WP122026) tripped this dialog at 110 kt while rendering a
+        complete product set. The pre-flight scripts now answer "is anything
+        plottable?" instead, so rc==1 genuinely means nothing is posted."""
+        # Basin picks the probe: the WPac script knows JTWC's warning feed, the ATL one
+        # knows NHC's btk. EP/CP are NHC basins, so they use the ATL probe. (This ran
+        # preflight_wpac.py for every basin, so an Atlantic storm was checked against
+        # JTWC's sources.)
+        _b = (storm_id or "")[:2].upper()
+        preflight = SCRIPT_FILES.get(
+            "preflight_wpac" if _b in ("WP", "IO", "SH") else "preflight_atl")
         if not (preflight and os.path.exists(preflight)):
             # No pre-flight script available — preserve the original behavior.
             self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
@@ -5837,11 +5852,11 @@ class WeatherLauncherApp(QMainWindow):
 
         card = self._make_job_card(self._job_title(command), closable=True)
         card.set_busy(True)
-        card.set_status(f"Pre-flight: checking {storm_id} for model guidance…")
+        card.set_status(f"Pre-flight: checking what's posted for {storm_id}…")
         card.append_log(
-            f"Pre-flight: probing the a-deck for {storm_id} before the full run "
-            f"(a few seconds; avoids a ~60s run that fails when nothing is posted "
-            f"yet).\n")
+            f"Pre-flight: checking what's posted for {storm_id} before the full run "
+            f"(a few seconds; avoids a ~60s run when nothing is posted yet). "
+            f"Probes the a-deck first, then the best track / warning.\n")
 
         def _work():
             try:
@@ -5859,16 +5874,19 @@ class WeatherLauncherApp(QMainWindow):
                 for line in out.splitlines():
                     card.append_log(line + "\n")
                 if rc == 0:
-                    card.set_status("Pre-flight OK — model guidance found. Generating…")
-                    card.append_log("Pre-flight: a-deck present → launching full run.\n")
+                    card.set_status("Pre-flight OK — there's data to plot. Generating…")
+                    card.append_log("Pre-flight: storm is plottable → launching full run.\n")
                     self._dispatch_to_card(card, command, "DYNAMIC_CONUS", False)
                 elif rc == 1:
-                    card.set_status("No model guidance posted yet.")
+                    card.set_status("Nothing posted for this system yet.")
                     card.append_log(
-                        f"Pre-flight: no a-deck for {storm_id} yet — likely still a "
-                        f"bare invest with nothing to plot.\n")
+                        f"Pre-flight: nothing posted for {storm_id} — no model "
+                        f"guidance, no best track and no warning. Either a bare "
+                        f"invest that nothing is tracking yet, or a system that has "
+                        f"been discontinued.\n")
                     if self._ask_run_anyway(
-                            f"No model guidance (a-deck) is posted yet for {storm_id}"):
+                            f"Nothing is posted yet for {storm_id} — no model "
+                            f"guidance, no best track and no warning"):
                         self._dispatch_to_card(card, command, "DYNAMIC_CONUS", False)
                     else:
                         card.mark_done(False)
@@ -5883,10 +5901,13 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=_work, daemon=True).start()
 
     def _ask_run_anyway(self, reason):
+        # No claim about what the run "will likely produce" -- the old wording said a
+        # spaghetti plot needs model guidance and would produce nothing without it,
+        # which is untrue for any warned-on storm and is what put this dialog in front
+        # of a 110-kt typhoon that then rendered a full product set.
         resp = QMessageBox.question(
             self, "Run anyway?",
-            f"{reason}.\n\nA spaghetti plot needs model guidance, so the full run "
-            f"will likely produce nothing. Run it anyway?",
+            f"{reason}.\n\nThe full run takes about a minute. Run it anyway?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes

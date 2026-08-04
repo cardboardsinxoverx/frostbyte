@@ -6,13 +6,24 @@ tropical_wpac.py's _fetch_adeck (HTTP 200, not an HTML error page, >10 commas),
 but WITHOUT the ~60s Tropycal b-deck read. So it answers "is there anything to
 make?" in a few seconds instead of running the full routine only to fail.
 
-Scope note: this checks the ATCF a-deck (model guidance), which is the gating
-resource for an INVEST — it's what has to appear before a spaghetti plot has
-anything to draw. It does NOT probe the slow NOMADS model splices (HAFS/GFS/
-COAMPS); those effectively never exist for a bare invest anyway.
+Scope note: the a-deck is the gating resource for a BARE INVEST — nothing else
+exists yet, so if it is absent there is genuinely nothing to draw. It is NOT the
+gating resource for a storm that is already being warned on. tropical_wpac.py
+splices HAFS/GFS/COAMPS/FBYT/ECMWF/DeepMind/GenCast straight from their own feeds
+(they never touch RAL's aggregated deck), takes the observed track from the
+b-deck, and the official forecast from the JTWC warning or the KMZ. On 2026-08-04
+TY DOLPHIN (WP122026) had a 0-row a-deck and still rendered the cone, the model
+track guidance with ~10 aids, three ensemble products, intensity guidance, SST,
+impacts and the shear close-up.
 
-Exit code: 0 if at least one system is plottable now, 1 if none — so a cron /
-scheduled task can gate the full run (or a notification) on `preflight ... && ...`.
+So this probes BOTH: the a-deck (full guidance) and, when that is missing, the
+b-deck / JTWC warning (is the storm being tracked at all?). Answering only the
+first question is what made the GUI tell people a mature typhoon "will likely
+produce nothing".
+
+Exit code: 0 if at least one system is plottable now — by EITHER route — and 1
+only when nothing at all is posted, so a cron / scheduled task can still gate the
+full run on `preflight ... && ...`.
 
 Usage:
     python3 preflight_wpac.py                    # default watch-list: 97W 98W
@@ -68,6 +79,29 @@ def adeck_urls(s_id):
         f"http://hurricanes.ral.ucar.edu/repository/data/adecks_open/{int(year)-1}/a{basin}{num}{year}.dat",
         f"https://ftp.nhc.noaa.gov/atcf/archive/{year}/a{basin}{num}{year}.dat.gz",
     ]
+
+
+def bdeck_urls(s_id):
+    """RAL's open b-deck — the same source tropical_wpac.py draws the observed
+    track from, in the same order."""
+    basin, num, year = s_id[:2].lower(), s_id[2:4], s_id[4:]
+    ral = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
+    return [
+        f"http://{ral}/{year}/b{basin}{num}{year}.dat",
+        f"https://{ral}/{year}/b{basin}{num}{year}.dat",
+        f"http://{ral}/b{basin}{num}{year}.dat",
+    ]
+
+
+def warning_url(s_id):
+    """JTWC's public text warning. Its presence means an ACTIVE warned system --
+    and it carries the official forecast and the wind radii on its own, with no
+    a-deck involved at all."""
+    try:
+        yy = f"{int(s_id[-4:]) % 100:02d}"
+    except Exception:
+        yy = s_id[6:8]
+    return f"https://www.metoc.navy.mil/jtwc/products/{s_id[:4].lower()}{yy}web.txt"
 
 
 def looks_like_deck(text):
@@ -143,28 +177,90 @@ def check(s_id):
     return None, None
 
 
+def check_bdeck(s_id):
+    """(url, newest_fix_dtg, n_fixes) for the best track, or (None, None, 0).
+
+    This is the recency signal when no a-deck exists: an a-deck can be absent
+    because the mirror is down, but a b-deck that is still gaining fixes means
+    the storm is very much alive and the plotter has an observed track to draw."""
+    for url in bdeck_urls(s_id):
+        try:
+            r = requests.get(url, headers=HEADERS, verify=False, timeout=12)
+        except Exception:
+            continue
+        if r.status_code != 200 or not looks_like_deck(r.text):
+            continue
+        return url, newest_dtg(r.text), len(r.text.splitlines())
+    return None, None, 0
+
+
+def check_warning(s_id):
+    """The JTWC warning URL if one is being published, else None."""
+    url = warning_url(s_id)
+    try:
+        r = requests.get(url, headers=HEADERS, verify=False, timeout=12)
+    except Exception:
+        return None
+    if r.status_code == 200 and 'MAX SUSTAINED WINDS' in (r.text or '').upper():
+        return url
+    return None
+
+
 def main():
     ids = [a.upper() for a in sys.argv[1:]] or ['WP972026', 'WP982026']
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%MZ')
     print(f"[preflight] {stamp}  checking a-deck for: {', '.join(ids)}")
 
     now = datetime.now(timezone.utc)
-    ready = []
+    ready, reduced = [], []
+
+    def _fallback(s_id, why):
+        """No usable a-deck -> is the storm still being tracked by some other route?
+        A live warning or a still-growing best track both mean the full run has
+        plenty to draw; only when BOTH are absent is there really nothing."""
+        b_url, b_dtg, b_lines = check_bdeck(s_id)
+        b_age = (now - b_dtg).total_seconds() / 3600 if b_dtg else None
+        w_url = check_warning(s_id)
+        b_live = b_dtg is not None and (b_age is None or b_age <= STALE_HOURS)
+        if w_url or b_live:
+            bits = []
+            if w_url:
+                bits.append("JTWC warning is live")
+            if b_live:
+                bits.append(f"b-deck {b_lines} fixes, newest {b_dtg:%Y%m%d%H}Z "
+                            f"({b_age:.0f}h old)")
+            print(f"  READY*   {s_id}: {why}, but {' and '.join(bits)} — the run "
+                  f"still draws the observed track, the official forecast, the wind "
+                  f"radii and the directly-spliced model guidance. Only the "
+                  f"RAL-aggregated aids are missing.")
+            reduced.append(s_id)
+            return True
+        if b_dtg is not None and b_age is not None:
+            print(f"  STALE    {s_id}: {why}, and the b-deck is frozen at "
+                  f"{b_dtg:%Y%m%d%H}Z ({b_age:.0f}h old) — discontinued; not "
+                  f"replotting")
+        else:
+            print(f"  waiting  {s_id}: {why}, and no b-deck or warning either — "
+                  f"nothing posted for this system yet")
+        return False
+
     for s_id in ids:
         url, text = check(s_id)
         if not text:
-            print(f"  waiting  {s_id}: no a-deck posted yet (all sources 404/empty)")
+            _fallback(s_id, "no a-deck posted (all sources 404/empty)")
             continue
         dtg = newest_dtg(text)
         age_h = (now - dtg).total_seconds() / 3600 if dtg else None
-        # Recency gate: an existing-but-frozen deck means JTWC has discontinued the
-        # system. Decline it so the watcher stops re-plotting stale data. Fail OPEN
-        # on an unparseable DTG (age_h is None) so a format quirk never suppresses a
-        # genuinely active storm.
+        # Recency gate: an existing-but-frozen deck USUALLY means JTWC has
+        # discontinued the system, and declining it is what stops the watcher
+        # re-plotting stale data forever (this is what kept HAISHEN/97W generating
+        # for ~2 days after it dissipated). But "frozen deck" and "dead storm" are
+        # not the same claim -- a mirror can freeze under a storm that is still
+        # being warned on -- so confirm against the b-deck / warning before
+        # declining. Fail OPEN on an unparseable DTG.
         if age_h is not None and age_h > STALE_HOURS:
-            print(f"  STALE    {s_id}: a-deck frozen at {dtg:%Y%m%d%H}Z "
-                  f"({age_h:.0f}h old > {STALE_HOURS:.0f}h) — JTWC discontinued; "
-                  f"not replotting   <- {url}")
+            _fallback(s_id, f"a-deck frozen at {dtg:%Y%m%d%H}Z ({age_h:.0f}h old "
+                            f"> {STALE_HOURS:.0f}h)")
             continue
         n_aids, n_taus = summarize(text)
         fresh = f"newest {dtg:%Y%m%d%H}Z, {age_h:.0f}h old" if dtg else "DTG unreadable"
@@ -172,10 +268,12 @@ def main():
               f"~{n_aids} aids, {n_taus} forecast hours ({fresh})   <- {url}")
         ready.append(s_id)
 
-    if ready:
-        print(f"[preflight] PLOTTABLE NOW: {', '.join(ready)}")
+    plottable = ready + reduced
+    if plottable:
+        print(f"[preflight] PLOTTABLE NOW: {', '.join(plottable)}"
+              + (f"   (reduced guidance: {', '.join(reduced)})" if reduced else ""))
         print(f"[preflight] e.g.  ./.venv-1/bin/python3 tropical_wpac.py "
-              f"spaghetti_wpac {ready[0]} false true")
+              f"spaghetti_wpac {plottable[0]} false true")
         return 0
     print("[preflight] nothing plottable yet — skip the full run.")
     return 1
