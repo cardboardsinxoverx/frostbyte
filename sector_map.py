@@ -2148,6 +2148,11 @@ class _MapImageryMixin:
     def _on_imagery_ready(self, pairs, caption, token):
         if token != getattr(self, "_img_token", -1):
             return                              # a newer fetch supersedes this
+        # A fetch that came back at all — imagery or an "unavailable" caption —
+        # is what the boot splash is waiting on (see imagery_landed()). Set it
+        # before the deleted-panel checks below: a torn-down panel is not a
+        # reason to hold the launcher window back.
+        self._img_landed = True
         try:
             self.readout.isVisible()            # touch: raises if deleted
         except RuntimeError:
@@ -3111,7 +3116,8 @@ class _EmbeddedMixin:
       the GUI builds all tabs at launch and Evan relaunches constantly, so a
       hidden panel must cost no network and no heavy imports. _start_imagery
       is the chokepoint every imagery path funnels through, so gating it (plus
-      the meso locator) covers everything.
+      the meso locator) covers everything. The one caller that fires them
+      early is the boot splash — see warm().
     - When the panel is shown again later and its imagery has gone stale
       (>_STALE_S), _show_selected refetches it.
     """
@@ -3153,19 +3159,42 @@ class _EmbeddedMixin:
         else:
             self.__dict__.setdefault("_pend", {})[name] = thunk
 
+    def _flush_pending(self):
+        """Run the queued fetches and go live. Idempotent."""
+        if getattr(self, "_live", False):
+            return False
+        self._live = True
+        pend = self.__dict__.setdefault("_pend", {})
+        for thunk in list(pend.values()):
+            try:
+                thunk()
+            except Exception:
+                pass
+        pend.clear()
+        return True
+
+    def warm(self):
+        """Start the deferred fetches now, before the panel is ever shown.
+
+        The boot splash calls this while the launcher window is still hidden,
+        so the Satellite & Radar tab opens with live imagery already draped
+        instead of loading in front of the user. Everything the fetch touches
+        (the MapPanel's own extent and raster size) is fixed at build time, so
+        a hidden panel warms exactly like a visible one — and because
+        _last_preview_at is stamped when the fetch starts, the panel's first
+        real showEvent sees fresh imagery and doesn't refetch.
+        """
+        self._flush_pending()
+
+    def imagery_landed(self):
+        """True once a fetch has come back — the boot splash's wait condition."""
+        return bool(getattr(self, "_img_landed", False))
+
     def showEvent(self, ev):
         super().showEvent(ev)
-        if not getattr(self, "_live", False):
-            self._live = True
-            pend = self.__dict__.setdefault("_pend", {})
-            for thunk in list(pend.values()):
-                try:
-                    thunk()
-                except Exception:
-                    pass
-            pend.clear()
-        elif (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
-              > self._STALE_S):
+        if not self._flush_pending() and (
+                time.monotonic() - getattr(self, "_last_preview_at", 0.0)
+                > self._STALE_S):
             self._show_selected()
 
     def _show_selected(self):

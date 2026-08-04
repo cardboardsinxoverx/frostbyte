@@ -187,6 +187,26 @@ except Exception:
     QWebEnginePage = None
     HAVE_WEBENGINE = False
 
+# --- Boot window ------------------------------------------------------------
+# Launched as the app (rather than imported), FrostByte puts a small themed
+# loading window on screen HERE — before the expensive half of this module
+# loads, before the eight tabs build, and before the Satellite & Radar panels
+# reach out for their imagery — and opens the launcher only once all of that
+# is done. This is the earliest point it can happen: QtWebEngineWidgets has to
+# be imported ahead of the QApplication (above), and fb_splash.begin() is what
+# creates the QApplication.
+#
+# Guarded twice over: no boot window when this module is imported, and a
+# fb_splash that fails for any reason leaves _BOOT None, which every call site
+# below treats as "start the app the old way".
+_BOOT = None
+if __name__ == "__main__":
+    try:
+        import fb_splash
+        _BOOT = fb_splash.begin(sys.argv)
+    except Exception as _boot_err:
+        print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
+
 # One named, on-disk web profile for every in-app pane.
 #
 # QWebEngineProfile.defaultProfile() is OFF-THE-RECORD (verified on Qt 6.11:
@@ -268,14 +288,25 @@ def _looks_like_a_question(q, scored):
 
 from PIL import Image
 
+# The imports below are the slow ones (matplotlib and cartopy come in behind
+# them), so each gets a line on the boot window on its way past. The fractions
+# are an honest ordering of the work, not a timer — see fb_splash.
+if _BOOT:
+    _BOOT.step("Loading the plotting engine…", 0.10,
+               "matplotlib · Skew-T · sounding math")
 # skewt.py returns a matplotlib Figure; we embed it with the Qt Agg canvas.
 from skewt import generate_skewt_plot
 
+if _BOOT:
+    _BOOT.step("Loading the interactive viewer…", 0.22)
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
 from interactive_viewer import InteractiveViewer
 
+if _BOOT:
+    _BOOT.step("Loading the sector maps…", 0.30,
+               "coastlines · sector boxes · station catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
@@ -7107,6 +7138,46 @@ class WeatherLauncherApp(QMainWindow):
         self._sync_sat_panel()
         self._sync_radar_panel()
 
+    def prewarm_imagery(self, boot):
+        """Fetch the Satellite & Radar tab's live imagery while the boot window
+        is still up, so the tab opens with the sky already on it.
+
+        Both panels normally hold their first fetch until they are shown, which
+        is right for a hidden tab but wrong for a launch: the user opens the tab
+        and watches "Loading current imagery…" sit under an empty map. warm()
+        fires those queued fetches now, off-thread and in parallel, and this
+        waits for each to land against a hard budget — SLIDER and RainViewer are
+        someone else's public services, so a slow or dead upstream delays the
+        launcher by at most the seconds below and never blocks it. Whatever
+        hasn't landed by then finishes behind the open window exactly as before.
+        """
+        # (status line, panel attribute, own cap, bar milestone). The caps are
+        # measured, not guessed: RainViewer's mosaic lands in ~2 s, while a
+        # EUMETView bird (Meteosat/IODC) can sit past two minutes without ever
+        # answering — waiting that out on every launch would be worse than the
+        # loading caption this replaces, so it gets a short leash.
+        stages = [("Fetching live satellite imagery…", "sat_map_panel", 5.0, 0.80),
+                  ("Fetching live radar echoes…", "radar_map_panel", 4.0, 0.97)]
+        live = [(text, getattr(self, attr, None), cap, upto)
+                for text, attr, cap, upto in stages]
+        # Warm both first so the two fetches overlap; the waits below are just
+        # collecting results that are already in flight.
+        for _text, panel, _cap, _upto in live:
+            if panel is not None:
+                try:
+                    panel.warm()
+                except Exception:
+                    pass                    # a dead panel is not a dead launch
+        deadline = time.monotonic() + 8.0   # hard ceiling on the whole warm-up
+        for text, panel, cap, upto in live:
+            if panel is None:
+                continue
+            left = min(cap, deadline - time.monotonic())
+            boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
+                      upto=upto,
+                      detail="Loading it here means the map is ready when the "
+                             "window opens.")
+
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
         """Card combos -> satellite panel: follow the bird and preview the
@@ -13457,7 +13528,9 @@ if __name__ == "__main__":
     except Exception as _e:
         print(f"cache prune skipped: {_e}")
     # Windows: bind taskbar grouping to our own AppUserModelID so the taskbar
-    # shows the FrostByte icon rather than the launcher's default one.
+    # shows the FrostByte icon rather than the launcher's default one. Already
+    # done by fb_splash.begin() when the boot window is up (it has to happen
+    # before the FIRST window, which is that one); harmless to repeat.
     if os.name == "nt":
         try:
             import ctypes
@@ -13466,9 +13539,21 @@ if __name__ == "__main__":
         except Exception:
             pass
     install_qt_excepthook()
-    app = QApplication(sys.argv)
+    # The boot window already created the QApplication; without it (fb_splash
+    # missing or broken) this is the original cold start.
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setWindowIcon(_app_icon())
+    if _BOOT:
+        _BOOT.step("Building the workspace…", 0.38,
+                   "tabs · product catalog · your last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
-    win.show()
+    if _BOOT:
+        # Everything that used to load in front of the user happens here, with
+        # the launcher window still hidden behind the boot box.
+        win.prewarm_imagery(_BOOT)
+        win.show()
+        _BOOT.finish()
+    else:
+        win.show()
     sys.exit(app.exec())
