@@ -304,6 +304,82 @@ def _is_side_sector(key):
 
 
 # ---------------------------------------------------------------------------
+# Regions -- the COD-style drill-down.
+#
+# A bird's sectors all on one map is unreadable: GOES-East draws 29 boxes, most
+# of them stacked over the lower 48. So the map opens as an INDEX of regions,
+# and picking one rebuilds it as that region's own view -- its sectors only, at
+# its own extent, with imagery refetched there (a CONUS child view lands near
+# 24 px/deg against the 4 px/deg of the whole-bird map, so it is genuinely
+# sharper rather than just zoomed).
+#
+# Membership is geometric, NOT a hand-kept list: a sector belongs to the first
+# region that contains most of it. Order therefore matters -- land regions come
+# before the ocean basins they sit in, so 'Canada: Atlantic' lands in Canada
+# rather than the Atlantic. A sector that no region claims (a continental view
+# like 'North America') stays a direct pick on the index.
+SAT_REGIONS = OrderedDict((
+    ("CONUS",                 [-127.0, -65.0, 22.0, 52.0]),
+    ("Canada",                [-142.0, -52.0, 41.0, 75.0]),
+    ("Alaska",                [-172.0, -128.0, 51.0, 72.0]),
+    ("Hawaii",                [-165.0, -152.0, 17.0, 24.0]),
+    ("Mexico",                [-118.0, -85.0, 13.0, 33.0]),
+    ("Caribbean / C. America", [-95.0, -58.0, 5.0, 28.0]),
+    ("Europe",                [-15.0, 45.0, 33.0, 73.0]),
+    ("Middle East",           [25.0, 70.0, 10.0, 45.0]),
+    ("Africa",                [-22.0, 55.0, -37.0, 38.0]),
+    ("E. Asia",               [95.0, 168.0, 5.0, 55.0]),
+    ("SE Asia / Indonesia",   [90.0, 150.0, -14.0, 25.0]),
+    ("Australia / NZ",        [108.0, 182.0, -50.0, -8.0]),
+    ("Eastern Pacific",       [-165.0, -95.0, 0.0, 35.0]),
+    ("Atlantic",              [-85.0, -8.0, 0.0, 55.0]),
+    ("Indian Ocean",          [38.0, 105.0, -35.0, 28.0]),
+))
+_REGION_MIN = 3        # fewer members than this and the page isn't worth a click
+_REGION_CLAIM = 0.6    # fraction of a sector that must fall inside its region
+
+
+def _box_frac_inside(box, region):
+    """Fraction of `box`'s area that lies inside `region`."""
+    ox = max(0.0, min(box[1], region[1]) - max(box[0], region[0]))
+    oy = max(0.0, min(box[3], region[3]) - max(box[2], region[2]))
+    return (ox * oy) / max(1e-9, (box[1] - box[0]) * (box[3] - box[2]))
+
+
+def group_sectors_by_region(geo):
+    """Split {key: (label, box)} into (regions, loose).
+
+    `regions` is {region name: {key: (label, box)}} in SAT_REGIONS order, only
+    for regions that earned at least _REGION_MIN sectors; `loose` holds the rest
+    (unclaimed continental views, and the one-off sectors whose region is too
+    thin to deserve a page of its own -- Cocos, Cape Verde, Hawaii)."""
+    claimed = OrderedDict((name, {}) for name in SAT_REGIONS)
+    loose = {}
+    for key, (label, box) in geo.items():
+        for name, region in SAT_REGIONS.items():
+            if _box_frac_inside(box, region) >= _REGION_CLAIM:
+                claimed[name][key] = (label, box)
+                break
+        else:
+            loose[key] = (label, box)
+    regions = OrderedDict()
+    for name, members in claimed.items():
+        if len(members) >= _REGION_MIN:
+            regions[name] = members
+        else:
+            loose.update(members)
+    return regions, loose
+
+
+def region_extent(members, pad=1.5):
+    """Framing box for a region view: its members' union, padded."""
+    boxes = [b for _l, b in members.values()]
+    return [min(b[0] for b in boxes) - pad, max(b[1] for b in boxes) + pad,
+            max(-85.0, min(b[2] for b in boxes) - pad),
+            min(85.0, max(b[3] for b in boxes) + pad)]
+
+
+# ---------------------------------------------------------------------------
 # Basemap rendering (lazy cartopy) + cache
 # ---------------------------------------------------------------------------
 def _basemap_path(extent, ppd, kind="bm"):
@@ -481,6 +557,68 @@ class SectorBoxItem(QGraphicsRectItem):
 
     def readout_text(self):
         return f"{self.label}   —   {fmt_extent(self.extent)}"
+
+
+class RegionBoxItem(QGraphicsRectItem):
+    """A region tile on the index map: click drills into that region's own view
+    instead of picking a sector. Drawn heavier than a sector box and captioned
+    with the region name and how many sectors it holds, so the index reads as a
+    menu rather than as more boxes to aim at."""
+
+    def __init__(self, name, count, extent, rect, owner):
+        super().__init__(rect)
+        self.key, self.label, self.extent = name, name, extent
+        self.name, self.count, self.owner = name, count, owner
+        self.setZValue(2e5)          # under the sector boxes, over the imagery
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{name} — {count} sectors\nClick to open this region")
+        p = QColor(PAL["cyan"]); p.setAlpha(230)
+        self._pen_idle = QPen(p); self._pen_idle.setWidthF(2.0)
+        self._pen_idle.setCosmetic(True)
+        self._pen_hot = QPen(QColor(PAL["cyan_hi"]))
+        self._pen_hot.setWidthF(3.4); self._pen_hot.setCosmetic(True)
+        c = QColor(PAL["cyan"]); c.setAlpha(16)
+        self._brush_idle = QBrush(c)
+        h = QColor(PAL["cyan_hi"]); h.setAlpha(58)
+        self._brush_hot = QBrush(h)
+        self._tag = QGraphicsSimpleTextItem(f"{name}  ({count})", self)
+        f = QFont(); f.setPointSizeF(10); f.setBold(True)
+        self._tag.setFont(f)
+        self._tag.setPos(rect.left() + 6, rect.top() + 4)
+        self.selected = False
+        self.set_hot(False)
+
+    def set_selected(self, on):
+        """The GUI's selected sector lives in here — mark the way in."""
+        self.selected = bool(on)
+        self.set_hot(False)
+
+    def set_hot(self, hot):
+        self.setPen(self._pen_hot if hot or self.selected else self._pen_idle)
+        self.setBrush(self._brush_hot if hot else self._brush_idle)
+        self._tag.setBrush(QBrush(QColor(
+            PAL["cyan_hi"] if hot or self.selected else PAL["cyan"])))
+
+    def hoverEnterEvent(self, ev):
+        self.set_hot(True)
+        self.owner.on_hover(self)
+        super().hoverEnterEvent(ev)
+
+    def hoverLeaveEvent(self, ev):
+        self.set_hot(False)
+        self.owner.on_hover(None)
+        super().hoverLeaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner.enter_region(self.name)
+        else:
+            super().mousePressEvent(ev)
+
+    def readout_text(self):
+        return (f"{self.name}   —   {self.count} sectors   ·   "
+                f"click to open this region")
 
 
 class SideButton(QPushButton):
@@ -1086,6 +1224,23 @@ class _BaseMapDialog(QDialog):
         self.top_row = QHBoxLayout()
         outer.addLayout(self.top_row)
 
+        # Breadcrumb for the region drill-down. Its own row, NOT top_row: the
+        # embedded panels hide every top_row widget (the card above already
+        # shows Bird + position), and the way back out of a region must not go
+        # with them.
+        self.crumb_row = QHBoxLayout()
+        self.crumb_row.setSpacing(6)
+        self.back_btn = QPushButton("← Regions")
+        self.back_btn.setToolTip("Back to the region index for this bird")
+        self.back_btn.clicked.connect(lambda: self.enter_region(None))
+        self.back_btn.hide()
+        self.crumb = QLabel("")
+        self.crumb.setStyleSheet(f"color:{PAL['muted']}; font-size:12px;")
+        self.crumb_row.addWidget(self.back_btn)
+        self.crumb_row.addWidget(self.crumb)
+        self.crumb_row.addStretch(1)
+        outer.addLayout(self.crumb_row)
+
         self.readout = QLabel(_HINT)
         self.readout.setStyleSheet(
             f"color:{PAL['cyan_hi']}; font-weight:bold; font-size:13px;")
@@ -1201,17 +1356,31 @@ class _BaseMapDialog(QDialog):
         self._side_buttons[key] = b
         return b
 
-    def _mark_side_selected(self, key):
+    def enter_region(self, name):
+        """Open a region's own view (None returns to the index). Only the
+        satellite picker has regions; everything else ignores it."""
+
+    def _mark_side_selected(self, key, keep=False):
+        """Mark `key`'s row. `keep` marks it without clearing the others — the
+        index marks both the selected sector's region row and, if the sector is
+        a top-level pick, its own."""
         for k, b in getattr(self, "_side_buttons", {}).items():
             try:
-                b.set_selected(k == key)
+                if k == key:
+                    b.set_selected(True)
+                elif not keep:
+                    b.set_selected(False)
             except RuntimeError:
                 pass                      # button already torn down by a rebuild
 
     def _box_item(self, key):
-        """The map box for `key`, or None (side-list-only sectors have none)."""
+        """The map box for `key`, or None (side-list-only sectors have none).
+        A 'region:<name>' key resolves to that region's tile on the index."""
+        want, cls = key, SectorBoxItem
+        if isinstance(key, str) and key.startswith("region:"):
+            want, cls = key[7:], RegionBoxItem
         for item in self.scene.items():
-            if isinstance(item, SectorBoxItem) and item.key == key:
+            if isinstance(item, cls) and item.key == want:
                 return item
         return None
 
@@ -1958,12 +2127,23 @@ class _MapImageryMixin:
     def _highlight(self, key):
         """Mark `key` as the selection, on its map box AND its list row — the
         side-list-only sectors (full disk, floaters) have no box at all, so the
-        row is the only place their selection can show."""
+        row is the only place their selection can show.
+
+        On the region index the sector itself isn't drawn, so the region that
+        holds it is marked instead: the selection stays visible as the way in
+        rather than vanishing a level up."""
         self._sel_key = key
+        region = None
+        if hasattr(self, "region_of"):
+            region = self.region_of(key)
         for item in self.scene.items():
             if isinstance(item, SectorBoxItem):
                 item.set_selected(item.key == key)
+            elif isinstance(item, RegionBoxItem):
+                item.set_selected(item.name == region)
         self._mark_side_selected(key)
+        if region is not None:
+            self._mark_side_selected(f"region:{region}", keep=True)
 
     def _rehighlight(self):
         self._highlight(getattr(self, "_sel_key", None))
@@ -1997,8 +2177,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._alive = True
         self._meso_sig = _MesoSignals()
         self._meso_sig.ready.connect(self._on_meso_ready)
-        self._meso_token = 0          # bumped per rebuild to drop stale fetches
+        self._meso_inflight = None    # bird whose floaters are being located
         self._geo_panel = None
+        self._region = None           # None = the region index, else its name
+        self._regions, self._loose = OrderedDict(), {}
+        self._meso_data, self._meso_at, self._meso_bird = None, 0.0, None
         self._install_caption()
         self._rebuild()
 
@@ -2025,7 +2208,6 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._clear_side()
         self._side_buttons = {}
         self._geo_panel = None
-        self._meso_token += 1
 
         geo, side = {}, []
         for label, key in info.get("sectors", {}).items():
@@ -2034,11 +2216,32 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 geo[key] = (label, box)
             else:
                 side.append((key, label))
+        self._regions, self._loose = group_sectors_by_region(geo)
+        self._all_geo = geo
+        # A region the previous bird had may not exist on this one.
+        if self._region not in self._regions:
+            self._region = None
+        # An index of one tile is a click that tells you nothing (the Atlantic
+        # composite's three sectors are all Atlantic) — open it outright.
+        if self._region is None and len(self._regions) == 1 and not self._loose:
+            self._region = next(iter(self._regions))
 
-        if geo:
+        if self._region:
+            members = self._regions[self._region]
+            extent = region_extent(members)
+            boxes = dict(members)
+        elif geo:
             extent = self._auto_extent(geo)
+            boxes = dict(self._loose)     # region tiles are added after the map
+        if geo:
             ppd = max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
-            self._geo_panel = MapPanel(self.scene, self, extent, geo, ppd)
+            self._geo_panel = MapPanel(self.scene, self, extent, boxes, ppd)
+            if not self._region:
+                for name, members in self._regions.items():
+                    rext = region_extent(members, pad=0.0)
+                    self.scene.addItem(
+                        RegionBoxItem(name, len(members), rext,
+                                      self._geo_panel.rect_for(rext), self))
         else:
             note = QGraphicsSimpleTextItem(
                 "No fixed-geography sectors for this bird —\n"
@@ -2055,22 +2258,81 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # Every box on the map also gets a row (see SideButton): the sectors
         # overlap so heavily that hunting a buried one with the cursor means
         # knowing it is there and right-clicking the stack.
-        if geo:
-            self._add_side_header("SECTORS")
-            for key, (label, _box) in geo.items():
+        if self._region:
+            self._add_side_header(self._region.upper())
+            for key, (label, _box) in self._regions[self._region].items():
                 self._add_side_button(key, label)
-        if side:
+        else:
+            if self._regions:
+                self._add_side_header("REGIONS")
+                for name, members in self._regions.items():
+                    self._add_region_button(name, len(members))
+            if self._loose:
+                self._add_side_header("SECTORS")
+                for key, (label, _box) in self._loose.items():
+                    self._add_side_button(key, label)
+        if side and not self._region:
             self._add_side_header("FULL DISK / FLOATERS")
             for key, label in side:
                 self._add_side_button(key, label)
         self.side_scroll.setVisible(bool(geo or side))
         self.side_box.addStretch(1)
+        self._update_crumb(bird)
         self.view.fit_all()
 
-        if self._meso_labels and self._geo_panel is not None:
-            self._start_meso_fetch(bird)
+        # Drilling in and back out rebuilds the scene each time; the floaters
+        # have not moved in those few seconds, so re-locate only what's stale.
+        meso_fresh = (time.monotonic() - getattr(self, "_meso_at", 0.0)
+                      <= self._STALE_S and self._meso_bird == bird)
+        if self._meso_labels and self._geo_panel is not None and not self._region:
+            if meso_fresh:
+                self._draw_meso_boxes(bird)
+            else:
+                self._start_meso_fetch(bird)
 
         self._start_bird_preview(bird)
+
+    # -- region drill-down -------------------------------------------------
+    def enter_region(self, name):
+        """Open `name`'s own view, or return to the index when None. The rebuild
+        reframes the map, refetches imagery at the region's extent and refills
+        the side list; the bird's own combos are untouched."""
+        if name is not None and name not in getattr(self, "_regions", {}):
+            return
+        if name == self._region:
+            return
+        self._region = name
+        self._rebuild()
+
+    def _update_crumb(self, bird):
+        self.back_btn.setVisible(bool(self._region))
+        if self._region:
+            n = len(self._regions[self._region])
+            self.crumb.setText(f"{bird}  ▸  {self._region}   ({n} sectors)")
+        elif getattr(self, "_regions", None):
+            self.crumb.setText(
+                f"{bird}  ·  {len(self._regions)} regions — click one to open it")
+        else:
+            self.crumb.setText(bird)
+
+    def _add_region_button(self, name, count):
+        """Index row for a region: opens it rather than picking a sector."""
+        b = SideButton(f"region:{name}", f"▸ {name}  ({count})", self)
+        b.region = name
+        fm = b.fontMetrics()
+        b.setText(fm.elidedText(b._full_label, Qt.TextElideMode.ElideRight,
+                                getattr(self, "_side_elide_px", 186)))
+        b.clicked.connect(lambda _c, n=name: self.enter_region(n))
+        self.side_box.addWidget(b)
+        self._side_buttons[f"region:{name}"] = b
+        return b
+
+    def region_of(self, key):
+        """Which region view holds `key`, or None if it's a top-level pick."""
+        for name, members in getattr(self, "_regions", {}).items():
+            if key in members:
+                return name
+        return None
 
     # -- live full-disk preview for the selected bird ----------------------
     # SLIDER id per bird, matched on the bird's combo label. IODC is checked
@@ -2176,12 +2438,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     def _start_meso_fetch(self, bird):
         side = "east" if "east" in bird.lower() else \
                "west" if "west" in bird.lower() else None
-        if side is None:
-            return
+        if side is None or self._meso_inflight == bird:
+            return                          # already walking S3 for this bird
         for key, btn in self._side_buttons.items():
             if "meso" in key:
                 btn.setText(btn._full_label + "  · locating…")
-        token = self._meso_token
+        self._meso_inflight = bird
         import threading
 
         def _work():
@@ -2191,16 +2453,33 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             except Exception as e:          # network/S3/import failure -> silent
                 data = {"_error": str(e)}
             if self._alive:
-                self._meso_sig.ready.emit(f"{bird}\x00{token}", data)
+                self._meso_sig.ready.emit(bird, data)
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def _on_meso_ready(self, tagged, data):
+    def _on_meso_ready(self, bird, data):
         if not self._alive:
             return
-        bird, _, tok = tagged.partition("\x00")
-        if int(tok) != self._meso_token or self._geo_panel is None:
-            return                          # a newer rebuild superseded this
+        if self._meso_inflight == bird:
+            self._meso_inflight = None
+        # Matched on the BIRD, not on a per-rebuild token: the region drill-down
+        # rebuilds the scene constantly, and a token would throw away a perfectly
+        # good fetch every time the user stepped in or out of a region.
+        if bird != self.bird_combo.currentText() or self._geo_panel is None:
+            return
+        self._meso_data = data
+        self._meso_at = time.monotonic()
+        self._meso_bird = bird
+        self._draw_meso_boxes(bird)
+
+    def _draw_meso_boxes(self, bird):
+        """Label the floater rows and draw their footprints from the located
+        positions. Split out of _on_meso_ready so a rebuild that already has
+        fresh positions (drilling into a region and back) redraws them instead
+        of walking S3 again."""
+        data = getattr(self, "_meso_data", None)
+        if data is None or self._geo_panel is None:
+            return
         panel = self._geo_panel
         pe = panel.extent
         drew = False
@@ -2778,8 +3057,14 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             self.bird_combo.setCurrentText(bird)      # fires _rebuild
 
     def show_sector(self, key, label):
-        """Mark the sector the GUI's combos have selected."""
+        """Mark the sector the GUI's combos have selected, opening its region
+        view if the map is elsewhere — picking 'Florida' in the Sector combo
+        should land you on the CONUS view with Florida lit, not on an index
+        where the box isn't drawn."""
         self._sel = (key, label)
+        region = self.region_of(key)
+        if region is not None and region != self._region:
+            self.enter_region(region)     # rebuild re-highlights on the way out
         self._highlight(key)
         self._set_caption(note=self._sel_note(key, label))
 
