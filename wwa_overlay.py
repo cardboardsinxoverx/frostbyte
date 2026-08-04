@@ -440,6 +440,15 @@ MD_COLOR = "#B026FF"   # violet -- distinct from the WWA red/gold/blue palette
 # Callers with a different stack pass their own tag_zorder.
 TAG_ZORDER = 13.0
 
+# Round joins/caps on every hazard outline. NWS zone geometry arrives at full
+# source resolution -- one air-quality zone in the Great Basin came back with
+# 25,445 vertices across 2.3 deg -- and wherever such a boundary doubles back on
+# itself the default MITER join projects the thick black casing out into a
+# spike. On the CONUS advisory chart that read as black starbursts along the
+# Arizona / Utah / Colorado zone edges, which look like a corrupt render rather
+# than a hazard. Round joins bound the join to the line width and cost nothing.
+_ROUND_JOIN = {"joinstyle": "round", "capstyle": "round"}
+
 # WPC Mesoscale Precipitation Discussions -- the heavy-rain / flash-flood
 # counterpart to the SPC MCDs, from the same IEM host. Drawn as dashed teal
 # polygons with 'MPD ###' tags; teal reads as "water" and stays clear of the
@@ -1087,7 +1096,14 @@ def _tag_polygon(ax, alert, color, extent, zorder, placed=None):
     centroid of its largest ring -- how the SPS's sub-severe gust/hail numbers get
     onto the map, since the product itself is just a polygon. Skipped when the
     centroid falls outside `extent`. Shares `placed` with the warning stamps so a
-    statement's tag can't land on top of one. Best-effort: never raises."""
+    statement's tag can't land on top of one.
+
+    Returns True when the chip was drawn. A statement is the LOWEST-priority
+    thing carrying a label on these charts, so when the ladder below finds no
+    free slot it yields and returns False rather than overprinting a warning
+    stamp or a city name -- nothing is lost, because the hazard list panel under
+    the map prints every statement in full ("SPSFFC ... 40 mph wind, frequent
+    cloud to ground lightning"). Best-effort: never raises."""
     try:
         big = max(alert["rings"], key=lambda r: ShpPolygon(r).area)
         cen = ShpPolygon(big).centroid
@@ -1095,22 +1111,36 @@ def _tag_polygon(ax, alert, color, extent, zorder, placed=None):
         lon_min, lon_max, lat_min, lat_max = (
             extent if extent else ax.get_extent(ccrs.PlateCarree()))
         if not (lon_min <= x <= lon_max and lat_min <= y <= lat_max):
-            return
+            return False
         if placed is not None:
-            # One step down if the centroid is already taken, then take it
-            # regardless -- same reasoning as the warning stamps.
             cw, ch = _chip_size(ax, (lon_min, lon_max, lat_min, lat_max),
                                 chars=max(4, len(str(alert["tag"]))))
-            if not _is_clear(x, y, cw, ch, placed):
-                y -= ch
-            placed.append((x, y))
+            # A short LADDER of anchors, not a single step down: a summer
+            # afternoon in the Southeast posts four Special Weather Statements
+            # inside a couple of degrees, and one nudge just stacked the second
+            # chip onto the third. Rows first (a chip is far wider than it is
+            # tall, so a slot above or below clears in less ground than one to
+            # the side), then sideways, then the diagonals -- and never further
+            # than one chip out, because a tag that marched off looking for
+            # space would end up labelling ground the statement doesn't cover.
+            for sx, sy in ((0, 0), (0, -1), (0, 1), (-1, 0), (1, 0),
+                           (-1, -1), (1, -1), (-1, 1), (1, 1)):
+                nx, ny = x + sx * cw * 1.05, y + sy * ch * 1.05
+                if (lon_min <= nx <= lon_max and lat_min <= ny <= lat_max
+                        and _is_clear(nx, ny, cw, ch, placed)):
+                    x, y = nx, ny
+                    break
+            else:
+                return False     # boxed in -- yield, the panel still has it
+            placed.append((x, y, cw, ch))
         ax.text(x, y, alert["tag"], ha="center", va="center",
                 fontsize=7, fontweight="bold", color="black", zorder=zorder,
                 transform=ccrs.PlateCarree(),
                 bbox=dict(boxstyle="round,pad=0.18", facecolor=color,
                           edgecolor="black", linewidth=0.8, alpha=0.9))
+        return True
     except Exception:
-        pass
+        return False
 
 
 # --- Warning STAMPS ---------------------------------------------------------
@@ -1181,8 +1211,18 @@ def _chip_size(ax, extent, chars=4, fontsize=7):
 
 
 def _is_clear(x, y, w, h, placed):
-    """True if a w-by-h chip at (x, y) misses everything already in `placed`."""
-    return not any(abs(x - px) < w and abs(y - py) < h * 0.9 for px, py in placed)
+    """True if a w-by-h chip centred on (x, y) misses every chip already in
+    `placed`, each of which is an (x, y, w, h) rectangle centred the same way.
+
+    Measuring against the STORED chip's width as well as the incoming one is the
+    whole point: 'FF.W' is four characters and '55 mph  0.25" hail' is eighteen,
+    so a test that knew only the incoming width treated the wide chip as a point
+    and stamped the narrow one straight through the middle of it -- which is
+    exactly what buried the Atlanta-area statement tags."""
+    for px, py, pw, ph in placed:
+        if abs(x - px) < (w + pw) * 0.5 and abs(y - py) < (h + ph) * 0.5:
+            return False
+    return True
 
 
 def _stamp_face(color):
@@ -1233,7 +1273,7 @@ def _stamp_warning(ax, alert, color, extent, zorder, placed):
         y, va = next((s for s in spots
                       if lat_min < s[0] < lat_max and _is_clear(x, s[0], cw, ch, placed)),
                      spots[0])
-        placed.append((x, y))
+        placed.append((x, y, cw, ch))
         face = _stamp_face(color)
         ink = _ink(face)
         txt = ax.text(x, y, _stamp_text(alert["event"]), ha="center", va=va,
@@ -1260,9 +1300,24 @@ def _stamp_budget(alerts, limit):
     return {id(a) for a in warn[:limit]}
 
 
+def seed_spots(ax, extent, points, *, chars=9):
+    """Turn bare (lon, lat) anchors -- city dots, jet stamps, anything a host
+    chart has already committed the ground to -- into chip rectangles for the
+    `spots` occupancy list, so the hazard tags dodge them.
+
+    `chars` is how wide to assume those anchors are; the default stands in for a
+    city name, which is what this exists for. Never raises."""
+    try:
+        cw, ch = _chip_size(ax, extent, chars=chars)
+    except Exception:
+        return []
+    return [(float(lo), float(la), cw, ch) for lo, la in points]
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
-                tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10):
+                tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10,
+                spots=None):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
@@ -1279,12 +1334,18 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
     them off for a chart that's too small or too busy to carry them.
 
     Adds a compact hazard legend unless legend=False. Returns the number of
-    alerts drawn. Pure draw -- no network."""
+    alerts drawn. Pure draw -- no network.
+
+    `spots` is a caller-owned occupancy list of (lon, lat, w, h) chip rectangles
+    -- pre-seed it via seed_spots() with the city dots the host chart is about
+    to stamp, and hand the SAME list to draw_spc_watches, so all three families
+    of tag dodge each other instead of only their own kind."""
     if not alerts:
         return 0
     seen = {}                                       # event -> (color, hatch), for legend
     stamped = _stamp_budget(alerts, label_limit) if label_warnings else set()
-    stamp_spots = []                                # stamp anti-collision
+    stamp_spots = spots if spots is not None else []   # stamp anti-collision
+    stamp_later, tag_later = [], []                 # deferred labels, see below
     for a in alerts:
         color, hatch = wwa_style(a["event"], a["color"])
         seen.setdefault(a["event"], (color, hatch))
@@ -1300,9 +1361,10 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
         # Black casing on everything; the storm-based warnings additionally get a
         # white ring, which is what separates a dark-green rim from a green echo.
         stroke = [pe.withStroke(linewidth=lw + (3.4 if is_warn else 1.8),
-                                foreground="black")]
+                                foreground="black", **_ROUND_JOIN)]
         if is_warn:
-            stroke.append(pe.withStroke(linewidth=lw + 1.7, foreground="white"))
+            stroke.append(pe.withStroke(linewidth=lw + 1.7, foreground="white",
+                                        **_ROUND_JOIN))
         for ring in a["rings"]:
             ax.add_patch(mpatches.Polygon(
                 ring, closed=True, facecolor=color, edgecolor="none",
@@ -1310,13 +1372,27 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             outline = mpatches.Polygon(
                 ring, closed=True, facecolor="none", edgecolor=color,
                 linewidth=lw, alpha=1.0, zorder=zorder + 0.02, hatch=hatch,
-                linestyle=ls, transform=ccrs.PlateCarree())
+                linestyle=ls, transform=ccrs.PlateCarree(), **_ROUND_JOIN)
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
         if label_statements and is_stmt and a.get("tag"):
-            _tag_polygon(ax, a, color, extent, tag_zorder, stamp_spots)
+            tag_later.append((a, color))
         elif id(a) in stamped:
-            _stamp_warning(ax, a, color, extent, tag_zorder, stamp_spots)
+            stamp_later.append((a, color))
+
+    # Labels in TWO passes, constrained before flexible. A warning stamp is
+    # pinned to the edge of its own box and takes its slot even when crowded
+    # (see _stamp_warning) -- so it has to claim ground FIRST. A statement chip
+    # can walk a ladder of nearby slots, so it goes second and dodges what is
+    # already down. Interleaving the two in draw order was what left 'FF.W'
+    # sitting across the leading digit of a '50 mph  0.50" hail' chip.
+    for a, color in stamp_later:
+        _stamp_warning(ax, a, color, extent, tag_zorder, stamp_spots)
+    yielded = sum(not _tag_polygon(ax, a, color, extent, tag_zorder, stamp_spots)
+                  for a, color in tag_later)
+    if yielded:
+        log.info("Storm-tag chips: %d of %d yielded (no clear slot); their "
+                 "wording is in the hazard list panel.", yielded, len(tag_later))
 
     if legend and seen:
         handles, extra = alert_legend_handles(alerts)
@@ -1378,7 +1454,7 @@ def watch_records_in_view(extent, feats=None):
 
 
 def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
-                     feats=None, tag_zorder=TAG_ZORDER):
+                     feats=None, tag_zorder=TAG_ZORDER, spots=None):
     """Fetch + draw active SPC watches (parallelogram outlines) onto PlateCarree
     axis `ax`, filtered to `extent` (lon_min, lon_max, lat_min, lat_max) but NOT
     clipped -- a box that touches the view is drawn whole. With `label_watches`
@@ -1390,7 +1466,7 @@ def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
     `feats` reuses an already-fetched feature list (watch_records_in_view) rather
     than pulling the IEM feed twice.
     Never raises: on any failure it logs and returns what it managed to draw."""
-    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black", **_ROUND_JOIN)]
     handles = {}                                    # label -> Patch (dedup)
     info = []
     n_watch = 0
@@ -1424,6 +1500,17 @@ def draw_spc_watches(ax, extent, *, watch_zorder=6.2, label_watches=True,
             try:
                 lon, lat = _watch_tag_point(drawn_rings, extent)
                 txt = f"WW {rec['number']}" + (" PDS" if rec["is_pds"] else "")
+                # Share the hazard chips' occupancy list when the caller passes
+                # one: on the convective chart a watch box and the warnings
+                # inside it are the same weather, so their tags land close.
+                if spots is not None:
+                    cw, ch = _chip_size(ax, extent, chars=max(4, len(txt)))
+                    for sy in (0, -1, 1):
+                        ny = lat + sy * ch * 1.05
+                        if _is_clear(lon, ny, cw, ch, spots):
+                            lat = ny
+                            break
+                    spots.append((lon, lat, cw, ch))
                 ax.text(lon, lat, txt, ha="center", va="center", fontsize=8,
                         fontweight="bold", color="white",
                         zorder=tag_zorder, transform=ccrs.PlateCarree(),
@@ -1445,7 +1532,7 @@ def draw_spc_mcds(ax, extent, *, md_zorder=6.4, label_mds=True,
     clipped. The severe-convective counterpart to the teal WPC MPDs; both are the
     content of the dedicated Mesoscale Discussions chart. Returns
     {'mds': n, 'handles': [Patch, ...]}. Never raises."""
-    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black", **_ROUND_JOIN)]
     handles = {}
     n_md = 0
     for feat in fetch_spc_mcds():
@@ -1494,7 +1581,7 @@ def draw_wpc_mpds(ax, extent, *, mpd_zorder=6.3, label_mpds=True,
     to the violet SPC MCDs. Returns {'mpds': n, 'handles': [Patch, ...]} so the
     caller can fold the legend entry into one combined 'Active Hazards' legend.
     Never raises: on any failure it logs and returns what it managed to draw."""
-    stroke = [pe.withStroke(linewidth=3.6, foreground="black")]
+    stroke = [pe.withStroke(linewidth=3.6, foreground="black", **_ROUND_JOIN)]
     handles = {}
     n_mpd = 0
     for feat in fetch_wpc_mpds():

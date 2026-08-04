@@ -14394,6 +14394,43 @@ def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
         y -= line_h
 
 
+def _city_label_spots(ax, extent):
+    """Occupancy rectangles for the city NAMES the reference overlay is about to
+    stamp, as the (lon, lat, w, h) centred boxes wwa_overlay's tag placer wants.
+
+    Mirrors sat.draw_city_labels' geometry -- same visible-city selection, same
+    fractional dot->name offset, same edge flips, and sat's own label-width
+    estimate -- so the hazard chips dodge where the name will ACTUALLY land
+    rather than where its dot is. Returns [] if the overlay can't be imported;
+    a missing dodge list only costs a little crowding, never a render."""
+    try:
+        import sat as _sat
+    except Exception as e:
+        logging.debug(f"City label footprints unavailable ({e})")
+        return []
+    lon_min, lon_max, lat_min, lat_max = extent
+    span_x = max(lon_max - lon_min, 1e-6)
+    span_y = max(lat_max - lat_min, 1e-6)
+    off_x, off_y = span_x * 0.009, span_y * 0.011
+    h = span_y * _sat.CITY_LABEL_SEP_Y_FRAC
+    spots = []
+    try:
+        for c in _sat.select_visible_cities(_sat.cities, extent):
+            w = (len(c['name']) * span_x * _sat.CITY_CHAR_W_FRAC
+                 + span_x * _sat.CITY_LABEL_PAD_FRAC)
+            # ha flips to 'right' near the right edge, va to 'bottom' near the
+            # bottom -- the name grows away from the dot either way, so the box
+            # centre moves half its own size in whichever direction it grew.
+            right_edge = (lon_max - c['lon']) < 0.12 * span_x
+            bottom_edge = (c['lat'] - lat_min) < 0.06 * span_y
+            cx = c['lon'] + (-off_x - w / 2 if right_edge else off_x + w / 2)
+            cy = c['lat'] + (off_y + h / 2 if bottom_edge else -off_y - h / 2)
+            spots.append((cx, cy, w, h))
+    except Exception as e:
+        logging.debug(f"City label footprints skipped ({e})")
+    return spots
+
+
 def generate_wwa_map(radar=False, kind='conv'):
     """Render the CONUS (or --sector) hazard chart on the FrostByte base map:
     live NWS WWA polygons (storm-based + zone-resolved), drawn by the shared
@@ -14516,8 +14553,21 @@ def generate_wwa_map(radar=False, kind='conv'):
     # --- NWS Watches / Warnings / Advisories (storm-based polygons + winter
     #     zone-based areas), drawn WITHOUT their own legend so it can be merged
     #     with the SPC entries into one combined legend below. ---
+    # City names are stamped AFTER the hazards (draw_major_cities, below) and
+    # neither layer knew the other existed -- which is how a Special Weather
+    # Statement's '55 mph  0.25" hail' chip ended up lying across "Atlanta".
+    # Hand the hazard tags the city LABEL FOOTPRINTS up front, and let the WWA
+    # chips and the SPC watch numbers share ONE occupancy list so they dodge
+    # each other too.
+    #
+    # The footprint, not the dot: sat.draw_city_labels offsets the name off its
+    # dot by a fraction of the view, so a chip that only dodged the dot was
+    # still free to land squarely on the name -- which is exactly what the SE
+    # sector did with Atlanta's "40 mph".
+    tag_spots = _city_label_spots(ax, extent)
     try:
-        _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0)
+        _wwa.draw_alerts(ax, alerts, extent, legend=False, zorder=6.0,
+                         spots=tag_spots)
     except Exception as e:
         logging.warning(f"WWA alert draw failed: {e}")
     # The non-convective charts are the long tail (fog + heat + wind + air
@@ -14532,7 +14582,8 @@ def generate_wwa_map(radar=False, kind='conv'):
     spc = {'watches': 0, 'handles': [], 'watches_info': watch_info}
     if conv:
         try:
-            spc = _wwa.draw_spc_watches(ax, extent, feats=watch_feats)
+            spc = _wwa.draw_spc_watches(ax, extent, feats=watch_feats,
+                                        spots=tag_spots)
         except Exception as e:
             logging.warning(f"SPC watch overlay skipped: {e}")
 
