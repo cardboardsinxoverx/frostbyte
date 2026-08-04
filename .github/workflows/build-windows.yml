@@ -3,10 +3,16 @@ name: build-windows
 # Builds the Windows .exe installer on a Windows runner (conda-pack can't
 # cross-build a win-64 env from Linux).
 #
-# MANUAL ONLY. The .exe is normally built locally on a Windows box/VM to save
-# GitHub Actions minutes (private-repo Actions time is metered; Windows bills at
-# a 2x multiplier). Build it locally with packaging/windows/build_exe_local.ps1.
-# This workflow stays as a manual fallback: Actions tab -> build-windows -> Run.
+# THIS IS THE NORMAL PATH for the .exe. The dev box is Linux, so there is no
+# local build to fall back on -- packaging/windows/build_exe_local.ps1 does the
+# same job, but only if a Windows box or VM is actually at hand.
+#
+# Manual rather than on-push by design: private-repo Actions time is metered and
+# Windows bills at a 2x multiplier, so this runs when a release is cut, not on
+# every commit. Actions tab -> build-windows -> Run workflow -> pick the branch.
+# Bump the version FIRST -- the app is staged with `git archive HEAD`, so the
+# .iss AppVer has to be committed and pushed before the run, or the installer
+# comes out carrying the previous version.
 on:
   workflow_dispatch:
 
@@ -80,6 +86,6 @@ jobs:
         with:
           tag_name: installer-latest-windows
           name: FrostByte Windows installer (latest build)
-          body: Auto-published Windows .exe from the latest installer-build push.
+          body: Windows .exe built from ${{ github.ref_name }} by a manual build-windows run.
           files: dist/FrostByte-*-Setup.exe
           fail_on_unmatched_files: true
