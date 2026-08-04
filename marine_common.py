@@ -10,11 +10,56 @@ Design notes:
     rather than importing them -- each basin keeps using its own.
   * The track drawers return an (legend_handle, legend_label) tuple (or None) instead of
     mutating a handles/labels list, so the caller stays in control of legend order.
+  * `category_legend_entries` returns handles/labels the caller appends, for the same reason
+    -- the category block belongs at the BOTTOM of the map key, after the hazard layers.
 """
 
 import numpy as np
 import cartopy.crs as ccrs
 from matplotlib.lines import Line2D
+
+
+# Saffir-Simpson bands (the W-Pac reads them as the JTWC-equivalent classes), in exactly the
+# colors `get_category_color` fills the forecast fix dots with. The wind ranges are spelled
+# out so the key carries the classification itself, not just a color -- same block the track
+# maps already carry in their legends (`cat_legend_items` in the basin scripts).
+CATEGORY_HEADER = 'Tropical Cyclone Category (fix dots)'
+CATEGORY_BANDS = [
+    ('TD (<34 kt)', '#00BFFF', '^'),
+    ('TS (34–63 kt)', '#00FA9A', 'o'),
+    ('Cat 1 (64–82 kt)', '#FFD700', 'o'),
+    ('Cat 2 (83–95 kt)', '#FFA500', 'o'),
+    ('Cat 3 (96–112 kt)', '#FF4500', 'o'),
+    ('Cat 4 (113–136 kt)', '#DA70D6', 'o'),
+    ('Cat 5 (≥137 kt)', '#000000', 'o'),
+]
+
+
+def category_legend_entries():
+    """Category section for the marine map key: a header row followed by one swatch per
+    Saffir-Simpson band, so the forecast track's colored fix dots can be read as intensity.
+    Returns (handles, labels) for the caller to extend its own lists with -- the section is
+    unconditional (unlike the hazard layers, the color scale applies whatever drew)."""
+    handles = [Line2D([0], [0], linestyle='None', marker='None', color='none')]
+    labels = [CATEGORY_HEADER]
+    for label, color, marker in CATEGORY_BANDS:
+        # The black-filled Cat-5 swatch needs a light edge to read on the dark legend panel.
+        edge = 'white' if str(color).lower() in ('#000000', '#000', 'black', 'k') else 'black'
+        handles.append(Line2D([0], [0], marker=marker, color='w', markerfacecolor=color,
+                              markeredgecolor=edge, markersize=8, linestyle='None'))
+        labels.append(label)
+    return handles, labels
+
+
+def style_category_header(legend, accent):
+    """Tint the category section's header row in the panel accent so it reads as a heading
+    rather than as another map layer. Call AFTER the caller's blanket white-text pass."""
+    if legend is None:
+        return
+    for txt in legend.get_texts():
+        if txt.get_text() == CATEGORY_HEADER:
+            txt.set_color(accent)
+            txt.set_fontweight('bold')
 
 
 def frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,

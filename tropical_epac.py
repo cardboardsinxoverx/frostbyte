@@ -61,9 +61,11 @@ except Exception:
 # Shared Marine Key Messages helpers (framing + track drawers), used by the ATL/EPAC/WPAC
 # twins. Guarded so a missing file never breaks module load (only the marine product).
 try:
-    from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track)
+    from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track,
+                               category_legend_entries, style_category_header)
 except Exception:
     frame_marine_window = draw_observed_track = draw_forecast_track = None
+    category_legend_entries = style_category_header = None
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
@@ -8160,10 +8162,23 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
             # envelope + both tracks; an EPac invest lights up one). Pinning either end alone
             # collides -- anchored at the top it ran through the footer, anchored at the bottom
             # it ran into the last message. So measure the gap and step the font down into it.
+            #
+            # The category swatches ride at the BOTTOM of the key: the hazard layers answer
+            # "what am I looking at", the color scale answers "how strong does it get", and
+            # the fix dots it decodes are drawn by draw_forecast_track in the same colors.
+            if category_legend_entries is not None:
+                try:
+                    _ch, _cl = category_legend_entries()
+                    _handles.extend(_ch); _labels.extend(_cl)
+                except Exception as _e:
+                    print(f"[DEBUG] Marine category legend section skipped: {_e}")
             _gap_top, _gap_bot = max(0.16, _y - 0.02), 0.115
             _panel_h_px = max(1.0, ax_text.get_window_extent(fig.canvas.get_renderer()).height)
             _leg = None
-            for _lfs in (9, 8.2, 7.4, 6.6):
+            # Ladder runs two steps further down than it used to: the category section adds
+            # eight fixed rows on top of the variable hazard rows, so a storm that lights up
+            # every layer needs the smaller sizes to clear the last message.
+            for _lfs in (9, 8.2, 7.4, 6.6, 6.0, 5.4):
                 _leg = ax_text.legend(handles=_handles, labels=_labels, loc='lower center',
                                       bbox_to_anchor=(0.5, _gap_bot),
                                       fontsize=_lfs, facecolor=BG_COLOR, edgecolor=GLASS_ACCENT,
@@ -8182,6 +8197,8 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
             for _t in _leg.get_texts():
                 _t.set_color('white')
                 _t.set_path_effects([pe.Stroke(linewidth=1.2, foreground='black'), pe.Normal()])
+            if style_category_header is not None:
+                style_category_header(_leg, GLASS_ACCENT)
 
             ax_text.text(0.5, 0.045,
                          'Wind radii and seas are valid over open ocean.\n'
