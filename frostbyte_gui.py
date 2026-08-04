@@ -7523,13 +7523,14 @@ class WeatherLauncherApp(QMainWindow):
 
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
-        """Card combos -> satellite panel: follow the bird and preview the
-        selected sector."""
+        """Card combos -> satellite panel: follow the bird, drape the map in the
+        picked product (IR, WV, an RGB…) and preview the selected sector."""
         p = getattr(self, "sat_map_panel", None)
         if p is None:
             return
-        p.set_bird(self.sat_bird.currentText())
-        p.show_sector(self._current_region(), self.sat_sector.currentText())
+        p.sync(bird=self.sat_bird.currentText(),
+               product=self._current_product_code(),
+               key=self._current_region(), label=self.sat_sector.currentText())
 
     def _sync_radar_panel(self):
         """Card combos -> radar panel: preview the selected region (custom
@@ -8111,6 +8112,10 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_mw_fresh.toggled.connect(lambda _c: self._apply_mw_availability())
         # Product change repopulates the platform list for that product.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_mw_platforms())
+        # ...and re-drapes the map panel, so the preview shows the channel you
+        # picked rather than GeoColor under every choice. Sector changes carry
+        # the product through _sync_sat_panel; this is the product-only path.
+        self.sat_product.currentTextChanged.connect(lambda _t: self._sync_sat_panel())
         self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
         self._on_sat_change()
 
@@ -8321,6 +8326,20 @@ class WeatherLauncherApp(QMainWindow):
         info = self._sat_info()
         return info["sectors"].get(self.sat_sector.currentText(),
                                    next(iter(info["sectors"].values())))
+
+    def _current_product_code(self):
+        """The Product combo's code — the part before the ' - ' label. Combo
+        entries get retitled behind our back (pass times, availability), so the
+        code is always re-read rather than remembered.
+
+        Code 2 is overloaded: on the geographic sectors it is the 0.64µm red
+        visible band, but every floater menu leads with '2 - GeoColor' (the
+        pre-rendered SLIDER engine). Normalized here so the map panel isn't
+        left guessing which one a bare '2' meant."""
+        code = self.sat_product.currentText().split(" - ")[0].strip()
+        if code == "2" and self._current_region() in self.geo_floater_regions:
+            return "geocolor"
+        return code
 
     def _on_sat_change(self):
         info = self._sat_info()

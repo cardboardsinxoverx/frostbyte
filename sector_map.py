@@ -1636,6 +1636,7 @@ _SLIDER_GEO = {
     "meteosat-9":    {"lon": 45.5,   "sweep": "y", "half": 0.151844},
 }
 _SLIDER_UA = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
+_SLIDER_DEFAULT_PRODUCT = "geocolor"
 _SLIDER_TIMES_TTL = 240.0     # re-check latest_times.json at most this often
 _SLIDER_TILE_CAP = 36         # decoded tiles kept (LRU); ~1.4 MB each
 # Tiles are fetched this many at a time (see _slider_fetch_tiles). One block is
@@ -1645,23 +1646,28 @@ _SLIDER_TILE_CAP = 36         # decoded tiles kept (LRU); ~1.4 MB each
 # a browser uses per host, against a block size that is already capped.
 _SLIDER_TILE_WORKERS = 6
 _slider_lock = threading.Lock()
-_slider_times = {}            # sat_id -> (monotonic, [newest_ts_ints...])
-_slider_tiles = OrderedDict() # (sat, ts, zoom, ty, tx) -> np uint8 RGB
+_slider_times = {}            # (sat_id, product) -> (monotonic, [newest ts...])
+_slider_tiles = OrderedDict() # (sat, prod, ts, zoom, ty, tx) -> np uint8 RGB
 _slider_tile_px = {}          # sat_id -> measured tile edge (px)
 
 
-def _slider_latest_ts(sat_id, timeout=12):
-    """Newest few GeoColor timeslot ints for `sat_id`, TTL-cached. A slot can
-    be mid-upload (tiles 404), so callers walk this list oldest-ward."""
+def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12):
+    """Newest few timeslot ints for `sat_id`'s `product`, TTL-cached. A slot can
+    be mid-upload (tiles 404), so callers walk this list oldest-ward.
+
+    Per product, not per satellite: the bands and the RGB composites are
+    rendered on their own schedules, and a band's newest slot is regularly one
+    behind GeoColor's."""
     now = time.monotonic()
+    key = (sat_id, product)
     with _slider_lock:
-        hit = _slider_times.get(sat_id)
+        hit = _slider_times.get(key)
         if hit and now - hit[0] < _SLIDER_TIMES_TTL:
             return hit[1]
     try:
         import requests
         j = requests.get(
-            f"{_SLIDER_BASE}/json/{sat_id}/full_disk/geocolor/latest_times.json",
+            f"{_SLIDER_BASE}/json/{sat_id}/full_disk/{product}/latest_times.json",
             timeout=timeout, headers=_SLIDER_UA).json()
         times = sorted({int(t) for t in j.get("timestamps_int", [])
                         if int(t) > 20150000000000}, reverse=True)[:4]
@@ -1670,11 +1676,12 @@ def _slider_latest_ts(sat_id, timeout=12):
     if not times:
         return None
     with _slider_lock:
-        _slider_times[sat_id] = (now, times)
+        _slider_times[key] = (now, times)
     return times
 
 
-def _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1, timeout=12):
+def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
+                        timeout=12):
     """Stitch tiles [ty0..ty1]x[tx0..tx1] of the `zoom` grid into one RGB
     array. ALL tiles must exist (a partial timeslot shows black wedges --
     caller falls back to an older slot). Returns (canvas, tile_px) or None."""
@@ -1691,7 +1698,7 @@ def _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1, timeout=12):
     # and never spins up a pool.
     missing = []
     for ty, tx in want:
-        key = (sat_id, ts, zoom, ty, tx)
+        key = (sat_id, product, ts, zoom, ty, tx)
         with _slider_lock:
             arr = _slider_tiles.get(key)
             if arr is not None:
@@ -1706,7 +1713,7 @@ def _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1, timeout=12):
         the caller falls back to an older one rather than drawing black wedges."""
         ty, tx = cell
         url = (f"{_SLIDER_BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
-               f"{sat_id}---full_disk/geocolor/{tsS}/{zoom:02d}/"
+               f"{sat_id}---full_disk/{product}/{tsS}/{zoom:02d}/"
                f"{ty:03d}_{tx:03d}.png")
         try:
             r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
@@ -1728,7 +1735,7 @@ def _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1, timeout=12):
                 if arr is None:
                     return None         # incomplete slot; the rest is wasted
                 tiles[cell] = arr
-                key = (sat_id, ts, zoom, cell[0], cell[1])
+                key = (sat_id, product, ts, zoom, cell[0], cell[1])
                 with _slider_lock:
                     _slider_tiles[key] = arr
                     while len(_slider_tiles) > _SLIDER_TILE_CAP:
@@ -1790,7 +1797,8 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
         return None
 
 
-def _slider_block(sat_id, frac, target_px=440, max_tiles=12):
+def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
+                  product=_SLIDER_DEFAULT_PRODUCT):
     """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
     a zoom that renders it near `target_px` wide, walking back through the last
     few timeslots if the newest one is still uploading.
@@ -1798,7 +1806,7 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12):
     Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None. Tile count is
     capped: SLIDER is a shared public service, and zoom 3 over a wide sector
     would be dozens of requests."""
-    tslist = _slider_latest_ts(sat_id)
+    tslist = _slider_latest_ts(sat_id, product)
     if not tslist:
         return None
     T = _slider_tile_px.get(sat_id, 678)
@@ -1828,7 +1836,7 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12):
         ty0 = min(n - 1, max(0, int(frac[2] * n)))
         ty1 = min(n - 1, max(0, int(frac[3] * n)))
     for ts in tslist[:3]:
-        got = _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1)
+        got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1)
         if got is not None:
             canvas, T = got
             _slider_tile_px[sat_id] = T
@@ -1839,14 +1847,96 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Satellite card product code -> SLIDER product.
+#
+# The card's codes are FrostByte's own (2 visible, 9 WV, 14 IR, 114 Dvorak BD,
+# 201+ the RGB recipes); SLIDER publishes pre-rendered tiles under its own ids.
+# This is the map between them, so picking a product in the card changes what
+# the sector map is draped in instead of leaving GeoColor up under every choice.
+#
+# It is a LIKENESS, not the product: SLIDER's band renders carry CIRA's color
+# tables and its RGBs are the agency recipes, while Generate renders the same
+# channels through FrostByte's own colorbars. Close enough to aim with, which
+# is what the map is for.
+#
+# Codes with no SLIDER equivalent (Dvorak BD, Sandwich) map to the nearest
+# honest stand-in or to None, and the caption says which — see
+# _slider_product_for.
+_SLIDER_BY_CODE = {          # GOES/ABI numbering
+    "2":   ("band_02", "Red Visible (0.64 µm)"),
+    "4":   ("band_04", "Cirrus (1.37 µm)"),
+    "5":   ("band_05", "Snow/Ice (1.6 µm)"),
+    "6":   ("band_06", "Cloud Particle Size (2.2 µm)"),
+    "9":   ("band_09", "Mid-Level WV (6.9 µm)"),
+    "12":  ("band_12", "Ozone (9.6 µm)"),
+    "13":  ("band_13", "Clean IR Window (10.3 µm)"),
+    "14":  ("band_13", "Clean IR Window (10.3 µm)"),
+    # Dvorak BD is FrostByte's own enhancement of the same window channel;
+    # SLIDER has no BD tiles, so the preview shows the plain window.
+    "114": ("band_13", "IR Window (10.3 µm — no BD enhancement)"),
+    "201": ("jma_day_cloud_phase_distinction_rgb", "Day Cloud Phase RGB"),
+    "202": ("eumetsat_nighttime_microphysics", "Nighttime Microphysics RGB"),
+    "203": ("cira_natural_fire_color", "Day Fire RGB"),
+    "204": (None, "Sandwich (Vis + IR)"),     # no SLIDER equivalent
+    "205": ("rgb_air_mass", "Airmass RGB"),
+    "206": ("awips_dust", "Dust RGB"),
+    "207": ("eumetsat_severe_storms_rgb", "Day Convection RGB"),
+}
+# AHI is not ABI: Himawari's red visible is band 3 (band 2 is green), its IR
+# window menu entry is the 11.2 µm channel, and CIRA files its dust RGB under
+# the EUMETSAT name rather than the AWIPS one.
+_SLIDER_BY_CODE_AHI = {
+    "2":   ("band_03", "Red Visible (0.64 µm)"),
+    "6":   ("band_06", "Cloud Particle Size (2.3 µm)"),
+    "14":  ("band_14", "IR Window (11.2 µm)"),
+    "114": ("band_14", "IR Window (11.2 µm — no BD enhancement)"),
+    "206": ("eumetsat_dust", "Dust RGB"),
+}
+# Codes that ARE SLIDER ids already (the Himawari SLIDER bird's menu).
+_SLIDER_NATIVE_LABELS = {
+    "geocolor": "GeoColor",
+    "band_08": "Upper-Level WV (6.2 µm)",
+    "band_09": "Mid-Level WV (6.9 µm)",
+    "band_10": "Lower-Level WV (7.3 µm)",
+    "band_13": "IR Window (10.4 µm)",
+}
+
+
+def _slider_product_for(sat_id, code):
+    """(product id, label, unavailable label) for a card product `code`.
+
+    product id is None when SLIDER has nothing like it; the third element is
+    the label of what was ASKED for when that differs from what will be drawn,
+    which is what the caption owes the user."""
+    code = (code or "").strip()
+    if not code or code in ("geocolor", _SLIDER_DEFAULT_PRODUCT):
+        return _SLIDER_DEFAULT_PRODUCT, "GeoColor", None
+    if code.startswith("band_") or code in _SLIDER_NATIVE_LABELS:
+        return code, _SLIDER_NATIVE_LABELS.get(code, code), None
+    table = dict(_SLIDER_BY_CODE)
+    if sat_id == "himawari":
+        table.update(_SLIDER_BY_CODE_AHI)
+    hit = table.get(code)
+    if hit is None:
+        # Not a card code this map knows (the NRL microwave menu, say) —
+        # GeoColor without an apology, since there is nothing to compare to.
+        return _SLIDER_DEFAULT_PRODUCT, "GeoColor", None
+    pid, label = hit
+    if pid is None:
+        return _SLIDER_DEFAULT_PRODUCT, "GeoColor", label
+    return pid, label, None
+
+
 _LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
 
 
-def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16):
-    """Live GeoColor imagery for `extent`, WARPED out of the geostationary
-    plane onto the plate-carrée grid a MapPanel draws on — this is what lets
-    the embedded panels use the imagery as the map itself instead of showing
-    it beside one.
+def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16,
+                     product=_SLIDER_DEFAULT_PRODUCT):
+    """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
+    an RGB composite…), WARPED out of the geostationary plane onto the
+    plate-carrée grid a MapPanel draws on — this is what lets the embedded
+    panels use the imagery as the map itself instead of showing it beside one.
 
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
     limb (or outside the fetched tile block) come back fully transparent, so
@@ -1862,7 +1952,8 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16):
     if out_w * out_h > 2_400_000:
         s = math.sqrt(2_400_000.0 / (out_w * out_h))
         out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
-    got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles)
+    got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles,
+                        product=product)
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
@@ -1930,6 +2021,49 @@ _EUMETVIEW_LAYERS = {
                       "MSG Natural Colour", "MSG IR 10.8µm", 15),
 }
 _EUMETVIEW_SLOTS = 8      # how far back to walk for a populated frame
+
+# Satellite card product code -> EUMETView layer, per bird. The Meteosat
+# equivalent of _SLIDER_BY_CODE: the same card codes, resolved against what
+# this WMS actually publishes, which is a different (smaller) menu per bird.
+#
+# The 0-degree bird is MTG-I now — full-resolution FCI visible and IR plus a
+# few RGBs, and NO water-vapor layer at all; IODC is still MSG/SEVIRI, which
+# carries WV and the whole EUMETSAT RGB set but no 1.6 µm or ozone band. A code
+# that isn't here falls back to the bird's default day/night view and the
+# caption says so, rather than the map quietly lying about which channel it is.
+#
+# Single-channel picks are served straight, with NO night fill: a visible
+# channel at night IS black, and that is exactly what Generate would render.
+# The fill only belongs on the default view, which is meant to read as a map.
+_EUMETVIEW_BY_CODE = {
+    "meteosat-0deg": {
+        "2":   ("mtg_fd:vis06_hrfi", "MTG Visible (0.64 µm)"),
+        "14":  ("mtg_fd:ir105_hrfi", "MTG IR Window (10.5 µm)"),
+        "114": ("mtg_fd:ir105_hrfi", "MTG IR Window (10.5 µm — no BD enhancement)"),
+        "201": ("mtg_fd:rgb_cloudphase", "MTG Day Cloud Phase RGB"),
+        "206": ("mtg_fd:rgb_dust", "MTG Dust RGB"),
+    },
+    "meteosat-9": {
+        "2":   ("msg_iodc:vis006", "MSG Visible (0.6 µm)"),
+        "9":   ("msg_iodc:wv062", "MSG WV (6.2 µm)"),
+        "14":  ("msg_iodc:ir108", "MSG IR Window (10.8 µm)"),
+        "114": ("msg_iodc:ir108", "MSG IR Window (10.8 µm — no BD enhancement)"),
+        "202": ("msg_iodc:rgb_microphysics", "MSG Nighttime Microphysics RGB"),
+        "203": ("msg_iodc:rgb_naturalenhncd", "MSG Natural Colour RGB"),
+        "205": ("msg_iodc:rgb_airmass", "MSG Airmass RGB"),
+        "206": ("msg_iodc:rgb_dust", "MSG Dust RGB"),
+        "207": ("msg_iodc:rgb_convection", "MSG Day Convection RGB"),
+    },
+}
+# What the card calls the codes EUMETView can't serve, for the caption.
+_PRODUCT_CARD_LABELS = {
+    "2": "Visible", "4": "Cirrus", "5": "Snow/Ice", "6": "Cloud Particle Size",
+    "9": "Water Vapor", "12": "Ozone", "13": "IR Window", "14": "IR Window",
+    "114": "Dvorak BD-Enhanced IR", "201": "Day Cloud Phase RGB",
+    "202": "Nighttime Microphysics RGB", "203": "Natural Color RGB",
+    "204": "Sandwich (Vis + IR)", "205": "Airmass RGB", "206": "Dust RGB",
+    "207": "Day Convection RGB",
+}
 
 
 def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60):
@@ -2019,7 +2153,10 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None):
     now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None, second=0,
                                                      microsecond=0)
     now = now.replace(minute=(now.minute // step_min) * step_min)
-    key = (sat_id, tuple(round(float(v), 2) for v in extent))
+    # Keyed on the LAYER as well as the box: a single-channel layer and the
+    # GeoColour mosaic paint different fractions of the same map, and a norm
+    # learned from one would send the other walking back through the archive.
+    key = (sat_id, cfg[0], tuple(round(float(v), 2) for v in extent))
     want = _eumetview_cov.get(key)
     best = None
     for i in range(_EUMETVIEW_SLOTS):
@@ -2037,31 +2174,57 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None):
     return best[:3] if best else None
 
 
-def fetch_eumetview_map(sat_id, extent, out_w, out_h):
+def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None):
     """Live Meteosat imagery for `extent`, already on the map's own grid (the
     WMS reprojects to EPSG:4326 server-side, so there is nothing to warp).
-    Returns (rgba, ts_str, source_label) or None."""
+    `product` is a satellite-card product code (None -> the bird's default
+    day/night view). Returns (rgba, ts_str, source_label, unavailable) or None,
+    where `unavailable` names the picked product when this WMS can't serve it
+    and the default view was drawn instead."""
     cfg = _EUMETVIEW_LAYERS.get(sat_id)
     if cfg is None or extent is None:
         return None
+    code = (product or "").strip()
+    missing = None
+    if code and code not in ("geocolor", _SLIDER_DEFAULT_PRODUCT):
+        hit = _EUMETVIEW_BY_CODE.get(sat_id, {}).get(code)
+        if hit is not None:
+            cfg = (hit[0], "", hit[1], "", cfg[4])
+        else:
+            missing = _PRODUCT_CARD_LABELS.get(code)
     out_w, out_h = int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
     try:
         got = _eumetview_walk(cfg, extent, out_w, out_h, sat_id)
         if got is None:
             return None
         arr, when, label = got
-        return arr, when.strftime("%Y-%m-%d %H:%M UTC"), label
+        return arr, when.strftime("%Y-%m-%d %H:%M UTC"), label, missing
     except Exception:
         return None
 
 
-def fetch_map_imagery(sat_id, extent, out_w, out_h):
+def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
     """Live imagery for `extent` on a plate-carrée grid, from whichever service
-    actually serves this bird. Returns (rgba, ts_str, source_label) or None."""
+    actually serves this bird, in the satellite card's currently picked
+    `product` (a card product code; None -> the bird's default view).
+
+    Returns (rgba, ts_str, source_label, unavailable) or None. `unavailable` is
+    the card's name for the picked product when the service has no equivalent
+    and the default view was drawn instead — the caption owes the user that
+    much, since a map draped in the wrong channel looks like working imagery."""
     if sat_id in _EUMETVIEW_LAYERS:
-        return fetch_eumetview_map(sat_id, extent, out_w, out_h)
-    got = fetch_slider_map(sat_id, extent, out_w, out_h)
-    return (got[0], got[1], "GeoColor") if got else None
+        return fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
+    pid, label, missing = _slider_product_for(sat_id, product)
+    got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid)
+    if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
+        # The product exists in the menu but not in the tiles right now (a band
+        # whose newest slots are still uploading, an RGB this bird doesn't
+        # render). A GeoColor map beats an empty one.
+        got = fetch_slider_map(sat_id, extent, out_w, out_h)
+        if got is not None:
+            label, missing = "GeoColor", _PRODUCT_CARD_LABELS.get(
+                (product or "").strip(), label)
+    return (got[0], got[1], label, missing) if got else None
 
 
 def _eumetsat_credit():
@@ -2074,6 +2237,20 @@ def _eumetsat_credit():
     except Exception:
         import datetime as _dt
         return f"Contains EUMETSAT Meteosat data {_dt.datetime.utcnow().year}"
+
+
+def _mostly_dark(rgba, thresh=0.93):
+    """Is this frame essentially all night? Only the painted pixels count --
+    past the limb is transparent, not dark, and a wide sector map has plenty of
+    both."""
+    try:
+        import numpy as _np
+        lit = rgba[..., 3] > 0
+        if not lit.any():
+            return False
+        return bool((rgba[..., :3].max(axis=2)[lit] < 22).mean() >= thresh)
+    except Exception:
+        return False
 
 
 def _frame_age_note(ts_str, stale_h=3.0):
@@ -2112,12 +2289,12 @@ class _MapImageryMixin:
     sector boxes, so hovering a box means hovering the actual storm; all that
     is left of the preview column is the caption line under the map.
 
-    ONE fetch per map (per bird for satellite) — never per hover. SLIDER,
-    EUMETView and RainViewer are all shared public services and RainViewer 429s
-    past a published ceiling, so imagery cannot follow the cursor: the old
-    hover preview cost a debounce, a crop and a cold cartopy render per box,
-    and quietly gave up on any sector past its fetch cap. Zooming in therefore
-    upscales what was fetched rather than re-fetching.
+    ONE fetch per map (per bird and product for satellite) — never per hover.
+    SLIDER, EUMETView and RainViewer are all shared public services and
+    RainViewer 429s past a published ceiling, so imagery cannot follow the
+    cursor: the old hover preview cost a debounce, a crop and a cold cartopy
+    render per box, and quietly gave up on any sector past its fetch cap.
+    Zooming in therefore upscales what was fetched rather than re-fetching.
     """
 
     _side_elide_px = 186     # the side list keeps its own narrow column here
@@ -2516,6 +2693,24 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._rehighlight()
         self._refresh_imagery()
 
+    # The satellite card's product pick (visible / IR / WV / an RGB), or None
+    # for the bird's default view. The map is draped in it, so choosing a
+    # channel in the card shows that channel here instead of GeoColor under
+    # every choice.
+    _product_code = None
+
+    def set_product(self, code, refresh=True):
+        """Drape the map in `code` (a satellite-card product code). Returns
+        whether it changed; `refresh=False` adopts it without fetching, for a
+        caller about to trigger a rebuild that fetches anyway."""
+        code = (code or "").strip() or None
+        if code == self._product_code:
+            return False
+        self._product_code = code
+        if refresh:
+            self._refresh_imagery(force=True)
+        return True
+
     def _refresh_imagery(self, force=False):
         bird = self.bird_combo.currentText()
         panel = self._geo_panel
@@ -2530,7 +2725,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 "No live imagery for this bird \u2014 the NRL microwave "
                 "floaters are polar orbiters.")
             return
-        want = (tuple(ids), tuple(round(v, 3) for v in panel.extent))
+        product = self._product_code
+        want = (tuple(ids), tuple(round(v, 3) for v in panel.extent), product)
         fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
                  <= self._STALE_S)
         # The panel identity is part of "already showing this": Himawari-9 and
@@ -2545,14 +2741,16 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         out_w, out_h = panel.width, panel.height
 
         def _work(_token):
-            merged, ts, used, sources = None, "", [], []
+            merged, ts, used, sources, unavail = None, "", [], [], []
             for sid in ids:
-                got = fetch_map_imagery(sid, ext, out_w, out_h)
+                got = fetch_map_imagery(sid, ext, out_w, out_h, product)
                 if not got:
                     continue
-                arr, stamp, source = got
+                arr, stamp, source, no_prod = got
                 used.append(sid)
                 sources.append(source)
+                if no_prod:
+                    unavail.append(f"no live {no_prod} on {sid}")
                 ts = ts or stamp
                 if merged is None:
                     merged = arr
@@ -2563,12 +2761,25 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     merged[gap] = arr[gap]
             if merged is None:
                 return ([], "Live imagery unavailable right now.")
-            cap = f"{bird} \u00b7 {' + '.join(sources)} \u00b7 {ts}{_frame_age_note(ts)}"
+            # dict.fromkeys: both disks of a composite normally report the same
+            # product, and "GeoColor + GeoColor" reads as a bug.
+            cap = (f"{bird} \u00b7 {' + '.join(dict.fromkeys(sources))} \u00b7 "
+                   f"{ts}{_frame_age_note(ts)}")
             missing = [i for i in ids if i not in used]
             if len(used) > 1:
                 cap += "  \u00b7  blended at the limb"
             elif missing:
                 cap += f"  \u00b7  {used[0]} only ({', '.join(missing)} unavailable)"
+            if unavail:
+                # The picked channel has no preview here and the default view
+                # was drawn instead. Say it: a map draped in the wrong channel
+                # looks exactly like a map draped in the right one.
+                cap += "  \u00b7  " + ", ".join(unavail)
+            elif _mostly_dark(merged):
+                # A daylight channel over the night side is black, and Generate
+                # would render it black too -- but on a picker that reads as a
+                # failed fetch unless the caption owns it.
+                cap += "  \u00b7  night side \u2014 this channel is dark now"
             if any(s in _EUMETVIEW_LAYERS for s in used):
                 cap += "\n" + _eumetsat_credit()
             return ([(panel, _qimage_from_array(merged))], cap)
@@ -3300,10 +3511,10 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
     """SatSectorMapDialog as the Satellite tab's always-on side panel.
 
     The imagery-as-map behaviour lives on the dialog now; what the panel adds
-    is the GUI wiring: the card's Bird combo drives it (set_bird), picks fire a
-    callback instead of closing, fetches wait for first show, and show_sector --
-    which the GUI calls whenever the Sector combo changes -- marks the selected
-    box rather than re-cropping anything."""
+    is the GUI wiring: the card's combos drive it (sync -- bird, product and
+    sector together), picks fire a callback instead of closing, and fetches
+    wait for first show. Only the bird and the product cost a fetch; a sector
+    change just marks the selected box rather than re-cropping anything."""
 
     def __init__(self, parent=None, satellites=None, current_bird=None,
                  on_picked=None):
@@ -3316,10 +3527,21 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
                 w.setVisible(False)
 
     # -- GUI-driven state --------------------------------------------------
-    def set_bird(self, bird):
+    def sync(self, bird=None, product=None, key=None, label=None):
+        """The whole card state in one call — bird, product, sector.
+
+        One entry point rather than three setters because a bird switch
+        repopulates the product menu: called separately, the panel would fetch
+        the old bird in the new product and then immediately supersede it. The
+        product is adopted quietly first, so whichever change is going to
+        rebuild does it once, already knowing which channel to ask for."""
+        product_changed = self.set_product(product, refresh=False)
         if bird and bird != self.bird_combo.currentText() \
                 and self.bird_combo.findText(bird) >= 0:
-            self.bird_combo.setCurrentText(bird)      # fires _rebuild
+            self.bird_combo.setCurrentText(bird)      # fires _rebuild -> fetch
+        elif product_changed:
+            self._refresh_imagery(force=True)
+        self.show_sector(key, label)
 
     def show_sector(self, key, label):
         """Mark the sector the GUI's combos have selected, opening its region
