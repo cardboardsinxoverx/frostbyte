@@ -346,17 +346,19 @@ def _box_frac_inside(box, region):
     return (ox * oy) / max(1e-9, (box[1] - box[0]) * (box[3] - box[2]))
 
 
-def group_sectors_by_region(geo):
+def group_sectors_by_region(geo, regions=None):
     """Split {key: (label, box)} into (regions, loose).
 
-    `regions` is {region name: {key: (label, box)}} in SAT_REGIONS order, only
+    `regions` is {region name: {key: (label, box)}} in definition order, only
     for regions that earned at least _REGION_MIN sectors; `loose` holds the rest
-    (unclaimed continental views, and the one-off sectors whose region is too
-    thin to deserve a page of its own -- Cocos, Cape Verde, Hawaii)."""
-    claimed = OrderedDict((name, {}) for name in SAT_REGIONS)
+    (unclaimed whole-domain views like CONUS, and the one-off sectors whose
+    region is too thin to deserve a page of its own -- Cocos, Cape Verde,
+    Hawaii, Guam)."""
+    defs = SAT_REGIONS if regions is None else regions
+    claimed = OrderedDict((name, {}) for name in defs)
     loose = {}
     for key, (label, box) in geo.items():
-        for name, region in SAT_REGIONS.items():
+        for name, region in defs.items():
             if _box_frac_inside(box, region) >= _REGION_CLAIM:
                 claimed[name][key] = (label, box)
                 break
@@ -1373,6 +1375,19 @@ class _BaseMapDialog(QDialog):
             except RuntimeError:
                 pass                      # button already torn down by a rebuild
 
+    def _add_region_button(self, name, count):
+        """Index row for a region: opens it rather than picking a sector."""
+        b = SideButton(f"region:{name}", f"▸ {name}  ({count})", self)
+        fm = b.fontMetrics()
+        b.setText(fm.elidedText(b._full_label, Qt.TextElideMode.ElideRight,
+                                getattr(self, "_side_elide_px", 186)))
+        b.clicked.connect(lambda _c, n=name: self.enter_region(n))
+        self.side_box.addWidget(b)
+        if not hasattr(self, "_side_buttons"):
+            self._side_buttons = {}
+        self._side_buttons[f"region:{name}"] = b
+        return b
+
     def _box_item(self, key):
         """The map box for `key`, or None (side-list-only sectors have none).
         A 'region:<name>' key resolves to that region's tile on the index."""
@@ -2040,6 +2055,12 @@ class _MapImageryMixin:
 
     _side_elide_px = 186     # the side list keeps its own narrow column here
     _STALE_S = 600.0         # imagery older than this is refetched on re-show
+    # Auto-reload cadence, matched to the instruments rather than to a round
+    # number: GOES/Himawari full disk and MTG-I GeoColour are 10-minute scans,
+    # MSG/IODC 15, and RainViewer publishes about as often. Polling faster than
+    # the sky changes just spends requests on frames that haven't moved.
+    _AUTO_REFRESH_S = 600.0
+    _AUTO_MIN_GAP_S = 60.0   # never stack a reload on a fetch already in flight
 
     def _gate(self, name, thunk):
         """Run a live fetch now. The embedded panels override this to defer
@@ -2056,6 +2077,33 @@ class _MapImageryMixin:
         self._img_sig.ready.connect(self._on_imagery_ready)
         self._img_token = 0
         self._img_want = None      # what the draped imagery currently shows
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
+        self._auto_timer.timeout.connect(self._auto_refresh)
+
+    # -- auto-reload -------------------------------------------------------
+    # The map used to sit at whatever frame it fetched when you opened the tab:
+    # leave it up for an hour and the terminator never moved. It now refetches
+    # on its own while it is on screen, and only while it is on screen -- a
+    # hidden tab costs nothing, which is the same rule the first fetch follows.
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._imagery_init()
+        self._auto_timer.start()
+
+    def hideEvent(self, ev):
+        t = getattr(self, "_auto_timer", None)
+        if t is not None:
+            t.stop()
+        super().hideEvent(ev)
+
+    def _auto_refresh(self):
+        if not self.isVisible():
+            return                 # belt and braces; hideEvent stops the timer
+        if (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
+                < self._AUTO_MIN_GAP_S):
+            return                 # a fetch is still landing
+        self._refresh_imagery(force=True)
 
     def _start_imagery(self, worker, loading="Loading current imagery…"):
         """Run `worker(token)` off-thread; it returns (pairs, caption) where
@@ -2074,6 +2122,12 @@ class _MapImageryMixin:
                 try:
                     out = worker(token)
                 except Exception as e:          # never take the panel down
+                    # ...but say WHY on stderr: the caption can only afford the
+                    # exception's name, and a bare "unavailable" hides real bugs
+                    # behind what looks like an upstream outage.
+                    import traceback
+                    print("[sector_map] imagery fetch failed:", file=sys.stderr)
+                    traceback.print_exc()
                     out = ([], f"Live imagery unavailable ({type(e).__name__}).")
                 pairs, cap = out or ([], "Live imagery unavailable.")
                 try:
@@ -2315,18 +2369,6 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         else:
             self.crumb.setText(bird)
 
-    def _add_region_button(self, name, count):
-        """Index row for a region: opens it rather than picking a sector."""
-        b = SideButton(f"region:{name}", f"▸ {name}  ({count})", self)
-        b.region = name
-        fm = b.fontMetrics()
-        b.setText(fm.elidedText(b._full_label, Qt.TextElideMode.ElideRight,
-                                getattr(self, "_side_elide_px", 186)))
-        b.clicked.connect(lambda _c, n=name: self.enter_region(n))
-        self.side_box.addWidget(b)
-        self._side_buttons[f"region:{name}"] = b
-        return b
-
     def region_of(self, key):
         """Which region view holds `key`, or None if it's a top-level pick."""
         for name, members in getattr(self, "_regions", {}).items():
@@ -2525,6 +2567,22 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 # ---------------------------------------------------------------------------
 # Radar (MRMS) picker
 # ---------------------------------------------------------------------------
+# Radar regions. Unlike the satellite birds, every bit of radar clutter is
+# INSIDE CONUS -- eleven SPC sectors plus chase alley stacked over the lower
+# 48 -- so the split has to be within it. The SPC boxes are ~25 deg wide and
+# overlap by design, so these are drawn generously: a sector joins the first
+# region holding 60% of it, which puts the Midwest with the Plains and the
+# Great Lakes with the East, the way the mesoanalysis sectors actually read.
+# CONUS itself is claimed by nothing and stays a direct pick, which is right --
+# it's the whole mosaic, not a member of anything.
+RADAR_REGIONS = OrderedDict((
+    ("Western US",  [-130.0, -99.0, 27.0, 52.0]),
+    ("Central US",  [-111.0, -88.0, 24.0, 52.0]),
+    ("Eastern US",  [-93.0, -64.0, 24.0, 52.0]),
+    ("Alaska",      [-173.0, -128.0, 50.0, 73.0]),
+))
+
+
 _RADAR_LABELS = {
     "conus": "CONUS", "chase": "Chase Alley (C. Plains)",
     "nw": "Pacific Northwest", "sw": "Southwest", "gb": "Great Basin",
@@ -2611,15 +2669,10 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             else:
                 conus_boxes[key] = (label, list(box))
 
-        extent = [self._conus_extent[0] - 2, self._conus_extent[1] + 2,
-                  self._conus_extent[2] - 2, self._conus_extent[3] + 2]
+        self._frame_extent = [self._conus_extent[0] - 2, self._conus_extent[1] + 2,
+                              self._conus_extent[2] - 2, self._conus_extent[3] + 2]
         # CONUS itself is a pickable box too (the full mosaic).
         conus_boxes["conus"] = ("CONUS", self._conus_extent)
-        # SPC parents feed the quadrant toggle (not chase/conus).
-        self._spc_boxes = {k: v for k, v in conus_boxes.items()
-                           if k not in ("conus", "chase")}
-        ppd = 1500.0 / (extent[1] - extent[0])
-        self._main = MapPanel(self.scene, self, extent, conus_boxes, ppd)
 
         # Nest sub-sectors inside their parent panel rather than giving each one
         # its own inset: the five Alaska ak_* boxes all sit inside the alaska
@@ -2637,29 +2690,109 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 children.setdefault(host, []).append((key, label, box))
             else:
                 parents.append((key, label, box))
+        self._conus_boxes = conus_boxes
+        self._inset_parents, self._inset_children = parents, children
 
-        x, y = 0.0, self._main.height + 26.0
-        # Kept so the live echoes can be draped on the insets too, not just on
-        # the CONUS map.
+        # Same drill-down as the satellite pickers, with the twist that all the
+        # radar clutter lives INSIDE CONUS: the regions split the lower 48 (see
+        # RADAR_REGIONS), the Alaska sub-domains become their own region, and
+        # CONUS / Hawaii / PR / Guam are whole-domain picks that belong to no
+        # region and stay on the index.
+        allboxes = dict(conus_boxes)
+        for key, label, box in insets:
+            allboxes[key] = (label, list(box))
+        self._regions, self._loose = group_sectors_by_region(allboxes,
+                                                             RADAR_REGIONS)
+        self._region = None
+        self._install_caption()
+        self._build_scene()
+        self._start_radar_preview()
+
+    # -- scene construction (index level, or one region's own view) ---------
+    def _build_scene(self):
+        """(Re)draw for the current level. The index keeps the COD layout — the
+        CONUS map with the OCONUS domains as insets under it — and shows region
+        tiles instead of the sectors themselves; a region view is one map framed
+        on that region, its sectors only, with no insets."""
+        for p in getattr(self, "_live_map_panels", []):
+            p._cancelled = True
+        self._live_map_panels = []
+        self.scene.clear()
+        self._quad_items, self._quads, self._quad_labels = [], {}, {}
         self._inset_panels = []
-        for key, label, box in parents:
-            ippd = 240.0 / max(box[1] - box[0], 3.0)
-            boxes = {key: (label, box)}
-            for ckey, clabel, cbox in children.get(key, []):
-                boxes[ckey] = (clabel, cbox)
-            panel = MapPanel(self.scene, self, box, boxes, ippd, origin=(x, y),
-                             title=label)
-            self._inset_panels.append((key, label, list(box), panel))
-            x += panel.width + 18.0
-        self._side_regions = ([(k, v[0]) for k, v in conus_boxes.items()],
-                              [(k, l) for k, l, _b in parents]
-                              + [(k, l) for kids in children.values()
-                                 for k, l, _b in kids])
+
+        if self._region:
+            members = self._regions[self._region]
+            extent = region_extent(members, pad=1.0)
+            ppd = max(3.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
+            self._main = MapPanel(self.scene, self, extent, dict(members), ppd)
+        else:
+            extent = self._frame_extent
+            ppd = 1500.0 / (extent[1] - extent[0])
+            on_map = {k: v for k, v in self._loose.items()
+                      if k in self._conus_boxes}
+            self._main = MapPanel(self.scene, self, extent, on_map, ppd)
+            for name, members in self._regions.items():
+                rext = region_extent(members, pad=0.0)
+                if _box_frac_inside(rext, self._frame_extent) < 0.6:
+                    continue              # Alaska: tiled on its inset instead
+                self.scene.addItem(
+                    RegionBoxItem(name, len(members), rext,
+                                  self._main.rect_for(rext), self))
+
+            x, y = 0.0, self._main.height + 26.0
+            for key, label, box in self._inset_parents:
+                ippd = 240.0 / max(box[1] - box[0], 3.0)
+                kids = self._inset_children.get(key, [])
+                # A domain that became a region (Alaska) is a way in, not a
+                # pick; the rest are picked straight off their inset.
+                region = next((n for n, m in self._regions.items() if key in m),
+                              None)
+                boxes = {} if region else {key: (label, box)}
+                panel = MapPanel(self.scene, self, box, boxes, ippd,
+                                 origin=(x, y), title=label)
+                if region:
+                    self.scene.addItem(
+                        RegionBoxItem(region, len(self._regions[region]), box,
+                                      panel.rect_for(box), self))
+                self._inset_panels.append((key, label, list(box), panel))
+                x += panel.width + 18.0
+
+        # SPC parents feed the quadrant toggle (not chase/conus, and only what
+        # this view actually draws).
+        drawn = (dict(self._regions[self._region]) if self._region
+                 else dict(self._conus_boxes))
+        self._spc_boxes = {k: v for k, v in drawn.items()
+                           if k not in ("conus", "chase") and k in self._conus_boxes}
+        self.grid_combo.setEnabled(bool(self._spc_boxes))
         self._rebuild_side_list()
+        self._update_crumb()
         self.view.fit_all()
 
-        self._install_caption()
-        self._start_radar_preview()
+    def enter_region(self, name):
+        if name is not None and name not in getattr(self, "_regions", {}):
+            return
+        if name == self._region:
+            return
+        self._region = name
+        self._build_scene()
+        self._refresh_imagery(force=True)
+
+    def _update_crumb(self):
+        self.back_btn.setVisible(bool(self._region))
+        if self._region:
+            n = len(self._regions[self._region])
+            self.crumb.setText(f"NOAA MRMS  ▸  {self._region}   ({n} sectors)")
+        else:
+            self.crumb.setText(
+                f"NOAA MRMS  ·  {len(self._regions)} regions — click one to "
+                f"open it")
+
+    def region_of(self, key):
+        for name, members in getattr(self, "_regions", {}).items():
+            if key in members:
+                return name
+        return None
 
     def _start_radar_preview(self):
         """Called at the end of __init__: one RainViewer mosaic, drawn as the
@@ -2687,11 +2820,15 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._img_want = want
         out_w, out_h = main.width, main.height
 
+        region = self._region
         def _work(token):
             # zoom 4 = ~23 px/deg, which lands the 63-deg CONUS map at ~1450 px
             # -- the map panel's own width. Zoom 5 would quadruple the tile
-            # count against RainViewer's published ceiling for no visible gain.
-            got = self._fetch_rv_mosaic(ext, 4)
+            # count against RainViewer's published ceiling for no visible gain
+            # THERE; inside a region the span is a third of that, so the finer
+            # grid costs a handful of tiles and is the point of drilling in.
+            zoom = 4 if not region else min(5, self._rv_zoom_for(ext, out_w))
+            got = self._fetch_rv_mosaic(ext, zoom)
             if got is None:
                 return ([], "RainViewer returned no recent frames.")
             self._rv_cache, self._rv_time = got, time.monotonic()
@@ -2700,15 +2837,15 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                                           lon_c, lat_c, ext, out_w, out_h)
             if arr is None:
                 return ([], "Live echoes unavailable right now.")
-            # Deliver the CONUS map NOW and let the four OCONUS insets land
-            # behind it -- holding it back for their fetches would leave the
-            # map the user is actually looking at empty for seconds.
+            # Deliver the main map NOW and let the OCONUS insets land behind it
+            # -- holding it back for their fetches would leave the map the user
+            # is actually looking at empty for seconds.
             self._emit_imagery(
                 [(main, _qimage_from_array(arr))],
                 f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
                 f"sector boxes.\nPicking a region renders the full NOAA MRMS "
                 f"mosaic.", token)
-            self._fill_insets(token)
+            self._fill_insets(token)      # no-op inside a region view
             return ([], "")               # everything already delivered
 
         self._start_imagery(_work, loading="Loading current echoes\u2026")
@@ -2747,20 +2884,24 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         return max(3, min(7, int(z)))
 
     def _rebuild_side_list(self):
-        """One row per box on the map, CONUS then OCONUS then whatever
-        sub-sector grid is switched on. Rebuilt rather than patched because the
-        Sub-sectors combo can add or drop a hundred cells at a time."""
+        """One row per box on the map, plus whatever sub-sector grid is switched
+        on. Rebuilt rather than patched because the Sub-sectors combo can add or
+        drop a hundred cells at a time, and the drill-down swaps the whole set."""
         self._clear_side()
         self._side_buttons = {}
-        conus, oconus = getattr(self, "_side_regions", ([], []))
-        if conus:
-            self._add_side_header("CONUS")
-            for key, label in conus:
+        if self._region:
+            self._add_side_header(self._region.upper())
+            for key, (label, _box) in self._regions[self._region].items():
                 self._add_side_button(key, label)
-        if oconus:
-            self._add_side_header("OCONUS")
-            for key, label in oconus:
-                self._add_side_button(key, label)
+        else:
+            if self._regions:
+                self._add_side_header("REGIONS")
+                for name, members in self._regions.items():
+                    self._add_region_button(name, len(members))
+            if self._loose:
+                self._add_side_header("WHOLE DOMAINS")
+                for key, (label, _box) in self._loose.items():
+                    self._add_side_button(key, label)
         if getattr(self, "_quads", None):
             self._add_side_header(f"SUB-SECTORS ({len(self._quads)})")
             for key in self._quads:
@@ -3124,6 +3265,9 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
     def show_region(self, key, extent=None, label=None):
         self._sel = (key, extent, label)
         label = label or _RADAR_LABELS.get(key, key or "")
+        region = self.region_of(key)
+        if region is not None and region != self._region:
+            self.enter_region(region)     # follow the combo into its region
         self._highlight(key)
         # Everything the map can't show gets said in the caption instead: the
         # worldwide RainViewer regions and shift-drawn custom boxes are real
