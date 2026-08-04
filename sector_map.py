@@ -11,9 +11,14 @@ stack heavily), wheel zooms, middle-drag pans.
 The satellite + radar pickers also exist as always-on embedded panels
 (SatSectorMapPanel / RadarMapPanel) for the GUI's Satellite & Radar tab:
 same scene, but picks fire a callback instead of closing, live fetches wait
-for first show, and the (bigger) preview pane tracks the SELECTED sector —
-SLIDER tiles cropped in the geostationary plane for satellite, RainViewer
-grid crops for radar — rather than always showing the full disk / CONUS.
+for first show, and there is no separate preview pane — the live imagery IS
+the map. SLIDER tiles are warped out of the geostationary plane, EUMETView WMS
+frames come back already on it (the Meteosat birds — CIRA's Meteosat feeds are
+frozen, see fetch_eumetview_map), and RainViewer mosaics are resampled off Web
+Mercator, all onto each MapPanel's own extent — so every sector box is drawn
+over the weather it would actually capture. The geography goes back on top as a
+transparent coastline layer, and the caption line under the map carries the
+source, the timestamp and any attribution.
 
 Sector geometry is NOT duplicated here: the lat/lon boxes are AST-extracted
 straight out of sat.py (CUSTOM_REGIONS / HEMISPHERE_REGIONS / WEST_HEMI_REGIONS
@@ -96,6 +101,12 @@ def _load_palette():
         "m_border":  "#3D4557",
         "m_state":   "#303747",
         "m_grid":    "#20263346",   # RGBA hex (matplotlib accepts #RRGGBBAA)
+        # geography drawn ON TOP of live imagery (embedded panels). The basemap
+        # tones vanish over bright cloud tops, so these run much lighter — the
+        # coastline has to stay readable against a white overshooting top.
+        "m_coast_hi":  "#DCE4F2",
+        "m_border_hi": "#A9B4CA",
+        "m_state_hi":  "#7C879E",
         # live/dynamic sectors (mesoscale floaters) — warm, to stand apart
         # from the cyan fixed sectors and read as "this one moves".
         "amber":     t("warning", "#E7B34D"),
@@ -295,35 +306,41 @@ def _is_side_sector(key):
 # ---------------------------------------------------------------------------
 # Basemap rendering (lazy cartopy) + cache
 # ---------------------------------------------------------------------------
-def _basemap_path(extent, ppd):
+def _basemap_path(extent, ppd, kind="bm"):
     tag = hashlib.md5(
         f"v{_PAL_VERSION}|{[round(v, 3) for v in extent]}|{round(ppd, 2)}"
         .encode()).hexdigest()[:12]
-    return os.path.join(CACHE_DIR, f"bm_{tag}.png")
+    return os.path.join(CACHE_DIR, f"{kind}_{tag}.png")
 
 
-def _render_basemap(png_path, extent, ppd):
+def _geo_figure(extent, ppd, facecolor):
+    """(fig, ax, scale) for `extent` at `ppd` px/degree, with the axes filling
+    the whole canvas. add_axes([0,0,1,1]) + figsize matched to the extent aspect
+    = the saved PNG maps linearly px<->degrees with zero margins (the scene
+    transform relies on this exactness)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
 
     lon0, lon1, lat0, lat1 = extent
     dpi = 100
     fig = plt.figure(figsize=((lon1 - lon0) * ppd / dpi,
                               (lat1 - lat0) * ppd / dpi), dpi=dpi)
-    fig.patch.set_facecolor(PAL["m_ocean"])
-    # add_axes([0,0,1,1]) + figsize matched to the extent aspect = the saved
-    # PNG maps linearly px<->degrees with zero margins (the scene transform
-    # relies on this exactness).
+    fig.patch.set_facecolor(facecolor)
     ax = fig.add_axes([0, 0, 1, 1],
                       projection=ccrs.PlateCarree(central_longitude=(lon0 + lon1) / 2))
     ax.set_extent(extent, crs=ccrs.PlateCarree())
-    ax.set_facecolor(PAL["m_ocean"])
+    ax.set_facecolor(facecolor)
     ax.axis("off")
+    return fig, ax, ("10m" if (lon1 - lon0) < 20 else "50m")
 
-    scale = "10m" if (lon1 - lon0) < 20 else "50m"
+
+def _render_basemap(png_path, extent, ppd):
+    import matplotlib.pyplot as plt
+    import cartopy.feature as cfeature
+
+    fig, ax, scale = _geo_figure(extent, ppd, PAL["m_ocean"])
     ax.add_feature(cfeature.LAND.with_scale(scale),
                    facecolor=PAL["m_land"], edgecolor="none", zorder=1)
     ax.add_feature(cfeature.LAKES.with_scale(scale), facecolor=PAL["m_ocean"],
@@ -342,18 +359,49 @@ def _render_basemap(png_path, extent, ppd):
                  linewidth=0.35, linestyle=(0, (2, 4)), zorder=4)
 
     os.makedirs(os.path.dirname(png_path), exist_ok=True)
-    fig.savefig(png_path, dpi=dpi, facecolor=fig.get_facecolor())
+    fig.savefig(png_path, dpi=100, facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
-def _ensure_basemap_png(path, extent, ppd):
-    """Render the basemap PNG to `path` if it isn't cached yet, and return the
-    path. Pure file/matplotlib/cartopy work — NO Qt — so it is safe to call
-    from a worker thread (the first render of a given extent can trigger a
-    cartopy Natural Earth shapefile download over the network, which must never
-    block the GUI thread)."""
+def _render_geo_lines(png_path, extent, ppd):
+    """Coastlines/borders/states ALONE on a transparent canvas, same pixel grid
+    as the basemap for this (extent, ppd).
+
+    The embedded panels drape live imagery over the basemap, which buries every
+    coastline under the clouds; this is the layer that goes back on top. No land
+    fill and no graticule — over real imagery those would only mute it."""
+    import matplotlib.pyplot as plt
+    import cartopy.feature as cfeature
+
+    fig, ax, scale = _geo_figure(extent, ppd, "none")
+    fig.patch.set_alpha(0.0)
+    ax.patch.set_alpha(0.0)
+    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
+                   edgecolor=PAL["m_coast_hi"], linewidth=0.7, alpha=0.85,
+                   zorder=3)
+    ax.add_feature(cfeature.BORDERS.with_scale(scale),
+                   edgecolor=PAL["m_border_hi"], linewidth=0.5, alpha=0.8,
+                   zorder=3)
+    try:
+        ax.add_feature(cfeature.STATES.with_scale(scale),
+                       edgecolor=PAL["m_state_hi"], linewidth=0.35, alpha=0.7,
+                       zorder=3)
+    except Exception:
+        pass   # states shapefile unavailable at this scale -- cosmetic only
+
+    os.makedirs(os.path.dirname(png_path), exist_ok=True)
+    fig.savefig(png_path, dpi=100, transparent=True)
+    plt.close(fig)
+
+
+def _ensure_basemap_png(path, extent, ppd, lines=False):
+    """Render the basemap (or the transparent geography-lines layer) to `path`
+    if it isn't cached yet, and return the path. Pure file/matplotlib/cartopy
+    work — NO Qt — so it is safe to call from a worker thread (the first render
+    of a given extent can trigger a cartopy Natural Earth shapefile download
+    over the network, which must never block the GUI thread)."""
     if not os.path.exists(path):
-        _render_basemap(path, extent, ppd)
+        (_render_geo_lines if lines else _render_basemap)(path, extent, ppd)
     return path
 
 
@@ -390,11 +438,30 @@ class SectorBoxItem(QGraphicsRectItem):
         self._brush_idle = QBrush(c)
         h = QColor(PAL["cyan_hi"]); h.setAlpha(70)
         self._brush_hot = QBrush(h)
+        # The embedded panels mark the GUI's current sector here: with the live
+        # imagery drawn AS the map there is no preview pane left to say which
+        # sector is selected, so the box itself has to.
+        self._pen_sel = QPen(QColor(PAL["cyan_hi"]))
+        self._pen_sel.setWidthF(2.2)
+        self._pen_sel.setCosmetic(True)
+        s = QColor(PAL["cyan_hi"]); s.setAlpha(34)
+        self._brush_sel = QBrush(s)
+        self.selected = False
+        self.set_hot(False)
+
+    def set_selected(self, on):
+        self.selected = bool(on)
         self.set_hot(False)
 
     def set_hot(self, hot):
-        self.setPen(self._pen_hot if hot else self._pen_idle)
-        self.setBrush(self._brush_hot if hot else self._brush_idle)
+        if hot:
+            pen, brush = self._pen_hot, self._brush_hot
+        elif self.selected:
+            pen, brush = self._pen_sel, self._brush_sel
+        else:
+            pen, brush = self._pen_idle, self._brush_idle
+        self.setPen(pen)
+        self.setBrush(brush)
 
     def hoverEnterEvent(self, ev):
         self.set_hot(True)
@@ -414,6 +481,43 @@ class SectorBoxItem(QGraphicsRectItem):
 
     def readout_text(self):
         return f"{self.label}   —   {fmt_extent(self.extent)}"
+
+
+class SideButton(QPushButton):
+    """A sector's entry in the list beside the map.
+
+    Every box on the map gets one, because the map alone is a poor index of
+    itself: the sectors overlap heavily (COD-style, smallest-on-top), so the
+    only way to reach a buried one with the cursor is to know it is there and
+    right-click for the stack. The list is the flat, complete view — hovering a
+    row lights its box on the map, clicking it picks the sector."""
+
+    def __init__(self, key, label, owner):
+        super().__init__(label)
+        self.key, self.label, self.owner = key, label, owner
+        self._full_label = label
+        self.selected = False
+        self.setToolTip(label)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._restyle()
+
+    def set_selected(self, on):
+        self.selected = bool(on)
+        self._restyle()
+
+    def _restyle(self):
+        self.setStyleSheet(
+            "text-align:left; padding:4px 8px;"
+            + (f"border-color:{PAL['cyan_hi']}; color:{PAL['cyan_hi']};"
+               if self.selected else ""))
+
+    def enterEvent(self, ev):
+        self.owner.on_side_hover(self.key, True)
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self.owner.on_side_hover(self.key, False)
+        super().leaveEvent(ev)
 
 
 class StationDotItem(QGraphicsEllipseItem):
@@ -574,13 +678,6 @@ class _MesoSignals(QObject):
     ready = pyqtSignal(str, object)
 
 
-class _PreviewSignals(QObject):
-    """Carries the off-thread live-imagery preview back to the GUI thread.
-    Payload: (QImage-or-None, caption, token) -- the token lets the handler
-    drop results from a fetch the user has already navigated away from."""
-    ready = pyqtSignal(object, str, int)
-
-
 class _BasemapSignals(QObject):
     """Carries the off-thread basemap-render result back to the GUI thread.
     `ready` payload is the rendered PNG path; `failed` carries an error string."""
@@ -607,6 +704,11 @@ class MapPanel:
         self.pix = None
         self._loading = None
         self._loader = None
+        # live-imagery layer (set_imagery) + its geography-lines cap
+        self._img_qimg = None
+        self._img_item = None
+        self._lines_item = None
+        self._lines_loader = None
         # Set True when a rebuild supersedes this panel: an in-flight async
         # basemap render then no-ops instead of painting a stale-extent pixmap
         # or touching scene items that scene.clear() has already deleted.
@@ -710,6 +812,10 @@ class MapPanel:
             except RuntimeError:
                 pass
             self._loading = None
+        # A cold-cache basemap can land AFTER the imagery (the fetch is fast when
+        # the tiles are warm); re-place it against the now-final pixel size.
+        if self._img_qimg is not None:
+            self._apply_imagery()
 
     def _on_load_failed(self, _msg):
         # Leave the ocean placeholder up — every dot/box is still selectable,
@@ -723,6 +829,83 @@ class MapPanel:
                 self._center_loading()
             except RuntimeError:
                 pass
+
+    # -- live-imagery layer (the embedded panels' whole point) --------------
+    # The imagery is warped/resampled into THIS panel's plate-carrée extent
+    # before it gets here, so it lands pixel-for-pixel on the basemap and every
+    # sector box keeps framing the same ground it always did. Alpha shows the
+    # basemap through: off-disk satellite corners, echo-free radar cells.
+    def set_imagery(self, qimg):
+        """Drape live imagery over this panel's basemap (None clears it)."""
+        self._img_qimg = qimg
+        self._apply_imagery()
+
+    def _apply_imagery(self):
+        if self._cancelled:
+            return
+        if self._img_qimg is None:
+            for attr in ("_img_item", "_lines_item"):
+                item = getattr(self, attr)
+                if item is not None:
+                    try:
+                        self.scene.removeItem(item)
+                    except RuntimeError:
+                        pass
+                    setattr(self, attr, None)
+            return
+        pm = QPixmap.fromImage(self._img_qimg).scaled(
+            self.width, self.height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        if self._img_item is None:
+            self._img_item = self.scene.addPixmap(pm)
+            self._img_item.setZValue(-9.5e8)      # over the basemap, under all
+        else:
+            try:
+                self._img_item.setPixmap(pm)
+            except RuntimeError:                  # scene.clear() got there first
+                self._img_item = None
+                return
+        self._img_item.setPos(self.x0, self.y0)
+        self._ensure_lines()
+
+    def _ensure_lines(self):
+        """Put the coastlines back ON TOP of the imagery (cached transparent
+        overlay, rendered off-thread on a cold cache like the basemap)."""
+        if self._lines_item is not None or self._lines_loader is not None:
+            return
+        path = _basemap_path(self.extent, self.ppd, kind="ln")
+        if os.path.exists(path):
+            self._place_lines(path)
+            return
+        self._lines_loader = _BasemapSignals(
+            self.owner if isinstance(self.owner, QObject) else None)
+        self._lines_loader.ready.connect(self._place_lines)
+        self._lines_loader.failed.connect(lambda _m: None)   # imagery still fine
+        loader, e2, p2 = self._lines_loader, self.extent, self.ppd
+
+        def _work():
+            try:
+                _ensure_basemap_png(path, e2, p2, lines=True)
+                loader.ready.emit(path)
+            except Exception as exc:
+                print(f"[sector_map] geography overlay failed "
+                      f"({type(exc).__name__}): {exc}", file=sys.stderr)
+                loader.failed.emit(str(exc))
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _place_lines(self, path):
+        if self._cancelled or self._img_qimg is None or self._lines_item:
+            return
+        pm = QPixmap(path)
+        if pm.isNull():
+            return
+        self._lines_item = self.scene.addPixmap(pm.scaled(
+            self.width, self.height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
+        self._lines_item.setPos(self.x0, self.y0)
+        self._lines_item.setZValue(-9.0e8)        # imagery < lines < boxes
 
     def rect_for(self, e):
         lon0, lon1, lat0, lat1 = self.extent
@@ -941,7 +1124,6 @@ class _BaseMapDialog(QDialog):
 
         bottom = QHBoxLayout()
         self.generate_chk = QCheckBox("Generate immediately on pick")
-        self._preview_installed = False
         # Background workers poll this so they stop once the dialog is gone.
         self._alive = True
         self.generate_chk.setChecked(True)
@@ -1008,10 +1190,7 @@ class _BaseMapDialog(QDialog):
         self.side_box.addWidget(h)
 
     def _add_side_button(self, key, label):
-        b = QPushButton(label)
-        b.setStyleSheet("text-align:left; padding:4px 8px;")
-        b.setToolTip(label)
-        b._full_label = label
+        b = SideButton(key, label, self)
         fm = b.fontMetrics()
         b.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight,
                                 getattr(self, "_side_elide_px", 186)))
@@ -1021,6 +1200,33 @@ class _BaseMapDialog(QDialog):
             self._side_buttons = {}
         self._side_buttons[key] = b
         return b
+
+    def _mark_side_selected(self, key):
+        for k, b in getattr(self, "_side_buttons", {}).items():
+            try:
+                b.set_selected(k == key)
+            except RuntimeError:
+                pass                      # button already torn down by a rebuild
+
+    def _box_item(self, key):
+        """The map box for `key`, or None (side-list-only sectors have none)."""
+        for item in self.scene.items():
+            if isinstance(item, SectorBoxItem) and item.key == key:
+                return item
+        return None
+
+    def on_side_hover(self, key, on):
+        """Cursor entered/left a list row: light its box on the map and put it
+        in the readout, exactly as hovering the box itself would."""
+        item = self._box_item(key)
+        if item is None:
+            self.readout.setText(
+                self._hint if not on else
+                f"{self._side_buttons[key]._full_label}   —   "
+                f"no fixed box on this map")
+            return
+        item.set_hot(on)
+        self.on_hover(item if on else None)
 
     @staticmethod
     def _auto_extent(boxes, pad=2.5):
@@ -1046,194 +1252,72 @@ class _BaseMapDialog(QDialog):
         t.timeout.connect(fn)
         t.start(ms)
 
-    # -- live-imagery preview pane ---------------------------------------
-    # A thumbnail of what the instrument is looking at RIGHT NOW, so the sector
-    # is chosen against real weather instead of an empty basemap. Deliberately
-    # ONE fetch per dialog open (per bird for satellite): both upstreams are
-    # shared public services -- RainViewer publishes a hard request ceiling and
-    # 429s past it -- so hover-driven refetching is not an option.
-    _PREVIEW_W = 300
-    # Embedded panels flip this (class attr): the image box then grows with the
-    # pane's height instead of staying a fixed square, so the bigger side-panel
-    # preview actually uses the room it's given.
-    _preview_expand = False
-
-    def _install_preview(self, title="Current imagery"):
-        """Add the preview column. Safe to call once, from a subclass __init__
-        after the base chrome exists."""
-        if self._preview_installed:
-            return
-        self._preview_installed = True
-        self._preview_token = 0
-        self._preview_sig = _PreviewSignals()
-        self._preview_sig.ready.connect(self._on_preview_ready)
-
-        wrap = QWidget()
-        wrap.setFixedWidth(self._preview_px() + 16)
-        col = QVBoxLayout(wrap)
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(4)
-        self._preview_col = col     # panels append the side list under here
-
-        head = QLabel(title)
-        head.setStyleSheet(f"color:{PAL['muted']}; font-weight:bold; font-size:11px;")
-        col.addWidget(head)
-
-        self.preview_img = QLabel("")
-        self.preview_img.setFixedWidth(self._preview_px())
-        # Panels keep this floor LOW: it feeds the page's minimumSizeHint, and
-        # an oversized page minimum ripples up to the main window's WM size
-        # hints (see the GUI's tab-wrap comment). Expansion supplies the rest.
-        self.preview_img.setMinimumHeight(
-            240 if self._preview_expand else self._PREVIEW_W)
-        if self._preview_expand:
-            self.preview_img.setSizePolicy(QSizePolicy.Policy.Fixed,
-                                           QSizePolicy.Policy.Expanding)
-        self.preview_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_img.setStyleSheet(
-            f"background:{PAL['surface']}; border:1px solid {PAL['border']}; "
-            f"border-radius:6px; color:{PAL['muted']};")
-        # Expanding panels: the image label itself takes the layout stretch —
-        # a trailing addStretch would swallow the spare height and pin the
-        # pane at its minimum (measured: pixmaps stuck at the 240 px floor).
-        col.addWidget(self.preview_img, 1 if self._preview_expand else 0)
-
+    # -- live imagery ------------------------------------------------------
+    # There is no preview column: the imagery is drawn as the map itself (see
+    # _MapImageryMixin), so the only chrome it needs is one caption line under
+    # the map. Subclasses call this once their own chrome exists.
+    def _install_caption(self):
+        """Add the source/timestamp line, directly above the bottom button row
+        (always the last item in the outer layout)."""
         self.preview_cap = QLabel("")
         self.preview_cap.setWordWrap(True)
         self.preview_cap.setStyleSheet(f"color:{PAL['muted']}; font-size:11px;")
-        col.addWidget(self.preview_cap)
-        if not self._preview_expand:
-            col.addStretch(1)
-
-        self._preview_wrap = wrap
-        self._mid.addWidget(wrap)
-
-    def _start_preview(self, worker, loading="Loading current imagery…"):
-        """Run `worker()` off-thread; it returns (QImage|None, caption) or None.
-        Results arriving after the next _start_preview call are discarded."""
-        if not self._preview_installed:
-            return
-        self._preview_token += 1
-        token = self._preview_token
-        self.preview_img.setText(loading)
-        self.preview_img.setPixmap(QPixmap())
-        self.preview_cap.setText("")
-        # Bind the signal object HERE, not inside the thread: by the time a slow
-        # fetch returns the dialog may be gone, and touching self.* from the
-        # worker would then race the Qt teardown.
-        sig = self._preview_sig
-
-        def _work():
-            try:
-                out = worker()
-            except Exception as e:                       # never take the dialog down
-                out = (None, f"Preview unavailable ({type(e).__name__}).")
-            if not out:
-                out = (None, "Preview unavailable.")
-            img, cap = out
-            try:
-                sig.ready.emit(img, cap, token)
-            except Exception:
-                pass                                     # dialog already closed
-
-        threading.Thread(target=_work, daemon=True).start()
+        self.preview_cap.setMinimumHeight(28)
+        lay = self.layout()
+        lay.insertWidget(lay.count() - 1, self.preview_cap)
 
     def closeEvent(self, ev):
         # Invalidate any in-flight fetch: a result landing after this is for a
-        # dialog the user has already dismissed, and stop the pre-warm walk.
-        self._preview_token = getattr(self, "_preview_token", 0) + 1
+        # dialog the user has already dismissed.
+        self._img_token = getattr(self, "_img_token", 0) + 1
         self._alive = False
         super().closeEvent(ev)
 
-    def _preview_px(self):
-        """Current preview pane width. The embedded panels resize it with the
-        window (see _EmbeddedMixin._apply_preview_width); dialogs stay at the
-        class default."""
-        return int(getattr(self, "_preview_w_dyn", 0) or self._PREVIEW_W)
 
-    def _render_preview_pixmap(self, img):
-        """Scale `img` into the pane at its CURRENT size (re-run on panel
-        resizes so an already-fetched preview grows with the pane)."""
-        box_h = (max(240, self.preview_img.height() - 4)
-                 if self._preview_expand else self._PREVIEW_W)
-        pix = QPixmap.fromImage(img).scaled(
-            self._preview_px(), box_h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation)
-        self.preview_img.setText("")
-        self.preview_img.setPixmap(pix)
-
-    def _on_preview_ready(self, img, caption, token):
-        if token != getattr(self, "_preview_token", -1):
-            return                                       # stale fetch
-        try:
-            self.preview_img.isVisible()                 # touch: raises if deleted
-        except RuntimeError:
-            return
-        self._last_preview_qimg = img
-        if img is None:
-            self.preview_img.setPixmap(QPixmap())
-            self.preview_img.setText(caption or "Preview unavailable.")
-            self.preview_cap.setText("")
-            return
-        self._render_preview_pixmap(img)
-        self.preview_cap.setText(caption or "")
+def _nearest_index(src, want):
+    """Index of the closest `src` value to each `want`, for a monotonic `src`
+    running in EITHER direction (RainViewer rows come back north->south)."""
+    import numpy as _np
+    src = _np.asarray(src, dtype=float)
+    flip = src[0] > src[-1]
+    s = src[::-1] if flip else src
+    i = _np.clip(_np.searchsorted(s, want), 0, len(s) - 1)
+    i_lo = _np.clip(i - 1, 0, len(s) - 1)
+    i = _np.where(_np.abs(s[i_lo] - want) < _np.abs(s[i] - want), i_lo, i)
+    return (len(src) - 1 - i) if flip else i
 
 
-def _preview_ppd(extent, target_px=320.0):
-    """Pixels-per-degree that renders `extent` at roughly the preview pane's
-    width. A fixed ppd cannot serve both: at 3 px/deg the 59-deg CONUS view is a
-    sane 177 px wide, but a 12-deg sector collapses to 36 px and the pane shows
-    a blurry upscale. Clamped so a tiny sector doesn't demand a huge basemap
-    render (cost scales with ppd squared)."""
-    span = max(float(extent[1]) - float(extent[0]), 0.5)
-    return max(3.0, min(48.0, target_px / span))
+def resample_rgba_to_extent(rgba, lon_c, lat_c, extent, out_w, out_h):
+    """A lon/lat-gridded RGBA overlay resampled onto a MapPanel's own pixel
+    grid (`out_w` x `out_h` spanning `extent`), ready to drape over its
+    basemap. Returns an (out_h, out_w, 4) uint8 array, or None on failure.
 
-
-def _composite_over_basemap(rgba, lon_c, lat_c, extent, ppd=3.0):
-    """Lay a lon/lat-gridded RGBA overlay onto this module's themed basemap for
-    the same extent, returning one RGB array -- bare radar echoes on a
-    transparent field give no clue WHERE the storms are.
-
-    The overlay grid is NOT the basemap grid: RainViewer tiles are Web
-    Mercator, so their row spacing is non-linear in latitude while the cartopy
-    basemap is plain equirectangular. Pasting one on the other would slide the
-    echoes several degrees north/south across CONUS, so each basemap row/column
-    is matched to its nearest source cell instead. Nearest-neighbour is right
-    here: interpolating would smear the palette's category edges.
-
-    Best-effort -- returns None on any failure so the caller can fall back to
-    the bare overlay."""
+    Nearest-neighbour on purpose: the source rows are Web Mercator and
+    interpolating would smear the dBZ palette's category edges. Plus a coverage
+    mask: the panel extent is padded wider
+    than the fetched grid, and without the mask searchsorted's clamp would
+    stretch the edge row and column across that whole margin."""
     try:
         import numpy as _np
-        from PIL import Image as _PILImage
-
-        path = _ensure_basemap_png(_basemap_path(extent, ppd), extent, ppd)
-        base = _PILImage.open(path).convert("RGBA")
-        W, H = base.size
-        lon0, lon1, lat0, lat1 = extent
-
-        src_lon = _np.asarray(lon_c, dtype=float)
-        src_lat = _np.asarray(lat_c, dtype=float)
-        want_lon = _np.linspace(lon0, lon1, W)
-        want_lat = _np.linspace(lat1, lat0, H)        # image row 0 = north
-
-        def _nearest(src, want):
-            flip = src[0] > src[-1]                   # tiles run north->south
-            s = src[::-1] if flip else src
-            i = _np.clip(_np.searchsorted(s, want), 0, len(s) - 1)
-            i_lo = _np.clip(i - 1, 0, len(s) - 1)
-            i = _np.where(_np.abs(s[i_lo] - want) < _np.abs(s[i] - want), i_lo, i)
-            return (len(src) - 1 - i) if flip else i
-
-        rows = _nearest(src_lat, want_lat)
-        cols = _nearest(src_lon, want_lon)
-        over = _np.asarray(rgba)[rows][:, cols]
-        if over.ndim != 3 or over.shape[2] != 4:
+        src = _np.asarray(rgba)
+        if src.ndim != 3 or src.shape[2] != 4:
             return None
+        lo = _np.asarray(lon_c, dtype=float)
+        la = _np.asarray(lat_c, dtype=float)
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        want_lon = _np.linspace(lon0, lon1, int(out_w))
+        want_lat = _np.linspace(lat1, lat0, int(out_h))    # row 0 = north
 
-        ov = _PILImage.fromarray(_np.ascontiguousarray(over.astype(_np.uint8)), "RGBA")
-        return _np.asarray(_PILImage.alpha_composite(base, ov).convert("RGB"))
+        out = src[_nearest_index(la, want_lat)][:, _nearest_index(lo, want_lon)]
+        out = _np.ascontiguousarray(out.astype(_np.uint8))
+
+        dlon = float(_np.median(_np.abs(_np.diff(lo)))) if lo.size > 1 else 0.0
+        dlat = float(_np.median(_np.abs(_np.diff(la)))) if la.size > 1 else 0.0
+        inx = (want_lon >= lo.min() - dlon) & (want_lon <= lo.max() + dlon)
+        iny = (want_lat >= la.min() - dlat) & (want_lat <= la.max() + dlat)
+        out[~iny, :, 3] = 0
+        out[:, ~inx, 3] = 0
+        return out
     except Exception:
         return None
 
@@ -1455,23 +1539,17 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
         return None
 
 
-def fetch_slider_sector(sat_id, extent=None, hemi=None, target_px=440):
-    """Live GeoColor imagery for one sector: fetch just the SLIDER tiles the
-    `extent` needs, at a zoom that renders it near `target_px` wide, and crop.
-    extent None -> the whole disk (zoom 1, 4 tiles); hemi 'n'/'s' with no
-    extent -> that half of the disk (the hemisphere sectors have no lat/lon
-    box). Returns (rgb_array, ts_str, note) or None; `note` is non-empty when
-    the request fell back to the full disk (off-disk sector)."""
-    if sat_id not in _SLIDER_GEO:
-        return None
+def _slider_block(sat_id, frac, target_px=440, max_tiles=12):
+    """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
+    a zoom that renders it near `target_px` wide, walking back through the last
+    few timeslots if the newest one is still uploading.
+
+    Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None. Tile count is
+    capped: SLIDER is a shared public service, and zoom 3 over a wide sector
+    would be dozens of requests."""
     tslist = _slider_latest_ts(sat_id)
     if not tslist:
         return None
-    frac = _geos_frac_box(sat_id, extent) if extent is not None else None
-    note = ""
-    if extent is not None and frac is None:
-        note = "sector is outside this satellite's view — showing the full disk"
-
     T = _slider_tile_px.get(sat_id, 678)
     if frac is None:
         zoom = 1
@@ -1485,11 +1563,10 @@ def fetch_slider_sector(sat_id, extent=None, hemi=None, target_px=440):
             tx1 = min(n - 1, max(0, int(frac[1] * n)))
             ty0 = min(n - 1, max(0, int(frac[2] * n)))
             ty1 = min(n - 1, max(0, int(frac[3] * n)))
-            if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 12:
+            if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= max_tiles:
                 break
             zoom -= 1
 
-    got = None
     n = 2 ** zoom
     if frac is None:
         tx0 = ty0 = 0
@@ -1499,43 +1576,403 @@ def fetch_slider_sector(sat_id, extent=None, hemi=None, target_px=440):
         tx1 = min(n - 1, max(0, int(frac[1] * n)))
         ty0 = min(n - 1, max(0, int(frac[2] * n)))
         ty1 = min(n - 1, max(0, int(frac[3] * n)))
-    ts_used = None
     for ts in tslist[:3]:
         got = _slider_fetch_tiles(sat_id, ts, zoom, ty0, ty1, tx0, tx1)
         if got is not None:
-            ts_used = ts
-            break
+            canvas, T = got
+            _slider_tile_px[sat_id] = T
+            tsS = str(ts)
+            return (canvas, T, zoom, tx0, ty0,
+                    f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} "
+                    f"{tsS[8:10]}:{tsS[10:12]} UTC")
+    return None
+
+
+_LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
+
+
+def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16):
+    """Live GeoColor imagery for `extent`, WARPED out of the geostationary
+    plane onto the plate-carrée grid a MapPanel draws on — this is what lets
+    the embedded panels use the imagery as the map itself instead of showing
+    it beside one.
+
+    Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
+    limb (or outside the fetched tile block) come back fully transparent, so
+    the themed basemap keeps the corners of a wide sector map."""
+    if sat_id not in _SLIDER_GEO or extent is None:
+        return None
+    frac = _geos_frac_box(sat_id, extent)
+    if frac is None:
+        return None                     # extent doesn't touch this bird's disk
+    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
+    # Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
+    # extra sharpness is invisible under a scene the user is about to zoom.
+    if out_w * out_h > 2_400_000:
+        s = math.sqrt(2_400_000.0 / (out_w * out_h))
+        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+    got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles)
     if got is None:
         return None
-    canvas, T = got
-    _slider_tile_px[sat_id] = T
-    tsS = str(ts_used)
-    ts_str = f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} {tsS[8:10]}:{tsS[10:12]} UTC"
+    canvas, T, zoom, tx0, ty0, ts_str = got
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        meta = _SLIDER_GEO[sat_id]
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
+                                  _np.linspace(lat1, lat0, out_h))  # row 0 = N
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        gx, gy = p(lons, lats)
+        gx, gy = _np.asarray(gx), _np.asarray(gy)
+        X = _SLIDER_H * meta["half"]
+        Wpx = (2 ** zoom) * T
+        # geos metres -> full-disk image pixels -> pixels inside the tile block
+        px = ((gx + X) / (2 * X) * Wpx - tx0 * T)
+        py = ((X - gy) / (2 * X) * Wpx - ty0 * T)
+        ok = (_np.isfinite(px) & _np.isfinite(py)
+              & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
+        # Drop the last 1.5% of the disk radius. Right at the limb one source
+        # column covers many degrees of ground, which warps into a smeared,
+        # aliased ring — worse than no imagery, and on the composite birds it
+        # was masking ground the OTHER satellite sees at a sane angle.
+        ok &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
+        pxi = _np.where(ok, px, 0).astype(_np.int64)
+        pyi = _np.where(ok, py, 0).astype(_np.int64)
+        ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
+               & (pyi >= 0) & (pyi < canvas.shape[0]))
+        out = _np.zeros((out_h, out_w, 4), _np.uint8)
+        out[ok, :3] = canvas[pyi[ok], pxi[ok], :3]
+        out[ok, 3] = 255
+        return out, ts_str
+    except Exception:
+        return None
 
-    if frac is not None:
-        Wpx = n * T
-        x0 = int(round(frac[0] * Wpx)) - tx0 * T
-        x1 = int(round(frac[1] * Wpx)) - tx0 * T
-        y0 = int(round(frac[2] * Wpx)) - ty0 * T
-        y1 = int(round(frac[3] * Wpx)) - ty0 * T
-        x0 = max(0, min(canvas.shape[1] - 1, x0))
-        x1 = max(x0 + 1, min(canvas.shape[1], x1))
-        y0 = max(0, min(canvas.shape[0] - 1, y0))
-        y1 = max(y0 + 1, min(canvas.shape[0], y1))
-        if (x1 - x0) >= 8 and (y1 - y0) >= 8:
-            return canvas[y0:y1, x0:x1], ts_str, note
-        note = "sector is outside this satellite's view — showing the full disk"
-    if hemi in ("n", "s") and extent is None:
-        h = canvas.shape[0]
-        half = canvas[:h // 2] if hemi == "n" else canvas[h // 2:]
-        return half, ts_str, note
-    return canvas, ts_str, note
+
+# ---------------------------------------------------------------------------
+# EUMETView (EUMETSAT's own WMS) -- the Meteosat birds' map imagery.
+#
+# NOT SLIDER: CIRA's meteosat-0deg / meteosat-9 / meteosat-12 feeds all stalled
+# on 2026-07-06 and still serve that day's frames, so the panel would have
+# draped month-old cloud on the Europe/Africa and Indian Ocean maps. And NOT
+# sat.py's fetch_seviri either -- that is the products' path (EUMETSAT Data
+# Store + Data Tailor: credentials, a multi-minute chain and a metered download
+# ledger), which must never run just because a tab was opened.
+#
+# EUMETView is the same provider, free and uncredentialed, and it serves
+# EPSG:4326 straight out of the WMS -- so unlike the geostationary tiles these
+# need no warp at all, the server reprojects onto the map's own grid.
+#
+# 0 deg gets MTG-I GeoColour, which is day/night by design and matches how the
+# GOES and Himawari maps read. IODC has no GeoColour (it is still MSG/SEVIRI),
+# so it gets Natural Colour Enhanced -- white cloud tops, where plain
+# rgb_natural paints ice cyan -- and falls back to the IR window at night, when
+# any visible-light RGB is simply black. rgb_eview is deliberately NOT used:
+# it is the HRV product, and its narrow scan swath leaves a hard blue edge
+# down the middle of the Indian Ocean map.
+_EUMETVIEW = "https://view.eumetsat.int/geoserver/wms"
+_EUMETVIEW_LAYERS = {
+    # sat id -> (day layer, night layer, day label, night label, slot minutes)
+    "meteosat-0deg": ("mtg_fd:rgb_geocolour", "", "MTG-I GeoColour", "", 10),
+    "meteosat-9":    ("msg_iodc:rgb_naturalenhncd", "msg_iodc:ir108",
+                      "MSG Natural Colour", "MSG IR 10.8µm", 15),
+}
+_EUMETVIEW_SLOTS = 8      # how far back to walk for a populated frame
+
+
+def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60):
+    """One WMS GetMap, as an (H, W, 4) uint8 array (None if the server answered
+    with anything but an image).
+
+    TIME is always explicit and never omitted: without it GeoServer serves the
+    layer's default slot, which for these Meteosat layers comes back an empty
+    raster even while frames from minutes ago render fine."""
+    import numpy as _np
+    import requests
+    from PIL import Image as _PILImage
+    lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+    r = requests.get(_EUMETVIEW, timeout=timeout, headers=_SLIDER_UA, params={
+        "service": "WMS", "request": "GetMap", "version": "1.3.0",
+        "layers": layer, "styles": "", "format": "image/png",
+        "transparent": "true", "crs": "EPSG:4326",
+        "time": when.strftime("%Y-%m-%dT%H:%M:00.000Z"),
+        # WMS 1.3.0 + EPSG:4326 is lat/lon axis order, NOT lon/lat
+        "bbox": f"{lat0},{lon0},{lat1},{lon1}",
+        "width": int(out_w), "height": int(out_h)})
+    if not r.headers.get("Content-Type", "").startswith("image"):
+        return None                      # GeoServer answers errors in XML
+    return _np.asarray(_PILImage.open(BytesIO(r.content)).convert("RGBA"))
+
+
+# How much of a given box a healthy frame actually paints, learned per
+# (satellite, box) from what this session has seen. Deliberately NOT computed
+# from the limb geometry: EUMETView clips its MSG products well inside the true
+# limb, so a geometric yardstick calls every frame incomplete and the walk goes
+# hunting backwards through the archive for one that measures up.
+_eumetview_cov = {}
+
+
+def _eumetview_frame(cfg, extent, out_w, out_h, when):
+    """One slot as a single day/night image: the visible-light layer with the IR
+    window filled in wherever it has nothing to show. Returns (rgba, label).
+
+    This is what MTG's GeoColour does internally and what MSG/IODC has no
+    equivalent of — without it the IODC map goes transparent along the
+    terminator and black behind it, which on a picker reads as broken rather
+    than as nighttime."""
+    day, night, day_lbl, night_lbl, _step = cfg
+    arr = _eumetview_getmap(day, extent, out_w, out_h, when)
+    if not night:
+        return (arr, day_lbl) if arr is not None else None
+    dark = None
+    if arr is not None:
+        dark = (arr[..., 3] == 0) | (arr[..., :3].max(axis=2) < 14)
+        if dark.mean() <= 0.02:
+            return arr, day_lbl                  # all daylight, no IR needed
+    ir = _eumetview_getmap(night, extent, out_w, out_h, when)
+    if ir is None:
+        return (arr, day_lbl) if arr is not None else None
+    if arr is None:
+        return ir, night_lbl
+    out = arr.copy()
+    out[dark] = ir[dark]
+    return out, (night_lbl if dark.mean() > 0.98
+                 else f"{day_lbl} + {night_lbl}")
+
+
+def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None):
+    """Newest COMPLETE frame: floor the clock to the layer's scan cadence and
+    walk back a slot at a time. Returns (rgba, datetime, label) or None.
+
+    A slot-walk rather than a capabilities lookup — the advertised newest time
+    is not a promise that the raster exists yet, and a slot that hasn't landed
+    answers 502 straight away, so this settles in one or two extra requests.
+
+    A slot whose ingest is still in progress renders with granule-shaped
+    transparent holes — over sunlit ground those read on the map as rectangles
+    of night — so a frame that paints materially less than this box normally
+    gets loses to the previous slot. The norm is learned rather than derived,
+    and the very first frame for a box is always accepted, so the common path
+    stays one request.
+
+    That test only means anything because _eumetview_frame has already filled
+    the night side: judged on the raw visible-light layer it would reject every
+    frame containing a terminator and walk back until it found more daylight —
+    i.e. it would serve deliberately stale imagery to chase the sun. And
+    requesting an explicit TIME is what keeps the holes honest in the first
+    place: the mosaic's own default serves the newest granule PER FOOTPRINT,
+    quietly mixing hours-old night granules into a daytime scene."""
+    import datetime as _dt
+    step_min = cfg[4]
+    now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None, second=0,
+                                                     microsecond=0)
+    now = now.replace(minute=(now.minute // step_min) * step_min)
+    key = (sat_id, tuple(round(float(v), 2) for v in extent))
+    want = _eumetview_cov.get(key)
+    best = None
+    for i in range(_EUMETVIEW_SLOTS):
+        when = now - _dt.timedelta(minutes=step_min * i)
+        got = _eumetview_frame(cfg, extent, out_w, out_h, when)
+        if got is None:
+            continue
+        arr, label = got
+        cov = float((arr[..., 3] > 0).mean())
+        if cov >= (0.5 if want is None else 0.97 * want):
+            _eumetview_cov[key] = max(want or 0.0, cov)
+            return arr, when, label
+        if cov > 0.02 and (best is None or cov > best[3]):
+            best = (arr, when, label, cov)       # holey, but better than nothing
+    return best[:3] if best else None
+
+
+def fetch_eumetview_map(sat_id, extent, out_w, out_h):
+    """Live Meteosat imagery for `extent`, already on the map's own grid (the
+    WMS reprojects to EPSG:4326 server-side, so there is nothing to warp).
+    Returns (rgba, ts_str, source_label) or None."""
+    cfg = _EUMETVIEW_LAYERS.get(sat_id)
+    if cfg is None or extent is None:
+        return None
+    out_w, out_h = int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
+    try:
+        got = _eumetview_walk(cfg, extent, out_w, out_h, sat_id)
+        if got is None:
+            return None
+        arr, when, label = got
+        return arr, when.strftime("%Y-%m-%d %H:%M UTC"), label
+    except Exception:
+        return None
+
+
+def fetch_map_imagery(sat_id, extent, out_w, out_h):
+    """Live imagery for `extent` on a plate-carrée grid, from whichever service
+    actually serves this bird. Returns (rgba, ts_str, source_label) or None."""
+    if sat_id in _EUMETVIEW_LAYERS:
+        return fetch_eumetview_map(sat_id, extent, out_w, out_h)
+    got = fetch_slider_map(sat_id, extent, out_w, out_h)
+    return (got[0], got[1], "GeoColor") if got else None
+
+
+def _eumetsat_credit():
+    """EUMETSAT license para. 6 attribution for the on-screen imagery. Verbatim
+    EUMETView frames, so `modified` is False -- we draw boxes over them, we
+    don't recalibrate or recolour them the way the products do."""
+    try:
+        from fb_attribution import eumetsat_credit
+        return eumetsat_credit(series="Meteosat", modified=False)
+    except Exception:
+        import datetime as _dt
+        return f"Contains EUMETSAT Meteosat data {_dt.datetime.utcnow().year}"
+
+
+def _frame_age_note(ts_str, stale_h=3.0):
+    """'· N h old' when a frame is far enough behind to matter, else ''.
+
+    Cheap insurance against a silently frozen upstream: CIRA's Meteosat feeds
+    kept serving month-old frames with a perfectly plausible timestamp, and
+    without this the map would just look like unusually boring weather."""
+    try:
+        import datetime as _dt
+        t = _dt.datetime.strptime(ts_str.replace(" UTC", ""), "%Y-%m-%d %H:%M")
+        hrs = (_dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+               - t).total_seconds() / 3600.0
+        if hrs < stale_h:
+            return ""
+        return f"  ·  {hrs / 24:.0f} days old" if hrs >= 48 else f"  ·  {hrs:.0f} h old"
+    except Exception:
+        return ""
+
+
+class _ImagerySignals(QObject):
+    """Carries an off-thread map-imagery fetch back to the GUI thread.
+    Payload: (list of (MapPanel, QImage), caption, token) -- QImage is safe to
+    build off-thread, QPixmap is not, so the drape itself happens in the slot."""
+    ready = pyqtSignal(object, str, int)
+
+
+class _MapImageryMixin:
+    """Draws the live imagery AS the map instead of beside it.
+
+    The original COD-style split put an empty basemap on the left to pick on
+    and a thumbnail of what the instrument sees right now in a column at the
+    right. That shows the same sky twice at two sizes, and the half you have to
+    aim at is the one with no weather on it. Here the fetched imagery is warped
+    into each MapPanel's own extent and drawn between the basemap and the
+    sector boxes, so hovering a box means hovering the actual storm; all that
+    is left of the preview column is the caption line under the map.
+
+    ONE fetch per map (per bird for satellite) — never per hover. SLIDER,
+    EUMETView and RainViewer are all shared public services and RainViewer 429s
+    past a published ceiling, so imagery cannot follow the cursor: the old
+    hover preview cost a debounce, a crop and a cold cartopy render per box,
+    and quietly gave up on any sector past its fetch cap. Zooming in therefore
+    upscales what was fetched rather than re-fetching.
+    """
+
+    _side_elide_px = 186     # the side list keeps its own narrow column here
+    _STALE_S = 600.0         # imagery older than this is refetched on re-show
+
+    def _gate(self, name, thunk):
+        """Run a live fetch now. The embedded panels override this to defer
+        until first show — a dialog is only built when it's about to appear."""
+        thunk()
+
+    def _imagery_init(self):
+        """Idempotent, and called lazily: the dialog __init__ this mixin rides
+        on already kicks off a fetch (via _rebuild), so there is no window in
+        which to run a normal init before the first _start_imagery."""
+        if getattr(self, "_img_sig", None) is not None:
+            return
+        self._img_sig = _ImagerySignals()
+        self._img_sig.ready.connect(self._on_imagery_ready)
+        self._img_token = 0
+        self._img_want = None      # what the draped imagery currently shows
+
+    def _start_imagery(self, worker, loading="Loading current imagery…"):
+        """Run `worker(token)` off-thread; it returns (pairs, caption) where
+        `pairs` is [(MapPanel, QImage), …] to drape. Deferred until the panel is
+        first shown (_EmbeddedMixin._gate), and superseded results are dropped."""
+        self._imagery_init()
+
+        def _go():
+            self._img_token += 1
+            token = self._img_token
+            self._last_preview_at = time.monotonic()
+            self._set_caption(base=loading)
+            sig = self._img_sig
+
+            def _work():
+                try:
+                    out = worker(token)
+                except Exception as e:          # never take the panel down
+                    out = ([], f"Live imagery unavailable ({type(e).__name__}).")
+                pairs, cap = out or ([], "Live imagery unavailable.")
+                try:
+                    sig.ready.emit(pairs, cap, token)
+                except Exception:
+                    pass                        # panel already torn down
+            threading.Thread(target=_work, daemon=True).start()
+        self._gate("imagery", _go)
+
+    def _emit_imagery(self, pairs, caption, token):
+        """Worker-thread helper for multi-map fetches (the radar insets): drape
+        what has landed so far without waiting for the rest."""
+        try:
+            self._img_sig.ready.emit(pairs, caption, token)
+        except Exception:
+            pass
+
+    def _on_imagery_ready(self, pairs, caption, token):
+        if token != getattr(self, "_img_token", -1):
+            return                              # a newer fetch supersedes this
+        try:
+            self.readout.isVisible()            # touch: raises if deleted
+        except RuntimeError:
+            return
+        for panel, qimg in (pairs or []):
+            if panel is None or getattr(panel, "_cancelled", False):
+                continue                        # a rebuild replaced that map
+            try:
+                panel.set_imagery(qimg)
+            except RuntimeError:
+                pass                            # scene.clear() beat us to it
+        if caption:
+            self._set_caption(base=caption)
+
+    # -- caption line under the map ----------------------------------------
+    # Two independent authors: the imagery fetch (source + timestamp) and the
+    # selection (anything the map can't show, e.g. a floater with no box).
+    def _set_caption(self, base=None, note=None):
+        if base is not None:
+            self._cap_base = base
+        if note is not None:
+            self._cap_note = note
+        parts = [p for p in (getattr(self, "_cap_base", ""),
+                             getattr(self, "_cap_note", "")) if p]
+        try:
+            self.preview_cap.setText("\n".join(parts))
+        except RuntimeError:
+            pass
+
+    # -- selection: the box the GUI's combos currently point at -------------
+    def _highlight(self, key):
+        """Mark `key` as the selection, on its map box AND its list row — the
+        side-list-only sectors (full disk, floaters) have no box at all, so the
+        row is the only place their selection can show."""
+        self._sel_key = key
+        for item in self.scene.items():
+            if isinstance(item, SectorBoxItem):
+                item.set_selected(item.key == key)
+        self._mark_side_selected(key)
+
+    def _rehighlight(self):
+        self._highlight(getattr(self, "_sel_key", None))
 
 
 # ---------------------------------------------------------------------------
 # Satellite picker
 # ---------------------------------------------------------------------------
-class SatSectorMapDialog(_BaseMapDialog):
+class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     """Pick (bird, sector) on a map. `satellites` is the GUI's SATELLITES dict
     ({bird: {'pos':…, 'sectors': {label: key}}}); picked_bird/picked_label
     match the Bird/Sector combo texts so the GUI can setCurrentText() them."""
@@ -1562,7 +1999,7 @@ class SatSectorMapDialog(_BaseMapDialog):
         self._meso_sig.ready.connect(self._on_meso_ready)
         self._meso_token = 0          # bumped per rebuild to drop stale fetches
         self._geo_panel = None
-        self._install_preview("CURRENT VIEW")
+        self._install_caption()
         self._rebuild()
 
     def on_pick(self, key, label):
@@ -1615,11 +2052,18 @@ class SatSectorMapDialog(_BaseMapDialog):
                              for label, key in info.get("sectors", {}).items()
                              if "meso" in key and self.extents.get(key) is None}
 
+        # Every box on the map also gets a row (see SideButton): the sectors
+        # overlap so heavily that hunting a buried one with the cursor means
+        # knowing it is there and right-clicking the stack.
+        if geo:
+            self._add_side_header("SECTORS")
+            for key, (label, _box) in geo.items():
+                self._add_side_button(key, label)
         if side:
             self._add_side_header("FULL DISK / FLOATERS")
             for key, label in side:
                 self._add_side_button(key, label)
-        self.side_scroll.setVisible(bool(side))
+        self.side_scroll.setVisible(bool(geo or side))
         self.side_box.addStretch(1)
         self.view.fit_all()
 
@@ -1647,24 +2091,86 @@ class SatSectorMapDialog(_BaseMapDialog):
             return "meteosat-0deg"
         return None
 
+    @staticmethod
+    def _imagery_ids_for_bird(bird):
+        """Satellites to draw for `bird`, primary first (fetch_map_imagery then
+        routes each to SLIDER or EUMETView). The composite birds get both of
+        their disks: their sector maps reach past either satellite's limb on
+        their own (North America from 75°W, the Atlantic from 75°W+0°), so a
+        single disk would leave half the map bare."""
+        b = (bird or "").lower()
+        if "composite" in b:
+            if "meteosat" in b:
+                return ["goes-19", "meteosat-0deg"]
+            if "east" in b and "west" in b:
+                return ["goes-19", "goes-18"]
+        one = SatSectorMapDialog._slider_id_for_bird(bird)
+        return [one] if one else []
+
     def _start_bird_preview(self, bird):
-        sat_id = self._slider_id_for_bird(bird)
-        if sat_id is None:
-            self._start_preview(lambda: (None, "No live preview for this bird."))
+        """Called at the end of every _rebuild: drape this bird's live disk over
+        the sector map that was just built."""
+        self._rehighlight()
+        self._refresh_imagery()
+
+    def _refresh_imagery(self, force=False):
+        bird = self.bird_combo.currentText()
+        panel = self._geo_panel
+        if panel is None:
+            self._set_caption(
+                base="This bird has no fixed-geography sectors \u2014 pick a "
+                     "full-disk or floater view from the list.")
             return
+        ids = self._imagery_ids_for_bird(bird)
+        if not ids:
+            self._set_caption(
+                base="No live imagery for this bird \u2014 the NRL microwave "
+                     "floaters are polar orbiters.")
+            return
+        want = (tuple(ids), tuple(round(v, 3) for v in panel.extent))
+        fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
+                 <= self._STALE_S)
+        # The panel identity is part of "already showing this": Himawari-9 and
+        # Himawari-9 (SLIDER) carry the same sector boxes, so a switch between
+        # them rebuilds the scene without changing the bird's ids or extent --
+        # and the FRESH MapPanel would otherwise be left bare.
+        if (not force and want == getattr(self, "_img_want", None) and fresh
+                and getattr(self, "_img_panel", None) is panel):
+            return
+        self._img_want, self._img_panel = want, panel
+        ext = list(panel.extent)
+        out_w, out_h = panel.width, panel.height
 
-        def _work():
-            # zoom 0 = SLIDER's single lowest-res tile: one HTTP GET for a whole
-            # disk, which is all a 300 px thumbnail can show anyway.
-            import sat as _sat
-            out = _sat.fetch_himawari_geocolor(zoom=0, slider_sat=sat_id,
-                                               product="geocolor")
-            if not out:
-                return (None, "Live imagery unavailable right now.")
-            arr, ts = out
-            return (_qimage_from_array(arr), f"GeoColor · {ts}")
+        def _work(_token):
+            merged, ts, used, sources = None, "", [], []
+            for sid in ids:
+                got = fetch_map_imagery(sid, ext, out_w, out_h)
+                if not got:
+                    continue
+                arr, stamp, source = got
+                used.append(sid)
+                sources.append(source)
+                ts = ts or stamp
+                if merged is None:
+                    merged = arr
+                else:
+                    # Second disk fills only what the first couldn't see: the
+                    # composite birds' maps run past one satellite's limb.
+                    gap = merged[:, :, 3] == 0
+                    merged[gap] = arr[gap]
+            if merged is None:
+                return ([], "Live imagery unavailable right now.")
+            cap = f"{bird} \u00b7 {' + '.join(sources)} \u00b7 {ts}{_frame_age_note(ts)}"
+            missing = [i for i in ids if i not in used]
+            if len(used) > 1:
+                cap += "  \u00b7  blended at the limb"
+            elif missing:
+                cap += f"  \u00b7  {used[0]} only ({', '.join(missing)} unavailable)"
+            if any(s in _EUMETVIEW_LAYERS for s in used):
+                cap += "\n" + _eumetsat_credit()
+            return ([(panel, _qimage_from_array(merged))], cap)
 
-        self._start_preview(_work, loading=f"Loading {sat_id} full disk…")
+        self._start_imagery(_work, loading=f"Loading {bird} imagery\u2026")
 
     # -- live mesoscale-floater positions (fetched off-thread from S3) -----
     def _start_meso_fetch(self, bird):
@@ -1778,7 +2284,7 @@ def _city_gazetteer():
     return _CITY_GAZ
 
 
-class RadarMapDialog(_BaseMapDialog):
+class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     """Pick an MRMS region: CONUS map with the SPC sector boxes + chase alley,
     and the OCONUS domains (Alaska/Hawaii/PR/Guam) as COD-style insets below.
     picked_key is the radar_mrms.py region key (== the GUI combo text) — OR,
@@ -1813,7 +2319,6 @@ class RadarMapDialog(_BaseMapDialog):
         self.top_row.addWidget(QLabel("Sub-sectors:"))
         self.top_row.addWidget(self.grid_combo)
         self.top_row.addStretch(1)
-        self.side_scroll.setVisible(False)
         self._quad_items, self._quads = [], {}
 
         conus_boxes, insets = {}, []
@@ -1855,6 +2360,9 @@ class RadarMapDialog(_BaseMapDialog):
                 parents.append((key, label, box))
 
         x, y = 0.0, self._main.height + 26.0
+        # Kept so the live echoes can be draped on the insets too, not just on
+        # the CONUS map.
+        self._inset_panels = []
         for key, label, box in parents:
             ippd = 240.0 / max(box[1] - box[0], 3.0)
             boxes = {key: (label, box)}
@@ -1862,79 +2370,125 @@ class RadarMapDialog(_BaseMapDialog):
                 boxes[ckey] = (clabel, cbox)
             panel = MapPanel(self.scene, self, box, boxes, ippd, origin=(x, y),
                              title=label)
+            self._inset_panels.append((key, label, list(box), panel))
             x += panel.width + 18.0
+        self._side_regions = ([(k, v[0]) for k, v in conus_boxes.items()],
+                              [(k, l) for k, l, _b in parents]
+                              + [(k, l) for kids in children.values()
+                                 for k, l, _b in kids])
+        self._rebuild_side_list()
         self.view.fit_all()
 
-        self._install_preview("CURRENT ECHOES")
+        self._install_caption()
         self._start_radar_preview()
-        self._prewarm_oconus_grids(parents)
-
-    def _prewarm_oconus_grids(self, parents):
-        """Fetch the OCONUS mosaics in the background at dialog open.
-
-        Without this the FIRST hover on an Alaska/Hawaii/PR/Guam box costs ~7 s
-        (a RainViewer fetch plus a cold cartopy basemap) before anything shows.
-        They're only a handful of tiles each, they're bounded by the same
-        _MAX_EXTRA_GRIDS cap, and _grid_for dedupes -- so by the time the cursor
-        reaches one it's usually already cached. Serial on one daemon thread so
-        it never competes with the CONUS preview the user is waiting on.
-
-        PARENT extents only. The ak_* sub-sectors all sit inside the alaska
-        mosaic, so warming that one covers every one of them -- feeding the full
-        inset list here instead burns the cap on Alaska's children and leaves
-        Hawaii, PR and Guam cold."""
-        boxes = [list(b) for _k, _l, b in parents]
-        if not boxes:
-            return
-
-        def _work():
-            for box in boxes[:self._MAX_EXTRA_GRIDS]:
-                if not self._alive:
-                    return
-                try:
-                    self._grid_for(box)
-                except Exception:
-                    pass                # best-effort warmth, never fatal
-
-        threading.Thread(target=_work, daemon=True).start()
 
     def _start_radar_preview(self):
-        """One low-zoom RainViewer mosaic over CONUS, so the region is picked
-        against where the echoes actually are.
+        """Called at the end of __init__: one RainViewer mosaic, drawn as the
+        CONUS map itself, with the OCONUS insets filled in behind it.
 
         RainViewer, not MRMS: the MRMS path renders from GRIB (a multi-second
-        download + decode per region), which is far too heavy to run on dialog
-        open. RainViewer already backs radar_world.py and serves a pre-rendered
-        tile mosaic. ONE fetch per open -- the service publishes a request
-        ceiling and 429s past it, so this must not follow the cursor. Hovering a
-        sector re-crops the grid cached here, with no further network."""
-        extent = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
+        download + decode per region), far too heavy to run on open. RainViewer
+        already backs radar_world.py and serves a pre-rendered tile mosaic."""
         self._rv_cache = None
         self._rv_time = 0.0
         self._rv_extra = []
         self._rv_lock = threading.Lock()
+        self._refresh_imagery()
 
-        def _work():
-            # zoom 4, not 3: 8 tiles instead of 4 (still trivial against the
-            # request ceiling) but 35 px/deg instead of 17, which is what makes
-            # the per-sector crops legible -- a 7-deg sector lands at ~245 px,
-            # filling the pane. The decoded grid is cached so hovering a sector
-            # re-crops LOCALLY and never touches the network again.
-            got = self._fetch_rv_mosaic(extent, 4)
+    def _refresh_imagery(self, force=False):
+        main = getattr(self, "_main", None)
+        if main is None:
+            return
+        ext = list(main.extent)
+        want = tuple(round(v, 3) for v in ext)
+        fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
+                 <= self._STALE_S)
+        if not force and want == getattr(self, "_img_want", None) and fresh:
+            return
+        self._img_want = want
+        out_w, out_h = main.width, main.height
+
+        def _work(token):
+            # zoom 4 = ~23 px/deg, which lands the 63-deg CONUS map at ~1450 px
+            # -- the map panel's own width. Zoom 5 would quadruple the tile
+            # count against RainViewer's published ceiling for no visible gain.
+            got = self._fetch_rv_mosaic(ext, 4)
             if got is None:
-                return (None, "RainViewer returned no recent frames.")
-            self._rv_cache = got
-            self._rv_time = time.monotonic()
+                return ([], "RainViewer returned no recent frames.")
+            self._rv_cache, self._rv_time = got, time.monotonic()
             lon_c, lat_c, rgba, ts = got
-            shaded = _recolor_rainviewer(rgba)
-            comp = _composite_over_basemap(
-                shaded, lon_c, lat_c, extent,
-                ppd=_preview_ppd(extent, target_px=float(self._preview_px())))
-            return (_qimage_from_array(comp if comp is not None else shaded),
-                    f"RainViewer composite · {ts}\nPreview only — picking a "
-                    f"region renders the full NOAA MRMS mosaic.")
+            arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
+                                          lon_c, lat_c, ext, out_w, out_h)
+            if arr is None:
+                return ([], "Live echoes unavailable right now.")
+            # Deliver the CONUS map NOW and let the four OCONUS insets land
+            # behind it -- holding it back for their fetches would leave the
+            # map the user is actually looking at empty for seconds.
+            self._emit_imagery(
+                [(main, _qimage_from_array(arr))],
+                f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
+                f"sector boxes.\nPicking a region renders the full NOAA MRMS "
+                f"mosaic.", token)
+            self._fill_insets(token)
+            return ([], "")               # everything already delivered
 
-        self._start_preview(_work, loading="Loading current echoes…")
+        self._start_imagery(_work, loading="Loading current echoes\u2026")
+
+    def _fill_insets(self, token):
+        """Drape the OCONUS insets (Alaska / Hawaii / PR / Guam), each from its
+        own one-shot RainViewer grid and drawn as it lands. Worker-thread only,
+        and bounded by _grid_for's per-dialog cap."""
+        for _key, _label, box, panel in list(getattr(self, "_inset_panels", [])):
+            if not self._alive or token != getattr(self, "_img_token", 0):
+                return                    # dialog gone, or a newer refresh won
+            if getattr(panel, "_cancelled", False):
+                continue
+            try:
+                got = self._grid_for(box,
+                                     zoom=self._rv_zoom_for(box, panel.width),
+                                     max_age=self._STALE_S)
+                if got is None:
+                    continue
+                lo, la, rgba, _ts = got
+                arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
+                                              lo, la, box,
+                                              panel.width, panel.height)
+                if arr is None:
+                    continue
+                self._emit_imagery([(panel, _qimage_from_array(arr))], "", token)
+            except Exception:
+                continue                  # one dead inset never blocks the rest
+
+    @staticmethod
+    def _rv_zoom_for(extent, target_px=440):
+        """Slippy zoom that renders `extent` near target_px wide (512-px
+        RainViewer tiles, 2^z across 360 deg), clamped to radar_world's 3..7."""
+        span = max(0.5, float(extent[1]) - float(extent[0]))
+        z = math.ceil(math.log2(max(1.0, target_px * 360.0 / (512.0 * span))))
+        return max(3, min(7, int(z)))
+
+    def _rebuild_side_list(self):
+        """One row per box on the map, CONUS then OCONUS then whatever
+        sub-sector grid is switched on. Rebuilt rather than patched because the
+        Sub-sectors combo can add or drop a hundred cells at a time."""
+        self._clear_side()
+        self._side_buttons = {}
+        conus, oconus = getattr(self, "_side_regions", ([], []))
+        if conus:
+            self._add_side_header("CONUS")
+            for key, label in conus:
+                self._add_side_button(key, label)
+        if oconus:
+            self._add_side_header("OCONUS")
+            for key, label in oconus:
+                self._add_side_button(key, label)
+        if getattr(self, "_quads", None):
+            self._add_side_header(f"SUB-SECTORS ({len(self._quads)})")
+            for key in self._quads:
+                self._add_side_button(key, self._quad_labels.get(key, key))
+        self.side_box.addStretch(1)
+        self.side_scroll.setVisible(True)
+        self._mark_side_selected(getattr(self, "_sel_key", None))
 
     @staticmethod
     def _fetch_rv_mosaic(extent, zoom=4):
@@ -1954,71 +2508,6 @@ class RadarMapDialog(_BaseMapDialog):
         lon_c, lat_c, rgba = _rw._stitch_tiles(host, last["path"], extent, zoom)
         return (_np.asarray(lon_c, dtype=float),
                 _np.asarray(lat_c, dtype=float), rgba, ts)
-
-    # -- per-sector preview on hover -------------------------------------
-    # Cropped from the mosaic _start_radar_preview already cached, so this is
-    # pure local work: no RainViewer request follows the cursor. Debounced so a
-    # sweep across the map doesn't queue a basemap render per box it grazes.
-    _HOVER_DEBOUNCE_MS = 350
-
-    def on_hover(self, item):
-        super().on_hover(item)
-        if not getattr(self, "_preview_installed", False):
-            return
-        t = getattr(self, "_hover_timer", None)
-        if t is not None:
-            t.stop()
-        key = getattr(item, "key", None)
-        extent = getattr(item, "extent", None)
-        label = getattr(item, "label", "")
-        if extent is None or getattr(self, "_rv_cache", None) is None:
-            return
-        if key == getattr(self, "_preview_key", None):
-            return                      # already showing this one
-        self._debounce("_hover_timer", self._HOVER_DEBOUNCE_MS,
-                       lambda: self._show_sector_preview(key, label,
-                                                         list(extent)))
-
-    def _show_sector_preview(self, key, label, extent):
-        cache = getattr(self, "_rv_cache", None)
-        if cache is None:
-            return
-        lon_c, lat_c, rgba, ts = cache
-        self._preview_key = key
-
-        def _work():
-            import numpy as _np
-            lo = _np.asarray(lon_c, dtype=float)
-            la = _np.asarray(lat_c, dtype=float)
-            W, E, S, N = extent
-            jx = _np.where((lo >= W) & (lo <= E))[0]
-            iy = _np.where((la >= S) & (la <= N))[0]
-            _lo, _la, _rgba, _ts = lo, la, rgba, ts
-            if jx.size < 4 or iy.size < 4:
-                # Outside the cached grid -- an OCONUS inset (Alaska, Hawaii,
-                # PR, Guam) sits far from the CONUS fetch. RainViewer IS global,
-                # so fetch that box once and keep it. Bounded on purpose: one
-                # fetch per distinct area, at most _MAX_EXTRA_GRIDS per dialog,
-                # and only after the cursor has settled -- this must never turn
-                # into a request per hover.
-                got = self._grid_for(extent)
-                if got is None:
-                    return (None, f"{label}\nLive echoes unavailable here.")
-                _lo, _la, _rgba, _ts = got
-                jx = _np.where((_lo >= W) & (_lo <= E))[0]
-                iy = _np.where((_la >= S) & (_la <= N))[0]
-                if jx.size < 4 or iy.size < 4:
-                    return (None, f"{label}\nLive echoes unavailable here.")
-            sub = _recolor_rainviewer(
-                _np.asarray(_rgba)[iy.min():iy.max() + 1, jx.min():jx.max() + 1])
-            comp = _composite_over_basemap(
-                sub, _lo[jx.min():jx.max() + 1], _la[iy.min():iy.max() + 1],
-                extent,
-                ppd=_preview_ppd(extent, target_px=float(self._preview_px())))
-            img = _qimage_from_array(comp if comp is not None else sub)
-            return (img, f"{label}\nRainViewer · {_ts}")
-
-        self._start_preview(_work, loading=f"Cropping {label}…")
 
     _MAX_EXTRA_GRIDS = 5        # OCONUS domains: alaska / hawaii / pr / guam
 
@@ -2126,7 +2615,9 @@ class RadarMapDialog(_BaseMapDialog):
         for it in self._quad_items:
             self.scene.removeItem(it)
         self._quad_items, self._quads = [], {}
+        self._quad_labels = {}
         if not dims:
+            self._rebuild_side_list()
             return
         rows, cols = dims
         ov = 0.10                                   # neighbor overlap = 10% of a cell
@@ -2146,11 +2637,13 @@ class RadarMapDialog(_BaseMapDialog):
                     key = f"q:{pkey}:{cname.lower()}"   # unique per parent+cell
                     label = self._cell_label(qbox)      # named by WHERE it sits
                     self._quads[key] = qbox
+                    self._quad_labels[key] = label
                     item = SectorBoxItem(key, label, qbox,
                                          self._main.rect_for(qbox), self,
                                          dashed=True)
                     self.scene.addItem(item)
                     self._quad_items.append(item)
+        self._rebuild_side_list()
 
     def on_pick(self, key, label):
         if key.startswith("q:"):
@@ -2196,18 +2689,14 @@ class _EmbeddedMixin:
       (Esc / Cancel) is neutralized and the Cancel button hidden.
     - Every live fetch is deferred until the panel is first actually shown:
       the GUI builds all tabs at launch and Evan relaunches constantly, so a
-      hidden panel must cost no network and no heavy imports. _start_preview
+      hidden panel must cost no network and no heavy imports. _start_imagery
       is the chokepoint every imagery path funnels through, so gating it (plus
-      the subclass extras: meso locator, OCONUS pre-warm) covers everything.
+      the meso locator) covers everything.
     - When the panel is shown again later and its imagery has gone stale
-      (>_STALE_S), the current selection is re-previewed, which refetches.
+      (>_STALE_S), _show_selected refetches it.
     """
 
     _STALE_S = 600.0
-    _preview_expand = True      # preview pane grows with the tab's height
-    _PREVIEW_W = 440            # floor; _apply_preview_width scales it up
-    _PREVIEW_W_MAX = 640        # cap for the window-scaled preview width
-    _side_elide_px = 380        # side buttons are as wide as the preview here
 
     def _embed_init(self, on_picked):
         self._on_picked_cb = on_picked
@@ -2219,19 +2708,6 @@ class _EmbeddedMixin:
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
-        # Fold the side list ("FULL DISK / FLOATERS") under the preview pane:
-        # its old 230 px column goes to the MAP instead, and the short list
-        # (never more than ~6 entries on the satellite birds) scrolls in the
-        # right column. The radar dialog hides side_scroll, so this is a
-        # no-op visual there.
-        if getattr(self, "_preview_col", None) is not None:
-            self._mid.removeWidget(self.side_scroll)
-            self.side_scroll.setFixedWidth(self._preview_px())
-            self.side_scroll.setMinimumHeight(0)
-            self.side_scroll.setMaximumHeight(200)
-            self._preview_col.addWidget(self.side_scroll)
-            self._side_in_column = True
-
     # -- dialog-close semantics removed ----------------------------------
     def accept(self):
         info = {"key": self.picked_key, "label": self.picked_label,
@@ -2257,19 +2733,10 @@ class _EmbeddedMixin:
         else:
             self.__dict__.setdefault("_pend", {})[name] = thunk
 
-    def _start_preview(self, worker, loading="Loading current imagery…"):
-        def _go():
-            self._last_preview_at = time.monotonic()
-            _BaseMapDialog._start_preview(self, worker, loading)
-        self._gate("preview", _go)
-
     def showEvent(self, ev):
         super().showEvent(ev)
         if not getattr(self, "_live", False):
             self._live = True
-            # size the preview to the real window BEFORE the queued fetches
-            # run, so they target the right pixel width from the start
-            self._apply_preview_width()
             pend = self.__dict__.setdefault("_pend", {})
             for thunk in list(pend.values()):
                 try:
@@ -2284,45 +2751,15 @@ class _EmbeddedMixin:
     def _show_selected(self):
         """Re-preview the current selection; panel subclasses implement."""
 
-    # -- window-scaled preview width ---------------------------------------
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if getattr(self, "_preview_installed", False):
-            self._debounce("_pw_timer", 180, self._apply_preview_width)
-
-    def _apply_preview_width(self):
-        """Grow the preview pane with the panel (36% of its width, clamped
-        _PREVIEW_W.._PREVIEW_W_MAX): 'bigger preview' on big windows without
-        starving the map. Always re-renders the on-screen pixmap so height-only
-        resizes rescale it too; the next fetch targets the new width for real
-        sharpness."""
-        if not getattr(self, "_preview_installed", False):
-            return
-        w = max(self._PREVIEW_W,
-                min(self._PREVIEW_W_MAX, int(self.width() * 0.36)))
-        if abs(w - self._preview_px()) >= 24:
-            self._preview_w_dyn = w
-            self._preview_wrap.setFixedWidth(w + 16)
-            self.preview_img.setFixedWidth(w)
-            if getattr(self, "_side_in_column", False):
-                self.side_scroll.setFixedWidth(w)
-        img = getattr(self, "_last_preview_qimg", None)
-        if img is not None:
-            self._render_preview_pixmap(img)
-
 
 class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
     """SatSectorMapDialog as the Satellite tab's always-on side panel.
 
-    The card's Bird combo drives it (set_bird); the panel's own top-row
-    selector is hidden but keeps working underneath, so the dialog's rebuild
-    cascade is untouched. The live pane previews the SELECTED sector
-    (show_sector -- the GUI calls it whenever the Sector combo changes)
-    instead of always the full disk; hovering a boxed sector previews that
-    box once the cursor settles, and leaving the map falls back to the
-    selection."""
-
-    _HOVER_MS = 350
+    The imagery-as-map behaviour lives on the dialog now; what the panel adds
+    is the GUI wiring: the card's Bird combo drives it (set_bird), picks fire a
+    callback instead of closing, fetches wait for first show, and show_sector --
+    which the GUI calls whenever the Sector combo changes -- marks the selected
+    box rather than re-cropping anything."""
 
     def __init__(self, parent=None, satellites=None, current_bird=None,
                  on_picked=None):
@@ -2341,123 +2778,52 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
             self.bird_combo.setCurrentText(bird)      # fires _rebuild
 
     def show_sector(self, key, label):
-        """Preview the sector the GUI's combos have selected."""
+        """Mark the sector the GUI's combos have selected."""
         self._sel = (key, label)
-        self._show_sector(key, label)
+        self._highlight(key)
+        self._set_caption(note=self._sel_note(key, label))
+
+    def _sel_note(self, key, label):
+        """Caption line for a selection the map itself can't show: the full-disk
+        / hemisphere / floater sectors have no fixed box (they're the side-list
+        rows), so without this the panel would look like nothing happened."""
+        if not key or self.extents.get(key) is not None:
+            return ""
+        mb = getattr(self, "_meso_live_boxes", {}).get(key)
+        if mb:
+            return f"{label} · live meso footprint valid {mb[1]}"
+        return f"{label} selected — no fixed box on this map; Generate renders it."
 
     def _show_selected(self):
-        if getattr(self, "_sel", None):
-            self._sat_prev = None                     # force a refresh
-            self._show_sector(*self._sel)
+        self._refresh_imagery(force=True)
+        self._rehighlight()
 
-    # Replace the dialog's whole-disk-on-rebuild preview with the selection.
     def _start_bird_preview(self, bird):
+        SatSectorMapDialog._start_bird_preview(self, bird)
         sel = getattr(self, "_sel", None)
         if sel:
-            info = self.satellites.get(self.bird_combo.currentText(), {})
-            if sel[0] in set(info.get("sectors", {}).values()):
-                self._show_sector(*sel)
-                return
-        self._show_sector(None, "Full disk")
+            self._set_caption(note=self._sel_note(*sel))
 
     def _start_meso_fetch(self, bird):
         self._gate("meso",
                    lambda: SatSectorMapDialog._start_meso_fetch(self, bird))
 
     def _on_meso_ready(self, tagged, data):
-        # Once the live meso boxes land, upgrade an on-screen "full disk"
-        # placeholder for a selected meso to its actual footprint crop.
+        # The live footprints land after the map is up; refresh the caption in
+        # case the selected sector is one of them.
         SatSectorMapDialog._on_meso_ready(self, tagged, data)
         sel = getattr(self, "_sel", None)
         if sel and sel[0] in getattr(self, "_meso_live_boxes", {}):
-            self._sat_prev = None
-            self._show_sector(*sel)
-
-    # -- the sector-aware live preview -------------------------------------
-    def _show_sector(self, key, label, extent=None):
-        bird = self.bird_combo.currentText()
-        sat_id = self._slider_id_for_bird(bird)
-        if sat_id is None:
-            self._sat_prev = None
-            self._start_preview(
-                lambda: (None, "No live preview for this bird — the NRL "
-                               "microwave floaters are polar orbiters."))
-            return
-        note = ""
-        ext = self.extents.get(key) if key else None
-        if ext is None and key:
-            # mesoscale floaters move: crop to where the meso is scanning NOW
-            mb = getattr(self, "_meso_live_boxes", {}).get(key)
-            if mb:
-                ext = list(mb[0])
-                note = f"live meso footprint · valid {mb[1]}"
-        if ext is None and extent is not None:
-            ext = list(extent)        # hover items can carry their own box
-        low = (key or "").lower()
-        hemi = None
-        if ext is None and low.endswith("_nh"):
-            hemi = "n"
-        elif ext is None and low.endswith("_sh"):
-            hemi = "s"
-        if key and ext is None and hemi is None and (
-                "floater" in low or "meso" in low):
-            note = "floater follows the storm — showing the full disk"
-        if "composite" in bird.lower():
-            note = (note + "\n" if note else "") + \
-                "composite bird: GOES side shown"
-        want = (sat_id, key)
-        fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
-                 <= self._STALE_S)
-        if want == getattr(self, "_sat_prev", None) and fresh:
-            return                    # pane already shows (or is fetching) it
-        self._sat_prev = want
-        width = self._preview_px()
-
-        def _work():
-            got = fetch_slider_sector(sat_id, ext, hemi=hemi,
-                                      target_px=width)
-            if not got:
-                return (None, "Live imagery unavailable right now.")
-            arr, ts, note2 = got
-            cap = f"{label} · GeoColor · {ts}"
-            for extra in (note2, note):
-                if extra:
-                    cap += "\n" + extra
-            return (_qimage_from_array(arr), cap)
-
-        self._start_preview(_work, loading=f"Loading {label}…")
-
-    # -- hover: preview the box under the cursor, settle back afterwards ---
-    def on_hover(self, item):
-        _BaseMapDialog.on_hover(self, item)
-        t = getattr(self, "_hover_timer", None)
-        if t is not None:
-            t.stop()
-        key = getattr(item, "key", None)
-        label = getattr(item, "label", "")
-        ext = getattr(item, "extent", None)
-        if item is None or key is None:
-            sel = getattr(self, "_sel", None)
-            if sel:
-                self._debounce("_hover_timer", 700,
-                               lambda: self._show_sector(*sel))
-            return
-        self._debounce("_hover_timer", self._HOVER_MS,
-                       lambda: self._show_sector(
-                           key, label,
-                           extent=list(ext) if ext else None))
+            self._set_caption(note=self._sel_note(*sel))
 
 
 class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
     """RadarMapDialog as the Radar tab's always-on side panel.
 
-    show_region() follows the GUI's continent/sublocation cascade: sectors
-    inside the CONUS mosaic crop the cached grid, OCONUS insets and the
-    worldwide RainViewer regions fetch their own grid once at a span-scaled
-    zoom (so a small region stays sharp in the bigger pane), and the global
-    composite keeps the CONUS view with an explanatory caption. Hover still
-    previews whatever box the cursor settles on, falling back to the
-    selection afterwards."""
+    Drawing the echoes on the map is the dialog's job now; what the panel adds
+    is the GUI wiring. show_region() -- which the GUI calls on every
+    continent/region cascade -- marks the selected box; the worldwide regions
+    (Europe, China, …) have no box on this map and say so in the caption."""
 
     _MAX_EXTRA_GRIDS = 12     # panel lives all session; a few more one-shot grids
 
@@ -2469,142 +2835,25 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
         self._world_extents = {k: list(v[:4])
                                for k, v in load_world_radar_regions().items()}
 
-    def _prewarm_oconus_grids(self, parents):
-        self._gate("prewarm",
-                   lambda: RadarMapDialog._prewarm_oconus_grids(self, parents))
-
-    @staticmethod
-    def _rv_zoom_for(extent, target_px=440):
-        """Slippy zoom that renders `extent` near target_px wide (512-px
-        RainViewer tiles, 2^z across 360°), clamped to radar_world's 3..7."""
-        span = max(0.5, float(extent[1]) - float(extent[0]))
-        z = math.ceil(math.log2(max(1.0, target_px * 360.0 / (512.0 * span))))
-        return max(3, min(7, int(z)))
-
     # -- GUI-driven selection ----------------------------------------------
     def show_region(self, key, extent=None, label=None):
         self._sel = (key, extent, label)
-        self._show_region(key, extent, label)
+        label = label or _RADAR_LABELS.get(key, key or "")
+        self._highlight(key)
+        # Everything the map can't show gets said in the caption instead: the
+        # worldwide RainViewer regions and shift-drawn custom boxes are real
+        # picks, they just aren't boxes on a CONUS+OCONUS map.
+        note = ""
+        if key == "__custom__" and extent:
+            note = f"{label} — {fmt_extent(list(extent[:4]))}"
+        elif key and key not in self._mrms_extents:
+            note = (f"{label} — a worldwide RainViewer region, off this map; "
+                    f"Generate renders it.")
+        self._set_caption(note=note)
 
     def _show_selected(self):
-        if getattr(self, "_sel", None):
-            self._radar_prev = None
-            self._preview_key = None
-            self._show_region(*self._sel)
-
-    def _show_region(self, key, extent=None, label=None):
-        label = label or _RADAR_LABELS.get(key, key or "")
-        if extent is None and key:
-            box = self._mrms_extents.get(key) or self._world_extents.get(key)
-            extent = list(box[:4]) if box else None
-        want = (key, tuple(extent) if extent else None)
-        fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
-                 <= self._STALE_S)
-        if want == getattr(self, "_radar_prev", None) and fresh:
-            return
-        self._radar_prev = want
-        self._preview_key = None
-        wide = extent is not None and (extent[1] - extent[0]) > 100.0
-        if key in (None, "", "conus") or extent is None or wide:
-            cap_extra = ""
-            if wide:
-                cap_extra = (f"\n{label}: too wide to preview — Generate "
-                             f"renders the full worldwide composite.")
-            elif extent is None and key not in (None, "", "conus"):
-                cap_extra = f"\n{label}: no live preview for this region."
-            self._show_base_mosaic(cap_extra)
-            return
-        self._crop_region(key, label, [float(v) for v in extent[:4]])
-
-    def _show_base_mosaic(self, cap_extra=""):
-        conus = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
-
-        def _work():
-            base = getattr(self, "_rv_cache", None)
-            if (base is None or time.monotonic()
-                    - getattr(self, "_rv_time", 0.0) > self._STALE_S):
-                ref = self._fetch_rv_mosaic(conus, 4)
-                if ref is not None:
-                    self._rv_cache, self._rv_time = ref, time.monotonic()
-                    base = ref
-            if base is None:
-                return (None, "RainViewer returned no recent frames.")
-            lon_c, lat_c, rgba, ts = base
-            shaded = _recolor_rainviewer(rgba)
-            comp = _composite_over_basemap(
-                shaded, lon_c, lat_c, conus,
-                ppd=_preview_ppd(conus, target_px=float(self._preview_px())))
-            return (_qimage_from_array(comp if comp is not None else shaded),
-                    f"RainViewer composite · {ts}\nPreview only — picking a "
-                    f"region renders the full NOAA MRMS mosaic." + cap_extra)
-
-        self._start_preview(_work, loading="Loading current echoes…")
-
-    def _crop_region(self, key, label, extent):
-        want_z = self._rv_zoom_for(extent, self._preview_px())
-        conus = list(getattr(self, "_conus_extent", [-125, -66, 24, 50]))
-        pane_w = self._preview_px()
-
-        def _work():
-            import numpy as _np
-            W, E, S, N = extent
-            got = None
-            base = getattr(self, "_rv_cache", None)
-            base_fresh = (time.monotonic()
-                          - getattr(self, "_rv_time", 0.0) <= self._STALE_S)
-            inside = (W >= conus[0] - 0.25 and E <= conus[1] + 0.25
-                      and S >= conus[2] - 0.25 and N <= conus[3] + 0.25)
-            if inside and want_z <= 4:
-                # CONUS-interior crop rides the shared mosaic (refreshed in
-                # place when stale) instead of burning an extra-grid slot.
-                if base is not None and base_fresh:
-                    got = base
-                else:
-                    ref = self._fetch_rv_mosaic(conus, 4)
-                    if ref is not None:
-                        self._rv_cache, self._rv_time = ref, time.monotonic()
-                        got = ref
-                    elif base is not None:
-                        got = base            # stale beats blank
-            if got is None:
-                got = self._grid_for(extent, zoom=want_z,
-                                     max_age=self._STALE_S)
-            if got is None and base is not None:
-                got = base
-            if got is None:
-                return (None, f"{label}\nLive echoes unavailable here.")
-            lo, la, rgba, ts = got
-            jx = _np.where((lo >= W) & (lo <= E))[0]
-            iy = _np.where((la >= S) & (la <= N))[0]
-            if jx.size < 4 or iy.size < 4:
-                return (None, f"{label}\nLive echoes unavailable here.")
-            sub = _recolor_rainviewer(
-                _np.asarray(rgba)[iy.min():iy.max() + 1,
-                                  jx.min():jx.max() + 1])
-            comp = _composite_over_basemap(
-                sub, lo[jx.min():jx.max() + 1], la[iy.min():iy.max() + 1],
-                extent, ppd=_preview_ppd(extent, target_px=float(pane_w)))
-            img = _qimage_from_array(comp if comp is not None else sub)
-            return (img, f"{label}\nRainViewer · {ts}")
-
-        self._start_preview(_work, loading=f"Loading {label}…")
-
-    # -- hover: dialog machinery + settle back to the selection ------------
-    def on_hover(self, item):
-        # Crossing from one box straight into another sends hover(None) then
-        # hover(new): the settle-back timer armed by that None MUST die here,
-        # or it fires 700 ms later and stomps the new box's crop with the
-        # selected view (reported as "sub-sector hover shows CONUS").
-        t = getattr(self, "_hover_out_timer", None)
-        if t is not None:
-            t.stop()
-        RadarMapDialog.on_hover(self, item)
-        if item is not None and getattr(item, "extent", None) is not None:
-            self._radar_prev = None    # pane no longer shows the selection
-            return
-        if item is None and getattr(self, "_radar_prev", None) is None \
-                and getattr(self, "_sel", None):
-            self._debounce("_hover_out_timer", 700, self._show_selected)
+        self._refresh_imagery(force=True)
+        self._rehighlight()
 
 
 # ---------------------------------------------------------------------------
