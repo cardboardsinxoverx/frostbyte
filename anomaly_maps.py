@@ -42,6 +42,15 @@ reuses.
 The map chrome is weather_maps' — cyan geography, glass header, house colorbar —
 so these read as part of the suite rather than as the wave module's ocean charts.
 
+PROJECTION: the two hemispheric regions draw as round polar-stereographic discs
+(the arctic_polar / antarctica_polar canvas), pole at center out to the equator.
+A hemisphere on PlateCarree is the wrong shape for the job — the pattern that
+matters at 70°N is a ring around the pole, and the cylindrical map cuts that
+ring in half at the top edge while inflating it sideways. The disc shows the
+circumpolar vortex as one closed pattern and puts every longitude at an honest
+distance from the pole. The sector regions (CONUS, Europe, global) stay
+rectangular, where PlateCarree is the right answer.
+
 USAGE:  python3 anomaly_maps.py <z500|mslp|t2m> [out.png] --region <name>
         python3 anomaly_maps.py regions
         (out.png BEFORE --region: argparse won't take the optional between the
@@ -62,6 +71,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
+import matplotlib.path as mpath
 import cartopy.crs as ccrs
 
 # House map chrome + the shared field helpers, straight from the main module, so
@@ -69,6 +79,10 @@ import cartopy.crs as ccrs
 # other FrostByte product.
 import weather_maps as wm
 from weather_maps import _nan_gaussian
+try:
+    from fb_watermark import draw_map_watermark
+except Exception:                                             # noqa: BLE001
+    draw_map_watermark = None
 
 log = logging.getLogger("anomaly")
 # Cache + output under the user-writable dirs (fb_paths) so they work in a
@@ -89,10 +103,16 @@ LTM = {  # PSL THREDDS daily long-term-mean climatology
     't2m':  "https://psl.noaa.gov/thredds/dodsC/Datasets/ncep.reanalysis.derived/surface_gauss/air.2m.day.ltm.nc",
 }
 
+# `polar` turns a region into a round stereographic disc instead of a
+# PlateCarree rectangle; its extent's equatorward latitude is the rim (0 = the
+# whole hemisphere, pole to equator), and `lon0` is the meridian that runs
+# vertically. The rest are ordinary rectangular sectors.
 REGIONS = {
     'global': dict(extent=[-180, 180, -70, 75],  name='Global'),
-    'nhem':   dict(extent=[-180, 180, 15, 85],   name='Northern Hemisphere'),
-    'shem':   dict(extent=[-180, 180, -85, -15], name='Southern Hemisphere'),
+    'nhem':   dict(extent=[-180, 180, 0, 90],    name='Northern Hemisphere',
+                   polar='north', lon0=0.0),
+    'shem':   dict(extent=[-180, 180, -90, 0],   name='Southern Hemisphere',
+                   polar='south', lon0=0.0),
     'conus':  dict(extent=[-128, -65, 22, 52],   name='CONUS'),
     'europe': dict(extent=[-30, 45, 30, 72],     name='Europe & N. Atlantic'),
 }
@@ -309,12 +329,13 @@ def _fold(da):
     return da.sortby('longitude').sortby('latitude')
 
 
-def _draw_geo(ax, extent):
+def _draw_geo(ax, extent, res=None):
     """weather_maps' cyan geography at a resolution the domain can afford.
     10m shapefiles on a global extent cost minutes and draw as mush; the ETOPO
     hillshade is likewise pointless once a degree is a couple of pixels."""
     width = extent[1] - extent[0]
-    res = '10m' if width <= 50 else ('50m' if width <= 150 else '110m')
+    if res is None:
+        res = '10m' if width <= 50 else ('50m' if width <= 150 else '110m')
     prev = wm.DRAW_TERRAIN
     if width > 90:
         wm.DRAW_TERRAIN = False
@@ -324,11 +345,155 @@ def _draw_geo(ax, extent):
         wm.DRAW_TERRAIN = prev
 
 
+# --- polar disc canvas ------------------------------------------------------
+def _make_disc(region):
+    """Square figure + round polar-stereographic axis, the arctic_polar /
+    antarctica_polar canvas verbatim so the anomaly discs sit in the same
+    family as the other circumpolar products. Returns (fig, ax, proj)."""
+    r = REGIONS[region]
+    north = r['polar'] == 'north'
+    lon0 = r.get('lon0', 0.0)
+    # The equatorward edge of the disc — the rim circle.
+    rim = r['extent'][2] if north else r['extent'][3]
+    proj = (ccrs.NorthPolarStereo if north else ccrs.SouthPolarStereo)(central_longitude=lon0)
+
+    # Figure height is budgeted to the stack, top to bottom: banner (1.10 in +
+    # 0.14 clear air) / method chip / rim label / disc / rim label / colorbar
+    # row. The rim longitude labels ride 0.042 axes-heights outside the circle,
+    # so the 12 and 6 o'clock ones land at y0 + 1.042h and y0 - 0.042h — they,
+    # not the disc, are what the chip and the colorbar have to clear.
+    fig = plt.figure(figsize=(13, 14.6), facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes([0.045, 0.101, 0.91, 0.7466], projection=proj)
+    ax.set_extent([-180, 180, rim, 90] if north else [-180, 180, -90, rim],
+                  ccrs.PlateCarree())
+
+    # Round boundary, edged in the FrostByte glass accent by the same helper that
+    # frames every rectangular sector map (it recolors the axes' own spines — on
+    # this axes that IS the circle), minus the rectangular spines it force-shows.
+    theta = np.linspace(0, 2 * np.pi, 240)
+    circle = mpath.Path(np.vstack([np.sin(theta), np.cos(theta)]).T * 0.5 + [0.5, 0.5])
+    ax.set_boundary(circle, transform=ax.transAxes)
+    wm.style_axes_blue_border(ax)
+    for _name, _sp in ax.spines.items():
+        if _name != 'geo':
+            _sp.set_visible(False)
+
+    # 50m geography, not the 110m a 360°-wide rectangle would get: on a pole-to-
+    # equator disc the mid-latitude coastlines carry most of the map's area, and
+    # 110m draws Japan and the Med as a smear at this size.
+    _draw_geo(ax, [-180, 180, rim, 90], res='50m')
+
+    # Graticule: lon spokes every 30°, lat rings every 10°. Open intervals — a
+    # ring at the rim itself would double the cyan boundary circle, and listing
+    # -180 in xlocs draws the seam meridian on both branch edges (the two dash
+    # phases interleave into a fake solid radial stripe).
+    ax.gridlines(draw_labels=False, linewidth=1.0, color=wm.GRIDLINE_COLOR,
+                 alpha=0.4, linestyle='--',
+                 ylocs=(np.arange(80, rim, -10) if north else np.arange(-80, rim, 10)),
+                 xlocs=np.arange(-150, 181, 30))
+
+    # Latitude ring labels march outward along the lon0+45 meridian (between two
+    # spokes, so they never sit on a longitude label).
+    _lbl_kw = dict(fontsize=10, color='white', fontweight='bold', zorder=6,
+                   ha='center', va='center', path_effects=wm.TEXT_OUTLINE)
+    rings = range(80, int(rim), -10) if north else range(-80, int(rim), 10)
+    for ring in rings:
+        ax.text(lon0 + 45, ring, f"{abs(ring)}°{'N' if north else 'S'}",
+                transform=ccrs.PlateCarree(), **_lbl_kw)
+
+    # Longitude labels on every 30° spoke, just OUTSIDE the rim. Placement is in
+    # axes coordinates (project the spoke's rim point, take its direction from
+    # the disc center, fix the radius past 0.5) so the labels ride any lon0;
+    # clip_on=False lets them live outside the axes circle.
+    ax.apply_aspect()                       # settle transforms before projecting
+    to_axes = ax.transData + ax.transAxes.inverted()
+    for lon in range(-180, 180, 30):
+        x, y = proj.transform_point(lon, rim, ccrs.PlateCarree())
+        fx, fy = to_axes.transform((x, y))
+        dx, dy = fx - 0.5, fy - 0.5
+        rad = np.hypot(dx, dy) or 1.0
+        lx, ly = 0.5 + dx / rad * 0.542, 0.5 + dy / rad * 0.542
+        lbl = '180°' if abs(lon) == 180 else ('0°' if lon == 0 else
+              (f"{lon}°E" if lon > 0 else f"{abs(lon)}°W"))
+        ax.text(lx, ly, lbl, transform=ax.transAxes, clip_on=False, **_lbl_kw)
+    return fig, ax, proj
+
+
+def _disc_cbar(fig, ax, cf, label, ticks=None):
+    """Horizontal colorbar under the disc, at pixel parity with the engine's
+    add_clean_colorbar — which can't be called here because it hard-anchors its
+    cax at y=0.095, which on this layout is INSIDE the disc. The cax spans the
+    disc's diameter exactly: equal-aspect shrinks the axes box at draw time, so
+    the width is read from the settled position rather than hardcoded."""
+    ax.apply_aspect()
+    pos = ax.get_position()
+    cax = fig.add_axes([pos.x0, 0.0342, pos.width, 0.020])
+    cb = fig.colorbar(cf, cax=cax, orientation='horizontal', extend='both',
+                      extendfrac=0.012)
+    cb.set_label(label, fontsize=13, fontweight='bold', color=wm.GLASS_ACCENT,
+                 labelpad=8, path_effects=wm.TEXT_OUTLINE)
+    cb.ax.xaxis.label.set_path_effects(wm.TEXT_OUTLINE)
+    if ticks is not None:
+        vmin, vmax = cf.get_clim()
+        valid = [t for t in np.asarray(ticks) if vmin <= t <= vmax]
+        cb.set_ticks(valid)
+        cb.ax.set_xticklabels([f'{t:g}' for t in valid],
+                              fontsize=11, fontweight='bold', color='white')
+    cb.ax.tick_params(axis='x', length=0, colors='white', labelsize=11)
+    for tl in cb.ax.get_xticklabels():
+        tl.set_path_effects(wm.TEXT_OUTLINE)
+        tl.set_fontweight('bold')
+        tl.set_color('white')
+    cb.outline.set_edgecolor(wm.GLASS_ACCENT)
+    cb.outline.set_linewidth(1.6)
+    return cb
+
+
+def _close_lon(da):
+    """Repeat the first longitude column at +360 so a full-globe field closes on
+    itself. Folded coords run -180..179.5; without the wrap point the contours
+    on a disc stop short of the dateline and leave a thin empty wedge there."""
+    lon = da.longitude.values
+    if abs((float(lon[-1]) - float(lon[0])) + float(np.median(np.diff(lon))) - 360.0) > 1.0:
+        return da
+    wrap = da.isel(longitude=0).assign_coords(longitude=float(lon[0]) + 360.0)
+    return xr.concat([da, wrap], dim='longitude')
+
+
+def _plot_anom(ax, anom, levels, proj=None):
+    """The fill + isopleths + zero line, shared by both canvases.
+
+    With `proj` set, the lat/lon grid is transformed into the projection's own
+    coordinates first and contoured with NO `transform=`. That sidesteps
+    cartopy's polar branch cut — contourf-with-transform can't close polygons
+    across the projection seam and leaves a radial spoke down one meridian
+    (the same trick as arctic_polar._pcontourf)."""
+    norm = mcolors.BoundaryNorm(levels, ncolors=256, extend='both')
+    lon, lat = np.meshgrid(anom.longitude.values, anom.latitude.values)
+    z = anom.values
+    if proj is None:
+        x, y, kw = lon, lat, dict(transform=ccrs.PlateCarree())
+    else:
+        xy = proj.transform_points(ccrs.PlateCarree(), lon, lat)
+        x, y, kw = xy[..., 0], xy[..., 1], {}
+    fill = ax.contourf(x, y, z, levels=levels, cmap=CMAP, norm=norm,
+                       extend='both', zorder=1.5, **kw)
+    # Zero line + light anomaly contours for the isopleth read.
+    ax.contour(x, y, z, levels=levels, colors='black', linewidths=0.35,
+               alpha=0.4, zorder=2.2, **kw)
+    z0 = ax.contour(x, y, z, levels=[0], colors='white', linewidths=1.4,
+                    zorder=2.4, **kw)
+    z0.set(path_effects=[pe.Stroke(linewidth=2.6, foreground='black'), pe.Normal()])
+    return fill
+
+
 def render(product, region='global', output=None):
     if product not in SPEC:
         raise ValueError(product)
     sp = SPEC[product]
-    extent = REGIONS[region]['extent']
+    r = REGIONS[region]
+    extent = r['extent']
+    polar = r.get('polar')
 
     gfs, cycle, n_used = _fetch_gfs(product, n_cycles=sp['ncyc'])
     clim, native_dlat = _fetch_ltm(product, gfs, cycle)
@@ -338,63 +503,79 @@ def render(product, region='global', output=None):
 
     lo0, lo1, la0, la1 = extent
     anom = anom.sel(longitude=slice(lo0 - 2, lo1 + 2), latitude=slice(la0 - 2, la1 + 2))
+    if polar:
+        anom = _close_lon(anom)
     lmax, step = _auto_scale(product, anom.values)
+    levels = np.arange(-lmax, lmax + step, step)
     log.info("%s/%s: %d cycle(s), smooth sigma %.2f cells, scale +/-%g %s",
              product, region, n_used, sigma, lmax, sp['unit'])
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
-    ax.set_extent(extent, crs=ccrs.PlateCarree())
-
-    _draw_geo(ax, extent)
-
-    gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
-                      alpha=0.4, linestyle='--')
-    gl.top_labels = gl.right_labels = False
-    gl.xlabel_style = wm.LABEL_STYLE
-    gl.ylabel_style = wm.LABEL_STYLE
-
-    _tray = wm.add_map_glass_tray(fig, ax)
-
-    levels = np.arange(-lmax, lmax + step, step)
-    norm = mcolors.BoundaryNorm(levels, ncolors=256, extend='both')
-    fill = ax.contourf(anom.longitude, anom.latitude, anom, levels=levels,
-                       cmap=CMAP, norm=norm, extend='both',
-                       transform=ccrs.PlateCarree(), zorder=1.5)
-    # Zero line + light anomaly contours for the isopleth read.
-    ax.contour(anom.longitude, anom.latitude, anom, levels=levels,
-               colors='black', linewidths=0.35, alpha=0.4,
-               transform=ccrs.PlateCarree(), zorder=2.2)
-    z0 = ax.contour(anom.longitude, anom.latitude, anom, levels=[0],
-                    colors='white', linewidths=1.4,
-                    transform=ccrs.PlateCarree(), zorder=2.4)
-    z0.set(path_effects=[pe.Stroke(linewidth=2.6, foreground='black'), pe.Normal()])
-
-    if region == 'conus':
-        wm.draw_major_cities(ax)
-
-    # Method line, quietly, bottom-left of the map: what was differenced against
-    # what, so nobody has to guess whether this is a snapshot or a daily mean.
+    # Method line: what was differenced against what, so nobody has to guess
+    # whether this is a snapshot or a daily mean.
     cur = (f"GFS {n_used * 6}-h mean analysis ending {cycle:%d %b %HZ}"
            if n_used > 1 else f"GFS {cycle:%d %b %HZ} analysis")
-    ax.text(0.008, 0.012,
-            f"{cur}  −  NCEP 1991–2020 daily normal (DOY "
-            f"{min(cycle.timetuple().tm_yday, 365)}), matched to the "
-            f"{native_dlat:.1f}° climatology scale  |  small cross-system bias",
-            transform=ax.transAxes, fontsize=8.5, color='white',
-            fontweight='bold', va='bottom', ha='left', zorder=10,
-            path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
-            bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
-                      boxstyle='round,pad=0.35', alpha=0.85))
+    method = (f"{cur}  −  NCEP 1991–2020 daily normal (DOY "
+              f"{min(cycle.timetuple().tm_yday, 365)}), matched to the "
+              f"{native_dlat:.1f}° climatology scale  |  small cross-system bias")
+    chip_kw = dict(fontsize=8.5, color='white', fontweight='bold',
+                   va='bottom', ha='left', zorder=10,
+                   path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                   bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
+                             boxstyle='round,pad=0.35', alpha=0.85))
+    cbar_label = f"{sp['cbar']} — 1991–2020 daily mean ({sp['unit']})"
+    title = f"{r['name']} {sp['title']}"
 
-    r = REGIONS[region]
-    wm.draw_glass_map_header(fig, f"{r['name']} {sp['title']}",
-                             cycle.strftime('%d %B %Y %H:%MZ'),
-                             x0=0.08, width=0.86, tray=_tray,
-                             badge_text="FROSTBYTE", ax=ax)
-    wm.add_clean_colorbar(fig, ax, fill,
-                          f"{sp['cbar']} — 1991–2020 daily mean ({sp['unit']})",
-                          ticks=levels[::2])
+    if polar:
+        fig, ax, proj = _make_disc(region)
+        fill = _plot_anom(ax, anom, levels, proj=proj)
+        # Chip above the disc, not inside it: the rectangular map's bottom-left
+        # corner is outside the rim circle here.
+        fig.text(0.045, 0.8905, method, **chip_kw)
+        # HEADER FIRST, WATERMARK SECOND — the order matters here and only here.
+        # draw_map_watermark also paints the anti-tamper background, which is a
+        # full-figure [0,0,1,1] axes. The banner measures its clearance as the
+        # highest axes on the figure when it isn't handed one (`ax=None`, which
+        # is what keeps it from re-anchoring to the equal-aspect disc box), so
+        # a background axes already on the figure reads as content up to y=1:
+        # zero room, and the banner grows the FIGURE by its own height rather
+        # than sitting in the 1.5 inches that were budgeted for it. That growth
+        # was the empty band under the header.
+        wm.draw_glass_map_header(fig, title, cycle.strftime('%d %B %Y %H:%MZ'),
+                                 x0=0.045, width=0.91, tray=None,
+                                 badge_text="FROSTBYTE", ax=None)
+        # The in-map ghost emblem is normally stamped by the header's `ax` hook.
+        # pad_frac=1.5 pulls the corner anchor in along the 225° diagonal so it
+        # lands INSIDE the rim instead of in the empty corner outside it.
+        if draw_map_watermark is not None:
+            try:
+                draw_map_watermark(ax, pad_frac=1.5)
+            except Exception as _e:                           # noqa: BLE001
+                log.warning("watermark skipped: %s", _e)
+        _disc_cbar(fig, ax, fill, cbar_label, ticks=levels[::2])
+    else:
+        fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+        ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+        ax.set_extent(extent, crs=ccrs.PlateCarree())
+
+        _draw_geo(ax, extent)
+
+        gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=wm.GRIDLINE_COLOR,
+                          alpha=0.4, linestyle='--')
+        gl.top_labels = gl.right_labels = False
+        gl.xlabel_style = wm.LABEL_STYLE
+        gl.ylabel_style = wm.LABEL_STYLE
+
+        _tray = wm.add_map_glass_tray(fig, ax)
+        fill = _plot_anom(ax, anom, levels)
+
+        if region == 'conus':
+            wm.draw_major_cities(ax)
+
+        ax.text(0.008, 0.012, method, transform=ax.transAxes, **chip_kw)
+        wm.draw_glass_map_header(fig, title, cycle.strftime('%d %B %Y %H:%MZ'),
+                                 x0=0.08, width=0.86, tray=_tray,
+                                 badge_text="FROSTBYTE", ax=ax)
+        wm.add_clean_colorbar(fig, ax, fill, cbar_label, ticks=levels[::2])
 
     out = output or os.path.join(OUTPUT_DIR, f"anomaly_{product}_{region}.png")
     buf = io.BytesIO()
@@ -413,7 +594,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.product == 'regions':
         for k, v in REGIONS.items():
-            print(f"  {k:8s} {str(v['extent']):26s} {v['name']}")
+            tag = f" [{v['polar']} polar disc]" if v.get('polar') else ""
+            print(f"  {k:8s} {str(v['extent']):26s} {v['name']}{tag}")
         return
     render(args.product, region=args.region, output=args.output)
 
