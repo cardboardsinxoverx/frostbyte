@@ -71,7 +71,7 @@ try:
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "sector_maps")
 except Exception:
     CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
-_PAL_VERSION = 3   # bump to invalidate cached basemaps after a palette change
+_PAL_VERSION = 4   # bump to invalidate cached basemaps after a palette change
 
 
 # ---------------------------------------------------------------------------
@@ -97,16 +97,27 @@ def _load_palette():
         # basemap fills (slightly deeper than the GUI surfaces so cyan pops)
         "m_ocean":   "#0C0E15",
         "m_land":    "#262B38",
-        "m_coast":   "#56627C",
-        "m_border":  "#3D4557",
-        "m_state":   "#303747",
+        # Lines on the bare basemap — what you are looking at before the
+        # imagery lands, past a satellite's limb, and on the region index. They
+        # used to sit within a few percent of the land fill they were drawn on
+        # (#303747 states on #262B38 land), which on a dark panel reads as no
+        # borders at all. Same hierarchy as the over-imagery layer below, one
+        # step quieter because there is nothing bright to compete with.
+        "m_coast":   "#8A97B3",
+        "m_border":  "#C9A46A",
+        "m_state":   "#5E6980",
         "m_grid":    "#20263346",   # RGBA hex (matplotlib accepts #RRGGBBAA)
-        # geography drawn ON TOP of live imagery (embedded panels). The basemap
-        # tones vanish over bright cloud tops, so these run much lighter — the
-        # coastline has to stay readable against a white overshooting top.
-        "m_coast_hi":  "#DCE4F2",
-        "m_border_hi": "#A9B4CA",
-        "m_state_hi":  "#7C879E",
+        # geography drawn ON TOP of live imagery (embedded panels). Nothing at
+        # one brightness survives satellite imagery: a light line disappears
+        # into an overshooting top and a dark one disappears into night ocean.
+        # So each line is drawn twice — a dark halo under a light stroke (see
+        # _render_geo_lines) — and these are the light strokes. National
+        # borders run warm to separate them from the state/province mesh at a
+        # glance, since on a CONUS view most of the lines are states.
+        "m_coast_hi":  "#F2F6FF",
+        "m_border_hi": "#FFD9A8",
+        "m_state_hi":  "#C8D2E6",
+        "m_line_halo": "#0A0D14",
         # live/dynamic sectors (mesoscale floaters) — warm, to stand apart
         # from the cyan fixed sectors and read as "this one moves".
         "amber":     t("warning", "#E7B34D"),
@@ -423,15 +434,18 @@ def _render_basemap(png_path, extent, ppd):
                    facecolor=PAL["m_land"], edgecolor="none", zorder=1)
     ax.add_feature(cfeature.LAKES.with_scale(scale), facecolor=PAL["m_ocean"],
                    edgecolor=PAL["m_coast"], linewidth=0.3, zorder=2)
-    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
-                   edgecolor=PAL["m_coast"], linewidth=0.6, zorder=3)
-    ax.add_feature(cfeature.BORDERS.with_scale(scale),
-                   edgecolor=PAL["m_border"], linewidth=0.45, zorder=3)
+    # States/provinces under the coast and the international borders, so the
+    # shared runs (the 49th parallel, the Great Lakes shore) read as the
+    # heavier line rather than the mesh.
     try:
-        ax.add_feature(cfeature.STATES.with_scale(scale),
-                       edgecolor=PAL["m_state"], linewidth=0.3, zorder=3)
+        ax.add_feature(cfeature.STATES.with_scale(scale), facecolor="none",
+                       edgecolor=PAL["m_state"], linewidth=0.45, zorder=3)
     except Exception:
         pass   # states shapefile unavailable at this scale -- cosmetic only
+    ax.add_feature(cfeature.BORDERS.with_scale(scale),
+                   edgecolor=PAL["m_border"], linewidth=0.7, zorder=3.1)
+    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
+                   edgecolor=PAL["m_coast"], linewidth=0.8, zorder=3.2)
     ax.gridlines(draw_labels=False, xlocs=range(-180, 181, 10),
                  ylocs=range(-90, 91, 10), color=PAL["m_grid"],
                  linewidth=0.35, linestyle=(0, (2, 4)), zorder=4)
@@ -447,25 +461,46 @@ def _render_geo_lines(png_path, extent, ppd):
 
     The embedded panels drape live imagery over the basemap, which buries every
     coastline under the clouds; this is the layer that goes back on top. No land
-    fill and no graticule — over real imagery those would only mute it."""
+    fill and no graticule — over real imagery those would only mute it.
+
+    THREE WEIGHTS, EACH HALOED. Geography over satellite imagery has to survive
+    both extremes in the same frame: a 0.35 px slate line vanishes into a white
+    overshooting top, and a white one vanishes into a sunlit deck just as
+    completely. Every line is therefore drawn as a dark stroke a couple of
+    pixels wider than the light one on top of it, which reads against cloud,
+    land and night ocean alike. Weight carries the hierarchy — coast, then
+    national border, then state/province — and the national borders are warm on
+    top of that, because on a CONUS view almost every line on screen is a state
+    and the international ones are worth telling apart at a glance.
+    """
     import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
     import cartopy.feature as cfeature
 
     fig, ax, scale = _geo_figure(extent, ppd, "none")
     fig.patch.set_alpha(0.0)
     ax.patch.set_alpha(0.0)
-    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
-                   edgecolor=PAL["m_coast_hi"], linewidth=0.7, alpha=0.85,
-                   zorder=3)
-    ax.add_feature(cfeature.BORDERS.with_scale(scale),
-                   edgecolor=PAL["m_border_hi"], linewidth=0.5, alpha=0.8,
-                   zorder=3)
+
+    def _lines(feature, color, lw, halo=1.7, alpha=1.0, z=3):
+        ax.add_feature(
+            feature, facecolor="none", edgecolor=color, linewidth=lw,
+            alpha=alpha, zorder=z,
+            path_effects=[pe.withStroke(linewidth=lw + halo,
+                                        foreground=PAL["m_line_halo"],
+                                        alpha=0.55)])
+
+    # States and provinces first: they are the densest layer, so the coast and
+    # the international borders draw over them where they run together (the
+    # Great Lakes shoreline, the 49th parallel).
     try:
-        ax.add_feature(cfeature.STATES.with_scale(scale),
-                       edgecolor=PAL["m_state_hi"], linewidth=0.35, alpha=0.7,
-                       zorder=3)
+        _lines(cfeature.STATES.with_scale(scale), PAL["m_state_hi"], 0.6,
+               alpha=0.9)
     except Exception:
         pass   # states shapefile unavailable at this scale -- cosmetic only
+    _lines(cfeature.BORDERS.with_scale(scale), PAL["m_border_hi"], 0.9,
+           halo=1.9, z=3.1)
+    _lines(cfeature.COASTLINE.with_scale(scale), PAL["m_coast_hi"], 1.0,
+           halo=1.9, z=3.2)
 
     os.makedirs(os.path.dirname(png_path), exist_ok=True)
     fig.savefig(png_path, dpi=100, transparent=True)
