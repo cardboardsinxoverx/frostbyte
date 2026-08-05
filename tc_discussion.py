@@ -1474,7 +1474,24 @@ def fetch_env_derived(ofcl, cycle, progress=None):
 # read here, and its finding enters the discussion as one more data field that
 # either backend can reason over — absent, like SHIPS or the derived fields,
 # whenever it cannot be had.
-_MW_HIGH = ('color89', 'color91', '89pct', '91pct')     # eyewall detector
+# Eyewall detector, in preference order. The color/PCT composites first: they
+# come off the conical imagers (AMSR2, GMI, SSMIS) at ~5-15 km and resolve an
+# eyewall properly. 89V/89H are the ATMS cross-track channels, added because
+# tcweb's DMSP republish routinely runs half a day behind while a NOAA-20/21
+# pass sits there hours fresher -- on WP122026 the newest composite was 14.7 h
+# old against a 7.0 h ATMS pass.
+#
+# ATMS 89 GHz is a ~16 km footprint, which against a 12 nm RMW is barely one
+# sample across the eye: good enough to say whether a secondary ring exists, not
+# good enough to call moat width or eyewall geometry from.
+#
+# Order here only breaks ties BETWEEN PRODUCTS SHARING A TIMESTAMP -- _mw_pick
+# dedupes on product_date and then sorts by age, so a fresher ATMS pair beats an
+# older composite pair outright. That is the intended trade for an ERC question,
+# where "is a secondary ring there NOW" beats resolving its geometry half a day
+# late, but it does mean the read can get coarser as well as newer. The
+# `resolution` note in the payload is what tells the discussion which it got.
+_MW_HIGH = ('color89', 'color91', '89pct', '91pct', '89V', '89H')
 _MW_LOW = ('color37', '37pct')                          # low-level ring
 
 _MW_SYS = (
