@@ -890,6 +890,41 @@ def env_preflight():
     return False, "cfgrib is installed but xarray has not registered its engine"
 
 
+def _latest_posted_gfs_cycle(want, max_back=4, timeout=20):
+    """The newest GFS run at or before `want` that NOMADS has actually POSTED.
+
+    Returns (cycle, offset_h) -- offset_h being how far `want` sits ahead of that
+    run -- or (None, None) if nothing within `max_back` 6-h steps is up.
+
+    GFS finishes roughly 3.5-5 h after its cycle time, but a best-track fix for
+    the same synoptic hour is posted within minutes of that hour. So a guidance
+    cycle derived from the b-deck (which is what happens when there is no a-deck)
+    routinely names a run NOMADS has not published yet: every tau then 404s and
+    the ENTIRE environment block is lost, which is the single most damaging silent
+    failure in this module. Observed live on 2026-08-05 at 0848Z -- guidance cycle
+    05/06Z, GFS 06Z not yet posted, 0 of 8 taus sampled.
+
+    The caller shifts its forecast hours by offset_h, which leaves VALID TIMES
+    untouched: the 00Z run at f006 is the same moment as the 06Z run at f000. So
+    this costs a little forecast lead time, never correctness of the valid time.
+    """
+    for k in range(max_back + 1):
+        cyc = want - timedelta(hours=6 * k)
+        # One variable, one level, a small box: the cheapest question that still
+        # distinguishes "posted" from "not there" (a 404 comes back as HTML).
+        q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
+             f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000&var_UGRD=on&lev_200_mb=on"
+             f"&subregion=&leftlon=0.00&rightlon=10.00"
+             f"&toplat=10.00&bottomlat=0.00")
+        try:
+            r = requests.get(NOMADS_FILTER + q, headers=_HDRS, timeout=timeout)
+        except Exception:                                     # noqa: BLE001
+            continue
+        if r.status_code == 200 and len(r.content) > 200 and r.content[:1] != b"<":
+            return cyc, int(round((want - cyc).total_seconds() / 3600.0))
+    return None, None
+
+
 def _gfs_env_box(clat, clon, cyc, fhr, timeout=60, errs=None):
     """One GFS forecast subset around (clat, clon) at hour `fhr`: u/v at
     200/300/500/850, RH at 700/500, skin temperature + land mask. Returns
@@ -1201,9 +1236,23 @@ def fetch_env_derived(ofcl, cycle, progress=None):
                              "sst_c", "steering_kt", "steering_toward",
                              "dist_to_land_nm", "nearest_land_name")}
     taus, errs, land_src = [], [], None
+    # Sample the newest GFS run NOMADS has actually posted, not whatever run the
+    # guidance cycle happens to name -- and shift the forecast hours to match, so
+    # every sample keeps its original VALID time. Without this the whole block is
+    # lost whenever the cycle is younger than GFS's ~4 h posting latency.
+    gfs_cyc, off_h = _latest_posted_gfs_cycle(cycle)
+    if gfs_cyc is None:
+        log.warning("derived environment unavailable — no GFS run posted at or "
+                    "before the %s guidance cycle (checked back 24 h)",
+                    cycle.strftime("%Y-%m-%d %HZ"))
+        return None
+    if off_h:
+        log.info("GFS %s not posted yet; sampling the %s run at +%dh so the "
+                 "valid times are unchanged",
+                 cycle.strftime("%d/%HZ"), gfs_cyc.strftime("%d/%HZ"), off_h)
     for f in ofcl:
         tau, la, lo = f["tau_h"], f["lat"], f["lon"]
-        box = _gfs_env_box(la, lo, cycle, tau, errs=errs)
+        box = _gfs_env_box(la, lo, gfs_cyc, tau + off_h, errs=errs)
         if box is None:
             continue
         if progress:
@@ -1249,8 +1298,14 @@ def fetch_env_derived(ofcl, cycle, progress=None):
                         else f" (+{len(uniq) - 1} other reason(s))")
         return None
     return {
-        "cycle": cycle.strftime("%Y-%m-%d %HZ"),
+        # The run actually sampled, which is not always the guidance cycle.
+        "cycle": gfs_cyc.strftime("%Y-%m-%d %HZ"),
         "taus": taus,
+        **({"cycle_note": (
+            f"the {cycle:%d/%HZ} run was not posted yet, so these fields come "
+            f"from the {gfs_cyc:%d/%HZ} GFS run sampled {off_h} h further out. "
+            f"Valid times are identical to the forecast taus; only the model "
+            f"lead time is longer.")} if off_h else {}),
         "method": ("FrostByte-derived from GFS 0.25-deg forecast fields "
                    "sampled along the OFFICIAL track — not SHIPS/STIPS "
                    "output. Shear, RH and steering are 3-7 deg annulus means "
