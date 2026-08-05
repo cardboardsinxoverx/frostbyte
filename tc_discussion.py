@@ -662,7 +662,7 @@ def official_forecast(adeck_rows, cycle):
     return out
 
 
-def guidance_spread(adeck_rows, cycle, ofcl):
+def guidance_spread(adeck_rows, cycle, ofcl, tau_offset_h=0):
     """How far apart the track models are at each tau, and who the outliers are.
 
     Spread is measured as distance from the OFCL position (falling back to the
@@ -672,13 +672,23 @@ def guidance_spread(adeck_rows, cycle, ofcl):
 
     Consensus aids are excluded from the spread — they are averages of the same
     members, so counting them shrinks the apparent disagreement.
+
+    `tau_offset_h` aligns VALID TIMES when the guidance run is older than the
+    analysis the official track is based on: a deck row at tau T from a run
+    `offset` hours back is valid at the same moment as official tau T-offset. So
+    official tau `tau` is compared against deck tau `tau + offset`, never against
+    the same tau number from a different run. Zero for a current deck, which is
+    the ordinary case and leaves this identical to matching on tau directly.
+    Taus that run past the deck's horizon simply drop out — the comparison thins
+    with age instead of silently going wrong.
     """
     ofcl_at = {f['tau_h']: f for f in ofcl}
     out = []
     for tau in TAUS:
         members = {}
+        deck_tau = tau + tau_offset_h
         for r in adeck_rows:
-            if r['cycle'] != cycle or r['tau'] != tau:
+            if r['cycle'] != cycle or r['tau'] != deck_tau:
                 continue
             name = TRACK_MODELS.get(r['tech'])
             if not name or r['tech'] in CONSENSUS_TECHS:
@@ -728,17 +738,21 @@ def guidance_spread(adeck_rows, cycle, ofcl):
     return out
 
 
-def intensity_guidance(adeck_rows, cycle, min_models=2):
+def intensity_guidance(adeck_rows, cycle, min_models=2, tau_offset_h=0):
     """Intensity aids by tau: the range the guidance supports.
 
     min_models=1 is the JTWC-basin fallback — the public WP decks often
     carry a single mapped intensity aid (CHIPS), and quoting one aid beats
-    reporting none; the n_models field keeps the count honest."""
+    reporting none; the n_models field keeps the count honest.
+
+    `tau_offset_h` aligns valid times against an older guidance run; see
+    guidance_spread."""
     out = []
     for tau in TAUS:
         vals = {}
+        deck_tau = tau + tau_offset_h
         for r in adeck_rows:
-            if r['cycle'] != cycle or r['tau'] != tau or not r['vmax']:
+            if r['cycle'] != cycle or r['tau'] != deck_tau or not r['vmax']:
                 continue
             name = INTENSITY_MODELS.get(r['tech'])
             if name:
@@ -754,7 +768,7 @@ def intensity_guidance(adeck_rows, cycle, min_models=2):
     return out
 
 
-def chips_ensemble(adeck_rows, cycle):
+def chips_ensemble(adeck_rows, cycle, tau_offset_h=0):
     """The CHIPS ensemble envelope at each tau, or None.
 
     CHIPS (Emanuel) is a coupled atmosphere-ocean intensity model, so unlike a
@@ -770,8 +784,9 @@ def chips_ensemble(adeck_rows, cycle):
     out = []
     for tau in (0,) + TAUS:
         vals = {}
+        deck_tau = tau + tau_offset_h        # valid-time alignment; see guidance_spread
         for r in adeck_rows:
-            if (r['cycle'] == cycle and r['tau'] == tau
+            if (r['cycle'] == cycle and r['tau'] == deck_tau
                     and r['tech'] in CHIPS_TECHS and r['vmax']):
                 vals.setdefault(r['tech'], r['vmax'])
         if len(vals) < 2:
@@ -916,13 +931,17 @@ def _trim_ships(ships, taus):
 # is what lets the discussion talk about ridges and recurvature with numbers
 # behind it. Pattern follows tc_diagnostics (grib-filter subset -> cfgrib ->
 # 3-7 degree annulus means, which largely excludes the vortex itself).
-# How old the assembled deck's NEWEST cycle may be and still be merged into the
-# guidance. Two synoptic cycles: enough that a plotter run from the last cycle or
-# two still counts, tight enough that the guidance cycle it forces stays close to
-# the current fix (that cycle also drives the GFS sampling and the official-track
-# rebase). Override with FB_SPLICED_MAX_CYCLE_AGE_H.
+# How old the assembled deck's NEWEST cycle may be and still be merged.
+#
+# This was 12 h because an older deck used to drag the GFS environment and the
+# official-track rebase back with it — the guidance cycle and the analysis cycle
+# were the same variable. They are now separate, and the spread is aligned by
+# valid time, so age is no longer a correctness problem and this is purely a
+# usefulness threshold: past a day the run is too far behind the current
+# analysis to be worth quoting, and the long taus have dropped off the deck's
+# horizon anyway. Override with FB_SPLICED_MAX_CYCLE_AGE_H.
 SPLICED_MAX_CYCLE_AGE_H = float(
-    os.environ.get("FB_SPLICED_MAX_CYCLE_AGE_H", "12"))
+    os.environ.get("FB_SPLICED_MAX_CYCLE_AGE_H", "24"))
 
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 _ENV_UV_LEVS = (200, 300, 500, 850)
@@ -2253,6 +2272,7 @@ def gather(storm, microwave=True, infrared=True):
     # enough that the cycle pick is not a backslide; past that, say so and leave
     # the guidance out rather than quietly time-travelling the whole discussion.
     spliced_note = ""
+    stale_deck_h = None          # age of a deck we HAVE but refused, for the note below
     _sp_txt, _sp_age, _sp_path = spliced_adeck(sid)
     if _sp_txt:
         _sp_rows = parse_atcf(_sp_txt)
@@ -2260,6 +2280,7 @@ def gather(storm, microwave=True, infrared=True):
         _cyc_age = ((datetime.now(timezone.utc) - _sp_newest).total_seconds() / 3600.0
                     if _sp_newest else None)
         if _cyc_age is None or _cyc_age > SPLICED_MAX_CYCLE_AGE_H:
+            stale_deck_h = _cyc_age
             P.warn(f"FrostByte's assembled deck ({os.path.basename(_sp_path)}) has "
                    f"aids, but its newest cycle is "
                    f"{'unreadable' if _cyc_age is None else f'{_cyc_age:.1f} h old'}"
@@ -2309,14 +2330,32 @@ def gather(storm, microwave=True, infrared=True):
             f"Nothing posted yet for {sid}: no a-deck (model guidance) and no "
             f"b-deck (best track), so there is no storm history to write from.")
     if not a_rows:
-        guidance_note = ("no model guidance (a-deck) was posted for this cycle, so "
-                         "there is NO track or intensity spread to reason over -- "
-                         "do not describe model agreement, spread or a consensus; "
-                         "work from the best track, the official forecast and the "
-                         "imagery, and say plainly that guidance was unavailable")
-        P.warn(f"no model guidance (a-deck) for {sid} — track and intensity spread "
-               f"omitted; running on the best track, the official forecast and the "
-               f"imagery")
+        # Two very different situations, and saying "no model guidance" for both
+        # reads as a flat contradiction of the staleness warning printed just
+        # above it ("has aids, but ... not merging"). Name which one it is.
+        if stale_deck_h is not None:
+            guidance_note = (
+                f"model guidance for this storm EXISTS but is {stale_deck_h:.0f} h "
+                f"old -- too stale to anchor a discussion written against a fresh "
+                f"advisory, so it was deliberately left out. There is NO current "
+                f"track or intensity spread to reason over: do not describe model "
+                f"agreement, spread or a consensus; work from the best track, the "
+                f"official forecast and the imagery, and say plainly that current "
+                f"guidance was unavailable")
+            P.warn(f"track and intensity spread omitted — the only guidance for "
+                   f"{sid} is {stale_deck_h:.0f} h old (see above). Re-run the "
+                   f"track plotter to refresh it, or raise "
+                   f"FB_SPLICED_MAX_CYCLE_AGE_H to use it as-is. Running on the "
+                   f"best track, the official forecast and the imagery")
+        else:
+            guidance_note = ("no model guidance (a-deck) was posted for this cycle, so "
+                             "there is NO track or intensity spread to reason over -- "
+                             "do not describe model agreement, spread or a consensus; "
+                             "work from the best track, the official forecast and the "
+                             "imagery, and say plainly that guidance was unavailable")
+            P.warn(f"no model guidance (a-deck) posted for {sid} anywhere — track and "
+                   f"intensity spread omitted; running on the best track, the "
+                   f"official forecast and the imagery")
 
     # Newest cycle that actually carries an official track — the last cycle in
     # the deck is sometimes a partial post where only a few aids have landed.
@@ -2325,30 +2364,79 @@ def gather(storm, microwave=True, infrared=True):
     # CARQ-only until the aids land).
     cycles = sorted({r['cycle'] for r in a_rows}, reverse=True)
     if cycles:
-        cycle = next((c for c in cycles
-                      if any(r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == c
-                             for r in a_rows)), None)
-        if cycle is None:
-            def _aid_count(c):
-                return len({TRACK_MODELS[r['tech']] for r in a_rows
-                            if r['cycle'] == c and r['tech'] in TRACK_MODELS
-                            and r['tech'] not in CONSENSUS_TECHS})
-            cycle = next((c for c in cycles if _aid_count(c) >= 2), cycles[0])
+        guidance_cycle = next((c for c in cycles
+                               if any(r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == c
+                                      for r in a_rows)), None)
+        if guidance_cycle is None:
+            # Count independent FAMILIES, not tech ids. FBYT / FBYT-e / FBYT-dry
+            # are three configurations of the same house model, so a cycle
+            # carrying only those is one opinion wearing three hats -- calling it
+            # a 3-model spread overstates the agreement badly. Live case: the
+            # 05/06Z cycle had exactly those three and nothing else, while 05/00Z
+            # carried ECMWF, HAFS-A, DeepMind and GenCast. Before the analysis /
+            # guidance split the newest cycle had to win because it also set the
+            # environment and the official-track base; now that older cycles are
+            # aligned by valid time, the better SUITE can win instead.
+            def _families(c):
+                fam = set()
+                for r in a_rows:
+                    if r['cycle'] != c or r['tech'] in CONSENSUS_TECHS:
+                        continue
+                    name = TRACK_MODELS.get(r['tech'])
+                    if name:
+                        fam.add('FBYT (house)' if '(house)' in name else name)
+                return fam
+            guidance_cycle = next((c for c in cycles if len(_families(c)) >= 2), None)
+            if guidance_cycle is None:
+                # Nothing has a real suite -- fall back to the newest cycle that
+                # has any mapped aid at all, then to the newest cycle outright.
+                guidance_cycle = next((c for c in cycles if _families(c)), cycles[0])
     else:
-        # No deck at all -> anchor on the newest best-track fix, floored to the 6-h
-        # synoptic time, so the warning-parsed official track below still has a sane
-        # base to interpolate onto (and `guidance_cycle` stays a real time).
-        _newest = max((r['cycle'] for r in b_rows), default=datetime.now(timezone.utc))
-        cycle = _newest.replace(hour=(_newest.hour // 6) * 6,
-                                minute=0, second=0, microsecond=0)
+        guidance_cycle = None
 
-    ofcl = official_forecast(a_rows, cycle)
+    # --- ANALYSIS cycle vs GUIDANCE cycle -------------------------------------
+    # These were one variable, and that conflation is what made an older deck
+    # unusable: the guidance run's cycle also drove the GFS environment sampling
+    # and the re-basing of the warning's official track, so quoting yesterday's
+    # aids meant writing the whole discussion about yesterday.
+    #
+    #   analysis_cycle  = how the storm is observed NOW. Bases the official
+    #                     track, the GFS environment and SHIPS.
+    #   guidance_cycle  = which model run the aids came from. The spread only.
+    #
+    # They coincide for a current deck (offset 0), which is the ordinary case and
+    # behaves exactly as before. When the run is older, the spread is aligned by
+    # VALID TIME instead: deck tau T from a run `offset` hours back is the same
+    # moment as official tau T-offset. Both cycles are synoptic, so the offset is
+    # always a whole multiple of 6 h and lands on real deck taus.
+    _newest_fix = max((r['cycle'] for r in b_rows), default=None)
+    _anchor = _newest_fix or guidance_cycle or datetime.now(timezone.utc)
+    analysis_cycle = _anchor.replace(hour=(_anchor.hour // 6) * 6,
+                                     minute=0, second=0, microsecond=0)
+    if guidance_cycle is None:
+        guidance_cycle = analysis_cycle
+    tau_offset_h = int(round(
+        (analysis_cycle - guidance_cycle).total_seconds() / 3600.0))
+    if tau_offset_h < 0:
+        # Deck newer than the newest best-track fix (it happens right after a
+        # model cycle posts). Nothing to re-base: use the deck as the analysis.
+        analysis_cycle, tau_offset_h = guidance_cycle, 0
+
+    # The deck's own OFCL is only "the current official forecast" while the deck
+    # is current; from an older run it is an old advisory, and the live warning
+    # parsed below is the better source.
+    ofcl = official_forecast(a_rows, guidance_cycle) if tau_offset_h == 0 else []
     basin2 = sid[:2]
     agency = 'JTWC' if basin2 in ('WP', 'IO', 'SH') else 'NHC'
     _tail = (f"official track out to "
              f"{max((f['tau_h'] for f in ofcl), default=0)} h" if ofcl
              else "no official track in this deck")
-    P.note(f"guidance cycle {cycle:%Y-%m-%d %HZ} — {_tail}")
+    if tau_offset_h:
+        P.note(f"analysis cycle {analysis_cycle:%d/%HZ}; guidance cycle "
+               f"{guidance_cycle:%d/%HZ} ({tau_offset_h} h older) — aids compared "
+               f"at matching VALID times, not matching taus")
+    else:
+        P.note(f"guidance cycle {guidance_cycle:%Y-%m-%d %HZ} — {_tail}")
 
     P.step(0.16, f"Reading the {agency} advisory and forecast reasoning")
     adv = ("" if agency == 'JTWC'
@@ -2373,7 +2461,7 @@ def gather(storm, microwave=True, infrared=True):
     ofcl_note = ""
     if not ofcl and jtwc_txt:
         base_dtg, jt_ofcl = parse_jtwc_forecast(jtwc_txt, basin2)
-        ofcl = _interp_official(jt_ofcl, base_dtg, cycle, basin2)
+        ofcl = _interp_official(jt_ofcl, base_dtg, analysis_cycle, basin2)
         if ofcl:
             ofcl_note = (f"official forecast parsed from the JTWC warning "
                          f"(base {base_dtg}Z) and interpolated to the "
@@ -2391,22 +2479,23 @@ def gather(storm, microwave=True, infrared=True):
     P.step(0.22, "Working the track and intensity guidance spread")
     # Hoisted out of the returned dict purely so the run can say how many aids
     # it actually found — a thin deck is the usual reason a discussion hedges.
-    track = guidance_spread(a_rows, cycle, ofcl)
-    intens = intensity_guidance(a_rows, cycle)
-    intens_cycle, intens_note = cycle, ""
+    track = guidance_spread(a_rows, guidance_cycle, ofcl, tau_offset_h=tau_offset_h)
+    intens = intensity_guidance(a_rows, guidance_cycle, tau_offset_h=tau_offset_h)
+    intens_cycle, intens_note = guidance_cycle, ""
     if not intens:
         c2 = next((c for c in cycles
                    if any(r['cycle'] == c and r['tech'] in INTENSITY_MODELS
                           for r in a_rows)), None)
         if c2 is not None:
-            intens = intensity_guidance(a_rows, c2, min_models=1)
-            if intens and c2 != cycle:
+            intens = intensity_guidance(a_rows, c2, min_models=1,
+                                        tau_offset_h=tau_offset_h)
+            if intens and c2 != guidance_cycle:
                 intens_cycle = c2
                 intens_note = (f"intensity aids are from the "
                                f"{c2:%d/%HZ} cycle — the track guidance "
                                f"cycle carried none")
     # CHIPS members ride the same cycle as the deterministic CHIP run.
-    chips = chips_ensemble(a_rows, intens_cycle)
+    chips = chips_ensemble(a_rows, intens_cycle, tau_offset_h=tau_offset_h)
     if track:
         P.note(f"track spread from {max(t['n_models'] for t in track)} aids — "
                f"{track[-1]['spread_nm']} nm at {track[-1]['tau_h']} h")
@@ -2422,7 +2511,7 @@ def gather(storm, microwave=True, infrared=True):
     # because only it covers the JTWC basins and only it has steering flow.
     if agency == 'NHC':
         P.step(0.26, "Fetching the SHIPS diagnostics")
-    ships = fetch_ships(sid, cycle)
+    ships = fetch_ships(sid, analysis_cycle)
     if agency == 'NHC':
         P.note("SHIPS read" if ships
                else "no SHIPS file posted for this cycle")
@@ -2440,7 +2529,7 @@ def gather(storm, microwave=True, infrared=True):
                f"Sampling the GFS environment — {tau} h "
                f"({_seen[0]}/{_n_tau} forecast hours)")
 
-    env = fetch_env_derived(ofcl, cycle, progress=_env_progress)
+    env = fetch_env_derived(ofcl, analysis_cycle, progress=_env_progress)
     if env:
         P.note("shear, mid-level RH, SST and steering at "
                f"{len(env.get('taus') or ())} forecast hours")
@@ -2503,7 +2592,8 @@ def gather(storm, microwave=True, infrared=True):
                             'CP': 'central Pacific', 'WP': 'western Pacific',
                             'IO': 'north Indian Ocean',
                             'SH': 'Southern Hemisphere'}.get(basin2, basin2)},
-        'guidance_cycle': cycle.strftime("%Y-%m-%d %HZ"),
+        'guidance_cycle': guidance_cycle.strftime("%Y-%m-%d %HZ"),
+        'analysis_cycle': analysis_cycle.strftime("%Y-%m-%d %HZ"),
         'observed': obs,
         'current_from_advisory': {
             'lat': cur['lat'], 'lon': cur['lon'],
@@ -2573,6 +2663,20 @@ def gather(storm, microwave=True, infrared=True):
         # Where the aids came from, when some of them are FrostByte's own splice
         # rather than the public deck — the reader should be able to tell.
         **({'guidance_source_note': spliced_note} if spliced_note else {}),
+        # An older guidance run is usable but must never read as current. The
+        # spread below is aligned by VALID TIME, so it is directly comparable to
+        # the official track — it is just an older model run, with less recent
+        # data in it, and it thins out at the long taus.
+        **({'guidance_lag_note': (
+            f"the track and intensity spread come from the "
+            f"{guidance_cycle:%d/%HZ} model run, {tau_offset_h} h older than the "
+            f"{analysis_cycle:%d/%HZ} analysis this discussion is written against. "
+            f"They are matched to the official track by VALID TIME, so the "
+            f"comparisons are sound, but the models had {tau_offset_h} h less "
+            f"information. Say the guidance is from an older run; do not present "
+            f"it as this cycle's. The environment, the official forecast and the "
+            f"current state are all from the {analysis_cycle:%d/%HZ} analysis.")}
+           if tau_offset_h else {}),
     }
 
 
