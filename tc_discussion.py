@@ -978,8 +978,8 @@ def env_preflight():
     return False, "cfgrib is installed but xarray has not registered its engine"
 
 
-def _latest_posted_gfs_cycle(want, max_back=4, timeout=20):
-    """The newest GFS run at or before `want` that NOMADS has actually POSTED.
+def _latest_posted_gfs_cycle(want, max_back=4, timeout=20, need_fhr=0):
+    """The newest GFS run at or before `want` that NOMADS has POSTED far enough.
 
     Returns (cycle, offset_h) -- offset_h being how far `want` sits ahead of that
     run -- or (None, None) if nothing within `max_back` 6-h steps is up.
@@ -995,13 +995,25 @@ def _latest_posted_gfs_cycle(want, max_back=4, timeout=20):
     The caller shifts its forecast hours by offset_h, which leaves VALID TIMES
     untouched: the 00Z run at f006 is the same moment as the 06Z run at f000. So
     this costs a little forecast lead time, never correctness of the valid time.
+
+    `need_fhr` is the DEEPEST forecast hour the caller will ask this run for, and
+    that is what gets probed -- not f000. A GFS cycle posts over ~40 minutes, so
+    early in that window f000 is up while f048 and f120 are not: probing f000
+    accepted a half-written run and then lost every deep tau to 404. Observed
+    live at 0805/0950Z -- 06Z had f000 and f012 but not f048 or f120, and the
+    environment came back 2 of 8. Probing the deepest hour rejects a partial
+    cycle outright and falls back to the older COMPLETE one.
     """
     for k in range(max_back + 1):
         cyc = want - timedelta(hours=6 * k)
+        # The deepest hour THIS candidate would have to serve: the caller's taus
+        # are shifted by however far back this run is.
+        probe_f = int(need_fhr) + 6 * k
         # One variable, one level, a small box: the cheapest question that still
         # distinguishes "posted" from "not there" (a 404 comes back as HTML).
         q = (f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
-             f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000&var_UGRD=on&lev_200_mb=on"
+             f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{probe_f:03d}"
+             f"&var_UGRD=on&lev_200_mb=on"
              f"&subregion=&leftlon=0.00&rightlon=10.00"
              f"&toplat=10.00&bottomlat=0.00")
         try:
@@ -1328,7 +1340,8 @@ def fetch_env_derived(ofcl, cycle, progress=None):
     # guidance cycle happens to name -- and shift the forecast hours to match, so
     # every sample keeps its original VALID time. Without this the whole block is
     # lost whenever the cycle is younger than GFS's ~4 h posting latency.
-    gfs_cyc, off_h = _latest_posted_gfs_cycle(cycle)
+    _need = max((int(f["tau_h"]) for f in ofcl), default=0)
+    gfs_cyc, off_h = _latest_posted_gfs_cycle(cycle, need_fhr=_need)
     if gfs_cyc is None:
         log.warning("derived environment unavailable — no GFS run posted at or "
                     "before the %s guidance cycle (checked back 24 h)",
@@ -1925,13 +1938,26 @@ def _geo_pair(tcw, tid, max_age_h):
     return None, None, None
 
 
-def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
+def infrared_structure(storm_id, max_age_h=8, model_id=None, timeout=25):
     """Read the newest geostationary IR frames for cloud-top structure, or None.
 
     Same contract as microwave_structure: None on any missing piece, never
-    raises. `max_age_h` is deliberately tight — geo imagery arrives every ten
-    minutes, so anything hours old means the feed is broken, not that the storm
-    is between passes, and a stale frame is worse than no frame here.
+    raises.
+
+    `max_age_h` was 3, on the reasoning that geo imagery arrives every ten
+    minutes so anything hours old means a broken feed. That is true of the
+    SATELLITE and false of this FEED: NRL tcweb re-projects storm-centered
+    products on its own schedule and routinely runs hours behind. Measured on
+    WP122026 at 0805/0945Z the newest Himawari-9 frame of every geo product was
+    04:50Z — 4.9 h old, all three products identical, which is a publishing lag,
+    not an outage. The 3 h cutoff threw all of it away and the discussion lost
+    its only convective read (microwave already accepts 18 h and was using a
+    13.4 h pass at the same moment).
+
+    8 h matches the 1-8 h window _geo_pair already tolerates BETWEEN the two
+    frames, and stays well inside microwave's 18 h. Age is not swept under the
+    rug: `age_hours` rides in the result, and anything past 3 h also carries a
+    `currency` line so the reader is told the cloud-top trend is not current.
     """
     if fb_llm is None or not fb_llm.available("vision"):
         return None
@@ -2026,6 +2052,17 @@ def infrared_structure(storm_id, max_age_h=3, model_id=None, timeout=25):
             wv.get('product_date')) if has_wv else None)
     out['trend_window_hours'] = round(gap_h, 1) if gap_h else None
     out['product'] = label
+    # Same discipline the microwave and reasoning blocks carry: a frame this old
+    # describes the cloud tops as they WERE. Say so rather than letting a 5-hour
+    # -old convective trend read as the current one.
+    if age_h is not None and age_h > 3:
+        out['currency'] = (
+            f"this is the newest geostationary frame tcweb has published for "
+            f"{storm_id} and it is {age_h:.1f} h old — a publishing lag, not an "
+            f"outage. The pattern and symmetry still hold, but the convective "
+            f"trend is as of {out['observation_time']}, NOT now: do not describe "
+            f"it as the current trend, and give more weight to the advisory and "
+            f"the environment for anything in the last few hours.")
     out['source'] = ("AI reading of geostationary infrared imagery — CLOUD-TOP "
                      "structure only. Infrared cannot see through the cirrus "
                      "canopy, so this says nothing about eyewall count, "
