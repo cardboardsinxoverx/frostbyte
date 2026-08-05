@@ -56,6 +56,7 @@ run warns up front and then proceeds without those fields.
 import os
 import re
 import sys
+import glob
 import math
 import time
 import gzip
@@ -131,11 +132,23 @@ TRACK_MODELS = {
     'NGX': 'Navy NAVGEM', 'NGXI': 'Navy NAVGEM',
     'AC00': 'GFS (ens control)',
     'CEMN': 'Canadian ens mean', 'NEMN': 'NAVGEM ens mean',
+    # Tech ids as FrostByte's OWN spliced deck spells them (see spliced_adeck).
+    # These differ from the public-feed spellings above and were absent, so even
+    # with the deck in hand the spread counted only AVNO/HWRF/GDMN out of eight:
+    # ECMWF ships as ECMF (not EMX), HAFS-A as HFSA (not HAFA), and the house
+    # aids had no entry at all.
+    'ECMF': 'ECMWF', 'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B',
+    'GNCM': 'GenCast', 'CTCX': 'COAMPS-TC',
+    'FBYT': 'FBYT (house)', 'FBYE': 'FBYT-e (house)', 'FBY2': 'FBYT-dry (house)',
 }
 # Consensus aids are summaries of the others — useful to quote, but including
 # them in the spread would double-count the members they average.
 CONSENSUS_TECHS = {'TVCN', 'HCCA', 'AEMN', 'AEMI', 'TVCA', 'IVCN', 'RVCN',
-                   'GFEX', 'CEMN', 'NEMN', 'CONW'}
+                   'GFEX', 'CEMN', 'NEMN', 'CONW',
+                   # Ensemble means carried by the spliced deck. Same reason as
+                   # the rest: averaging members that are themselves in the deck
+                   # would double-count them in the spread.
+                   'FEMN', 'EEMN', 'EE00'}
 
 INTENSITY_MODELS = {
     'DSHP': 'SHIPS (decay)', 'SHIP': 'SHIPS', 'LGEM': 'LGEM',
@@ -340,6 +353,54 @@ def fetch_adeck(storm_id):
         f"https://ftp.nhc.noaa.gov/atcf/archive/{y}/a{b}{n}{y}.dat.gz",
     ]
     return _get_deck(urls, timeout=40)
+
+
+def spliced_adeck(storm_id):
+    """The FULL deck the track plotters assemble, or (None, None, None).
+
+    Returns (text, age_hours, path). tropical_{atl,epac,wpac} do not depend on
+    the aggregated public a-deck for their guidance: they splice HAFS, the GFS/
+    AVNO tracker, COAMPS-TC, ECMWF, DeepMind, GenCast and the FBYT house aids
+    straight from their own feeds, then archive the assembled result via
+    fb_adeck_archive (whose docstring calls it "the peer benchmark -- OFCL plus
+    every guidance model"). This function reads that archive.
+
+    Without it the discussion sees only `fetch_adeck`'s aggregated feed, which
+    for a JTWC storm is routinely empty -- RAL served a 0-byte 200 for WP122026
+    across 2026-08-04/05, so the discussion reported "no usable track spread"
+    while the plotters had EIGHT deterministic aids for the same storm at the
+    same moment. Reading the archive closes that gap without duplicating a few
+    thousand lines of splice machinery.
+
+    No age cutoff is applied here: a stale spread is still worth reporting as
+    long as it is LABELLED, and the caller states the guidance cycle and its lag
+    behind the current fix. Silently swapping in old guidance would be worse
+    than the gap it fixes.
+    """
+    try:
+        import fb_adeck_archive
+        d = fb_adeck_archive.archive_dir(storm_id)
+    except Exception:                                         # noqa: BLE001
+        return None, None, None
+    cands = []
+    try:
+        cands = glob.glob(os.path.join(d, f"adeck_{storm_id.lower()}_*.dat"))
+    except Exception:                                         # noqa: BLE001
+        pass
+    if not cands:
+        return None, None, None
+    # Newest by mtime, not by snapshot number: a re-run that was byte-identical
+    # reuses its file rather than rolling a new number.
+    path = max(cands, key=lambda p: os.path.getmtime(p))
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    except Exception:                                         # noqa: BLE001
+        return None, None, None
+    if not text.strip():
+        return None, None, None
+    age_h = (time.time() - os.path.getmtime(path)) / 3600.0
+    return text, age_h, path
 
 
 def _coord(tok):
@@ -855,6 +916,14 @@ def _trim_ships(ships, taus):
 # is what lets the discussion talk about ridges and recurvature with numbers
 # behind it. Pattern follows tc_diagnostics (grib-filter subset -> cfgrib ->
 # 3-7 degree annulus means, which largely excludes the vortex itself).
+# How old the assembled deck's NEWEST cycle may be and still be merged into the
+# guidance. Two synoptic cycles: enough that a plotter run from the last cycle or
+# two still counts, tight enough that the guidance cycle it forces stays close to
+# the current fix (that cycle also drives the GFS sampling and the official-track
+# rebase). Override with FB_SPLICED_MAX_CYCLE_AGE_H.
+SPLICED_MAX_CYCLE_AGE_H = float(
+    os.environ.get("FB_SPLICED_MAX_CYCLE_AGE_H", "12"))
+
 NOMADS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
 _ENV_UV_LEVS = (200, 300, 500, 850)
 _ENV_RH_LEVS = (500, 700)
@@ -2172,6 +2241,53 @@ def gather(storm, microwave=True, infrared=True):
     a_txt, b_txt = fetch_adeck(sid), fetch_bdeck(sid)
     a_rows = parse_atcf(a_txt) if a_txt else []
     b_rows = parse_atcf(b_txt) if b_txt else []
+    # Merge the plotters' assembled deck on top of the public feed. It is a
+    # SUPERSET -- the same public feed plus every aid they splice themselves --
+    # so the union can only add guidance, and the cycle pick below still takes
+    # the newest. Dedupe on (cycle, tech, tau) so a row present in both is not
+    # counted twice by the spread.
+    # `cycle` (picked below) drives the track spread, the GFS environment sampling
+    # AND the re-basing of the warning's official forecast. So a deck whose newest
+    # cycle is old does not just give stale spread -- it drags the environment and
+    # the official track back with it. Merge only while the snapshot is current
+    # enough that the cycle pick is not a backslide; past that, say so and leave
+    # the guidance out rather than quietly time-travelling the whole discussion.
+    spliced_note = ""
+    _sp_txt, _sp_age, _sp_path = spliced_adeck(sid)
+    if _sp_txt:
+        _sp_rows = parse_atcf(_sp_txt)
+        _sp_newest = max((r['cycle'] for r in _sp_rows), default=None)
+        _cyc_age = ((datetime.now(timezone.utc) - _sp_newest).total_seconds() / 3600.0
+                    if _sp_newest else None)
+        if _cyc_age is None or _cyc_age > SPLICED_MAX_CYCLE_AGE_H:
+            P.warn(f"FrostByte's assembled deck ({os.path.basename(_sp_path)}) has "
+                   f"aids, but its newest cycle is "
+                   f"{'unreadable' if _cyc_age is None else f'{_cyc_age:.1f} h old'}"
+                   f" (limit {SPLICED_MAX_CYCLE_AGE_H:.0f} h) — not merging, since "
+                   f"that would pull the guidance cycle, the GFS environment and "
+                   f"the official-track rebase back with it. Re-run the track "
+                   f"plotter for {sid} to refresh it.")
+        else:
+            # ATCF rows are one per wind-radius threshold, so `rad` is part of
+            # the identity — keying on (cycle, tech, tau) alone would drop the
+            # 50- and 64-kt rows of any tau already present.
+            def _key(r):
+                return (r['cycle'], r['tech'], r['tau'], r.get('rad'))
+            _have = {_key(r) for r in a_rows}
+            _added = [r for r in _sp_rows if _key(r) not in _have]
+            if _added:
+                _public_n = len(a_rows)
+                a_rows = a_rows + _added
+                P.note(f"assembled deck merged: +{len(_added)} rows from "
+                       f"{os.path.basename(_sp_path)} (newest cycle "
+                       f"{_cyc_age:.1f} h old)")
+                spliced_note = (
+                    f"{len(_added)} of these guidance rows come from FrostByte's "
+                    f"own assembled deck — the aids the track plotters splice "
+                    f"directly (HAFS, the GFS tracker, COAMPS-TC, ECMWF, DeepMind, "
+                    f"GenCast and the FBYT house models) — whose newest cycle is "
+                    f"{_cyc_age:.1f} h old. The public aggregated a-deck carried "
+                    f"{_public_n} rows.")
     P.note(f"a-deck (model guidance): {len(a_rows)} rows")
     P.note(f"b-deck (best track): {len(b_rows)} rows"
            if b_rows else "b-deck (best track): nothing posted yet")
@@ -2454,6 +2570,9 @@ def gather(storm, microwave=True, infrared=True):
         # with no explanation is exactly the shape that invites the model to invent
         # model agreement it never saw.
         **({'guidance_note': guidance_note} if guidance_note else {}),
+        # Where the aids came from, when some of them are FrostByte's own splice
+        # rather than the public deck — the reader should be able to tell.
+        **({'guidance_source_note': spliced_note} if spliced_note else {}),
     }
 
 
