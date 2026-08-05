@@ -3241,7 +3241,7 @@ def llm_discussion(data, model_id=None, backend=None):
     return out
 
 
-def revise(data, current, note, model_id=None):
+def revise(data, current, note, model_id=None, backend=None):
     """Apply one reviewer note to an existing discussion.
 
     Returns the full revised discussion with `verdict` and `response` set, or
@@ -3254,7 +3254,7 @@ def revise(data, current, note, model_id=None):
     P.step(0.55, "Applying your note to the draft")
     _t0 = time.time()
     out = fb_ai.revise(_SYS, _SCHEMA, data, current, note, model_id=model_id,
-                       max_tokens=32000, data_label="guidance")
+                       max_tokens=32000, data_label="guidance", backend=backend)
     if out:
         P.note("revision {} in {:.0f} s".format(out.get("verdict", "applied"),
                                                 time.time() - _t0))
@@ -3289,8 +3289,41 @@ def _txt_labels():
     return list(SECTIONS) + _PACK_LABELS
 
 
+def provenance(disc):
+    """How this discussion was written, for the card footer and the side files.
+
+    A discussion that a forecaster has edited by hand must SAY so on the image.
+    The card is the thing that gets screenshotted and passed on, and once it
+    leaves this app nothing else travels with it -- so "AI draft" alone on a
+    card whose wording a human changed misattributes the human's judgement to
+    the model, and "AI" alone on one they signed off misses that a person
+    stood behind it. Both directions matter, so the stamp names both.
+    """
+    eng = disc.get('engine') or 'template'
+    return f"{eng} · EDITED BY HUMAN" if disc.get('human_edited') else eng
+
+
+def render_discussion_text(data, disc, output_name="discussion.txt"):
+    """The editable discussion as a STRING, in the labelled round-trip format.
+
+    Split out of write_discussion_text so the same text can be shown in the GUI
+    review dialog and parsed straight back with parse_discussion_text -- one
+    format, one parser, no second layout to keep in step with this one.
+    """
+    return _render_discussion_text(data, disc, output_name)
+
+
 def write_discussion_text(data, disc, output):
-    """Write the discussion as an editable text file. Returns the path.
+    """Write the discussion as an editable text file. Returns the path."""
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        f.write(_render_discussion_text(data, disc, os.path.basename(output)))
+    return output
+
+
+def _render_discussion_text(data, disc, output):
+    """Body of the writer. `output` is used only for the rebuild hint in the
+    header, so it can be a bare filename.
 
     Companion to the card, not a substitute for it: same sections, same order,
     wrapped for reading rather than for the figure. The header carries the
@@ -3307,7 +3340,7 @@ def write_discussion_text(data, disc, output):
         f"  ·  advisory {st.get('advisory_number') or '—'}"
         f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb",
         f"guidance {data.get('guidance_cycle', '')}"
-        f"  ·  {disc.get('engine', 'template')}"
+        f"  ·  {provenance(disc)}"
         f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}",
         _TXT_RULE, "",
         "Edit the prose below, then rebuild the card from this file:",
@@ -3347,10 +3380,7 @@ def write_discussion_text(data, disc, output):
     lines += [f"[{dict(_PACK_LABELS)['alt_text']}]", ""]
     lines += _wrap((disc.get('alt_text') or "").strip(), 78) + [""]
 
-    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
-    with open(output, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    return output
+    return "\n".join(lines) + "\n"
 
 
 def _unwrap(block):
@@ -3375,7 +3405,13 @@ def _unwrap(block):
 
 
 def read_discussion_text(path):
-    """Parse a file written by write_discussion_text back into a discussion.
+    """Parse a file written by write_discussion_text back into a discussion."""
+    with open(path, encoding="utf-8") as f:
+        return parse_discussion_text(f.read())
+
+
+def parse_discussion_text(text):
+    """Parse the labelled discussion text back into a discussion.
 
     Returns {key: text} for whichever labeled sections are present, so the
     caller overlays it on the draft it came from and a label you deleted by
@@ -3385,8 +3421,7 @@ def read_discussion_text(path):
     all, because that means the file is not one of ours and silently rendering
     an empty card would be worse.
     """
-    with open(path, encoding="utf-8") as f:
-        raw = f.read().splitlines()
+    raw = (text or "").splitlines()
 
     by_label = {label.upper(): key for key, label in _txt_labels()}
     out, key, block = {}, None, []
@@ -3481,7 +3516,7 @@ def write_x_pack(data, disc, output):
 
     lines = [
         f"FrostByte — X post pack: {name} ({st['id']})",
-        f"guidance {data.get('guidance_cycle', '')}  ·  {disc.get('engine', '')}",
+        f"guidance {data.get('guidance_cycle', '')}  ·  {provenance(disc)}",
         "=" * 72, "",
         f"POST 1 / {1 + len(thread)}   [{len(lead)}/{X_POST_CHARS} chars]",
         lead, "",
@@ -3565,7 +3600,7 @@ def render_card(data, disc, output):
            f"  ·  advisory {s.get('advisory_number') or '—'}"
            f"  ·  {cur.get('vmax_kt') or '—'} kt / {cur.get('mslp_mb') or '—'} mb"
            f"  ·  guidance {data['guidance_cycle']}"
-           f"  ·  {disc.get('engine', 'template')}"
+           f"  ·  {provenance(disc)}"
            f"  ·  generated {datetime.now(timezone.utc):%d %b %Y %H%MZ}")
     fig.text(0.045, 1.0 - 1.25 / H, src, fontsize=9.5, color=GLASS_ACCENT,
              fontweight='bold', path_effects=TEXT_OUTLINE, ha='left', va='center')
@@ -3756,6 +3791,10 @@ def main(argv=None):
         # Overlay rather than replace: the engine label and anything the file
         # does not round-trip stay as the draft had them.
         disc.update(edited)
+        # Coming through --from-text means a person opened the prose and changed
+        # it. The card must say so: see provenance(). Sticky, because a card
+        # re-rendered from an edited bundle is still a human-edited card.
+        disc['human_edited'] = True
         out = args.out or args.output or (
             os.path.splitext(args.from_text)[0] + ".png")
         P.step(0.30, "Re-rendering {} from your edits ({} section(s))".format(

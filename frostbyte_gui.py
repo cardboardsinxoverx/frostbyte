@@ -2270,13 +2270,20 @@ class DiscussionReviewDialog(QDialog):
     The dialog owns no AI logic: `on_revise(note, done_cb)` is supplied by the
     window, which runs it off-thread."""
 
-    def __init__(self, parent, title, text, engine="", on_revise=None):
+    def __init__(self, parent, title, text, engine="", on_revise=None,
+                 parse_fn=None):
         super().__init__(parent)
         self.setWindowTitle(f"Review — {title}")
         self.setModal(True)
         self.resize(900, 800)
         self._on_revise = on_revise
+        # parse_fn(edited_text) -> {section: prose}. When supplied, the draft
+        # pane becomes editable and "Use my text" renders what is typed there
+        # VERBATIM -- no model turn, so nothing can decline it. The model route
+        # is still there for when you want it to do the rewriting.
+        self._parse_fn = parse_fn
         self.approved = False
+        self.edited = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -2286,13 +2293,18 @@ class DiscussionReviewDialog(QDialog):
         head.setStyleSheet("font-size:15px; font-weight:bold;")
         head.setWordWrap(True)
         lay.addWidget(head)
-        sub = QLabel("Read it, ask for any changes, then approve to render the "
-                     "image product. Nothing is written to disk until you approve.")
+        sub = QLabel(
+            ("Edit the text directly, or ask for changes, then approve to render "
+             "the image. Keep the [LABEL] lines — they are how the text is read "
+             "back. Nothing is written to disk until you approve."
+             if parse_fn is not None else
+             "Read it, ask for any changes, then approve to render the image "
+             "product. Nothing is written to disk until you approve."))
         sub.setObjectName("Muted"); sub.setWordWrap(True)
         lay.addWidget(sub)
 
         self.body = QPlainTextEdit()
-        self.body.setReadOnly(True)
+        self.body.setReadOnly(parse_fn is None)
         self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         f = QFont("DejaVu Sans"); f.setPointSize(10)
         self.body.setFont(f)
@@ -2315,6 +2327,13 @@ class DiscussionReviewDialog(QDialog):
         row = QHBoxLayout()
         self.send_btn = _btn("Send to Claude", self._send, width=140)
         row.addWidget(self.send_btn)
+        if parse_fn is not None:
+            self.use_btn = _btn("Use my text", self._use_mine, width=130,
+                                kind="outline")
+            self.use_btn.setToolTip(
+                "Render exactly what is in the box above — no AI turn, nothing "
+                "to approve it. The card is stamped EDITED BY HUMAN.")
+            row.addWidget(self.use_btn)
         self.status = QLabel(f"Engine: {engine}" if engine else "")
         self.status.setObjectName("Faint")
         row.addWidget(self.status, 1)
@@ -2325,6 +2344,25 @@ class DiscussionReviewDialog(QDialog):
         lay.addLayout(row)
 
     # -- interaction -------------------------------------------------------
+    def _use_mine(self):
+        """Approve the text in the box as written, bypassing the model."""
+        try:
+            self.edited = self._parse_fn(self.body.toPlainText())
+        except Exception as e:                                # noqa: BLE001
+            self.reply.setVisible(True)
+            self.reply.setStyleSheet(f"color:{C('danger')};")
+            self.reply.setText(
+                f"Could not read that back — {e}. The [LABEL] lines are how the "
+                f"sections are found; if one is gone, its section is gone.")
+            return
+        if not self.edited:
+            self.reply.setVisible(True)
+            self.reply.setStyleSheet(f"color:{C('danger')};")
+            self.reply.setText("No labelled sections found — nothing to render.")
+            return
+        self.approved = True
+        self.accept()
+
     def _send(self):
         note = self.note.toPlainText().strip()
         if not note or self._on_revise is None:
@@ -4332,7 +4370,7 @@ class WeatherLauncherApp(QMainWindow):
 
     # -- AI: draft / review / approve loop ----------------------------------
     def _review_discussion(self, title, sections, gather_fn, draft_fn,
-                           revise_fn, render_fn):
+                           revise_fn, render_fn, text_fn=None, parse_fn=None):
         """Draft a written product, let the user push back on it, then render.
 
         Split across two processes on purpose. The draft/revise turns run HERE,
@@ -4345,6 +4383,14 @@ class WeatherLauncherApp(QMainWindow):
         Callbacks: gather_fn() -> payload; draft_fn(payload) -> draft;
         revise_fn(payload, draft, note) -> revised draft;
         render_fn(payload, approved_draft) -> spawns the render job.
+
+        text_fn(payload, draft) -> editable text and parse_fn(text) -> {section:
+        prose} are the DIRECT-EDIT pair, and they are optional together. Supply
+        both and the draft pane becomes a text editor whose contents render
+        verbatim -- the model never sees them and cannot decline them, which is
+        the point: asking it to make a change is a different act from making the
+        change yourself. Products that have no round-trippable text format pass
+        neither and keep the read-only review they always had.
         """
         card = self._make_job_card(f"Drafting: {title}", closable=True)
         card.set_status("Gathering data…"); card.set_busy(True)
@@ -4360,20 +4406,31 @@ class WeatherLauncherApp(QMainWindow):
                 return
             payload, draft = result
             state['payload'], state['draft'] = payload, draft
+            state['text_fn'] = text_fn
             card.set_busy(False)
             card.set_status("Waiting on your review")
 
+            body = (text_fn(payload, draft) if text_fn
+                    else discussion_to_text(draft, sections))
             dlg = DiscussionReviewDialog(
-                self, title, discussion_to_text(draft, sections),
+                self, title, body,
                 engine=draft.get("engine", ""),
                 on_revise=lambda note, done: self._revise_turn(
-                    state, sections, revise_fn, note, done, card))
+                    state, sections, revise_fn, note, done, card),
+                parse_fn=parse_fn if (text_fn and parse_fn) else None)
             dlg.exec()
             if not dlg.approved:
                 card.set_status("Discarded — nothing written")
                 card.mark_done(True)
                 return
-            card.set_status("Approved — rendering")
+            if dlg.edited:
+                # Typed by hand: overlay the sections onto the draft and mark it,
+                # so render_card stamps EDITED BY HUMAN on the image.
+                state['draft'] = {**state['draft'], **dlg.edited,
+                                  'human_edited': True}
+                card.set_status("Approved (your text) — rendering")
+            else:
+                card.set_status("Approved — rendering")
             card.mark_done(True)
             render_fn(state['payload'], state['draft'])
 
@@ -4385,6 +4442,18 @@ class WeatherLauncherApp(QMainWindow):
             return (payload, draft) if draft else None
 
         self._run_ai(self._narrated(card, _work), _drafted)
+
+    def _draft_text(self, state, sections):
+        """Repaint the draft in whichever format the dialog is showing, so a
+        model revision does not silently swap the editable [LABEL] layout for
+        the read-only one mid-review."""
+        fn = state.get('text_fn')
+        if fn:
+            try:
+                return fn(state['payload'], state['draft'])
+            except Exception:                                 # noqa: BLE001
+                pass
+        return discussion_to_text(state['draft'], sections)
 
     def _revise_turn(self, state, sections, revise_fn, note, done_cb, card=None):
         """One review round. Keeps the previous draft on any failure — a bad
@@ -4400,7 +4469,7 @@ class WeatherLauncherApp(QMainWindow):
             response = revised.get("response", "")
             if verdict != "declined":
                 state['draft'] = revised
-            done_cb((discussion_to_text(state['draft'], sections), verdict,
+            done_cb((self._draft_text(state, sections), verdict,
                      response, revised.get("engine", "")))
 
         self._run_ai(self._narrated(card, _work) if card else _work, _finished)
@@ -13075,9 +13144,19 @@ class WeatherLauncherApp(QMainWindow):
             f"TC Discussion — {storm}", TD.SECTIONS,
             _gather,
             lambda payload: TD.llm_discussion(payload, model_id, engine),
-            TD.revise,
+            # The engine pin has to reach the REVISION too. This was bare
+            # `TD.revise`, called with three positional args, so model_id stayed
+            # None and the backend was never passed at all -- pinning Claude
+            # pinned the draft and let every follow-up fall to AUTO, which
+            # resolves to the local model whenever one is installed. A review
+            # round answered by a different engine than wrote the draft is not a
+            # review of that draft.
+            lambda payload, draft, note: TD.revise(
+                payload, draft, note, model_id=model_id, backend=engine),
             lambda payload, draft: self._spawn_from_draft(
-                "tc_discussion", payload, draft))
+                "tc_discussion", payload, draft),
+            text_fn=TD.render_discussion_text,
+            parse_fn=TD.parse_discussion_text)
 
     def _show_report(self, title, text, width=880, height=520):
         """Resizable monospace report window. A QMessageBox clips a multi-line
