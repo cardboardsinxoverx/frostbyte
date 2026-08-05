@@ -157,7 +157,26 @@ INTENSITY_MODELS = {
     'GDMI': 'DeepMind GraphCast',
     # JTWC basins: CHIPS is the intensity aid the WP decks actually carry.
     'CHIP': 'CHIPS',
+    # Raw spellings carried by FrostByte's assembled deck. Everything above is
+    # the INTERPOLATED aid id (HFAI, CTCI, GDMI...), which a JTWC deck never
+    # carries -- so "no mapped intensity aids in this deck" fired on a deck that
+    # had four models with vmax at every tau.
+    'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'CTCX': 'COAMPS-TC',
+    'GDMN': 'DeepMind GraphCast', 'GNCM': 'GenCast',
+    'FBYT': 'FBYT (house)', 'FBYE': 'FBYT-e (house)', 'FBY2': 'FBYT-dry (house)',
+    # The coarse globals are INCLUDED, against the convention of leaving them out
+    # of an intensity consensus, and labelled so. Excluding them here would have
+    # reported WP122026's tau-24 range as 76-79 kt off HAFS-A and GraphCast alone
+    # -- a 3 kt "agreement" that hides GenCast at 98. The payload names every
+    # model with its own number, so a reader can discount a global directly; a
+    # silently narrowed range gives them nothing to discount.
+    'ECMF': 'ECMWF (global)', 'AVNO': 'GFS (global)',
 }
+
+# Named in the payload so a low global vmax is not read as a real intensity
+# forecast. Resolution bias here is large and one-sided.
+_GLOBAL_INTENSITY_MODELS = ('ECMWF (global)', 'GFS (global)', 'GenCast',
+                            'DeepMind GraphCast')
 
 # The CHIPS family as it appears in a JTWC a-deck. CHIP is the deterministic
 # run; CHP2..CHP7 are its ensemble members and are deliberately NOT in
@@ -2642,6 +2661,22 @@ def gather(storm, microwave=True, infrared=True):
         'official_forecast': ofcl,
         'track_guidance': track,
         'intensity_guidance': intens,
+        # Which of the aids above are coarse-resolution globals, and what that
+        # means for reading their numbers. Stated rather than silently filtered.
+        **({'intensity_guidance_caveat': (
+            "some of these aids are coarse-resolution global models ("
+            + ", ".join(g for g in _GLOBAL_INTENSITY_MODELS
+                        if any(g in (e.get('models_kt') or {}) for e in intens))
+            + "). Global models systematically under-deepen tropical cyclones — "
+              "their peak winds are a resolution artefact as much as a forecast, "
+              "and the bias runs one way. Treat a hurricane model (HAFS, HWRF, "
+              "COAMPS-TC) or the house model as the intensity signal, use the "
+              "globals for the TREND and the synoptic evolution, and do not read "
+              "a global running below the official forecast as guidance arguing "
+              "for weakening.")}
+           if intens and any(g in (e.get('models_kt') or {})
+                             for e in intens for g in _GLOBAL_INTENSITY_MODELS)
+           else {}),
         # The environmental diagnostics are what let the discussion explain WHY
         # rather than just tabulate the spread. Two independent sources, both
         # non-fatal when absent:
