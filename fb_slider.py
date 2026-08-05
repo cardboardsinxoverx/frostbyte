@@ -46,30 +46,72 @@ _HDRS = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 SAT_HEIGHT = 35786023.0            # metres above the ellipsoid
 HALF_ANGLE = 0.151872              # full-disk limb half-angle (rad)
 X_MAX = SAT_HEIGHT * HALF_ANGLE    # metres at the limb; disk spans [-X_MAX, X_MAX]
-TILE_PX = 688
+MAX_ZOOM = 3                       # deepest level SLIDER publishes
 
 _R_EQ = 6378137.0
 _R_POL = 6356752.31414
 _H = 42164160.0                    # SAT_HEIGHT + _R_EQ
 _E2 = 1.0 - (_R_POL * _R_POL) / (_R_EQ * _R_EQ)
 
-# slug -> (sub-satellite longitude, sweep axis, human label)
-# ABI sweeps 'x', AHI sweeps 'y'. Getting this wrong rotates the geolocation.
+# slug -> (sub-satellite longitude, sweep axis, label, ir product, wv product)
+#
+# Sweep: ABI sweeps 'x'; AHI, SEVIRI and FCI sweep 'y'. Getting this wrong
+# rotates the geolocation.
+#
+# Bands are NOT common across the fleet, which is why the products live here and
+# not in a global constant. ABI/AHI put the ~10.4 um clean window at band_13 and
+# upper-level water vapour at band_08. MSG/SEVIRI (meteosat-0deg, meteosat-9)
+# has no band_13 at all -- its 10.8 um window is band_09 and its 6.2 um vapour
+# channel is band_05. MTG/FCI (meteosat-12) renumbers again and does carry
+# band_13. All verified against latest_times.json per satellite.
+# The last field is the TILE SIZE IN PIXELS, which is per-satellite and is NOT
+# guessable: it is the native full-disk width divided by the tile grid, so AHI
+# gives 688, ABI 678, SEVIRI 464 and FCI 696. Tile size is constant across zooms
+# (the grid grows instead), and zoom 3 is the deepest SLIDER publishes. Assuming
+# one value for the fleet silently mis-registers every other satellite -- the
+# first cut of this module hardcoded 688 and would have shifted every GOES crop
+# by ten pixels per tile, which is why crop_frame now refuses a tile whose size
+# is not what the table promised rather than pasting it anyway.
 SATELLITES = {
-    "himawari": (140.7, "y", "Himawari-9"),
-    "goes-19":  (-75.2, "x", "GOES-19 (East)"),
-    "goes-18":  (-137.0, "x", "GOES-18 (West)"),
+    "himawari":      (140.7,  "y", "Himawari-9",           "band_13", "band_08", 688),
+    "goes-19":       (-75.2,  "x", "GOES-19 (East)",       "band_13", "band_08", 678),
+    "goes-18":       (-137.0, "x", "GOES-18 (West)",       "band_13", "band_08", 678),
+    # Indian Ocean / Africa. SLIDER's Meteosat ingest was stalled when this was
+    # added -- every product on all three sats frozen at 2026-07-06 17:xx, ~30
+    # days, while GOES and Himawari were minutes old. They are registered anyway
+    # so the basins light up the moment the feed resumes; until then the age gate
+    # in storm_frames rejects them and the caller falls back to tcweb, which is
+    # exactly the behaviour before they existed. Geolocation was verified against
+    # the frozen frames, since stale imagery still tests geometry fine.
+    "meteosat-9":    (45.5,   "y", "Meteosat-9 (IODC)",    "band_09", "band_05", 464),
+    "meteosat-0deg": (0.0,    "y", "Meteosat (0 deg)",     "band_09", "band_05", 464),
+    "meteosat-12":   (0.0,    "y", "Meteosat-12 (MTG)",    "band_13", "band_08", 696),
 }
 
-# SLIDER product slugs. band_13 is the ~10.4 um clean window (the IR every
-# forecaster reads); band_08 is the ~6.2 um upper-level water vapour.
-IR_PRODUCT = "band_13"
-WV_PRODUCT = "band_08"
+# Kept for callers that just want "the IR product" without knowing the satellite;
+# products are resolved per satellite inside storm_frames.
+IR_PRODUCT = "ir"
+WV_PRODUCT = "wv"
 PRODUCT_LABELS = {
     "band_13": "Clean IR (10.4 um)",
+    "band_09": "IR window (10.8 um)",
     "band_08": "Upper-level water vapour (6.2 um)",
+    "band_05": "Upper-level water vapour (6.2 um)",
     "geocolor": "GeoColor",
 }
+
+
+def products_for(sat):
+    """(ir_slug, wv_slug) for a satellite."""
+    _lon, _sw, _lbl, ir, wv, _tp = SATELLITES[sat]
+    return ir, wv
+
+
+def resolve_product(sat, product):
+    """Map the generic 'ir'/'wv' to this satellite's band slug; pass anything
+    else through so a caller can still ask for 'geocolor' or a literal band."""
+    ir, wv = products_for(sat)
+    return {"ir": ir, "wv": wv}.get(product, product)
 
 # Beyond this angle from the sub-satellite point the limb geometry smears badly
 # enough that structure calls are not trustworthy.
@@ -90,7 +132,7 @@ def pick_satellite(lat, lon):
     imagery than by a smeared frame the vision model will read literally.
     """
     best = None
-    for slug, (slon, _sweep, label) in SATELLITES.items():
+    for slug, (slon, _sweep, label, _ir, _wv, _tp) in SATELLITES.items():
         d = math.degrees(math.acos(max(-1.0, min(1.0,
             math.sin(math.radians(lat)) * math.sin(0.0)
             + math.cos(math.radians(lat)) * math.cos(0.0)
@@ -162,14 +204,15 @@ def crop_frame(sat, product, ts, lat, lon, half_km=650.0, zoom=3,
     """
     if sat not in SATELLITES:
         return None
-    sub_lon, sweep, _label = SATELLITES[sat]
+    sub_lon, sweep, _label, _ir, _wv, tile_px = SATELLITES[sat]
+    zoom = min(int(zoom), MAX_ZOOM)
     g = lonlat_to_geos(lat, lon, sub_lon, sweep)
     if g is None:
         return None
     gx, gy = g
 
     n = 2 ** zoom
-    W = n * TILE_PX
+    W = n * tile_px
     m_per_px = (2.0 * X_MAX) / W
     cx = (gx + X_MAX) / m_per_px                 # pixel coords, origin top-left
     cy = (X_MAX - gy) / m_per_px
@@ -186,10 +229,10 @@ def crop_frame(sat, product, ts, lat, lon, half_km=650.0, zoom=3,
     tsS = str(ts)
     base = (f"{BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
             f"{sat}---full_disk/{product}/{tsS}/{zoom:02d}")
-    tx0, tx1 = x0 // TILE_PX, (x1 - 1) // TILE_PX
-    ty0, ty1 = y0 // TILE_PX, (y1 - 1) // TILE_PX
-    canvas = PILImage.new("RGB", ((tx1 - tx0 + 1) * TILE_PX,
-                                  (ty1 - ty0 + 1) * TILE_PX), (0, 0, 0))
+    tx0, tx1 = x0 // tile_px, (x1 - 1) // tile_px
+    ty0, ty1 = y0 // tile_px, (y1 - 1) // tile_px
+    canvas = PILImage.new("RGB", ((tx1 - tx0 + 1) * tile_px,
+                                  (ty1 - ty0 + 1) * tile_px), (0, 0, 0))
     got = 0
     want = (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
     for ty in range(ty0, ty1 + 1):
@@ -201,7 +244,14 @@ def crop_frame(sat, product, ts, lat, lon, half_km=650.0, zoom=3,
                         "Content-Type", "").startswith("image"):
                     continue
                 im = PILImage.open(io.BytesIO(r.content)).convert("RGB")
-                canvas.paste(im, ((tx - tx0) * TILE_PX, (ty - ty0) * TILE_PX))
+                if im.size[0] != tile_px:
+                    # Wrong tile size means the whole grid maths is off and the
+                    # crop would be silently mis-registered. Refuse it.
+                    log.warning("slider: %s tile is %dpx, table says %d -- "
+                                "refusing rather than mis-registering",
+                                sat, im.size[0], tile_px)
+                    return None
+                canvas.paste(im, ((tx - tx0) * tile_px, (ty - ty0) * tile_px))
                 got += 1
             except Exception:                                 # noqa: BLE001
                 continue
@@ -209,8 +259,8 @@ def crop_frame(sat, product, ts, lat, lon, half_km=650.0, zoom=3,
         log.info("slider: %s %s %s z%d only %d/%d tiles", sat, product, tsS, zoom,
                  got, want)
         return None
-    return canvas.crop((x0 - tx0 * TILE_PX, y0 - ty0 * TILE_PX,
-                        x1 - tx0 * TILE_PX, y1 - ty0 * TILE_PX))
+    return canvas.crop((x0 - tx0 * tile_px, y0 - ty0 * tile_px,
+                        x1 - tx0 * tile_px, y1 - ty0 * tile_px))
 
 
 def storm_frames(lat, lon, product=IR_PRODUCT, n_frames=2, gap_h=3.0,
@@ -228,6 +278,7 @@ def storm_frames(lat, lon, product=IR_PRODUCT, n_frames=2, gap_h=3.0,
         log.info("slider: no satellite covers %.1f,%.1f", lat, lon)
         return []
     slug, label, view = pick
+    product = resolve_product(slug, product)
     times = latest_times(slug, product, session=session, timeout=timeout)
     if not times:
         return []
