@@ -2309,6 +2309,9 @@ class DiscussionReviewDialog(QDialog):
         f = QFont("DejaVu Sans"); f.setPointSize(10)
         self.body.setFont(f)
         self.body.setPlainText(text)
+        # What the pane was last SHOWN. Anything different from this is the
+        # user's typing, and approve must not throw it away -- see _approve.
+        self._shown_text = text
         lay.addWidget(self.body, 1)
 
         self.reply = QLabel("")
@@ -2332,7 +2335,8 @@ class DiscussionReviewDialog(QDialog):
                                 kind="outline")
             self.use_btn.setToolTip(
                 "Render exactly what is in the box above — no AI turn, nothing "
-                "to approve it. The card is stamped EDITED BY HUMAN.")
+                "to approve it. The card is stamped EDITED BY HUMAN. (Approve "
+                "does this too whenever you have changed the text.)")
             row.addWidget(self.use_btn)
         self.status = QLabel(f"Engine: {engine}" if engine else "")
         self.status.setObjectName("Faint")
@@ -2398,11 +2402,25 @@ class DiscussionReviewDialog(QDialog):
         # body when something actually changed.
         if verdict != "declined":
             self.body.setPlainText(text)
+            self._shown_text = text
         self.note.clear()
         if engine:
             self.status.setText(f"Engine: {engine}")
 
     def _approve(self):
+        """Approve. If the pane is editable and its text has been changed, those
+        edits ARE the approval -- parse them here too.
+
+        This used to just accept, so an editable pane had the user's typing
+        silently discarded unless they found the separate "Use my text" button:
+        you would write a whole discussion, press the obvious button, and get the
+        model's draft back. A pane you can type into has to honour what is in it
+        no matter which way you approve; the other button is now only a shortcut
+        that skips this check.
+        """
+        if self._parse_fn and self.body.toPlainText() != self._shown_text:
+            self._use_mine()          # sets self.edited, or reports and stays open
+            return
         self.approved = True
         self.accept()
 
