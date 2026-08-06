@@ -9,6 +9,12 @@ longer do that -- test_version.py holds them to it -- and fb_updates now reads
 the release LIST and takes the highest tag it can parse, so a stray release can
 never re-break it.
 
+THIS IS THE ONLY HOME FOR fb_updates COVERAGE. A smaller set of these lived in
+test_recipes.py, stubbing `_fetch_latest` to exercise `check()`. That left the
+half that actually broke -- picking a release out of what GitHub returns --
+untested, and it is why the bug above shipped. Faking urlopen instead covers
+both halves through the real code path, so there is no reason to keep two files.
+
 Nothing here touches the network: urlopen is replaced with a canned payload, so
 these run offline and cannot be flaked by GitHub rate limiting.
 """
@@ -43,6 +49,11 @@ def _release(tag, draft=False, prerelease=False):
             "html_url": f"https://example.invalid/releases/{tag}",
             "draft": draft,
             "prerelease": prerelease}
+
+
+def _no_requests(req, timeout=None):
+    """A urlopen that fails the test if the check reaches for the network."""
+    raise AssertionError("the check made a request it had no need to make")
 
 
 @pytest.fixture
@@ -134,22 +145,23 @@ def test_unexpected_payload_shape_is_silent(api):
     assert fb_updates.check(current="0.3.6", repo=REPO) is None
 
 
-def test_unknown_running_version_asks_nothing(api):
-    """With no VERSION there is no way to know if the release is newer, and
-    claiming one would nag someone already current."""
-    api([_release("v9.9.9")])
+def test_unknown_running_version_asks_nothing(monkeypatch):
+    """With no VERSION there is no way to tell whether a release is newer, and
+    claiming one would nag someone already current. It must not spend a request
+    working that out either -- there is nothing it could do with the answer."""
+    monkeypatch.delenv("FROSTBYTE_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.setattr(fb_updates.urllib.request, "urlopen", _no_requests)
     assert fb_updates.check(current="", repo=REPO) is None
 
 
 @pytest.mark.parametrize("value", ["1", "true", "yes", "TRUE"])
 def test_env_kill_switch_skips_the_request(monkeypatch, value):
+    """Disabled means disabled: a deployment that turned this off must not see
+    the app call GitHub anyway."""
     monkeypatch.setenv("FROSTBYTE_NO_UPDATE_CHECK", value)
-
-    def _boom(req, timeout=None):
-        raise AssertionError("the check made a request while disabled")
-
-    monkeypatch.setattr(fb_updates.urllib.request, "urlopen", _boom)
+    monkeypatch.setattr(fb_updates.urllib.request, "urlopen", _no_requests)
     assert fb_updates.check(current="0.3.6", repo=REPO) is None
+    assert fb_updates.disabled_by_env() is True
 
 
 @pytest.mark.parametrize("value", ["", "0", "false", "no"])

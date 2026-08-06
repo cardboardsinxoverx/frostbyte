@@ -1,12 +1,15 @@
-"""Tests for the preset/batch store, the diagnostics bundle and the update check.
+"""Tests for the preset/batch store and the diagnostics bundle.
 
-These three ship user-visible promises that are cheap to break silently:
+Both ship user-visible promises that are cheap to break silently:
 
   * a corrupt recipes.json must never take the app down or lose the good records
   * a diagnostics bundle must never carry an API key
-  * a failed update check must never claim anything about the version
 
 Each is asserted directly here rather than left to a manual pass.
+
+The update check used to be a third section here, testing `check()` with
+`_fetch_latest` stubbed out. It now lives in test_updates.py, which fakes urlopen
+and so covers the release-picking half this file never reached.
 """
 import json
 import os
@@ -16,7 +19,6 @@ import pytest
 
 import fb_diag
 import fb_recipes
-import fb_updates
 
 
 @pytest.fixture
@@ -218,53 +220,3 @@ def test_job_logs_with_the_same_title_do_not_overwrite_each_other(store, tmp_pat
     with zipfile.ZipFile(dest) as zf:
         jobs = [n for n in zf.namelist() if n.startswith("jobs/")]
     assert len(jobs) == 2, f"one log clobbered the other: {jobs}"
-
-
-# ---------------------------------------------------------------------------
-# fb_updates — the "never claim anything on a failed check" promise
-# ---------------------------------------------------------------------------
-def test_check_is_silent_when_disabled_by_env(monkeypatch):
-    monkeypatch.setenv("FROSTBYTE_NO_UPDATE_CHECK", "1")
-    assert fb_updates.check() is None
-
-
-def test_check_returns_none_when_the_running_version_is_unknown(monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_NO_UPDATE_CHECK", raising=False)
-    called = []
-    monkeypatch.setattr(fb_updates, "_fetch_latest",
-                        lambda *a, **k: called.append(1))
-    assert fb_updates.check(current="") is None
-    assert not called, "should not have hit the network with no version to compare"
-
-
-def test_check_reports_a_newer_release(monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_NO_UPDATE_CHECK", raising=False)
-    monkeypatch.setattr(fb_updates, "_fetch_latest",
-                        lambda *a, **k: {"tag": "v0.4.0", "url": "http://example/rel"})
-    found = fb_updates.check(current="0.3.6")
-    assert found == {"version": "0.4.0", "url": "http://example/rel"}
-
-
-def test_check_is_quiet_when_current(monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_NO_UPDATE_CHECK", raising=False)
-    monkeypatch.setattr(fb_updates, "_fetch_latest",
-                        lambda *a, **k: {"tag": "0.3.6", "url": "http://x"})
-    assert fb_updates.check(current="0.3.6") is None
-
-
-def test_check_is_quiet_when_the_fetch_fails(monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_NO_UPDATE_CHECK", raising=False)
-    monkeypatch.setattr(fb_updates, "_fetch_latest", lambda *a, **k: None)
-    assert fb_updates.check(current="0.3.6") is None
-
-
-@pytest.mark.parametrize("value", ["1", "true", "yes", "TRUE"])
-def test_env_disable_accepts_the_usual_spellings(monkeypatch, value):
-    monkeypatch.setenv("FROSTBYTE_NO_UPDATE_CHECK", value)
-    assert fb_updates.disabled_by_env() is True
-
-
-@pytest.mark.parametrize("value", ["", "0", "false", "no"])
-def test_env_disable_is_off_for_falsey_values(monkeypatch, value):
-    monkeypatch.setenv("FROSTBYTE_NO_UPDATE_CHECK", value)
-    assert fb_updates.disabled_by_env() is False
