@@ -49,6 +49,16 @@ jobs:
       - name: Add vendored packages
         run: python -m pip install --no-deps packaging/wheels/*.whl
 
+      # pytest is a development tool, not something FrostByte ships, so it is
+      # deliberately NOT in environment.yml -- that file builds the env that gets
+      # conda-packed into both installers, and a test runner has no business
+      # inside a user's install. Adding it here instead keeps the env under test
+      # identical to the shipped one in every way that affects a result.
+      # Pinned to the major the suite is developed against so a pytest release
+      # cannot fail this job on its own.
+      - name: Install the test runner
+        run: python -m pip install 'pytest>=9,<10'
+
       # Cheap and total: every tracked .py must at least parse. Catches the
       # syntax error in a product script that no test imports -- which is most
       # of them -- before it reaches an installer.
