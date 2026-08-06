@@ -72,7 +72,7 @@ try:
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "sector_maps")
 except Exception:
     CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
-_PAL_VERSION = 5   # bump to invalidate cached basemaps after a palette change
+_PAL_VERSION = 6   # bump to invalidate cached basemaps after a palette change
 
 
 # ---------------------------------------------------------------------------
@@ -99,20 +99,17 @@ def _load_palette():
         # basemap fills (slightly deeper than the GUI surfaces so cyan pops)
         "m_ocean":   "#0C0E15",
         "m_land":    "#262B38",
-        # Lines on the bare basemap — what you are looking at before the
-        # imagery lands, past a satellite's limb, and on the region index. They
-        # used to sit within a few percent of the land fill they were drawn on
-        # (#303747 states on #262B38 land), which on a dark panel reads as no
-        # borders at all. Same hierarchy as the over-imagery layer below, one
-        # step quieter because there is nothing bright to compete with.
-        "m_coast":   "#8A97B3",
-        "m_border":  "#C9A46A",
-        "m_state":   "#5E6980",
         "m_grid":    "#20263346",   # RGBA hex (matplotlib accepts #RRGGBBAA)
-        # geography drawn ON TOP of live imagery (embedded panels). Nothing at
-        # one brightness survives satellite imagery: a light line disappears
-        # into an overshooting top and a dark one disappears into night ocean.
-        # So every line is drawn twice (see _render_geo_lines) — cyan wrapped in
+        # geography, on the bare basemap AND on the transparent layer that goes
+        # back over live imagery — ONE set of colors for both (see
+        # _add_geo_lines). They used to be styled separately, quieter under a
+        # bare map on the theory that nothing bright was competing there, and
+        # the cost of that was watching every border on screen change the
+        # instant a frame landed.
+        #
+        # Nothing at one brightness survives satellite imagery: a light line
+        # disappears into an overshooting top and a dark one disappears into
+        # night ocean. So every line is drawn twice — cyan wrapped in
         # black. The cyan carries it over night ocean and dark land and reads as
         # FrostByte's own color rather than as a second white laid on a white
         # deck; the black wrap is what holds it against the cloud tops. Wrapped,
@@ -442,6 +439,56 @@ def _geo_figure(extent, ppd, facecolor):
     return fig, ax, ("10m" if (lon1 - lon0) < 20 else "50m")
 
 
+def _add_geo_lines(ax, scale):
+    """Draw coast, national borders and the state/province mesh on `ax`.
+
+    ONE helper for both layers on purpose. The basemap and the transparent
+    layer that goes back over live imagery are two separate renders of the same
+    geography, and when they were styled separately the lines visibly changed
+    the moment imagery landed -- slate and amber under a bare map, something
+    else on top of the clouds. Same colors and weights from one place means the
+    imagery arrives and the geography just stays put.
+
+    THREE WEIGHTS, EACH WRAPPED. Geography over satellite imagery has to survive
+    both extremes in the same frame: a 0.35 px slate line vanishes into a white
+    overshooting top, and a white one vanishes into a sunlit deck just as
+    completely. Every line is therefore cyan wrapped in a black stroke a couple
+    of pixels wider, which reads against cloud, land and night ocean alike. Two
+    colors, and the hierarchy is carried by weight plus which cyan: the theme
+    cyan on the ocean/land boundary, a deeper one on the political lines (see
+    the palette).
+
+    Cores are wider than the old light strokes were. The wrap is what the eye
+    picks up on a bright deck, and at 0.6 px the cyan inside it washed out to a
+    plain black line -- the color only survives if the core clears a pixel of
+    its own. Each wrap stays ~0.8 px per side, enough to key the line against
+    cloud without thickening the mesh into a smear.
+    """
+    import matplotlib.patheffects as pe
+    import cartopy.feature as cfeature
+
+    def _lines(feature, color, lw, wrap=1.7, alpha=1.0, z=3):
+        ax.add_feature(
+            feature, facecolor="none", edgecolor=color, linewidth=lw,
+            alpha=alpha, zorder=z,
+            path_effects=[pe.withStroke(linewidth=lw + wrap,
+                                        foreground=PAL["m_line_wrap"],
+                                        alpha=0.85)])
+
+    # States and provinces first: they are the densest layer, so the coast and
+    # the international borders draw over them where they run together (the
+    # Great Lakes shoreline, the 49th parallel).
+    try:
+        _lines(cfeature.STATES.with_scale(scale), PAL["m_state_hi"], 0.9,
+               wrap=1.5, alpha=0.95)
+    except Exception:
+        pass   # states shapefile unavailable at this scale -- cosmetic only
+    _lines(cfeature.BORDERS.with_scale(scale), PAL["m_border_hi"], 1.1,
+           wrap=1.7, z=3.1)
+    _lines(cfeature.COASTLINE.with_scale(scale), PAL["m_coast_hi"], 1.4,
+           wrap=1.8, z=3.2)
+
+
 def _render_basemap(png_path, extent, ppd):
     import matplotlib.pyplot as plt
     import cartopy.feature as cfeature
@@ -450,19 +497,8 @@ def _render_basemap(png_path, extent, ppd):
     ax.add_feature(cfeature.LAND.with_scale(scale),
                    facecolor=PAL["m_land"], edgecolor="none", zorder=1)
     ax.add_feature(cfeature.LAKES.with_scale(scale), facecolor=PAL["m_ocean"],
-                   edgecolor=PAL["m_coast"], linewidth=0.3, zorder=2)
-    # States/provinces under the coast and the international borders, so the
-    # shared runs (the 49th parallel, the Great Lakes shore) read as the
-    # heavier line rather than the mesh.
-    try:
-        ax.add_feature(cfeature.STATES.with_scale(scale), facecolor="none",
-                       edgecolor=PAL["m_state"], linewidth=0.45, zorder=3)
-    except Exception:
-        pass   # states shapefile unavailable at this scale -- cosmetic only
-    ax.add_feature(cfeature.BORDERS.with_scale(scale),
-                   edgecolor=PAL["m_border"], linewidth=0.7, zorder=3.1)
-    ax.add_feature(cfeature.COASTLINE.with_scale(scale),
-                   edgecolor=PAL["m_coast"], linewidth=0.8, zorder=3.2)
+                   edgecolor=PAL["m_coast_hi"], linewidth=0.3, zorder=2)
+    _add_geo_lines(ax, scale)
     ax.gridlines(draw_labels=False, xlocs=range(-180, 181, 10),
                  ylocs=range(-90, 91, 10), color=PAL["m_grid"],
                  linewidth=0.35, linestyle=(0, (2, 4)), zorder=4)
@@ -478,50 +514,16 @@ def _render_geo_lines(png_path, extent, ppd):
 
     The embedded panels drape live imagery over the basemap, which buries every
     coastline under the clouds; this is the layer that goes back on top. No land
-    fill and no graticule — over real imagery those would only mute it.
-
-    THREE WEIGHTS, EACH WRAPPED. Geography over satellite imagery has to survive
-    both extremes in the same frame: a 0.35 px slate line vanishes into a white
-    overshooting top, and a white one vanishes into a sunlit deck just as
-    completely. Every line is therefore cyan wrapped in a black stroke a couple
-    of pixels wider, which reads against cloud, land and night ocean alike. Two
-    colors, and the hierarchy is carried by weight plus which cyan: the theme
-    cyan on the ocean/land boundary, a deeper one on the political lines (see
-    the palette).
+    fill and no graticule — over real imagery those would only mute it. The
+    lines themselves are _add_geo_lines', the same ones the basemap under the
+    imagery drew, so nothing about the geography changes when a frame lands.
     """
     import matplotlib.pyplot as plt
-    import matplotlib.patheffects as pe
-    import cartopy.feature as cfeature
 
     fig, ax, scale = _geo_figure(extent, ppd, "none")
     fig.patch.set_alpha(0.0)
     ax.patch.set_alpha(0.0)
-
-    def _lines(feature, color, lw, halo=1.7, alpha=1.0, z=3):
-        ax.add_feature(
-            feature, facecolor="none", edgecolor=color, linewidth=lw,
-            alpha=alpha, zorder=z,
-            path_effects=[pe.withStroke(linewidth=lw + halo,
-                                        foreground=PAL["m_line_wrap"],
-                                        alpha=0.85)])
-
-    # Cores are wider than the old light strokes were. The wrap is what the eye
-    # picks up on a bright deck, and at 0.6 px the cyan inside it washed out to
-    # a plain black line -- the color only survives if the core clears a pixel
-    # of its own. Each wrap stays ~0.8 px per side, enough to key the line
-    # against cloud without thickening the mesh into a smear.
-    # States and provinces first: they are the densest layer, so the coast and
-    # the international borders draw over them where they run together (the
-    # Great Lakes shoreline, the 49th parallel).
-    try:
-        _lines(cfeature.STATES.with_scale(scale), PAL["m_state_hi"], 0.9,
-               halo=1.5, alpha=0.95)
-    except Exception:
-        pass   # states shapefile unavailable at this scale -- cosmetic only
-    _lines(cfeature.BORDERS.with_scale(scale), PAL["m_border_hi"], 1.1,
-           halo=1.7, z=3.1)
-    _lines(cfeature.COASTLINE.with_scale(scale), PAL["m_coast_hi"], 1.4,
-           halo=1.8, z=3.2)
+    _add_geo_lines(ax, scale)
 
     os.makedirs(os.path.dirname(png_path), exist_ok=True)
     fig.savefig(png_path, dpi=100, transparent=True)
@@ -970,16 +972,38 @@ class MapPanel:
             self._loader.failed.connect(self._on_load_failed)
             loader, e2, p2 = self._loader, extent, ppd
 
+            def _emit(which, arg):
+                """Signal the GUI thread, unless nobody is listening any more.
+
+                A render takes seconds on a cold cache, and this thread outlives
+                whatever asked for it: switch birds twice quickly, or close the
+                window, and the panel -- and its _BasemapSignals with it -- is
+                gone by the time the PNG is ready. Touching it then raises
+                RuntimeError from a daemon thread nobody is watching, which is
+                noise at best and, on the way out of the process, a traceback
+                over a torn-down Qt. There is no panel left to tell, so there is
+                nothing to do about it.
+
+                The signal is looked up BY NAME in here, not passed in: reaching
+                for `loader.ready` is itself what raises, so doing it at the call
+                site puts the one line that throws outside the guard meant to
+                catch it."""
+                try:
+                    getattr(loader, which).emit(arg)
+                except RuntimeError:
+                    pass
+
             def _work():
                 try:
                     _ensure_basemap_png(path, e2, p2)
-                    loader.ready.emit(path)
                 except Exception as exc:            # offline / cartopy / perms
                     # Log the REAL cause -- the on-screen fallback says "offline?"
                     # but a read-only cache dir or missing shapefile looks the same.
                     print(f"[sector_map] basemap render failed ({type(exc).__name__}): "
                           f"{exc}  (cache={CACHE_DIR})", file=sys.stderr)
-                    loader.failed.emit(str(exc))
+                    _emit("failed", str(exc))
+                    return
+                _emit("ready", path)
             threading.Thread(target=_work, daemon=True).start()
 
     def _center_loading(self):
@@ -1991,9 +2015,28 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
 
 def _geos_frac_box(sat_id, extent, pad=0.02):
     """Fractional [fx0, fx1, fy0, fy1] (0..1, x east, y down) of the lat/lon
-    `extent`'s footprint within the full-disk image square, via the geos
-    forward projection of the box perimeter. None when the box is essentially
-    off this satellite's disk (caller then shows the whole disk instead)."""
+    `extent`'s footprint within the full-disk image square, via the geos forward
+    projection. None when the box is essentially off this satellite's disk
+    (caller then shows the whole disk instead).
+
+    PARTLY off the disk is not off the disk. This used to project the box
+    PERIMETER and give up the moment any point of it came back non-finite,
+    which is any box that runs past the limb — North America seen from
+    GOES-East, whose northwest corner is over the horizon. The caller reads
+    None as "no imagery", so a view that is two thirds visible reported "Live
+    imagery unavailable right now." and drew nothing at all.
+
+    So the off-disk samples are dropped and what remains is boxed. Nothing
+    downstream is misled by that: this box only decides WHICH TILES to pull,
+    and _slider_warp maps every output pixel through the projection itself and
+    leaves what the bird cannot see transparent, which is how the themed
+    basemap is meant to keep the corners of a wide sector map.
+
+    A grid, not a perimeter, for the same reason. Once the limb cuts the box,
+    the edge of what's visible is partly the limb ARC — which no perimeter
+    sample touches — so boxing the surviving edge points alone would come up
+    short exactly where the disk bulges into the view.
+    """
     meta = _SLIDER_GEO.get(sat_id)
     if meta is None or extent is None:
         return None
@@ -2004,20 +2047,18 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
         S, N = max(S, -81.0), min(N, 81.0)
         if E <= W or N <= S:
             return None
-        k = 25
-        lons = _np.concatenate([_np.linspace(W, E, k), _np.full(k, E),
-                                _np.linspace(E, W, k), _np.full(k, W)])
-        lats = _np.concatenate([_np.full(k, N), _np.linspace(N, S, k),
-                                _np.full(k, S), _np.linspace(S, N, k)])
+        k = 41
+        lons, lats = _np.meshgrid(_np.linspace(W, E, k), _np.linspace(S, N, k))
         p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
                  sweep=meta["sweep"], ellps="WGS84")
-        gx, gy = p(lons, lats)
+        gx, gy = p(lons.ravel(), lats.ravel())
         gx, gy = _np.asarray(gx), _np.asarray(gy)
-        if not _np.isfinite(gx).all() or not _np.isfinite(gy).all():
-            return None
         X = _SLIDER_H * meta["half"]
-        if (gx * gx + gy * gy > X * X).all():
-            return None
+        seen = (_np.isfinite(gx) & _np.isfinite(gy)
+                & (gx * gx + gy * gy <= X * X))
+        if seen.sum() < 3:
+            return None                 # essentially off this bird's disk
+        gx, gy = gx[seen], gy[seen]
         fx = (gx + X) / (2 * X)
         fy = (X - gy) / (2 * X)
         fx0, fx1 = max(0.0, fx.min()), min(1.0, fx.max())
@@ -2281,6 +2322,72 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None, num_frame
         elif got is not None:
             frames.append((got[0], got[1], label, missing))
     return frames
+
+
+# --- more than one disk under one map ---------------------------------------
+# The composite birds are two satellites, and their sector maps are drawn wide
+# enough that neither one reaches across: North America from GOES-East loses
+# everything past its limb -- the Pacific, Alaska, the western third of the map
+# -- which is exactly the ground GOES-West sits over. So the extra disks fill
+# in whatever the first one left transparent, the same move _slider_fill_gap
+# already makes when a 5-minute CONUS scan stops short of southern Canada.
+#
+# Measured on the North America index view: GOES-East alone covers 62% of the
+# box, and the fill takes it to 92%.
+_MULTI_GAP = 0.02        # below this much bare map, don't spend a second fetch
+
+
+def _fill_gap(base, fill):
+    """Paint `fill` into `base`'s transparent pixels, in place. True if it
+    changed anything."""
+    gap = (base[..., 3] == 0) & (fill[..., 3] > 0)
+    if not gap.any():
+        return False
+    base[gap] = fill[gap]
+    return True
+
+
+def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None):
+    """fetch_map_imagery for the FIRST bird that answers, with the rest filled
+    into what it left bare. Same return shape, so a one-bird list behaves
+    exactly as fetch_map_imagery does -- caption and timestamp stay the primary
+    bird's, which is the one the product label names."""
+    out = None
+    for sat_id in ids:
+        got = fetch_map_imagery(sat_id, extent, out_w, out_h, product)
+        if got is None:
+            continue
+        if out is None:
+            out = (got[0].copy(), got[1], got[2], got[3])
+        else:
+            _fill_gap(out[0], got[0])
+        if (out[0][..., 3] == 0).mean() < _MULTI_GAP:
+            break                       # covered; the next disk has nothing to add
+    return out
+
+
+def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
+                                 num_frames=6):
+    """fetch_map_imagery_loop with the same gap fill, frame by frame."""
+    base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
+                                  num_frames=num_frames)
+    if not base or len(ids) < 2:
+        return base
+    if (base[-1][0][..., 3] == 0).mean() < _MULTI_GAP:
+        return base
+    for sat_id in ids[1:]:
+        other = fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product,
+                                       num_frames=num_frames)
+        if not other:
+            continue
+        # Newest against newest. The two birds publish on their own slot clocks
+        # and a sector can hand back a short loop, so pairing from the END is
+        # the closest they get without a second round of slot math -- and it is
+        # at most a scan cycle out, in the part of the map the primary bird
+        # cannot see at all.
+        for i in range(1, min(len(base), len(other)) + 1):
+            _fill_gap(base[-i][0], other[-i][0])
+    return base
 
 
 # ---------------------------------------------------------------------------
@@ -3273,7 +3380,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(_token):
             n_frames = getattr(self, "_num_frames", 12)
-            raw_loop = fetch_map_imagery_loop(ids[0], ext, out_w, out_h, product, num_frames=n_frames)
+            raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
+                                                    product, num_frames=n_frames)
             if not raw_loop:
                 return ([], "Live imagery unavailable right now.")
             frames_out = []

@@ -187,6 +187,34 @@ def test_sector_pick_walks_the_map_to_the_level_that_draws_it():
     assert "no fixed box" in panel._sel_note("goes_east_fd", "Full Disk")
 
 
+def test_a_box_that_runs_past_the_limb_still_gets_the_part_it_can_see():
+    """Partly off the disk is not off the disk. _geos_frac_box returning None
+    is the caller's "no imagery" signal, and the continental views all run past
+    one bird's limb — North America from GOES-East is over the horizon in the
+    northwest — so an all-or-nothing test reported "Live imagery unavailable"
+    for a view that is two thirds visible. Offline: the geometry decides this,
+    no tiles are fetched."""
+    conus = [-130.5, -62.5, 21.5, 58.5]
+    na = [-170.0, -52.0, 7.0, 75.0]
+    na_padded = [-182.5, -49.0, -2.5, 77.5]        # the index view's framing
+
+    for box in (conus, na, na_padded):
+        frac = sector_map._geos_frac_box("goes-19", box)
+        assert frac is not None, box
+        fx0, fx1, fy0, fy1 = frac
+        assert 0.0 <= fx0 < fx1 <= 1.0, box
+        assert 0.0 <= fy0 < fy1 <= 1.0, box
+
+    # The one past the limb asks for a WIDER slice of the disk than CONUS does,
+    # so it isn't quietly collapsing to some tiny visible corner.
+    c, n = (sector_map._geos_frac_box("goes-19", b) for b in (conus, na))
+    assert (n[1] - n[0]) > (c[1] - c[0])
+
+    # A box on the far side of the planet is still None — that one really is
+    # off this bird's disk, and the caller wants to hear so.
+    assert sector_map._geos_frac_box("goes-19", [100.0, 160.0, 5.0, 35.0]) is None
+
+
 def test_geography_lines_stay_out_of_the_boxes_voice():
     """Two rules the over-imagery geography has to keep. Every line is cyan
     WRAPPED IN BLACK, so it survives a white cloud top and a night ocean in the
