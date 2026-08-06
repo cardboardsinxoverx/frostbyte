@@ -28,6 +28,14 @@ FROSTBYTE_UPDATE_REPO ("owner/name") at that. Shipping a personal access token
 to do it instead is not an option — a token in an installer is a published
 token.
 
+WHAT COUNTS AS A RELEASE HERE. A published, non-draft, non-prerelease release
+whose tag parses as MAJOR.MINOR.PATCH ("v0.3.7" or "0.3.7"). Anything else is
+skipped, because a tag this cannot order against VERSION cannot answer "is that
+newer than what I am running?". The installer workflows publish two releases per
+build for exactly this reason: a versioned one the check reads, and a rolling
+`installer-latest-<os>` one — flagged prerelease — that only exists to give the
+docs a fixed download page URL.
+
 THREADS: `check()` is a blocking network round trip. Never call it on the Qt GUI
 thread — frostbyte_gui runs it from a daemon thread at startup.
 """
@@ -47,7 +55,16 @@ log = logging.getLogger("fb_updates")
 REPO = os.environ.get("FROSTBYTE_UPDATE_REPO", "").strip() \
     or "cardboardsinxoverx/frostbyte"
 
-API_URL = "https://api.github.com/repos/{}/releases/latest"
+# The RELEASE LIST, not /releases/latest. Both are one request, but "latest" is
+# whatever GitHub last flagged as such, and that is a race the installer
+# workflows can lose: they also publish rolling `installer-latest-<os>`
+# releases, and while those were not marked prerelease one of them held the
+# "latest" slot and handed this module a tag no version parser can read. Every
+# check then went quiet on a repo that had shipped four versions. The workflows
+# no longer do that (see .github/workflows/build-*.yml), but reading the list
+# and taking the highest tag we can actually parse means a stray release can
+# never re-break the check -- unreadable tags are skipped, not tripped over.
+LIST_URL = "https://api.github.com/repos/{}/releases?per_page=20"
 RELEASES_URL = "https://github.com/{}/releases/latest"
 
 # Short: this runs at startup, and a hung check must never be something the
@@ -67,9 +84,9 @@ def disabled_by_env():
 
 
 def _fetch_latest(repo, timeout):
-    """The latest release's tag + page URL, or None. Never raises."""
+    """The highest published version's tag + page URL, or None. Never raises."""
     req = urllib.request.Request(
-        API_URL.format(repo),
+        LIST_URL.format(repo),
         headers={
             # GitHub asks for an explicit API version and a User-Agent; without
             # the latter the API answers 403.
@@ -82,22 +99,39 @@ def _fetch_latest(repo, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        # 404 = no release published yet; 403 = rate limited (60/h per IP for
-        # unauthenticated callers). Both are ordinary, neither is worth a
+        # 404 = private repo or no releases yet; 403 = rate limited (60/h per IP
+        # for unauthenticated callers). Both are ordinary, neither is worth a
         # dialog.
         log.debug("update check: HTTP %s", e.code)
         return None
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
         log.debug("update check failed (%s: %s)", type(e).__name__, e)
         return None
-    if not isinstance(payload, dict):
+    if not isinstance(payload, list):
         return None
-    if payload.get("draft") or payload.get("prerelease"):
-        return None          # not something to point a beta user at
-    tag = payload.get("tag_name") or payload.get("name")
-    if not tag:
-        return None
-    return {"tag": str(tag), "url": payload.get("html_url") or releases_url(repo)}
+    # Highest version wins, NOT first-in-the-list. The list comes back ordered
+    # by tag creation date, which is not release order the moment a patch is cut
+    # from an older branch after a newer one shipped.
+    best = None
+    for rel in payload:
+        if not isinstance(rel, dict):
+            continue
+        if rel.get("draft") or rel.get("prerelease"):
+            continue         # not something to point a beta user at
+        tag = rel.get("tag_name") or rel.get("name")
+        if not tag:
+            continue
+        parsed = fb_version.version_tuple(str(tag))
+        if parsed is None:
+            # A release whose tag is not a version -- a rolling installer tag,
+            # or anything else someone publishes by hand. Not comparable, so it
+            # is passed over rather than allowed to end the search.
+            log.debug("update check: skipping unparseable tag %r", tag)
+            continue
+        if best is None or parsed > best[0]:
+            best = (parsed, {"tag": str(tag),
+                             "url": rel.get("html_url") or releases_url(repo)})
+    return best[1] if best else None
 
 
 def check(current=None, repo=REPO, timeout=TIMEOUT):

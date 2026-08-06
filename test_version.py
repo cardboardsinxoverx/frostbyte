@@ -102,6 +102,67 @@ def test_readme_txt_banner_matches_the_current_version():
         "to match VERSION")
 
 
+# --- the releases the update check reads ----------------------------------
+#
+# fb_updates orders GitHub release tags against VERSION. That only works if a
+# build actually leaves behind a tag a version parser can read, and if nothing
+# else is allowed to take the /releases/latest slot away from it. Both installer
+# workflows published only a rolling `installer-latest-<os>` tag for a while,
+# which satisfies neither -- so every update check on every user's machine went
+# quiet while four versions shipped. These tests are what makes that loud.
+
+WORKFLOWS = [
+    (".github/workflows/build-windows.yml", "installer-latest-windows"),
+    (".github/workflows/build-linux.yml", "installer-latest-linux"),
+]
+
+VERSION_TAG = "v${{ steps.ver.outputs.v }}"
+
+
+def _publish_steps(path):
+    """{tag_name: the step's `with:` block} for each release-publishing step."""
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load(_read(*path.split("/")))
+    steps = [s for job in workflow["jobs"].values() for s in job["steps"]]
+    return {s["with"]["tag_name"]: s["with"] for s in steps
+            if str(s.get("uses", "")).startswith("softprops/action-gh-release")}
+
+
+@pytest.mark.parametrize("path,rolling", WORKFLOWS)
+def test_workflow_publishes_a_version_tagged_release(path, rolling):
+    published = _publish_steps(path)
+    versioned = [t for t in published if t != rolling]
+    assert versioned, (
+        f"{path} publishes only {rolling!r} -- that tag does not parse as a "
+        "version, so fb_updates has nothing to compare and stays silent")
+    for tag in versioned:
+        assert tag == VERSION_TAG, (
+            f"{path} publishes {tag!r}; the version tag must derive from "
+            f"VERSION ({VERSION_TAG}) rather than be typed in")
+
+
+@pytest.mark.parametrize("path,rolling", WORKFLOWS)
+def test_rolling_installer_release_is_flagged_prerelease(path, rolling):
+    """GitHub resolves /releases/latest to the newest non-draft, non-prerelease
+    release. Unflagged, the rolling release wins that slot from the versioned
+    one -- which is exactly how the check broke the first time."""
+    published = _publish_steps(path)
+    assert rolling in published, (
+        f"{path} no longer publishes {rolling!r}; if that is deliberate, drop "
+        "it from WORKFLOWS here too")
+    assert published[rolling].get("prerelease") is True, (
+        f"{rolling} in {path} is not marked prerelease -- it will take the "
+        "/releases/latest slot from the versioned release and silence the "
+        "update check")
+
+
+@pytest.mark.parametrize("path,_rolling", WORKFLOWS)
+def test_workflow_derives_the_tag_from_the_version_file(path, _rolling):
+    assert "< VERSION" in _read(*path.split("/")), (
+        f"{path} should read the number out of VERSION; a literal here is the "
+        "drift the whole arrangement exists to prevent")
+
+
 def test_readme_md_pins_no_version():
     """The GitHub README points at the releases page instead of naming a build,
     so it cannot go stale. Catch a hardcoded installer filename creeping back."""
