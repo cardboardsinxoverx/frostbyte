@@ -52,17 +52,17 @@ in-app. Where the reading guides explain one chart, the School teaches the under
 meteorology, built against the same pipeline the products use---so the soundings, imagery,
 and charts in the lessons are the real ones, not textbook redraws.
 
-It is organized into tracks you can take in any order:
+Seventy-eight lessons are organized into fourteen tracks you can take in any order:
 
 \begin{optbox}[Course tracks]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Synoptic Dynamics} & The three heights that run the show, why forecasters skew the axes, the four ways heat moves, and the daily rhythm.\\
-\textbf{Tropical}          & Cyclone structure and the forecast problem.\\
-\textbf{Remote Sensing}    & What the satellite and radar products are actually measuring.\\
-\textbf{Aviation \& Marine}& Flight hazards and obstructions, and the sounding read end to end.\\
-\textbf{Analysis \& Charts}& Models and the forecast process.\\
-\textbf{Radio}             & Propagation from the ionosphere down.\\
-\textbf{Applied \& Human}  & Values and impact---turning a forecast into a decision.\\
+\textbf{Foundations} & The core skills, in order: what air is made of, heat and moisture, pressure and the forces, stability and the skew-$T$, clouds, fronts, severe weather, local circulations, and the scales of motion.\\
+\textbf{Synoptic} \; \textbf{Analysis} \; \textbf{Models} & The three heights that run the show, the analysis charts, the forecast process, and what the guidance is and is not telling you.\\
+\textbf{Tropical} \; \textbf{Hazards} & Cyclone structure, extratropical transition, and the hazard side of the forecast.\\
+\textbf{Remote sensing} & What the satellite and radar products are actually measuring---including the scatterometer and passive-microwave lesson.\\
+\textbf{Sounding} \; \textbf{Aviation} \; \textbf{Marine} & The profile read end to end, flight hazards and obstructions, and the sea state.\\
+\textbf{Radio} \; \textbf{Sun, moon \& sea} & Propagation from the ionosphere down, the gray line, and the astronomical drivers.\\
+\textbf{Applied \& human} \; \textbf{Values \& impact} & Turning a forecast into a decision---and what altitude does to the people acting on it.\\
 \end{tabularx}
 \end{optbox}
 
@@ -71,24 +71,157 @@ Several lessons are hands-on: an icing lab, for instance, walks a slider up a re
 and classifies the hazard at each level, so you watch the classification change as the
 profile does.
 
+\begin{tipbox}
+\textbf{It remembers where you got to.} Each lesson has a mark-complete control; finished
+lessons show a check on the hub, every track carries a progress meter, the top bar keeps a
+running count, and a resume banner puts you back where you stopped. That progress survives
+closing the app. Every lesson also has its own address, so the browser \uikey{Back} button
+works its way back through the ones you visited.
+\end{tipbox}
+
 \section{Settings}
 
 \begin{findbox}
 \textbf{Find it:} \menu{Settings} tab.
 \end{findbox}
 
-Two credential panels unlock the features that need an account. Everything else in FrostByte
-works without any setup.
+The \menu{Settings} tab is one column of panels. The first two hold credentials, and they
+are the only setup FrostByte ever asks for---everything else in the app works without an
+account. The rest decide where your maps are filed, whether a render waits for you to keep
+it, how much FrostByte fetches ahead of time, what your machine renders on a schedule, and
+which AI engine writes the prose. Switches take effect the moment you flip them; the
+panels with a text field carry their own \uikey{Save}. There is no global \uikey{Apply}.
 
 \begin{optbox}[Credentials]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{EUMETSAT Data Store} & A free Consumer Key and Secret that unlock the Meteosat SEVIRI raw-imagery products. Paste both and \uikey{Save}.\\
-\textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
+\textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 5, Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
 \end{tabularx}
 \end{optbox}
 
 \shot[0.86]{settings.png}{The \menu{Settings} tab. Keys are stored locally in your user
 config and never leave your machine except to their own service.}{fig:settings}
+
+\subsection{Where your maps are filed}
+
+Everything FrostByte renders---maps, animations, and the data files that come with them---is
+filed under one output folder, sorted into a folder per product and a folder per day. The
+\menu{Output folder} panel decides where that is. Type a path or press \uikey{Browse\dots},
+and \uikey{Save}; \uikey{Use default} hands the choice back to FrostByte, which files
+in-app-folder \texttt{output/} on a development checkout and \texttt{Documents/FrostByte} on
+an installed copy.
+
+\begin{optbox}[What changing it does---and does not do]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Takes effect} & On the next run. Jobs already underway finish where they started.\\
+\textbf{Applies to}   & Everything: products launched from the app, scheduled batches, and
+command-line runs. They all read the same setting.\\
+\textbf{Offers to move} & The maps already in the old folder. Answer \uikey{Yes} and they
+are moved across with their folders and filenames unchanged; answer \uikey{No} and they stay
+exactly where they are.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The move never overwrites. A file whose name is already taken in the new folder is left
+where it is and reported afterwards, so the copy you already had is always the one that
+survives. Nothing is deleted either---an interrupted move can leave a file in both folders,
+but never in neither. FrostByte skips the offer while a render is running (it would be
+moving the folder out from under the job) and never offers to empty a folder like
+\texttt{Documents} or your home directory, which hold far more than maps.
+
+\begin{tipbox}
+\textbf{A folder that goes away is not a lost render.} If the drive is unplugged or the
+share is not mounted when a product runs, that run falls back to the default folder rather
+than failing. The Settings panel says so plainly whenever the folder in the field is not the
+one actually in use.
+\end{tipbox}
+
+\subsection{Preview before saving}
+
+The \menu{Preview before saving} panel governs whether a render goes into your output
+folder automatically or waits for you to keep it (Section~\ref{sec:previewfirst}). Leave
+the switch on---the default---and every chart is drawn into a \textbf{scratch area},
+shown in the app, and copied into \texttt{output/\emph{product}/\emph{date}/} only when
+you press \uikey{Save}. Turn it off and every render goes straight to the output folder
+the way older builds did, and the \uikey{Save} button disappears, since there is nothing
+left to decide.
+
+\begin{optbox}[Clearing the scratch]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{On its own} & Anything you never saved is swept three days after it was made, at launch. The scratch cannot quietly become a second output folder.\\
+\textbf{By hand} & The panel says how many unsaved files are sitting there and how much space they take. \uikey{Clear scratch now} empties it---useful after an afternoon of animations, which the three-day sweep will not touch yet.\\
+\textbf{What it never touches} & Anything you saved. A kept chart is a copy in your output folder; clearing the scratch removes the original it was copied from and nothing else.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Clearing asks first, naming the file count and the size, and says how many results
+currently on the Preview deck have not been saved yet---so a chart still on screen and
+still worth keeping is never deleted out from under you without a word. It refuses
+outright while a render is running, since that job is writing into the scratch as you
+read this.
+
+\subsection{Satellite pre-fetch}
+
+A satellite animation downloads one file per frame from NOAA's public archive, and that
+download is most of the wait. \menu{Satellite pre-fetch} keeps the newest scans on disk
+ahead of time, which is what makes a loop build in seconds instead of minutes. It runs
+only while FrostByte is open, roughly every ten minutes, and covers the CONUS view from
+both GOES satellites in water vapor and clean infrared; other sectors and bands still
+download as you render them. Budget about $70$\,MB to fill it and around $150$\,MB an hour
+to keep it current, with anything older than six hours deleted automatically.
+
+\begin{tipbox}
+\textbf{Leave this off on a metered connection.} Mobile, satellite, or capped
+broadband---the whole point of the setting is that it spends data you have not asked it to
+spend. Turning it off stops the next sweep and never deletes anything you have already
+rendered.
+\end{tipbox}
+
+\subsection{Scheduled batches}
+
+A \textbf{batch} is a set of products your machine renders in order, unattended, on a
+daily schedule---the morning routine that is otherwise a dozen products set up and
+launched by hand before you can look at any of them. Press \uikey{Manage batches\dots}
+to build one.
+
+\begin{stepbox}[Building a batch]
+\begin{enumerate}[leftmargin=1.5em]
+\item Run a product the way you want it, from its normal card.
+\item In \menu{Manage batches\dots}, make a \uikey{New batch\dots} and press
+      \uikey{Add last run}. The batch records that exact run.
+\item Repeat for each product in the routine.
+\item \uikey{Schedule\dots} gives the batch a time of day, and your machine renders it
+      daily and posts a notification when it is done. \uikey{Run now} fires it
+      immediately.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+A step can only get in by running the product first. That is deliberate: what is recorded
+is the command the app actually spawned, so every step in a batch is something you have
+already watched work. Results go to your normal output folder, and a step that fails does
+not cancel the ones after it.
+
+\begin{tipbox}
+\textbf{The machine has to be awake.} A scheduled batch is an entry in your operating
+system's own scheduler---cron on Linux, Task Scheduler on Windows---so a run the computer
+sleeps through is skipped, not deferred. If neither is available, the batch still runs
+fine from \uikey{Run now}. A batch remembers a \emph{run}; a preset remembers a
+\emph{setup} (Chapter~\ref{ch:interface}).
+\end{tipbox}
+
+\subsection{About, updates, and diagnostics}
+
+The last panel names the version you are running and holds two housekeeping tools.
+
+\begin{optbox}[Version, updates, diagnostics]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
+\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, and the logs of the jobs open in the app---into one zip file. API keys are replaced with a note that a key was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
+\end{tabularx}
+\end{optbox}
 
 \subsection{The local AI model}
 
@@ -118,9 +251,10 @@ picture, so those switches are unavailable without one.
 \noindent
 Settings are saved to a small \texttt{settings.json} in your user config directory
 (on Linux, \texttt{\textasciitilde/.config/frostbyte/}) and are loaded automatically
-each time you start the app. The app also remembers its own state between
-launches---your picker selections, overlay switches, and the Storm Tracker's
-\emph{interactive mode} toggle---so it reopens the way you left it.
+each time you start the app---as are your saved presets and batches, which live
+alongside it. The app also remembers its own state between launches---your picker
+selections, overlay switches, the \emph{Live figures} toggle, and whether you left a
+sector map in full pane---so it reopens the way you left it.
 
 \section{Help and documents}
 

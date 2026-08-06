@@ -4,6 +4,17 @@
 This chapter is the one worth reading in full. Once the layout and the product picker
 make sense, everything else in the app is a variation on the same pattern.
 
+\section{Starting up}
+
+Launching FrostByte opens a small \textbf{loading window} with a progress bar before the
+main window appears. It is doing real work: importing the plotting stack, building the
+tabs, and fetching the live satellite and radar imagery the sector maps are drawn on---so
+the launcher opens already warm instead of assembling itself in front of you. Each step
+is named as it runs. The imagery fetches are on a short leash, so a slow or unresponsive
+provider delays the launch by seconds rather than minutes; anything that misses the leash
+keeps loading quietly behind the open window. Closing the loading window cancels the
+launch.
+
 \section{The window at a glance}
 
 The window is a row of tabs with a persistent \menu{Jobs} bar beneath them. The tabs
@@ -71,6 +82,26 @@ Beneath the search bar sits a row of \textbf{launch chips}---one-click shortcuts
 re-run your most recent products (padded with a few curated starters until you have a
 history). A chip takes you straight to its product with everything pre-selected.
 
+\subsection{Presets: your setup, under a name}
+
+A chip remembers a product. A \textbf{preset} remembers \emph{everything}---how every
+picker on the product tabs is set right now: station, level, model, region, and the
+overlay switches---under a name you choose. The \uikey{$\star$ Presets} button sits beside
+the search bar, because a preset is something you reach for while setting a product up.
+
+\begin{optbox}[Working with presets]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Save} & Set the app up the way you want it, then \menu{Presets\,$\rightarrow$\,Save current setup as a preset\dots} and name it. Saving under a name that already exists replaces it.\\
+\textbf{Apply} & Pick the preset from the menu. Every picker goes back to where it was, and the app lands you on the tab and card the preset was saved from.\\
+\textbf{Manage} & \menu{Manage presets\dots} lists what you have saved and removes the ones you are done with.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+This is the answer to a shift routine that involves the same eight products with the same
+options every time. If you would rather the machine \emph{render} that routine instead of
+just arming it, see the scheduled batches in Chapter~\ref{ch:settings}.
+
 \section{Picking a product}
 
 Most products are chosen with a \textbf{two-drop-down picker}: the first drop-down is
@@ -90,6 +121,15 @@ region carries, click it to jump to the matching product row below.
 
 \shot[0.9]{worldpicker.png}{The World Region Picker. Each outlined box is a product
 region; clicking one scrolls to its row.}{fig:worldpicker}
+
+\begin{tipbox}
+\textbf{The picker maps zoom.} On both the world picker and the state picker, the scroll
+wheel zooms around the cursor (up to $8\times$), dragging pans, and a double-click snaps
+back to the full frame. The graticule tightens from $10\degree$ to $1\degree$ as you go
+in, and boxes stay pixel-accurate to click at any depth---so crowded regions can be
+separated by zooming rather than by aiming carefully. A drag is never mistaken for a
+pick.
+\end{tipbox}
 
 \begin{stepbox}[The universal workflow]
 \begin{enumerate}[leftmargin=1.5em]
@@ -120,7 +160,7 @@ are:
 
 \begin{optbox}[Jobs-bar controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Open output folder} & Opens the folder where every finished PNG (and MP4) is saved.\\
+\uikey{Open output folder} & Opens the folder where every finished PNG (and MP4) is saved. Pick a different folder under \menu{Settings} (Chapter~\ref{ch:settings}).\\
 \uikey{Clear finished}     & Removes completed job cards from the bar.\\
 \uikey{User Guide} \; \uikey{Theory \& Math} & Open this guide and the mathematical reference (Chapter~\ref{ch:settings}).\\
 \end{tabularx}
@@ -134,10 +174,36 @@ When a job finishes, its image lands in the \menu{Preview} tab. Preview is a
 \begin{optbox}[Preview controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{‹} \; \uikey{›} & Page to the previous / next result; the counter shows \emph{i\,/\,n}.\\
+\uikey{Save}         & Keep this chart---copy it into your output folder (below).\\
+\uikey{Folder}       & Open the folder holding this result, with the file selected.\\
 \uikey{GIS}          & Export the current map as GeoTIFF + KMZ + world file (Chapter~\ref{ch:interactive}).\\
+\uikey{Explain}      & Have Claude read the chart on screen and describe what is on it in plain language. Needs an API key---reading an image is Claude-only (Chapter~\ref{ch:settings}).\\
 \uikey{$\times$ this} \; \uikey{Clear all} & Remove the current slide, or empty the deck.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection{Look first, keep what you want}
+\label{sec:previewfirst}
+
+A \uikey{Generate} does not write to your output folder. The chart is rendered into a
+\textbf{scratch area} and shown to you first; pressing \uikey{Save} on the Preview bar is
+what files a copy under \texttt{output/\emph{product}/\emph{date}/}---the same folder and
+the same filename it would have had if it went there directly. The button reads
+\uikey{$\checkmark$ Saved} afterwards, and from then on \uikey{Folder} and \uikey{GIS}
+work off the copy you kept.
+
+The point is an output folder that holds the maps you meant to keep instead of every
+attempt on the way there. Anything you never save is swept after three days, and you can
+empty the scratch yourself at any time from \menu{Settings} (Chapter~\ref{ch:settings}).
+
+\begin{tipbox}
+\textbf{Three things that follow from this.} A run that produces several images gets one
+\uikey{Save all} in its pop-out window rather than a press per chart. A \uikey{GIS} export
+keeps the map on the way out---exporting to a GIS is already a decision to keep it. And if
+you would rather have the old behavior, the \menu{Preview before saving} switch in
+\menu{Settings} sends every render straight to the output folder, in which case no
+\uikey{Save} button appears at all, because there is nothing left to decide.
+\end{tipbox}
 
 \noindent
 If a product is an \textbf{animation}, the Preview grows a playback bar---%

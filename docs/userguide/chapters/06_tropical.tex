@@ -15,10 +15,25 @@ intensity model.
 The \menu{Storm Tracker} is the front door. Enter a storm ID (or pick an active one),
 choose an \textbf{action}, and \uikey{Run}. It draws the forecast cone with the track,
 intensity, and asymmetric wind-radii swath, over your choice of satellite backdrop. Ticking
-\emph{interactive mode} opens a live, zoomable figure instead of a static image.
+\emph{Interactive} opens a live, zoomable figure instead of a static image
+(Chapter~\ref{ch:interactive}).
 
 \shot[0.62]{tc_cone.png}{An NHC-style forecast cone with the track, intensity labels, and
 the $34$-kt danger swath. The cone geometry is derived in the theory reference.}{fig:cone}
+
+\begin{optbox}[Tracker actions]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Spaghetti Tracks} & Every model's track for the storm on one chart, against the official forecast---the spread at a glance.\\
+\menu{Marine Key Messages} & The mariner's one-sheet: the official forecast track with its fix dots colored by Saffir--Simpson category, the $34/50/64$-kt wind radii at every tau, the seas envelope, and the hazard messages, over a key that now spells the intensity scale out rather than assuming you know the palette.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The marine sheet frames itself on \emph{where the storm is going}---the official forecast
+track plus about a day of observed tail---so a long-lived system no longer pushes the
+forecast into one corner of the chart to keep a week of old track on it. Its forecast,
+radii, and gusts are read from the warning the agency actually issued, so the sheet is
+populated even on a day when the model deck behind the cone is unavailable.
 
 \section{Landfall wind impacts}
 
@@ -143,10 +158,20 @@ aids support, and how the core is actually behaving. Type a storm (\texttt{Erin}
 under an active warning---NHC for the Atlantic and East/Central Pacific, JTWC for the West
 Pacific, Indian Ocean, and Southern Hemisphere.
 
+The guidance tally gets a \textbf{Model Discussion} section of its own, so the track and
+intensity paragraphs argue the atmosphere rather than arguing the atmosphere and the aids
+at once. That paragraph has to name which guidance it believes and why, from the
+environmental fields on the same card. The intensity range is read off the aids the
+assembled deck actually carries---the HAFS pair, COAMPS-TC, GraphCast, and FrostByte's own
+house family---with the coarse globals included and labeled as such, because a range
+narrowed by quietly dropping them reads as agreement where there is none. GenCast is left
+out on the intensity side, exactly as the intensity chart leaves it out: it is a
+track-only aid, and the two products must not quote different suites for the same storm.
+
 \begin{optbox}[Discussion controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Engine}     & Who drafts it. \emph{Automatic} follows \menu{Settings\,$\rightarrow$\,AI engine}, which is local-first: with the local model installed it uses that even when an API key is configured. Pin a Claude entry to override for this product.\\
-\uikey{Review first} & Read the draft as text and ask for changes before the image is made. Off goes straight to the image.\\
+\uikey{Review first} & Read the draft as text before the image is made---ask the model for changes, or type your own (below). Off goes straight to the image.\\
 \uikey{Microwave}  & Read the newest $89/37$\,GHz overpass for eyewall structure---how many eyewalls, whether there is a moat, the eye's shape. The only thing that sees the core through cirrus, and the only way to confirm an eyewall replacement cycle.\\
 \uikey{Infrared}   & Read two geostationary IR frames a few hours apart for cloud-top structure and the convective trend---whether convection is deepening or eroding right now.\\
 \end{tabularx}
@@ -157,7 +182,43 @@ Both satellite reads default on and cost an image fetch and a vision call each. 
 \uikey{Microwave} off for a weak or disorganized system---with no eyewall to find it spends
 the call to learn nothing---but \uikey{Infrared} is worth keeping on regardless, since
 pattern and trend still read fine on a storm with no core. Both require an API key: vision
-is Claude-only, and no local model can read an image.
+is Claude-only, and no local model can read an image. The microwave read counts the
+sounder passes as well as the conical imagers, so a recent NOAA-20/21 ATMS $89$\,GHz swath
+is used rather than passed over in favor of a composite half a day older---at that
+footprint it can say whether a secondary ring is there, not measure the moat.
+
+\subsection{The words are yours to change}
+
+The card is a picture, so changing one sentence used to mean paying for another run. It
+does not any more.
+
+\begin{stepbox}[Editing a discussion]
+\begin{enumerate}[leftmargin=1.5em]
+\item Tick \uikey{Review first} and \uikey{Generate}. The draft opens as text, in labeled
+      sections.
+\item Ask the model for a change---which it may decline, if the guidance will not carry
+      the claim---\emph{or} type straight into the pane and press \uikey{Use my text}.
+      That renders exactly what is written there: no model turn, nothing to approve it.
+\item Approve, and the card is drawn from the words in front of you. An edited draft
+      keeps its edits.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+Every run also writes the discussion as an editable text file beside the card, sections
+labeled, with the post pack. Come back to it a day later, edit it in any text editor, and
+re-render the card straight from it:
+
+\begin{center}\small\ttfamily
+python3 tc\_discussion.py -{}-from-text <stem>.txt
+\end{center}
+
+\noindent
+No fetch, no AI call, no cost---the same labeled layout the review pane showed you. And
+whichever route you take, the card is stamped: its footer reads
+\texttt{<engine>~$\cdot$~EDITED BY HUMAN} once a person has touched the words. The card is
+the thing that gets screenshotted and passed on, so it should never credit the model for a
+forecaster's judgment---or hide that a forecaster signed off on it.
 
 \begin{tipbox}
 \textbf{Basins.} Tropical products default to the Atlantic but carry a basin selector for

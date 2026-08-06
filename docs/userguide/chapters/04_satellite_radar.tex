@@ -1,13 +1,16 @@
 \chapter{Satellite and Radar}
 \label{ch:satradar}
 
-Two more cards on the \menu{Regional Maps} tab draw imagery: a full multi-satellite
-engine and a self-rendered radar mosaic.
+Imagery has a tab of its own. \menu{Satellite \& Radar} holds two sub-tabs---a full
+multi-satellite engine and a self-rendered radar mosaic---and each is laid out the same
+way: the product card on top, and beneath it a \textbf{live sector map} that is both the
+picker and a preview of what you are about to render.
 
 \section{Satellite imagery}
 
 \begin{findbox}
-\textbf{Find it:} \menu{Regional Maps} tab \; $\rightarrow$ \; \menu{Satellite} card.
+\textbf{Find it:} \menu{Satellite \& Radar} tab \; $\rightarrow$ \; \menu{Satellite}
+sub-tab.
 \end{findbox}
 
 Choose a \textbf{bird}, a \textbf{sector}, and a \textbf{product}. The sector list changes
@@ -32,6 +35,68 @@ the storms-refresh button to update the list) to auto-center on it---plus toggle
 \emph{GLM} lightning overlay and a \emph{radar} overlay, a \emph{next-passes} predictor
 for the microwave birds, and an \emph{Animate} row for looped imagery.
 
+\section{The live sector map}
+\label{sec:sectormap}
+
+The map under the card is not a diagram of where the sectors are---it is the current
+weather, with the sectors drawn on it. Live imagery is warped onto the map's own frame
+(the geostationary disks unprojected, the Meteosat frames and the radar mosaics
+resampled to match), coastlines go back on top, and a caption line under the map names
+the source, the frame's timestamp, and the attribution. Hovering a box means hovering
+the actual sky you are about to render, and a frame that is hours behind says so rather
+than passing for current.
+
+\subsection{Finding a sector: index, then region}
+
+Twenty-nine overlapping boxes stacked over the lower 48 is a haystack, not a menu. So
+the map opens as an \textbf{index of the regions the bird actually covers}---CONUS,
+Canada, Europe, Africa, East Asia, Australia--New Zealand, and so on, depending on which
+satellite you picked. Click a region and the map rebuilds as that region's own view: its
+sectors only, framed on them, and the imagery refetched at that extent, so a CONUS page
+is genuinely sharper rather than merely bigger. A breadcrumb and a \uikey{Back} button
+above the map are the way out.
+
+\begin{optbox}[Working the map]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Regions} & Membership is geometric, so new sectors sort themselves. A region too small to be worth a click---Cocos, Cape Verde, Hawaii---stays a direct pick on the index, and a bird whose whole sector list forms one region opens straight into it.\\
+\textbf{The buttons} & Sectors overlap heavily, so every box also gets a labeled button beside the map. Reaching a buried sector no longer means knowing it is under another one.\\
+\textbf{Both ways} & Picking a sector in the card's drop-down opens its region and lights it up on the map; picking a box on the map sets the card. The two never disagree.\\
+\textbf{Continental views} & The wide views---North America, the East Pacific basin, Mexico---are too big for any region to hold, so they sit on the index. Choosing one walks the map back out to the index that draws it.\\
+\end{tabularx}
+\end{optbox}
+
+\subsection{The player}
+
+The map carries a \textbf{loop player} under it, so you can see which way a line of
+storms is moving before you choose a sector for it---which is usually the thing you are
+choosing a sector for.
+
+\begin{optbox}[Player controls]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Transport} & Play/pause, step one frame either way, jump to first or last, and a scrubber you can drag in real time.\\
+\textbf{Depth} & How many frames deep the loop runs: 6, 12, 24, 48, or 96.\\
+\textbf{Stride} & Thin a long loop by taking every 2nd, 4th, 6th, or 12th frame.\\
+\textbf{Speed \& mode} & Four speeds ($1\times$ to $8\times$), and a toggle between a straight loop and a rocker that bounces at the ends.\\
+\textbf{Readout} & Frame \emph{i\,/\,n} with that frame's own timestamp---the point of scrubbing is knowing what you are looking at.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{tipbox}
+\textbf{The map refreshes itself, at the instrument's pace.} While it is on screen the
+map reloads on its own---about every five minutes, the cadence GOES re-scans the CONUS
+sector on. A view that fits inside that scan is drawn from it and its loop steps five
+minutes a frame; wider views---full disk, the Meteosat birds, Himawari---come off the
+ten- or fifteen-minute scans those instruments actually run, because polling faster than
+the sky changes just spends requests on frames that have not moved. The timer runs only
+while the map is visible.
+\end{tipbox}
+
+\begin{tipbox}
+\textbf{Give the map the whole tab.} Press \uikey{Full pane} on the breadcrumb row and
+the card above the map and the Jobs dock fold away, leaving the map the whole
+window; pressing it again brings both back. FrostByte reopens the way you left it.
+\end{tipbox}
+
 \begin{tipbox}
 \textbf{Microwave imagery is storm-locked.} The passive-microwave products only make
 sense centered on a cyclone, so their menu stays disabled until you pick a storm in the
@@ -48,20 +113,49 @@ fog, low stratus, dust, and deep convection look like, and the gotchas
 (Chapter~\ref{ch:settings}).
 \end{tipbox}
 
+\begin{tipbox}
+\textbf{Where the map's Meteosat imagery comes from.} The two Meteosat views on the
+sector map are drawn from EUMETSAT's own live service---MTG-I GeoColour at $0\degree$ and
+MSG Natural Colour Enhanced, with an IR $10.8$ night fill, for IODC---rather than from the
+mirror the other birds use, which had been serving month-old frames under a current-looking
+timestamp. That is the map preview; the Meteosat SEVIRI \emph{products} still need the free
+EUMETSAT Data Store credentials from \menu{Settings} (Chapter~\ref{ch:settings}).
+\end{tipbox}
+
 \section{Radar}
 
 \begin{findbox}
-\textbf{Find it:} \menu{Regional Maps} tab \; $\rightarrow$ \; \menu{Radar} card.
+\textbf{Find it:} \menu{Satellite \& Radar} tab \; $\rightarrow$ \; \menu{Radar} sub-tab.
 \end{findbox}
 
-The radar card now covers the whole planet. Its picker is a two-stage
+The radar card covers the whole planet. Its picker is a two-stage
 \textbf{continent~$\rightarrow$~sublocation} cascade: choose \menu{CONUS} and a U.S.\
 region for the NOAA MRMS mosaic---which FrostByte renders itself, so it is
 distribution-clean and matches the house style---or choose any other continent and a
-sublocation (Europe, Japan, India, Brazil, Australia, the global composite, and a
-couple of dozen more) for the worldwide composite. Pick a \textbf{product}, optionally
-tick \emph{Warnings} to overlay NWS watch/warning polygons, and \uikey{Generate}. The
-echoes draw over a terrain hillshade in both engines.
+sublocation (Europe, Japan, \menu{Okinawa \& Ryukyus}, India, Brazil, Australia, the
+global composite, and a couple of dozen more) for the worldwide composite. Pick a
+\textbf{product}, optionally tick \emph{Warnings} to overlay NWS watch/warning polygons,
+and \uikey{Generate}. The echoes draw over a terrain hillshade in both engines.
+
+\subsection{The radar map has three levels}
+
+The map beneath the radar card works exactly like the satellite one
+(Section~\ref{sec:sectormap})---live echoes, the same player, the same \uikey{Full pane}
+---with one difference: it drills through \textbf{three} levels rather than two, because
+its clutter is packed inside the lower 48.
+
+\begin{optbox}[Levels]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{World} & One global map with live echoes, the continents as drill-in tiles, and Canada, Mexico, South America, Southern Africa, and the Middle East as boxes on it.\\
+\textbf{United States} & The CONUS map with the SPC sectors, chase alley, and the Alaska / Hawaii / Puerto Rico / Guam insets. This is where the panel opens, since the card opens on CONUS. \uikey{Back} goes out to the world.\\
+\textbf{A region} & Europe opens the UK, Central Europe, Iberia, Italy, the Balkans and the Nordics; Asia the five China sectors plus Japan, Korea, Taiwan, Southeast Asia and India; Alaska its five sub-domains. Region views fetch at a finer zoom---the whole point of drilling in.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The full mosaics---CONUS, Hawaii, Puerto Rico, Guam---belong to no region and stay
+whole-domain picks on the index, which is right: the full mosaic is not a member of
+anything.
 
 \begin{optbox}[Radar products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
