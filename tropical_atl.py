@@ -7739,10 +7739,14 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
             # --- Derived marine quantities for the key messages ---------------------------
             # All optional: every one of these degrades to "not available" rather than
             # inventing a number, because this product is read by mariners.
-            # Drawn window: FRAME ON THE STORM PATH. The old build always drew the whole
-            # ~60x35-deg AOR box, so a weak, near-stationary system rendered as a lone dot in
-            # an ocean of empty water. Instead, bound every observed + official-forecast track
-            # point, pad for the wind-radii / seas hazards, hold a floor so a stalled storm
+            # Drawn window: FRAME ON THE CURRENT FIX + FORECAST TRACK. The old build always
+            # drew the whole ~60x35-deg AOR box, so a weak, near-stationary system rendered as
+            # a lone dot in an ocean of empty water -- and framing on the FULL observed history
+            # instead only moved the problem: a storm that has crossed half the basin since
+            # genesis still forced the full box and squeezed the part being planned around into
+            # a corner. Bound the forecast track plus a ~24-h observed tail (the older track
+            # still draws, it just runs off the edge), pad for the wind-radii / seas hazards,
+            # hold a floor so a stalled storm
             # still gets geographic context, and stretch to the AOR box's aspect ratio so the
             # figure proportions (and the right-hand messages panel) are unchanged -- only the
             # geographic window tightens. Falls back to the full AOR box if anything goes wrong.

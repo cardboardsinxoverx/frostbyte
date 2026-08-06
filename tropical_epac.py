@@ -7888,10 +7888,13 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
             # --- Derived marine quantities for the key messages ---------------------------
             # All optional: every one of these degrades to "not available" rather than
             # inventing a number, because this product is read by mariners.
-            # Drawn window: FRAME ON THE STORM PATH rather than always drawing the whole
-            # ~60x35-deg AOR box (a weak, near-stationary system used to render as a lone dot
-            # in an ocean of empty water). Bound every observed + official-forecast track
-            # point, pad for the wind-radii / seas hazards, hold a floor so a stalled storm
+            # Drawn window: FRAME ON THE CURRENT FIX + FORECAST TRACK rather than always
+            # drawing the whole ~60x35-deg AOR box (a weak, near-stationary system used to
+            # render as a lone dot in an ocean of empty water) -- and rather than on the full
+            # observed history, which put a long-lived storm right back at the full box.
+            # Bound the forecast track plus a ~24-h observed tail (the older track still draws,
+            # it just runs off the edge), pad for the wind-radii / seas hazards,
+            # hold a floor so a stalled storm
             # keeps context, and stretch to the AOR box's aspect so the figure + right-hand
             # panel geometry is unchanged. The EP AOR spans to the dateline for CP systems
             # (CP902026 at 165.8W); the box is SLID -- never squashed -- inside that footprint
