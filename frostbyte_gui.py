@@ -8018,19 +8018,28 @@ class WeatherLauncherApp(QMainWindow):
     def _on_radar_panel_pick(self, info):
         """Radar panel pick: regular picks set the region cascade; quadrant
         sub-sectors and shift-drawn boxes stash their extent behind the
-        'custom (map)' combo entry and run via radar_mrms.py --extent."""
+        'custom (map)' combo entry and run via --extent. The panel says which
+        renderer can reach the box (info['world']): MRMS only has grids over
+        its own mosaics, so a box drawn over Europe or Japan is RainViewer's.
+        The entry lands under CONUS or World to match."""
         if info.get("extent"):
             self._radar_custom = (info["extent"],
                                   info.get("label") or "Custom box")
-            # Custom boxes live under the CONUS group; repopulating it appends
-            # the custom entry now that _radar_custom exists.
-            if self.radar_continent.currentText() != "CONUS":
-                self.radar_continent.setCurrentText("CONUS")
-            else:
-                self._populate_radar_regions("CONUS")
-            idx = self.radar_region.findData(self._RADAR_CUSTOM_ITEM)
-            if idx >= 0:
-                self.radar_region.setCurrentIndex(idx)
+            self._radar_custom_world = bool(info.get("world"))
+            self._radar_custom_continent = ("World" if self._radar_custom_world
+                                            else "CONUS")
+            group = self._radar_custom_continent
+            # Repopulate the group ourselves (that's what appends the custom
+            # entry, now that _radar_custom exists) with the custom entry
+            # already selected, rather than letting the combo land on the
+            # group's first region on the way past: that lands as a real
+            # selection, and the map panel would follow it out to another level
+            # and refetch a mosaic nobody asked for.
+            self.radar_continent.blockSignals(True)
+            self.radar_continent.setCurrentText(group)
+            self.radar_continent.blockSignals(False)
+            self._populate_radar_regions(group,
+                                         select=self._RADAR_CUSTOM_ITEM)
             self.radar_region.setToolTip(
                 f"{self._radar_custom[1]}: {self._radar_custom[0]}")
         else:
@@ -8583,7 +8592,8 @@ class WeatherLauncherApp(QMainWindow):
         RainViewer worldwide composite (both keyless). Mirrors the satellite
         card's animation setup: region + product, plus an Animate switch with
         Frames/FPS. World regions run radar_world.py (reflectivity only, no NWS
-        warnings), everything else radar_mrms.py."""
+        warnings), everything else radar_mrms.py; a map-drawn custom box goes
+        to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
@@ -8607,9 +8617,10 @@ class WeatherLauncherApp(QMainWindow):
             "MRMS regions (CONUS sectors + AK/HI/PR/Guam) render NOAA MRMS; "
             "everything else renders the RainViewer worldwide composite "
             "(1000+ radars, 150+ countries — reflectivity only, ~10-min "
-            "cadence). For smaller US views, use the map below: the "
-            "‘Sub-sectors’ dropdown splits a sector into a 2×2 / 3×3 / 4×4 "
-            "grid — or SHIFT-drag your own box.")
+            "cadence). Every one of them is on the map below, which previews "
+            "the selection live: Back steps out to the world. For smaller "
+            "views, the ‘Sub-sectors’ dropdown splits a US sector into a "
+            "2×2 / 3×3 / 4×4 grid — or SHIFT-drag your own box anywhere.")
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         r1.addWidget(QLabel("Product"))
@@ -8720,20 +8731,24 @@ class WeatherLauncherApp(QMainWindow):
             ("world", "Global Composite"),)),
     )
 
-    def _populate_radar_regions(self, continent):
-        """Fill the sublocation combo for `continent`. Display labels are
-        friendly names; the real region key rides in itemData. The map-picked
-        custom box re-appears under CONUS whenever one has been drawn."""
+    def _populate_radar_regions(self, continent, select=None):
+        """Fill the sublocation combo for `continent`, landing on `select`'s
+        key (its first entry by default). Display labels are friendly names;
+        the real region key rides in itemData. The map-picked custom box
+        re-appears under the group that matches its renderer — CONUS for an
+        MRMS box, World for a RainViewer one."""
         entries = dict(self.RADAR_CONTINENTS).get(
             continent, self.RADAR_CONTINENTS[0][1])
         self.radar_region.blockSignals(True)
         self.radar_region.clear()
         for key, label in entries:
             self.radar_region.addItem(label, key)
-        if continent == "CONUS" and getattr(self, "_radar_custom", None):
+        if continent == getattr(self, "_radar_custom_continent", "CONUS") \
+                and getattr(self, "_radar_custom", None):
             self.radar_region.addItem(self._RADAR_CUSTOM_ITEM,
                                       self._RADAR_CUSTOM_ITEM)
-        self.radar_region.setCurrentIndex(0)
+        self.radar_region.setCurrentIndex(
+            max(0, self.radar_region.findData(select)) if select else 0)
         self.radar_region.blockSignals(False)
         self._on_radar_region_changed()
 
@@ -8741,18 +8756,28 @@ class WeatherLauncherApp(QMainWindow):
         """The selected region's real key (itemData; text as a fallback)."""
         return self.radar_region.currentData() or self.radar_region.currentText()
 
+    def _radar_is_world(self, key):
+        """True when `key` renders through radar_world.py rather than MRMS —
+        the named worldwide regions, plus a custom box the map drew outside the
+        MRMS mosaics."""
+        if key == self._RADAR_CUSTOM_ITEM:
+            return bool(getattr(self, "_radar_custom_world", False))
+        return key in self.WORLD_RADAR_REGIONS
+
     def _set_radar_region(self, key):
         """Select `key` in the cascade: flip the continent combo to the group
-        holding it (repopulating the sublocation combo), then pick it."""
+        holding it, then repopulate the sublocation combo straight onto it.
+
+        In one step, not two: letting the repopulate land on the group's first
+        region and correcting it afterwards makes that first region a real
+        selection for an instant, which the map panel follows — out to whatever
+        level draws it, refetching a mosaic on the way that nobody asked for."""
         for continent, entries in self.RADAR_CONTINENTS:
             if any(k == key for k, _ in entries):
-                if self.radar_continent.currentText() != continent:
-                    self.radar_continent.setCurrentText(continent)
-                else:
-                    self._populate_radar_regions(continent)
-                idx = self.radar_region.findData(key)
-                if idx >= 0:
-                    self.radar_region.setCurrentIndex(idx)
+                self.radar_continent.blockSignals(True)
+                self.radar_continent.setCurrentText(continent)
+                self.radar_continent.blockSignals(False)
+                self._populate_radar_regions(continent, select=key)
                 return
 
     def _on_radar_continent_changed(self, continent):
@@ -8765,7 +8790,7 @@ class WeatherLauncherApp(QMainWindow):
         sense (RainViewer keeps 13 past frames ≈ 2 h)."""
         if not getattr(self, "radar_note", None):
             return   # card still under construction (initial populate)
-        world = self._radar_region_key() in self.WORLD_RADAR_REGIONS
+        world = self._radar_is_world(self._radar_region_key())
         self.radar_product.setEnabled(not world)
         if getattr(self, "radar_wwa", None):
             self.radar_wwa.setEnabled(not world)
@@ -14689,12 +14714,15 @@ class WeatherLauncherApp(QMainWindow):
                             title="Radar")
                 return
             extent, label = self._radar_custom
-            region = "conus"          # positional is overridden by --extent
+            # Positional is overridden by --extent; it just has to be a region
+            # the target script knows.
+            region = ("world" if getattr(self, "_radar_custom_world", False)
+                      else "conus")
         self._run_radar(region, extent=extent, label=label)
 
     def _run_radar(self, region, extent=None, label=None):
         if region in self.WORLD_RADAR_REGIONS:
-            self._run_radar_world(region)
+            self._run_radar_world(region, extent=extent, label=label)
             return
         prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
                     "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
@@ -14730,12 +14758,19 @@ class WeatherLauncherApp(QMainWindow):
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
-    def _run_radar_world(self, region):
+    def _run_radar_world(self, region, extent=None, label=None):
         """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity
-        only; no --product/--wwa flags and no custom-extent path (the embedded
-        map panel draws MRMS boxes). Same animate contract as the MRMS branch,
-        but frames cap at RainViewer's 13-deep history."""
+        only; no --product/--wwa flags (there is no worldwide QPE, and NWS
+        warnings stop at the US border). `extent` carries a box the map drew
+        outside the MRMS mosaics — same --extent contract as radar_mrms.py.
+        Same animate contract as the MRMS branch too, but frames cap at
+        RainViewer's 13-deep history."""
         script = SCRIPT_FILES["radar_world"]
+        extra, tag = [], region
+        if extent:
+            tag = re.sub(r'[^A-Za-z0-9_.¼-]+', '_',
+                         (label or "custom")).strip('_').lower() or "custom"
+            extra = ["--extent", *[f"{v:.2f}" for v in extent], "--label", tag]
         if self.radar_animate.isChecked():
             self._anim_reset()
             try:
@@ -14749,14 +14784,14 @@ class WeatherLauncherApp(QMainWindow):
                 fps = 5
             fps = max(1, min(30, fps))
             out_dir = os.path.join(self._out_dir("radar_world"),
-                                   f"anim_radar_world_{region}")
-            cmd = [sys.executable, script, region,
+                                   f"anim_radar_world_{tag}")
+            cmd = [sys.executable, script, region, *extra,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
             out = os.path.join(self._out_dir("radar_world"),
-                               f"radar_world_{region}.png")
-            cmd = [sys.executable, script, region, "--out", out]
+                               f"radar_world_{tag}.png")
+            cmd = [sys.executable, script, region, *extra, "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
     def on_run_alerts(self):

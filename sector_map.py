@@ -22,9 +22,10 @@ source, the timestamp and any attribution.
 
 Sector geometry is NOT duplicated here: the lat/lon boxes are AST-extracted
 straight out of sat.py (CUSTOM_REGIONS / HEMISPHERE_REGIONS / WEST_HEMI_REGIONS
-/ HIMAWARI_SECTORS / COMPOSITE_SECTORS) and radar_mrms.py (REGIONS), so a
-sector edit there moves the clickable box here automatically. Only 'conus'
-(the native CMIPC scan, no crop box in sat.py) gets a nominal box.
+/ HIMAWARI_SECTORS / COMPOSITE_SECTORS), radar_mrms.py (REGIONS) and
+radar_world.py (WORLD_REGIONS), so a sector edit there moves the clickable box
+here automatically. Only 'conus' (the native CMIPC scan, no crop box in sat.py)
+gets a nominal box.
 
 Basemaps are rendered once per (extent, palette) with cartopy into
 cache/sector_maps/ and reused; first open of a bird costs a few seconds,
@@ -1615,6 +1616,14 @@ def load_world_radar_regions():
     return got.get("WORLD_REGIONS", {})
 
 
+def load_world_radar_titles():
+    """{key: display name} for the worldwide regions, same provenance as
+    load_world_radar_regions (radar_world.py's own REGION_TITLE)."""
+    got = _literal_assigns(os.path.join(HERE, "radar_world.py"),
+                           {"REGION_TITLE"})
+    return got.get("REGION_TITLE", {})
+
+
 # ---------------------------------------------------------------------------
 # CIRA SLIDER sector fetch -- the satellite panel's live preview.
 #
@@ -2875,22 +2884,44 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
 
 # ---------------------------------------------------------------------------
-# Radar (MRMS) picker
+# Radar picker (NOAA MRMS + the RainViewer worldwide composite)
 # ---------------------------------------------------------------------------
-# Radar regions. Unlike the satellite birds, every bit of radar clutter is
-# INSIDE CONUS -- eleven SPC sectors plus chase alley stacked over the lower
-# 48 -- so the split has to be within it. The SPC boxes are ~25 deg wide and
-# overlap by design, so these are drawn generously: a sector joins the first
-# region holding 60% of it, which puts the Midwest with the Plains and the
-# Great Lakes with the East, the way the mesoanalysis sectors actually read.
-# CONUS itself is claimed by nothing and stays a direct pick, which is right --
-# it's the whole mosaic, not a member of anything.
+# Radar regions -- the drill-down groups. TWO catalogs, grouped separately and
+# never against each other: the MRMS mosaics and the RainViewer worldwide
+# regions overlap on the ground (Guam sits inside any sane Asia box), and a
+# group that claimed across them would strand a US domain on a page the US
+# index doesn't draw.
+#
+# MRMS is the awkward one: every bit of US radar clutter is INSIDE CONUS --
+# eleven SPC sectors plus chase alley stacked over the lower 48 -- so the split
+# has to be within it. The SPC boxes are ~25 deg wide and overlap by design, so
+# these are drawn generously: a sector joins the first region holding 60% of
+# it, which puts the Midwest with the Plains and the Great Lakes with the East,
+# the way the mesoanalysis sectors actually read. CONUS itself is claimed by
+# nothing and stays a direct pick, which is right -- it's the whole mosaic, not
+# a member of anything.
 RADAR_REGIONS = OrderedDict((
     ("Western US",  [-130.0, -99.0, 27.0, 52.0]),
     ("Central US",  [-111.0, -88.0, 24.0, 52.0]),
     ("Eastern US",  [-93.0, -64.0, 24.0, 52.0]),
     ("Alaska",      [-173.0, -128.0, 50.0, 73.0]),
 ))
+
+# The worldwide half has the opposite problem: the regions are spread over the
+# globe, and at world scale a 25-deg box is 100 px. So they group by continent
+# and get a view of their own, and the ones no group claims -- Canada, Mexico,
+# South America, Southern Africa, the Middle East -- are big enough to stay
+# direct picks on the world map itself.
+RADAR_WORLD_REGIONS = OrderedDict((
+    ("Europe",         [-13.0, 34.0, 33.0, 73.0]),
+    ("Asia",           [64.0, 150.0, -10.0, 55.0]),
+    ("Australia / NZ", [105.0, 180.0, -50.0, 0.0]),
+))
+
+# Frame for the world index when radar_world.py can't be read for its own
+# 'world' extent. -179.9/179.9 rather than -180/180 on purpose: the RainViewer
+# tile grid has no column past the dateline, and asking for one 404s.
+_WORLD_FRAME = [-179.9, 179.9, -60.0, 72.0]
 
 
 _RADAR_LABELS = {
@@ -2932,21 +2963,41 @@ def _city_gazetteer():
 
 
 class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
-    """Pick an MRMS region: CONUS map with the SPC sector boxes + chase alley,
-    and the OCONUS domains (Alaska/Hawaii/PR/Guam) as COD-style insets below.
-    picked_key is the radar_mrms.py region key (== the GUI combo text) — OR,
-    for the quadrant sub-sectors and shift-drawn boxes, picked_key is
-    '__custom__' and picked_extent carries the box (radar_mrms.py --extent)."""
+    """Pick a radar region on a map that reaches past the US.
+
+    Three levels, coarsest first: the WORLD index (the RainViewer regions as
+    boxes, their continents as tiles, and the United States as one tile), the
+    US index (today's CONUS map with the SPC sector boxes + chase alley and the
+    OCONUS domains — Alaska/Hawaii/PR/Guam — as COD-style insets below), and a
+    single region's own view. It opens on the US index, because that is what
+    the GUI's own combo opens on; Back steps out to the world.
+
+    picked_key is the radar_mrms.py / radar_world.py region key (== the GUI
+    combo's itemData) — OR, for the quadrant sub-sectors and shift-drawn boxes,
+    picked_key is '__custom__', picked_extent carries the box, and picked_world
+    says which renderer can reach it (--extent works on both scripts, but MRMS
+    only has grids over its own mosaics)."""
+
+    # The world index's way into the US. Short on purpose: a region tile's tag
+    # is drawn inside its own box, and this one sits over the busiest, brightest
+    # part of the map -- the whole MRMS mosaic lit up with echoes. "NOAA MRMS"
+    # is already on the header row, the crumb and the tile's tooltip.
+    _US_SCOPE = "United States"
 
     def __init__(self, parent=None):
         super().__init__(parent, "Select radar region on map")
         self.allow_custom_drag = True
+        self.picked_world = False
         self._hint = ("Hover a sector · click to select · right-click for "
                       "overlapping sectors · SHIFT-drag draws a custom box · "
                       "wheel zooms, middle-drag pans")
         self.readout.setText(self._hint)
         regions = load_radar_regions()
-        self.top_row.addWidget(QLabel("NOAA MRMS mosaics — CONUS + OCONUS domains"))
+        world = load_world_radar_regions()
+        wtitles = load_world_radar_titles()
+        self.top_row.addWidget(QLabel(
+            "NOAA MRMS mosaics (US) + RainViewer worldwide composite"))
+        self.back_btn.setToolTip("Back out one level")
         # Subdivision level: each SPC sector can split into an N×N grid of
         # overlapping (dashed) sub-sector boxes. Finer grid = smaller / more
         # zoomed localized views. Off by default (matches the old unchecked box).
@@ -2983,6 +3034,24 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                               self._conus_extent[2] - 2, self._conus_extent[3] + 2]
         # CONUS itself is a pickable box too (the full mosaic).
         conus_boxes["conus"] = ("CONUS", self._conus_extent)
+        self._mrms_count = len(conus_boxes) + len(insets)
+        self._mrms_keys = set(conus_boxes) | {k for k, _l, _b in insets}
+        # Where a --extent MRMS render has a grid to crop: the CONUS frame plus
+        # every OCONUS domain box. The ak_* sub-boxes ride along harmlessly --
+        # they sit inside the Alaska mosaic either way. A box drawn anywhere
+        # else is RainViewer's (see on_pick_custom).
+        self._mrms_domains = ([self._conus_extent]
+                              + [box for _k, _l, box in insets])
+
+        # The worldwide half. The global composite is deliberately NOT a box:
+        # it covers the entire frame, so on the map it would swallow every
+        # hover and — with generate-on-pick armed — turn a stray click on open
+        # ocean into a global render. It rides the side list instead.
+        self._world_boxes = {k: (wtitles.get(k, k), list(v))
+                             for k, v in world.items() if k != "world"}
+        self._world_side = ({"world": wtitles.get("world", "Global Composite")}
+                            if "world" in world else {})
+        self._world_frame = list(world.get("world") or _WORLD_FRAME)
 
         # Nest sub-sectors inside their parent panel rather than giving each one
         # its own inset: the five Alaska ak_* boxes all sit inside the alaska
@@ -3011,19 +3080,42 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         allboxes = dict(conus_boxes)
         for key, label, box in insets:
             allboxes[key] = (label, list(box))
-        self._regions, self._loose = group_sectors_by_region(allboxes,
+        us_regions, self._loose_us = group_sectors_by_region(allboxes,
                                                              RADAR_REGIONS)
+        world_regions, self._loose_world = group_sectors_by_region(
+            self._world_boxes, RADAR_WORLD_REGIONS)
+        self._us_regions = list(us_regions)
+        self._world_regions = list(world_regions)
+        self._regions = OrderedDict(list(us_regions.items())
+                                    + list(world_regions.items()))
+        self._loose = dict(self._loose_us, **self._loose_world)
+        self._labels = dict(_RADAR_LABELS)
+        self._labels.update({k: lb for k, (lb, _b) in self._world_boxes.items()})
+        self._labels.update(self._world_side)
+        # Open on the US index: the GUI's own region combo opens on CONUS, and
+        # the world is one Back away.
+        self._scope = "us"
         self._region = None
         self._install_caption()
         self._build_scene()
         self._start_radar_preview()
 
     # -- scene construction (index level, or one region's own view) ---------
+    @staticmethod
+    def _region_frame(members, pad=1.0):
+        """region_extent, clamped off the dateline: a frame reaching past
+        ±180 (Australia/NZ pads to 180.5) asks the RainViewer tile grid for a
+        column that doesn't exist."""
+        e = region_extent(members, pad=pad)
+        return [max(-179.9, e[0]), min(179.9, e[1]), e[2], e[3]]
+
     def _build_scene(self):
-        """(Re)draw for the current level. The index keeps the COD layout — the
-        CONUS map with the OCONUS domains as insets under it — and shows region
-        tiles instead of the sectors themselves; a region view is one map framed
-        on that region, its sectors only, with no insets."""
+        """(Re)draw for the current level. The world index is one global map
+        carrying the RainViewer domains as boxes and the continents (plus the
+        United States) as tiles; the US index keeps the COD layout — the CONUS
+        map with the OCONUS domains as insets under it — and shows region tiles
+        instead of the sectors themselves; a region view is one map framed on
+        that region, its sectors only, with no insets."""
         for p in getattr(self, "_live_map_panels", []):
             p._cancelled = True
         self._live_map_panels = []
@@ -3033,16 +3125,36 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         if self._region:
             members = self._regions[self._region]
-            extent = region_extent(members, pad=1.0)
+            extent = self._region_frame(members)
             ppd = max(3.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
             self._main = MapPanel(self.scene, self, extent, dict(members), ppd)
+        elif self._scope == "world":
+            extent = self._world_frame
+            ppd = 1500.0 / (extent[1] - extent[0])
+            self._main = MapPanel(self.scene, self, extent,
+                                  dict(self._loose_world), ppd)
+            # The US is ONE tile out here. Its sectors are ~25 deg boxes: at
+            # world scale they'd be a 100-px pile over North America, and the
+            # AK/HI/PR/Guam insets have nowhere to go. A level down they're the
+            # map they always were.
+            self.scene.addItem(
+                RegionBoxItem(self._US_SCOPE, self._mrms_count,
+                              self._conus_extent,
+                              self._main.rect_for(self._conus_extent), self))
+            for name in self._world_regions:
+                members = self._regions[name]
+                rext = region_extent(members, pad=0.0)
+                self.scene.addItem(
+                    RegionBoxItem(name, len(members), rext,
+                                  self._main.rect_for(rext), self))
         else:
             extent = self._frame_extent
             ppd = 1500.0 / (extent[1] - extent[0])
-            on_map = {k: v for k, v in self._loose.items()
+            on_map = {k: v for k, v in self._loose_us.items()
                       if k in self._conus_boxes}
             self._main = MapPanel(self.scene, self, extent, on_map, ppd)
-            for name, members in self._regions.items():
+            for name in self._us_regions:
+                members = self._regions[name]
                 rext = region_extent(members, pad=0.0)
                 if _box_frac_inside(rext, self._frame_extent) < 0.6:
                     continue              # Alaska: tiled on its inset instead
@@ -3069,9 +3181,14 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 x += panel.width + 18.0
 
         # SPC parents feed the quadrant toggle (not chase/conus, and only what
-        # this view actually draws).
-        drawn = (dict(self._regions[self._region]) if self._region
-                 else dict(self._conus_boxes))
+        # this view actually draws -- the world index draws none of them, and
+        # 48 quadrant cells over a 250-px CONUS would be unaimable anyway).
+        if self._region:
+            drawn = dict(self._regions[self._region])
+        elif self._scope == "us":
+            drawn = dict(self._conus_boxes)
+        else:
+            drawn = {}
         self._spc_boxes = {k: v for k, v in drawn.items()
                            if k not in ("conus", "chase") and k in self._conus_boxes}
         self.grid_combo.setEnabled(bool(self._spc_boxes))
@@ -3080,23 +3197,40 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self.view.fit_all()
 
     def enter_region(self, name):
-        if name is not None and name not in getattr(self, "_regions", {}):
+        """Open `name`'s own view. None steps out one level — a region view to
+        the index it belongs to, the US index to the world."""
+        if name == self._US_SCOPE:
+            self._goto("us", None)
+        elif name is None:
+            self._goto(self._scope if self._region is not None else "world",
+                       None)
+        elif name in getattr(self, "_regions", {}):
+            self._goto("world" if name in self._world_regions else "us", name)
+
+    def _goto(self, scope, region):
+        if (scope, region) == (self._scope, self._region):
             return
-        if name == self._region:
-            return
-        self._region = name
+        self._scope, self._region = scope, region
         self._build_scene()
         self._refresh_imagery(force=True)
 
     def _update_crumb(self):
-        self.back_btn.setVisible(bool(self._region))
+        self.back_btn.setVisible(bool(self._region) or self._scope == "us")
         if self._region:
+            world = self._region in self._world_regions
             n = len(self._regions[self._region])
-            self.crumb.setText(f"NOAA MRMS  ▸  {self._region}   ({n} sectors)")
+            self.back_btn.setText("← World" if world else "← United States")
+            self.crumb.setText(f"{'RainViewer' if world else 'NOAA MRMS'}"
+                               f"  ▸  {self._region}   ({n} sectors)")
+        elif self._scope == "us":
+            self.back_btn.setText("← World")
+            self.crumb.setText(
+                f"NOAA MRMS  ·  {len(self._us_regions)} regions — click one to "
+                f"open it")
         else:
             self.crumb.setText(
-                f"NOAA MRMS  ·  {len(self._regions)} regions — click one to "
-                f"open it")
+                f"Worldwide  ·  {len(self._world_regions)} regions + the "
+                f"United States — click one to open it")
 
     def region_of(self, key):
         for name, members in getattr(self, "_regions", {}).items():
@@ -3132,13 +3266,23 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         out_w, out_h = main.width, main.height
 
         region = self._region
+        # zoom 4 = ~23 px/deg, which lands the 63-deg CONUS map at ~1450 px --
+        # the map panel's own width. Zoom 5 would quadruple the tile count
+        # against RainViewer's published ceiling for no visible gain THERE;
+        # inside a region the span is a third of that, so the finer grid costs
+        # a handful of tiles and is the point of drilling in. The world index
+        # goes the other way: zoom 3 is 40 tiles for the whole globe, which is
+        # exactly the budget radar_world.py renders its own global frame on.
+        if region:
+            zoom = min(5, self._rv_zoom_for(ext, out_w))
+        else:
+            zoom = 4 if self._scope == "us" else 3
+        tail = ("\nPicking a region renders the full NOAA MRMS mosaic."
+                if not region and self._scope == "us" else
+                "\nPicking a region renders it in full \u2014 NOAA MRMS over the "
+                "US, RainViewer elsewhere." if not region else "")
+
         def _work(token):
-            # zoom 4 = ~23 px/deg, which lands the 63-deg CONUS map at ~1450 px
-            # -- the map panel's own width. Zoom 5 would quadruple the tile
-            # count against RainViewer's published ceiling for no visible gain
-            # THERE; inside a region the span is a third of that, so the finer
-            # grid costs a handful of tiles and is the point of drilling in.
-            zoom = 4 if not region else min(5, self._rv_zoom_for(ext, out_w))
             got = self._fetch_rv_mosaic(ext, zoom)
             if got is None:
                 return ([], "RainViewer returned no recent frames.")
@@ -3154,9 +3298,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             self._emit_imagery(
                 [(main, _qimage_from_array(arr))],
                 f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
-                f"sector boxes.\nPicking a region renders the full NOAA MRMS "
-                f"mosaic.", token)
-            self._fill_insets(token)      # no-op inside a region view
+                f"sector boxes.{tail}", token)
+            self._fill_insets(token)      # US index only; no insets elsewhere
             return ([], "")               # everything already delivered
 
         self._start_imagery(_work, loading="Loading current echoes\u2026")
@@ -3204,14 +3347,27 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             self._add_side_header(self._region.upper())
             for key, (label, _box) in self._regions[self._region].items():
                 self._add_side_button(key, label)
-        else:
-            if self._regions:
+        elif self._scope == "us":
+            if self._us_regions:
                 self._add_side_header("REGIONS")
-                for name, members in self._regions.items():
-                    self._add_region_button(name, len(members))
-            if self._loose:
+                for name in self._us_regions:
+                    self._add_region_button(name, len(self._regions[name]))
+            if self._loose_us:
                 self._add_side_header("WHOLE DOMAINS")
-                for key, (label, _box) in self._loose.items():
+                for key, (label, _box) in self._loose_us.items():
+                    self._add_side_button(key, label)
+        else:
+            self._add_side_header("REGIONS")
+            self._add_region_button(self._US_SCOPE, self._mrms_count)
+            for name in self._world_regions:
+                self._add_region_button(name, len(self._regions[name]))
+            if self._loose_world or self._world_side:
+                self._add_side_header("WORLDWIDE DOMAINS")
+                for key, (label, _box) in self._loose_world.items():
+                    self._add_side_button(key, label)
+                # The global composite has no box on the map (see __init__);
+                # this row is the only place it can be picked.
+                for key, label in self._world_side.items():
                     self._add_side_button(key, label)
         if getattr(self, "_quads", None):
             self._add_side_header(f"SUB-SECTORS ({len(self._quads)})")
@@ -3382,6 +3538,30 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         else:
             super().on_pick(key, label)
 
+    def on_pick_custom(self, extent, label):
+        """Route a drawn (or quadrant) box to the renderer that can actually
+        cover it. Both scripts take --extent, but MRMS only has grids over its
+        own five mosaics: a box over Japan handed to radar_mrms.py renders an
+        empty frame, so anything not sitting inside a mosaic goes to
+        RainViewer."""
+        self.picked_world = not any(
+            _box_frac_inside(list(extent), dom) >= 0.6
+            for dom in self._mrms_domains)
+        super().on_pick_custom(extent, label)
+
+    def _highlight(self, key):
+        super()._highlight(key)
+        # On the world index the US sectors aren't drawn, so mark the tile that
+        # leads to them: the selection stays visible as the way in rather than
+        # vanishing a level up (same rule the mixin applies to regions).
+        if self._region is None and self._scope == "world":
+            for item in self.scene.items():
+                if (isinstance(item, RegionBoxItem)
+                        and item.name == self._US_SCOPE):
+                    item.set_selected(key in self._mrms_keys)
+            if key in self._mrms_keys:
+                self._mark_side_selected(f"region:{self._US_SCOPE}", keep=True)
+
     # -- shift-drag: scene rect -> lon/lat box on the CONUS panel ---------
     def _rect_to_extent(self, r):
         p = self._main
@@ -3445,10 +3625,15 @@ class _EmbeddedMixin:
         info = {"key": self.picked_key, "label": self.picked_label,
                 "extent": self.picked_extent,
                 "bird": getattr(self, "picked_bird", None),
+                # radar only: which renderer reaches a custom box (see
+                # RadarMapDialog.on_pick_custom)
+                "world": bool(getattr(self, "picked_world", False)),
                 "generate": self.generate_now}
         self.picked_key = self.picked_label = self.picked_extent = None
         if hasattr(self, "picked_bird"):
             self.picked_bird = None
+        if hasattr(self, "picked_world"):
+            self.picked_world = False
         cb = getattr(self, "_on_picked_cb", None)
         if cb is not None and info["key"]:
             cb(info)
@@ -3594,8 +3779,10 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
 
     Drawing the echoes on the map is the dialog's job now; what the panel adds
     is the GUI wiring. show_region() -- which the GUI calls on every
-    continent/region cascade -- marks the selected box; the worldwide regions
-    (Europe, China, …) have no box on this map and say so in the caption."""
+    continent/region cascade -- walks the map to the level that draws the
+    selection (its region view, the US index, or the world) and marks the box
+    there, so picking Japan in the combo previews Japan rather than reporting
+    that CONUS can't show it."""
 
     _MAX_EXTRA_GRIDS = 12     # panel lives all session; a few more one-shot grids
 
@@ -3610,20 +3797,24 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
     # -- GUI-driven selection ----------------------------------------------
     def show_region(self, key, extent=None, label=None):
         self._sel = (key, extent, label)
-        label = label or _RADAR_LABELS.get(key, key or "")
+        label = label or self._labels.get(key, key or "")
         region = self.region_of(key)
-        if region is not None and region != self._region:
+        if region is not None:
             self.enter_region(region)     # follow the combo into its region
+        elif key and key != "__custom__":
+            # A whole-domain pick (CONUS, Guam, Canada, the globe): step to the
+            # index that draws it. A custom box stays wherever it was drawn.
+            self._goto("us" if key in self._mrms_extents else "world", None)
         self._highlight(key)
-        # Everything the map can't show gets said in the caption instead: the
-        # worldwide RainViewer regions and shift-drawn custom boxes are real
-        # picks, they just aren't boxes on a CONUS+OCONUS map.
+        # Only what the map genuinely cannot show gets said in the caption.
         note = ""
         if key == "__custom__" and extent:
             note = f"{label} — {fmt_extent(list(extent[:4]))}"
-        elif key and key not in self._mrms_extents:
-            note = (f"{label} — a worldwide RainViewer region, off this map; "
-                    f"Generate renders it.")
+        elif key in self._world_side:
+            note = f"{label} — the whole map below."
+        elif key and key not in self._mrms_extents \
+                and key not in self._world_extents:
+            note = f"{label} — off this map; Generate renders it."
         self._set_caption(note=note)
 
     def _show_selected(self):
