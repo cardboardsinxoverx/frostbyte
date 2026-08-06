@@ -103,6 +103,10 @@ WORLD_REGIONS = {
     "balkans":   (13.0, 30.0, 34.5, 48.5),
     "nordics":   (2.0, 32.0, 54.0, 71.5),
     "japan":     (127.0, 148.0, 29.0, 46.5),
+    # The Ryukyus sit south of the japan box's 29N floor. Their own frame runs
+    # Yonaguni to Amami on the JMA sites in the composite (Itokazu, Nago,
+    # Miyako, Ishigaki), with Okinawa itself mid-box.
+    "okinawa":   (122.5, 132.0, 23.5, 29.5),
     "korea":     (123.0, 132.5, 32.0, 40.0),
     "taiwan":    (117.0, 124.5, 20.5, 26.5),
     # China: national overview + SPC-style subsectors. The CMA network is real
@@ -130,7 +134,8 @@ REGION_TITLE = {
     "world": "Global Composite", "europe": "Europe", "uk": "UK & Ireland",
     "centeuro": "Central Europe", "iberia": "Iberia", "italy": "Italy",
     "balkans": "Balkans & Greece", "nordics": "Nordics & Baltics",
-    "japan": "Japan", "korea": "Korean Peninsula", "taiwan": "Taiwan",
+    "japan": "Japan", "okinawa": "Okinawa & Ryukyus",
+    "korea": "Korean Peninsula", "taiwan": "Taiwan",
     "china": "China", "nechina": "Northeast China", "nchina": "North China",
     "echina": "East China", "schina": "South China", "swchina": "Southwest China",
     "sea": "SE Asia", "india": "India", "mideast": "Middle East",

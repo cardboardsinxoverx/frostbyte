@@ -994,6 +994,17 @@ cities = [
     {'name': 'Kathmandu',     'lat': 27.7172, 'lon': 85.3240,  'pop': 1_500_000},
     {'name': 'Hiroshima',     'lat': 34.3853, 'lon': 132.4553, 'pop': 1_400_000},
     {'name': 'Islamabad',     'lat': 33.6844, 'lon': 73.0479,  'pop': 1_200_000},
+    # --- Ryukyus: the only labels a radar_world 'okinawa' frame can put on
+    #     those islands, so the chain isn't unnamed land over black water.
+    #     Pops are the usual priority key -- Naha carries the island's urban
+    #     belt so it wins the main-island label, the rest surface only on the
+    #     tight Ryukyu/Taiwan crops. ---
+    {'name': 'Naha',          'lat': 26.2124, 'lon': 127.6809, 'pop': 800_000},
+    {'name': 'Okinawa City',  'lat': 26.3344, 'lon': 127.8056, 'pop': 140_000},
+    {'name': 'Nago',          'lat': 26.5917, 'lon': 127.9774, 'pop': 60_000},
+    {'name': 'Miyakojima',    'lat': 24.8055, 'lon': 125.2811, 'pop': 55_000},
+    {'name': 'Ishigaki',      'lat': 24.3448, 'lon': 124.1572, 'pop': 50_000},
+    {'name': 'Amami',         'lat': 28.3775, 'lon': 129.4936, 'pop': 40_000},
     # --- China interior (the coastal megacities are in the block above) ---
     {'name': 'Chongqing',     'lat': 29.5630, 'lon': 106.5516, 'pop': 17_000_000},
     {'name': 'Chengdu',       'lat': 30.5728, 'lon': 104.0668, 'pop': 16_000_000},

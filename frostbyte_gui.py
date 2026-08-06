@@ -8741,7 +8741,7 @@ class WeatherLauncherApp(QMainWindow):
     # render stack, same pattern as the product alias maps).
     WORLD_RADAR_REGIONS = (
         "world", "europe", "uk", "centeuro", "iberia", "italy", "balkans",
-        "nordics", "japan", "korea", "taiwan",
+        "nordics", "japan", "okinawa", "korea", "taiwan",
         "china", "nechina", "nchina", "echina", "schina", "swchina",
         "sea", "india", "mideast",
         "australia", "seaus", "nz", "canada", "mexico", "samerica", "safrica")
@@ -8801,6 +8801,7 @@ class WeatherLauncherApp(QMainWindow):
             ("schina",   "South China"),
             ("swchina",  "Southwest China"),
             ("japan",    "Japan"),
+            ("okinawa",  "Okinawa & Ryukyus"),
             ("korea",    "Korean Peninsula"),
             ("taiwan",   "Taiwan"),
             ("sea",      "SE Asia"),
