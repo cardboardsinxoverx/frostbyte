@@ -162,12 +162,19 @@ INTENSITY_MODELS = {
     # carries -- so "no mapped intensity aids in this deck" fired on a deck that
     # had four models with vmax at every tau.
     'HFSA': 'HAFS-A', 'HFSB': 'HAFS-B', 'CTCX': 'COAMPS-TC',
-    'GDMN': 'DeepMind GraphCast', 'GNCM': 'GenCast',
+    'GDMN': 'DeepMind GraphCast',
     'FBYT': 'FBYT (house)', 'FBYE': 'FBYT-e (house)', 'FBY2': 'FBYT-dry (house)',
-    # The coarse globals are INCLUDED, against the convention of leaving them out
-    # of an intensity consensus, and labelled so. Excluding them here would have
-    # reported WP122026's tau-24 range as 76-79 kt off HAFS-A and GraphCast alone
-    # -- a 3 kt "agreement" that hides GenCast at 98. The payload names every
+    # GNCM (GenCast) is deliberately ABSENT, matching the intensity chart's
+    # _INTENSITY_EXCLUDE_NAMES in tropical_wpac.py -- "track-only aid (weak
+    # intensity)". It was briefly listed here, which left the chart and the
+    # discussion quoting different intensity suites for the same storm at the
+    # same cycle. Two products disagreeing about which models count is worse
+    # than either choice, and the chart's exclusion is the deliberate one.
+    # GraphCast stays for the same reason the chart keeps its DeepMind line.
+    # To reinstate it, add it back here AND drop 'GenCast' from that set.
+    #
+    # The coarse globals ARE included, against the convention of leaving them out
+    # of an intensity consensus, and labelled so. The payload names every
     # model with its own number, so a reader can discount a global directly; a
     # silently narrowed range gives them nothing to discount.
     'ECMF': 'ECMWF (global)', 'AVNO': 'GFS (global)',
@@ -175,7 +182,7 @@ INTENSITY_MODELS = {
 
 # Named in the payload so a low global vmax is not read as a real intensity
 # forecast. Resolution bias here is large and one-sided.
-_GLOBAL_INTENSITY_MODELS = ('ECMWF (global)', 'GFS (global)', 'GenCast',
+_GLOBAL_INTENSITY_MODELS = ('ECMWF (global)', 'GFS (global)',
                             'DeepMind GraphCast')
 
 # The CHIPS family as it appears in a JTWC a-deck. CHIP is the deterministic
