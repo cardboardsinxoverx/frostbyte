@@ -76,7 +76,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
-    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox,
+    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox, QStackedWidget,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -10914,11 +10914,27 @@ class WeatherLauncherApp(QMainWindow):
 
     # --- picker-state persistence ------------------------------------------
     # Every combo / switch / station field on the four product tabs is saved on
-    # close and re-applied on launch, keyed by tab + widget class + creation
-    # order. A per-tab widget-count fingerprint guards against a layout change
-    # between versions: counts differ -> that tab's saved state is discarded
-    # wholesale rather than restored one slot off. Settings/Preview/Guides are
-    # deliberately excluded (credentials live there).
+    # close and re-applied on launch, keyed by tab + where the widget SITS in
+    # that tab's layout tree. Settings/Preview/Guides are deliberately excluded
+    # (credentials live there).
+    #
+    # WHY A PATH AND NOT A POSITION. This used to save one flat list per tab and
+    # replay it by index, on the assumption that findChildren() hands back the
+    # same order every time. It does not. A QTabWidget raises its current page,
+    # and raise() moves that page to the END of its parent's children list --
+    # so on Satellite & Radar, whose two sub-pages are Satellite and Radar, the
+    # capture order flipped with whichever sub-tab happened to be open. Park on
+    # Satellite and the snapshot began with the RADAR pickers; switch sub-tabs
+    # and the same call returned the satellite ones. Written in one order and
+    # replayed in the other, radar's values landed on satellite's widgets: the
+    # floater field came back empty, switches flipped, and nothing about it
+    # looked like a bug in the tab the user was actually on.
+    #
+    # Layout item order is not affected by raise(), and neither is a page's
+    # index inside a QTabWidget, so the path built from those is the same no
+    # matter which sub-tab is showing. Order now decides only the SEQUENCE
+    # values are applied in (cascaded combos still need creation order); the
+    # key alone decides where each one lands.
     _UI_STATE_TABS = ("State Maps", "Regional Maps", "Satellite & Radar",
                       "Specialty Plots", "Utilities")
 
@@ -10933,30 +10949,139 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _ui_state_kind(w):
         """Which of the three saved kinds a widget is. Shared by capture and
-        restore so the two can't disagree about what a position holds."""
+        restore so the two can't disagree about what a slot holds."""
         if isinstance(w, QComboBox):
             return "combo"
         return "check" if isinstance(w, QCheckBox) else "line"
 
+    @staticmethod
+    def _ui_state_layout_slot(layout, child):
+        """Where `child` sits in a layout tree, as a dotted item path ("1.0.3"),
+        or None when the layout doesn't hold it. Breadth-first, no recursion:
+        a widget belongs to at most one layout item, so the first hit is it."""
+        queue = [(layout, "")] if layout is not None else []
+        while queue:
+            lay, prefix = queue.pop(0)
+            for i in range(lay.count()):
+                item = lay.itemAt(i)
+                if item is None:
+                    continue
+                if item.widget() is child:
+                    return f"{prefix}{i}"
+                sub = item.layout()
+                if sub is not None:
+                    queue.append((sub, f"{prefix}{i}."))
+        return None
+
+    @classmethod
+    def _ui_state_step(cls, parent, child):
+        """One rung of the path: how `child` is identified within `parent`."""
+        tag = type(child).__name__
+        # A QTabWidget's pages live in a QStackedWidget, and the stack keeps its
+        # own item list -- indexOf() is the order the pages were ADDED, which is
+        # exactly the thing raise() leaves alone. Name it by tab label where we
+        # can: it survives a tab being reordered, and it reads in settings.json.
+        if isinstance(parent, QStackedWidget):
+            idx = parent.indexOf(child)
+            grand = parent.parentWidget()
+            if idx >= 0 and isinstance(grand, QTabWidget):
+                return f"{tag}@tab:{grand.tabText(idx)}"
+            if idx >= 0:
+                return f"{tag}@page:{idx}"
+        slot = cls._ui_state_layout_slot(parent.layout(), child)
+        if slot is not None:
+            return f"{tag}@{slot}"
+        # Parented but not laid out -- a QTabWidget's own stack, a scroll area's
+        # viewport. Nothing raises these, so their order among same-class
+        # siblings is stable, and there is usually exactly one of them.
+        sibs = [c for c in parent.children() if type(c) is type(child)]
+        return f"{tag}@sib:{sibs.index(child) if child in sibs else -1}"
+
+    @classmethod
+    def _ui_state_path(cls, w, page):
+        """`w`'s identity within `page`, or None if it isn't under it."""
+        parts = []
+        node = w
+        while node is not page:
+            parent = node.parentWidget()
+            if parent is None or len(parts) > 64:
+                return None                   # detached, or a parent loop
+            parts.append(cls._ui_state_step(parent, node))
+            node = parent
+        parts.reverse()
+        return "/".join(parts)
+
+    def _ui_state_slots(self, tab):
+        """[(widget, key), ...] for one tab, in traversal order.
+
+        The single source of both keys and apply order, so capture and restore
+        cannot disagree about either. Keys are unique by construction; the
+        counter suffix is a belt-and-braces guard against a future layout that
+        somehow produces two identical paths, so a collision costs one widget's
+        state instead of silently overwriting another's.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None:
+            return []
+        slots, seen = [], {}
+        for w in self._ui_state_widgets(tab):
+            key = self._ui_state_path(w, page)
+            if key is None:
+                continue
+            n = seen.get(key, 0) + 1
+            seen[key] = n
+            slots.append((w, key if n == 1 else f"{key}~{n}"))
+        return slots
+
     def _capture_ui_state(self):
         state = {}
         for tab in self._UI_STATE_TABS:
-            widgets = self._ui_state_widgets(tab)
-            entries = []
-            for w in widgets:
+            entries = {}
+            for w, key in self._ui_state_slots(tab):
                 kind = self._ui_state_kind(w)
                 if kind == "combo":
-                    entries.append([kind, w.currentText()])
+                    entries[key] = [kind, w.currentText()]
                 elif kind == "check":
-                    entries.append([kind, bool(w.isChecked())])
+                    entries[key] = [kind, bool(w.isChecked())]
                 else:
-                    entries.append([kind, w.text()])
+                    entries[key] = [kind, w.text()]
             state[tab] = entries
         return state
 
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+
+    def _ui_state_from_positional(self, tab, entries, slots):
+        """Read a pre-path snapshot — one flat list per tab, replayed by index.
+
+        Old settings.json files and old presets are full of these. Where the
+        order they were written in is trustworthy we honour them, under the
+        guards that format shipped with: the count has to match, and so does
+        the kind sequence, since moving one checkbox past two others leaves the
+        length identical while every value lands one slot off.
+
+        Where it is NOT trustworthy we drop the tab. A tab holding sub-tabs is
+        the case this whole rewrite exists for: the list was written in
+        whichever order the open sub-tab produced, we cannot tell which that
+        was, and a coin-flip between "restored" and "radar's settings pushed
+        onto the satellite pickers" is not a coin worth flipping. One launch on
+        defaults, then the tab is saved in the new format and it never comes up
+        again.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None or page.findChildren(QTabWidget):
+            return {}
+        if len(entries) != len(slots):
+            return {}                         # layout changed since last save
+        out = {}
+        for (w, key), ent in zip(slots, entries):
+            if not isinstance(ent, (list, tuple)) or len(ent) < 2:
+                return {}
+            if ent[0] != self._ui_state_kind(w):
+                return {}
+            out[key] = list(ent)
+        return out
 
     def _apply_ui_state(self, saved):
         """Push a captured picker snapshot back onto the widgets.
@@ -10967,30 +11092,29 @@ class WeatherLauncherApp(QMainWindow):
         """
         saved = saved or {}
         for tab in self._UI_STATE_TABS:
+            slots = self._ui_state_slots(tab)
             entries = saved.get(tab)
-            widgets = self._ui_state_widgets(tab)
-            if not isinstance(entries, list) or len(entries) != len(widgets):
-                continue                      # layout changed since last save
-            # Entries are positional, and the count alone is a weak guard: moving
-            # one checkbox past two others leaves the length identical while every
-            # value lands on the wrong widget (a real hazard -- shifting the
-            # microwave controls onto their own row did exactly that, handing GLM
-            # the freshness gate's state). So the kind sequence has to match too,
-            # and a mismatch drops the whole tab to defaults for one launch rather
-            # than restoring it wrong.
-            def _saved_kind(ent):
-                return ent[0] if isinstance(ent, (list, tuple)) and ent else None
-            if any(_saved_kind(ent) != self._ui_state_kind(w)
-                   for w, ent in zip(widgets, entries)):
+            if isinstance(entries, list):     # snapshot from before the keys
+                entries = self._ui_state_from_positional(tab, entries, slots)
+            if not isinstance(entries, dict):
                 continue
-            for w, ent in zip(widgets, entries):
+            # Keyed, so a widget that has moved, been added or been removed
+            # since the save costs only its own entry — the rest of the tab
+            # still restores. What the key can't rule out is a slot that now
+            # holds a different class of widget, hence the kind check.
+            for w, key in slots:
+                ent = entries.get(key)
+                if not isinstance(ent, (list, tuple)) or len(ent) < 2:
+                    continue
+                kind, val = ent[0], ent[1]
+                if kind != self._ui_state_kind(w):
+                    continue
                 try:
-                    kind, val = ent[0], ent[1]
                     if kind == "combo" and isinstance(w, QComboBox):
                         # Only restore values still in the menu — cascaded
-                        # combos repopulate as earlier ones are set, so
-                        # ordering (creation order) matters and stale labels
-                        # are skipped instead of forced.
+                        # combos repopulate as earlier ones are set, so the
+                        # order slots come back in (creation order) matters
+                        # and stale labels are skipped instead of forced.
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
                     elif kind == "check" and isinstance(w, QCheckBox):

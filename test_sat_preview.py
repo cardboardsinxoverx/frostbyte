@@ -7,8 +7,10 @@ from PyQt6.QtWidgets import QApplication
 
 import sector_map
 
-# Ensure QApplication exists for QTimer / QObject tests
-app = QApplication.instance() or QApplication([])
+# Ensure QApplication exists for QTimer / QObject tests. Named, not QApplication([]):
+# an empty argv leaves QtWebEngine without a program name and aborts the first
+# QWebEngineView any later test builds -- see test_job_cancel.py.
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
 
 def test_bird_preview_is_slow():
