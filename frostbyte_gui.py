@@ -46,6 +46,7 @@ import re
 import sys
 import json
 import time
+import shlex
 import atexit
 import shutil
 import pathlib
@@ -75,6 +76,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
+    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -91,6 +93,26 @@ try:
     import fb_platform
 except Exception:
     fb_platform = None
+# The shipping version, saved presets/batches, the release check and the
+# diagnostics bundle. All four are optional in the same sense as the modules
+# around them: every call site treats None as "that feature is unavailable",
+# so a stripped-down checkout still starts.
+try:
+    import fb_version
+except Exception:
+    fb_version = None
+try:
+    import fb_recipes
+except Exception:
+    fb_recipes = None
+try:
+    import fb_updates
+except Exception:
+    fb_updates = None
+try:
+    import fb_diag
+except Exception:
+    fb_diag = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -3414,6 +3436,309 @@ class ManageWatchesDialog(QDialog):
         self._update_cron_state()
 
 
+class ManageBatchesDialog(QDialog):
+    """Build named sets of products and have the machine render them on a timer.
+
+    THE JOB THIS DOES. A morning routine is a dozen products, each set up and
+    launched by hand, every day, before you can look at any of them. A batch
+    records those runs once and replays them unattended, so the maps are
+    already in the output folder when you sit down.
+
+    HOW A STEP GETS IN. Only by running the product first, then pressing "Add
+    last run". That is deliberate: a batch step is the exact command the app
+    just spawned (see fb_recipes for why commands and not picker state), and
+    the honest way to record one is to watch a real run produce it. It also
+    means every step in a batch is something the user has already seen work.
+
+    SCHEDULING is delegated to fb_platform, which implements cron on Linux and
+    schtasks on Windows behind one call, and reports when a machine has neither
+    -- in which case the batch still runs fine from the Run now button.
+    """
+
+    # One scheduler entry per batch, tagged with the batch name so several can
+    # coexist and each can be removed independently.
+    TASK_PREFIX = "FrostByteBatch"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.owner = parent
+        self.setWindowTitle("Scheduled batches")
+        self.resize(660, 520)
+        v = QVBoxLayout(self)
+
+        intro = QLabel(
+            "A batch is a set of products the app renders for you, in order, "
+            "with no one at the keyboard.\n\n"
+            "Run a product the way you want it, then come back here and press "
+            "Add last run — the batch replays that exact run. Give the batch a "
+            "time and your machine renders it daily.")
+        intro.setWordWrap(True)
+        intro.setObjectName("Muted")
+        v.addWidget(intro)
+
+        v.addWidget(_bold("Batches"))
+        self.batch_list = QListWidget()
+        self.batch_list.currentItemChanged.connect(lambda *_: self._refresh_steps())
+        v.addWidget(self.batch_list, 1)
+
+        row = _hrow(v)
+        row.addWidget(_btn("New batch…", self._new_batch, width=110))
+        row.addWidget(_btn("Add last run", self._add_last_run, width=120))
+        row.addWidget(_btn("Schedule…", self._set_schedule, width=110))
+        row.addWidget(_btn("Run now", self._run_now, width=100))
+        row.addStretch(1)
+        rm = _btn("Remove batch", self._remove_batch, width=120)
+        rm.setStyleSheet(f"background:{C('surface_high')};")
+        row.addWidget(rm)
+
+        v.addWidget(_bold("Steps in the selected batch"))
+        self.step_list = QListWidget()
+        v.addWidget(self.step_list, 1)
+
+        row2 = _hrow(v)
+        self.sched_lbl = QLabel("")
+        self.sched_lbl.setObjectName("Muted")
+        row2.addWidget(self.sched_lbl, 1)
+        row2.addWidget(_btn("Remove step", self._remove_step, width=110,
+                            kind="outline"))
+        row2.addWidget(_btn("Close", self.accept, width=90, kind="outline"))
+
+        self._reload()
+
+    # --- data ------------------------------------------------------------
+    def _batches(self):
+        try:
+            return fb_recipes.list_batches()
+        except Exception:                               # noqa: BLE001
+            return []
+
+    def _selected(self):
+        item = self.batch_list.currentItem()
+        if item is None:
+            return None
+        return fb_recipes.get_batch(item.data(Qt.ItemDataRole.UserRole))
+
+    def _reload(self, keep=None):
+        keep = keep or (self.batch_list.currentItem().data(Qt.ItemDataRole.UserRole)
+                        if self.batch_list.currentItem() else None)
+        self.batch_list.clear()
+        for b in self._batches():
+            n = len(b["steps"])
+            item = QListWidgetItem("{}   —   {} product{}, {}".format(
+                b["name"], n, "" if n == 1 else "s",
+                fb_recipes.describe_schedule(b.get("schedule"))))
+            item.setData(Qt.ItemDataRole.UserRole, b["name"])
+            self.batch_list.addItem(item)
+            if b["name"] == keep:
+                self.batch_list.setCurrentItem(item)
+        if self.batch_list.currentItem() is None and self.batch_list.count():
+            self.batch_list.setCurrentRow(0)
+        self._refresh_steps()
+
+    def _refresh_steps(self):
+        self.step_list.clear()
+        batch = self._selected()
+        if batch is None:
+            self.sched_lbl.setText(
+                "No batch selected." if self.batch_list.count()
+                else "No batches yet — press New batch to make one.")
+            return
+        for s in batch["steps"]:
+            self.step_list.addItem(s.get("title") or "step")
+        if not batch["steps"]:
+            hint = QListWidgetItem(
+                "(empty — run a product, then press Add last run)")
+            hint.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.step_list.addItem(hint)
+        self.sched_lbl.setText("This batch runs {}.".format(
+            fb_recipes.describe_schedule(batch.get("schedule"))))
+
+    # --- actions ---------------------------------------------------------
+    def _new_batch(self):
+        name, ok = QInputDialog.getText(
+            self, "New batch",
+            "Name this batch (for example: Morning brief).")
+        name = name.strip() if ok else ""
+        if not name:
+            return
+        if fb_recipes.get_batch(name) is not None:
+            QMessageBox.information(self, "Batch exists",
+                                    f"There is already a batch called “{name}”.")
+            return
+        try:
+            fb_recipes.upsert_batch(name, [], None)
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not create it:\n{e}")
+            return
+        self._reload(keep=name)
+
+    def _add_last_run(self):
+        batch = self._selected()
+        if batch is None:
+            QMessageBox.information(self, "Add last run",
+                                    "Select a batch first (or create one).")
+            return
+        command = getattr(self.owner, "_last_run_command", None)
+        if not command:
+            QMessageBox.information(
+                self, "Nothing to add",
+                "Nothing has been run yet this session.\n\nRun the product the "
+                "way you want it in the batch, then come back and press Add "
+                "last run — the batch replays that exact run.")
+            return
+        title = getattr(self.owner, "_last_run_title", None) or "step"
+        steps = list(batch["steps"])
+        steps.append({"title": title, "command": list(command)})
+        try:
+            fb_recipes.upsert_batch(batch["name"], steps, batch.get("schedule"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not save it:\n{e}")
+            return
+        self._reload(keep=batch["name"])
+
+    def _remove_step(self):
+        batch = self._selected()
+        row = self.step_list.currentRow()
+        if batch is None or row < 0 or row >= len(batch["steps"]):
+            return
+        steps = list(batch["steps"])
+        steps.pop(row)
+        try:
+            fb_recipes.upsert_batch(batch["name"], steps, batch.get("schedule"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not save it:\n{e}")
+            return
+        self._reload(keep=batch["name"])
+
+    def _remove_batch(self):
+        batch = self._selected()
+        if batch is None:
+            return
+        if QMessageBox.question(
+                self, "Remove batch",
+                f"Remove the batch “{batch['name']}”?\n\nIts schedule is removed "
+                f"too. Products already rendered are not touched.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        # Pull the scheduler entry BEFORE the record goes, or the machine keeps
+        # firing a batch that no longer exists (fb_batch would exit 2 daily).
+        self._unschedule(batch["name"])
+        try:
+            fb_recipes.delete_batch(batch["name"])
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not remove it:\n{e}")
+        self._reload()
+
+    def _run_now(self):
+        """Run the batch through the same headless runner the scheduler uses,
+        so Run now tests the real thing rather than a GUI-only shortcut."""
+        batch = self._selected()
+        if batch is None:
+            return
+        if not batch["steps"]:
+            QMessageBox.information(self, "Empty batch",
+                                    "This batch has no products in it yet.")
+            return
+        try:
+            subprocess.Popen(self._runner_argv(batch["name"]),
+                             cwd=fb_paths.BASE_DIR,
+                             start_new_session=(os.name == "posix"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not start it:\n{e}")
+            return
+        QMessageBox.information(
+            self, "Batch started",
+            f"“{batch['name']}” is rendering in the background.\n\n"
+            f"It writes to your normal output folder and posts a desktop "
+            f"notification when it finishes. Progress is logged to:\n"
+            f"{os.path.join(fb_recipes.config_dir(), 'batch.log')}")
+
+    # --- scheduling ------------------------------------------------------
+    def _runner_argv(self, name):
+        return [sys.executable,
+                os.path.join(fb_paths.BASE_DIR, "fb_batch.py"),
+                "--batch", name]
+
+    def _task_name(self, name):
+        # schtasks names cannot contain path separators; keep it conservative.
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:40] or "batch"
+        return f"{self.TASK_PREFIX}_{safe}"
+
+    def _unschedule(self, name):
+        if fb_platform is None or not fb_platform.can_schedule():
+            return
+        try:
+            fb_platform.unschedule(self._task_name(name),
+                                   marker=self._task_name(name))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _set_schedule(self):
+        batch = self._selected()
+        if batch is None:
+            return
+        if fb_platform is None or not fb_platform.can_schedule():
+            why = (fb_platform.why_no_scheduler() if fb_platform else
+                   "Scheduling isn't available on this system.")
+            QMessageBox.information(
+                self, "Scheduling unavailable",
+                f"{why}\n\nRun now still works, and so does running "
+                f"fb_batch.py from a terminal.")
+            return
+
+        current = batch.get("schedule") if isinstance(batch.get("schedule"), dict) else {}
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Schedule “{batch['name']}”")
+        dv = QVBoxLayout(dlg)
+        lab = QLabel(
+            "Render this batch once a day, at this local time.\n\n"
+            "Pick a time when the machine is on and awake — a scheduled run "
+            "that the computer sleeps through is simply skipped.")
+        lab.setWordWrap(True)
+        dv.addWidget(lab)
+        trow = _hrow(dv)
+        hour = QSpinBox(); hour.setRange(0, 23); hour.setValue(int(current.get("hour", 6)))
+        minute = QSpinBox(); minute.setRange(0, 59); minute.setValue(int(current.get("minute", 0)))
+        minute.setSingleStep(5)
+        trow.addWidget(QLabel("Time")); trow.addWidget(hour)
+        trow.addWidget(QLabel(":")); trow.addWidget(minute)
+        trow.addStretch(1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        # A third option, because "stop running this daily" is a thing the user
+        # needs and is not the same as cancelling the dialog.
+        off = buttons.addButton("Turn off", QDialogButtonBox.ButtonRole.DestructiveRole)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        off.clicked.connect(lambda: dlg.done(2))
+        dv.addWidget(buttons)
+
+        result = dlg.exec()
+        if result == 2:                                  # Turn off
+            self._unschedule(batch["name"])
+            fb_recipes.set_batch_schedule(batch["name"], None)
+            self._reload(keep=batch["name"])
+            return
+        if result != QDialog.DialogCode.Accepted:
+            return
+
+        hh, mm = hour.value(), minute.value()
+        # Quote for the shell: cron runs the line through /bin/sh, and both the
+        # install path and a batch name can contain spaces.
+        argv = self._runner_argv(batch["name"])
+        command = (" ".join(shlex.quote(a) for a in argv) if os.name == "posix"
+                   else subprocess.list2cmdline(argv))
+        ok, msg = fb_platform.schedule_daily(
+            self._task_name(batch["name"]), command, hh, mm,
+            marker=self._task_name(batch["name"]))
+        if not ok:
+            QMessageBox.warning(self, "Schedule", msg)
+            return
+        fb_recipes.set_batch_schedule(batch["name"], {"hour": hh, "minute": mm})
+        self._reload(keep=batch["name"])
+        QMessageBox.information(self, "Scheduled", msg)
+
+
 class CommandPalette(QDialog):
     """Ctrl+K global product search.
 
@@ -3743,11 +4068,31 @@ class WeatherLauncherApp(QMainWindow):
         # palette that searches every map/plot by plain-English keyword. Sits
         # above the tabs so it's the first thing a newcomer sees; styled to
         # read as a search field rather than a button (#SearchBar QSS).
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(6)
         self._search_bar = QPushButton("\U0001F50D   Search maps, storms, radar…        Ctrl+K")
         self._search_bar.setObjectName("SearchBar")
         self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._search_bar.clicked.connect(self._open_palette)
-        outer.addWidget(self._search_bar)
+        search_row.addWidget(self._search_bar, 1)
+        # Presets sit beside the search bar rather than in Settings: a preset is
+        # something you reach for while setting up a product, and a control you
+        # have to leave the product tab to find is a control nobody uses. The
+        # menu is rebuilt on every open (aboutToShow) so a preset saved a moment
+        # ago is in the list without any refresh plumbing.
+        self._presets_btn = QPushButton("★  Presets")
+        self._presets_btn.setObjectName("Outline")
+        self._presets_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._presets_btn.setToolTip(
+            "Save the way every picker is set right now under a name, and put "
+            "it all back later in one click.")
+        self._presets_menu = QMenu(self._presets_btn)
+        self._presets_menu.aboutToShow.connect(self._rebuild_presets_menu)
+        self._presets_btn.setMenu(self._presets_menu)
+        self._presets_btn.setEnabled(fb_recipes is not None)
+        search_row.addWidget(self._presets_btn)
+        outer.addLayout(search_row)
 
         # Jump-to chips: the user's recent products (padded with the curated
         # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
@@ -5907,6 +6252,12 @@ class WeatherLauncherApp(QMainWindow):
         est = self._duration_estimate(card._dur_key)
         if est:
             card.set_eta(est)
+        # Remember the argv so "Add last run to a batch" has something to add.
+        # Recorded here rather than at the button: this is the one point every
+        # run passes through, pre-flighted or not, so nothing gets missed and
+        # what a batch replays is exactly what the app just ran.
+        self._last_run_command = [str(a) for a in command]
+        self._last_run_title = card._dur_key
         if getattr(self, "_interactive_pref", False) and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
@@ -10347,6 +10698,19 @@ class WeatherLauncherApp(QMainWindow):
     # Settings + EUMETSAT credentials
     # ----------------------------------------------------------------------
     def _config_path(self):
+        return os.path.join(self._config_dir(), "settings.json")
+
+    def _config_dir(self):
+        """Where settings.json, recipes.json and batch.log live.
+
+        Delegates to fb_recipes so the GUI and the headless batch runner cannot
+        drift apart about a user's config location — a scheduled batch reading
+        a different directory than the one the GUI wrote to would look exactly
+        like "my batches vanished". The inline copy is the fallback for a
+        checkout without fb_recipes, and is the same logic.
+        """
+        if fb_recipes is not None:
+            return fb_recipes.config_dir()
         if sys.platform.startswith("win"):
             base = os.environ.get("APPDATA") or os.path.expanduser("~")
         elif sys.platform == "darwin":
@@ -10358,7 +10722,7 @@ class WeatherLauncherApp(QMainWindow):
             os.makedirs(d, exist_ok=True)
         except OSError:
             d = os.path.abspath(".")
-        return os.path.join(d, "settings.json")
+        return d
 
     def _update_config(self, **kv):
         """Merge keys into settings.json instead of rewriting it, so unrelated
@@ -10396,6 +10760,11 @@ class WeatherLauncherApp(QMainWindow):
         # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
         self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Check the releases page for a newer build at startup. On by default:
+        # the beta is unsigned, so it is in no store and nothing else will ever
+        # tell a user a fix shipped. One unauthenticated GET, no user data, and
+        # it never downloads or installs anything — see fb_updates.
+        self.update_check_enabled = bool(data.get("update_check_enabled", True))
         # Interactive-mode toggle survives relaunches. Without this the switch
         # silently reverts to static every restart, which reads as "the popup
         # maps lost their interactivity" now that static runs pop windows too.
@@ -10476,7 +10845,17 @@ class WeatherLauncherApp(QMainWindow):
         return state
 
     def _restore_ui_state(self):
-        saved = getattr(self, "_saved_ui_state", None) or {}
+        """Re-apply last session's pickers, saved on close."""
+        self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+
+    def _apply_ui_state(self, saved):
+        """Push a captured picker snapshot back onto the widgets.
+
+        Split out of _restore_ui_state so saved presets replay through exactly
+        the same code as the last-session restore — including the guards below,
+        which is the whole reason not to write a second version of this.
+        """
+        saved = saved or {}
         for tab in self._UI_STATE_TABS:
             entries = saved.get(tab)
             widgets = self._ui_state_widgets(tab)
@@ -10517,6 +10896,138 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(ui_state=self._capture_ui_state())
         except Exception:
             pass
+
+    # --- saved presets ------------------------------------------------------
+    # A preset is the picker snapshot above, named and kept. The app already
+    # restored exactly one of these implicitly (last session's, on launch); all
+    # that was missing was letting a forecaster keep more than one and choose
+    # between them. Storage and the data model live in fb_recipes.
+    def _rebuild_presets_menu(self):
+        """Repopulate the ★ Presets menu each time it opens."""
+        menu = self._presets_menu
+        menu.clear()
+        if fb_recipes is None:
+            menu.addAction("Presets are unavailable in this build").setEnabled(False)
+            return
+        act = menu.addAction("Save current setup as a preset…")
+        act.triggered.connect(self._save_preset_dialog)
+        try:
+            presets = fb_recipes.list_presets()
+        except Exception as e:                          # noqa: BLE001
+            menu.addSeparator()
+            menu.addAction(f"Could not read presets: {e}").setEnabled(False)
+            return
+        if presets:
+            menu.addSeparator()
+            for p in presets:
+                label = p["name"]
+                if p.get("product"):
+                    label = f"{p['name']}   ·   {p['product']}"
+                a = menu.addAction(label)
+                a.triggered.connect(
+                    lambda _checked=False, n=p["name"]: self._apply_preset(n))
+            menu.addSeparator()
+            menu.addAction("Manage presets…").triggered.connect(
+                self._manage_presets_dialog)
+        else:
+            menu.addSeparator()
+            hint = menu.addAction("No presets yet — set up a product, then save it")
+            hint.setEnabled(False)
+
+    def _save_preset_dialog(self):
+        if fb_recipes is None:
+            return
+        # The product name is a label only, so the most recent launch is a good
+        # enough guess and beats making the user pick from a list of 60.
+        recent = (getattr(self, "_recent_products", None) or [""])[0]
+        suggestion = recent or "My setup"
+        name, ok = QInputDialog.getText(
+            self, "Save preset",
+            "Name this setup.\n\nIt saves how every picker on the product tabs "
+            "is set right now — station, level, model, region, switches — and "
+            "puts it all back when you pick it from ★ Presets.\n\nSaving under "
+            "a name that already exists replaces it.",
+            text=suggestion)
+        if not ok or not name.strip():
+            return
+        try:
+            fb_recipes.upsert_preset(name.strip(), self._capture_ui_state(),
+                                     product=recent)
+        except Exception as e:                          # noqa: BLE001
+            self._error(f"Could not save the preset:\n{e}")
+            return
+        self._flash_status(f"Preset “{name.strip()}” saved.")
+
+    def _apply_preset(self, name):
+        if fb_recipes is None:
+            return
+        try:
+            preset = fb_recipes.get_preset(name)
+        except Exception as e:                          # noqa: BLE001
+            self._error(f"Could not read that preset:\n{e}")
+            return
+        if preset is None:
+            self._error(f"There is no preset named “{name}” any more.")
+            return
+        self._apply_ui_state(preset.get("ui_state") or {})
+        # Land the user on the product the preset was saved from, so the
+        # restored pickers are on screen instead of on a tab they have to go
+        # find. Nothing is launched — same rule as the jump-to chips: a click
+        # arms a product, it never fires a job.
+        product = preset.get("product") or ""
+        entry = None
+        for e in (getattr(self, "_product_index", None) or []):
+            if e.get("title") == product:
+                entry = e
+                break
+        if entry is not None:
+            try:
+                entry["reveal"](False)
+            except Exception:                           # noqa: BLE001
+                pass
+        self._flash_status(
+            f"Preset “{name}” applied — check the settings, then Generate.")
+
+    def _manage_presets_dialog(self):
+        """Rename is deliberately absent: saving over a name replaces it, so
+        the only operation this needs to add is delete."""
+        if fb_recipes is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Manage presets")
+        dlg.resize(460, 340)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel("Saved presets. Select one and remove it, or close."))
+        lst = QListWidget()
+        for p in fb_recipes.list_presets():
+            item = QListWidgetItem(
+                f"{p['name']}   ·   {p.get('product') or 'no product recorded'}")
+            item.setData(Qt.ItemDataRole.UserRole, p["name"])
+            lst.addItem(item)
+        v.addWidget(lst, 1)
+
+        def _remove():
+            item = lst.currentItem()
+            if item is None:
+                return
+            name = item.data(Qt.ItemDataRole.UserRole)
+            if QMessageBox.question(dlg, "Remove preset",
+                                    f"Remove the preset “{name}”?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                fb_recipes.delete_preset(name)
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "Presets", f"Could not remove it:\n{e}")
+                return
+            lst.takeItem(lst.row(item))
+
+        row = _hrow(v)
+        row.addWidget(_btn("Remove", _remove, width=110))
+        row.addStretch(1)
+        close = _btn("Close", dlg.accept, width=90, kind="outline")
+        row.addWidget(close)
+        dlg.exec()
 
     def _save_settings(self):
         key = self.settings_key_entry.text().strip()
@@ -10953,6 +11464,101 @@ class WeatherLauncherApp(QMainWindow):
         self.prefetch_switch.toggled.connect(self._save_prefetch_pref)
         self._refresh_prefetch_status()
 
+        # --- Scheduled batches ----------------------------------------------
+        bframe = QFrame(); bframe.setObjectName("Surface")
+        bframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        bv = QVBoxLayout(bframe); bv.setContentsMargins(12, 12, 12, 12)
+        btitle = QLabel("Scheduled batches  —  have the maps waiting for you")
+        btitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        bv.addWidget(btitle)
+        bdesc = QLabel(
+            "A batch renders a set of products in order, unattended, on a daily "
+            "schedule — the same routine you would otherwise click through "
+            "every morning.\n"
+            "  •  Run a product the way you want it, then add that run to a batch\n"
+            "  •  Give the batch a time; your machine renders it daily and posts "
+            "a notification when it's done\n"
+            "  •  Results go to your normal output folder\n"
+            "  •  The computer has to be on and awake at that time — a run it "
+            "sleeps through is skipped, not deferred")
+        bdesc.setObjectName("Muted")
+        bv.addWidget(bdesc)
+        brow = _hrow(bv)
+        self.batches_btn = _btn("Manage batches…", self._open_batches_dialog,
+                                width=160)
+        self.batches_btn.setEnabled(fb_recipes is not None)
+        brow.addWidget(self.batches_btn)
+        brow.addStretch(1)
+        self.batches_status = QLabel("")
+        self.batches_status.setObjectName("Faint")
+        bv.addWidget(self.batches_status)
+        lay.addWidget(bframe)
+        self._refresh_batches_status()
+
+        # --- Version, updates and diagnostics -------------------------------
+        uframe = QFrame(); uframe.setObjectName("Surface")
+        uframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        uv = QVBoxLayout(uframe); uv.setContentsMargins(12, 12, 12, 12)
+        utitle = QLabel("About, updates and diagnostics")
+        utitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        uv.addWidget(utitle)
+
+        running = (fb_version.version() if fb_version else None) or "unknown"
+        vlab = QLabel(f"FrostByte {running} (Beta)")
+        vlab.setStyleSheet("font-weight:bold;")
+        uv.addWidget(vlab)
+
+        udesc = QLabel(
+            "This beta isn't code-signed, so no app store or updater will tell "
+            "you when a new build lands. FrostByte can check its own releases "
+            "page instead — it reads the latest version number and links you to "
+            "it. It never downloads or installs anything on its own.")
+        udesc.setWordWrap(True)
+        udesc.setObjectName("Muted")
+        uv.addWidget(udesc)
+
+        self.update_check_switch = _switch("Check for a newer version at startup")
+        self.update_check_switch.setChecked(self.update_check_enabled)
+        self.update_check_switch.setEnabled(fb_updates is not None)
+        uv.addWidget(self.update_check_switch)
+
+        urow = _hrow(uv)
+        self.update_now_btn = _btn("Check now", self._check_updates_clicked,
+                                   width=130)
+        self.update_now_btn.setEnabled(fb_updates is not None)
+        urow.addWidget(self.update_now_btn)
+        urow.addWidget(_btn("Open releases page",
+                            lambda: webbrowser.open(
+                                fb_updates.releases_url() if fb_updates
+                                else "https://github.com"),
+                            width=170, kind="outline"))
+        urow.addStretch(1)
+        self.update_status_label = QLabel("")
+        self.update_status_label.setObjectName("Muted")
+        uv.addWidget(self.update_status_label)
+
+        ddesc = QLabel(
+            "\nIf something goes wrong and you want to report it, this collects "
+            "what someone would need to work out why — your version, this "
+            "machine's setup, and the logs of the jobs open in the app — into "
+            "one zip file. Your API keys are replaced with a note that a key was "
+            "present. Nothing is sent anywhere; you choose where the file goes "
+            "and who sees it.")
+        ddesc.setWordWrap(True)
+        ddesc.setObjectName("Muted")
+        uv.addWidget(ddesc)
+        drow = _hrow(uv)
+        self.diag_btn = _btn("Export diagnostics…", self._export_diagnostics,
+                             width=180)
+        self.diag_btn.setEnabled(fb_diag is not None)
+        drow.addWidget(self.diag_btn)
+        drow.addStretch(1)
+        lay.addWidget(uframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.update_check_switch.toggled.connect(self._save_update_check_pref)
+
         lay.addStretch(1)
 
         if self.eumetsat_key:
@@ -11217,6 +11823,150 @@ class WeatherLauncherApp(QMainWindow):
             "Renders will show in the app first — press 💾 Save to keep one."
             if on else
             "Renders will go straight to your output folder.")
+
+    # --- scheduled batches (Settings) --------------------------------------
+    def _open_batches_dialog(self):
+        if fb_recipes is None:
+            return
+        ManageBatchesDialog(self).exec()
+        self._refresh_batches_status()
+
+    def _refresh_batches_status(self):
+        lbl = getattr(self, "batches_status", None)
+        if lbl is None:
+            return
+        if fb_recipes is None:
+            lbl.setText("Batches are unavailable in this build.")
+            return
+        try:
+            batches = fb_recipes.list_batches()
+        except Exception:                                 # noqa: BLE001
+            lbl.setText("Could not read your saved batches.")
+            return
+        if not batches:
+            lbl.setText("No batches yet.")
+            return
+        scheduled = [b for b in batches if isinstance(b.get("schedule"), dict)]
+        lbl.setText("{} batch{} saved, {} on a schedule.".format(
+            len(batches), "" if len(batches) == 1 else "es", len(scheduled)))
+
+    # --- update check ------------------------------------------------------
+    def _save_update_check_pref(self, on):
+        on = bool(on)
+        self.update_check_enabled = on
+        try:
+            self._update_config(update_check_enabled=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._flash_status("FrostByte will check for new versions at startup."
+                           if on else
+                           "Version checks are off. You can still check by hand.")
+
+    def _start_update_check(self, announce=False):
+        """Ask the releases page whether there is anything newer, off-thread.
+
+        `announce` is False at startup — a check nobody asked for reports only
+        when it has news, and says nothing at all when it fails. Pressing Check
+        now sets it True, because a button that gives no feedback reads as
+        broken.
+        """
+        if fb_updates is None:
+            return
+        if announce and getattr(self, "update_status_label", None) is not None:
+            self.update_status_label.setText("Checking…")
+
+        def _work():
+            try:
+                found = fb_updates.check()
+                err = None
+            except Exception as e:                        # noqa: BLE001
+                found, err = None, e
+            # Back onto the GUI thread: everything below touches widgets.
+            self.sig_invoke.emit(lambda: self._on_update_result(found, err, announce))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_update_result(self, found, err, announce):
+        lbl = getattr(self, "update_status_label", None)
+        if found:
+            msg = f"Version {found['version']} is available."
+            if lbl is not None:
+                lbl.setText(msg + "  Open the releases page to get it.")
+            self._flash_status(msg + "  See Settings → About.")
+            # A modal on launch would be an interruption; the user asked for
+            # this one, so answer it in the same breath.
+            if announce:
+                box = QMessageBox(self)
+                box.setWindowTitle("Update available")
+                box.setText(f"FrostByte {found['version']} is available.\n\n"
+                            f"You're running "
+                            f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
+                box.setInformativeText(
+                    "Downloads are on the releases page. Your settings, "
+                    "presets and rendered maps are kept when you install over "
+                    "the top.")
+                open_btn = box.addButton("Open releases page",
+                                         QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is open_btn:
+                    webbrowser.open(found["url"])
+            return
+        if not announce:
+            return                # startup: silence is the correct answer
+        if lbl is not None:
+            # Never claim "up to date" on a failed check — fb_updates returns
+            # None for both, and telling someone they are current when we could
+            # not reach GitHub is the one wrong answer available here.
+            lbl.setText(
+                "Could not reach the releases page — check again later."
+                if err is not None else
+                "No newer version found. (If the check couldn't reach GitHub, "
+                "it says nothing rather than guessing.)")
+
+    def _check_updates_clicked(self):
+        self._start_update_check(announce=True)
+
+    # --- diagnostics bundle -------------------------------------------------
+    def _collect_job_logs(self):
+        """(title, log text) for every job card still on screen — the part of a
+        bug report that actually says what went wrong."""
+        out = []
+        for card in list(getattr(self, "_job_cards", []) or []):
+            try:
+                title = card.title_label.text() if hasattr(card, "title_label") \
+                    else getattr(card, "_dur_key", "job")
+                text = card.log.toPlainText() if hasattr(card, "log") else ""
+            except Exception:                             # noqa: BLE001
+                continue
+            out.append((title, text))
+        return out
+
+    def _export_diagnostics(self):
+        if fb_diag is None:
+            return
+        default = os.path.join(os.path.expanduser("~"), fb_diag.default_filename())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save diagnostics bundle", default, "Zip archive (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        logs = self._collect_job_logs()
+        try:
+            fb_diag.write_bundle(
+                path, job_logs=logs,
+                extra=f"jobs open in the app: {len(logs)}")
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not write the diagnostics file:\n{e}")
+            return
+        self._info(
+            "Diagnostics saved",
+            f"Saved to:\n{path}\n\nIt contains your version and system details, "
+            f"your settings with every API key redacted, and {len(logs)} job "
+            f"log(s). Nothing was sent anywhere — open it and look before you "
+            f"pass it on.")
 
     def _refresh_prefetch_status(self):
         lbl = getattr(self, "prefetch_status", None)
@@ -14080,4 +14830,12 @@ if __name__ == "__main__":
         _BOOT.finish()
     else:
         win.show()
+    # Fired after show() and off the GUI thread, so a slow or unreachable
+    # GitHub can never delay the window appearing. Reports only when there is
+    # actually a newer release; silent otherwise, including on failure.
+    if getattr(win, "update_check_enabled", False):
+        try:
+            win._start_update_check(announce=False)
+        except Exception as _e:                          # noqa: BLE001
+            print(f"update check skipped: {_e}")
     sys.exit(app.exec())
