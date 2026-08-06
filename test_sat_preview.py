@@ -138,3 +138,65 @@ def test_map_player_controls():
     assert strides == [1, 2, 4, 6, 12]
 
 
+# A bird carrying enough CONUS-area sectors to earn a region page, one
+# continental view too big for any region to claim (so it stays on the index),
+# and one sector with no box at all. Real sector keys — the boxes come from
+# sat.py — but a made-up bird, so the test doesn't move every time the menus do.
+_NAV_SATS = {"Test bird": {"pos": "", "prods": {2: "Red Visible"}, "sectors": {
+    "CONUS": "composite_conus",
+    "SPC: Southeast": "composite_se",
+    "SPC: Midwest": "composite_mw",
+    "SPC: Northeast": "composite_ne",
+    "North America (w/ Central America)": "composite_na",
+    "Full Disk": "goes_east_fd",
+}}}
+
+# Module-level, so the panel outlives the test. Building one starts a daemon
+# thread rendering its basemap; let the panel be collected while that thread is
+# still going and the emit lands on a freed _BasemapSignals, which surfaces as a
+# RuntimeError traceback from a thread nobody is watching.
+_nav_panels = []
+
+
+def test_sector_pick_walks_the_map_to_the_level_that_draws_it():
+    """Picking a sector in the card's combo has to land the map where that
+    sector's box IS. Both directions: into a region page for a sector the
+    region claims, and back OUT to the index for a continental view that no
+    region claims. The way out was missing — pick CONUS, then North America,
+    and the map stayed on the CONUS page with nothing lit, because the NA box
+    is not drawn there."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    assert list(panel._regions) == ["CONUS"]
+    assert "composite_na" in panel._loose        # too big for CONUS to claim
+    assert panel._region is None                 # opens on the index
+
+    panel.show_sector("composite_se", "SPC: Southeast")
+    assert panel._region == "CONUS"              # in, to the page that has it
+
+    panel.show_sector("composite_na", "North America (w/ Central America)")
+    assert panel._region is None                 # and back out again
+
+    panel.show_sector("composite_conus", "CONUS")
+    assert panel._region == "CONUS"
+
+    # No box on any page (full disks, floaters): stay where the user was and
+    # let the caption say so, rather than throwing away their region view.
+    panel.show_sector("goes_east_fd", "Full Disk")
+    assert panel._region == "CONUS"
+    assert "no fixed box" in panel._sel_note("goes_east_fd", "Full Disk")
+
+
+def test_geography_lines_stay_out_of_the_boxes_voice():
+    """Two rules the over-imagery geography has to keep. Every line is cyan
+    WRAPPED IN BLACK, so it survives a white cloud top and a night ocean in the
+    same frame; and the ocean/land boundary is its own color, separate from the
+    political lines. Neither may take cyan_hi — that is the sector boxes' hover
+    and selected color, and geography is backdrop."""
+    pal = sector_map.PAL
+    assert pal["m_line_wrap"] == "#000000"
+    assert pal["m_coast_hi"] != pal["m_border_hi"]      # ocean/land vs political
+    for token in ("m_coast_hi", "m_border_hi", "m_state_hi"):
+        assert pal[token] != pal["cyan_hi"], token
+
+

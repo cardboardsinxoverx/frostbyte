@@ -72,7 +72,7 @@ try:
     CACHE_DIR = os.path.join(fb_paths.CACHE_DIR, "sector_maps")
 except Exception:
     CACHE_DIR = os.path.join(HERE, "cache", "sector_maps")
-_PAL_VERSION = 4   # bump to invalidate cached basemaps after a palette change
+_PAL_VERSION = 5   # bump to invalidate cached basemaps after a palette change
 
 
 # ---------------------------------------------------------------------------
@@ -86,14 +86,15 @@ def _load_palette():
     except Exception:
         pass
     t = lambda k, d: tokens.get(k, d)
+    cyan, cyan_hi = t("cyan", "#1FC4E8"), t("cyan_bright", "#41E4FF")
     return {
         "bg":        t("bg", "#14161C"),
         "surface":   t("surface", "#1C1F28"),
         "inset":     t("inset", "#0F1116"),
         "text":      t("text", "#E6E9F0"),
         "muted":     t("text_muted", "#9AA3B4"),
-        "cyan":      t("cyan", "#1FC4E8"),
-        "cyan_hi":   t("cyan_bright", "#41E4FF"),
+        "cyan":      cyan,
+        "cyan_hi":   cyan_hi,
         "border":    t("border", "#2C3242"),
         # basemap fills (slightly deeper than the GUI surfaces so cyan pops)
         "m_ocean":   "#0C0E15",
@@ -111,14 +112,29 @@ def _load_palette():
         # geography drawn ON TOP of live imagery (embedded panels). Nothing at
         # one brightness survives satellite imagery: a light line disappears
         # into an overshooting top and a dark one disappears into night ocean.
-        # So each line is drawn twice — a dark halo under a light stroke (see
-        # _render_geo_lines) — and these are the light strokes. National
-        # borders run warm to separate them from the state/province mesh at a
-        # glance, since on a CONUS view most of the lines are states.
-        "m_coast_hi":  "#F2F6FF",
-        "m_border_hi": "#FFD9A8",
-        "m_state_hi":  "#C8D2E6",
-        "m_line_halo": "#0A0D14",
+        # So every line is drawn twice (see _render_geo_lines) — cyan wrapped in
+        # black. The cyan carries it over night ocean and dark land and reads as
+        # FrostByte's own color rather than as a second white laid on a white
+        # deck; the black wrap is what holds it against the cloud tops. Wrapped,
+        # not cored: at these weights a black centre goes sub-pixel and leaves
+        # you with a bare cyan line and nothing to separate it from an
+        # overshooting top.
+        #
+        # TWO COLORS FOR TWO KINDS OF LINE. The ocean/land boundary gets the
+        # theme cyan and the heaviest stroke — it is what you orient on. The
+        # political lines (national borders, then the state/province mesh) get a
+        # deeper cyan and thinner strokes, so on a CONUS view, where nearly
+        # every line on screen is political, the coast still reads first instead
+        # of drowning in the mesh.
+        #
+        # Neither of them takes cyan_hi. That one belongs to the sector boxes
+        # when they are hovered or selected, and geography is backdrop: if the
+        # coastline shouts in the same voice as the box the user is pointing at,
+        # the box stops being the thing that answers.
+        "m_coast_hi":  cyan,
+        "m_border_hi": "#1795B0",
+        "m_state_hi":  "#1795B0",
+        "m_line_wrap": "#000000",
         # live/dynamic sectors (mesoscale floaters) — warm, to stand apart
         # from the cyan fixed sectors and read as "this one moves".
         "amber":     t("warning", "#E7B34D"),
@@ -464,15 +480,14 @@ def _render_geo_lines(png_path, extent, ppd):
     coastline under the clouds; this is the layer that goes back on top. No land
     fill and no graticule — over real imagery those would only mute it.
 
-    THREE WEIGHTS, EACH HALOED. Geography over satellite imagery has to survive
+    THREE WEIGHTS, EACH WRAPPED. Geography over satellite imagery has to survive
     both extremes in the same frame: a 0.35 px slate line vanishes into a white
     overshooting top, and a white one vanishes into a sunlit deck just as
-    completely. Every line is therefore drawn as a dark stroke a couple of
-    pixels wider than the light one on top of it, which reads against cloud,
-    land and night ocean alike. Weight carries the hierarchy — coast, then
-    national border, then state/province — and the national borders are warm on
-    top of that, because on a CONUS view almost every line on screen is a state
-    and the international ones are worth telling apart at a glance.
+    completely. Every line is therefore cyan wrapped in a black stroke a couple
+    of pixels wider, which reads against cloud, land and night ocean alike. Two
+    colors, and the hierarchy is carried by weight plus which cyan: the theme
+    cyan on the ocean/land boundary, a deeper one on the political lines (see
+    the palette).
     """
     import matplotlib.pyplot as plt
     import matplotlib.patheffects as pe
@@ -487,21 +502,26 @@ def _render_geo_lines(png_path, extent, ppd):
             feature, facecolor="none", edgecolor=color, linewidth=lw,
             alpha=alpha, zorder=z,
             path_effects=[pe.withStroke(linewidth=lw + halo,
-                                        foreground=PAL["m_line_halo"],
-                                        alpha=0.55)])
+                                        foreground=PAL["m_line_wrap"],
+                                        alpha=0.85)])
 
+    # Cores are wider than the old light strokes were. The wrap is what the eye
+    # picks up on a bright deck, and at 0.6 px the cyan inside it washed out to
+    # a plain black line -- the color only survives if the core clears a pixel
+    # of its own. Each wrap stays ~0.8 px per side, enough to key the line
+    # against cloud without thickening the mesh into a smear.
     # States and provinces first: they are the densest layer, so the coast and
     # the international borders draw over them where they run together (the
     # Great Lakes shoreline, the 49th parallel).
     try:
-        _lines(cfeature.STATES.with_scale(scale), PAL["m_state_hi"], 0.6,
-               alpha=0.9)
+        _lines(cfeature.STATES.with_scale(scale), PAL["m_state_hi"], 0.9,
+               halo=1.5, alpha=0.95)
     except Exception:
         pass   # states shapefile unavailable at this scale -- cosmetic only
-    _lines(cfeature.BORDERS.with_scale(scale), PAL["m_border_hi"], 0.9,
-           halo=1.9, z=3.1)
-    _lines(cfeature.COASTLINE.with_scale(scale), PAL["m_coast_hi"], 1.0,
-           halo=1.9, z=3.2)
+    _lines(cfeature.BORDERS.with_scale(scale), PAL["m_border_hi"], 1.1,
+           halo=1.7, z=3.1)
+    _lines(cfeature.COASTLINE.with_scale(scale), PAL["m_coast_hi"], 1.4,
+           halo=1.8, z=3.2)
 
     os.makedirs(os.path.dirname(png_path), exist_ok=True)
     fig.savefig(png_path, dpi=100, transparent=True)
@@ -4241,13 +4261,26 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         self.show_sector(key, label)
 
     def show_sector(self, key, label):
-        """Mark the sector the GUI's combos have selected, opening its region
-        view if the map is elsewhere — picking 'Florida' in the Sector combo
-        should land you on the CONUS view with Florida lit, not on an index
-        where the box isn't drawn."""
+        """Mark the sector the GUI's combos have selected, walking the map to
+        whichever level draws it — picking 'Florida' in the Sector combo should
+        land you on the CONUS view with Florida lit, not on an index where the
+        box isn't drawn.
+
+        That walk goes BOTH ways. The continental views (North America, the
+        E. Pacific basin) are too big for any region to claim, so they live on
+        the index -- and picking one while the map was drilled into a region
+        used to change nothing at all: pick CONUS, then North America, and the
+        map sat there still showing CONUS with no box lit, because the NA box
+        does not exist on that page. Stepping back out is the same move the
+        radar panel already makes for its whole-domain picks."""
         self._sel = (key, label)
         region = self.region_of(key)
-        if region is not None and region != self._region:
+        # region None + a box on the index = a top-level sector: go back out to
+        # it. region None + NO box anywhere (full disk, floaters, meso) = stay
+        # put; _sel_note says why, and yanking the user out of a region view
+        # would cost them the page they were working on for nothing.
+        if region != self._region and (region is not None
+                                       or key in getattr(self, "_loose", {})):
             self.enter_region(region)     # rebuild re-highlights on the way out
         self._highlight(key)
         self._set_caption(note=self._sel_note(key, label))
