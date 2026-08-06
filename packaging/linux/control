@@ -1,5 +1,5 @@
 Package: frostbyte
-Version: 0.3.5
+Version: @VERSION@
 Section: science
 Priority: optional
 Architecture: amd64

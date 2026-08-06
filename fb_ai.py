@@ -362,7 +362,7 @@ def review_schema(base_schema):
 
 
 def revise(base_system, base_schema, payload, current, note, model_id=None,
-           max_tokens=24000, data_label="data"):
+           max_tokens=24000, data_label="data", backend=None):
     """One turn of the review loop.
 
     Returns the full revised product with `verdict`, `response` and `engine`
@@ -385,10 +385,13 @@ def revise(base_system, base_schema, payload, current, note, model_id=None,
             f"YOUR CURRENT DRAFT:\n\n"
             f"{json.dumps({k: v for k, v in current.items() if k not in ('engine', 'verdict', 'response')}, indent=1, default=str, ensure_ascii=False)}\n\n"
             f"REQUESTED CHANGE:\n\n{str(note).strip()}")
+    # `backend` matters as much here as it does for the first draft: a review
+    # round answered by a different engine than wrote the draft is not a review
+    # of that draft. It used to be unreachable from this function.
     res = fb_llm.complete(
         system=base_system + REVIEW_PROTOCOL, user=body,
         schema=review_schema(base_schema), max_tokens=max_tokens,
-        task="text", model_id=model_id)
+        task="text", model_id=model_id, backend=backend)
     if res is None:
         return None
     out = res["data"]

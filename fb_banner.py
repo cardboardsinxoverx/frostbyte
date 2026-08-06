@@ -373,6 +373,41 @@ def split_legacy_title(text):
     return t, ''
 
 
+def content_top(fig):
+    """Top edge of what the figure already draws, in figure fraction.
+
+    Axes POSITIONS alone under-report it: a panel title sits ABOVE its axes'
+    box, so a stack that clears the banner on paper still gets its titles
+    printed underneath it (the ENSO and teleconnection charts' 'latest ...'
+    lines). The title's transform already carries matplotlib's title pad, so
+    measuring the text pre-draw gives the real top. Only the three titles are
+    measured — a full tight bbox would also pick up an annotation parked high
+    in the axes and grow the figure for nothing."""
+    top = 0.0
+    try:
+        renderer = fig.canvas.get_renderer()
+    except Exception:
+        renderer = None
+    inv = fig.transFigure.inverted()
+    for ax in list(fig.axes):
+        try:
+            top = max(top, ax.get_position().y1)
+        except Exception:
+            continue
+        if renderer is None:
+            continue
+        for t in (getattr(ax, 'title', None), getattr(ax, '_left_title', None),
+                  getattr(ax, '_right_title', None)):
+            if t is None or not t.get_text() or not t.get_visible():
+                continue
+            try:
+                bb = t.get_window_extent(renderer=renderer)
+                top = max(top, inv.transform((bb.x1, bb.y1))[1])
+            except Exception:
+                pass
+    return top
+
+
 def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
                     accent=BANNER_ACCENT, gap_in=0.14, split=True,
                     byline="created by: Evan J. Lane"):
@@ -396,10 +431,10 @@ def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
     h_in = min(default_h_in(fig), 0.22 * fig.get_size_inches()[1])
     top_in = h_in + gap_in
     try:
-        content_top = max((a.get_position().y1 for a in fig.axes), default=0.0)
+        c_top = content_top(fig)
     except Exception:
-        content_top = 0.0
-    room_in = (1.0 - content_top) * fig.get_size_inches()[1]
+        c_top = 0.0
+    room_in = (1.0 - c_top) * fig.get_size_inches()[1]
     if room_in < top_in:
         try:
             make_room_on_top(fig, top_in - room_in)

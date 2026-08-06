@@ -3,8 +3,18 @@
 ; Bundles a conda-packed environment + the app; conda-unpack relocates the env
 ; on install. Per-user install (no admin needed). Paths are relative to this
 ; .iss file, which lives in packaging\windows\.
+;
+; THE VERSION IS NOT TYPED HERE. It is read at compile time from VERSION at the
+; repo root -- the single source every consumer derives from (see fb_version.py
+; for the why). Bump that file and the installer follows; there is no longer an
+; AppVer to forget.
 ; ============================================================================
-#define AppVer "0.3.5"
+#define VerFile FileOpen("..\..\VERSION")
+#define AppVer Trim(FileRead(VerFile))
+#expr FileClose(VerFile)
+#if AppVer == ""
+  #error VERSION at the repo root is empty or missing -- cannot build the installer
+#endif
 
 [Setup]
 AppName=FrostByte

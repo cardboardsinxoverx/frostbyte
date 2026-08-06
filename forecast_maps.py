@@ -4472,7 +4472,7 @@ def _explain_no_hours(command):
                   f"or less and run it again.")
 
 
-def main():
+def main(argv=None):
     global MODEL, FHR, VALID_DT
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
@@ -4599,7 +4599,9 @@ def main():
     ]:
         sub.add_parser(name, help=help_text, parents=[common])
 
-    args = parser.parse_args()
+    # argv is None on the command line and a list from the GUI's
+    # interactive hook, so both paths dispatch through this one parser.
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     global DRAW_FRONTS
     DRAW_FRONTS = (bool(getattr(args, 'fronts', False))
@@ -4883,6 +4885,15 @@ def main():
             logging.error("No charts were produced — every requested "
                           "product/frame failed (see the errors above).")
             sys.exit(1)
+
+
+def render_interactive(argv):
+    """FrostByte interactive hook: run the SAME pipeline this script's command
+    line runs and hand the GUI the live figures instead of writing PNGs. See
+    fb_figcapture — the capture rides on the plt.close() every chart already
+    ends with, so there is no second rendering path to keep in step."""
+    import fb_figcapture
+    return fb_figcapture.run(main, argv)
 
 
 if __name__ == "__main__":

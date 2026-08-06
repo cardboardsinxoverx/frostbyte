@@ -3,11 +3,15 @@ name: build-linux
 # Builds the Linux .deb installer on an Ubuntu runner (conda-pack env + the
 # git-archived app -> dpkg-deb, via packaging/linux/build_deb.sh).
 #
-# MANUAL ONLY. The .deb is normally built locally on the dev box to save
-# GitHub Actions minutes (private-repo Actions time is metered; Windows is the
-# expensive one at a 2x multiplier, so only the .exe auto-builds here now — see
-# build-windows.yml). Build the .deb locally with packaging/linux/build_deb_local.sh.
-# This workflow stays as a manual fallback: Actions tab -> build-linux -> Run.
+# MANUAL, and rarely needed. The .deb is normally built on the dev box with
+# packaging/linux/build_deb_local.sh, which mirrors this workflow step-for-step
+# and costs no Actions minutes (private-repo Actions time is metered). This
+# workflow is the fallback for when a local build isn't an option: Actions tab
+# -> build-linux -> Run workflow -> pick the branch.
+#
+# The .exe has no local equivalent on a Linux dev box, so it is built on Actions
+# as a matter of course -- see build-windows.yml. Neither installer auto-builds
+# on push; both are dispatched by hand when a release is cut.
 on:
   workflow_dispatch:
 
@@ -81,6 +85,6 @@ jobs:
         with:
           tag_name: installer-latest-linux
           name: FrostByte Linux installer (latest build)
-          body: Auto-published Linux .deb from the latest installer-build push.
+          body: Linux .deb built from ${{ github.ref_name }} by a manual build-linux run.
           files: dist/frostbyte_*_amd64.deb
           fail_on_unmatched_files: true

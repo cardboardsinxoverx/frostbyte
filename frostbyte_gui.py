@@ -46,7 +46,9 @@ import re
 import sys
 import json
 import time
+import shlex
 import atexit
+import shutil
 import pathlib
 import webbrowser
 import signal
@@ -74,6 +76,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
+    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -90,6 +93,26 @@ try:
     import fb_platform
 except Exception:
     fb_platform = None
+# The shipping version, saved presets/batches, the release check and the
+# diagnostics bundle. All four are optional in the same sense as the modules
+# around them: every call site treats None as "that feature is unavailable",
+# so a stripped-down checkout still starts.
+try:
+    import fb_version
+except Exception:
+    fb_version = None
+try:
+    import fb_recipes
+except Exception:
+    fb_recipes = None
+try:
+    import fb_updates
+except Exception:
+    fb_updates = None
+try:
+    import fb_diag
+except Exception:
+    fb_diag = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -187,6 +210,26 @@ except Exception:
     QWebEnginePage = None
     HAVE_WEBENGINE = False
 
+# --- Boot window ------------------------------------------------------------
+# Launched as the app (rather than imported), FrostByte puts a small themed
+# loading window on screen HERE — before the expensive half of this module
+# loads, before the eight tabs build, and before the Satellite & Radar panels
+# reach out for their imagery — and opens the launcher only once all of that
+# is done. This is the earliest point it can happen: QtWebEngineWidgets has to
+# be imported ahead of the QApplication (above), and fb_splash.begin() is what
+# creates the QApplication.
+#
+# Guarded twice over: no boot window when this module is imported, and a
+# fb_splash that fails for any reason leaves _BOOT None, which every call site
+# below treats as "start the app the old way".
+_BOOT = None
+if __name__ == "__main__":
+    try:
+        import fb_splash
+        _BOOT = fb_splash.begin(sys.argv)
+    except Exception as _boot_err:
+        print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
+
 # One named, on-disk web profile for every in-app pane.
 #
 # QWebEngineProfile.defaultProfile() is OFF-THE-RECORD (verified on Qt 6.11:
@@ -268,19 +311,30 @@ def _looks_like_a_question(q, scored):
 
 from PIL import Image
 
+# The imports below are the slow ones (matplotlib and cartopy come in behind
+# them), so each gets a line on the boot window on its way past. The fractions
+# are an honest ordering of the work, not a timer — see fb_splash.
+if _BOOT:
+    _BOOT.step("Loading the plotting engine…", 0.10,
+               "matplotlib · Skew-T · sounding math")
 # skewt.py returns a matplotlib Figure; we embed it with the Qt Agg canvas.
 from skewt import generate_skewt_plot
 
+if _BOOT:
+    _BOOT.step("Loading the interactive viewer…", 0.22)
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
 from interactive_viewer import InteractiveViewer
 
+if _BOOT:
+    _BOOT.step("Loading the sector maps…", 0.30,
+               "coastlines · sector boxes · station catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
-                        GaugeMapDialog,
+                        GaugeMapDialog, bird_preview_is_slow,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
@@ -1186,6 +1240,7 @@ SCRIPT_FILES = {
     "trop_epac": "tropical_epac.py",
     "trop_wpac": "tropical_wpac.py",
     "preflight_wpac": "preflight_wpac.py",
+    "preflight_atl": "preflight_atl.py",
     "meso_wpac": "meso_wpac.py",
     "trop_outlook": "tropical_outlook_atl.py",
     "trop_outlook_epac": "tropical_outlook_epac.py",
@@ -1232,6 +1287,23 @@ try:
 except OSError:
     pass
 
+# --- Preview scratch --------------------------------------------------------
+# Where a render lands while you are still deciding whether you want it. Runs
+# write here instead of the output tree, the result deck shows them exactly as
+# before, and 💾 Save copies the ones worth keeping across — same
+# <product>/<YYYYMMDD>/<name> layout on both sides, so a save is a straight
+# copy of the path relative to the root and the output tree only ever holds
+# files someone asked to keep.
+#
+# It lives under the cache dir rather than the output tree deliberately: a
+# scratch folder is not output, and putting it there would show up in the file
+# browser next to the real thing (see the output-tree scheme).
+PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
+# Unsaved renders older than this are swept at launch. Long enough to relaunch
+# and still find yesterday's chart, short enough that the scratch never becomes
+# a second output tree.
+PREVIEW_KEEP_DAYS = 3
+
 # ============================================================================
 # Script runner — the CTk run_script_in_thread, re-expressed with Qt signals.
 # The subprocess-reading loop is byte-for-byte the same; only the UI marshaling
@@ -1252,12 +1324,16 @@ class ScriptRunner(QObject):
     sig_done = pyqtSignal(bool)
 
     def __init__(self, command, output_image_name=None, want_anim=False,
-                 want_preview=True):
+                 want_preview=True, out_root=None):
         super().__init__()
         self.command = command
         self.output_image_name = output_image_name
         self.want_anim = want_anim
         self.want_preview = want_preview
+        # Output root for THIS job. None = the product's own default (the real
+        # output tree); the GUI passes the preview scratch when a render is
+        # meant to be looked at before it is kept.
+        self.out_root = out_root
         self.process = None            # live Popen handle (its own process group)
         self.cancelled = False
         self._progress_re = re.compile(r'^PROGRESS\s+([0-9.]+)\s+(.*)$')
@@ -1343,6 +1419,11 @@ class ScriptRunner(QObject):
             # the GUI itself was launched. No-op on Linux (already UTF-8).
             child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
                          "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            # fb_paths reads this, so every product — the ones the GUI hands an
+            # explicit --out and the ones that pick their own path — writes
+            # under the same root without knowing anything about previewing.
+            if self.out_root:
+                child_env["FROSTBYTE_OUTPUT"] = self.out_root
             # Wrap in a resource-capped cgroup scope so the whole job tree (this
             # script + every frame-pool worker) shares one hard MemoryMax and can
             # never OOM the desktop; no-op if scopes are unavailable. `--scope`
@@ -1534,8 +1615,19 @@ class ProductRenderWorker(QObject):
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
+        import contextlib
+        # Importing a product resolves (and creates) its output folder as a
+        # side effect, so even the import happens with fb_paths pointed at the
+        # interactive scratch — looking at a chart must not leave an empty
+        # dated folder in the output tree.
         try:
-            mod = _import_product(self.script_path)
+            import fb_figcapture
+            paths = fb_figcapture.paths_to_scratch()
+        except Exception:
+            paths = contextlib.nullcontext()
+        try:
+            with paths:
+                mod = _import_product(self.script_path)
         except Exception as e:
             self.sig_log.emit(f"Interactive import failed: {e}\n")
             self.sig_unsupported.emit()
@@ -1579,6 +1671,7 @@ class JobCard(QFrame):
         super().__init__()
         self.closable = closable
         self.done = False
+        self.cancelled = False
         self._collapsed = False
         self.setObjectName("Surface")
         self._set_border(C("border"))
@@ -1647,50 +1740,93 @@ class JobCard(QFrame):
         root.addWidget(self.log)
 
     def _set_border(self, color):
-        self.setStyleSheet(f"QFrame#Surface {{ background-color:{C('surface')}; "
-                           f"border:1px solid {color}; border-radius:10px; }}")
+        try:
+            self.setStyleSheet(f"QFrame#Surface {{ background-color:{C('surface')}; "
+                               f"border:1px solid {color}; border-radius:10px; }}")
+        except RuntimeError:
+            pass
 
     # --- slots the ScriptRunner signals connect to ---
     def append_log(self, text):
-        self.log.moveCursor(QTextCursor.MoveOperation.End)
-        self.log.insertPlainText(text)
-        self.log.ensureCursorVisible()
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.log.moveCursor(QTextCursor.MoveOperation.End)
+            self.log.insertPlainText(text)
+            self.log.ensureCursorVisible()
+        except RuntimeError:
+            pass
 
     def clear_log(self):
-        self.log.clear()
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.log.clear()
+        except RuntimeError:
+            pass
 
     def set_status(self, text):
-        self.status_label.setText(text)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.status_label.setText(text)
+        except RuntimeError:
+            pass
 
     def set_progress(self, frac):
-        if self.progress.maximum() == 0:      # leave busy mode before showing a value
-            self.progress.setRange(0, 1000)
-        self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            if self.progress.maximum() == 0:      # leave busy mode before showing a value
+                self.progress.setRange(0, 1000)
+            self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        except RuntimeError:
+            pass
 
     def set_busy(self, busy):
         """Indeterminate 'working…' animation (for in-process renders that don't
         report step-by-step progress)."""
-        if busy:
-            self.progress.setRange(0, 0)      # Qt shows a sweeping busy bar
-        else:
-            self.progress.setRange(0, 1000)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            if busy:
+                self.progress.setRange(0, 0)      # Qt shows a sweeping busy bar
+            else:
+                self.progress.setRange(0, 1000)
+        except RuntimeError:
+            pass
 
     def _toggle(self):
-        self._collapsed = not self._collapsed
-        self.log.setVisible(not self._collapsed)
-        # Underscore = minimize (expanded); '+' = restore (collapsed). Both ASCII.
-        self.toggle_btn.setText("+" if self._collapsed else "_")
-        self.toggle_btn.setToolTip(
-            "Restore this job's terminal" if self._collapsed
-            else "Minimize this job's terminal")
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self._collapsed = not self._collapsed
+            self.log.setVisible(not self._collapsed)
+            # Underscore = minimize (expanded); '+' = restore (collapsed). Both ASCII.
+            self.toggle_btn.setText("+" if self._collapsed else "_")
+            self.toggle_btn.setToolTip(
+                "Restore this job's terminal" if self._collapsed
+                else "Minimize this job's terminal")
+        except RuntimeError:
+            pass
 
     def set_eta(self, text):
-        self.eta_label.setText(text)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.eta_label.setText(text)
+        except RuntimeError:
+            pass
 
     def mark_done(self, ok):
         self.done = True
-        self._set_border(C("success") if ok else C("danger"))
-        self.sig_finished.emit(ok)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self._set_border(C("success") if ok else C("danger"))
+            self.sig_finished.emit(ok)
+        except RuntimeError:
+            pass
 
 
 # ============================================================================
@@ -2200,13 +2336,20 @@ class DiscussionReviewDialog(QDialog):
     The dialog owns no AI logic: `on_revise(note, done_cb)` is supplied by the
     window, which runs it off-thread."""
 
-    def __init__(self, parent, title, text, engine="", on_revise=None):
+    def __init__(self, parent, title, text, engine="", on_revise=None,
+                 parse_fn=None):
         super().__init__(parent)
         self.setWindowTitle(f"Review — {title}")
         self.setModal(True)
         self.resize(900, 800)
         self._on_revise = on_revise
+        # parse_fn(edited_text) -> {section: prose}. When supplied, the draft
+        # pane becomes editable and "Use my text" renders what is typed there
+        # VERBATIM -- no model turn, so nothing can decline it. The model route
+        # is still there for when you want it to do the rewriting.
+        self._parse_fn = parse_fn
         self.approved = False
+        self.edited = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -2216,17 +2359,25 @@ class DiscussionReviewDialog(QDialog):
         head.setStyleSheet("font-size:15px; font-weight:bold;")
         head.setWordWrap(True)
         lay.addWidget(head)
-        sub = QLabel("Read it, ask for any changes, then approve to render the "
-                     "image product. Nothing is written to disk until you approve.")
+        sub = QLabel(
+            ("Edit the text directly, or ask for changes, then approve to render "
+             "the image. Keep the [LABEL] lines — they are how the text is read "
+             "back. Nothing is written to disk until you approve."
+             if parse_fn is not None else
+             "Read it, ask for any changes, then approve to render the image "
+             "product. Nothing is written to disk until you approve."))
         sub.setObjectName("Muted"); sub.setWordWrap(True)
         lay.addWidget(sub)
 
         self.body = QPlainTextEdit()
-        self.body.setReadOnly(True)
+        self.body.setReadOnly(parse_fn is None)
         self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         f = QFont("DejaVu Sans"); f.setPointSize(10)
         self.body.setFont(f)
         self.body.setPlainText(text)
+        # What the pane was last SHOWN. Anything different from this is the
+        # user's typing, and approve must not throw it away -- see _approve.
+        self._shown_text = text
         lay.addWidget(self.body, 1)
 
         self.reply = QLabel("")
@@ -2245,6 +2396,14 @@ class DiscussionReviewDialog(QDialog):
         row = QHBoxLayout()
         self.send_btn = _btn("Send to Claude", self._send, width=140)
         row.addWidget(self.send_btn)
+        if parse_fn is not None:
+            self.use_btn = _btn("Use my text", self._use_mine, width=130,
+                                kind="outline")
+            self.use_btn.setToolTip(
+                "Render exactly what is in the box above — no AI turn, nothing "
+                "to approve it. The card is stamped EDITED BY HUMAN. (Approve "
+                "does this too whenever you have changed the text.)")
+            row.addWidget(self.use_btn)
         self.status = QLabel(f"Engine: {engine}" if engine else "")
         self.status.setObjectName("Faint")
         row.addWidget(self.status, 1)
@@ -2255,6 +2414,25 @@ class DiscussionReviewDialog(QDialog):
         lay.addLayout(row)
 
     # -- interaction -------------------------------------------------------
+    def _use_mine(self):
+        """Approve the text in the box as written, bypassing the model."""
+        try:
+            self.edited = self._parse_fn(self.body.toPlainText())
+        except Exception as e:                                # noqa: BLE001
+            self.reply.setVisible(True)
+            self.reply.setStyleSheet(f"color:{C('danger')};")
+            self.reply.setText(
+                f"Could not read that back — {e}. The [LABEL] lines are how the "
+                f"sections are found; if one is gone, its section is gone.")
+            return
+        if not self.edited:
+            self.reply.setVisible(True)
+            self.reply.setStyleSheet(f"color:{C('danger')};")
+            self.reply.setText("No labelled sections found — nothing to render.")
+            return
+        self.approved = True
+        self.accept()
+
     def _send(self):
         note = self.note.toPlainText().strip()
         if not note or self._on_revise is None:
@@ -2290,11 +2468,25 @@ class DiscussionReviewDialog(QDialog):
         # body when something actually changed.
         if verdict != "declined":
             self.body.setPlainText(text)
+            self._shown_text = text
         self.note.clear()
         if engine:
             self.status.setText(f"Engine: {engine}")
 
     def _approve(self):
+        """Approve. If the pane is editable and its text has been changed, those
+        edits ARE the approval -- parse them here too.
+
+        This used to just accept, so an editable pane had the user's typing
+        silently discarded unless they found the separate "Use my text" button:
+        you would write a whole discussion, press the obvious button, and get the
+        model's draft back. A pane you can type into has to honour what is in it
+        no matter which way you approve; the other button is now only a shortcut
+        that skips this check.
+        """
+        if self._parse_fn and self.body.toPlainText() != self._shown_text:
+            self._use_mine()          # sets self.edited, or reports and stays open
+            return
         self.approved = True
         self.accept()
 
@@ -2882,6 +3074,14 @@ class ProductPreviewWindow(QWidget):
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
+        # One run, one decision: a stack of products (cone + spaghetti + shear +
+        # closeup) is worth keeping or it isn't, and paging through four windows
+        # pressing Save four times is not a choice anyone wants to make.
+        self.save_btn = _btn("💾 Save all", self._save_all, width=96,
+                             kind="outline")
+        self.save_btn.setToolTip("Keep every product from this run: copy them "
+                                 "into your output folder")
+        self.save_btn.setVisible(bool(owner._preview_paths(paths)))
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
@@ -2889,6 +3089,7 @@ class ProductPreviewWindow(QWidget):
         bl.addWidget(self.name_lbl, 1)
         bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
+        bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
         root.addWidget(bar)
 
@@ -2975,6 +3176,28 @@ class ProductPreviewWindow(QWidget):
         path = self._current()
         if path and os.path.exists(path):
             self.owner._reveal_in_file_browser(path)
+
+    def _save_all(self):
+        """Keep this run's whole stack. The window then works off the kept
+        copies, so Folder and GIS land in the output tree from here on."""
+        kept = []
+        for i, path in enumerate(self._paths):
+            if not self.owner._is_preview_path(path):
+                continue
+            try:
+                self._paths[i] = self.owner._keep_preview(path)
+                kept.append(self._paths[i])
+            except OSError as e:
+                self.owner._error(f"Could not save to your output folder:\n{e}")
+                break
+        if kept:
+            self.owner._last_product_batch = (self._run_title, list(self._paths))
+            self.save_btn.setText("✓ Saved")
+            self.save_btn.setEnabled(False)
+            self.owner._flash_status(
+                f"💾 Saved {len(kept)} product(s) to "
+                f"{os.path.dirname(kept[0])}")
+            self._render()
 
     def _on_map_click(self, fx, fy):
         ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
@@ -3255,6 +3478,309 @@ class ManageWatchesDialog(QDialog):
         if not ok:
             QMessageBox.warning(self, "Scheduled task", msg)
         self._update_cron_state()
+
+
+class ManageBatchesDialog(QDialog):
+    """Build named sets of products and have the machine render them on a timer.
+
+    THE JOB THIS DOES. A morning routine is a dozen products, each set up and
+    launched by hand, every day, before you can look at any of them. A batch
+    records those runs once and replays them unattended, so the maps are
+    already in the output folder when you sit down.
+
+    HOW A STEP GETS IN. Only by running the product first, then pressing "Add
+    last run". That is deliberate: a batch step is the exact command the app
+    just spawned (see fb_recipes for why commands and not picker state), and
+    the honest way to record one is to watch a real run produce it. It also
+    means every step in a batch is something the user has already seen work.
+
+    SCHEDULING is delegated to fb_platform, which implements cron on Linux and
+    schtasks on Windows behind one call, and reports when a machine has neither
+    -- in which case the batch still runs fine from the Run now button.
+    """
+
+    # One scheduler entry per batch, tagged with the batch name so several can
+    # coexist and each can be removed independently.
+    TASK_PREFIX = "FrostByteBatch"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.owner = parent
+        self.setWindowTitle("Scheduled batches")
+        self.resize(660, 520)
+        v = QVBoxLayout(self)
+
+        intro = QLabel(
+            "A batch is a set of products the app renders for you, in order, "
+            "with no one at the keyboard.\n\n"
+            "Run a product the way you want it, then come back here and press "
+            "Add last run — the batch replays that exact run. Give the batch a "
+            "time and your machine renders it daily.")
+        intro.setWordWrap(True)
+        intro.setObjectName("Muted")
+        v.addWidget(intro)
+
+        v.addWidget(_bold("Batches"))
+        self.batch_list = QListWidget()
+        self.batch_list.currentItemChanged.connect(lambda *_: self._refresh_steps())
+        v.addWidget(self.batch_list, 1)
+
+        row = _hrow(v)
+        row.addWidget(_btn("New batch…", self._new_batch, width=110))
+        row.addWidget(_btn("Add last run", self._add_last_run, width=120))
+        row.addWidget(_btn("Schedule…", self._set_schedule, width=110))
+        row.addWidget(_btn("Run now", self._run_now, width=100))
+        row.addStretch(1)
+        rm = _btn("Remove batch", self._remove_batch, width=120)
+        rm.setStyleSheet(f"background:{C('surface_high')};")
+        row.addWidget(rm)
+
+        v.addWidget(_bold("Steps in the selected batch"))
+        self.step_list = QListWidget()
+        v.addWidget(self.step_list, 1)
+
+        row2 = _hrow(v)
+        self.sched_lbl = QLabel("")
+        self.sched_lbl.setObjectName("Muted")
+        row2.addWidget(self.sched_lbl, 1)
+        row2.addWidget(_btn("Remove step", self._remove_step, width=110,
+                            kind="outline"))
+        row2.addWidget(_btn("Close", self.accept, width=90, kind="outline"))
+
+        self._reload()
+
+    # --- data ------------------------------------------------------------
+    def _batches(self):
+        try:
+            return fb_recipes.list_batches()
+        except Exception:                               # noqa: BLE001
+            return []
+
+    def _selected(self):
+        item = self.batch_list.currentItem()
+        if item is None:
+            return None
+        return fb_recipes.get_batch(item.data(Qt.ItemDataRole.UserRole))
+
+    def _reload(self, keep=None):
+        keep = keep or (self.batch_list.currentItem().data(Qt.ItemDataRole.UserRole)
+                        if self.batch_list.currentItem() else None)
+        self.batch_list.clear()
+        for b in self._batches():
+            n = len(b["steps"])
+            item = QListWidgetItem("{}   —   {} product{}, {}".format(
+                b["name"], n, "" if n == 1 else "s",
+                fb_recipes.describe_schedule(b.get("schedule"))))
+            item.setData(Qt.ItemDataRole.UserRole, b["name"])
+            self.batch_list.addItem(item)
+            if b["name"] == keep:
+                self.batch_list.setCurrentItem(item)
+        if self.batch_list.currentItem() is None and self.batch_list.count():
+            self.batch_list.setCurrentRow(0)
+        self._refresh_steps()
+
+    def _refresh_steps(self):
+        self.step_list.clear()
+        batch = self._selected()
+        if batch is None:
+            self.sched_lbl.setText(
+                "No batch selected." if self.batch_list.count()
+                else "No batches yet — press New batch to make one.")
+            return
+        for s in batch["steps"]:
+            self.step_list.addItem(s.get("title") or "step")
+        if not batch["steps"]:
+            hint = QListWidgetItem(
+                "(empty — run a product, then press Add last run)")
+            hint.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.step_list.addItem(hint)
+        self.sched_lbl.setText("This batch runs {}.".format(
+            fb_recipes.describe_schedule(batch.get("schedule"))))
+
+    # --- actions ---------------------------------------------------------
+    def _new_batch(self):
+        name, ok = QInputDialog.getText(
+            self, "New batch",
+            "Name this batch (for example: Morning brief).")
+        name = name.strip() if ok else ""
+        if not name:
+            return
+        if fb_recipes.get_batch(name) is not None:
+            QMessageBox.information(self, "Batch exists",
+                                    f"There is already a batch called “{name}”.")
+            return
+        try:
+            fb_recipes.upsert_batch(name, [], None)
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not create it:\n{e}")
+            return
+        self._reload(keep=name)
+
+    def _add_last_run(self):
+        batch = self._selected()
+        if batch is None:
+            QMessageBox.information(self, "Add last run",
+                                    "Select a batch first (or create one).")
+            return
+        command = getattr(self.owner, "_last_run_command", None)
+        if not command:
+            QMessageBox.information(
+                self, "Nothing to add",
+                "Nothing has been run yet this session.\n\nRun the product the "
+                "way you want it in the batch, then come back and press Add "
+                "last run — the batch replays that exact run.")
+            return
+        title = getattr(self.owner, "_last_run_title", None) or "step"
+        steps = list(batch["steps"])
+        steps.append({"title": title, "command": list(command)})
+        try:
+            fb_recipes.upsert_batch(batch["name"], steps, batch.get("schedule"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not save it:\n{e}")
+            return
+        self._reload(keep=batch["name"])
+
+    def _remove_step(self):
+        batch = self._selected()
+        row = self.step_list.currentRow()
+        if batch is None or row < 0 or row >= len(batch["steps"]):
+            return
+        steps = list(batch["steps"])
+        steps.pop(row)
+        try:
+            fb_recipes.upsert_batch(batch["name"], steps, batch.get("schedule"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not save it:\n{e}")
+            return
+        self._reload(keep=batch["name"])
+
+    def _remove_batch(self):
+        batch = self._selected()
+        if batch is None:
+            return
+        if QMessageBox.question(
+                self, "Remove batch",
+                f"Remove the batch “{batch['name']}”?\n\nIts schedule is removed "
+                f"too. Products already rendered are not touched.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        # Pull the scheduler entry BEFORE the record goes, or the machine keeps
+        # firing a batch that no longer exists (fb_batch would exit 2 daily).
+        self._unschedule(batch["name"])
+        try:
+            fb_recipes.delete_batch(batch["name"])
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not remove it:\n{e}")
+        self._reload()
+
+    def _run_now(self):
+        """Run the batch through the same headless runner the scheduler uses,
+        so Run now tests the real thing rather than a GUI-only shortcut."""
+        batch = self._selected()
+        if batch is None:
+            return
+        if not batch["steps"]:
+            QMessageBox.information(self, "Empty batch",
+                                    "This batch has no products in it yet.")
+            return
+        try:
+            subprocess.Popen(self._runner_argv(batch["name"]),
+                             cwd=fb_paths.BASE_DIR,
+                             start_new_session=(os.name == "posix"))
+        except Exception as e:                          # noqa: BLE001
+            QMessageBox.warning(self, "Batches", f"Could not start it:\n{e}")
+            return
+        QMessageBox.information(
+            self, "Batch started",
+            f"“{batch['name']}” is rendering in the background.\n\n"
+            f"It writes to your normal output folder and posts a desktop "
+            f"notification when it finishes. Progress is logged to:\n"
+            f"{os.path.join(fb_recipes.config_dir(), 'batch.log')}")
+
+    # --- scheduling ------------------------------------------------------
+    def _runner_argv(self, name):
+        return [sys.executable,
+                os.path.join(fb_paths.BASE_DIR, "fb_batch.py"),
+                "--batch", name]
+
+    def _task_name(self, name):
+        # schtasks names cannot contain path separators; keep it conservative.
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:40] or "batch"
+        return f"{self.TASK_PREFIX}_{safe}"
+
+    def _unschedule(self, name):
+        if fb_platform is None or not fb_platform.can_schedule():
+            return
+        try:
+            fb_platform.unschedule(self._task_name(name),
+                                   marker=self._task_name(name))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _set_schedule(self):
+        batch = self._selected()
+        if batch is None:
+            return
+        if fb_platform is None or not fb_platform.can_schedule():
+            why = (fb_platform.why_no_scheduler() if fb_platform else
+                   "Scheduling isn't available on this system.")
+            QMessageBox.information(
+                self, "Scheduling unavailable",
+                f"{why}\n\nRun now still works, and so does running "
+                f"fb_batch.py from a terminal.")
+            return
+
+        current = batch.get("schedule") if isinstance(batch.get("schedule"), dict) else {}
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Schedule “{batch['name']}”")
+        dv = QVBoxLayout(dlg)
+        lab = QLabel(
+            "Render this batch once a day, at this local time.\n\n"
+            "Pick a time when the machine is on and awake — a scheduled run "
+            "that the computer sleeps through is simply skipped.")
+        lab.setWordWrap(True)
+        dv.addWidget(lab)
+        trow = _hrow(dv)
+        hour = QSpinBox(); hour.setRange(0, 23); hour.setValue(int(current.get("hour", 6)))
+        minute = QSpinBox(); minute.setRange(0, 59); minute.setValue(int(current.get("minute", 0)))
+        minute.setSingleStep(5)
+        trow.addWidget(QLabel("Time")); trow.addWidget(hour)
+        trow.addWidget(QLabel(":")); trow.addWidget(minute)
+        trow.addStretch(1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        # A third option, because "stop running this daily" is a thing the user
+        # needs and is not the same as cancelling the dialog.
+        off = buttons.addButton("Turn off", QDialogButtonBox.ButtonRole.DestructiveRole)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        off.clicked.connect(lambda: dlg.done(2))
+        dv.addWidget(buttons)
+
+        result = dlg.exec()
+        if result == 2:                                  # Turn off
+            self._unschedule(batch["name"])
+            fb_recipes.set_batch_schedule(batch["name"], None)
+            self._reload(keep=batch["name"])
+            return
+        if result != QDialog.DialogCode.Accepted:
+            return
+
+        hh, mm = hour.value(), minute.value()
+        # Quote for the shell: cron runs the line through /bin/sh, and both the
+        # install path and a batch name can contain spaces.
+        argv = self._runner_argv(batch["name"])
+        command = (" ".join(shlex.quote(a) for a in argv) if os.name == "posix"
+                   else subprocess.list2cmdline(argv))
+        ok, msg = fb_platform.schedule_daily(
+            self._task_name(batch["name"]), command, hh, mm,
+            marker=self._task_name(batch["name"]))
+        if not ok:
+            QMessageBox.warning(self, "Schedule", msg)
+            return
+        fb_recipes.set_batch_schedule(batch["name"], {"hour": hh, "minute": mm})
+        self._reload(keep=batch["name"])
+        QMessageBox.information(self, "Scheduled", msg)
 
 
 class CommandPalette(QDialog):
@@ -3555,6 +4081,7 @@ class WeatherLauncherApp(QMainWindow):
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
         self._skewt_windows = []       # keep skew-T dialogs alive
         self._viewer = None            # the one reusable InteractiveViewer
+        self._interactive_switches = []   # every switch onto the same mode
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
@@ -3585,11 +4112,31 @@ class WeatherLauncherApp(QMainWindow):
         # palette that searches every map/plot by plain-English keyword. Sits
         # above the tabs so it's the first thing a newcomer sees; styled to
         # read as a search field rather than a button (#SearchBar QSS).
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(6)
         self._search_bar = QPushButton("\U0001F50D   Search maps, storms, radar…        Ctrl+K")
         self._search_bar.setObjectName("SearchBar")
         self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._search_bar.clicked.connect(self._open_palette)
-        outer.addWidget(self._search_bar)
+        search_row.addWidget(self._search_bar, 1)
+        # Presets sit beside the search bar rather than in Settings: a preset is
+        # something you reach for while setting up a product, and a control you
+        # have to leave the product tab to find is a control nobody uses. The
+        # menu is rebuilt on every open (aboutToShow) so a preset saved a moment
+        # ago is in the list without any refresh plumbing.
+        self._presets_btn = QPushButton("★  Presets")
+        self._presets_btn.setObjectName("Outline")
+        self._presets_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._presets_btn.setToolTip(
+            "Save the way every picker is set right now under a name, and put "
+            "it all back later in one click.")
+        self._presets_menu = QMenu(self._presets_btn)
+        self._presets_menu.aboutToShow.connect(self._rebuild_presets_menu)
+        self._presets_btn.setMenu(self._presets_menu)
+        self._presets_btn.setEnabled(fb_recipes is not None)
+        search_row.addWidget(self._presets_btn)
+        outer.addLayout(search_row)
 
         # Jump-to chips: the user's recent products (padded with the curated
         # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
@@ -3764,6 +4311,10 @@ class WeatherLauncherApp(QMainWindow):
         # Restore last session's picker selections (combos/switches/station
         # fields) so regulars pick up exactly where they left off.
         self._restore_ui_state()
+        self._reset_slow_startup_bird()
+        # Sweep unsaved renders from previous sessions. Daemon thread, no Qt:
+        # a scratch sweep is never a reason the window is slow to come up.
+        threading.Thread(target=self._sweep_preview_scratch, daemon=True).start()
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -3833,6 +4384,16 @@ class WeatherLauncherApp(QMainWindow):
                                         "specific product/date subfolder, with "
                                         "the file selected")
         self.deck_folder_btn.setEnabled(False)
+        # Renders land in the preview scratch; this is what puts one in the
+        # output folder. Hidden entirely when preview-first is off — then a
+        # render is already saved and a Save button would be a lie.
+        self.deck_save_btn = _btn("💾 Save", self._save_current_result,
+                                  width=84, kind="outline")
+        self.deck_save_btn.setToolTip(
+            "Keep this result: copy it into your output folder "
+            "(product/date subfolder). Until you do, it lives in the preview "
+            "scratch and is swept after a few days.")
+        self.deck_save_btn.setEnabled(False)
         self.deck_close_btn = _btn("✕ this", self._result_remove_current,
                                    width=66, kind="outline")
         self.deck_close_btn.setToolTip("Remove the slide currently on screen")
@@ -3849,6 +4410,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_title, 1)
         dbl.addWidget(self.deck_explain_btn)
         dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_save_btn)
         dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
         dbl.addWidget(self.deck_clear_btn)
@@ -4168,6 +4730,16 @@ class WeatherLauncherApp(QMainWindow):
         worker.start()
         return worker
 
+    def _is_card_valid(self, card):
+        """True if `card` is alive, attached, and not cancelled."""
+        if card is None or getattr(card, "cancelled", False):
+            return False
+        try:
+            card.isVisible()
+            return True
+        except (RuntimeError, AttributeError):
+            return False
+
     # -- AI: narrate an in-process product into its job card ------------------
     def _progress_sink(self, card):
         """An fb_progress sink that writes into `card`'s terminal.
@@ -4185,13 +4757,18 @@ class WeatherLauncherApp(QMainWindow):
         """
         def _sink(frac, msg, kind):
             def _apply():
-                if kind == "step":
-                    card.set_busy(False)
-                    card.set_progress(frac)
-                    card.set_status(msg)
-                    card.append_log(f"  -> {msg}\n")
-                else:
-                    card.append_log(f"     - {msg}\n")
+                if not self._is_card_valid(card):
+                    return
+                try:
+                    if kind == "step":
+                        card.set_busy(False)
+                        card.set_progress(frac)
+                        card.set_status(msg)
+                        card.append_log(f"  -> {msg}\n")
+                    else:
+                        card.append_log(f"     - {msg}\n")
+                except RuntimeError:
+                    pass
             self.sig_invoke.emit(_apply)
         return _sink
 
@@ -4215,7 +4792,7 @@ class WeatherLauncherApp(QMainWindow):
 
     # -- AI: draft / review / approve loop ----------------------------------
     def _review_discussion(self, title, sections, gather_fn, draft_fn,
-                           revise_fn, render_fn):
+                           revise_fn, render_fn, text_fn=None, parse_fn=None):
         """Draft a written product, let the user push back on it, then render.
 
         Split across two processes on purpose. The draft/revise turns run HERE,
@@ -4228,6 +4805,14 @@ class WeatherLauncherApp(QMainWindow):
         Callbacks: gather_fn() -> payload; draft_fn(payload) -> draft;
         revise_fn(payload, draft, note) -> revised draft;
         render_fn(payload, approved_draft) -> spawns the render job.
+
+        text_fn(payload, draft) -> editable text and parse_fn(text) -> {section:
+        prose} are the DIRECT-EDIT pair, and they are optional together. Supply
+        both and the draft pane becomes a text editor whose contents render
+        verbatim -- the model never sees them and cannot decline them, which is
+        the point: asking it to make a change is a different act from making the
+        change yourself. Products that have no round-trippable text format pass
+        neither and keep the read-only review they always had.
         """
         card = self._make_job_card(f"Drafting: {title}", closable=True)
         card.set_status("Gathering data…"); card.set_busy(True)
@@ -4235,29 +4820,62 @@ class WeatherLauncherApp(QMainWindow):
         state = {}
 
         def _drafted(result):
+            if getattr(card, "cancelled", False) or not self._is_card_valid(card):
+                return
             if not result:
-                card.set_busy(False); card.mark_done(False)
+                try:
+                    card.set_busy(False); card.mark_done(False)
+                except RuntimeError:
+                    pass
                 self._error(
                     "Couldn't draft that discussion — the data fetch or the AI "
                     "request failed. The terminal log has the specific error.")
                 return
             payload, draft = result
             state['payload'], state['draft'] = payload, draft
-            card.set_busy(False)
-            card.set_status("Waiting on your review")
+            state['text_fn'] = text_fn
+            try:
+                card.set_busy(False)
+                card.set_status("Waiting on your review")
+            except RuntimeError:
+                return
 
+            body = (text_fn(payload, draft) if text_fn
+                    else discussion_to_text(draft, sections))
             dlg = DiscussionReviewDialog(
-                self, title, discussion_to_text(draft, sections),
+                self, title, body,
                 engine=draft.get("engine", ""),
                 on_revise=lambda note, done: self._revise_turn(
-                    state, sections, revise_fn, note, done, card))
+                    state, sections, revise_fn, note, done, card),
+                parse_fn=parse_fn if (text_fn and parse_fn) else None)
             dlg.exec()
-            if not dlg.approved:
-                card.set_status("Discarded — nothing written")
-                card.mark_done(True)
+            if getattr(card, "cancelled", False) or not self._is_card_valid(card):
                 return
-            card.set_status("Approved — rendering")
-            card.mark_done(True)
+            if not dlg.approved:
+                try:
+                    card.set_status("Discarded — nothing written")
+                    card.mark_done(True)
+                except RuntimeError:
+                    pass
+                return
+            if dlg.edited:
+                # Typed by hand: overlay the sections onto the draft and mark it,
+                # so render_card stamps EDITED BY HUMAN on the image.
+                state['draft'] = {**state['draft'], **dlg.edited,
+                                  'human_edited': True}
+                try:
+                    card.set_status("Approved (your text) — rendering")
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    card.set_status("Approved — rendering")
+                except RuntimeError:
+                    pass
+            try:
+                card.mark_done(True)
+            except RuntimeError:
+                pass
             render_fn(state['payload'], state['draft'])
 
         def _work():
@@ -4268,6 +4886,18 @@ class WeatherLauncherApp(QMainWindow):
             return (payload, draft) if draft else None
 
         self._run_ai(self._narrated(card, _work), _drafted)
+
+    def _draft_text(self, state, sections):
+        """Repaint the draft in whichever format the dialog is showing, so a
+        model revision does not silently swap the editable [LABEL] layout for
+        the read-only one mid-review."""
+        fn = state.get('text_fn')
+        if fn:
+            try:
+                return fn(state['payload'], state['draft'])
+            except Exception:                                 # noqa: BLE001
+                pass
+        return discussion_to_text(state['draft'], sections)
 
     def _revise_turn(self, state, sections, revise_fn, note, done_cb, card=None):
         """One review round. Keeps the previous draft on any failure — a bad
@@ -4283,7 +4913,7 @@ class WeatherLauncherApp(QMainWindow):
             response = revised.get("response", "")
             if verdict != "declined":
                 state['draft'] = revised
-            done_cb((discussion_to_text(state['draft'], sections), verdict,
+            done_cb((self._draft_text(state, sections), verdict,
                      response, revised.get("engine", "")))
 
         self._run_ai(self._narrated(card, _work) if card else _work, _finished)
@@ -4402,6 +5032,18 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
+        # Exporting a chart to QGIS is a decision to keep it, so a preview
+        # keeps itself on the way out — otherwise the GeoTIFF would land in
+        # the scratch beside it and be swept a few days later.
+        if self._is_preview_path(path):
+            try:
+                self._keep_preview(path + ".geo.json")
+                kept = self._keep_preview(path)
+            except OSError as e:
+                self._error(f"Could not save this map before exporting:\n{e}")
+                return
+            self._mark_result_saved(path, kept)
+            path = kept
         outdir = os.path.join(os.path.dirname(path) or ".", "gis")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -4622,8 +5264,10 @@ class WeatherLauncherApp(QMainWindow):
             self.deck_title.setText("")
             for b in (self.deck_prev_btn, self.deck_next_btn,
                       self.deck_close_btn, self.deck_clear_btn,
-                      self.deck_folder_btn, self.deck_explain_btn):
+                      self.deck_folder_btn, self.deck_explain_btn,
+                      self.deck_save_btn):
                 b.setEnabled(False)
+            self._refresh_save_btn(None)
             self._update_explain_tip()
             self._set_deck_badge(False)
             return
@@ -4645,8 +5289,39 @@ class WeatherLauncherApp(QMainWindow):
             and fb_ai is not None and fb_ai.available("vision"))
         self._update_explain_tip()
         self.deck_title.setText(cur.get("title", ""))
+        self._refresh_save_btn(cur)
         # Badge when newer slides exist to the right of the one on screen.
         self._set_deck_badge(0 <= i < n - 1)
+
+    def _refresh_save_btn(self, desc):
+        """Three states, and only one of them is a button worth pressing:
+        offered for an unkept preview, spent once it has been kept, and gone
+        entirely when preview-first is off (the render is already in the output
+        tree, so there is nothing to save)."""
+        btn = getattr(self, "deck_save_btn", None)
+        if btn is None:
+            return
+        if not getattr(self, "preview_first", True):
+            btn.setVisible(False)
+            return
+        btn.setVisible(True)
+        desc = desc or {}
+        if desc.get("saved"):
+            btn.setText("✓ Saved")
+            btn.setEnabled(False)
+            return
+        src = desc.get("dir") if desc.get("kind") == "anim" else desc.get("path")
+        unkept = bool(src and self._is_preview_path(src) and os.path.exists(src))
+        btn.setText("💾 Save")
+        btn.setEnabled(unkept)
+        # Say where Folder actually lands while a result is still a preview —
+        # it opens the scratch, which is a surprise if the strip claims it is
+        # the output folder.
+        self.deck_folder_btn.setToolTip(
+            "Open this result where it currently lives — the preview scratch. "
+            "Press 💾 Save first to put it in your output folder." if unkept else
+            "Open the folder for this result — the specific product/date "
+            "subfolder, with the file selected")
 
     def _set_deck_badge(self, on):
         col = C("cyan") if on else C("text_muted")
@@ -5354,9 +6029,12 @@ class WeatherLauncherApp(QMainWindow):
         """✕ on a card: if the job is still running, cancel its whole process
         tree first (SIGTERM now, SIGKILL for anything still alive in 2.5 s),
         then drop the card."""
+        card.cancelled = True
+        card.done = True
         runner = getattr(card, "runner", None)
-        if (runner is not None and not card.done
-                and runner.process is not None and runner.process.poll() is None):
+        if (runner is not None
+                and getattr(runner, "process", None) is not None
+                and runner.process.poll() is None):
             runner.kill_tree()
             QTimer.singleShot(2500, lambda r=runner: r.kill_tree(signal.SIGKILL))
         self._remove_job_card(card)
@@ -5389,6 +6067,145 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
 
+    # --- preview scratch: look first, keep on purpose -----------------------
+    # A render used to land in the output tree whether or not it was any good,
+    # so the folder filled with attempts and the keepers had to be picked out
+    # of them afterwards. Now a run writes to PREVIEW_ROOT, the deck and the
+    # pop-out show it from there unchanged, and 💾 Save is what puts a copy in
+    # the output tree. Turning the Settings switch off restores the old
+    # behavior wholesale — runs go straight to output and no Save button
+    # appears, because there is nothing left to decide.
+    def _job_out_root(self):
+        """Output root for a job about to start: the scratch, or None for the
+        product's own default (which is the real output tree)."""
+        if not getattr(self, "preview_first", True):
+            return None
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+        except OSError:
+            return None                  # unwritable scratch: keep the old path
+        return PREVIEW_ROOT
+
+    def _out_dir(self, product):
+        """Dated per-product folder for a path the GUI computes itself (the
+        --out flags). Mirrors fb_paths.output_dir under whichever root this run
+        is writing to, so the two sides of a save always line up."""
+        root = self._job_out_root()
+        if root is None:
+            return fb_paths.output_dir(product)
+        d = os.path.join(root, str(product), datetime.now().strftime("%Y%m%d"))
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            return fb_paths.output_dir(product)
+        return d
+
+    @staticmethod
+    def _is_preview_path(path):
+        """True for a file still sitting in the scratch, i.e. not kept yet."""
+        if not path:
+            return False
+        try:
+            return os.path.commonpath([os.path.abspath(path), PREVIEW_ROOT]) \
+                == PREVIEW_ROOT
+        except ValueError:               # different drive on Windows
+            return False
+
+    def _preview_paths(self, paths):
+        """Which of `paths` are still unkept previews."""
+        return [p for p in (paths or []) if self._is_preview_path(p)]
+
+    def _mark_result_saved(self, src, kept):
+        """Record that the deck slide backed by `src` now has a copy at `kept`,
+        so its Save button reads ✓ Saved and Folder reveals the real file. Used
+        by the paths that keep a preview as a side effect of something else
+        (GIS export)."""
+        for d in self._results:
+            if d.get("path") == src or d.get("dir") == src or d.get("mp4") == src:
+                d["saved"] = kept
+        self._update_deck_nav()
+
+    @staticmethod
+    def _keep_preview(path):
+        """Copy one previewed file (or an animation's whole frames folder) into
+        the output tree at the matching path. Returns the kept path.
+
+        The relative path is what carries <product>/<YYYYMMDD>/<name> across, so
+        a kept file is indistinguishable from one a pre-preview build wrote —
+        same folder, same name, and the Folder button lands on it."""
+        src = os.path.abspath(path)
+        rel = os.path.relpath(src, PREVIEW_ROOT)
+        dst = os.path.join(OUTPUT_DIR, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        return dst
+
+    def _sweep_preview_scratch(self):
+        """Drop unsaved renders older than PREVIEW_KEEP_DAYS. Runs in a daemon
+        thread at launch — nothing here touches Qt, and a scratch sweep must
+        never be a reason the window is slow to come up."""
+        cutoff = time.time() - PREVIEW_KEEP_DAYS * 86400
+
+        def _drop_if_stale(path):
+            try:
+                if os.path.getmtime(path) >= cutoff:
+                    return
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+
+        try:
+            for name in os.listdir(PREVIEW_ROOT):
+                top = os.path.join(PREVIEW_ROOT, name)
+                # <product>/<YYYYMMDD>/ for the static runs, loose files for the
+                # interactive scratch — age each of them on its own.
+                if os.path.isdir(top):
+                    for entry in os.listdir(top):
+                        _drop_if_stale(os.path.join(top, entry))
+                    try:
+                        if not os.listdir(top):
+                            os.rmdir(top)
+                    except OSError:
+                        pass
+                else:
+                    _drop_if_stale(top)
+        except (OSError, FileNotFoundError):
+            pass                          # no scratch yet, or one we can't read
+
+    def _save_current_result(self):
+        """💾 Save: keep the slide on screen. Animations keep their whole frames
+        folder (the MP4 lives inside it), so the deck's player still works off
+        the copy the next time it is opened."""
+        if not (0 <= self._result_idx < len(self._results)):
+            return
+        d = self._results[self._result_idx]
+        src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
+        if not (src and self._is_preview_path(src) and os.path.exists(src)):
+            return
+        try:
+            kept = self._keep_preview(src)
+        except OSError as e:
+            self._error(f"Could not save to your output folder:\n{e}")
+            return
+        d["saved"] = kept
+        self._update_deck_nav()
+        self._flash_status(f"💾 Saved to {kept}")
+
+    def _flash_status(self, msg, seconds=6):
+        """Say something on the always-on helper strip, then hand the strip
+        back to whatever it was describing."""
+        try:
+            self._pe_helper.setText(msg)
+            QTimer.singleShot(int(seconds * 1000), self._refresh_product_helper)
+        except Exception:
+            pass
+
     def _current_result_path(self):
         """Filesystem path backing the slide currently on screen, or None.
 
@@ -5398,6 +6215,11 @@ class WeatherLauncherApp(QMainWindow):
             return None
         d = self._results[self._result_idx]
         kind = d.get("kind")
+        # Once a preview has been kept, every path-shaped action (Folder, GIS)
+        # points at the copy in the output tree rather than the scratch.
+        kept = d.get("saved")
+        if kept and os.path.exists(kept):
+            return kept
         if kind == "image":
             return d.get("path") or None
         if kind == "anim":
@@ -5514,18 +6336,37 @@ class WeatherLauncherApp(QMainWindow):
         est = self._duration_estimate(card._dur_key)
         if est:
             card.set_eta(est)
-        if (getattr(self, "interactive_mode", None) is not None
-                and self.interactive_mode.isChecked() and not want_anim):
+        # Remember the argv so "Add last run to a batch" has something to add.
+        # Recorded here rather than at the button: this is the one point every
+        # run passes through, pre-flighted or not, so nothing gets missed and
+        # what a batch replays is exactly what the app just ran.
+        self._last_run_command = [str(a) for a in command]
+        self._last_run_title = card._dur_key
+        if getattr(self, "_interactive_pref", False) and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
             self._attach_runner(card, command, output_image_name, want_anim)
 
     def _preflight_then_spaghetti(self, storm_id, command):
-        """Fast a-deck pre-flight before the ~60s spaghetti run. If no model
-        guidance is posted yet (typical for a bare invest), say so on the card and
-        let the user decide, instead of launching a run that just fails. The check
-        runs off the UI thread and reports on a job card the whole time."""
-        preflight = SCRIPT_FILES.get("preflight_wpac")
+        """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
+        storm yet? If nothing is, say so on the card and let the user decide instead
+        of launching a run that produces nothing. The check runs off the UI thread and
+        reports on a job card the whole time.
+
+        This used to gate on the a-deck alone and warn that the run "will likely
+        produce nothing" whenever RAL had not posted one -- which is false for any
+        storm already being warned on: the plotter splices HAFS/GFS/COAMPS/ECMWF/
+        DeepMind/GenCast from their own feeds and takes the official forecast from the
+        warning. TY DOLPHIN (WP122026) tripped this dialog at 110 kt while rendering a
+        complete product set. The pre-flight scripts now answer "is anything
+        plottable?" instead, so rc==1 genuinely means nothing is posted."""
+        # Basin picks the probe: the WPac script knows JTWC's warning feed, the ATL one
+        # knows NHC's btk. EP/CP are NHC basins, so they use the ATL probe. (This ran
+        # preflight_wpac.py for every basin, so an Atlantic storm was checked against
+        # JTWC's sources.)
+        _b = (storm_id or "")[:2].upper()
+        preflight = SCRIPT_FILES.get(
+            "preflight_wpac" if _b in ("WP", "IO", "SH") else "preflight_atl")
         if not (preflight and os.path.exists(preflight)):
             # No pre-flight script available — preserve the original behavior.
             self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
@@ -5533,11 +6374,11 @@ class WeatherLauncherApp(QMainWindow):
 
         card = self._make_job_card(self._job_title(command), closable=True)
         card.set_busy(True)
-        card.set_status(f"Pre-flight: checking {storm_id} for model guidance…")
+        card.set_status(f"Pre-flight: checking what's posted for {storm_id}…")
         card.append_log(
-            f"Pre-flight: probing the a-deck for {storm_id} before the full run "
-            f"(a few seconds; avoids a ~60s run that fails when nothing is posted "
-            f"yet).\n")
+            f"Pre-flight: checking what's posted for {storm_id} before the full run "
+            f"(a few seconds; avoids a ~60s run when nothing is posted yet). "
+            f"Probes the a-deck first, then the best track / warning.\n")
 
         def _work():
             try:
@@ -5555,16 +6396,19 @@ class WeatherLauncherApp(QMainWindow):
                 for line in out.splitlines():
                     card.append_log(line + "\n")
                 if rc == 0:
-                    card.set_status("Pre-flight OK — model guidance found. Generating…")
-                    card.append_log("Pre-flight: a-deck present → launching full run.\n")
+                    card.set_status("Pre-flight OK — there's data to plot. Generating…")
+                    card.append_log("Pre-flight: storm is plottable → launching full run.\n")
                     self._dispatch_to_card(card, command, "DYNAMIC_CONUS", False)
                 elif rc == 1:
-                    card.set_status("No model guidance posted yet.")
+                    card.set_status("Nothing posted for this system yet.")
                     card.append_log(
-                        f"Pre-flight: no a-deck for {storm_id} yet — likely still a "
-                        f"bare invest with nothing to plot.\n")
+                        f"Pre-flight: nothing posted for {storm_id} — no model "
+                        f"guidance, no best track and no warning. Either a bare "
+                        f"invest that nothing is tracking yet, or a system that has "
+                        f"been discontinued.\n")
                     if self._ask_run_anyway(
-                            f"No model guidance (a-deck) is posted yet for {storm_id}"):
+                            f"Nothing is posted yet for {storm_id} — no model "
+                            f"guidance, no best track and no warning"):
                         self._dispatch_to_card(card, command, "DYNAMIC_CONUS", False)
                     else:
                         card.mark_done(False)
@@ -5579,17 +6423,21 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=_work, daemon=True).start()
 
     def _ask_run_anyway(self, reason):
+        # No claim about what the run "will likely produce" -- the old wording said a
+        # spaghetti plot needs model guidance and would produce nothing without it,
+        # which is untrue for any warned-on storm and is what put this dialog in front
+        # of a 110-kt typhoon that then rendered a full product set.
         resp = QMessageBox.question(
             self, "Run anyway?",
-            f"{reason}.\n\nA spaghetti plot needs model guidance, so the full run "
-            f"will likely produce nothing. Run it anyway?",
+            f"{reason}.\n\nThe full run takes about a minute. Run it anyway?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes
 
     def _attach_runner(self, card, command, output_image_name, want_anim):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
-        runner = ScriptRunner(command, output_image_name, want_anim=want_anim)
+        runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
+                              out_root=self._job_out_root())
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -5607,6 +6455,37 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_error_box.connect(self._job_error)
         runner.sig_done.connect(lambda _ok, r=runner: self._runners.discard(r))
         runner.start()
+
+    # --- live-figure mode ---------------------------------------------------
+    # One mode, more than one switch. It started as a single toggle in the
+    # Specialty tab's storm-tracker row, which was fine while the tropical
+    # products were the only ones with a hook; now that every regional engine
+    # has one, a global mode whose only switch lives on another tab is a
+    # feature nobody finds. Every switch shows and sets the same state.
+    def _make_interactive_switch(self, label):
+        sw = _switch(label)
+        sw.setToolTip(
+            "Render the chart as a live figure in the app — pan, zoom and hover "
+            "it — instead of writing a PNG. Nothing is saved: press 💾 in the "
+            "viewer, or turn this off, to get a file. Products that don't draw "
+            "their own charts (the SPC/WPC outlooks) fall back to a normal run.")
+        sw.setChecked(self._interactive_pref)
+        sw.toggled.connect(self._set_interactive)
+        self._interactive_switches.append(sw)
+        return sw
+
+    def _set_interactive(self, on):
+        on = bool(on)
+        self._interactive_pref = on
+        for sw in self._interactive_switches:
+            if sw.isChecked() != on:
+                sw.blockSignals(True)
+                sw.setChecked(on)
+                sw.blockSignals(False)
+        try:
+            self._update_config(interactive_mode=on)
+        except Exception:
+            pass
 
     def _interactive_viewer(self):
         if self._viewer is None:
@@ -5630,9 +6509,13 @@ class WeatherLauncherApp(QMainWindow):
             card.set_progress(1.0)
             n = len(pages or [])
             if not n:
-                card.set_status("No figures returned.")
-                card.append_log("Interactive render returned no figures.\n")
-                card.mark_done(False)
+                # A hook that draws nothing isn't a failure: the SPC/WPC
+                # outlooks and the other fetch-someone-else's-PNG products have
+                # no figure to hand over. Run them the static way instead of
+                # marking the card failed for doing exactly what they do.
+                card.append_log("This product doesn't draw its own figures — "
+                                "running static.\n")
+                self._attach_runner(card, command, output_image_name, want_anim)
                 return
             self._interactive_viewer().show_pages(pages, title)
             card.set_status(f"Interactive: {n} figure(s) — see viewer.")
@@ -6303,6 +7186,14 @@ class WeatherLauncherApp(QMainWindow):
         # widget to flash/scroll, first picker widget to focus). Populated as
         # the rows are built below.
         self._region_rows = {}
+        # Every engine on this tab renders live figures now, so the switch for
+        # it belongs here rather than only on the Specialty tab.
+        modes = QHBoxLayout()
+        modes.setContentsMargins(2, 0, 2, 0)
+        modes.addWidget(self._make_interactive_switch(
+            "Live figures — view the chart in the app instead of saving a PNG"))
+        modes.addStretch(1)
+        lay.addLayout(modes)
         self._build_region_picker_panel(lay)
 
         # --- Grouped product catalogs (drive the two-stage pickers) -------
@@ -7107,15 +7998,82 @@ class WeatherLauncherApp(QMainWindow):
         self._sync_sat_panel()
         self._sync_radar_panel()
 
+    _DEFAULT_SAT_BIRD = "GOES-East (GOES-19)"
+
+    def _reset_slow_startup_bird(self):
+        """Open on a bird whose map imagery actually arrives.
+
+        Session restore hands back whichever bird was selected last time, and
+        that one combo decides how long the boot window sits there. Measured
+        cold, over the whole menu: the SLIDER birds land in a couple of seconds
+        now that their tiles are fetched in parallel, while the EUMETView ones
+        (Meteosat-0°, IODC, and the composite that pairs one with GOES) are a
+        coin flip — 8 s on a good run, 45 s to well past two minutes on a bad
+        one, with no imagery at all to show for it. So a slow bird is dropped
+        back to the GOES default for the launch; picking it again from the
+        combo works exactly as it always did.
+        """
+        try:
+            bird = self.sat_bird.currentText()
+            if bird and bird_preview_is_slow(bird) \
+                    and self.sat_bird.findText(self._DEFAULT_SAT_BIRD) >= 0:
+                self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
+        except Exception:
+            pass
+
+    def prewarm_imagery(self, boot):
+        """Fetch the Satellite & Radar tab's live imagery while the boot window
+        is still up, so the tab opens with the sky already on it.
+
+        Both panels normally hold their first fetch until they are shown, which
+        is right for a hidden tab but wrong for a launch: the user opens the tab
+        and watches "Loading current imagery…" sit under an empty map. warm()
+        fires those queued fetches now, off-thread and in parallel, and this
+        waits for each to land against a hard budget — SLIDER and RainViewer are
+        someone else's public services, so a slow or dead upstream delays the
+        launcher by at most the seconds below and never blocks it. Whatever
+        hasn't landed by then finishes behind the open window exactly as before.
+        """
+        # (status line, panel attribute, own cap, bar milestone). The caps are
+        # measured cold, over the whole bird menu: RainViewer's mosaic lands in
+        # ~2 s and every SLIDER bird in ~5 s, so the leashes are set where a
+        # normal launch never reaches them. What they exist for is the
+        # EUMETView birds (19 s to well past two minutes, erratic) — the app no
+        # longer OPENS on one (_reset_slow_startup_bird), but it can still be
+        # the live selection on a relaunch, and a bad day upstream must not be
+        # able to hold the launcher shut.
+        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0, 0.80),
+                  ("Fetching live radar echoes…", "radar_map_panel", 6.0, 0.97)]
+        live = [(text, getattr(self, attr, None), cap, upto)
+                for text, attr, cap, upto in stages]
+        # Warm both first so the two fetches overlap; the waits below are just
+        # collecting results that are already in flight.
+        for _text, panel, _cap, _upto in live:
+            if panel is not None:
+                try:
+                    panel.warm()
+                except Exception:
+                    pass                    # a dead panel is not a dead launch
+        deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
+        for text, panel, cap, upto in live:
+            if panel is None:
+                continue
+            left = min(cap, deadline - time.monotonic())
+            boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
+                      upto=upto,
+                      detail="Loading it here means the map is ready when the "
+                             "window opens.")
+
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
-        """Card combos -> satellite panel: follow the bird and preview the
-        selected sector."""
+        """Card combos -> satellite panel: follow the bird, drape the map in the
+        picked product (IR, WV, an RGB…) and preview the selected sector."""
         p = getattr(self, "sat_map_panel", None)
         if p is None:
             return
-        p.set_bird(self.sat_bird.currentText())
-        p.show_sector(self._current_region(), self.sat_sector.currentText())
+        p.sync(bird=self.sat_bird.currentText(),
+               product=self._current_product_code(),
+               key=self._current_region(), label=self.sat_sector.currentText())
 
     def _sync_radar_panel(self):
         """Card combos -> radar panel: preview the selected region (custom
@@ -7144,19 +8102,28 @@ class WeatherLauncherApp(QMainWindow):
     def _on_radar_panel_pick(self, info):
         """Radar panel pick: regular picks set the region cascade; quadrant
         sub-sectors and shift-drawn boxes stash their extent behind the
-        'custom (map)' combo entry and run via radar_mrms.py --extent."""
+        'custom (map)' combo entry and run via --extent. The panel says which
+        renderer can reach the box (info['world']): MRMS only has grids over
+        its own mosaics, so a box drawn over Europe or Japan is RainViewer's.
+        The entry lands under CONUS or World to match."""
         if info.get("extent"):
             self._radar_custom = (info["extent"],
                                   info.get("label") or "Custom box")
-            # Custom boxes live under the CONUS group; repopulating it appends
-            # the custom entry now that _radar_custom exists.
-            if self.radar_continent.currentText() != "CONUS":
-                self.radar_continent.setCurrentText("CONUS")
-            else:
-                self._populate_radar_regions("CONUS")
-            idx = self.radar_region.findData(self._RADAR_CUSTOM_ITEM)
-            if idx >= 0:
-                self.radar_region.setCurrentIndex(idx)
+            self._radar_custom_world = bool(info.get("world"))
+            self._radar_custom_continent = ("World" if self._radar_custom_world
+                                            else "CONUS")
+            group = self._radar_custom_continent
+            # Repopulate the group ourselves (that's what appends the custom
+            # entry, now that _radar_custom exists) with the custom entry
+            # already selected, rather than letting the combo land on the
+            # group's first region on the way past: that lands as a real
+            # selection, and the map panel would follow it out to another level
+            # and refetch a mosaic nobody asked for.
+            self.radar_continent.blockSignals(True)
+            self.radar_continent.setCurrentText(group)
+            self.radar_continent.blockSignals(False)
+            self._populate_radar_regions(group,
+                                         select=self._RADAR_CUSTOM_ITEM)
             self.radar_region.setToolTip(
                 f"{self._radar_custom[1]}: {self._radar_custom[0]}")
         else:
@@ -7697,7 +8664,11 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_mw_fresh.toggled.connect(lambda _c: self._apply_mw_availability())
         # Product change repopulates the platform list for that product.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_mw_platforms())
-        self.sat_bird.setCurrentText("GOES-East (GOES-19)")
+        # ...and re-drapes the map panel, so the preview shows the channel you
+        # picked rather than GeoColor under every choice. Sector changes carry
+        # the product through _sync_sat_panel; this is the product-only path.
+        self.sat_product.currentTextChanged.connect(lambda _t: self._sync_sat_panel())
+        self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
         self._on_sat_change()
 
     def _build_radar_card(self, lay):
@@ -7705,7 +8676,8 @@ class WeatherLauncherApp(QMainWindow):
         RainViewer worldwide composite (both keyless). Mirrors the satellite
         card's animation setup: region + product, plus an Animate switch with
         Frames/FPS. World regions run radar_world.py (reflectivity only, no NWS
-        warnings), everything else radar_mrms.py."""
+        warnings), everything else radar_mrms.py; a map-drawn custom box goes
+        to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
@@ -7729,9 +8701,10 @@ class WeatherLauncherApp(QMainWindow):
             "MRMS regions (CONUS sectors + AK/HI/PR/Guam) render NOAA MRMS; "
             "everything else renders the RainViewer worldwide composite "
             "(1000+ radars, 150+ countries — reflectivity only, ~10-min "
-            "cadence). For smaller US views, use the map below: the "
-            "‘Sub-sectors’ dropdown splits a sector into a 2×2 / 3×3 / 4×4 "
-            "grid — or SHIFT-drag your own box.")
+            "cadence). Every one of them is on the map below, which previews "
+            "the selection live: Back steps out to the world. For smaller "
+            "views, the ‘Sub-sectors’ dropdown splits a US sector into a "
+            "2×2 / 3×3 / 4×4 grid — or SHIFT-drag your own box anywhere.")
         self._populate_radar_regions("CONUS")
         r1.addWidget(self.radar_region)
         r1.addWidget(QLabel("Product"))
@@ -7842,20 +8815,24 @@ class WeatherLauncherApp(QMainWindow):
             ("world", "Global Composite"),)),
     )
 
-    def _populate_radar_regions(self, continent):
-        """Fill the sublocation combo for `continent`. Display labels are
-        friendly names; the real region key rides in itemData. The map-picked
-        custom box re-appears under CONUS whenever one has been drawn."""
+    def _populate_radar_regions(self, continent, select=None):
+        """Fill the sublocation combo for `continent`, landing on `select`'s
+        key (its first entry by default). Display labels are friendly names;
+        the real region key rides in itemData. The map-picked custom box
+        re-appears under the group that matches its renderer — CONUS for an
+        MRMS box, World for a RainViewer one."""
         entries = dict(self.RADAR_CONTINENTS).get(
             continent, self.RADAR_CONTINENTS[0][1])
         self.radar_region.blockSignals(True)
         self.radar_region.clear()
         for key, label in entries:
             self.radar_region.addItem(label, key)
-        if continent == "CONUS" and getattr(self, "_radar_custom", None):
+        if continent == getattr(self, "_radar_custom_continent", "CONUS") \
+                and getattr(self, "_radar_custom", None):
             self.radar_region.addItem(self._RADAR_CUSTOM_ITEM,
                                       self._RADAR_CUSTOM_ITEM)
-        self.radar_region.setCurrentIndex(0)
+        self.radar_region.setCurrentIndex(
+            max(0, self.radar_region.findData(select)) if select else 0)
         self.radar_region.blockSignals(False)
         self._on_radar_region_changed()
 
@@ -7863,18 +8840,28 @@ class WeatherLauncherApp(QMainWindow):
         """The selected region's real key (itemData; text as a fallback)."""
         return self.radar_region.currentData() or self.radar_region.currentText()
 
+    def _radar_is_world(self, key):
+        """True when `key` renders through radar_world.py rather than MRMS —
+        the named worldwide regions, plus a custom box the map drew outside the
+        MRMS mosaics."""
+        if key == self._RADAR_CUSTOM_ITEM:
+            return bool(getattr(self, "_radar_custom_world", False))
+        return key in self.WORLD_RADAR_REGIONS
+
     def _set_radar_region(self, key):
         """Select `key` in the cascade: flip the continent combo to the group
-        holding it (repopulating the sublocation combo), then pick it."""
+        holding it, then repopulate the sublocation combo straight onto it.
+
+        In one step, not two: letting the repopulate land on the group's first
+        region and correcting it afterwards makes that first region a real
+        selection for an instant, which the map panel follows — out to whatever
+        level draws it, refetching a mosaic on the way that nobody asked for."""
         for continent, entries in self.RADAR_CONTINENTS:
             if any(k == key for k, _ in entries):
-                if self.radar_continent.currentText() != continent:
-                    self.radar_continent.setCurrentText(continent)
-                else:
-                    self._populate_radar_regions(continent)
-                idx = self.radar_region.findData(key)
-                if idx >= 0:
-                    self.radar_region.setCurrentIndex(idx)
+                self.radar_continent.blockSignals(True)
+                self.radar_continent.setCurrentText(continent)
+                self.radar_continent.blockSignals(False)
+                self._populate_radar_regions(continent, select=key)
                 return
 
     def _on_radar_continent_changed(self, continent):
@@ -7887,7 +8874,7 @@ class WeatherLauncherApp(QMainWindow):
         sense (RainViewer keeps 13 past frames ≈ 2 h)."""
         if not getattr(self, "radar_note", None):
             return   # card still under construction (initial populate)
-        world = self._radar_region_key() in self.WORLD_RADAR_REGIONS
+        world = self._radar_is_world(self._radar_region_key())
         self.radar_product.setEnabled(not world)
         if getattr(self, "radar_wwa", None):
             self.radar_wwa.setEnabled(not world)
@@ -7907,6 +8894,20 @@ class WeatherLauncherApp(QMainWindow):
         info = self._sat_info()
         return info["sectors"].get(self.sat_sector.currentText(),
                                    next(iter(info["sectors"].values())))
+
+    def _current_product_code(self):
+        """The Product combo's code — the part before the ' - ' label. Combo
+        entries get retitled behind our back (pass times, availability), so the
+        code is always re-read rather than remembered.
+
+        Code 2 is overloaded: on the geographic sectors it is the 0.64µm red
+        visible band, but every floater menu leads with '2 - GeoColor' (the
+        pre-rendered SLIDER engine). Normalized here so the map panel isn't
+        left guessing which one a bare '2' meant."""
+        code = self.sat_product.currentText().split(" - ")[0].strip()
+        if code == "2" and self._current_region() in self.geo_floater_regions:
+            return "geocolor"
+        return code
 
     def _on_sat_change(self):
         info = self._sat_info()
@@ -9550,7 +10551,7 @@ class WeatherLauncherApp(QMainWindow):
                 fps = 5
             fps = max(1, min(30, fps))
             safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
-            out_dir = os.path.join(fb_paths.output_dir("sat"), f"anim_{region}_{safe_prod}")
+            out_dir = os.path.join(self._out_dir("sat"), f"anim_{region}_{safe_prod}")
             cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, out_dir,
                    "true" if self.glm_switch.isChecked() else "false",
                    "--frames", str(n), "--fps", str(fps)] + slider_args + mw_args
@@ -9576,7 +10577,7 @@ class WeatherLauncherApp(QMainWindow):
         # --no-archive: this IS the archive.
         safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_file = os.path.join(fb_paths.output_dir("sat"),
+        output_file = os.path.join(self._out_dir("sat"),
                                    f"sat_{region}_{safe_prod}_{stamp}.jpg")
         cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, output_file]
         if self.glm_switch.isChecked():
@@ -9806,6 +10807,19 @@ class WeatherLauncherApp(QMainWindow):
     # Settings + EUMETSAT credentials
     # ----------------------------------------------------------------------
     def _config_path(self):
+        return os.path.join(self._config_dir(), "settings.json")
+
+    def _config_dir(self):
+        """Where settings.json, recipes.json and batch.log live.
+
+        Delegates to fb_recipes so the GUI and the headless batch runner cannot
+        drift apart about a user's config location — a scheduled batch reading
+        a different directory than the one the GUI wrote to would look exactly
+        like "my batches vanished". The inline copy is the fallback for a
+        checkout without fb_recipes, and is the same logic.
+        """
+        if fb_recipes is not None:
+            return fb_recipes.config_dir()
         if sys.platform.startswith("win"):
             base = os.environ.get("APPDATA") or os.path.expanduser("~")
         elif sys.platform == "darwin":
@@ -9817,7 +10831,7 @@ class WeatherLauncherApp(QMainWindow):
             os.makedirs(d, exist_ok=True)
         except OSError:
             d = os.path.abspath(".")
-        return os.path.join(d, "settings.json")
+        return d
 
     def _update_config(self, **kv):
         """Merge keys into settings.json instead of rewriting it, so unrelated
@@ -9844,12 +10858,22 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
+        # Look before you keep. On by default: a render is worth seeing before
+        # it is worth filing, and the old behavior filled the output tree with
+        # every attempt. Off sends runs straight to the output tree, exactly as
+        # builds before this did.
+        self.preview_first = bool(data.get("preview_first", True))
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         # Which local model to serve when more than one is installed — a
         # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
         self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Check the releases page for a newer build at startup. On by default:
+        # the beta is unsigned, so it is in no store and nothing else will ever
+        # tell a user a fix shipped. One unauthenticated GET, no user data, and
+        # it never downloads or installs anything — see fb_updates.
+        self.update_check_enabled = bool(data.get("update_check_enabled", True))
         # Interactive-mode toggle survives relaunches. Without this the switch
         # silently reverts to static every restart, which reads as "the popup
         # maps lost their interactivity" now that static runs pop windows too.
@@ -9930,7 +10954,17 @@ class WeatherLauncherApp(QMainWindow):
         return state
 
     def _restore_ui_state(self):
-        saved = getattr(self, "_saved_ui_state", None) or {}
+        """Re-apply last session's pickers, saved on close."""
+        self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+
+    def _apply_ui_state(self, saved):
+        """Push a captured picker snapshot back onto the widgets.
+
+        Split out of _restore_ui_state so saved presets replay through exactly
+        the same code as the last-session restore — including the guards below,
+        which is the whole reason not to write a second version of this.
+        """
+        saved = saved or {}
         for tab in self._UI_STATE_TABS:
             entries = saved.get(tab)
             widgets = self._ui_state_widgets(tab)
@@ -9971,6 +11005,138 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(ui_state=self._capture_ui_state())
         except Exception:
             pass
+
+    # --- saved presets ------------------------------------------------------
+    # A preset is the picker snapshot above, named and kept. The app already
+    # restored exactly one of these implicitly (last session's, on launch); all
+    # that was missing was letting a forecaster keep more than one and choose
+    # between them. Storage and the data model live in fb_recipes.
+    def _rebuild_presets_menu(self):
+        """Repopulate the ★ Presets menu each time it opens."""
+        menu = self._presets_menu
+        menu.clear()
+        if fb_recipes is None:
+            menu.addAction("Presets are unavailable in this build").setEnabled(False)
+            return
+        act = menu.addAction("Save current setup as a preset…")
+        act.triggered.connect(self._save_preset_dialog)
+        try:
+            presets = fb_recipes.list_presets()
+        except Exception as e:                          # noqa: BLE001
+            menu.addSeparator()
+            menu.addAction(f"Could not read presets: {e}").setEnabled(False)
+            return
+        if presets:
+            menu.addSeparator()
+            for p in presets:
+                label = p["name"]
+                if p.get("product"):
+                    label = f"{p['name']}   ·   {p['product']}"
+                a = menu.addAction(label)
+                a.triggered.connect(
+                    lambda _checked=False, n=p["name"]: self._apply_preset(n))
+            menu.addSeparator()
+            menu.addAction("Manage presets…").triggered.connect(
+                self._manage_presets_dialog)
+        else:
+            menu.addSeparator()
+            hint = menu.addAction("No presets yet — set up a product, then save it")
+            hint.setEnabled(False)
+
+    def _save_preset_dialog(self):
+        if fb_recipes is None:
+            return
+        # The product name is a label only, so the most recent launch is a good
+        # enough guess and beats making the user pick from a list of 60.
+        recent = (getattr(self, "_recent_products", None) or [""])[0]
+        suggestion = recent or "My setup"
+        name, ok = QInputDialog.getText(
+            self, "Save preset",
+            "Name this setup.\n\nIt saves how every picker on the product tabs "
+            "is set right now — station, level, model, region, switches — and "
+            "puts it all back when you pick it from ★ Presets.\n\nSaving under "
+            "a name that already exists replaces it.",
+            text=suggestion)
+        if not ok or not name.strip():
+            return
+        try:
+            fb_recipes.upsert_preset(name.strip(), self._capture_ui_state(),
+                                     product=recent)
+        except Exception as e:                          # noqa: BLE001
+            self._error(f"Could not save the preset:\n{e}")
+            return
+        self._flash_status(f"Preset “{name.strip()}” saved.")
+
+    def _apply_preset(self, name):
+        if fb_recipes is None:
+            return
+        try:
+            preset = fb_recipes.get_preset(name)
+        except Exception as e:                          # noqa: BLE001
+            self._error(f"Could not read that preset:\n{e}")
+            return
+        if preset is None:
+            self._error(f"There is no preset named “{name}” any more.")
+            return
+        self._apply_ui_state(preset.get("ui_state") or {})
+        # Land the user on the product the preset was saved from, so the
+        # restored pickers are on screen instead of on a tab they have to go
+        # find. Nothing is launched — same rule as the jump-to chips: a click
+        # arms a product, it never fires a job.
+        product = preset.get("product") or ""
+        entry = None
+        for e in (getattr(self, "_product_index", None) or []):
+            if e.get("title") == product:
+                entry = e
+                break
+        if entry is not None:
+            try:
+                entry["reveal"](False)
+            except Exception:                           # noqa: BLE001
+                pass
+        self._flash_status(
+            f"Preset “{name}” applied — check the settings, then Generate.")
+
+    def _manage_presets_dialog(self):
+        """Rename is deliberately absent: saving over a name replaces it, so
+        the only operation this needs to add is delete."""
+        if fb_recipes is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Manage presets")
+        dlg.resize(460, 340)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel("Saved presets. Select one and remove it, or close."))
+        lst = QListWidget()
+        for p in fb_recipes.list_presets():
+            item = QListWidgetItem(
+                f"{p['name']}   ·   {p.get('product') or 'no product recorded'}")
+            item.setData(Qt.ItemDataRole.UserRole, p["name"])
+            lst.addItem(item)
+        v.addWidget(lst, 1)
+
+        def _remove():
+            item = lst.currentItem()
+            if item is None:
+                return
+            name = item.data(Qt.ItemDataRole.UserRole)
+            if QMessageBox.question(dlg, "Remove preset",
+                                    f"Remove the preset “{name}”?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                fb_recipes.delete_preset(name)
+            except Exception as e:                      # noqa: BLE001
+                QMessageBox.warning(dlg, "Presets", f"Could not remove it:\n{e}")
+                return
+            lst.takeItem(lst.row(item))
+
+        row = _hrow(v)
+        row.addWidget(_btn("Remove", _remove, width=110))
+        row.addStretch(1)
+        close = _btn("Close", dlg.accept, width=90, kind="outline")
+        row.addWidget(close)
+        dlg.exec()
 
     def _save_settings(self):
         key = self.settings_key_entry.text().strip()
@@ -10341,6 +11507,35 @@ class WeatherLauncherApp(QMainWindow):
             lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
 
+        # --- Preview before saving ------------------------------------------
+        vframe = QFrame(); vframe.setObjectName("Surface")
+        vframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        vv = QVBoxLayout(vframe); vv.setContentsMargins(12, 12, 12, 12)
+        vtitle = QLabel("Preview before saving  —  keep the charts you want")
+        vtitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        vv.addWidget(vtitle)
+        vdesc = QLabel(
+            "Every chart you generate shows up in the app first, and lands in "
+            "your output folder only when you press Save.\n"
+            "  •  Renders go to a scratch area while you look at them; the "
+            "Preview deck and the pop-out windows work exactly as before\n"
+            "  •  💾 Save copies the chart into output/<product>/<date>/ — the "
+            "same place, the same filename, as if it had gone straight there\n"
+            f"  •  Anything you don't save is swept after {PREVIEW_KEEP_DAYS} "
+            "days\n"
+            "  •  Turn this off to send every render straight to the output "
+            "folder, the way older builds did")
+        vdesc.setObjectName("Muted")
+        vv.addWidget(vdesc)
+        self.preview_first_switch = _switch(
+            "Show renders in the app first, save the ones I want")
+        self.preview_first_switch.setChecked(self.preview_first)
+        vv.addWidget(self.preview_first_switch)
+        lay.addWidget(vframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.preview_first_switch.toggled.connect(self._save_preview_pref)
+
         # --- Satellite pre-fetch (background cache warming) -----------------
         pframe = QFrame(); pframe.setObjectName("Surface")
         pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
@@ -10377,6 +11572,101 @@ class WeatherLauncherApp(QMainWindow):
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.prefetch_switch.toggled.connect(self._save_prefetch_pref)
         self._refresh_prefetch_status()
+
+        # --- Scheduled batches ----------------------------------------------
+        bframe = QFrame(); bframe.setObjectName("Surface")
+        bframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        bv = QVBoxLayout(bframe); bv.setContentsMargins(12, 12, 12, 12)
+        btitle = QLabel("Scheduled batches  —  have the maps waiting for you")
+        btitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        bv.addWidget(btitle)
+        bdesc = QLabel(
+            "A batch renders a set of products in order, unattended, on a daily "
+            "schedule — the same routine you would otherwise click through "
+            "every morning.\n"
+            "  •  Run a product the way you want it, then add that run to a batch\n"
+            "  •  Give the batch a time; your machine renders it daily and posts "
+            "a notification when it's done\n"
+            "  •  Results go to your normal output folder\n"
+            "  •  The computer has to be on and awake at that time — a run it "
+            "sleeps through is skipped, not deferred")
+        bdesc.setObjectName("Muted")
+        bv.addWidget(bdesc)
+        brow = _hrow(bv)
+        self.batches_btn = _btn("Manage batches…", self._open_batches_dialog,
+                                width=160)
+        self.batches_btn.setEnabled(fb_recipes is not None)
+        brow.addWidget(self.batches_btn)
+        brow.addStretch(1)
+        self.batches_status = QLabel("")
+        self.batches_status.setObjectName("Faint")
+        bv.addWidget(self.batches_status)
+        lay.addWidget(bframe)
+        self._refresh_batches_status()
+
+        # --- Version, updates and diagnostics -------------------------------
+        uframe = QFrame(); uframe.setObjectName("Surface")
+        uframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        uv = QVBoxLayout(uframe); uv.setContentsMargins(12, 12, 12, 12)
+        utitle = QLabel("About, updates and diagnostics")
+        utitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        uv.addWidget(utitle)
+
+        running = (fb_version.version() if fb_version else None) or "unknown"
+        vlab = QLabel(f"FrostByte {running} (Beta)")
+        vlab.setStyleSheet("font-weight:bold;")
+        uv.addWidget(vlab)
+
+        udesc = QLabel(
+            "This beta isn't code-signed, so no app store or updater will tell "
+            "you when a new build lands. FrostByte can check its own releases "
+            "page instead — it reads the latest version number and links you to "
+            "it. It never downloads or installs anything on its own.")
+        udesc.setWordWrap(True)
+        udesc.setObjectName("Muted")
+        uv.addWidget(udesc)
+
+        self.update_check_switch = _switch("Check for a newer version at startup")
+        self.update_check_switch.setChecked(self.update_check_enabled)
+        self.update_check_switch.setEnabled(fb_updates is not None)
+        uv.addWidget(self.update_check_switch)
+
+        urow = _hrow(uv)
+        self.update_now_btn = _btn("Check now", self._check_updates_clicked,
+                                   width=130)
+        self.update_now_btn.setEnabled(fb_updates is not None)
+        urow.addWidget(self.update_now_btn)
+        urow.addWidget(_btn("Open releases page",
+                            lambda: webbrowser.open(
+                                fb_updates.releases_url() if fb_updates
+                                else "https://github.com"),
+                            width=170, kind="outline"))
+        urow.addStretch(1)
+        self.update_status_label = QLabel("")
+        self.update_status_label.setObjectName("Muted")
+        uv.addWidget(self.update_status_label)
+
+        ddesc = QLabel(
+            "\nIf something goes wrong and you want to report it, this collects "
+            "what someone would need to work out why — your version, this "
+            "machine's setup, and the logs of the jobs open in the app — into "
+            "one zip file. Your API keys are replaced with a note that a key was "
+            "present. Nothing is sent anywhere; you choose where the file goes "
+            "and who sees it.")
+        ddesc.setWordWrap(True)
+        ddesc.setObjectName("Muted")
+        uv.addWidget(ddesc)
+        drow = _hrow(uv)
+        self.diag_btn = _btn("Export diagnostics…", self._export_diagnostics,
+                             width=180)
+        self.diag_btn.setEnabled(fb_diag is not None)
+        drow.addWidget(self.diag_btn)
+        drow.addStretch(1)
+        lay.addWidget(uframe)
+        # Connected after setChecked so restoring the saved value can't fire a save.
+        self.update_check_switch.toggled.connect(self._save_update_check_pref)
 
         lay.addStretch(1)
 
@@ -10625,6 +11915,167 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._prefetch_stop.set()
         self._refresh_prefetch_status()
+
+    def _save_preview_pref(self, on):
+        """Preview-first switch. Takes effect on the NEXT run — a job already
+        in flight keeps writing where it was told to, and results already in
+        the deck keep whatever Save state they have."""
+        on = bool(on)
+        self.preview_first = on
+        try:
+            self._update_config(preview_first=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._update_deck_nav()
+        self._flash_status(
+            "Renders will show in the app first — press 💾 Save to keep one."
+            if on else
+            "Renders will go straight to your output folder.")
+
+    # --- scheduled batches (Settings) --------------------------------------
+    def _open_batches_dialog(self):
+        if fb_recipes is None:
+            return
+        ManageBatchesDialog(self).exec()
+        self._refresh_batches_status()
+
+    def _refresh_batches_status(self):
+        lbl = getattr(self, "batches_status", None)
+        if lbl is None:
+            return
+        if fb_recipes is None:
+            lbl.setText("Batches are unavailable in this build.")
+            return
+        try:
+            batches = fb_recipes.list_batches()
+        except Exception:                                 # noqa: BLE001
+            lbl.setText("Could not read your saved batches.")
+            return
+        if not batches:
+            lbl.setText("No batches yet.")
+            return
+        scheduled = [b for b in batches if isinstance(b.get("schedule"), dict)]
+        lbl.setText("{} batch{} saved, {} on a schedule.".format(
+            len(batches), "" if len(batches) == 1 else "es", len(scheduled)))
+
+    # --- update check ------------------------------------------------------
+    def _save_update_check_pref(self, on):
+        on = bool(on)
+        self.update_check_enabled = on
+        try:
+            self._update_config(update_check_enabled=on)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        self._flash_status("FrostByte will check for new versions at startup."
+                           if on else
+                           "Version checks are off. You can still check by hand.")
+
+    def _start_update_check(self, announce=False):
+        """Ask the releases page whether there is anything newer, off-thread.
+
+        `announce` is False at startup — a check nobody asked for reports only
+        when it has news, and says nothing at all when it fails. Pressing Check
+        now sets it True, because a button that gives no feedback reads as
+        broken.
+        """
+        if fb_updates is None:
+            return
+        if announce and getattr(self, "update_status_label", None) is not None:
+            self.update_status_label.setText("Checking…")
+
+        def _work():
+            try:
+                found = fb_updates.check()
+                err = None
+            except Exception as e:                        # noqa: BLE001
+                found, err = None, e
+            # Back onto the GUI thread: everything below touches widgets.
+            self.sig_invoke.emit(lambda: self._on_update_result(found, err, announce))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_update_result(self, found, err, announce):
+        lbl = getattr(self, "update_status_label", None)
+        if found:
+            msg = f"Version {found['version']} is available."
+            if lbl is not None:
+                lbl.setText(msg + "  Open the releases page to get it.")
+            self._flash_status(msg + "  See Settings → About.")
+            # A modal on launch would be an interruption; the user asked for
+            # this one, so answer it in the same breath.
+            if announce:
+                box = QMessageBox(self)
+                box.setWindowTitle("Update available")
+                box.setText(f"FrostByte {found['version']} is available.\n\n"
+                            f"You're running "
+                            f"{(fb_version.version() if fb_version else None) or 'an unknown version'}.")
+                box.setInformativeText(
+                    "Downloads are on the releases page. Your settings, "
+                    "presets and rendered maps are kept when you install over "
+                    "the top.")
+                open_btn = box.addButton("Open releases page",
+                                         QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is open_btn:
+                    webbrowser.open(found["url"])
+            return
+        if not announce:
+            return                # startup: silence is the correct answer
+        if lbl is not None:
+            # Never claim "up to date" on a failed check — fb_updates returns
+            # None for both, and telling someone they are current when we could
+            # not reach GitHub is the one wrong answer available here.
+            lbl.setText(
+                "Could not reach the releases page — check again later."
+                if err is not None else
+                "No newer version found. (If the check couldn't reach GitHub, "
+                "it says nothing rather than guessing.)")
+
+    def _check_updates_clicked(self):
+        self._start_update_check(announce=True)
+
+    # --- diagnostics bundle -------------------------------------------------
+    def _collect_job_logs(self):
+        """(title, log text) for every job card still on screen — the part of a
+        bug report that actually says what went wrong."""
+        out = []
+        for card in list(getattr(self, "_job_cards", []) or []):
+            try:
+                title = card.title_label.text() if hasattr(card, "title_label") \
+                    else getattr(card, "_dur_key", "job")
+                text = card.log.toPlainText() if hasattr(card, "log") else ""
+            except Exception:                             # noqa: BLE001
+                continue
+            out.append((title, text))
+        return out
+
+    def _export_diagnostics(self):
+        if fb_diag is None:
+            return
+        default = os.path.join(os.path.expanduser("~"), fb_diag.default_filename())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save diagnostics bundle", default, "Zip archive (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        logs = self._collect_job_logs()
+        try:
+            fb_diag.write_bundle(
+                path, job_logs=logs,
+                extra=f"jobs open in the app: {len(logs)}")
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not write the diagnostics file:\n{e}")
+            return
+        self._info(
+            "Diagnostics saved",
+            f"Saved to:\n{path}\n\nIt contains your version and system details, "
+            f"your settings with every API key redacted, and {len(logs)} job "
+            f"log(s). Nothing was sent anywhere — open it and look before you "
+            f"pass it on.")
 
     def _refresh_prefetch_status(self):
         lbl = getattr(self, "prefetch_status", None)
@@ -11137,14 +12588,7 @@ class WeatherLauncherApp(QMainWindow):
         # Global "Interactive" toggle, placed here beside the storm-tracker
         # switches. It governs every product that has an interactive hook (not
         # just storm tracks); unsupported products fall back to static rendering.
-        self.interactive_mode = _switch("Interactive")
-        self.interactive_mode.setToolTip(
-            "Global: render any supported product as live, hover-able figures in "
-            "one reusable viewer (pan/zoom + hover). Static PNGs are still saved; "
-            "unsupported products fall back to the normal static render.")
-        self.interactive_mode.setChecked(self._interactive_pref)
-        self.interactive_mode.toggled.connect(
-            lambda on: self._update_config(interactive_mode=bool(on)))
+        self.interactive_mode = self._make_interactive_switch("Interactive")
         r.addWidget(self.interactive_mode)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_tropical, width=60))
@@ -12577,9 +14021,19 @@ class WeatherLauncherApp(QMainWindow):
             f"TC Discussion — {storm}", TD.SECTIONS,
             _gather,
             lambda payload: TD.llm_discussion(payload, model_id, engine),
-            TD.revise,
+            # The engine pin has to reach the REVISION too. This was bare
+            # `TD.revise`, called with three positional args, so model_id stayed
+            # None and the backend was never passed at all -- pinning Claude
+            # pinned the draft and let every follow-up fall to AUTO, which
+            # resolves to the local model whenever one is installed. A review
+            # round answered by a different engine than wrote the draft is not a
+            # review of that draft.
+            lambda payload, draft, note: TD.revise(
+                payload, draft, note, model_id=model_id, backend=engine),
             lambda payload, draft: self._spawn_from_draft(
-                "tc_discussion", payload, draft))
+                "tc_discussion", payload, draft),
+            text_fn=TD.render_discussion_text,
+            parse_fn=TD.parse_discussion_text)
 
     def _show_report(self, title, text, width=880, height=520):
         """Resizable monospace report window. A QMessageBox clips a multi-line
@@ -12792,7 +14246,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12808,7 +14262,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12824,7 +14278,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        output_name = os.path.join(fb_paths.output_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
+        output_name = os.path.join(self._out_dir(os.path.splitext(os.path.basename(script_name))[0]), base_name)
         command = [sys.executable, script_name, output_name]
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -12839,7 +14293,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        out_dir = fb_paths.output_dir("gfswave_maps")
+        out_dir = self._out_dir("gfswave_maps")
         if _prod == "point":
             # lat/lon from the point field ("34.0/-73.0", "34,-73", "34 -73").
             parts = [p for p in re.split(r'[,/\s]+', self.wave_pt.text().strip()) if p]
@@ -12990,7 +14444,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
-        out_dir = fb_paths.output_dir("bathymetry")
+        out_dir = self._out_dir("bathymetry")
         output_name = os.path.join(out_dir, f"bathy_{prod}.png")
         cmd = [sys.executable, script_name, prod, output_name]
         # Waypoints go in as --route; everything else is free text for the
@@ -13052,7 +14506,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("climate_indices"), f"climate_{prod}.png")
+        out = os.path.join(self._out_dir("climate_indices"), f"climate_{prod}.png")
         cmd = [sys.executable, script, prod, out]
         if prod == "mjo":
             days = self.climate_days.text().strip()
@@ -13070,7 +14524,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("anomaly_maps"),
+        out = os.path.join(self._out_dir("anomaly_maps"),
                            f"anomaly_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
@@ -13087,7 +14541,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("hydro_maps"),
+        out = os.path.join(self._out_dir("hydro_maps"),
                            f"hydro_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
@@ -13133,7 +14587,7 @@ class WeatherLauncherApp(QMainWindow):
         if not (script and os.path.exists(script)):
             self._error(f"Script not found: {script}")
             return
-        out = os.path.join(fb_paths.output_dir("snow_maps"),
+        out = os.path.join(self._out_dir("snow_maps"),
                            f"snow_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
         if prod in ("snowfall", "snow10"):
@@ -13344,12 +14798,15 @@ class WeatherLauncherApp(QMainWindow):
                             title="Radar")
                 return
             extent, label = self._radar_custom
-            region = "conus"          # positional is overridden by --extent
+            # Positional is overridden by --extent; it just has to be a region
+            # the target script knows.
+            region = ("world" if getattr(self, "_radar_custom_world", False)
+                      else "conus")
         self._run_radar(region, extent=extent, label=label)
 
     def _run_radar(self, region, extent=None, label=None):
         if region in self.WORLD_RADAR_REGIONS:
-            self._run_radar_world(region)
+            self._run_radar_world(region, extent=extent, label=label)
             return
         prod_map = {"Reflectivity": "reflectivity", "QPE 1-hr": "qpe1h",
                     "QPE 24-hr": "qpe24h", "QPE 72-hr": "qpe72h"}
@@ -13375,22 +14832,29 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 fps = 5
             fps = max(1, min(30, fps))
-            out_dir = os.path.join(fb_paths.output_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
+            out_dir = os.path.join(self._out_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
-            out = os.path.join(fb_paths.output_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
+            out = os.path.join(self._out_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
-    def _run_radar_world(self, region):
+    def _run_radar_world(self, region, extent=None, label=None):
         """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity
-        only; no --product/--wwa flags and no custom-extent path (the embedded
-        map panel draws MRMS boxes). Same animate contract as the MRMS branch,
-        but frames cap at RainViewer's 13-deep history."""
+        only; no --product/--wwa flags (there is no worldwide QPE, and NWS
+        warnings stop at the US border). `extent` carries a box the map drew
+        outside the MRMS mosaics — same --extent contract as radar_mrms.py.
+        Same animate contract as the MRMS branch too, but frames cap at
+        RainViewer's 13-deep history."""
         script = SCRIPT_FILES["radar_world"]
+        extra, tag = [], region
+        if extent:
+            tag = re.sub(r'[^A-Za-z0-9_.¼-]+', '_',
+                         (label or "custom")).strip('_').lower() or "custom"
+            extra = ["--extent", *[f"{v:.2f}" for v in extent], "--label", tag]
         if self.radar_animate.isChecked():
             self._anim_reset()
             try:
@@ -13403,15 +14867,15 @@ class WeatherLauncherApp(QMainWindow):
             except (ValueError, TypeError):
                 fps = 5
             fps = max(1, min(30, fps))
-            out_dir = os.path.join(fb_paths.output_dir("radar_world"),
-                                   f"anim_radar_world_{region}")
-            cmd = [sys.executable, script, region,
+            out_dir = os.path.join(self._out_dir("radar_world"),
+                                   f"anim_radar_world_{tag}")
+            cmd = [sys.executable, script, region, *extra,
                    "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
             self._spawn_job(cmd, want_anim=True)
         else:
-            out = os.path.join(fb_paths.output_dir("radar_world"),
-                               f"radar_world_{region}.png")
-            cmd = [sys.executable, script, region, "--out", out]
+            out = os.path.join(self._out_dir("radar_world"),
+                               f"radar_world_{tag}.png")
+            cmd = [sys.executable, script, region, *extra, "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
     def on_run_alerts(self):
@@ -13457,7 +14921,9 @@ if __name__ == "__main__":
     except Exception as _e:
         print(f"cache prune skipped: {_e}")
     # Windows: bind taskbar grouping to our own AppUserModelID so the taskbar
-    # shows the FrostByte icon rather than the launcher's default one.
+    # shows the FrostByte icon rather than the launcher's default one. Already
+    # done by fb_splash.begin() when the boot window is up (it has to happen
+    # before the FIRST window, which is that one); harmless to repeat.
     if os.name == "nt":
         try:
             import ctypes
@@ -13466,9 +14932,29 @@ if __name__ == "__main__":
         except Exception:
             pass
     install_qt_excepthook()
-    app = QApplication(sys.argv)
+    # The boot window already created the QApplication; without it (fb_splash
+    # missing or broken) this is the original cold start.
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setWindowIcon(_app_icon())
+    if _BOOT:
+        _BOOT.step("Building the workspace…", 0.38,
+                   "tabs · product catalog · your last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
-    win.show()
+    if _BOOT:
+        # Everything that used to load in front of the user happens here, with
+        # the launcher window still hidden behind the boot box.
+        win.prewarm_imagery(_BOOT)
+        win.show()
+        _BOOT.finish()
+    else:
+        win.show()
+    # Fired after show() and off the GUI thread, so a slow or unreachable
+    # GitHub can never delay the window appearing. Reports only when there is
+    # actually a newer release; silent otherwise, including on failure.
+    if getattr(win, "update_check_enabled", False):
+        try:
+            win._start_update_check(announce=False)
+        except Exception as _e:                          # noqa: BLE001
+            print(f"update check skipped: {_e}")
     sys.exit(app.exec())

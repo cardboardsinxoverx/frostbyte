@@ -6,13 +6,22 @@ tropical_atl.py's _fetch_adeck (HTTP 200, not an HTML error page, >10 commas),
 but WITHOUT the Tropycal b-deck read. So it answers "is there anything to
 make?" in a few seconds instead of running the full routine only to fail.
 
-Scope note: this checks the ATCF a-deck (model guidance), which is the gating
-resource for an INVEST — it's what has to appear before a spaghetti plot has
-anything to draw. For the Atlantic that's NHC's own aid_public deck (which posts
-promptly, including for invests once the models start tracking them).
+Scope note: the a-deck is the gating resource for a BARE INVEST — nothing else
+exists yet, so if it is absent there is genuinely nothing to draw. It is NOT the
+gating resource for a storm already being advised on. tropical_atl.py splices
+HAFS/GFS/COAMPS/FBYT/ECMWF/DeepMind/GenCast straight from their own feeds (they
+never touch the aggregated deck), takes the observed track from the b-deck, and
+the official forecast from the NHC TCM or the KMZ.
 
-Exit code: 0 if at least one system is plottable now, 1 if none — so a cron /
-scheduled task can gate the full run (or a notification) on `preflight ... && ...`.
+So this probes BOTH: the a-deck (full guidance) and, when that is missing, the
+b-deck (is the storm still being tracked?). NHC's aid_public deck posts promptly,
+so the fallback fires far less here than in the W-Pac — but the dependency was
+wrong in both, and it is the same probe the GUI gates its "will likely produce
+nothing" warning on.
+
+Exit code: 0 if at least one system is plottable now — by EITHER route — and 1
+only when nothing at all is posted, so a cron / scheduled task can still gate the
+full run on `preflight ... && ...`.
 
 Usage:
     python3 preflight_atl.py                    # default watch-list: 90L 91L
@@ -62,6 +71,18 @@ def adeck_urls(s_id):
         f"http://hurricanes.ral.ucar.edu/repository/data/adecks_open/a{basin}{num}{year}.dat",
         f"http://hurricanes.ral.ucar.edu/repository/data/adecks_open/{year}/a{basin}{num}{year}.dat",
         f"https://ftp.nhc.noaa.gov/atcf/archive/{year}/a{basin}{num}{year}.dat.gz",
+    ]
+
+
+def bdeck_urls(s_id):
+    """NHC's btk best track and RAL's mirror of it — the same source tropical_atl.py
+    draws the observed track from."""
+    basin, num, year = s_id[:2].lower(), s_id[2:4], s_id[4:]
+    ral = "hurricanes.ral.ucar.edu/repository/data/bdecks_open"
+    return [
+        f"https://ftp.nhc.noaa.gov/atcf/btk/b{basin}{num}{year}.dat",
+        f"http://{ral}/{year}/b{basin}{num}{year}.dat",
+        f"http://{ral}/b{basin}{num}{year}.dat",
     ]
 
 
@@ -127,28 +148,71 @@ def check(s_id):
     return None, None
 
 
+def check_bdeck(s_id):
+    """(url, newest_fix_dtg, n_fixes) for the best track, or (None, None, 0).
+
+    The recency signal when no a-deck exists: a deck can be absent because the
+    mirror is down, but a b-deck still gaining fixes means the storm is alive and
+    the plotter has an observed track to draw."""
+    for url in bdeck_urls(s_id):
+        try:
+            r = requests.get(url, headers=HEADERS, verify=False, timeout=12)
+        except Exception:
+            continue
+        if r.status_code != 200 or not looks_like_deck(r.text):
+            continue
+        return url, newest_dtg(r.text), len(r.text.splitlines())
+    return None, None, 0
+
+
 def main():
     ids = [a.upper() for a in sys.argv[1:]] or ['AL902026', 'AL912026']
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%MZ')
     print(f"[preflight] {stamp}  checking a-deck for: {', '.join(ids)}")
 
     now = datetime.now(timezone.utc)
-    ready = []
+    ready, reduced = [], []
+
+    def _fallback(s_id, why):
+        """No usable a-deck -> is the storm still being tracked by some other route?
+        A still-growing best track means the full run has plenty to draw; only when
+        that is absent or frozen too is there really nothing."""
+        b_url, b_dtg, b_lines = check_bdeck(s_id)
+        b_age = (now - b_dtg).total_seconds() / 3600 if b_dtg else None
+        b_live = b_dtg is not None and (b_age is None or b_age <= STALE_HOURS)
+        if b_live:
+            print(f"  READY*   {s_id}: {why}, but the b-deck has {b_lines} fixes, "
+                  f"newest {b_dtg:%Y%m%d%H}Z ({b_age:.0f}h old) — the run still draws "
+                  f"the observed track, the official forecast, the wind radii and the "
+                  f"directly-spliced model guidance. Only the aggregated aids are "
+                  f"missing.")
+            reduced.append(s_id)
+            return True
+        if b_dtg is not None and b_age is not None:
+            print(f"  STALE    {s_id}: {why}, and the b-deck is frozen at "
+                  f"{b_dtg:%Y%m%d%H}Z ({b_age:.0f}h old) — discontinued; not "
+                  f"replotting")
+        else:
+            print(f"  waiting  {s_id}: {why}, and no b-deck either — nothing posted "
+                  f"for this system yet")
+        return False
+
     for s_id in ids:
         url, text = check(s_id)
         if not text:
-            print(f"  waiting  {s_id}: no a-deck posted yet (all sources 404/empty)")
+            _fallback(s_id, "no a-deck posted (all sources 404/empty)")
             continue
         dtg = newest_dtg(text)
         age_h = (now - dtg).total_seconds() / 3600 if dtg else None
-        # Recency gate: an existing-but-frozen deck means NHC has discontinued the
-        # system. Decline it so a watcher stops re-plotting stale data. Fail OPEN on
-        # an unparseable DTG (age_h is None) so a format quirk never suppresses a
-        # genuinely active storm.
+        # Recency gate: an existing-but-frozen deck USUALLY means NHC has
+        # discontinued the system, and declining it is what stops a watcher
+        # re-plotting stale data forever. But "frozen deck" and "dead storm" are not
+        # the same claim -- a mirror can freeze under a storm still being advised on
+        # -- so confirm against the b-deck before declining. Fail OPEN on an
+        # unparseable DTG.
         if age_h is not None and age_h > STALE_HOURS:
-            print(f"  STALE    {s_id}: a-deck frozen at {dtg:%Y%m%d%H}Z "
-                  f"({age_h:.0f}h old > {STALE_HOURS:.0f}h) — NHC discontinued; "
-                  f"not replotting   <- {url}")
+            _fallback(s_id, f"a-deck frozen at {dtg:%Y%m%d%H}Z ({age_h:.0f}h old "
+                            f"> {STALE_HOURS:.0f}h)")
             continue
         n_aids, n_taus = summarize(text)
         fresh = f"newest {dtg:%Y%m%d%H}Z, {age_h:.0f}h old" if dtg else "DTG unreadable"
@@ -156,10 +220,12 @@ def main():
               f"~{n_aids} aids, {n_taus} forecast hours ({fresh})   <- {url}")
         ready.append(s_id)
 
-    if ready:
-        print(f"[preflight] PLOTTABLE NOW: {', '.join(ready)}")
+    plottable = ready + reduced
+    if plottable:
+        print(f"[preflight] PLOTTABLE NOW: {', '.join(plottable)}"
+              + (f"   (reduced guidance: {', '.join(reduced)})" if reduced else ""))
         print(f"[preflight] e.g.  ./.venv-1/bin/python3 tropical_atl.py "
-              f"spaghetti_atl {ready[0]} false true")
+              f"spaghetti_atl {plottable[0]} false true")
         return 0
     print("[preflight] nothing plottable yet — skip the full run.")
     return 1

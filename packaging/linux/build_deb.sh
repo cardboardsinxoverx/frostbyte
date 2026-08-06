@@ -19,7 +19,13 @@ OUTDIR="${3:-$PWD}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"       # packaging/linux
 REPO="$(cd "$HERE/../.." && pwd)"
-VERSION="$(awk -F': ' '/^Version:/{print $2; exit}' "$HERE/control")"
+
+# The version comes from VERSION at the repo root -- the single source every
+# consumer derives from (see fb_version.py). `control` ships an @VERSION@
+# placeholder rather than a number, so a stale version cannot be packaged: the
+# substitution below is the only thing that ever fills it in.
+VERSION="$(tr -d '[:space:]' < "$REPO/VERSION")"
+[ -n "$VERSION" ] || { echo "ERROR: $REPO/VERSION is empty or missing" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 ROOT="$WORK/frostbyte_${VERSION}_amd64"
@@ -37,7 +43,11 @@ ln -sf /opt/frostbyte/frostbyte "$ROOT/usr/bin/frostbyte"
 cp "$HERE/frostbyte.desktop" "$ROOT/usr/share/applications/frostbyte.desktop"
 
 echo "[3/4] control + postinst..."
-cp "$HERE/control" "$ROOT/DEBIAN/control"
+sed "s/@VERSION@/$VERSION/" "$HERE/control" > "$ROOT/DEBIAN/control"
+if grep -q '@VERSION@' "$ROOT/DEBIAN/control"; then
+    echo "ERROR: @VERSION@ survived substitution in DEBIAN/control" >&2
+    exit 1
+fi
 install -m0755 "$HERE/postinst" "$ROOT/DEBIAN/postinst"
 
 echo "[4/4] dpkg-deb --build..."

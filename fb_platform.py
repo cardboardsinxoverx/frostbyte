@@ -206,8 +206,54 @@ def schedule_hourly(task_name, command, marker=None):
         return False, f"Could not create the scheduled task: {e}"
 
 
+def schedule_daily(task_name, command, hour, minute=0, marker=None):
+    """Install `command` to run once a day at hour:minute. Returns (ok, message).
+
+    The daily sibling of schedule_hourly, for scheduled product batches: a
+    morning brief is wanted at 0600, not twenty-four times a day. Same
+    contract — `marker` finds the entry again, and installing twice replaces
+    rather than duplicates.
+
+    The time is local to the machine, which is what a user setting "06:00"
+    means. Both backends interpret it that way natively, so no conversion here.
+    """
+    marker = marker or task_name
+    try:
+        hour, minute = int(hour), int(minute)
+    except (TypeError, ValueError):
+        return False, "The time of day must be numeric."
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return False, "The time of day must be between 00:00 and 23:59."
+    sch = scheduler()
+    if sch is None:
+        return False, why_no_scheduler()
+    if sch == "cron":
+        try:
+            cur = subprocess.run(["crontab", "-l"], capture_output=True,
+                                 text=True).stdout
+            kept = [ln for ln in cur.splitlines() if marker not in ln]
+            kept.append(f"{minute} {hour} * * * {command}  # {marker}")
+            subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n",
+                           text=True, check=True)
+            return True, f"Installed in your crontab: daily at {hour:02d}:{minute:02d}."
+        except Exception as e:                        # noqa: BLE001
+            return False, f"Could not update crontab: {e}"
+    try:
+        subprocess.run(["schtasks", "/Create", "/F", "/SC", "DAILY",
+                        "/ST", f"{hour:02d}:{minute:02d}",
+                        "/TN", task_name, "/TR", command],
+                       check=True, capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
+        return True, f"Installed in Task Scheduler: daily at {hour:02d}:{minute:02d}."
+    except Exception as e:                            # noqa: BLE001
+        return False, f"Could not create the scheduled task: {e}"
+
+
 def unschedule(task_name, marker=None):
-    """Remove what `schedule_hourly` installed. Returns (ok, message)."""
+    """Remove what `schedule_hourly` or `schedule_daily` installed.
+
+    Returns (ok, message).
+    """
     marker = marker or task_name
     sch = scheduler()
     if sch is None:
@@ -219,7 +265,7 @@ def unschedule(task_name, marker=None):
             kept = [ln for ln in cur.splitlines() if marker not in ln]
             subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n",
                            text=True, check=True)
-            return True, "Hourly check removed."
+            return True, "Removed from your crontab."
         except Exception as e:                        # noqa: BLE001
             return False, f"Could not update crontab: {e}"
     try:

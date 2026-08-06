@@ -4,7 +4,7 @@
 
 # FrostByte
 
-**Weather Visualization Suite — v0.3.2 (Beta)**
+**Weather Visualization Suite (Beta)**
 
 A desktop app that renders live meteorological, oceanic, tropical-cyclone,
 aviation, radar/satellite, and space-weather graphics from official public
@@ -27,13 +27,15 @@ bundled helper tools — ships **inside the installer**. Nothing else to install
 
 ## Install
 
-Prebuilt installers bundle the whole runtime. See
+Prebuilt installers bundle the whole runtime. Grab the newest one from the
+[**Releases page**](../../releases/latest) — that link always points at the
+current build, so nothing here goes stale between releases. See
 **[FrostByte-Install-Guide.pdf](FrostByte-Install-Guide.pdf)** for the
 illustrated, step-by-step version.
 
 ### Windows 10/11 (64-bit)
 
-1. Download **`FrostByte-0.3.2-Setup.exe`**.
+1. Download **`FrostByte-<version>-Setup.exe`** from the latest release.
 2. Double-click. This beta is **not code-signed**, so Windows SmartScreen shows
    *"Windows protected your PC"* — click **More info → Run anyway** (expected;
    your antivirus may flag it for the same reason — see
@@ -44,7 +46,7 @@ illustrated, step-by-step version.
 ### Linux (64-bit, Debian/Ubuntu family)
 
 ```bash
-sudo dpkg -i frostbyte_0.3.2_amd64.deb
+sudo dpkg -i frostbyte_*_amd64.deb
 ```
 
 Then launch **FrostByte** from your applications menu, or run `frostbyte`.
@@ -64,6 +66,33 @@ Documents/FrostByte/<product>/<YYYYMMDD>/
 — one folder per product, split by date. The **Open output folder** button (the
 folder icon in the Jobs panel) jumps straight there.
 
+## Setting a product up once
+
+**Presets** (the ★ button beside the search bar) save how every picker is set —
+station, level, model, region, switches — under a name, and put it all back in
+one click.
+
+**Scheduled batches** (Settings → Scheduled batches) go further: run a product
+the way you want it, add that run to a batch, give the batch a time, and your
+machine renders the whole set daily with nobody at the keyboard. Results land in
+the normal output folder and you get a notification when it's done. The same
+batches run from a terminal:
+
+```bash
+python fb_batch.py --batch "Morning brief"
+```
+
+`--list` shows what's saved and when each one runs; `--dry-run` prints the steps
+without rendering. The computer has to be on and awake at the scheduled time — a
+run it sleeps through is skipped, not deferred.
+
+## Reporting a problem
+
+**Settings → Export diagnostics** collects your version, this machine's setup,
+and the logs of the jobs open in the app into one zip. API keys are replaced
+with a note that a key was present. Nothing is uploaded — you choose where the
+file goes and who sees it.
+
 ## Known issues (beta)
 
 - **Your antivirus may quarantine or remove FrostByte — it's a false positive.**
@@ -73,8 +102,8 @@ folder icon in the Jobs panel) jumps straight there.
   and may delete the app after install. FrostByte is not malware. To recover:
   **restore it from your antivirus's quarantine**, then **add an exclusion** for
   the install folder — `C:\Users\<you>\AppData\Local\FrostByte\` — and for the
-  `FrostByte-0.3.2-Setup.exe` installer, and reinstall if needed. Signing the
-  installer (which removes these warnings) is planned for a later release.
+  setup `.exe` itself, and reinstall if needed. Signing the installer (which
+  removes these warnings) is planned for a later release.
 - **The Preview tab is buggy in this build** — the in-app flashing/animation
   preview does not display correctly yet. Your renders are unaffected: they're
   still saved to the output folder (use **Open output folder** to view them). A

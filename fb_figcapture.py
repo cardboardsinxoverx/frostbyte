@@ -1,0 +1,268 @@
+"""FrostByte — live-figure capture. The same render, handed over instead of filed.
+
+A product's CLI path ends every chart the same way: draw it, `savefig` it to
+`output/…`, `savefig` it again into a BytesIO, `plt.close(fig)`. That last call
+is the seam this module rides on. Under capture, `close` hands the figure over
+rather than destroying it, path-writes are skipped, and what the run leaves
+behind is a list of live matplotlib Figures — the same objects the CLI would
+have rasterized — which the GUI shows in its interactive viewer with pan, zoom
+and the hover readouts.
+
+WHY A SEAM AND NOT A REWRITE. weather_maps.py alone is fifteen thousand lines
+with a dozen and a half save sites, and the OCONUS adapters repeat the shape
+region by region. Threading a "don't save, give me the figure" flag through all
+of them would be a large change to code that works, and every future product
+would have to remember to honor it. Two patches around the run cost nothing and
+cover every chart an engine can draw, including the ones written after this.
+
+WHAT AN ENGINE HAS TO DO. Take an argv in `main` and add three lines:
+
+    def render_interactive(argv):
+        import fb_figcapture
+        return fb_figcapture.run(main, argv)
+
+The engine keeps ONE code path. An interactive render and a CLI render run the
+exact same functions in the exact same order — this is deliberately not a
+second rendering mode that can drift from the real one.
+
+SCOPE OF THE PATCHES. Both are keyed to the calling thread and serialized by a
+lock, so a capture can never swallow a figure the GUI itself is drawing (the
+Skew-T pop-up renders on the UI thread) and two captures can't interleave. The
+engine's OUTPUT_DIR is pointed at a scratch folder for the duration as a belt
+to the savefig braces: a product that writes a sidecar with plain `open()`
+lands it there instead of in the user's output tree.
+"""
+
+import contextlib
+import os
+import threading
+
+# One capture at a time per process: the patches are process-global, and the
+# GUI runs interactive renders one at a time by design.
+_lock = threading.Lock()
+
+
+def _default_scratch():
+    """Where a captured run's stray files go. Under the cache dir, beside the
+    preview scratch the static runs use — an interactive render is a look, not
+    a keep, so nothing it writes belongs in the output tree."""
+    try:
+        import fb_paths
+        return os.path.join(fb_paths.CACHE_DIR, "preview", "_interactive")
+    except Exception:
+        return None
+
+
+@contextlib.contextmanager
+def paths_to_scratch(scratch_dir=None):
+    """Point fb_paths' output root at the interactive scratch for the block.
+
+    Wrap the engine IMPORT in this as well as the render: a product resolves
+    its output folder at import time (`OUTPUT_DIR = fb_paths.output_dir()`) and
+    creates it as a side effect, so merely importing one to look at a chart
+    would leave an empty dated folder in the user's output tree.
+
+    In-process only — every static job is a subprocess with its own fb_paths,
+    untouched by this.
+    """
+    fbp = _fb_paths()
+    if scratch_dir is None:
+        scratch_dir = _default_scratch()
+    orig = getattr(fbp, "OUTPUT_DIR", None) if fbp is not None else None
+    try:
+        if fbp is not None and scratch_dir:
+            os.makedirs(scratch_dir, exist_ok=True)
+            fbp.OUTPUT_DIR = scratch_dir
+        else:
+            orig = None
+    except OSError:
+        orig = None
+    try:
+        yield scratch_dir
+    finally:
+        if orig is not None:
+            fbp.OUTPUT_DIR = orig
+
+
+def run(main_fn, argv, scratch_dir=None):
+    """Run `main_fn(argv)` with its figures captured; return them as Pages.
+
+    `main_fn` is the engine's own `main(argv=None)`, so the interactive path and
+    the command line dispatch identically. Returns [] when the run drew nothing
+    (an SPC/WPC outlook product just downloads someone else's PNG) — the caller
+    treats that as "no interactive form" and falls back to the static run.
+    """
+    if scratch_dir is None:
+        scratch_dir = _default_scratch()
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
+    from matplotlib import _pylab_helpers
+    from interactive_viewer import Page
+
+    owner = threading.get_ident()
+    figs = []                     # capture order == the order the CLI saves in
+    titles = {}                   # id(fig) -> the header title it was given
+
+    with _lock:
+        # Figures that were already open belong to someone else (a Skew-T
+        # pop-up the user left up); the leftover sweep below must not take them.
+        before = {id(m.canvas.figure)
+                  for m in _pylab_helpers.Gcf.get_all_fig_managers()}
+        orig_close = plt.close
+        orig_savefig = Figure.savefig
+
+        def _close(fig=None):
+            """plt.close under capture: keep the figure, hand it over."""
+            if (threading.get_ident() == owner and isinstance(fig, Figure)
+                    and fig not in figs):
+                figs.append(fig)
+                # Drop pyplot's manager for it: without this every captured
+                # figure stays registered for the life of the process, which
+                # over a session of renders is a real leak. The Figure object
+                # itself survives — `figs` holds it, and the viewer builds a
+                # fresh canvas on it.
+                try:
+                    _pylab_helpers.Gcf.destroy_fig(fig)
+                except Exception:
+                    pass
+                return
+            return orig_close(fig)
+
+        def _savefig(self, fname, *a, **kw):
+            """Skip the writes that would make files; keep the ones that make
+            bytes. The engines savefig to a path AND to a BytesIO the caller
+            goes on to use, so only the path form is suppressed."""
+            if (threading.get_ident() == owner
+                    and isinstance(fname, (str, os.PathLike))):
+                return None
+            return orig_savefig(self, fname, *a, **kw)
+
+        g = getattr(main_fn, "__globals__", {})
+
+        # Two engine functions get wrapped, each wherever the engine can reach
+        # it: its own globals (weather_maps defines both) and any module it
+        # imported them from (`wm.draw_glass_map_header` / `wm.save_map_buf` in
+        # every OCONUS adapter and forecast_maps).
+        #
+        #   draw_glass_map_header  names the chart. Without it every page comes
+        #                          back "Figure 1" and the scaffolding filter
+        #                          below has nothing to go on.
+        #   save_map_buf           is the documented choke point for the OTHER
+        #                          way a chart reaches disk: savefig into a
+        #                          BytesIO, then write the bytes with open().
+        #                          Suppressing savefig alone doesn't stop it —
+        #                          measured, forecast_maps still wrote its PNG.
+        def _wrap_header(orig):
+            def _header(fig, title, *a, **kw):
+                titles[id(fig)] = title
+                return orig(fig, title, *a, **kw)
+            return _header
+
+        def _wrap_save_buf(orig):
+            def _save_map_buf(buf, out_path, *a, **kw):
+                if threading.get_ident() == owner:
+                    return None            # the figure IS the deliverable here
+                return orig(buf, out_path, *a, **kw)
+            return _save_map_buf
+
+        patched = []                       # [(namespace, name, original), …]
+        for name, wrap in (("draw_glass_map_header", _wrap_header),
+                           ("save_map_buf", _wrap_save_buf)):
+            for ns in (g, *(vars(m) for m in _engine_modules(g, name))):
+                fn = ns.get(name)
+                if callable(fn) and not getattr(fn, "_fb_captured", False):
+                    new = wrap(fn)
+                    new._fb_captured = True
+                    patched.append((ns, name, fn))
+                    ns[name] = new
+
+        # And the paths themselves. Products resolve their output folder at save
+        # time through fb_paths, so pointing that at the scratch catches
+        # everything the two wrappers above don't — the .geo.json sidecars, an
+        # intermediate a product writes with plain open().
+        #
+        # OUTPUT_DIR is resolved once at import and then read as a module
+        # global, so it has to be redirected in the same two places the
+        # functions were: forecast_maps and every OCONUS adapter build their
+        # paths from `wm.OUTPUT_DIR`, not their own.
+        outs = []
+        if scratch_dir:
+            for ns in (g, *(vars(m) for m in _engine_modules(g, "OUTPUT_DIR"))):
+                if "OUTPUT_DIR" in ns:
+                    outs.append((ns, ns["OUTPUT_DIR"]))
+                    ns["OUTPUT_DIR"] = scratch_dir
+
+        plt.close = _close
+        Figure.savefig = _savefig
+        try:
+            with paths_to_scratch(scratch_dir):
+                main_fn(list(argv or []))
+        finally:
+            plt.close = orig_close
+            Figure.savefig = orig_savefig
+            for ns, name, fn in patched:
+                ns[name] = fn
+            for ns, val in outs:
+                ns["OUTPUT_DIR"] = val
+
+        # A figure the run drew but never closed is still a finished chart, so
+        # sweep whatever this run left open (and only this run's — see
+        # `before`), in creation order, rather than silently dropping it.
+        for man in list(_pylab_helpers.Gcf.get_all_fig_managers()):
+            fig = man.canvas.figure
+            if id(fig) in before or fig in figs:
+                continue
+            figs.append(fig)
+            try:
+                _pylab_helpers.Gcf.destroy_fig(fig)
+            except Exception:
+                pass
+
+    # Not every figure a run creates is a chart: rendering the emblem or a
+    # measuring pass leaves small helper figures behind, and the CONUS surface
+    # analysis hands back a 256 px one nobody wants to page through. The header
+    # is the chokepoint every wm-family chart passes through, so when the run
+    # drew any headers at all, those figures ARE the charts and the rest is
+    # scaffolding. An engine that draws no headers keeps everything.
+    charts = [f for f in figs if id(f) in titles]
+    if charts:
+        figs = charts
+
+    return [Page(f, title=_title_for(f, titles, i)) for i, f in enumerate(figs)]
+
+
+def _fb_paths():
+    """fb_paths, if it is loaded. Never imports it — an engine that doesn't use
+    it has nothing to redirect."""
+    import sys
+    return sys.modules.get("fb_paths")
+
+
+def _engine_modules(engine_globals, attr):
+    """Modules the engine imported that carry `attr`, i.e. the ones a
+    `wm.<attr>(...)` call would land in. Read off the engine's own globals
+    rather than scanning sys.modules — a capture should only ever reach into
+    what the engine it is running actually uses."""
+    import types
+    seen, out = set(), []
+    for val in list(engine_globals.values()):
+        if (isinstance(val, types.ModuleType) and id(val) not in seen
+                and hasattr(val, attr)):
+            seen.add(id(val))
+            out.append(val)
+    return out
+
+
+def _title_for(fig, titles, i):
+    """Nav-bar label: the title the header was drawn with, else the figure's
+    own suptitle, else its position in the run."""
+    t = titles.get(id(fig))
+    if t:
+        return str(t)
+    sup = getattr(fig, "_suptitle", None)
+    if sup is not None:
+        try:
+            return sup.get_text() or f"Figure {i + 1}"
+        except Exception:
+            pass
+    return f"Figure {i + 1}"
