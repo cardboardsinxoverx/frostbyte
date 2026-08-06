@@ -30,6 +30,17 @@ either kind is handled with no bookkeeping here.
 import ast
 import os
 
+# Same class of problem as the SystemExit above, from the other direction. A
+# test module that builds a QApplication at import (test_job_cancel.py) does not
+# raise when Qt can find no platform plugin -- it SIGABRTs the interpreter, so
+# one GUI test file with no display takes down collection for the whole suite.
+# Pick the offscreen plugin when there is plainly no display to use. setdefault,
+# and only when unset, so an explicit QT_QPA_PLATFORM still wins and running the
+# GUI tests against a real display behaves exactly as before.
+if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
 def _top_level_body(tree):
     """Module-level statements, descending into `if`/`try`/`with`/loops but NOT
     into function or class bodies — a `sys.exit()` inside a def only runs when
