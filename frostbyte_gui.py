@@ -1671,6 +1671,7 @@ class JobCard(QFrame):
         super().__init__()
         self.closable = closable
         self.done = False
+        self.cancelled = False
         self._collapsed = False
         self.setObjectName("Surface")
         self._set_border(C("border"))
@@ -1739,50 +1740,93 @@ class JobCard(QFrame):
         root.addWidget(self.log)
 
     def _set_border(self, color):
-        self.setStyleSheet(f"QFrame#Surface {{ background-color:{C('surface')}; "
-                           f"border:1px solid {color}; border-radius:10px; }}")
+        try:
+            self.setStyleSheet(f"QFrame#Surface {{ background-color:{C('surface')}; "
+                               f"border:1px solid {color}; border-radius:10px; }}")
+        except RuntimeError:
+            pass
 
     # --- slots the ScriptRunner signals connect to ---
     def append_log(self, text):
-        self.log.moveCursor(QTextCursor.MoveOperation.End)
-        self.log.insertPlainText(text)
-        self.log.ensureCursorVisible()
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.log.moveCursor(QTextCursor.MoveOperation.End)
+            self.log.insertPlainText(text)
+            self.log.ensureCursorVisible()
+        except RuntimeError:
+            pass
 
     def clear_log(self):
-        self.log.clear()
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.log.clear()
+        except RuntimeError:
+            pass
 
     def set_status(self, text):
-        self.status_label.setText(text)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.status_label.setText(text)
+        except RuntimeError:
+            pass
 
     def set_progress(self, frac):
-        if self.progress.maximum() == 0:      # leave busy mode before showing a value
-            self.progress.setRange(0, 1000)
-        self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            if self.progress.maximum() == 0:      # leave busy mode before showing a value
+                self.progress.setRange(0, 1000)
+            self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        except RuntimeError:
+            pass
 
     def set_busy(self, busy):
         """Indeterminate 'working…' animation (for in-process renders that don't
         report step-by-step progress)."""
-        if busy:
-            self.progress.setRange(0, 0)      # Qt shows a sweeping busy bar
-        else:
-            self.progress.setRange(0, 1000)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            if busy:
+                self.progress.setRange(0, 0)      # Qt shows a sweeping busy bar
+            else:
+                self.progress.setRange(0, 1000)
+        except RuntimeError:
+            pass
 
     def _toggle(self):
-        self._collapsed = not self._collapsed
-        self.log.setVisible(not self._collapsed)
-        # Underscore = minimize (expanded); '+' = restore (collapsed). Both ASCII.
-        self.toggle_btn.setText("+" if self._collapsed else "_")
-        self.toggle_btn.setToolTip(
-            "Restore this job's terminal" if self._collapsed
-            else "Minimize this job's terminal")
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self._collapsed = not self._collapsed
+            self.log.setVisible(not self._collapsed)
+            # Underscore = minimize (expanded); '+' = restore (collapsed). Both ASCII.
+            self.toggle_btn.setText("+" if self._collapsed else "_")
+            self.toggle_btn.setToolTip(
+                "Restore this job's terminal" if self._collapsed
+                else "Minimize this job's terminal")
+        except RuntimeError:
+            pass
 
     def set_eta(self, text):
-        self.eta_label.setText(text)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self.eta_label.setText(text)
+        except RuntimeError:
+            pass
 
     def mark_done(self, ok):
         self.done = True
-        self._set_border(C("success") if ok else C("danger"))
-        self.sig_finished.emit(ok)
+        if getattr(self, "cancelled", False):
+            return
+        try:
+            self._set_border(C("success") if ok else C("danger"))
+            self.sig_finished.emit(ok)
+        except RuntimeError:
+            pass
 
 
 # ============================================================================
@@ -4686,6 +4730,16 @@ class WeatherLauncherApp(QMainWindow):
         worker.start()
         return worker
 
+    def _is_card_valid(self, card):
+        """True if `card` is alive, attached, and not cancelled."""
+        if card is None or getattr(card, "cancelled", False):
+            return False
+        try:
+            card.isVisible()
+            return True
+        except (RuntimeError, AttributeError):
+            return False
+
     # -- AI: narrate an in-process product into its job card ------------------
     def _progress_sink(self, card):
         """An fb_progress sink that writes into `card`'s terminal.
@@ -4703,13 +4757,18 @@ class WeatherLauncherApp(QMainWindow):
         """
         def _sink(frac, msg, kind):
             def _apply():
-                if kind == "step":
-                    card.set_busy(False)
-                    card.set_progress(frac)
-                    card.set_status(msg)
-                    card.append_log(f"  -> {msg}\n")
-                else:
-                    card.append_log(f"     - {msg}\n")
+                if not self._is_card_valid(card):
+                    return
+                try:
+                    if kind == "step":
+                        card.set_busy(False)
+                        card.set_progress(frac)
+                        card.set_status(msg)
+                        card.append_log(f"  -> {msg}\n")
+                    else:
+                        card.append_log(f"     - {msg}\n")
+                except RuntimeError:
+                    pass
             self.sig_invoke.emit(_apply)
         return _sink
 
@@ -4761,8 +4820,13 @@ class WeatherLauncherApp(QMainWindow):
         state = {}
 
         def _drafted(result):
+            if getattr(card, "cancelled", False) or not self._is_card_valid(card):
+                return
             if not result:
-                card.set_busy(False); card.mark_done(False)
+                try:
+                    card.set_busy(False); card.mark_done(False)
+                except RuntimeError:
+                    pass
                 self._error(
                     "Couldn't draft that discussion — the data fetch or the AI "
                     "request failed. The terminal log has the specific error.")
@@ -4770,8 +4834,11 @@ class WeatherLauncherApp(QMainWindow):
             payload, draft = result
             state['payload'], state['draft'] = payload, draft
             state['text_fn'] = text_fn
-            card.set_busy(False)
-            card.set_status("Waiting on your review")
+            try:
+                card.set_busy(False)
+                card.set_status("Waiting on your review")
+            except RuntimeError:
+                return
 
             body = (text_fn(payload, draft) if text_fn
                     else discussion_to_text(draft, sections))
@@ -4782,19 +4849,33 @@ class WeatherLauncherApp(QMainWindow):
                     state, sections, revise_fn, note, done, card),
                 parse_fn=parse_fn if (text_fn and parse_fn) else None)
             dlg.exec()
+            if getattr(card, "cancelled", False) or not self._is_card_valid(card):
+                return
             if not dlg.approved:
-                card.set_status("Discarded — nothing written")
-                card.mark_done(True)
+                try:
+                    card.set_status("Discarded — nothing written")
+                    card.mark_done(True)
+                except RuntimeError:
+                    pass
                 return
             if dlg.edited:
                 # Typed by hand: overlay the sections onto the draft and mark it,
                 # so render_card stamps EDITED BY HUMAN on the image.
                 state['draft'] = {**state['draft'], **dlg.edited,
                                   'human_edited': True}
-                card.set_status("Approved (your text) — rendering")
+                try:
+                    card.set_status("Approved (your text) — rendering")
+                except RuntimeError:
+                    pass
             else:
-                card.set_status("Approved — rendering")
-            card.mark_done(True)
+                try:
+                    card.set_status("Approved — rendering")
+                except RuntimeError:
+                    pass
+            try:
+                card.mark_done(True)
+            except RuntimeError:
+                pass
             render_fn(state['payload'], state['draft'])
 
         def _work():
@@ -5948,9 +6029,12 @@ class WeatherLauncherApp(QMainWindow):
         """✕ on a card: if the job is still running, cancel its whole process
         tree first (SIGTERM now, SIGKILL for anything still alive in 2.5 s),
         then drop the card."""
+        card.cancelled = True
+        card.done = True
         runner = getattr(card, "runner", None)
-        if (runner is not None and not card.done
-                and runner.process is not None and runner.process.poll() is None):
+        if (runner is not None
+                and getattr(runner, "process", None) is not None
+                and runner.process.poll() is None):
             runner.kill_tree()
             QTimer.singleShot(2500, lambda r=runner: r.kill_tree(signal.SIGKILL))
         self._remove_job_card(card)

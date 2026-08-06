@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QMenu,
-    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1221,6 +1221,208 @@ class SectorMapView(QGraphicsView):
 
 
 # ---------------------------------------------------------------------------
+# MapPlayerControls -- COD Nexlab-style satellite and radar animation controls
+# ---------------------------------------------------------------------------
+class MapPlayerControls(QFrame):
+    """Media player control bar under satellite & radar maps, styled after College of DuPage.
+
+    Controls:
+    - Play / Pause (▶ / ❚❚)
+    - Step Prev (◄) / Step Next (►)
+    - First Frame (│◄) / Last Frame (►│)
+    - Frame Scrubber QSlider (smooth real-time frame dragging)
+    - Speed selector (1x, 2x, 4x, 8x)
+    - Loop Mode (🔁 Loop / 🔀 Rocker-bounce)
+    - Readout label: Frame X/Y · Timestamp
+    """
+
+    sig_play_toggled = pyqtSignal(bool)
+    sig_frame_changed = pyqtSignal(int)
+    sig_speed_changed = pyqtSignal(int)      # delay ms
+    sig_frames_count_changed = pyqtSignal(int)
+    sig_stride_changed = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Surface")
+        self.setStyleSheet(
+            f"QFrame#Surface {{ background-color:{PAL['surface']}; "
+            f"border:1px solid {PAL['border']}; border-radius:6px; padding:2px; }}"
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 3, 6, 3)
+        lay.setSpacing(5)
+
+        btn_style = (
+            f"QPushButton {{ background:transparent; color:{PAL['cyan']}; "
+            f"font-weight:bold; font-size:12px; border:1px solid {PAL['border']}; "
+            f"border-radius:4px; padding:2px 5px; }}"
+            f"QPushButton:hover {{ background:{PAL['border']}; color:#FFFFFF; }}"
+        )
+
+        combo_style = (
+            f"QComboBox {{ background:{PAL['surface']}; color:{PAL['cyan']}; "
+            f"font-weight:bold; font-size:11px; border:1px solid {PAL['border']}; "
+            f"border-radius:4px; padding:1px 4px; }}"
+            f"QComboBox::drop-down {{ border:0px; }}"
+            f"QComboBox QAbstractItemView {{ background:{PAL['surface']}; color:{PAL['text']}; "
+            f"selection-background-color:{PAL['border']}; }}"
+        )
+
+        self.btn_first = QPushButton("│◄")
+        self.btn_first.setToolTip("First frame (oldest)")
+        self.btn_first.setStyleSheet(btn_style)
+        self.btn_first.setFixedWidth(28)
+
+        self.btn_prev = QPushButton("◄")
+        self.btn_prev.setToolTip("Step backward")
+        self.btn_prev.setStyleSheet(btn_style)
+        self.btn_prev.setFixedWidth(28)
+
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setToolTip("Play / Pause animation loop")
+        self.btn_play.setStyleSheet(
+            f"QPushButton {{ background:{PAL['cyan']}; color:#000000; "
+            f"font-weight:bold; font-size:13px; border-radius:4px; padding:2px 8px; }}"
+            f"QPushButton:hover {{ background:#ffffff; color:#000000; }}"
+        )
+        self.btn_play.setFixedWidth(34)
+
+        self.btn_next = QPushButton("►")
+        self.btn_next.setToolTip("Step forward")
+        self.btn_next.setStyleSheet(btn_style)
+        self.btn_next.setFixedWidth(28)
+
+        self.btn_last = QPushButton("►│")
+        self.btn_last.setToolTip("Last frame (newest)")
+        self.btn_last.setStyleSheet(btn_style)
+        self.btn_last.setFixedWidth(28)
+
+        lay.addWidget(self.btn_first)
+        lay.addWidget(self.btn_prev)
+        lay.addWidget(self.btn_play)
+        lay.addWidget(self.btn_next)
+        lay.addWidget(self.btn_last)
+
+        self.scrubber = QSlider(Qt.Orientation.Horizontal)
+        self.scrubber.setRange(0, 0)
+        self.scrubber.setToolTip("Scrub through animation frames")
+        self.scrubber.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 6px; background: {PAL['border']}; border-radius: 3px; }}"
+            f"QSlider::sub-page:horizontal {{ background: {PAL['cyan']}; border-radius: 3px; }}"
+            f"QSlider::handle:horizontal {{ background: #FFFFFF; width: 14px; margin-top: -4px; margin-bottom: -4px; border-radius: 7px; }}"
+            f"QSlider::handle:horizontal:hover {{ background: {PAL['cyan']}; }}"
+        )
+        lay.addWidget(self.scrubber, 1)
+
+        # Playable Frame Count Selector: 6, 12, 24, 48, 96
+        self.combo_frames = QComboBox()
+        self.combo_frames.setToolTip("Playable frame loop depth (6, 12, 24, 48, 96 frames)")
+        self.combo_frames.setStyleSheet(combo_style)
+        for count in [6, 12, 24, 48, 96]:
+            self.combo_frames.addItem(f"{count} f", count)
+        self.combo_frames.setCurrentIndex(1)  # Default 12 frames
+        lay.addWidget(self.combo_frames)
+
+        # Frame Interval / Stride Selector: all, 2n, 4n, 6n, 12n
+        self.combo_stride = QComboBox()
+        self.combo_stride.setToolTip("Frame interval (all, 2n, 4n, 6n, 12n)")
+        self.combo_stride.setStyleSheet(combo_style)
+        for label, val in [("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12)]:
+            self.combo_stride.addItem(label, val)
+        self.combo_stride.setCurrentIndex(0)  # Default 'all'
+        lay.addWidget(self.combo_stride)
+
+        self.speeds = [(1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x")]
+        self.speed_idx = 2  # default 4x (250 ms / 4 fps)
+        self.btn_speed = QPushButton(self.speeds[self.speed_idx][1])
+        self.btn_speed.setToolTip("Playback speed (cycles 1x, 2x, 4x, 8x)")
+        self.btn_speed.setStyleSheet(btn_style)
+        self.btn_speed.setFixedWidth(34)
+        lay.addWidget(self.btn_speed)
+
+        self.rocker_mode = False
+        self.btn_mode = QPushButton("🔁")
+        self.btn_mode.setToolTip("Loop mode (click to switch to Rocker / Bounce mode)")
+        self.btn_mode.setStyleSheet(btn_style)
+        self.btn_mode.setFixedWidth(30)
+        lay.addWidget(self.btn_mode)
+
+        self.frame_label = QLabel("1 / 1")
+        self.frame_label.setStyleSheet(f"color:{PAL['text']}; font-size:11px; font-weight:bold;")
+        lay.addWidget(self.frame_label)
+
+        self.btn_play.clicked.connect(self._toggle_play)
+        self.btn_first.clicked.connect(lambda: self.sig_frame_changed.emit(0))
+        self.btn_last.clicked.connect(lambda: self.sig_frame_changed.emit(self.scrubber.maximum()))
+        self.btn_prev.clicked.connect(self._step_prev)
+        self.btn_next.clicked.connect(self._step_next)
+        self.btn_speed.clicked.connect(self._cycle_speed)
+        self.btn_mode.clicked.connect(self._toggle_mode)
+        self.combo_frames.currentIndexChanged.connect(self._on_frames_count_changed)
+        self.combo_stride.currentIndexChanged.connect(self._on_stride_changed)
+        self.scrubber.valueChanged.connect(self._on_scrubber_changed)
+
+        self._playing = False
+
+    def _toggle_play(self):
+        self._playing = not self._playing
+        self.btn_play.setText("❚❚" if self._playing else "▶")
+        self.sig_play_toggled.emit(self._playing)
+
+    def set_playing(self, playing):
+        self._playing = playing
+        self.btn_play.setText("❚❚" if self._playing else "▶")
+
+    def _step_prev(self):
+        stride = self.combo_stride.currentData() or 1
+        cur = self.scrubber.value()
+        nxt = max(0, cur - stride)
+        self.sig_frame_changed.emit(nxt)
+
+    def _step_next(self):
+        stride = self.combo_stride.currentData() or 1
+        cur = self.scrubber.value()
+        nxt = min(self.scrubber.maximum(), cur + stride)
+        self.sig_frame_changed.emit(nxt)
+
+    def _cycle_speed(self):
+        self.speed_idx = (self.speed_idx + 1) % len(self.speeds)
+        interval, label = self.speeds[self.speed_idx]
+        self.btn_speed.setText(label)
+        self.sig_speed_changed.emit(interval)
+
+    def _toggle_mode(self):
+        self.rocker_mode = not self.rocker_mode
+        self.btn_mode.setText("🔀" if self.rocker_mode else "🔁")
+        self.btn_mode.setToolTip("Rocker mode (bounce)" if self.rocker_mode else "Loop mode")
+
+    def _on_frames_count_changed(self, idx):
+        val = self.combo_frames.itemData(idx)
+        if val:
+            self.sig_frames_count_changed.emit(val)
+
+    def _on_stride_changed(self, idx):
+        val = self.combo_stride.itemData(idx)
+        if val:
+            self.sig_stride_changed.emit(val)
+
+    def _on_scrubber_changed(self, val):
+        self.sig_frame_changed.emit(val)
+
+    def update_state(self, index, total, ts_str=""):
+        self.scrubber.blockSignals(True)
+        self.scrubber.setRange(0, max(0, total - 1))
+        self.scrubber.setValue(index)
+        self.scrubber.blockSignals(False)
+        lbl = f"Frame {index + 1} / {max(1, total)}"
+        if ts_str:
+            lbl += f"  ·  {ts_str}"
+        self.frame_label.setText(lbl)
+
+
+# ---------------------------------------------------------------------------
 # Dialog core
 # ---------------------------------------------------------------------------
 _HINT = ("Hover a sector to light it up · click to select · right-click for "
@@ -1472,18 +1674,24 @@ class _BaseMapDialog(QDialog):
         t.timeout.connect(fn)
         t.start(ms)
 
+# ---------------------------------------------------------------------------
+# MapPlayerControls is defined above _BaseMapDialog
+# ---------------------------------------------------------------------------
+
     # -- live imagery ------------------------------------------------------
     # There is no preview column: the imagery is drawn as the map itself (see
     # _MapImageryMixin), so the only chrome it needs is one caption line under
     # the map. Subclasses call this once their own chrome exists.
     def _install_caption(self):
-        """Add the source/timestamp line, directly above the bottom button row
-        (always the last item in the outer layout)."""
+        """Add the player control bar and source/timestamp line, directly above
+        the bottom button row (always the last item in the outer layout)."""
+        self.player_bar = MapPlayerControls(self)
         self.preview_cap = QLabel("")
         self.preview_cap.setWordWrap(True)
         self.preview_cap.setStyleSheet(f"color:{PAL['muted']}; font-size:11px;")
-        self.preview_cap.setMinimumHeight(28)
+        self.preview_cap.setMinimumHeight(24)
         lay = self.layout()
+        lay.insertWidget(lay.count() - 1, self.player_bar)
         lay.insertWidget(lay.count() - 1, self.preview_cap)
 
     def closeEvent(self, ev):
@@ -1679,7 +1887,7 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12):
             f"{_SLIDER_BASE}/json/{sat_id}/full_disk/{product}/latest_times.json",
             timeout=timeout, headers=_SLIDER_UA).json()
         times = sorted({int(t) for t in j.get("timestamps_int", [])
-                        if int(t) > 20150000000000}, reverse=True)[:4]
+                        if int(t) > 20150000000000}, reverse=True)[:10]
     except Exception:
         times = []
     if not times:
@@ -1785,18 +1993,16 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
                  sweep=meta["sweep"], ellps="WGS84")
         gx, gy = p(lons, lats)
         gx, gy = _np.asarray(gx), _np.asarray(gy)
-        # beyond-the-limb points come back inf or ~1e30 depending on pyproj
-        good = (_np.isfinite(gx) & _np.isfinite(gy)
-                & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
-        if good.sum() < max(8, 0.25 * good.size):
+        if not _np.isfinite(gx).all() or not _np.isfinite(gy).all():
             return None
         X = _SLIDER_H * meta["half"]
-        fx0 = (gx[good].min() + X) / (2 * X)
-        fx1 = (gx[good].max() + X) / (2 * X)
-        fy0 = (X - gy[good].max()) / (2 * X)
-        fy1 = (X - gy[good].min()) / (2 * X)
-        pw = (fx1 - fx0) * pad
-        ph = (fy1 - fy0) * pad
+        if (gx * gx + gy * gy > X * X).all():
+            return None
+        fx = (gx + X) / (2 * X)
+        fy = (X - gy) / (2 * X)
+        fx0, fx1 = max(0.0, fx.min()), min(1.0, fx.max())
+        fy0, fy1 = max(0.0, fy.min()), min(1.0, fy.max())
+        pw, ph = (fx1 - fx0) * pad, (fy1 - fy0) * pad
         box = [max(0.0, fx0 - pw), min(1.0, fx1 + pw),
                max(0.0, fy0 - ph), min(1.0, fy1 + ph)]
         if box[1] - box[0] < 1e-3 or box[3] - box[2] < 1e-3:
@@ -1807,7 +2013,7 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
 
 
 def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
-                  product=_SLIDER_DEFAULT_PRODUCT):
+                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None):
     """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
     a zoom that renders it near `target_px` wide, walking back through the last
     few timeslots if the newest one is still uploading.
@@ -1815,7 +2021,10 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
     Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None. Tile count is
     capped: SLIDER is a shared public service, and zoom 3 over a wide sector
     would be dozens of requests."""
-    tslist = _slider_latest_ts(sat_id, product)
+    if ts_override is not None:
+        tslist = [ts_override]
+    else:
+        tslist = _slider_latest_ts(sat_id, product)
     if not tslist:
         return None
     T = _slider_tile_px.get(sat_id, 678)
@@ -1940,8 +2149,8 @@ def _slider_product_for(sat_id, code):
 _LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
 
 
-def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16,
-                     product=_SLIDER_DEFAULT_PRODUCT):
+def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=12,
+                     product=_SLIDER_DEFAULT_PRODUCT, ts_override=None):
     """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
     an RGB composite…), WARPED out of the geostationary plane onto the
     plate-carrée grid a MapPanel draws on — this is what lets the embedded
@@ -1962,7 +2171,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16,
         s = math.sqrt(2_400_000.0 / (out_w * out_h))
         out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
     got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles,
-                        product=product)
+                        product=product, ts_override=ts_override)
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
@@ -1999,6 +2208,59 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=16,
         return out, ts_str
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# EUMETView (EUMETSAT's own WMS) -- the Meteosat birds' map imagery.
+# ---------------------------------------------------------------------------
+_EUMETVIEW = "https://view.eumetsat.int/geoserver/wms"
+_EUMETVIEW_LAYERS = {
+    "meteosat-0deg": ("mtg_fd:rgb_geocolour", "", "MTG-I GeoColour", "", 10),
+    "meteosat-9":    ("msg_iodc:rgb_naturalenhncd", "msg_iodc:ir108",
+                      "MSG Natural Colour", "MSG IR 10.8µm", 15),
+}
+_EUMETVIEW_SLOTS = 8
+
+
+def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
+    """Live imagery for `extent` on a plate-carrée grid, from whichever service
+    actually serves this bird, in the satellite card's currently picked
+    `product` (a card product code; None -> the bird's default view)."""
+    if sat_id in _EUMETVIEW_LAYERS:
+        return fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
+    pid, label, missing = _slider_product_for(sat_id, product)
+    got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid)
+    if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
+        got = fetch_slider_map(sat_id, extent, out_w, out_h)
+        if got is not None:
+            label, missing = "GeoColor", _PRODUCT_CARD_LABELS.get(
+                (product or "").strip(), label)
+    return (got[0], got[1], label, missing) if got else None
+
+
+def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None, num_frames=6):
+    """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
+    Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest)."""
+    if sat_id in _EUMETVIEW_LAYERS:
+        got = fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
+        return [got] if got else []
+
+    pid, label, missing = _slider_product_for(sat_id, product)
+    tslist = _slider_latest_ts(sat_id, pid)
+    if not tslist:
+        return []
+    ts_subset = sorted(tslist[:num_frames])
+    frames = []
+    for ts in ts_subset:
+        got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid, ts_override=ts)
+        if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
+            got = fetch_slider_map(sat_id, extent, out_w, out_h, ts_override=ts)
+            if got is not None:
+                lbl, miss = "GeoColor", _PRODUCT_CARD_LABELS.get((product or "").strip(), label)
+                frames.append((got[0], got[1], lbl, miss))
+        elif got is not None:
+            frames.append((got[0], got[1], label, missing))
+    return frames
 
 
 # ---------------------------------------------------------------------------
@@ -2236,6 +2498,16 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
     return (got[0], got[1], label, missing) if got else None
 
 
+def preview_product_label(sat_id, code):
+    """What the map WILL be draped in for card product `code` on `sat_id` —
+    the same answer the caption gives once the frame lands, available before
+    the fetch so the loading line can name the channel too."""
+    if sat_id in _EUMETVIEW_LAYERS:
+        hit = _EUMETVIEW_BY_CODE.get(sat_id, {}).get((code or "").strip())
+        return hit[1] if hit else _EUMETVIEW_LAYERS[sat_id][2]
+    return _slider_product_for(sat_id, code)[1]
+
+
 def _eumetsat_credit():
     """EUMETSAT license para. 6 attribution for the on-screen imagery. Verbatim
     EUMETView frames, so `modified` is False -- we draw boxes over them, we
@@ -2314,6 +2586,19 @@ class _MapImageryMixin:
     # the sky changes just spends requests on frames that haven't moved.
     _AUTO_REFRESH_S = 600.0
     _AUTO_MIN_GAP_S = 60.0   # never stack a reload on a fetch already in flight
+    # Frames already fetched this session, so stepping the Product combo back
+    # to something you just looked at (or back into a region you just left) is
+    # instant instead of another round trip. Bounded in BYTES rather than
+    # entries because the entries are whole warped rasters and their size is
+    # the panel's, not a constant: ~5 MB on a CONUS-width map and up to 10 at
+    # the 2.4 Mpx warp ceiling, so a count would mean 20 MB on one map and 60
+    # on another. They expire at _STALE_S like everything else.
+    _IMG_CACHE_BYTES = 32 << 20
+    # How long a product change waits before it actually fetches. Arrowing or
+    # scrolling through the menu walks every entry on the way past, and each
+    # step would otherwise be its own block of tiles off a shared public
+    # service -- the token check drops the RESULTS but the requests still ran.
+    _DEBOUNCE_MS = 300
 
     def _gate(self, name, thunk):
         """Run a live fetch now. The embedded panels override this to defer
@@ -2330,9 +2615,33 @@ class _MapImageryMixin:
         self._img_sig.ready.connect(self._on_imagery_ready)
         self._img_token = 0
         self._img_want = None      # what the draped imagery currently shows
+        self._img_cache = OrderedDict()   # want -> (QImage, caption, monotonic)
+        self._img_cache_lock = threading.Lock()   # filled on the fetch thread
+        self._img_pending = None   # the fetch _debounce_timer is holding back
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
         self._auto_timer.timeout.connect(self._auto_refresh)
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.timeout.connect(self._fire_pending)
+
+        # Media player animation controls
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(250)    # default 4 fps (250 ms)
+        self._anim_timer.timeout.connect(self._anim_step)
+        self._anim_frames = []               # list of (pairs, caption)
+        self._anim_idx = 0
+        self._anim_dir = 1                   # 1 or -1 for rocker mode
+        self._resume_play = False            # playback to restore after a fetch
+        self._num_frames = 12                # default playable frames count (6, 12, 24, 48, 96)
+        self._anim_stride = 1                # default interval stride (1 for all, 2, 4, 6, 12)
+        bar = getattr(self, "player_bar", None)
+        if bar is not None:
+            bar.sig_play_toggled.connect(self._on_player_play_toggled)
+            bar.sig_frame_changed.connect(self._on_player_frame_changed)
+            bar.sig_speed_changed.connect(self._on_player_speed_changed)
+            bar.sig_frames_count_changed.connect(self._on_player_frames_count_changed)
+            bar.sig_stride_changed.connect(self._on_player_stride_changed)
 
     # -- auto-reload -------------------------------------------------------
     # The map used to sit at whatever frame it fetched when you opened the tab:
@@ -2356,7 +2665,170 @@ class _MapImageryMixin:
         if (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
                 < self._AUTO_MIN_GAP_S):
             return                 # a fetch is still landing
+        # The whole point of the tick is a NEWER frame, so nothing cached
+        # survives it -- every entry is a scan cycle old by now anyway.
+        self._imagery_init()
+        with self._img_cache_lock:
+            self._img_cache.clear()
         self._refresh_imagery(force=True)
+
+    # -- already-fetched frames --------------------------------------------
+    def _cache_frame(self, key, qimg, caption):
+        """Remember a landed frame. Called ON THE FETCH THREAD (QImage is safe
+        to build and hold off the GUI thread; only QPixmap is not) — so it
+        never runs _imagery_init, whose QTimers belong to the GUI thread. The
+        only way here is through _start_imagery, which has already run it."""
+        if key is None or qimg is None \
+                or getattr(self, "_img_cache", None) is None:
+            return
+        try:
+            nbytes = int(qimg.sizeInBytes())
+        except Exception:
+            return                       # can't budget it, don't hold it
+        with self._img_cache_lock:
+            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes)
+            self._img_cache.move_to_end(key)
+            total = sum(e[3] for e in self._img_cache.values())
+            while total > self._IMG_CACHE_BYTES and len(self._img_cache) > 1:
+                total -= self._img_cache.popitem(last=False)[1][3]
+
+    def _cached_frame(self, key):
+        """(QImage, caption) for `key` if one landed recently, else None."""
+        if key is None:
+            return None
+        self._imagery_init()       # the first _refresh_imagery beats the init
+        with self._img_cache_lock:
+            hit = self._img_cache.get(key)
+            if hit is None:
+                return None
+            if time.monotonic() - hit[2] > self._STALE_S:
+                del self._img_cache[key]
+                return None
+            self._img_cache.move_to_end(key)
+            return hit[0], hit[1]
+
+    def _drape_cached(self, pairs, caption):
+        """Put a cached frame up now, superseding anything still in flight.
+        Routed through _gate like a fetch, so a hidden panel still queues it
+        (latest wins) rather than painting behind the user's back."""
+        self._imagery_init()
+        self._cancel_pending()
+
+        def _go():
+            self._img_token += 1
+            self._on_imagery_ready(pairs, caption, self._img_token)
+        self._gate("imagery", _go)
+
+    def _cancel_pending(self):
+        """Drop a settling fetch that a newer request has overtaken. Without
+        this its closure would land minutes later holding a superseded product
+        (and a rebuilt panel), and rewrite the caption from under the map."""
+        self._img_pending = None
+        t = getattr(self, "_debounce_timer", None)
+        if t is not None:
+            t.stop()
+        # Playback pauses over the gap -- the frames it is stepping through are
+        # about to be replaced -- but the INTENT survives it. Every fetch comes
+        # through here, the ten-minute auto-reload included, and an animation
+        # that stops itself while you are watching it reads as a crash. See
+        # _on_imagery_ready, which starts it again once the new loop lands.
+        at = getattr(self, "_anim_timer", None)
+        bar = getattr(self, "player_bar", None)
+        if bar is not None and getattr(bar, "_playing", False):
+            self._resume_play = True
+        if at is not None:
+            at.stop()
+        if bar is not None:
+            bar.set_playing(False)
+
+    # -- animation player handlers -----------------------------------------
+    def _on_player_play_toggled(self, playing):
+        if playing and getattr(self, "_anim_frames", None):
+            self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
+
+    def _on_player_frame_changed(self, idx):
+        frames = getattr(self, "_anim_frames", None)
+        if not frames:
+            return
+        idx = max(0, min(len(frames) - 1, idx))
+        self._anim_idx = idx
+        self._show_anim_frame(idx)
+
+    def _on_player_speed_changed(self, interval_ms):
+        self._anim_timer.setInterval(interval_ms)
+
+    def _on_player_frames_count_changed(self, count):
+        # Debounced like the product combo, and for the same reason only more
+        # so: every step of this one is a whole loop off a shared public
+        # service, and 12 -> 24 -> 48 on the way to 96 would fetch 84 frames
+        # nobody asked to see.
+        self._num_frames = count
+        self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
+
+    def _on_player_stride_changed(self, stride):
+        self._anim_stride = stride
+
+    def _anim_step(self):
+        frames = getattr(self, "_anim_frames", None)
+        if not frames:
+            self._anim_timer.stop()
+            return
+        bar = getattr(self, "player_bar", None)
+        rocker = getattr(bar, "rocker_mode", False) if bar else False
+        stride = getattr(self, "_anim_stride", 1)
+        if rocker:
+            if self._anim_idx >= len(frames) - 1:
+                self._anim_dir = -1
+            elif self._anim_idx <= 0:
+                self._anim_dir = 1
+            self._anim_idx = max(0, min(len(frames) - 1, self._anim_idx + self._anim_dir * stride))
+        else:
+            self._anim_idx = (self._anim_idx + stride) % len(frames)
+        self._show_anim_frame(self._anim_idx)
+
+    def _show_anim_frame(self, idx):
+        frames = getattr(self, "_anim_frames", None)
+        if not frames or idx < 0 or idx >= len(frames):
+            return
+        frame = frames[idx]
+        if isinstance(frame, tuple) and len(frame) >= 2:
+            pairs, caption = frame[0], frame[1]
+            for panel, qimg in (pairs or []):
+                if panel is None or getattr(panel, "_cancelled", False):
+                    continue
+                try:
+                    panel.set_imagery(qimg)
+                except RuntimeError:
+                    pass
+            if caption:
+                self._set_caption(base=caption)
+            bar = getattr(self, "player_bar", None)
+            if bar is not None:
+                ts = ""
+                if caption:
+                    parts = caption.split(" · ")
+                    if len(parts) >= 2:
+                        ts = parts[1]
+                bar.update_state(idx, len(frames), ts_str=ts)
+
+    def _fetch_soon(self, worker, loading, debounce_ms=0):
+        """_start_imagery, optionally after `debounce_ms` of quiet. Only the
+        latest request survives the wait — see _DEBOUNCE_MS."""
+        self._imagery_init()
+        self._cancel_pending()
+        if not debounce_ms:
+            self._start_imagery(worker, loading)
+            return
+        self._img_pending = (worker, loading)
+        self._set_caption(base=loading)     # say so now, not in 300 ms
+        self._debounce_timer.start(int(debounce_ms))
+
+    def _fire_pending(self):
+        pend, self._img_pending = self._img_pending, None
+        if pend is not None:
+            self._start_imagery(*pend)
 
     def _start_imagery(self, worker, loading="Loading current imagery…"):
         """Run `worker(token)` off-thread; it returns (pairs, caption) where
@@ -2382,7 +2854,12 @@ class _MapImageryMixin:
                     print("[sector_map] imagery fetch failed:", file=sys.stderr)
                     traceback.print_exc()
                     out = ([], f"Live imagery unavailable ({type(e).__name__}).")
-                pairs, cap = out or ([], "Live imagery unavailable.")
+                if isinstance(out, list) and out and isinstance(out[0], tuple) and len(out[0]) >= 2:
+                    pairs, cap = out, ""
+                elif isinstance(out, tuple) and len(out) == 2:
+                    pairs, cap = out
+                else:
+                    pairs, cap = [], "Live imagery unavailable."
                 try:
                     sig.ready.emit(pairs, cap, token)
                 except Exception:
@@ -2422,15 +2899,21 @@ class _MapImageryMixin:
             self.readout.isVisible()            # touch: raises if deleted
         except RuntimeError:
             return
-        for panel, qimg in (pairs or []):
-            if panel is None or getattr(panel, "_cancelled", False):
-                continue                        # a rebuild replaced that map
-            try:
-                panel.set_imagery(qimg)
-            except RuntimeError:
-                pass                            # scene.clear() beat us to it
-        if caption:
-            self._set_caption(base=caption)
+        if isinstance(pairs, list) and pairs and isinstance(pairs[0], tuple) and len(pairs[0]) >= 2 and isinstance(pairs[0][0], list):
+            self._anim_frames = pairs
+        else:
+            self._anim_frames = [(pairs, caption)]
+        self._anim_idx = len(self._anim_frames) - 1
+        self._show_anim_frame(self._anim_idx)
+        # Pick playback back up if a fetch interrupted it (_cancel_pending).
+        # Only once there is a loop to run: a cached single frame is the bridge
+        # to one, not one, and starting on it would just tick in place.
+        if getattr(self, "_resume_play", False) and len(self._anim_frames) > 1:
+            self._resume_play = False
+            bar = getattr(self, "player_bar", None)
+            if bar is not None:
+                bar.set_playing(True)
+            self._anim_timer.start()
 
     # -- caption line under the map ----------------------------------------
     # Two independent authors: the imagery fetch (source + timestamp) and the
@@ -2711,16 +3194,19 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     def set_product(self, code, refresh=True):
         """Drape the map in `code` (a satellite-card product code). Returns
         whether it changed; `refresh=False` adopts it without fetching, for a
-        caller about to trigger a rebuild that fetches anyway."""
+        caller about to trigger a rebuild that fetches anyway.
+
+        The fetch settles first (_DEBOUNCE_MS): this is the one path a user can
+        fire a dozen times a second, by holding an arrow key on the menu."""
         code = (code or "").strip() or None
         if code == self._product_code:
             return False
         self._product_code = code
         if refresh:
-            self._refresh_imagery(force=True)
+            self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
         return True
 
-    def _refresh_imagery(self, force=False):
+    def _refresh_imagery(self, force=False, debounce_ms=0):
         bird = self.bird_combo.currentText()
         panel = self._geo_panel
         if panel is None:
@@ -2746,54 +3232,50 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 and getattr(self, "_img_panel", None) is panel):
             return
         self._img_want, self._img_panel = want, panel
+        # Seen this one recently? Put that frame straight back up, so stepping
+        # through the product menu and back never leaves the LAST channel on
+        # screen while the new one loads.
+        #
+        # It does not end there any more: what the cache holds is one still,
+        # and what the player holds is a loop. Returning early would quietly
+        # drop the animation to a single frame -- play would do nothing and the
+        # scrubber would read "1 / 1" -- so the still is a bridge and the loop
+        # is fetched behind it. That also keeps the two honest with each other:
+        # the frames the player scrubs always came from one fetch.
+        hit = self._cached_frame(want)
+        loading = (f"Loading {bird} · "
+                   f"{preview_product_label(ids[0], product)}…")
+        if hit is not None:
+            self._drape_cached([(panel, hit[0])], hit[1])
+            loading = f"{hit[1]}  ·  loading the loop…"
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
         def _work(_token):
-            merged, ts, used, sources, unavail = None, "", [], [], []
-            for sid in ids:
-                got = fetch_map_imagery(sid, ext, out_w, out_h, product)
-                if not got:
-                    continue
-                arr, stamp, source, no_prod = got
-                used.append(sid)
-                sources.append(source)
-                if no_prod:
-                    unavail.append(f"no live {no_prod} on {sid}")
-                ts = ts or stamp
-                if merged is None:
-                    merged = arr
-                else:
-                    # Second disk fills only what the first couldn't see: the
-                    # composite birds' maps run past one satellite's limb.
-                    gap = merged[:, :, 3] == 0
-                    merged[gap] = arr[gap]
-            if merged is None:
+            n_frames = getattr(self, "_num_frames", 12)
+            raw_loop = fetch_map_imagery_loop(ids[0], ext, out_w, out_h, product, num_frames=n_frames)
+            if not raw_loop:
                 return ([], "Live imagery unavailable right now.")
-            # dict.fromkeys: both disks of a composite normally report the same
-            # product, and "GeoColor + GeoColor" reads as a bug.
-            cap = (f"{bird} \u00b7 {' + '.join(dict.fromkeys(sources))} \u00b7 "
-                   f"{ts}{_frame_age_note(ts)}")
-            missing = [i for i in ids if i not in used]
-            if len(used) > 1:
-                cap += "  \u00b7  blended at the limb"
-            elif missing:
-                cap += f"  \u00b7  {used[0]} only ({', '.join(missing)} unavailable)"
-            if unavail:
-                # The picked channel has no preview here and the default view
-                # was drawn instead. Say it: a map draped in the wrong channel
-                # looks exactly like a map draped in the right one.
-                cap += "  \u00b7  " + ", ".join(unavail)
-            elif _mostly_dark(merged):
-                # A daylight channel over the night side is black, and Generate
-                # would render it black too -- but on a picker that reads as a
-                # failed fetch unless the caption owns it.
-                cap += "  \u00b7  night side \u2014 this channel is dark now"
-            if any(s in _EUMETVIEW_LAYERS for s in used):
-                cap += "\n" + _eumetsat_credit()
-            return ([(panel, _qimage_from_array(merged))], cap)
+            frames_out = []
+            for arr, ts, source, no_prod in raw_loop:
+                cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
+                if no_prod:
+                    cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
+                elif _mostly_dark(arr):
+                    cap += "  \u00b7  night side \u2014 this channel is dark now"
+                if ids[0] in _EUMETVIEW_LAYERS:
+                    cap += "\n" + _eumetsat_credit()
+                qimg = _qimage_from_array(arr)
+                frames_out.append(([(panel, qimg)], cap))
+            if frames_out:
+                last_qimg, last_cap = frames_out[-1][0][0][1], frames_out[-1][1]
+                self._cache_frame(want, last_qimg, last_cap)
+            return frames_out
 
-        self._start_imagery(_work, loading=f"Loading {bird} imagery\u2026")
+        # Name the channel while it loads, not just the bird: with the product
+        # combo driving the map, "Loading GOES-East imagery" under a map that
+        # still shows the LAST product doesn't say which one you're waiting on.
+        self._fetch_soon(_work, debounce_ms=debounce_ms, loading=loading)
 
     # -- live mesoscale-floater positions (fetched off-thread from S3) -----
     def _start_meso_fetch(self, bird):
@@ -3251,7 +3733,7 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._rv_lock = threading.Lock()
         self._refresh_imagery()
 
-    def _refresh_imagery(self, force=False):
+    def _refresh_imagery(self, force=False, debounce_ms=0):
         main = getattr(self, "_main", None)
         if main is None:
             self._img_landed = True     # no map to drape; nothing to wait for
@@ -3283,26 +3765,53 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 "US, RainViewer elsewhere." if not region else "")
 
         def _work(token):
-            got = self._fetch_rv_mosaic(ext, zoom)
-            if got is None:
+            n_frames = getattr(self, "_num_frames", 12)
+            mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames)
+            if not mosaics:
                 return ([], "RainViewer returned no recent frames.")
-            self._rv_cache, self._rv_time = got, time.monotonic()
-            lon_c, lat_c, rgba, ts = got
-            arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
-                                          lon_c, lat_c, ext, out_w, out_h)
-            if arr is None:
+            self._fill_insets(token)
+            frames_loop = []
+            for lon_c, lat_c, rgba, ts in mosaics:
+                arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
+                                              lon_c, lat_c, ext, out_w, out_h)
+                if arr is not None:
+                    cap = (f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
+                           f"sector boxes.{tail}")
+                    frames_loop.append(([(main, _qimage_from_array(arr))], cap))
+            if not frames_loop:
                 return ([], "Live echoes unavailable right now.")
-            # Deliver the main map NOW and let the OCONUS insets land behind it
-            # -- holding it back for their fetches would leave the map the user
-            # is actually looking at empty for seconds.
-            self._emit_imagery(
-                [(main, _qimage_from_array(arr))],
-                f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
-                f"sector boxes.{tail}", token)
-            self._fill_insets(token)      # US index only; no insets elsewhere
-            return ([], "")               # everything already delivered
+            return frames_loop
 
-        self._start_imagery(_work, loading="Loading current echoes\u2026")
+        # Debounced on the same terms as the satellite side, and RainViewer is
+        # the one that publishes a hard ceiling \u2014 walking the frame-count combo
+        # would spend a whole mosaic loop per step on the way past.
+        self._fetch_soon(_work, debounce_ms=debounce_ms,
+                         loading="Loading current echoes\u2026")
+
+    @staticmethod
+    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6):
+        """Worker-thread helper: fetch recent `num_frames` RainViewer mosaics covering `extent` at `zoom`.
+        Returns list of (lon_centres, lat_centres, rgba, ts_str) or []."""
+        import datetime as _dt
+        import numpy as _np
+        import radar_world as _rw
+        man = _rw.fetch_manifest()
+        host = man.get("host", "")
+        frames = ((man.get("radar") or {}).get("past") or [])
+        if not host or not frames:
+            return []
+        recent = frames[-num_frames:]
+        out = []
+        for fr in recent:
+            ts = _dt.datetime.fromtimestamp(
+                fr.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            try:
+                lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent, zoom)
+                out.append((_np.asarray(lon_c, dtype=float),
+                            _np.asarray(lat_c, dtype=float), rgba, ts))
+            except Exception:
+                pass
+        return out
 
     def _fill_insets(self, token):
         """Drape the OCONUS insets (Alaska / Hawaii / PR / Guam), each from its
@@ -3725,7 +4234,10 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
                 and self.bird_combo.findText(bird) >= 0:
             self.bird_combo.setCurrentText(bird)      # fires _rebuild -> fetch
         elif product_changed:
-            self._refresh_imagery(force=True)
+            # Debounced, because this is the combo a held arrow key walks: a
+            # bird or sector change is one deliberate act, a product change can
+            # be fifteen on the way to the one you wanted.
+            self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
         self.show_sector(key, label)
 
     def show_sector(self, key, label):
