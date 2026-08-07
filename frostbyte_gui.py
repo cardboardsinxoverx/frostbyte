@@ -1281,6 +1281,9 @@ SCRIPT_FILES = {
     "tc_recon": "tc_recon.py",
 }
 
+# The output root as it stood at import. Settings → Output folder can move it
+# mid-session, so anything that RUNS later must read fb_paths.OUTPUT_DIR rather
+# than this constant, which does not follow the change.
 OUTPUT_DIR = fb_paths.OUTPUT_DIR
 try:
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -6008,6 +6011,20 @@ class WeatherLauncherApp(QMainWindow):
                   avail.y() + (avail.height() - h) // 2)
 
     def closeEvent(self, ev):
+        # A folder move is the one background job that is touching files the
+        # user already has. It runs on a daemon thread, so quitting stops it
+        # where it stands — ask first, and say what stopping it leaves behind.
+        if getattr(self, "_output_move_running", False):
+            if QMessageBox.question(
+                    self, "Still moving your maps",
+                    "FrostByte is still moving files to your new output "
+                    "folder.\n\nClosing now stops it partway: what has already "
+                    "moved is in the new folder and the rest stays in the old "
+                    "one. Nothing is lost either way.\n\nClose anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                ev.ignore()
+                return
         self._save_ui_state()
         self._kill_all_jobs()
         # The bathymetry map server is not a job, so _kill_all_jobs never sees
@@ -6055,17 +6072,21 @@ class WeatherLauncherApp(QMainWindow):
 
     def _open_output_folder(self):
         """Open the folder where maps + a-deck .dat files are saved, in the OS file
-        browser. Same cross-platform idiom the guide/anim openers use."""
+        browser. Same cross-platform idiom the guide/anim openers use.
+
+        Reads fb_paths at call time, not the module constant, so it follows the
+        folder the user picked in Settings without a restart."""
+        out = fb_paths.OUTPUT_DIR
         try:
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
+            os.makedirs(out, exist_ok=True)
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", OUTPUT_DIR])
+                subprocess.run(["open", out])
             elif os.name == "nt":
-                os.startfile(OUTPUT_DIR)  # type: ignore[attr-defined]
+                os.startfile(out)  # type: ignore[attr-defined]
             else:
-                subprocess.run(["xdg-open", OUTPUT_DIR])
+                subprocess.run(["xdg-open", out])
         except Exception as e:
-            print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
+            print(f"[GUI] could not open output folder {out}: {e}")
 
     # --- preview scratch: look first, keep on purpose -----------------------
     # A render used to land in the output tree whether or not it was any good,
@@ -6135,7 +6156,9 @@ class WeatherLauncherApp(QMainWindow):
         same folder, same name, and the Folder button lands on it."""
         src = os.path.abspath(path)
         rel = os.path.relpath(src, PREVIEW_ROOT)
-        dst = os.path.join(OUTPUT_DIR, rel)
+        # fb_paths at call time, not the module constant: a preview kept after
+        # the output folder was changed in Settings belongs in the NEW folder.
+        dst = os.path.join(fb_paths.OUTPUT_DIR, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.isdir(src):
             shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -6177,6 +6200,126 @@ class WeatherLauncherApp(QMainWindow):
                     _drop_if_stale(top)
         except (OSError, FileNotFoundError):
             pass                          # no scratch yet, or one we can't read
+
+    @staticmethod
+    def _empty_scratch():
+        """Delete everything inside PREVIEW_ROOT. Returns how many top-level
+        entries resisted.
+
+        The folder itself stays: a run about to start expects to find it (and
+        _job_out_root makes it again if not) — what matters is that it is empty.
+        Symlinks are unlinked rather than followed, so a scratch someone has
+        pointed at their own folder can't take that folder's contents with it."""
+        failed = 0
+        try:
+            entries = os.listdir(PREVIEW_ROOT)
+        except OSError:
+            return 0                      # no scratch yet, or one we can't read
+        for name in entries:
+            path = os.path.join(PREVIEW_ROOT, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+            except OSError:
+                failed += 1
+        return failed
+
+    def _refresh_scratch_status(self):
+        """Say how much is sitting in the scratch, so Clear is a decision and
+        not a guess.
+
+        Counted on a worker thread: an animation leaves a few thousand frames
+        behind, and opening Settings must not wait on a walk of them."""
+        lbl = getattr(self, "scratch_status_label", None)
+        if lbl is None:
+            return
+
+        def _show(files, total, complete):
+            if not files:
+                lbl.setText("Nothing waiting in the scratch right now.")
+                return
+            count = f"{files:,}" if complete else f"at least {files:,}"
+            size = ("" if not total else
+                    f", {self._fmt_bytes(total)}{'' if complete else '+'}")
+            lbl.setText(f"{count} unsaved file{'' if files == 1 else 's'}{size} "
+                        f"in {PREVIEW_ROOT}")
+
+        def _thread():
+            try:
+                files, total, complete = self._scan_tree(PREVIEW_ROOT)
+            except OSError:
+                files, total, complete = 0, 0, True
+            self.sig_invoke.emit(lambda: _show(files, total, complete))
+
+        threading.Thread(target=_thread, daemon=True).start()
+
+    def _clear_preview_scratch(self):
+        """Empty the preview scratch now rather than waiting for the sweep.
+
+        Everything in there is by definition a render nobody pressed Save on, so
+        the output tree is untouched — but it is still a delete of files someone
+        might still want, so it happens on a Yes and on nothing else."""
+        # A render in flight is writing into the scratch this second; pulling the
+        # folder out from under it would destroy the result it is halfway through.
+        if [c for c in getattr(self, "_job_cards", [])
+                if not getattr(c, "done", True) and not getattr(c, "cancelled", False)]:
+            self._info("Renders are still running",
+                       "The preview scratch is where a running render writes, so "
+                       "it can't be cleared right now. Try again once the jobs in "
+                       "the panel have finished.")
+            return
+        files, total, complete = self._scan_tree(PREVIEW_ROOT)
+        if not files:
+            self._flash_status("The preview scratch is already empty.")
+            self._refresh_scratch_status()
+            return
+        # The slides on the deck are the ones a user can still see and save, so
+        # they get counted by name rather than folded into the file total.
+        unkept = sum(
+            1 for d in self._results if not d.get("saved") and self._is_preview_path(
+                d.get("dir") if d.get("kind") == "anim" else d.get("path")))
+        count = f"{files:,}" if complete else f"at least {files:,}"
+        size = ("" if not total else
+                f" ({self._fmt_bytes(total)}{'' if complete else '+'})")
+        warn = ("" if not unkept else
+                f"\n\n{unkept} result{'' if unkept == 1 else 's'} on the Preview "
+                f"deck {'has' if unkept == 1 else 'have'} not been saved yet — "
+                "press 💾 Save on the ones you want first, because this deletes "
+                "the files behind them.")
+        if QMessageBox.question(
+                self, "Clear the preview scratch?",
+                f"{count} unsaved file{'' if files == 1 else 's'}{size} are in "
+                f"FrostByte's preview scratch:\n{PREVIEW_ROOT}\n\nDelete them?\n\n"
+                "Charts you already saved live in your output folder and are not "
+                "touched." + warn,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._scratch_clear_btn.setEnabled(False)
+        self.scratch_status_label.setText("Clearing the scratch…")
+
+        def _done(failed):
+            self._scratch_clear_btn.setEnabled(True)
+            # A slide whose file just went away loses its 💾 Save button rather
+            # than offering a copy that would fail.
+            self._update_deck_nav()
+            self._refresh_scratch_status()
+            if failed:
+                self._error(f"{failed:,} item{'' if failed == 1 else 's'} could "
+                            f"not be deleted and are still in:\n{PREVIEW_ROOT}",
+                            title="Preview scratch")
+                return
+            freed = ("" if not total else
+                     f" — {self._fmt_bytes(total)}{'' if complete else '+'} freed")
+            self._flash_status(f"Preview scratch cleared{freed}.")
+
+        def _thread():
+            failed = self._empty_scratch()
+            self.sig_invoke.emit(lambda: _done(failed))
+
+        threading.Thread(target=_thread, daemon=True).start()
 
     def _save_current_result(self):
         """💾 Save: keep the slide on screen. Animations keep their whole frames
@@ -8006,10 +8149,53 @@ class WeatherLauncherApp(QMainWindow):
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
 
+        # ⛶ Full pane: the map takes the whole tab, controls and Jobs dock
+        # folded away, without the preview becoming a window of its own. Both
+        # panels start where the last session left them.
+        self.sat_map_panel.enable_expand([self.sat_card],
+                                         self._set_preview_full_pane)
+        self.radar_map_panel.enable_expand([self.radar_card],
+                                           self._set_preview_full_pane)
+        if getattr(self, "_map_full_pane", False):
+            self.sat_map_panel.expand_btn.setChecked(True)
+            self.radar_map_panel.expand_btn.setChecked(True)
+
         # Seed the panels with the cards' current selections so the live
         # preview shows the right sector from the very first tab open.
         self._sync_sat_panel()
         self._sync_radar_panel()
+
+    def _set_preview_full_pane(self, on):
+        """Fold the Jobs dock away while a map panel is expanded, and put it
+        back the way it was after — a dock the user had already collapsed
+        stays collapsed, and its OWN saved setting is never overwritten by
+        this: full pane borrows the space, it doesn't take it.
+
+        Both panels move together. The two sub-tabs are one preview as far as
+        the forecaster is concerned, and a Radar tab that had to be expanded
+        separately just means finding the same button twice."""
+        on = bool(on)
+        if getattr(self, "_full_pane_sync", False):
+            return                      # the other panel, following this one
+        self._full_pane_sync = True
+        try:
+            for attr in ("sat_map_panel", "radar_map_panel"):
+                btn = getattr(getattr(self, attr, None), "expand_btn", None)
+                if btn is not None and btn.isChecked() != on:
+                    btn.setChecked(on)
+            if on:
+                self._jobs_was_collapsed = self._jobs_collapsed
+                self._set_jobs_collapsed(True, save=False)
+            else:
+                self._set_jobs_collapsed(
+                    getattr(self, "_jobs_was_collapsed", False), save=False)
+            self._map_full_pane = on
+            try:
+                self._update_config(map_full_pane=on)
+            except Exception:
+                pass                    # persistence is best-effort
+        finally:
+            self._full_pane_sync = False
 
     _DEFAULT_SAT_BIRD = "GOES-East (GOES-19)"
 
@@ -8047,10 +8233,15 @@ class WeatherLauncherApp(QMainWindow):
         launcher by at most the seconds below and never blocks it. Whatever
         hasn't landed by then finishes behind the open window exactly as before.
         """
-        # (status line, panel attribute, own cap, bar milestone). The caps are
-        # measured cold, over the whole bird menu: RainViewer's mosaic lands in
-        # ~2 s and every SLIDER bird in ~5 s, so the leashes are set where a
-        # normal launch never reaches them. What they exist for is the
+        # (status line, panel attribute, own cap, bar milestone). What each
+        # wait is waiting for is the FIRST FRAME, not the finished loop: the
+        # satellite panel paints the newest still and then fills the animation
+        # in behind it (sector_map's _refresh_imagery), so a launch spends
+        # about five seconds here instead of the half-minute a dozen tile
+        # blocks take. The caps are measured cold, over the whole bird menu:
+        # RainViewer's mosaic lands in ~2 s and every SLIDER bird in ~5, so the
+        # leashes are set where a normal launch never reaches them. What they
+        # exist for is the
         # EUMETView birds (19 s to well past two minutes, erratic) — the app no
         # longer OPENS on one (_reset_slow_startup_bird), but it can still be
         # the live selection on a relaunch, and a bad day upstream must not be
@@ -8146,6 +8337,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
+        # Kept so the map panel below can fold it away — see enable_expand.
+        self.sat_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
@@ -8692,6 +8885,8 @@ class WeatherLauncherApp(QMainWindow):
         warnings), everything else radar_mrms.py; a map-drawn custom box goes
         to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
+        # Kept so the map panel below can fold it away — see enable_expand.
+        self.radar_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
@@ -10872,6 +11067,12 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
+        # Where finished maps are filed. "" means "wherever fb_paths would put
+        # them" — the in-tree output/ on a dev checkout, Documents/FrostByte on
+        # an installed app. fb_paths reads this same key itself, so it is
+        # already reflected in fb_paths.OUTPUT_DIR by the time we get here; what
+        # is kept here is only what the Settings field shows and writes back.
+        self.output_dir_pref = str(data.get("output_dir", "") or "")
         # Look before you keep. On by default: a render is worth seeing before
         # it is worth filing, and the old behavior filled the output tree with
         # every attempt. Off sends runs straight to the output tree, exactly as
@@ -10883,6 +11084,11 @@ class WeatherLauncherApp(QMainWindow):
         # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
         self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Whether the Satellite & Radar map panels open filling their tab. Kept
+        # because it is how someone works, not a per-session look: having to
+        # reclaim the pane on every relaunch is the same annoyance the jobs
+        # dock had before its state was saved.
+        self._map_full_pane = bool(data.get("map_full_pane", False))
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and
@@ -11645,6 +11851,59 @@ class WeatherLauncherApp(QMainWindow):
             lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
 
+        # --- Output folder ---------------------------------------------------
+        oframe = QFrame(); oframe.setObjectName("Surface")
+        oframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        ov = QVBoxLayout(oframe); ov.setContentsMargins(12, 12, 12, 12)
+        otitle = QLabel("Output folder  —  where your finished maps are filed")
+        otitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        ov.addWidget(otitle)
+        odesc = QLabel(
+            "Every rendered map, animation and data file lands here, sorted into "
+            "one folder per product and per day.\n"
+            "  •  Point it at a big drive, a network share, or a folder your "
+            "other software already watches\n"
+            "  •  Applies to everything from the next run on — products launched "
+            "here, scheduled batches, and command-line runs alike\n"
+            "  •  Change it and FrostByte offers to bring the maps already in "
+            "the old folder along, keeping every folder and filename as it is\n"
+            "  •  Leave it empty for the default folder")
+        odesc.setObjectName("Muted")
+        ov.addWidget(odesc)
+
+        orow = _hrow(ov)
+        olab = QLabel("Save maps to"); olab.setFixedWidth(120); orow.addWidget(olab)
+        self.settings_output_entry = _entry(width=420,
+                                            text=getattr(self, "output_dir_pref", ""))
+        self.settings_output_entry.setPlaceholderText(fb_paths.OUTPUT_DIR)
+        orow.addWidget(self.settings_output_entry, 1)
+        obrowse = _btn("Browse…", self._browse_output_dir, width=110, kind="outline")
+        orow.addWidget(obrowse)
+
+        obtns = _hrow(ov)
+        osave = _btn("Save", self._save_output_dir, width=90)
+        obtns.addWidget(osave)
+        odef = _btn("Use default", self._reset_output_dir, width=120)
+        odef.setStyleSheet(f"background:{C('surface_high')};")
+        obtns.addWidget(odef)
+        obtns.addStretch(1)
+        obtns.addWidget(_btn("Open folder", self._open_output_folder, width=130,
+                             kind="outline"))
+        # Held so a move in progress can lock the panel: changing the folder
+        # again halfway through one would leave files in three places.
+        self._output_btns = [obrowse, osave, odef]
+
+        self.output_status_label = QLabel("")
+        ov.addWidget(self.output_status_label)
+        ofooter = QLabel("A folder that stops being reachable — an unplugged drive, "
+                         "a share that isn't mounted — falls back to the default "
+                         "folder for that run, so a render is never lost.")
+        ofooter.setObjectName("Faint")
+        ov.addWidget(ofooter)
+        lay.addWidget(oframe)
+        self._refresh_output_status()
+
         # --- Preview before saving ------------------------------------------
         vframe = QFrame(); vframe.setObjectName("Surface")
         vframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
@@ -11670,9 +11929,34 @@ class WeatherLauncherApp(QMainWindow):
             "Show renders in the app first, save the ones I want")
         self.preview_first_switch.setChecked(self.preview_first)
         vv.addWidget(self.preview_first_switch)
+
+        # Emptying the scratch by hand. The automatic sweep only takes what is
+        # already older than PREVIEW_KEEP_DAYS, which is no help to someone who
+        # just built forty animations this afternoon and wants the disk back.
+        self.scratch_status_label = QLabel("")
+        self.scratch_status_label.setObjectName("Muted")
+        vv.addWidget(self.scratch_status_label)
+        srow = _hrow(vv)
+        self._scratch_clear_btn = _btn("Clear scratch now",
+                                       self._clear_preview_scratch, width=160,
+                                       kind="outline")
+        srow.addWidget(self._scratch_clear_btn)
+        srow.addStretch(1)
+        sfooter = QLabel("Clearing deletes only what you never saved. Charts you "
+                         "pressed 💾 Save on are copies in your output folder and "
+                         "stay exactly where they are.")
+        sfooter.setObjectName("Faint")
+        vv.addWidget(sfooter)
+
         lay.addWidget(vframe)
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.preview_first_switch.toggled.connect(self._save_preview_pref)
+        self._refresh_scratch_status()
+        # Re-count whenever Settings comes to the front: the number goes stale
+        # the moment the next render lands in the scratch.
+        self.tabs.currentChanged.connect(
+            lambda i: self._refresh_scratch_status()
+            if self._tab_name(i) == "Settings" else None)
 
         # --- Satellite pre-fetch (background cache warming) -----------------
         pframe = QFrame(); pframe.setObjectName("Surface")
@@ -12071,6 +12355,294 @@ class WeatherLauncherApp(QMainWindow):
             if on else
             "Renders will go straight to your output folder.")
 
+    # --- output folder (Settings) ------------------------------------------
+    # The setting itself lives in settings.json and is read by fb_paths, not by
+    # the GUI, so it reaches every product the same way however it was started.
+    # What these do is validate the pick, persist it, and re-resolve the root so
+    # the change lands on the next run instead of the next launch.
+    def _browse_output_dir(self):
+        start = self.settings_output_entry.text().strip() or fb_paths.OUTPUT_DIR
+        picked = QFileDialog.getExistingDirectory(
+            self, "Choose where to save your maps", start)
+        if picked:
+            self.settings_output_entry.setText(picked)
+            self._save_output_dir()
+
+    def _save_output_dir(self):
+        """File finished maps under the folder in the field (empty = default).
+
+        The folder is checked HERE, where there is someone to tell, rather than
+        at the end of a ten-minute animation with nowhere to put the result."""
+        raw = self.settings_output_entry.text().strip()
+        picked = os.path.abspath(os.path.expanduser(raw)) if raw else ""
+        if picked:
+            try:
+                os.makedirs(picked, exist_ok=True)
+            except OSError as e:                          # noqa: BLE001
+                self._error(f"Could not use that folder:\n{picked}\n\n{e}",
+                            title="Output folder")
+                return
+            if not os.access(picked, os.W_OK):
+                self._error(f"FrostByte can't write to:\n{picked}\n\n"
+                            "Pick a folder you own, or fix its permissions.",
+                            title="Output folder")
+                return
+            if self._is_preview_path(picked):
+                self._error(
+                    "That's FrostByte's preview scratch, which is swept "
+                    f"automatically — maps filed there would be deleted after "
+                    f"{PREVIEW_KEEP_DAYS} days. Pick another folder.",
+                    title="Output folder")
+                return
+        try:
+            self._update_config(output_dir=picked)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        was = fb_paths.OUTPUT_DIR
+        self.output_dir_pref = picked
+        now = fb_paths.refresh_output_dir()
+        self.settings_output_entry.setPlaceholderText(now)
+        self._refresh_output_status()
+        self._flash_status(f"Maps will be saved to {now}")
+        # Normally the folder we might move FROM is the one we just left. When
+        # an earlier change could not offer the move yet (a render was running),
+        # that folder is remembered instead, so pressing Save again once the
+        # jobs finish still brings the maps over — which is exactly what that
+        # message told the user to do.
+        src = getattr(self, "_pending_move_from", "") or was
+        self._pending_move_from = ""
+        if os.path.abspath(src) != os.path.abspath(now):
+            self._offer_output_migration(src, now)
+
+    def _reset_output_dir(self):
+        """Back to the folder FrostByte picks on its own."""
+        self.settings_output_entry.clear()
+        self._save_output_dir()
+
+    # --- moving what the old folder already holds ---------------------------
+    # Changing the folder only redirects what comes NEXT, which leaves a user's
+    # maps split across two places. So the change offers to bring the old ones
+    # along. It is an offer and never a default: a move is the one thing here
+    # that touches files someone already has, so it happens on a Yes and on
+    # nothing else.
+    _MIGRATE_SCAN_SECONDS = 2.0     # cap on the "how much is there" walk
+
+    @staticmethod
+    def _fmt_bytes(n):
+        for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+            if n >= size:
+                return f"{n / size:.1f} {unit}"
+        return f"{n} bytes"
+
+    @classmethod
+    def _scan_tree(cls, root):
+        """(files, bytes, complete) for everything under `root`.
+
+        Time-capped: a folder on a slow network share must not freeze the
+        window while it is counted. `complete` False means the dialog says
+        "at least" rather than a number it did not finish earning."""
+        files = total = 0
+        deadline = time.time() + cls._MIGRATE_SCAN_SECONDS
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                files += 1
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+            if time.time() > deadline:
+                return files, total, False
+        return files, total, True
+
+    @staticmethod
+    def _nested(a, b):
+        """True if either path contains the other (or they are the same)."""
+        a, b = os.path.abspath(a), os.path.abspath(b)
+        try:
+            return os.path.commonpath([a, b]) in (a, b)
+        except ValueError:                   # different drive on Windows
+            return False
+
+    def _offer_output_migration(self, old_root, new_root):
+        """Ask whether to bring the maps in `old_root` over to `new_root`."""
+        if not os.path.isdir(old_root) or self._nested(old_root, new_root):
+            # Nested roots have no sane move: the destination is inside the
+            # source (it would swallow itself) or the reverse.
+            return
+        # A folder full of the user's own things is not FrostByte's to empty.
+        # Reachable only by typing one of these in by hand — the default output
+        # folder is Documents/FrostByte, never Documents itself — but one Yes
+        # would rearrange somebody's whole home directory, so it is not offered.
+        home = os.path.expanduser("~")
+        personal = {os.path.abspath(home)}
+        for sub in ("Documents", "Desktop", "Downloads", "Pictures"):
+            personal.add(os.path.abspath(os.path.join(home, sub)))
+        try:
+            from platformdirs import user_documents_dir
+            personal.add(os.path.abspath(user_documents_dir()))
+        except Exception:                                 # noqa: BLE001
+            pass
+        if os.path.abspath(old_root) in personal:
+            self._flash_status(
+                f"Maps will be saved to {new_root} — what's already in "
+                f"{old_root} was left alone.")
+            return
+        # A render in flight is still writing into the old folder; moving it out
+        # from under the job would land half a product in each place.
+        if [c for c in getattr(self, "_job_cards", [])
+                if not getattr(c, "done", True) and not getattr(c, "cancelled", False)]:
+            self._pending_move_from = old_root        # so Save can pick it up later
+            self._info("Maps stay put for now",
+                       f"New maps will go to:\n{new_root}\n\nThere are jobs "
+                       f"running, so the maps already in:\n{old_root}\nwere "
+                       "left where they are. Save the folder again once the "
+                       "jobs finish to move them over.")
+            return
+        files, total, complete = self._scan_tree(old_root)
+        if not files:
+            return                            # nothing there to bring along
+        count = f"{files:,}" if complete else f"at least {files:,}"
+        size = ("" if not total else
+                f" ({self._fmt_bytes(total)}{'' if complete else '+'})")
+        if QMessageBox.question(
+                self, "Move your existing maps?",
+                f"{count} file{'' if files == 1 else 's'}{size} are in your old "
+                f"output folder:\n{old_root}\n\nMove them to the new one?\n"
+                f"{new_root}\n\nFolders and filenames are kept exactly as they "
+                "are. Anything already in the new folder under the same name is "
+                "left alone — nothing is overwritten.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self._flash_status(f"Left them in {old_root}. New maps go to {new_root}.")
+            return
+        self._start_output_migration(old_root, new_root, files)
+
+    def _start_output_migration(self, old_root, new_root, expected):
+        """Move the old folder's contents on a worker thread, with progress."""
+        self._output_move_running = True      # closeEvent asks before killing it
+        for b in getattr(self, "_output_btns", []):
+            b.setEnabled(False)
+        self.output_status_label.setText(f"Moving 0 of {expected:,} files…")
+
+        def _progress(done):
+            self.sig_invoke.emit(lambda: self.output_status_label.setText(
+                f"Moving {done:,} of {expected:,} files…"))
+
+        def _work():
+            try:
+                return self._move_tree(old_root, new_root, progress=_progress)
+            except Exception as e:                        # noqa: BLE001
+                return e
+
+        def _done(result):
+            self._output_move_running = False
+            for b in getattr(self, "_output_btns", []):
+                b.setEnabled(True)
+            self._refresh_output_status()
+            if isinstance(result, Exception):
+                self._error(f"Could not move your maps:\n{result}\n\nThey are "
+                            f"still in {old_root}.", title="Output folder")
+                return
+            moved, skipped, failed = result
+            note = f"Moved {moved:,} file{'' if moved == 1 else 's'} to {new_root}."
+            if skipped:
+                note += (f"  {skipped:,} were already there under the same name "
+                         "and were left as they were.")
+            if failed:
+                note += (f"  {failed:,} could not be moved and are still in "
+                         f"{old_root}.")
+            self._flash_status(note)
+            # A clean move speaks for itself on the status strip. One that left
+            # something behind gets a dialog, because "some of your maps are
+            # still in the old folder" is not a line to miss.
+            if skipped or failed:
+                self._info("Maps moved", note)
+
+        def _thread():
+            result = _work()
+            self.sig_invoke.emit(lambda: _done(result))
+
+        threading.Thread(target=_thread, daemon=True).start()
+
+    @staticmethod
+    def _move_tree(src_root, dst_root, progress=None):
+        """Move everything under `src_root` into the matching place under
+        `dst_root`. Returns (moved, skipped, failed).
+
+        File by file rather than one shutil.move per top-level folder, because
+        the destination usually already holds some of the same
+        <product>/<YYYYMMDD>/ folders and shutil.move refuses a directory that
+        exists. A name already taken at the destination is SKIPPED, never
+        overwritten — the file someone already has in the new folder is the one
+        they kept, and a move must not be able to destroy it.
+
+        Interrupting this loses nothing. Within a filesystem each file is a
+        rename, which either happened or did not; across filesystems shutil.move
+        is copy-then-unlink, so a hard kill mid-file can leave the same file in
+        both folders — a duplicate to delete, never a hole. That is the right
+        way round for the failure, and it is why closeEvent asks before ending a
+        move rather than just letting the daemon thread die."""
+        moved = skipped = failed = 0
+        last = 0.0
+        for dirpath, dirnames, filenames in os.walk(src_root):
+            rel = os.path.relpath(dirpath, src_root)
+            dst_dir = dst_root if rel == os.curdir else os.path.join(dst_root, rel)
+            try:
+                os.makedirs(dst_dir, exist_ok=True)
+            except OSError:
+                failed += len(filenames)
+                dirnames[:] = []              # its children are unreachable too
+                continue
+            for name in filenames:
+                src = os.path.join(dirpath, name)
+                dst = os.path.join(dst_dir, name)
+                if os.path.exists(dst):
+                    skipped += 1
+                    continue
+                try:
+                    shutil.move(src, dst)
+                    moved += 1
+                except (OSError, shutil.Error):
+                    failed += 1
+            if progress and time.time() - last > 0.3:
+                last = time.time()
+                progress(moved)
+        # Sweep up the folders the files left behind, deepest first. The root
+        # itself stays: other things expect an output folder to exist, and
+        # deleting a directory the user pointed us at is not ours to do.
+        for dirpath, _dirnames, _filenames in os.walk(src_root, topdown=False):
+            if os.path.abspath(dirpath) == os.path.abspath(src_root):
+                continue
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass                          # not empty, or not ours to remove
+        if progress:
+            progress(moved)
+        return moved, skipped, failed
+
+    def _refresh_output_status(self):
+        """Say where maps are actually going — which is not always what the
+        field says, so the label reports the resolved root, not the wish."""
+        lbl = getattr(self, "output_status_label", None)
+        if lbl is None:
+            return
+        now = fb_paths.OUTPUT_DIR
+        picked = getattr(self, "output_dir_pref", "")
+        if not picked:
+            lbl.setText(f"Using the default folder:  {now}")
+        elif os.path.abspath(picked) == os.path.abspath(now):
+            lbl.setText(f"Maps are being saved to  {now}")
+        elif getattr(fb_paths, "_ENV_OUTPUT", ""):
+            # Someone set FROSTBYTE_OUTPUT in a shell or a launcher on purpose;
+            # an explicit env override outranks the stored preference.
+            lbl.setText(f"FROSTBYTE_OUTPUT is set in this session's environment, "
+                        f"so it wins — maps are going to {now}, not {picked}.")
+        else:
+            lbl.setText(f"{picked} can't be reached right now, so maps are going "
+                        f"to the default folder ({now}) until it comes back.")
+
     # --- scheduled batches (Settings) --------------------------------------
     def _open_batches_dialog(self):
         if fb_recipes is None:
@@ -12426,8 +12998,7 @@ class WeatherLauncherApp(QMainWindow):
         # currentChanged hookup lives in setup_specialty_plots_tab, right
         # after the sub-tab widget is created).
         self._specialty_view = view
-        view.loadFinished.connect(
-            lambda ok: ok and self._push_specialty_mode())
+        view.loadFinished.connect(self._on_specialty_loaded)
         view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         v.addWidget(view)
 
@@ -12457,13 +13028,29 @@ class WeatherLauncherApp(QMainWindow):
                 sub.setCurrentIndex(i)
                 return
 
+    def _on_specialty_loaded(self, ok):
+        """The hub page is parsed and setMode exists: start pushing, and push
+        the tab that is current now."""
+        self._specialty_ready = bool(ok)
+        if ok:
+            self._push_specialty_mode()
+
     def _push_specialty_mode(self, _index=None):
         """Tell the hub page which sub-tab is active so the map swaps its
         click targets (basins for Tropical, AIR/SIGMET regions for Aviation,
-        snow regions for Snow, ...). Safe no-op before the panel exists."""
+        snow regions for Snow, ...). Safe no-op before the panel exists.
+
+        And before the page has finished loading. Session restore selects a
+        sub-tab while the launcher is still building, and that fires
+        currentChanged into a page whose inline script hasn't run yet — the
+        "Uncaught ReferenceError: setMode is not defined" on the console at
+        every launch. Nothing was lost by it (loadFinished pushes the current
+        tab anyway), but a console full of a harmless error is how a real one
+        goes unnoticed."""
         view = getattr(self, "_specialty_view", None)
         sub = getattr(self, "specialty_subtabs", None)
-        if view is None or sub is None:
+        if view is None or sub is None \
+                or not getattr(self, "_specialty_ready", False):
             return
         name = self._sub_tab_name(sub)
         view.page().runJavaScript(f"setMode({json.dumps(name)})")
