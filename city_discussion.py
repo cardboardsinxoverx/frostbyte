@@ -1562,19 +1562,26 @@ def apply_gate(payload, disc):
     return hits
 
 
-def revise(payload, current, note, model_id=None):
+def revise(payload, current, note, model_id=None, backend=None):
     """Apply one reviewer note to an existing draft.
 
     Returns the full revised draft with `verdict` and `response` set, or None.
     See fb_ai.REVIEW_PROTOCOL — a request the forecast data will not carry gets
-    declined rather than written, which is the point of reviewing at all."""
+    declined rather than written, which is the point of reviewing at all.
+
+    `backend` exists so the ENGINE PIN reaches the revision. Without it every
+    follow-up round falls back to AUTO, which resolves to the local model
+    whenever one is installed — so pinning Claude pinned the draft and handed
+    the review rounds to something else. A round answered by a different engine
+    than wrote the draft is not a review of that draft.
+    """
     if fb_ai is None:
         return None
     P.step(0.50, "Applying your note to the draft")
     t0 = _time.time()
     out = fb_ai.revise(_SYS, _SCHEMA, payload, current, note,
                        model_id=model_id, max_tokens=24000,
-                       data_label="forecast data")
+                       data_label="forecast data", backend=backend)
     # Revised drafts go through the same repair as first drafts — a review round
     # is another chance to come back with four key points or a stray level, or
     # to reintroduce convection into a dry day while fixing something else.

@@ -7080,7 +7080,13 @@ class WeatherLauncherApp(QMainWindow):
             lambda: CD.gather_standalone(city),
             lambda payload: CD.llm_discussion(payload, model_id=model_id,
                                               backend=engine),
-            CD.revise,
+            # The engine pin has to reach the REVISION too. This was bare
+            # `CD.revise`, called with three positional args, so model_id stayed
+            # None and the backend was never passed at all — pinning Claude
+            # pinned the draft and let every follow-up fall to AUTO, which
+            # resolves to the local model whenever one is installed.
+            lambda payload, draft, note: CD.revise(
+                payload, draft, note, model_id=model_id, backend=engine),
             lambda payload, draft: self._spawn_from_draft(
                 "city_discussion", payload, draft, ["--card", "both"]),
             # The direct-edit pair: the review pane becomes the same labelled
