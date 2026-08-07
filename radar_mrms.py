@@ -89,6 +89,34 @@ except Exception as _e:                                    # pragma: no cover
 # clear of the whole hazard band and still far below the legends (50).
 _REF_Z_LIFT = 3.0
 
+# The hazard key's band under the map, as a fraction of the figure height, and
+# the clear air between it and the map's bottom edge. Sized for the legend's
+# title row plus ONE row of entries at 7 pt -- the key is laid out horizontally
+# across the map's full width, so it never needs a second row no matter how many
+# hazard types are up (matplotlib squeezes the columns instead).
+WWA_BAND_FRAC = 0.075
+WWA_BAND_GAP = 0.008
+MAP_FRAC_W, MAP_FRAC_H, MAP_BOTTOM = 0.94, 0.78, 0.10
+
+
+def wwa_map_layout(reserve_band):
+    """Figure geometry for a frame with (or without) the hazard key's band:
+    (map_rect, legend_box). `legend_box` is None when nothing is reserved.
+
+    The band comes out of the map's HEIGHT FRACTION, not its inches: fig_h is
+    computed from that fraction, so a smaller one makes the figure taller and
+    leaves the map at the same 1:1 degree aspect and the same top edge. Every
+    other margin -- header above, colorbar below -- stays exactly where it was,
+    which is what keeps a --no-wwa frame byte-identical to how it always
+    rendered."""
+    band = WWA_BAND_FRAC if reserve_band else 0.0
+    x0 = (1 - MAP_FRAC_W) / 2
+    bottom = MAP_BOTTOM + band
+    rect = [x0, bottom, MAP_FRAC_W, MAP_FRAC_H - band]
+    box = ((x0, bottom - band, MAP_FRAC_W, band - WWA_BAND_GAP)
+           if band else None)
+    return rect, box
+
 # NWS Watch/Warning/Advisory polygon overlay (shared module; keyless NWS API).
 try:
     import wwa_overlay
@@ -818,12 +846,14 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     lon_span = extent[1] - extent[0]
     lat_span = extent[3] - extent[2]
     fig_w = 12.0
-    map_frac_w, map_frac_h, map_bottom = 0.94, 0.78, 0.10
+    # A band under the map for the hazard key, reserved only when warnings are
+    # on (see wwa_map_layout).
+    map_rect, wwa_legend_box = wwa_map_layout(wwa and _HAVE_WWA)
+    map_frac_w, map_frac_h = map_rect[2], map_rect[3]
     fig_h = (fig_w * map_frac_w * (lat_span / lon_span)) / map_frac_h
 
     fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
-    ax = fig.add_axes([(1 - map_frac_w) / 2, map_bottom, map_frac_w, map_frac_h],
-                      projection=ccrs.PlateCarree())
+    ax = fig.add_axes(map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     ax.set_facecolor(MAP_BG)
     draw_radar_terrain(ax)
@@ -884,8 +914,11 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
                 log.warning("WWA fetch failed (%s); rendering without warnings.", e)
                 alerts = []
         try:
-            n_wwa = wwa_overlay.draw_alerts(ax, alerts, extent, legend=True,
-                                            zorder=12.0, accent=GLASS_ACCENT)
+            # The key goes in the reserved band, spanning the map's own width --
+            # under the image, above the colorbar.
+            n_wwa = wwa_overlay.draw_alerts(
+                ax, alerts, extent, legend=True, zorder=12.0,
+                accent=GLASS_ACCENT, legend_box=wwa_legend_box)
         except Exception as e:
             log.warning("WWA draw failed: %s", e)
 
