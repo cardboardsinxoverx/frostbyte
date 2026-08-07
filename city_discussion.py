@@ -40,9 +40,24 @@ TWO WAYS IN, and the first is the one that matters:
      but it is a NEW fetch, and if a poster was made minutes earlier the two can
      disagree. Use it to write a discussion without regenerating the poster.
 
+OUTPUT — one run writes, off one stem in the output directory:
+  <city>_discussion_full_<stamp>.png   the long-form card
+  <city>_discussion_short_<stamp>.png  the short card, sized to post
+  <city>_x_pack_<stamp>.txt            the copy-paste post pack
+  <city>_discussion_<stamp>.txt        the discussion as editable text
+  <city>_draft_<stamp>.json            {payload, discussion} — kept for re-renders
+
+EDITING: the cards are PNGs, so the text file is how you change a word without
+another model run. Edit <city>_discussion_<stamp>.txt, then `--from-text` on it
+re-renders both cards, the pack and the draft from your prose, and stamps them
+EDITED BY HUMAN. It reads the sibling <city>_draft_<stamp>.json for the forecast
+the cards are built from, so keep the two together (or pass --bundle). Same file
+format and same round trip as tc_discussion — one thing to learn, not two.
+
 USAGE:
   python3 city_discussion.py --city rome [--card full|short|both] [--model ID]
   python3 city_discussion.py --city rome --json     # inputs only, no API call
+  python3 city_discussion.py --from-text <city>_discussion_<stamp>.txt
 """
 import os
 import re
@@ -51,6 +66,7 @@ import json
 import time as _time
 import logging
 import argparse
+import textwrap
 import importlib
 from datetime import datetime, timedelta, timezone
 
@@ -1596,7 +1612,7 @@ def write_x_pack(payload, disc, output):
 
     lines = [
         f"FrostByte — X post pack: {loc.get('title') or loc.get('name')}",
-        f"generated {payload['generated_utc']}  ·  {disc.get('engine', '')}",
+        f"generated {payload['generated_utc']}  ·  {provenance(disc)}",
         "=" * 72, "",
         f"POST 1 / {1 + len(thread)}   [{len(lead)}/{X_POST_CHARS} chars]",
         lead, "",
@@ -1620,6 +1636,400 @@ def write_x_pack(payload, disc, output):
     with open(output, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return output, over
+
+
+# ===========================================================================
+# EDITABLE TEXT — the round trip a hand edit goes through
+# ===========================================================================
+# The cards are PNGs, so this text file is how a word gets changed without
+# paying for another write: edit it, `--from-text` it, and the cards, the pack
+# and the banked draft come back from your prose. Deliberately the same format
+# and the same flags as tc_discussion's — a forecaster editing a discussion
+# should not have to learn which product they are in.
+#
+# WHAT IS DIFFERENT HERE is that half of this discussion is not prose. Key
+# points, hazards and confidence are structured, and the card gives every field
+# its own place on the page, so a block carries its fields as `FIELD: value`
+# lines and whatever else is in the block is the one part that is a paragraph.
+# Lines starting with '#' are notes to the person editing and never reach the
+# card, which is what lets each label carry its own reminder of its fields.
+_TXT_RULE = "=" * 72
+_ITEM_SEP = "---"                 # between key points, hazards and X posts
+_TXT_WIDTH = 78
+
+_PACK_LABELS = [("x_lead", "X Lead Post"), ("x_thread", "X Thread"),
+                ("alt_text", "Image Alt Text")]
+
+
+def _txt_labels():
+    """[(key, label)] for every block the text file round-trips, in file order.
+
+    Driven off SECTIONS so renaming a section renames its label and the parser
+    follows. `headline_focus` is not in SECTIONS — it has no card section of its
+    own — but it rides directly behind the headline it has to be a substring of,
+    because that is the only place an edit to one can be checked against the
+    other.
+    """
+    out = []
+    for key, label in SECTIONS:
+        out.append((key, label))
+        if key == "headline":
+            out.append(("headline_focus", "Headline Focus"))
+    return out + _PACK_LABELS
+
+
+def provenance(disc):
+    """How this discussion was written, for the cards and the side files.
+
+    A discussion a forecaster has edited by hand must SAY so on the image. The
+    card is the thing that gets screenshotted and posted, and once it leaves
+    this app nothing else travels with it — so "AI-generated" alone on a card
+    whose wording a human changed misattributes that person's judgment to the
+    model, and dropping the engine on one they only signed off misses that a
+    model wrote the first draft. Both directions matter, so the stamp names
+    both.
+    """
+    eng = disc.get('engine') or 'template'
+    return f"{eng} · EDITED BY HUMAN" if disc.get('human_edited') else eng
+
+
+def _wrap(text, width=_TXT_WIDTH):
+    """Wrap for reading, in a way that survives being read back.
+
+    `break_on_hyphens` off is not cosmetic here: the default splits
+    "mid-afternoon" across two lines, and _unwrap rejoins wrapped lines with a
+    space, so a word the forecaster never touched comes back as "mid-
+    afternoon". Same reason long words are left to overrun the margin — this
+    file is a round trip, and nothing may change on the way through.
+    """
+    lines = []
+    for para in str(text or "").split("\n"):
+        lines.extend(textwrap.wrap(para, width=width, break_on_hyphens=False,
+                                   break_long_words=False) or [""])
+    return lines
+
+
+def _hint(*notes):
+    """Editor guidance for one label — ignored by the parser, see the '#' rule."""
+    return ["# " + n for n in notes]
+
+
+def _count(label, s, limit):
+    """The character count the pack will re-verify, shown where it is edited."""
+    return f"{label} — {len(s or '')}/{limit} characters"
+
+
+def _blocks(items):
+    """Lay structured entries out one per block, separated by the item rule."""
+    out = []
+    for i, b in enumerate(items):
+        if i:
+            out.append(_ITEM_SEP)
+        out += b
+    return out
+
+
+def render_discussion_text(payload, disc, output_name="discussion.txt"):
+    """The editable discussion as a STRING, in the labelled round-trip format.
+
+    Split out from write_discussion_text so the GUI review pane can show exactly
+    the file the CLI writes and hand it straight back to parse_discussion_text —
+    one format, one parser, no second layout to keep in step with this one.
+    """
+    # Repaired on the way in, exactly as render_card does it, so the file a
+    # forecaster edits is the card they are looking at — a fourth key point the
+    # card will not print must not be sitting in the text as though it will,
+    # and a pre-schema draft (hazards and confidence as flat strings) still
+    # lays out rather than losing its structured sections.
+    disc = normalize(dict(disc))
+    loc = payload.get('location') or {}
+    place = loc.get('title') or loc.get('name') or "this city"
+    alerts = payload.get('active_alerts') or []
+    conf = disc.get('confidence') or {}
+
+    lines = [
+        f"FrostByte — city forecast discussion: {place}",
+        "{}  ·  {}-day NWS forecast  ·  {}".format(
+            loc.get('station') or "NWS", len(payload.get('seven_day') or []),
+            "{} active alert{}: {}".format(
+                len(alerts), "" if len(alerts) == 1 else "s",
+                ", ".join(str(a.get('event') or "?") for a in alerts))
+            if alerts else "no active alerts"),
+        "generated {}  ·  {}".format(payload.get('generated_utc', ''),
+                                     provenance(disc)),
+        _TXT_RULE, "",
+        "Edit below, then rebuild the cards and the post pack from this file:",
+        f"    {os.path.basename(__file__)} --from-text {output_name}",
+        "",
+        "That re-renders IN PLACE, over the cards this file came with, and marks",
+        "them EDITED BY HUMAN. The forecast itself is read from the draft JSON",
+        "beside this file, so keep the two together.",
+        "",
+        "Keep the [LABEL] lines exactly as they are — they are how the file is",
+        "read back, and a section whose label you delete falls back to what the",
+        "draft said rather than vanishing. To drop a section on purpose, empty it",
+        "and leave its label. Blank lines inside a section are paragraph breaks,",
+        "and a line starting with '#' is a note to you that is never rendered.",
+        "",
+        "Key points, hazards and the X thread are one entry per block, blocks",
+        f"separated by a line of '{_ITEM_SEP}'. A 'FIELD: value' line inside a "
+        f"block sets",
+        "that field; everything else in the block is the entry's prose.",
+        "",
+        f"Post lengths are re-counted against the {X_POST_CHARS}-character limit "
+        f"when the pack",
+        "is rewritten, so trim here and the pack file will tell you whether it",
+        "worked.",
+        _TXT_RULE, "",
+    ]
+
+    for key, label in _txt_labels():
+        lines.append(f"[{label.upper()}]")
+
+        if key == "headline_focus":
+            lines += _hint("the phrase the card prints in cyan. It must appear "
+                           "word for word in",
+                           "the headline above — anything else is printed plain.")
+            lines += [""] + _wrap(disc.get('headline_focus')) + [""]
+
+        elif key == "key_points":
+            lines += _hint("three tiles on the short card.  fields: LABEL (the "
+                           "topic, in two or",
+                           "three plain words), KIND, NOTE (a short closing "
+                           "line).  The rest of",
+                           "the block is the tile's text.",
+                           "KIND is one of: " + ", ".join(HAZARD_KINDS))
+            lines.append("")
+            lines += _blocks([
+                [f"LABEL: {p.get('label', '')}", f"KIND: {p.get('kind', '')}"]
+                + _wrap(p.get('text'))
+                + ([f"NOTE: {p['note']}"] if p.get('note') else [])
+                for p in (disc.get('key_points') or []) if isinstance(p, dict)])
+            lines.append("")
+
+        elif key == "hazards":
+            lines += _hint("two to four rows on the hazards panel.  fields: "
+                           "TITLE, KIND, WHEN.",
+                           "The rest of the block is the detail clause that "
+                           "completes the title.",
+                           "WHEN must start from a day word (today, tonight, "
+                           "Saturday) — the card",
+                           "attaches the calendar date itself, and drops a "
+                           "hazard that has no WHEN.",
+                           "KIND is one of: " + ", ".join(HAZARD_KINDS))
+            lines.append("")
+            lines += _blocks([
+                [f"TITLE: {h.get('title', '')}", f"KIND: {h.get('kind', '')}",
+                 f"WHEN: {h.get('when', '')}"] + _wrap(h.get('detail'))
+                for h in (disc.get('hazards') or []) if isinstance(h, dict)])
+            lines.append("")
+
+        elif key == "confidence":
+            lines += _hint("one PERIOD line per period, written 'label | "
+                           "level'.  Then CAVEAT:",
+                           "one sentence on what could still shift.",
+                           "level is one of: " + ", ".join(CONFIDENCE_LEVELS))
+            lines.append("")
+            for p in (conf.get('periods') or []):
+                if isinstance(p, dict):
+                    lines.append("PERIOD: {} | {}".format(p.get('label', ''),
+                                                          p.get('level', '')))
+            if conf.get('caveat'):
+                lines += [""] + _wrap("CAVEAT: " + conf['caveat'])
+            lines.append("")
+
+        elif key == "x_thread":
+            posts = [p.strip() for p in (disc.get('x_thread') or [])
+                     if isinstance(p, str) and p.strip()]
+            lines += _hint(f"one post per block, separated by '{_ITEM_SEP}'. "
+                           f"The app numbers them.")
+            lines.append("")
+            lines += _blocks([_hint(_count(f"post {i + 2}", p, X_POST_CHARS))
+                              + _wrap(p) for i, p in enumerate(posts)])
+            lines.append("")
+
+        elif key in ("x_lead", "alt_text"):
+            body = (disc.get(key) or "").strip()
+            limit = X_POST_CHARS if key == "x_lead" else X_ALT_CHARS
+            lines += _hint(_count("post 1" if key == "x_lead" else "alt text",
+                                  body, limit))
+            lines += [""] + _wrap(body) + [""]
+
+        else:
+            body = (disc.get(key) or "").strip()
+            lines.append("")
+            lines += _wrap(body) if body else _hint(
+                "this section came back empty")
+            lines.append("")
+
+    return "\n".join(lines) + "\n"
+
+
+def write_discussion_text(payload, disc, output):
+    """Write the editable discussion text. Returns the path."""
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        f.write(render_discussion_text(payload, disc,
+                                       os.path.basename(output)))
+    return output
+
+
+def _unwrap(block):
+    """Join the wrapped lines of one block back into paragraphs.
+
+    The file is wrapped at 78 columns for reading, so a single newline is
+    presentation and a blank line is the author's paragraph break. Rejoining on
+    that rule is what lets a sentence be edited without rewrapping the block by
+    hand — and what stops a hard-wrapped file from reaching the card as a column
+    of fragments.
+    """
+    paras, cur = [], []
+    for ln in block:
+        if ln.strip():
+            cur.append(ln.strip())
+        elif cur:
+            paras.append(" ".join(cur))
+            cur = []
+    if cur:
+        paras.append(" ".join(cur))
+    return "\n\n".join(paras).strip()
+
+
+def _split_items(block):
+    """One structured section's lines -> a list of entry blocks."""
+    items, cur = [], []
+    for ln in block:
+        if ln.strip() == _ITEM_SEP:
+            items.append(cur)
+            cur = []
+        else:
+            cur.append(ln)
+    items.append(cur)
+    return [b for b in items if any(l.strip() for l in b)]
+
+
+# A field line inside a structured block. Bounded and anchored so a colon in
+# ordinary prose ("Saturday: the front arrives") cannot be read as a field —
+# the name still has to be one this section declares.
+_FIELD_RE = re.compile(r"\s*([A-Za-z][A-Za-z _]{1,12})\s*:\s*(.*)$")
+
+
+def _item(block, fields, prose_key):
+    """Parse one entry: its declared `FIELD: value` lines, plus the prose."""
+    got, prose = {}, []
+    want = {f.upper(): f for f in fields}
+    for ln in block:
+        m = _FIELD_RE.match(ln)
+        name = m.group(1).strip().upper() if m else None
+        if name in want:
+            got[want[name]] = m.group(2).strip()
+        else:
+            prose.append(ln)
+    got[prose_key] = _unwrap(prose)
+    return got
+
+
+def _parse_confidence(block):
+    """PERIOD lines into meters, everything else into the caveat."""
+    periods, rest = [], []
+    for ln in block:
+        m = _FIELD_RE.match(ln)
+        name = m.group(1).strip().upper() if m else None
+        if name == "PERIOD":
+            label, _sep, level = m.group(2).partition("|")
+            periods.append({"label": label.strip(),
+                            "level": level.strip().lower()})
+        elif name == "CAVEAT":
+            rest.append(m.group(2))
+        else:
+            rest.append(ln)
+    return {"periods": periods, "caveat": _unwrap(rest)}
+
+
+def read_discussion_text(path):
+    """Parse a file written by write_discussion_text back into a discussion."""
+    with open(path, encoding="utf-8") as f:
+        return parse_discussion_text(f.read(), path)
+
+
+def parse_discussion_text(text, path="this text"):
+    """Parse the labelled discussion text back into discussion fields.
+
+    Returns {key: value} for whichever labels are present — structured sections
+    come back as the lists and dicts the card renders, not as prose — so the
+    caller OVERLAYS it on the draft it came from and a label deleted by accident
+    falls back to what was there. Nothing here repairs the result; `normalize`
+    does that on the way into the card, and it is what turns a mistyped kind or
+    a fourth key point into something renderable.
+
+    Raises ValueError when no label is found at all, because that means the file
+    is not one of ours and silently rendering an empty card would be worse.
+    """
+    by_label = {label.upper(): key for key, label in _txt_labels()}
+    out, key, block = {}, None, []
+
+    def _flush():
+        if key is None:
+            return
+        if key == "key_points":
+            out[key] = [_item(b, ("label", "kind", "note"), "text")
+                        for b in _split_items(block)]
+        elif key == "hazards":
+            out[key] = [_item(b, ("title", "kind", "when"), "detail")
+                        for b in _split_items(block)]
+        elif key == "confidence":
+            out[key] = _parse_confidence(block)
+        elif key == "x_thread":
+            out[key] = [p for p in (_unwrap(b) for b in _split_items(block)) if p]
+        else:
+            out[key] = _unwrap(block)
+
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("#"):
+            continue                      # editor guidance, never content
+        if s.startswith("[") and s.endswith("]") and s[1:-1].upper() in by_label:
+            _flush()
+            key, block = by_label[s[1:-1].upper()], []
+        elif s and set(s) == {"="}:
+            # A rule is layout, not prose. Without this the divider under the
+            # header lands at the top of the first section and prints on the
+            # card as a row of equals signs.
+            continue
+        elif key is not None:
+            block.append(ln)
+    _flush()
+
+    if not out:
+        raise ValueError(
+            f"{path} has no [SECTION] labels — it does not look like a "
+            f"FrostByte discussion text file. Expected labels: "
+            + ", ".join(f"[{l.upper()}]" for _k, l in _txt_labels()))
+    return out
+
+
+# Both files come out of the same run() with the same city key and the same
+# stamp, so one name gives the other.
+_TEXT_STEM_RE = re.compile(r"^(?P<key>.+)_discussion_(?P<stamp>\d{8}_\d{6})$")
+
+
+def text_path_for(out_dir, key, stamp):
+    """The editable discussion text for one run."""
+    return os.path.join(out_dir, f"{key}_discussion_{stamp}.txt")
+
+
+def bundle_path_for(text_path):
+    """The banked draft that belongs to an editable text file, or "".
+
+    Empty rather than a guess when the name is not one of ours: that is what
+    lets the CLI say "pass --bundle" instead of failing on a path nobody chose.
+    """
+    d, base = os.path.split(os.path.abspath(text_path))
+    m = _TEXT_STEM_RE.match(os.path.splitext(base)[0])
+    if not m:
+        return ""
+    return os.path.join(d, "{}_draft_{}.json".format(m.group('key'),
+                                                     m.group('stamp')))
 
 
 # ===========================================================================
@@ -1965,6 +2375,12 @@ def _header(c, payload, disc):
                       G.WARNING, "alert", G.alpha(G.WARNING, 0.55), 99))
     if disc.get('engine'):
         chips.append((_engine_chip(disc['engine']), G.MUTED, None, G.BORDER, 1))
+    if disc.get('human_edited'):
+        # Never dropped (see drop_order): the engine chip is a credit and can
+        # go when the row is tight, but who wrote the words on a card that is
+        # about to be posted is not something to shed for spacing.
+        chips.append(("EDITED BY HUMAN", G.TEXT, None,
+                      G.alpha(G.TEXT, 0.45), 99))
     if issued:
         chips.append(("ISSUED {} {} · {:%H:%M}Z · {}".format(
             _MONTHS[issued.month - 1], issued.day, issued,
@@ -2082,6 +2498,17 @@ def _headline(c, x, y, w, disc, size=44):
     return h + 22 + 3
 
 
+def _footer_left(disc, which):
+    """The provenance line every card ends on.
+
+    "AI-GENERATED DISCUSSION" is a claim about who wrote it, and it stops being
+    true the moment a forecaster edits the text — see provenance().
+    """
+    return "FROSTBYTE · {} · {}".format(
+        "AI DRAFT, EDITED BY HUMAN" if disc.get('human_edited')
+        else "AI-GENERATED DISCUSSION", which)
+
+
 def _footer(c, left, right, y):
     c.rule(MARGIN, y, CARD_W - MARGIN, color=G.BORDER)
     c.text(MARGIN, y + 20, left, size=12, kind="mono", weight="bold",
@@ -2133,7 +2560,7 @@ def _layout_short(c, payload, disc):
                        color=G.FAINT)
         y += th
     y += 34
-    return y + _footer(c, "FROSTBYTE · AI-GENERATED DISCUSSION · SHORT BRIEF",
+    return y + _footer(c, _footer_left(disc, "SHORT BRIEF"),
                        "STORM INGREDIENTS + DAY-BY-DAY DETAIL → FULL DISCUSSION",
                        y) + 22
 
@@ -2347,7 +2774,7 @@ def _layout_full(c, payload, disc):
 
     y = top + max(prose_h, ay - top, by - top) + 40
     return y + _footer(
-        c, "FROSTBYTE · AI-GENERATED DISCUSSION · FULL DISCUSSION",
+        c, _footer_left(disc, "FULL DISCUSSION"),
         "GENERATED {}".format(payload.get('generated_utc', '')), y) + 22
 
 
@@ -2421,6 +2848,20 @@ def run(payload, out_dir=None, model_id=None, card="both", stamp=None,
         made['draft'] = bundle
     except Exception as e:                                # noqa: BLE001
         log.info("could not bank the draft (%s: %s)", type(e).__name__, e)
+
+    # The editable text, beside the draft it belongs to. Not behind a flag and
+    # not fatal: it is the only way to change a word on a PNG without another
+    # model run, and it is worth nothing if it is not there the one time it is
+    # wanted. A failure here must not take a good render down with it.
+    P.step(0.76, "Writing the editable discussion text")
+    try:
+        made['text'] = write_discussion_text(
+            payload, disc, text_path_for(out_dir, key, stamp))
+        print(f"✅ Saved: {os.path.abspath(made['text'])}")
+    except Exception as e:                                # noqa: BLE001
+        log.warning("editable text not written (%s: %s)", type(e).__name__, e)
+        print("⚠ the editable discussion text was not written — "
+              f"{type(e).__name__}: {e}")
 
     P.step(0.80, "Writing the X post pack")
     txt, over = write_x_pack(payload, disc,
@@ -2511,6 +2952,15 @@ def main(argv=None):
                          "banks one as *_draft_*.json, so this is how you iterate "
                          "on the CARD without paying for a new write — and it is "
                          "how the GUI's review loop hands approved work back.")
+    ap.add_argument("--from-text", default=None, metavar="PATH",
+                    help="re-render from an edited *_discussion_*.txt: your "
+                         "prose, no fetch, no AI call, and the cards stamped "
+                         "EDITED BY HUMAN. Reads the sibling *_draft_*.json for "
+                         "the forecast the cards are built from, so keep the two "
+                         "together or pass --bundle.")
+    ap.add_argument("--bundle", default=None, metavar="PATH",
+                    help="the *_draft_*.json --from-text should read the "
+                         "forecast from, when it does not sit beside the text")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
@@ -2520,6 +2970,45 @@ def main(argv=None):
     # it is what made `--json | jq` fail.
     if args.json:
         P.mute()
+
+    if args.from_text:
+        # The text carries your prose; the draft beside it carries the forecast
+        # the cards, the tiles and the pack are built from. Re-rendering over
+        # the same stamp is deliberate — the point of editing the text is to fix
+        # THAT card, not to leave a numbered pile of near-copies in the output
+        # directory. The rewritten text and draft carry the edits, so editing an
+        # edit works.
+        bpath = args.bundle or bundle_path_for(args.from_text)
+        if not (bpath and os.path.exists(bpath)):
+            print("No draft beside {} — expected {}. One is banked next to "
+                  "every run; pass --bundle if you keep them apart.".format(
+                      args.from_text,
+                      os.path.basename(bpath) if bpath
+                      else "<city>_draft_<stamp>.json"), file=sys.stderr)
+            return 5
+        with open(bpath, encoding="utf-8") as f:
+            bundle = json.load(f)
+        disc = dict(bundle["discussion"])
+        try:
+            edited = read_discussion_text(args.from_text)
+        except (OSError, ValueError) as e:
+            print(str(e), file=sys.stderr)
+            return 5
+        # Overlay rather than replace: the engine label and anything the file
+        # does not round-trip stay as the draft had them.
+        disc.update(edited)
+        # Coming through --from-text means a person opened the prose and changed
+        # it. The cards must say so — see provenance(). Sticky, because a card
+        # re-rendered from an edited draft is still a human-edited card.
+        disc['human_edited'] = True
+        m = _TEXT_STEM_RE.match(
+            os.path.splitext(os.path.basename(args.from_text))[0])
+        P.step(0.30, f"Re-rendering from your edits ({len(edited)} section(s))")
+        result = run(bundle["payload"], card=args.card, discussion=disc,
+                     stamp=m.group('stamp') if m else None,
+                     out_dir=(args.outdir
+                              or os.path.dirname(os.path.abspath(args.from_text))))
+        return 0 if result else 4
 
     if args.from_json:
         with open(args.from_json, encoding="utf-8") as f:

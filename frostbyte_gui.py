@@ -7082,7 +7082,14 @@ class WeatherLauncherApp(QMainWindow):
                                               backend=engine),
             CD.revise,
             lambda payload, draft: self._spawn_from_draft(
-                "city_discussion", payload, draft, ["--card", "both"]))
+                "city_discussion", payload, draft, ["--card", "both"]),
+            # The direct-edit pair: the review pane becomes the same labelled
+            # text file the CLI writes, and what you type renders verbatim.
+            # Asking the model to make a change is a different act from making
+            # it yourself, and a 7-day discussion is exactly the product a
+            # forecaster wants the last word on (same rule as TC Discussion).
+            text_fn=CD.render_discussion_text,
+            parse_fn=CD.parse_discussion_text)
 
     def _climrep_state_code(self):
         return self.combo_climrep_state.currentText().split()[-1].strip("()")

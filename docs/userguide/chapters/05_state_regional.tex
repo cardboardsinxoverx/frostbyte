@@ -70,6 +70,51 @@ and an alert timeline---for a chosen city (Rome, Atlanta, and Savannah in Georgi
 Jacksonville, Florida; Biloxi, Mississippi). Pick the city and press
 \uikey{Generate Poster}; the result is sized for sharing as-is.
 
+\subsection{The forecast discussion, and changing its words}
+
+Tick \uikey{Discussion} and the run also writes the reasoning a broadcaster would say
+over the poster: a long-form card with the storm ingredients and hazards beside it, a
+short card sized to post as image two next to the poster, and a copy-paste post pack.
+\uikey{Engine} picks who drafts it, exactly as elsewhere.
+
+The cards are pictures, so changing one sentence used to mean paying for another run. It
+does not any more---this works the same way as the TC discussion (\S6), and the file
+format is the same one.
+
+\begin{stepbox}[Editing a discussion]
+\begin{enumerate}[leftmargin=1.5em]
+\item Tick \uikey{Review first} as well, and \uikey{Generate}. The draft opens as text,
+      in labeled sections.
+\item Ask the model for a change---which it may decline, if the forecast will not carry
+      the claim---\emph{or} type straight into the pane and press \uikey{Use my text}.
+      That renders exactly what is written there: no model turn, nothing to approve it.
+\item Approve, and the cards are drawn from the words in front of you.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+Every run also writes the discussion as an editable text file beside the cards, sections
+labeled, with the post pack. Come back to it a day later, edit it in any text editor, and
+re-render both cards straight from it:
+
+\begin{center}\small\ttfamily
+python3 city\_discussion.py -{}-from-text <city>\_discussion\_<stamp>.txt
+\end{center}
+
+\noindent
+No fetch, no AI call, no cost. That re-renders \emph{over} the cards the file came with,
+reading the forecast itself from the \texttt{<city>\_draft\_<stamp>.json} banked beside
+it---so keep the two together. Key points, hazards and the confidence meters are laid out
+by the card rather than written as paragraphs, so they appear in the file as one block per
+entry with their fields on their own lines; the file explains its own rules at the top,
+and a line starting with \texttt{\#} is a note to you that never renders.
+
+And whichever route you take, the cards are stamped: an \texttt{EDITED BY HUMAN} chip in
+the header row, and a footer that reads \texttt{AI DRAFT, EDITED BY HUMAN} rather than
+\texttt{AI-GENERATED DISCUSSION}, once a person has touched the words. The card is the
+thing that gets screenshotted and posted, so it should never credit the model for a
+forecaster's judgment---or hide that a forecaster signed off on it.
+
 \section{Daily climate report}
 
 The \menu{Daily Climate Report} card turns yesterday's official NWS climate report
