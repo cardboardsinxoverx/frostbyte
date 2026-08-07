@@ -355,6 +355,7 @@ def _dedupe_gridliner_labels(gl):
 
 
 import fb_banner                       # broadcast banner (shared with the maps)
+import fb_databar                      # COD-style data bar under the product
 from fb_attribution import eumetsat_credit   # EUMETSAT license para. 6 attribution
 
 # Margins, in inches, between the map axes and the edges of the SAVED image.
@@ -373,6 +374,31 @@ def frost_header_top_in(fig):
     if not fb_banner.banner_enabled():
         return 1.15                 # the legacy glass header's hand-tuned band
     return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
+
+
+def frost_databar(ax, title_top, title_bottom):
+    """COD-style data bar along the bottom edge of the map itself: what this is
+    on the left of a pipe, when it is good for on the right, centred, monospace
+    caps, cyan on black (see fb_databar).
+
+    ON THE IMAGERY, inside the map frame -- not under the finished plate. The
+    picture is the part that travels: cropped out of the plate, screenshotted,
+    pasted into a chat, it takes the strip with it, which a caption sitting
+    below the colorbar would not.
+
+    Drawn from the header rather than at the save because it needs nothing the
+    save knows -- it is placed in AXES fractions, so the colorbars that go on
+    afterwards, and whatever shape cartopy finally settles the map into, move it
+    with them.
+
+    Returns its height as a fraction of the axes (0.0 when it drew nothing), so
+    what else lives in that corner -- the provider attribution -- can sit clear
+    of it. Never raises: a caption strip must not be what loses a render."""
+    try:
+        return fb_databar.draw_on_axes(ax, title_top, title_bottom)
+    except Exception as e:
+        logging.warning(f"Data bar skipped: {e}")
+        return 0.0
 
 
 def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
@@ -442,6 +468,15 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     except Exception:
         pass
     pos = ax.get_position()
+    # The data bar reads the SAME two strings this header does -- what it is
+    # and when it is good for. Drawn here because this is the chokepoint that
+    # has them AND the map axes: every sat-family product passes through (the
+    # sat.py engines plus radar_mrms, radar_world, sat_tcweb and meso_wpac, all
+    # of which borrow this header), so the strip rides them all without a call
+    # site each. AFTER the settle: the strip is sized in inches off the map's
+    # own box, and cartopy has not finished deciding what that box is until the
+    # draw above has run.
+    _bar_h = frost_databar(ax, title_top, title_bottom)
     # FrostByte in-map watermark. This header is the chokepoint every sat-family
     # product passes through with the image axes in hand (sat.py engines +
     # radar_mrms + sat_tcweb + meso_wpac, which all borrow it), so stamping here
@@ -455,11 +490,16 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
 
     # Provider attribution (EUMETSAT license para. 6 and friends): in-map corner,
     # ahead of the banner branch so it survives either header style.
+    #
+    # Lifted clear of the data bar, which lands in the same corner. This one is a
+    # LICENSE TERM, not decoration -- burying it under the strip would be a
+    # compliance failure, not a cosmetic one -- so it rides on top of the band
+    # the bar took.
     if attribution:
         try:
-            ax.text(0.005, 0.006, attribution, transform=ax.transAxes, fontsize=6.5,
-                    color='#D8DCE0', ha='left', va='bottom', zorder=26,
-                    path_effects=TEXT_OUTLINE)
+            ax.text(0.005, 0.006 + _bar_h, attribution, transform=ax.transAxes,
+                    fontsize=6.5, color='#D8DCE0', ha='left', va='bottom',
+                    zorder=26, path_effects=TEXT_OUTLINE)
         except Exception:
             pass
 

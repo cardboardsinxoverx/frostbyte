@@ -51,6 +51,47 @@ def test_mostly_dark():
     assert not sector_map._mostly_dark(bright_arr)
 
 
+def test_conus_sector_geometry():
+    """The 5-minute CONUS/PACUS pyramid is square on the scan's WIDTH, with the
+    scan centred in it — get this wrong and the drape slides off the coast."""
+    for sat in ("goes-19", "goes-18"):
+        view = sector_map._slider_view(sat, "conus")
+        x0, x1, yb, yt = view["clip"]
+        assert view["side"] == x1 - x0                  # square on the width
+        assert yt - yb < view["side"]                   # 2500 x 1500, not square
+        # the scan sits in the middle of the square, so the padding is even
+        assert abs((view["top"] - yt) - (yb - (view["top"] - view["side"]))) < 1.0
+        assert view["left"] == x0
+
+    # No sub-disk sector for the birds that don't scan one.
+    assert sector_map._slider_view("himawari", "conus") is None
+    # The full disk keeps its old geometry: the limb is the only edge.
+    fd = sector_map._slider_view("goes-19")
+    assert fd["clip"] is None and fd["side"] == -2 * fd["left"]
+
+
+def test_conus_cover_and_sector_pick():
+    """A US map goes to the 5-minute scan; anything the scan doesn't reach
+    stays on the 10-minute full disk."""
+    us = [-129.0, -63.0, 20.0, 54.0]
+    assert sector_map._conus_cover("goes-19", us) > 0.8
+    assert sector_map._conus_cover("goes-19", [-90.0, -60.0, -30.0, -5.0]) < 0.1
+    assert sector_map._conus_cover("himawari", [120.0, 160.0, 5.0, 35.0]) == 0.0
+
+    # Pin the slot lists so the pick is decided offline.
+    key = ("goes-19", "geocolor", "conus")
+    sector_map._slider_times[key] = (time.monotonic(), [20260806105117])
+    assert sector_map._slider_pick_sector("goes-19", us)[0] == "conus"
+    assert sector_map._slider_pick_sector(
+        "goes-19", [-90.0, -60.0, -30.0, -5.0])[0] == "full_disk"
+
+    # A product the sector doesn't publish falls back rather than 404-ing a
+    # whole tile block per frame.
+    sector_map._slider_times[("goes-19", "band_99", "conus")] = (time.monotonic(), [])
+    assert sector_map._slider_pick_sector("goes-19", us, "band_99")[0] == "full_disk"
+    sector_map._slider_times.clear()
+
+
 class DummyImageryPanel(QObject, sector_map._MapImageryMixin):
     def __init__(self):
         super().__init__()
@@ -71,13 +112,21 @@ def test_imagery_cache():
     qimg.fill(QColor(255, 0, 0))
 
     key = ("goes-19", (-100, -50, 20, 50), "13")
-    panel._cache_frame(key, qimg, "GOES-East · IR 13")
+    panel._cache_frame(key, qimg, "GOES-East · IR 13",
+                       ("GOES-East · Clean IR", "2026-08-06 22:30 UTC"))
 
     cached = panel._cached_frame(key)
     assert cached is not None
-    img, cap = cached
+    img, cap, bar = cached
     assert cap == "GOES-East · IR 13"
     assert img.width() == 100
+    # The data bar rides the cache, so the bridge still put up while the loop
+    # refetches carries the same strip the loop will.
+    assert bar == ("GOES-East · Clean IR", "2026-08-06 22:30 UTC")
+
+    # A frame cached without one is still a hit; it just has no strip.
+    panel._cache_frame("bare", qimg, "cap")
+    assert panel._cached_frame("bare")[2] is None
 
     # Non-existent key
     assert panel._cached_frame("invalid_key") is None
@@ -218,9 +267,9 @@ def test_a_box_that_runs_past_the_limb_still_gets_the_part_it_can_see():
 def test_geography_lines_stay_out_of_the_boxes_voice():
     """Two rules the over-imagery geography has to keep. Every line is cyan
     WRAPPED IN BLACK, so it survives a white cloud top and a night ocean in the
-    same frame; and the ocean/land boundary is its own color, separate from the
+    same frame; and the ocean/land boundary is its own colour, separate from the
     political lines. Neither may take cyan_hi — that is the sector boxes' hover
-    and selected color, and geography is backdrop."""
+    and selected colour, and geography is backdrop."""
     pal = sector_map.PAL
     assert pal["m_line_wrap"] == "#000000"
     assert pal["m_coast_hi"] != pal["m_border_hi"]      # ocean/land vs political
@@ -228,3 +277,292 @@ def test_geography_lines_stay_out_of_the_boxes_voice():
         assert pal[token] != pal["cyan_hi"], token
 
 
+
+
+def test_composite_hands_each_pixel_to_the_nearer_bird():
+    """The disks are merged BY VIEW GEOMETRY, not by fetch order. Stacking them
+    — first bird keeps everything it has, the rest fill the remainder — drew the
+    seam on the primary's LIMB, which is the worst line on the map for it: the
+    western third of North America came from GOES-East at 72 deg off nadir,
+    smeared and parallax-shifted, while GOES-West sat directly over it. Offline:
+    the geometry decides this, no tiles are fetched."""
+    na = [-182.5, -49.0, -2.5, 77.5]               # the index view's framing
+    east = sector_map._view_radius("goes-19", na, 200, 120)
+    west = sector_map._view_radius("goes-18", na, 200, 120)
+    assert east is not None and west is not None
+
+    # 0 at nadir, 1 at the limb: each bird's own sub-point is its minimum, and
+    # they are minima in DIFFERENT columns.
+    assert east.min() < 0.05 and west.min() < 0.05
+    assert east.argmin() != west.argmin()
+    assert np.isinf(east).any()                    # past the limb, not a number
+
+    # Over the eastern Pacific, GOES-West wins outright; over Florida,
+    # GOES-East does. Column index for a longitude on the 200-px grid:
+    col = lambda lon: int(round((lon - na[0]) / (na[1] - na[0]) * 199))
+    row = lambda lat: int(round((na[3] - lat) / (na[3] - na[2]) * 119))
+    assert west[row(35.0), col(-150.0)] < east[row(35.0), col(-150.0)]
+    assert east[row(28.0), col(-81.0)] < west[row(28.0), col(-81.0)]
+
+    # The crossover sits near the meridian halfway between the two sub-points
+    # (75 W and 137 W), NOT on either limb.
+    mid = row(40.0)
+    flip = [c for c in range(199)
+            if (east[mid, c] < west[mid, c]) != (east[mid, c + 1] < west[mid, c + 1])]
+    assert len(flip) == 1
+    lon = na[0] + flip[0] / 199.0 * (na[1] - na[0])
+    assert -112.0 < lon < -100.0, lon
+
+
+def test_composite_blend_feathers_the_handoff():
+    """No step at the crossover, and either bird alone is taken whole where the
+    other cannot see at all — a smeared limb pixel still beats bare basemap."""
+    h, w = 4, 9
+    base = np.zeros((h, w, 4), np.uint8)           # bird A: black, everywhere
+    base[..., 3] = 255
+    fill = np.zeros((h, w, 4), np.uint8)           # bird B: white, everywhere
+    fill[..., :3] = 255
+    fill[..., 3] = 255
+    # A ramps from nadir to limb left to right; B does the opposite, so they
+    # cross in the middle column.
+    a = np.tile(np.linspace(0.0, 0.4, w), (h, 1))
+    b = a[:, ::-1].copy()
+
+    merged = base.copy()
+    assert sector_map._blend_view_pair(merged, a, fill, b)
+    row = merged[0, :, 0].astype(int)
+    assert (np.diff(row) >= 0).all()               # monotonic: no step
+    assert row[0] == 0 and row[-1] == 255          # each bird owns its own side
+    assert 100 < row[w // 2] < 155                 # even split at the crossover
+    assert (merged[..., 3] == 255).all()
+
+    # Where the base bird is blind, the fill goes in whole, angle regardless.
+    blind = base.copy()
+    blind[:, :3, 3] = 0
+    far = np.full((h, w), 0.97)                    # bird B, right at its limb
+    assert sector_map._blend_view_pair(blind, a, fill, far)
+    assert (blind[:, :3, :3] == 255).all()
+    assert (blind[:, :3, 3] == 255).all()
+
+
+def test_second_disk_is_not_fetched_when_it_cannot_help():
+    """The cost guard is geometry, decided BEFORE the fetch: a bird that can
+    only repeat what is on screen at a worse angle never costs a round trip."""
+    ne = [-89.75, -64.0, 36.5, 51.75]              # SPC Northeast
+    epac = [-180.0, -75.0, 0.0, 35.0]              # E. Pacific basin
+    rad = lambda sid, box: sector_map._view_radius(sid, box, 120, 80)
+
+    # GOES-West adds nothing over New England...
+    assert not sector_map._view_helps(rad("goes-19", ne), rad("goes-18", ne))
+    # ...and GOES-East is worth having over the eastern Pacific's east half.
+    assert sector_map._view_helps(rad("goes-18", epac), rad("goes-19", epac))
+    # No geometry to judge on (a bird with no known sub-point) -> just fetch.
+    assert sector_map._view_helps(None, rad("goes-18", ne))
+    assert rad("nobody-home", ne) is None
+
+
+def test_composite_frames_are_paired_on_the_clock():
+    """The birds run on their own slot clocks, and the blend band is ground BOTH
+    of them see well — which is exactly where two frames ten minutes apart would
+    draw the same storm twice."""
+    assert sector_map._slot_of("2026-08-06 22:20 UTC") == "20260806222000"
+    assert sector_map._slot_of("not a timestamp") is None
+
+    frames = [(None, "2026-08-06 21:50 UTC"), (None, "2026-08-06 22:00 UTC"),
+              (None, "2026-08-06 22:10 UTC")]
+    assert sector_map._nearest_frame(frames, "2026-08-06 21:58 UTC")[1] \
+        == "2026-08-06 22:00 UTC"
+    # Across an hour boundary: five minutes is five minutes, however the slot
+    # digits read (215500 vs 220000 is 4500 apart as an integer).
+    hour = [(None, "2026-08-06 21:55 UTC"), (None, "2026-08-06 22:10 UTC")]
+    assert sector_map._nearest_frame(hour, "2026-08-06 22:00 UTC")[1] \
+        == "2026-08-06 21:55 UTC"
+    # Unparseable stamps fall back to the newest rather than raising.
+    assert sector_map._nearest_frame(frames, "???")[1] == "2026-08-06 22:10 UTC"
+    assert sector_map._nearest_frame([], "2026-08-06 22:10 UTC") is None
+
+
+def test_composite_declines_a_raster_it_cannot_line_up():
+    """The services size their own output — fetch_slider_map clamps past ~2.4
+    Mpx — so the two disks can come back on different grids. Half a map painted
+    at the wrong scale is worse than one bird's honest coverage."""
+    base = np.zeros((4, 9, 4), np.uint8)
+    base[..., 3] = 255
+    other = np.full((3, 7, 4), 255, np.uint8)
+    rad = np.zeros((4, 9))
+    assert not sector_map._blend_view_pair(base, rad, other, np.zeros((3, 7)))
+    assert (base[..., :3] == 0).all()               # untouched
+
+    # Right rasters, geometry sized to something else -> the plain gap fill,
+    # which needs no geometry at all.
+    fill = np.full((4, 9, 4), 255, np.uint8)
+    base[:, :2, 3] = 0
+    assert sector_map._blend_view_pair(base, np.zeros((2, 2)), fill, rad)
+    assert (base[:, :2, :3] == 255).all()           # the gap took the fill
+    assert (base[:, 2:, :3] == 0).all()             # the rest kept the base
+
+
+def test_databar_line_matches_the_products_bar():
+    """The preview's strip and the rendered product's strip say the SAME thing.
+    sector_map keeps its own copy of the wording rule so the GUI doesn't import
+    matplotlib to open a window; this is what stops the copy drifting."""
+    import fb_databar
+    for ident, valid in (
+            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC"),
+            ("GOES East + West (Composite) · GeoColor", ""),
+            ("", "2026-08-06 22:30 UTC"),
+            ("", "")):
+        assert sector_map._databar_line(ident, valid) \
+            == fb_databar.bar_text(ident, valid), (ident, valid)
+
+
+def test_databar_keeps_microns_out_of_millimetres():
+    """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
+    plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels
+    micrometres as millimetres on the face of the product. Every IR and WV
+    channel on the menu carries one."""
+    import fb_databar
+    for fn in (sector_map._databar_line, fb_databar.bar_text):
+        line = fn("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
+        assert "µm" in line, line
+        assert "MM" not in line, line
+        assert "CLEAN IR WINDOW" in line            # the rest still capitalises
+        assert "  |  " in line                      # COD's separator
+
+
+def test_databar_is_one_centred_line_on_the_panel():
+    """COD's strip is ONE centred line, not a left/right split: a centred line
+    has nowhere to overflow to, so a long one just sets smaller instead of the
+    identity and the stamp colliding in the middle."""
+    from PyQt6.QtWidgets import QGraphicsScene
+
+    class _Owner:                       # MapPanel pins itself to its owner
+        _live_map_panels = []
+
+    scene = QGraphicsScene()
+    # 960 x 720 — a real embedded-panel size, wide enough that a normal line
+    # fits at full size and only a silly one has to be cut down.
+    panel = sector_map.MapPanel(scene, _Owner(), [-100, -60, 20, 50], {}, 24.0)
+
+    panel.set_databar("GOES-East · Clean IR Window (10.3 µm)",
+                      "2026-08-06 22:30 UTC")
+    assert panel._bar_items is not None
+    rect, rule, text = panel._bar_items
+    # The band spans the panel's full width and sits on its foot.
+    assert abs(rect.rect().width() - panel.width) < 0.5
+    assert abs(rect.rect().bottom() - (panel.y0 + panel.height)) < 0.5
+    assert rule.rect().top() == rect.rect().top()          # a lid, not a box
+
+    # Centred, and inside the bar's own padding.
+    br = text.boundingRect()
+    centre = text.pos().x() + br.width() / 2.0
+    assert abs(centre - (panel.x0 + panel.width / 2.0)) < 1.0
+    assert br.width() <= panel.width - 2 * panel._BAR_PAD
+
+    # A very long line sets smaller, then elides — but never runs off the ends,
+    # and never past the floor where it would stop being readable at all.
+    before = text.font().pointSizeF()
+    panel.set_databar("GOES East + West (Composite) · " + "X" * 200,
+                      "2026-08-06 22:30 UTC")
+    assert text.font().pointSizeF() < before
+    assert text.font().pointSizeF() >= panel._BAR_PT_MIN
+    assert text.boundingRect().width() <= panel.width - 2 * panel._BAR_PAD
+
+    # Eliding is applied to what is DRAWN, never folded back into the source —
+    # re-laying the panel out must not eat the string a word at a time.
+    long_line = panel._bar_line
+    for _ in range(5):
+        panel._place_databar()
+    assert panel._bar_line == long_line
+
+    # Nothing to say -> no strip at all, not an empty black band.
+    panel.set_databar("", "")
+    assert panel._bar_items is None
+
+
+def test_databar_sits_inside_the_map_not_under_the_plate():
+    """The strip goes ON the imagery, at the foot of the map axes — not below
+    the finished product. The picture is the part that travels: cropped out of
+    the plate and pasted somewhere, it has to take the caption with it."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])     # a map with a colorbar band
+    h = fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    assert 0.0 < h < 0.5
+
+    # Both rectangles are on the AXES, in axes fractions.
+    assert len(ax.patches) == 2                     # the band and its cyan lid
+    band, rule = sorted(ax.patches, key=lambda r: r.get_height(), reverse=True)
+    # Flush with the axes' own bottom edge, spanning its full width...
+    assert band.get_xy() == (0.0, 0.0)
+    assert band.get_width() == 1.0
+    assert abs(band.get_height() - h) < 1e-9
+    # ...the lid on top of it, not a box around it.
+    assert rule.get_height() < band.get_height()
+    assert abs((rule.get_xy()[1] + rule.get_height()) - h) < 1e-9
+
+    # One centred line, and NOTHING at figure level — a figure-level band is
+    # exactly what a caption under the colorbar would have been.
+    assert len(ax.texts) == 1
+    assert ax.texts[0].get_ha() == "center"
+    assert abs(ax.texts[0].get_position()[0] - 0.5) < 1e-9
+    assert not fig.patches and not fig.texts
+    plt.close(fig)
+
+
+def test_databar_lifts_a_legend_it_would_cover():
+    """The radar frames anchor their hazard key at the map's LOWER LEFT, which
+    is the band the bar takes — and because the line is centred, a tall key eats
+    the start of it. The bar makes room for itself."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.1, 0.9, 0.8])
+    ax.plot([0, 1], [0, 1], label="Tornado Warning")
+    ax.plot([0, 1], [1, 0], label="Flood Warning")
+    leg = ax.legend(loc="lower left", fontsize=8)
+
+    fig.canvas.draw()
+    before = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
+        ax.transAxes.inverted()).y0
+    h = fb_databar.draw_on_axes(ax, "MRMS Base Reflectivity", "2026-08-06 22:30 UTC")
+    fig.canvas.draw()
+    after = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
+        ax.transAxes.inverted()).y0
+
+    assert before < h                                # it was in the way
+    assert after >= h - 1e-6                         # and now it is clear
+    plt.close(fig)
+
+
+def test_databar_switches_off():
+    """FB_DATABAR=0 draws nothing at all, rather than an empty black band."""
+    import os
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(8, 6))
+    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8])
+    old = os.environ.get("FB_DATABAR")
+    os.environ["FB_DATABAR"] = "0"
+    try:
+        assert fb_databar.draw_on_axes(ax, "GOES-East", "2026-08-06 22:30 UTC") == 0.0
+        assert not ax.patches and not ax.texts
+    finally:
+        if old is None:
+            del os.environ["FB_DATABAR"]
+        else:
+            os.environ["FB_DATABAR"] = old
+    # Nothing to say is also nothing to draw.
+    assert fb_databar.draw_on_axes(ax, "", "") == 0.0
+    assert not ax.patches and not ax.texts
+    plt.close(fig)

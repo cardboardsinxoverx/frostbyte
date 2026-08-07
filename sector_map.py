@@ -51,8 +51,8 @@ from collections import OrderedDict
 from io import BytesIO
 
 from PyQt6.QtCore import Qt, QRectF, QPointF, QObject, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QCursor,
-                        QPolygonF)
+from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QFontMetricsF,
+                        QCursor, QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
@@ -889,6 +889,35 @@ def fmt_extent(e):
     return f"{lon(e[0])}–{lon(e[1])}, {lat(e[2])}–{lat(e[3])}"
 
 
+# The data bar's one line, in the products' own words. Deliberately a COPY of
+# fb_databar.bar_text rather than an import: fb_databar pulls matplotlib in at
+# module scope, and the GUI must not pay a matplotlib import to open a window.
+# test_sat_preview pins the two to the same answer so the copy cannot drift.
+_DATABAR_SEP = "  |  "
+# str.upper() maps the MICRO SIGN to a Greek capital Mu, which sets as a plain
+# M -- so "(10.3µm)" came out of the caps pass reading "(10.3 MM)", relabelling
+# micrometres as millimetres under every IR and WV channel on the menu. The
+# whole unit is held, not just the sign: "µM" keeps the prefix but is
+# micromolar, and a wavelength is not a concentration.
+_DATABAR_KEEP = ("µm", "μm")
+
+
+def _databar_line(ident, valid):
+    """'GOES-EAST · CLEAN IR WINDOW (10.3 µm)  |  2026-08-06 22:30 UTC'."""
+    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
+    s, out, i = _DATABAR_SEP.join(parts), [], 0
+    while i < len(s):
+        for tok in _DATABAR_KEEP:
+            if s.startswith(tok, i):
+                out.append(tok)
+                i += len(tok)
+                break
+        else:
+            out.append(s[i].upper())
+            i += 1
+    return "".join(out)
+
+
 class MapPanel:
     """One basemap pixmap + its sector boxes placed in the shared scene.
     Owns the linear lon/lat -> scene-pixel transform for its extent."""
@@ -907,6 +936,8 @@ class MapPanel:
         self._img_item = None
         self._lines_item = None
         self._lines_loader = None
+        # data bar (set_databar): the strip along the map's foot
+        self._bar_items = None
         # Set True when a rebuild supersedes this panel: an in-flight async
         # basemap render then no-ops instead of painting a stale-extent pixmap
         # or touching scene items that scene.clear() has already deleted.
@@ -1088,6 +1119,106 @@ class MapPanel:
                 return
         self._img_item.setPos(self.x0, self.y0)
         self._ensure_lines()
+
+    # -- data bar ----------------------------------------------------------
+    # The same strip the rendered products carry (fb_databar): black band along
+    # the map's foot, identity left, valid time right, house cyan. The preview
+    # is the product's understudy, and a screenshot of it should say the same
+    # things the product would.
+    #
+    # Scene items, not pixels burned into the imagery: the type stays vector
+    # crisp at any zoom, the bar is not baked into the frames the animation
+    # scrubs, and switching product or stepping a frame rewrites the text
+    # without touching the drape.
+    #
+    # ONE CENTRED LINE OF MONOSPACE CAPITALS, the same as the products' bar and
+    # the same as COD's (see fb_databar). Qt's StyleHint.Monospace is what makes
+    # the family request a real fixed-pitch face rather than whatever the
+    # desktop happens to alias "monospace" to.
+    _BAR_H = 24.0          # scene px; the map is drawn at a fixed ppd
+    _BAR_PAD = 10.0
+    _BAR_RULE = 1.6
+
+    def set_databar(self, ident, valid):
+        """Put (or update) the data bar along this panel's bottom edge. Either
+        string may be empty; both empty clears it."""
+        line = _databar_line(ident, valid)
+        if not line:
+            self.clear_databar()
+            return
+        if self._cancelled:
+            return
+        try:
+            if self._bar_items is None:
+                self._build_databar()
+            # Kept unabridged: _place_databar may elide what it SETS, and
+            # re-fitting an already-elided string would eat it a word at a time
+            # every time the panel is re-laid out.
+            self._bar_line = line
+            self._place_databar()
+        except RuntimeError:                    # scene.clear() got there first
+            self._bar_items = None
+
+    def clear_databar(self):
+        items, self._bar_items = self._bar_items, None
+        for it in (items or ()):
+            try:
+                self.scene.removeItem(it)
+            except RuntimeError:
+                pass
+
+    def _build_databar(self):
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSizeF(8.5)
+        rect = self.scene.addRect(
+            QRectF(0, 0, self.width, self._BAR_H),
+            QPen(Qt.PenStyle.NoPen), QBrush(QColor("#000000")))
+        rule = self.scene.addRect(
+            QRectF(0, 0, self.width, self._BAR_RULE),
+            QPen(Qt.PenStyle.NoPen), QBrush(QColor(PAL["cyan"])))
+        text = self.scene.addSimpleText("", f)
+        text.setBrush(QBrush(QColor(PAL["cyan"])))
+        # Above the imagery and the geography, below the sector boxes -- the
+        # boxes are what the user is aiming with and nothing may cover them.
+        for it, z in ((rect, -9.0e7), (rule, -8.9e7), (text, -8.8e7)):
+            it.setZValue(z)
+        self._bar_items = (rect, rule, text)
+
+    _BAR_PT = 8.5           # the size the strip wants to be
+    _BAR_PT_MIN = 6.0       # ...and the smallest it may be set to fit
+
+    def _place_databar(self):
+        rect, rule, text = self._bar_items
+        top = self.y0 + self.height - self._BAR_H
+        rect.setRect(QRectF(self.x0, top, self.width, self._BAR_H))
+        rule.setRect(QRectF(self.x0, top, self.width, self._BAR_RULE))
+
+        # Fit in two moves, not a search. A centred line has nowhere to overflow
+        # to, so it is SET SMALLER first -- and because the face is monospace,
+        # width scales with point size, so one measurement gives the size that
+        # fits instead of a loop creeping down to it. Below _BAR_PT_MIN the
+        # answer stops being "smaller" and starts being unreadable, so what is
+        # left is ELIDED: the region tiles and the smallest sub-panels are only
+        # a couple of hundred pixels wide, and the caption line under the map
+        # still carries the whole string either way.
+        avail = max(1.0, self.width - 2 * self._BAR_PAD)
+        f = text.font()
+        f.setPointSizeF(self._BAR_PT)
+        text.setFont(f)
+        full = self._bar_line
+        text.setText(full)
+        w = text.boundingRect().width()
+        if w > avail:
+            f.setPointSizeF(max(self._BAR_PT_MIN, self._BAR_PT * avail / w))
+            text.setFont(f)
+            metrics = QFontMetricsF(f)
+            if metrics.horizontalAdvance(full) > avail:
+                text.setText(metrics.elidedText(
+                    full, Qt.TextElideMode.ElideRight, int(avail)))
+        br = text.boundingRect()
+        text.setPos(self.x0 + (self.width - br.width()) / 2.0,
+                    top + (self._BAR_H - br.height()) / 2.0)
 
     def _ensure_lines(self):
         """Put the coastlines back ON TOP of the imagery (cached transparent
@@ -1896,9 +2027,45 @@ _SLIDER_GEO = {
     "meteosat-0deg": {"lon": 0.0,    "sweep": "y", "half": 0.151844},
     "meteosat-9":    {"lon": 45.5,   "sweep": "y", "half": 0.151844},
 }
+# The 5-minute scan. A GOES full disk is one image every 10 minutes; the CONUS
+# (GOES-East) and PACUS (GOES-West) sectors are re-scanned every 5, and SLIDER
+# publishes each as its own tile pyramid -- so a map that fits inside one is
+# draped from it instead, and its loop steps 5 minutes a frame.
+#
+# GEOMETRY. Scan-angle (rad) edges of the ABI 2 km sector grid: 2500 x 1500
+# pixels at 56 urad, so 0.14 rad across and 0.084 down. SLIDER lays a
+# non-square sector into a SQUARE pyramid whose side is the image WIDTH, with
+# the image centred vertically and black above and below it (verified against
+# the zoom-0 tile: content in rows 125..499 of 625). `_slider_view` turns these
+# into the same (origin, side) pair the full disk gets, and the y edges also
+# mark where the imagery stops -- past them is padding, which must read as
+# transparent rather than as black night. Both tables were checked by warping a
+# sector tile and a full-disk tile onto the same lat/lon grid: the cross
+# correlation peaks at zero shift for each bird.
+_SLIDER_CONUS_GEO = {
+    "goes-19": {"x0": -0.101360, "x1": 0.038640, "yt": 0.128240, "yb": 0.044240},
+    "goes-18": {"x0": -0.070000, "x1": 0.070000, "yt": 0.128240, "yb": 0.044240},
+}
+# Native resolution is 2 km at zoom 2 (4x4 tiles of 625 px = the 2500 px grid),
+# exactly what the full disk gives at its own zoom 3 -- deeper is upsampling.
+# The 12-tile block cap then does the rest: a whole-CONUS map lands on zoom 1
+# (4 tiles, the same ground resolution the full disk's zoom 2 was giving it),
+# and only a map small enough to fit inside 12 of the zoom-2 tiles pays for
+# them. Letting a full-CONUS view take all 16 quadruples a loop's requests --
+# measured at 60 s to first frame against 27 -- for detail the pane can't show.
+_SLIDER_CONUS_MAX_ZOOM = 2
+# Below this much of the map inside the sector's footprint, the sector is not
+# worth it -- the CONUS scan stops around 51 N, so a view reaching well into
+# Canada is mostly full disk anyway. Above it the uncovered strip is filled in
+# from the full disk (see fetch_slider_map).
+_SLIDER_CONUS_MIN_COVER = 0.55
 _SLIDER_UA = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 _SLIDER_DEFAULT_PRODUCT = "geocolor"
 _SLIDER_TIMES_TTL = 240.0     # re-check latest_times.json at most this often
+# Slots kept per product. The player offers loops of up to 96 frames and a
+# stride on top of that, so this is what bounds how far back a loop can reach:
+# at the CONUS sector's 5-minute cadence, 10 slots would be under an hour.
+_SLIDER_TIMES_KEEP = 120
 _SLIDER_TILE_CAP = 36         # decoded tiles kept (LRU); ~1.4 MB each
 # Tiles are fetched this many at a time (see _slider_fetch_tiles). One block is
 # up to 16 tiles and each request costs the better part of a second, so fetching
@@ -1906,21 +2073,37 @@ _SLIDER_TILE_CAP = 36         # decoded tiles kept (LRU); ~1.4 MB each
 # for — long enough that the boot window gave up on it. Six is the same ceiling
 # a browser uses per host, against a block size that is already capped.
 _SLIDER_TILE_WORKERS = 6
+# Loop frames fetched at once. A block is only a handful of tiles, so a loop
+# spent most of its time waiting one block at a time: twelve frames took ~35 s,
+# and pressing play in the meantime played a single still. Frames are
+# independent, so they overlap -- measured 35 s -> 15 s for a 12-frame CONUS
+# loop. It costs some duplication: neighbouring frames share a full-disk fill
+# slot (the 10-minute scan behind the 5-minute one) and running at the same
+# time they both miss the tile cache, so a loop fetches about a third more
+# tiles than it did serially. The ceiling below is what keeps that polite.
+_SLIDER_LOOP_WORKERS = 4
+# ...but the requests they make all land on ONE public service, so the total in
+# flight is capped here rather than at 4 x 6. Twice what a browser opens per
+# host, for a fetch the user is actively waiting on.
+_SLIDER_HTTP_CAP = 12
+_slider_http_sem = threading.BoundedSemaphore(_SLIDER_HTTP_CAP)
 _slider_lock = threading.Lock()
-_slider_times = {}            # (sat_id, product) -> (monotonic, [newest ts...])
-_slider_tiles = OrderedDict() # (sat, prod, ts, zoom, ty, tx) -> np uint8 RGB
-_slider_tile_px = {}          # sat_id -> measured tile edge (px)
+_slider_times = {}            # (sat, prod, sector) -> (monotonic, [newest ts...])
+_slider_tiles = OrderedDict() # (sat, prod, sector, ts, zoom, ty, tx) -> uint8 RGB
+_slider_tile_px = {}          # (sat_id, sector) -> measured tile edge (px)
 
 
-def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12):
-    """Newest few timeslot ints for `sat_id`'s `product`, TTL-cached. A slot can
+def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12,
+                      sector="full_disk"):
+    """Newest timeslot ints for `sat_id`'s `product`, TTL-cached. A slot can
     be mid-upload (tiles 404), so callers walk this list oldest-ward.
 
     Per product, not per satellite: the bands and the RGB composites are
     rendered on their own schedules, and a band's newest slot is regularly one
-    behind GeoColor's."""
+    behind GeoColor's. Per sector too -- the same product is scanned on
+    different cadences per sector (full disk 10 min, CONUS 5)."""
     now = time.monotonic()
-    key = (sat_id, product)
+    key = (sat_id, product, sector)
     with _slider_lock:
         hit = _slider_times.get(key)
         if hit and now - hit[0] < _SLIDER_TIMES_TTL:
@@ -1928,10 +2111,11 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12):
     try:
         import requests
         j = requests.get(
-            f"{_SLIDER_BASE}/json/{sat_id}/full_disk/{product}/latest_times.json",
+            f"{_SLIDER_BASE}/json/{sat_id}/{sector}/{product}/latest_times.json",
             timeout=timeout, headers=_SLIDER_UA).json()
         times = sorted({int(t) for t in j.get("timestamps_int", [])
-                        if int(t) > 20150000000000}, reverse=True)[:10]
+                        if int(t) > 20150000000000},
+                       reverse=True)[:_SLIDER_TIMES_KEEP]
     except Exception:
         times = []
     if not times:
@@ -1942,7 +2126,7 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12):
 
 
 def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
-                        timeout=12):
+                        timeout=12, sector="full_disk"):
     """Stitch tiles [ty0..ty1]x[tx0..tx1] of the `zoom` grid into one RGB
     array. ALL tiles must exist (a partial timeslot shows black wedges --
     caller falls back to an older slot). Returns (canvas, tile_px) or None."""
@@ -1955,11 +2139,11 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
     want = [(ty, tx) for ty in range(ty0, ty1 + 1)
             for tx in range(tx0, tx1 + 1)]
     # Cache first, on this thread: a re-fetch of the same slot (a zoom that
-    # lands on the same block, the 10-minute auto-reload) then costs nothing
-    # and never spins up a pool.
+    # lands on the same block, an auto-reload that ticked before this sector
+    # scanned again) then costs nothing and never spins up a pool.
     missing = []
     for ty, tx in want:
-        key = (sat_id, product, ts, zoom, ty, tx)
+        key = (sat_id, product, sector, ts, zoom, ty, tx)
         with _slider_lock:
             arr = _slider_tiles.get(key)
             if arr is not None:
@@ -1974,10 +2158,11 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
         the caller falls back to an older one rather than drawing black wedges."""
         ty, tx = cell
         url = (f"{_SLIDER_BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
-               f"{sat_id}---full_disk/{product}/{tsS}/{zoom:02d}/"
+               f"{sat_id}---{sector}/{product}/{tsS}/{zoom:02d}/"
                f"{ty:03d}_{tx:03d}.png")
         try:
-            r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
+            with _slider_http_sem:      # shared ceiling across concurrent frames
+                r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
         except Exception:
             return cell, None
         if (r.status_code != 200 or
@@ -1996,7 +2181,7 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                 if arr is None:
                     return None         # incomplete slot; the rest is wasted
                 tiles[cell] = arr
-                key = (sat_id, product, ts, zoom, cell[0], cell[1])
+                key = (sat_id, product, sector, ts, zoom, cell[0], cell[1])
                 with _slider_lock:
                     _slider_tiles[key] = arr
                     while len(_slider_tiles) > _SLIDER_TILE_CAP:
@@ -2013,9 +2198,34 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
     return canvas, tile_px
 
 
-def _geos_frac_box(sat_id, extent, pad=0.02):
+def _slider_view(sat_id, sector="full_disk"):
+    """Where a sector's SQUARE tile pyramid sits in the geos plane, as
+    {'lon', 'sweep', 'left', 'top', 'side', 'clip'} in metres -- 'left'/'top'
+    the north-west corner of the square, 'side' its edge, and 'clip'
+    (x0, x1, yb, yt) the part of it the instrument actually scans (None for a
+    full disk, where the limb is the only edge). None if this bird doesn't
+    publish the sector."""
+    meta = _SLIDER_GEO.get(sat_id)
+    if meta is None:
+        return None
+    if sector == "full_disk":
+        X = _SLIDER_H * meta["half"]
+        return {"lon": meta["lon"], "sweep": meta["sweep"],
+                "left": -X, "top": X, "side": 2 * X, "clip": None}
+    geo = _SLIDER_CONUS_GEO.get(sat_id) if sector == "conus" else None
+    if geo is None:
+        return None
+    x0, x1 = geo["x0"] * _SLIDER_H, geo["x1"] * _SLIDER_H
+    yt, yb = geo["yt"] * _SLIDER_H, geo["yb"] * _SLIDER_H
+    side = x1 - x0                       # the pyramid is square on the WIDTH
+    return {"lon": meta["lon"], "sweep": meta["sweep"], "left": x0,
+            "top": (yt + yb) / 2.0 + side / 2.0, "side": side,
+            "clip": (x0, x1, yb, yt)}
+
+
+def _geos_frac_box(sat_id, extent, pad=0.02, sector="full_disk"):
     """Fractional [fx0, fx1, fy0, fy1] (0..1, x east, y down) of the lat/lon
-    `extent`'s footprint within the full-disk image square, via the geos forward
+    `extent`'s footprint within the sector's image square, via the geos forward
     projection. None when the box is essentially off this satellite's disk
     (caller then shows the whole disk instead).
 
@@ -2023,8 +2233,8 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
     PERIMETER and give up the moment any point of it came back non-finite,
     which is any box that runs past the limb — North America seen from
     GOES-East, whose northwest corner is over the horizon. The caller reads
-    None as "no imagery", so a view that is two thirds visible reported "Live
-    imagery unavailable right now." and drew nothing at all.
+    None as "no imagery", so a view that is three quarters visible reported
+    "Live imagery unavailable right now." and drew nothing at all.
 
     So the off-disk samples are dropped and what remains is boxed. Nothing
     downstream is misled by that: this box only decides WHICH TILES to pull,
@@ -2037,8 +2247,8 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
     sample touches — so boxing the surviving edge points alone would come up
     short exactly where the disk bulges into the view.
     """
-    meta = _SLIDER_GEO.get(sat_id)
-    if meta is None or extent is None:
+    view = _slider_view(sat_id, sector)
+    if view is None or extent is None:
         return None
     try:
         import numpy as _np
@@ -2049,18 +2259,18 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
             return None
         k = 41
         lons, lats = _np.meshgrid(_np.linspace(W, E, k), _np.linspace(S, N, k))
-        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
-                 sweep=meta["sweep"], ellps="WGS84")
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
+                 sweep=view["sweep"], ellps="WGS84")
         gx, gy = p(lons.ravel(), lats.ravel())
         gx, gy = _np.asarray(gx), _np.asarray(gy)
-        X = _SLIDER_H * meta["half"]
+        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
         seen = (_np.isfinite(gx) & _np.isfinite(gy)
                 & (gx * gx + gy * gy <= X * X))
         if seen.sum() < 3:
             return None                 # essentially off this bird's disk
         gx, gy = gx[seen], gy[seen]
-        fx = (gx + X) / (2 * X)
-        fy = (X - gy) / (2 * X)
+        fx = (gx - view["left"]) / view["side"]
+        fy = (view["top"] - gy) / view["side"]
         fx0, fx1 = max(0.0, fx.min()), min(1.0, fx.max())
         fy0, fy1 = max(0.0, fy.min()), min(1.0, fy.max())
         pw, ph = (fx1 - fx0) * pad, (fy1 - fy0) * pad
@@ -2074,7 +2284,8 @@ def _geos_frac_box(sat_id, extent, pad=0.02):
 
 
 def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
-                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None):
+                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                  sector="full_disk"):
     """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
     a zoom that renders it near `target_px` wide, walking back through the last
     few timeslots if the newest one is still uploading.
@@ -2082,19 +2293,20 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
     Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None. Tile count is
     capped: SLIDER is a shared public service, and zoom 3 over a wide sector
     would be dozens of requests."""
+    conus = sector == "conus"
     if ts_override is not None:
         tslist = [ts_override]
     else:
-        tslist = _slider_latest_ts(sat_id, product)
+        tslist = _slider_latest_ts(sat_id, product, sector=sector)
     if not tslist:
         return None
-    T = _slider_tile_px.get(sat_id, 678)
+    T = _slider_tile_px.get((sat_id, sector), 625 if conus else 678)
     if frac is None:
         zoom = 1
     else:
         fw = max(frac[1] - frac[0], 1e-3)
         zoom = int(math.ceil(math.log2(max(1.0, target_px / (fw * T)))))
-        zoom = max(0, min(3, zoom))
+        zoom = max(0, min(_SLIDER_CONUS_MAX_ZOOM if conus else 3, zoom))
         while zoom > 0:
             n = 2 ** zoom
             tx0 = min(n - 1, max(0, int(frac[0] * n)))
@@ -2115,10 +2327,11 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
         ty0 = min(n - 1, max(0, int(frac[2] * n)))
         ty1 = min(n - 1, max(0, int(frac[3] * n)))
     for ts in tslist[:3]:
-        got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1)
+        got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
+                                  sector=sector)
         if got is not None:
             canvas, T = got
-            _slider_tile_px[sat_id] = T
+            _slider_tile_px[(sat_id, sector)] = T
             tsS = str(ts)
             return (canvas, T, zoom, tx0, ty0,
                     f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} "
@@ -2210,48 +2423,44 @@ def _slider_product_for(sat_id, code):
 _LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
 
 
-def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=12,
-                     product=_SLIDER_DEFAULT_PRODUCT, ts_override=None):
-    """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
-    an RGB composite…), WARPED out of the geostationary plane onto the
-    plate-carrée grid a MapPanel draws on — this is what lets the embedded
-    panels use the imagery as the map itself instead of showing it beside one.
+def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
+                 product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                 sector="full_disk"):
+    """One sector's imagery for `extent`, WARPED out of the geostationary plane
+    onto the plate-carrée grid a MapPanel draws on — this is what lets the
+    embedded panels use the imagery as the map itself instead of showing it
+    beside one.
 
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
-    limb (or outside the fetched tile block) come back fully transparent, so
-    the themed basemap keeps the corners of a wide sector map."""
-    if sat_id not in _SLIDER_GEO or extent is None:
+    limb, outside a sub-disk sector's scan, or outside the fetched tile block
+    come back fully transparent, so the themed basemap keeps the corners of a
+    wide sector map."""
+    view = _slider_view(sat_id, sector)
+    if view is None or extent is None:
         return None
-    frac = _geos_frac_box(sat_id, extent)
+    frac = _geos_frac_box(sat_id, extent, sector=sector)
     if frac is None:
         return None                     # extent doesn't touch this bird's disk
-    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
-    # Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
-    # extra sharpness is invisible under a scene the user is about to zoom.
-    if out_w * out_h > 2_400_000:
-        s = math.sqrt(2_400_000.0 / (out_w * out_h))
-        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
     got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles,
-                        product=product, ts_override=ts_override)
+                        product=product, ts_override=ts_override, sector=sector)
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
     try:
         import numpy as _np
         from pyproj import Proj
-        meta = _SLIDER_GEO[sat_id]
         lon0, lon1, lat0, lat1 = (float(v) for v in extent)
         lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
                                   _np.linspace(lat1, lat0, out_h))  # row 0 = N
-        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
-                 sweep=meta["sweep"], ellps="WGS84")
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
+                 sweep=view["sweep"], ellps="WGS84")
         gx, gy = p(lons, lats)
         gx, gy = _np.asarray(gx), _np.asarray(gy)
-        X = _SLIDER_H * meta["half"]
+        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
         Wpx = (2 ** zoom) * T
-        # geos metres -> full-disk image pixels -> pixels inside the tile block
-        px = ((gx + X) / (2 * X) * Wpx - tx0 * T)
-        py = ((X - gy) / (2 * X) * Wpx - ty0 * T)
+        # geos metres -> sector image pixels -> pixels inside the tile block
+        px = ((gx - view["left"]) / view["side"] * Wpx - tx0 * T)
+        py = ((view["top"] - gy) / view["side"] * Wpx - ty0 * T)
         ok = (_np.isfinite(px) & _np.isfinite(py)
               & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
         # Drop the last 1.5% of the disk radius. Right at the limb one source
@@ -2259,6 +2468,13 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=12,
         # aliased ring — worse than no imagery, and on the composite birds it
         # was masking ground the OTHER satellite sees at a sane angle.
         ok &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
+        if view["clip"] is not None:
+            # A sub-disk sector is a square pyramid around a WIDER-than-tall
+            # scan: the rows above and below the scan are black padding, and
+            # painting them would drape night over ground the bird simply
+            # didn't look at here.
+            cx0, cx1, cyb, cyt = view["clip"]
+            ok &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
         pxi = _np.where(ok, px, 0).astype(_np.int64)
         pyi = _np.where(ok, py, 0).astype(_np.int64)
         ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
@@ -2271,75 +2487,320 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=12,
         return None
 
 
-# ---------------------------------------------------------------------------
-# EUMETView (EUMETSAT's own WMS) -- the Meteosat birds' map imagery.
-# ---------------------------------------------------------------------------
-_EUMETVIEW = "https://view.eumetsat.int/geoserver/wms"
-_EUMETVIEW_LAYERS = {
-    "meteosat-0deg": ("mtg_fd:rgb_geocolour", "", "MTG-I GeoColour", "", 10),
-    "meteosat-9":    ("msg_iodc:rgb_naturalenhncd", "msg_iodc:ir108",
-                      "MSG Natural Colour", "MSG IR 10.8µm", 15),
-}
-_EUMETVIEW_SLOTS = 8
+def _conus_cover(sat_id, extent, out_w=120, out_h=60):
+    """Fraction of `extent` the bird's CONUS/PACUS scan actually covers, 0 when
+    it doesn't publish one. Decides whether the 5-minute sector is worth
+    fetching for this map — see fetch_slider_map."""
+    view = _slider_view(sat_id, "conus")
+    if view is None or extent is None:
+        return 0.0
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
+                                  _np.linspace(lat0, lat1, out_h))
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
+                 sweep=view["sweep"], ellps="WGS84")
+        gx, gy = p(lons, lats)
+        gx, gy = _np.asarray(gx), _np.asarray(gy)
+        cx0, cx1, cyb, cyt = view["clip"]
+        inside = (_np.isfinite(gx) & _np.isfinite(gy) & (gx >= cx0)
+                  & (gx <= cx1) & (gy >= cyb) & (gy <= cyt))
+        return float(inside.mean())
+    except Exception:
+        return 0.0
 
 
-def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
-    """Live imagery for `extent` on a plate-carrée grid, from whichever service
-    actually serves this bird, in the satellite card's currently picked
-    `product` (a card product code; None -> the bird's default view)."""
-    if sat_id in _EUMETVIEW_LAYERS:
-        return fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
-    pid, label, missing = _slider_product_for(sat_id, product)
-    got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid)
-    if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
-        got = fetch_slider_map(sat_id, extent, out_w, out_h)
+def _slider_pick_sector(sat_id, extent, product=_SLIDER_DEFAULT_PRODUCT):
+    """(sector, covered_fraction) the auto path will use for this map. Split
+    out so a loop can ask for the timestamps of the SAME sector the frames will
+    be fetched from — a full-disk slot number does not exist in the CONUS
+    pyramid, and asking for one is a whole block of 404s.
+
+    The sector carries a smaller product menu than the full disk, so the pick
+    is settled against its published slots (one TTL-cached JSON) rather than by
+    discovering the gap a block of tiles at a time."""
+    cover = _conus_cover(sat_id, extent)
+    if cover < _SLIDER_CONUS_MIN_COVER:
+        return "full_disk", cover
+    if not _slider_latest_ts(sat_id, product, sector="conus"):
+        return "full_disk", cover
+    return "conus", cover
+
+
+def _slider_nearest_ts(sat_id, product, target_ts, sector="full_disk"):
+    """The sector's slot closest in time to `target_ts`, or None. Used to pair
+    a full-disk fill frame with the CONUS frame it is filling in behind."""
+    tslist = _slider_latest_ts(sat_id, product, sector=sector)
+    if not tslist:
+        return None
+    try:
+        return min(tslist, key=lambda t: abs(int(t) - int(target_ts)))
+    except Exception:
+        return None
+
+
+def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=12,
+                     product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                     sector=None, near_ts=None):
+    """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
+    an RGB composite…), on the plate-carrée grid a MapPanel draws on.
+
+    Picks the sector: a map that sits mostly inside a GOES CONUS/PACUS scan is
+    draped from THAT pyramid, because it is re-scanned every 5 minutes against
+    the full disk's 10 — the whole reason the sector code exists. Whatever the
+    5-minute scan doesn't reach (it stops around 51 N, so most US views lose a
+    strip of southern Canada) is filled in behind from the full disk rather
+    than left as a bald band across the top of the map. The returned timestamp
+    is the CONUS frame's; the fill is the full-disk slot nearest it, which is
+    at most a scan cycle off and only in the part of the map no 5-minute scan
+    covers.
+
+    Pass `sector` explicitly to force one. `near_ts` asks for the slot closest
+    in time to a stamp instead of the newest — how the second disk of a
+    composite is aged onto the first one's frame, so the two birds are not ten
+    minutes apart where they meet. Ignored when `ts_override` names a slot
+    outright. Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None."""
+    if sat_id not in _SLIDER_GEO or extent is None:
+        return None
+    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
+    # Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
+    # extra sharpness is invisible under a scene the user is about to zoom.
+    if out_w * out_h > 2_400_000:
+        s = math.sqrt(2_400_000.0 / (out_w * out_h))
+        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+
+    if sector is not None:
+        if ts_override is None and near_ts is not None:
+            ts_override = _slider_nearest_ts(sat_id, product, near_ts,
+                                             sector=sector)
+        return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                            product=product, ts_override=ts_override,
+                            sector=sector)
+
+    picked, cover = _slider_pick_sector(sat_id, extent, product)
+    # Settled against the sector the frames actually come from: a full-disk slot
+    # number does not exist in the CONUS pyramid.
+    if ts_override is None and near_ts is not None:
+        ts_override = _slider_nearest_ts(sat_id, product, near_ts,
+                                         sector=picked)
+    if picked == "conus":
+        got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                           product=product, ts_override=ts_override,
+                           sector="conus")
         if got is not None:
-            label, missing = "GeoColor", _PRODUCT_CARD_LABELS.get(
-                (product or "").strip(), label)
-    return (got[0], got[1], label, missing) if got else None
+            rgba, ts_str = got
+            if cover < 0.985:
+                _slider_fill_gap(rgba, sat_id, extent, out_w, out_h,
+                                 max_tiles, product, ts_override)
+            return rgba, ts_str
+        # No CONUS tiles for this product/slot (the sector doesn't carry every
+        # product the full disk does) — the full disk still does.
+    return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                        product=product, ts_override=ts_override,
+                        sector="full_disk")
+
+
+def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
+                     conus_ts):
+    """Paint the full disk into whatever the CONUS scan left transparent, in
+    place. Best effort: if the fill doesn't come back the map just keeps the
+    basemap there, which is what it would have had anyway."""
+    fd_ts = (_slider_nearest_ts(sat_id, product, conus_ts)
+             if conus_ts is not None else None)
+    got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                       product=product, ts_override=fd_ts, sector="full_disk")
+    if got is None:
+        return
+    fill = got[0]
+    gap = (rgba[..., 3] == 0) & (fill[..., 3] > 0)
+    rgba[gap] = fill[gap]
 
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None, num_frames=6):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
-    Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest)."""
+    Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    The frames are the SLOTS THE SECTOR PUBLISHES, so the loop steps at the
+    cadence the instrument really scans this map on: 5 minutes where the CONUS
+    scan covers it, 10 on the full disk."""
     if sat_id in _EUMETVIEW_LAYERS:
         got = fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
         return [got] if got else []
 
     pid, label, missing = _slider_product_for(sat_id, product)
-    tslist = _slider_latest_ts(sat_id, pid)
+    # The same sector fetch_slider_map's auto path will pick for these frames --
+    # its slot numbers are the ones that exist in the pyramid they come from.
+    picked, _cover = _slider_pick_sector(sat_id, extent, pid)
+    tslist = _slider_latest_ts(sat_id, pid, sector=picked)
     if not tslist:
         return []
     ts_subset = sorted(tslist[:num_frames])
-    frames = []
-    for ts in ts_subset:
-        got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid, ts_override=ts)
-        if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
-            got = fetch_slider_map(sat_id, extent, out_w, out_h, ts_override=ts)
-            if got is not None:
-                lbl, miss = "GeoColor", _PRODUCT_CARD_LABELS.get((product or "").strip(), label)
-                frames.append((got[0], got[1], lbl, miss))
-        elif got is not None:
-            frames.append((got[0], got[1], label, missing))
-    return frames
+
+    def _one(ts):
+        """One slot, or None. A slot the product hasn't rendered yet falls back
+        to GeoColor, which is what the caption then says it is."""
+        got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
+                               ts_override=ts)
+        if got is not None:
+            return (got[0], got[1], label, missing)
+        if pid == _SLIDER_DEFAULT_PRODUCT:
+            return None
+        got = fetch_slider_map(sat_id, extent, out_w, out_h, ts_override=ts)
+        if got is None:
+            return None
+        return (got[0], got[1], "GeoColor",
+                _PRODUCT_CARD_LABELS.get((product or "").strip(), label))
+
+    # Frames overlap; their tile requests still share one ceiling (see
+    # _slider_http_sem). map() keeps them in slot order, so the loop plays
+    # forward however the fetches finish.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(
+            max_workers=min(_SLIDER_LOOP_WORKERS, len(ts_subset))) as pool:
+        return [f for f in pool.map(_one, ts_subset) if f is not None]
 
 
 # --- more than one disk under one map ---------------------------------------
 # The composite birds are two satellites, and their sector maps are drawn wide
 # enough that neither one reaches across: North America from GOES-East loses
 # everything past its limb -- the Pacific, Alaska, the western third of the map
-# -- which is exactly the ground GOES-West sits over. So the extra disks fill
-# in whatever the first one left transparent, the same move _slider_fill_gap
-# already makes when a 5-minute CONUS scan stops short of southern Canada.
+# -- which is exactly the ground GOES-West sits over.
+#
+# WHICH BIRD OWNS A PIXEL IS GEOMETRY, NOT FETCH ORDER. The disks used to be
+# stacked: the first one to answer kept every pixel it had, and the rest only
+# filled what it left transparent. That draws the seam on the PRIMARY BIRD'S
+# LIMB, which is the worst line on the map to put it. A degree from the limb one
+# source column covers hundreds of km of ground, cloud tops are thrown tens of km
+# off position by parallax, and the scene washes out to a flat grey -- so the map
+# handed the western third of North America to GOES-East at 72 deg off nadir
+# while GOES-West sat directly over it. The result was a bright arc from the
+# Yukon to the ITCZ with the same cloud drawn twice, offset, on either side of
+# it.
+#
+# So each pixel goes to whichever bird is looking closest to straight down
+# there, feathered across the crossover so nothing steps. That crossover is the
+# meridian halfway between the two sub-points (about 106 W for East+West, 37 W
+# for East+Meteosat), bowing poleward with latitude -- the same handoff
+# COMPOSITE_SECTORS' per-sector `seam` makes in the products, arrived at from
+# the geometry instead of a table, because this map spans every sector at once
+# and no single seam longitude is right for all of them.
 #
 # Measured on the North America index view: GOES-East alone covers 62% of the
-# box, and the fill takes it to 92%.
-_MULTI_GAP = 0.02        # below this much bare map, don't spend a second fetch
+# box, and the second disk takes it to 92%.
+#
+# Half-width of the feather, in fractions of the disk radius. Radius difference
+# runs about 0.011 per degree of longitude near the crossover, so 0.05 is a band
+# roughly 9 deg wide -- close to the products' own COMPOSITE_FEATHER_DEG, and it
+# narrows on its own where the two views separate faster.
+_VIEW_FEATHER = 0.05
+# Grid the "is this disk worth a fetch" question is answered on. Coarse on
+# purpose: it asks whether a bird improves on the map ANYWHERE, which no amount
+# of resolution changes, and it runs before every fetch including the ones it
+# talks the caller out of.
+_VIEW_PROBE = (120, 80)
+
+
+def _view_radius(sat_id, extent, out_w, out_h):
+    """How far off nadir this bird is looking, for every pixel of the map grid:
+    0 straight down, 1 at the limb, inf past it (and for a bird with no known
+    sub-point). Pure geometry -- no tiles, no network.
+
+    Normalized disk radius rather than the ground angle it stands for: it is
+    monotonic in that angle, so it orders the birds identically, and it is what
+    the warp already computes to trim the limb."""
+    meta = _SLIDER_GEO.get(sat_id)
+    if meta is None or extent is None:
+        return None
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
+                                  _np.linspace(lat1, lat0, out_h))  # row 0 = N
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        gx, gy = p(lons, lats)
+        gx, gy = _np.asarray(gx, float), _np.asarray(gy, float)
+        ok = (_np.isfinite(gx) & _np.isfinite(gy)
+              & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
+        rad = _np.full(gx.shape, _np.inf)
+        X = _SLIDER_H * meta["half"]
+        rad[ok] = _np.hypot(gx[ok], gy[ok]) / X
+        return rad
+    except Exception:
+        return None
+
+
+def _view_helps(base_rad, rad):
+    """Would a bird with this view geometry change anything under a map already
+    covered by `base_rad`? Decided before the fetch, so a bird that can only
+    repeat what is already on screen at a worse angle never costs a round trip
+    -- which is what keeps single-bird views and the small composite sectors at
+    the price they were."""
+    if base_rad is None or rad is None:
+        return True                     # no geometry to judge on -- just fetch
+    import numpy as _np
+    return bool(_np.any((rad <= _LIMB_TRIM) & (rad < base_rad + _VIEW_FEATHER)))
+
+
+def _stamp_time(ts_str):
+    """A map caption's timestamp ('2026-08-06 22:10 UTC') as a datetime, or
+    None. Real time, not the digits: two frames either side of an hour boundary
+    are five minutes apart, and comparing their slot numbers as integers says
+    otherwise."""
+    try:
+        import datetime as _dt
+        return _dt.datetime.strptime(str(ts_str).replace(" UTC", ""),
+                                     "%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+
+
+def _slot_of(ts_str):
+    """The same stamp as the SLIDER slot the pyramids are keyed on, for asking a
+    second disk for the frame that is already on screen. None if it doesn't
+    parse."""
+    t = _stamp_time(ts_str)
+    return t.strftime("%Y%m%d%H%M%S") if t is not None else None
+
+
+def _nearest_frame(frames, ts_str):
+    """The frame of `frames` closest in time to `ts_str` — how a second bird's
+    loop is paired to the primary's, since the two publish on their own slot
+    clocks and can hand back loops of different lengths. Falls back to the
+    newest when the stamps don't parse."""
+    if not frames:
+        return None
+    want = _stamp_time(ts_str)
+    if want is None:
+        return frames[-1]
+    best, best_gap = frames[-1], None
+    for fr in frames:
+        got = _stamp_time(fr[1])
+        if got is None:
+            continue
+        gap = abs((got - want).total_seconds())
+        if best_gap is None or gap < best_gap:
+            best, best_gap = fr, gap
+    return best
+
+
+def _merge_rad(base_rad, rad):
+    """The view geometry of a map that is now two birds deep: whichever of them
+    is looking closer to straight down at each pixel. What a third disk would be
+    judged against."""
+    if base_rad is None or rad is None:
+        return None
+    import numpy as _np
+    return _np.minimum(base_rad, rad)
 
 
 def _fill_gap(base, fill):
     """Paint `fill` into `base`'s transparent pixels, in place. True if it
-    changed anything."""
+    changed anything. The no-geometry fallback for _blend_view_pair, and still
+    the whole story within ONE bird (see _slider_fill_gap)."""
     gap = (base[..., 3] == 0) & (fill[..., 3] > 0)
     if not gap.any():
         return False
@@ -2347,46 +2808,110 @@ def _fill_gap(base, fill):
     return True
 
 
+def _blend_view_pair(base, base_rad, fill, fill_rad):
+    """Merge `fill` into `base` in place, per pixel, by which bird sees the
+    ground there at the better angle -- with a feather across the crossover so
+    the handoff has no edge. Where only one bird reaches, that one is used
+    whatever its angle: a smeared limb pixel still beats bare basemap.
+
+    Returns True if anything changed. Falls back to the plain gap fill when
+    either bird's geometry is unknown, and declines outright when the two
+    rasters aren't the same grid -- the services size their own output (see
+    fetch_slider_map's megapixel clamp), and half a map painted at the wrong
+    scale is worse than one bird's honest coverage."""
+    if base.shape != fill.shape:
+        return False
+    if base_rad is None or fill_rad is None:
+        return _fill_gap(base, fill)
+    if base_rad.shape != base.shape[:2] or fill_rad.shape != base.shape[:2]:
+        return _fill_gap(base, fill)
+    import numpy as _np
+    b_on = base[..., 3] > 0
+    f_on = fill[..., 3] > 0
+    if not f_on.any():
+        return False
+    both = b_on & f_on
+    # Weight ON THE FILL: 0.5 where the two see the ground equally well, 0 or 1
+    # once one of them is a feather-width closer to its own nadir.
+    w = _np.zeros(base.shape[:2], _np.float32)
+    w[both] = _np.clip(
+        0.5 + (base_rad[both] - fill_rad[both]) / (2.0 * _VIEW_FEATHER),
+        0.0, 1.0)
+    w[f_on & ~b_on] = 1.0               # nothing under it -- take the fill whole
+    if not (w > 0).any():
+        return False
+    ww = w[..., None]
+    b_rgb = base[..., :3].astype(_np.float32)
+    f_rgb = fill[..., :3].astype(_np.float32)
+    base[..., :3] = (b_rgb + (f_rgb - b_rgb) * ww).round().astype(_np.uint8)
+    base[..., 3] = _np.where(b_on | f_on, 255, 0).astype(_np.uint8)
+    return True
+
+
 def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None):
-    """fetch_map_imagery for the FIRST bird that answers, with the rest filled
-    into what it left bare. Same return shape, so a one-bird list behaves
-    exactly as fetch_map_imagery does -- caption and timestamp stay the primary
-    bird's, which is the one the product label names."""
+    """fetch_map_imagery for every bird that answers, merged into one map by
+    view geometry (see _blend_view_pair). Same return shape, so a one-bird list
+    behaves exactly as fetch_map_imagery does -- caption and timestamp stay the
+    primary bird's, which is the one the product label names.
+
+    The later disks are asked for the primary's scan minute, not their own
+    newest: the birds run ten minutes out of step, and the blend band is over
+    ground BOTH of them see well, which is exactly where two frames ten minutes
+    apart would draw the same storm twice."""
     out = None
+    best = None                          # best view angle so far, per pixel
+    probe = None                         # the same, coarse, to decide on fetches
     for sat_id in ids:
-        got = fetch_map_imagery(sat_id, extent, out_w, out_h, product)
+        coarse = _view_radius(sat_id, extent, *_VIEW_PROBE)
+        if out is not None and not _view_helps(probe, coarse):
+            continue                     # nothing to add here -- don't fetch it
+        got = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
+                                near_ts=_slot_of(out[1]) if out else None)
         if got is None:
             continue
+        # Sized off the raster that ARRIVED, not the one asked for: the fetch
+        # clamps its own output past ~2.4 Mpx, and the two have to be the same
+        # grid to blend.
+        h, w = got[0].shape[:2]
+        rad = _view_radius(sat_id, extent, w, h)
         if out is None:
-            out = (got[0].copy(), got[1], got[2], got[3])
+            out, best, probe = (got[0].copy(), got[1], got[2], got[3]), rad, coarse
         else:
-            _fill_gap(out[0], got[0])
-        if (out[0][..., 3] == 0).mean() < _MULTI_GAP:
-            break                       # covered; the next disk has nothing to add
+            _blend_view_pair(out[0], best, got[0], rad)
+            best, probe = _merge_rad(best, rad), _merge_rad(probe, coarse)
     return out
 
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6):
-    """fetch_map_imagery_loop with the same gap fill, frame by frame."""
+    """fetch_map_imagery_loop with the same geometry blend, frame by frame."""
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
                                   num_frames=num_frames)
     if not base or len(ids) < 2:
         return base
-    if (base[-1][0][..., 3] == 0).mean() < _MULTI_GAP:
-        return base
+    h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
+    best = _view_radius(ids[0], extent, w, h)
+    probe = _view_radius(ids[0], extent, *_VIEW_PROBE)
     for sat_id in ids[1:]:
+        coarse = _view_radius(sat_id, extent, *_VIEW_PROBE)
+        if not _view_helps(probe, coarse):
+            continue
         other = fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product,
                                        num_frames=num_frames)
         if not other:
             continue
-        # Newest against newest. The two birds publish on their own slot clocks
-        # and a sector can hand back a short loop, so pairing from the END is
-        # the closest they get without a second round of slot math -- and it is
-        # at most a scan cycle out, in the part of the map the primary bird
-        # cannot see at all.
-        for i in range(1, min(len(base), len(other)) + 1):
-            _fill_gap(base[-i][0], other[-i][0])
+        oh, ow = other[-1][0].shape[:2]
+        rad = _view_radius(sat_id, extent, ow, oh)
+        # Paired ON THE CLOCK, frame by frame. The two birds publish on their
+        # own slot times and a sector can hand back a short loop, so counting
+        # back from the newest of each pairs two frames that may be a scan cycle
+        # apart -- which now shows, because the blend band is ground both birds
+        # see well rather than only what the primary was blind to.
+        for fr in base:
+            mate = _nearest_frame(other, fr[1])
+            if mate is not None:
+                _blend_view_pair(fr[0], best, mate[0], rad)
+        best, probe = _merge_rad(best, rad), _merge_rad(probe, coarse)
     return base
 
 
@@ -2601,10 +3126,16 @@ def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None):
         return None
 
 
-def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
+def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None):
     """Live imagery for `extent` on a plate-carrée grid, from whichever service
     actually serves this bird, in the satellite card's currently picked
     `product` (a card product code; None -> the bird's default view).
+
+    `near_ts` (a SLIDER slot stamp) asks for the frame nearest that time rather
+    than the newest, so the second disk of a composite lands on the same scan
+    minute as the first. EUMETView serves its own slot clock and takes no hint,
+    so the Atlantic composite's Meteosat half is only as paired as its WMS
+    allows.
 
     Returns (rgba, ts_str, source_label, unavailable) or None. `unavailable` is
     the card's name for the picked product when the service has no equivalent
@@ -2613,12 +3144,13 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None):
     if sat_id in _EUMETVIEW_LAYERS:
         return fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
     pid, label, missing = _slider_product_for(sat_id, product)
-    got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid)
+    got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
+                           near_ts=near_ts)
     if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
         # The product exists in the menu but not in the tiles right now (a band
         # whose newest slots are still uploading, an RGB this bird doesn't
         # render). A GeoColor map beats an empty one.
-        got = fetch_slider_map(sat_id, extent, out_w, out_h)
+        got = fetch_slider_map(sat_id, extent, out_w, out_h, near_ts=near_ts)
         if got is not None:
             label, missing = "GeoColor", _PRODUCT_CARD_LABELS.get(
                 (product or "").strip(), label)
@@ -2706,12 +3238,18 @@ class _MapImageryMixin:
     """
 
     _side_elide_px = 186     # the side list keeps its own narrow column here
-    _STALE_S = 600.0         # imagery older than this is refetched on re-show
-    # Auto-reload cadence, matched to the instruments rather than to a round
-    # number: GOES/Himawari full disk and MTG-I GeoColour are 10-minute scans,
-    # MSG/IODC 15, and RainViewer publishes about as often. Polling faster than
-    # the sky changes just spends requests on frames that haven't moved.
-    _AUTO_REFRESH_S = 600.0
+    # Imagery older than this is refetched on re-show. Matched to the reload
+    # tick below rather than left at the full disk's 10 minutes: a map that
+    # comes back on screen holding a frame the CONUS scan has already replaced
+    # is exactly the case this is here to catch.
+    _STALE_S = 300.0
+    # Auto-reload cadence, set to the fastest thing on the map: GOES posts a
+    # new image every 5 minutes. The slower feeds (Himawari and MTG-I at 10,
+    # MSG/IODC at 15, RainViewer about the same) are polled on the same tick
+    # and simply re-serve the slot they already had until their next scan
+    # lands -- the tiles come back off _slider_tiles, so an unchanged slot
+    # costs a timestamp query rather than a download.
+    _AUTO_REFRESH_S = 300.0
     _AUTO_MIN_GAP_S = 60.0   # never stack a reload on a fetch already in flight
     # Frames already fetched this session, so stepping the Product combo back
     # to something you just looked at (or back into a region you just left) is
@@ -2793,14 +3331,16 @@ class _MapImageryMixin:
                 < self._AUTO_MIN_GAP_S):
             return                 # a fetch is still landing
         # The whole point of the tick is a NEWER frame, so nothing cached
-        # survives it -- every entry is a scan cycle old by now anyway.
+        # survives it -- at the 5-minute tick a GOES entry is a full scan
+        # cycle old, and a slower bird's re-fetch lands back on the slot it
+        # already had off the tile cache.
         self._imagery_init()
         with self._img_cache_lock:
             self._img_cache.clear()
         self._refresh_imagery(force=True)
 
     # -- already-fetched frames --------------------------------------------
-    def _cache_frame(self, key, qimg, caption):
+    def _cache_frame(self, key, qimg, caption, bar=None):
         """Remember a landed frame. Called ON THE FETCH THREAD (QImage is safe
         to build and hold off the GUI thread; only QPixmap is not) — so it
         never runs _imagery_init, whose QTimers belong to the GUI thread. The
@@ -2813,14 +3353,18 @@ class _MapImageryMixin:
         except Exception:
             return                       # can't budget it, don't hold it
         with self._img_cache_lock:
-            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes)
+            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes,
+                                    bar)
             self._img_cache.move_to_end(key)
             total = sum(e[3] for e in self._img_cache.values())
             while total > self._IMG_CACHE_BYTES and len(self._img_cache) > 1:
                 total -= self._img_cache.popitem(last=False)[1][3]
 
     def _cached_frame(self, key):
-        """(QImage, caption) for `key` if one landed recently, else None."""
+        """(QImage, caption, data bar) for `key` if one landed recently, else
+        None. The bar rides the cache so the bridge frame -- the still put up
+        while the loop refetches -- carries the same strip the loop will, rather
+        than flashing a bare map foot on every product change."""
         if key is None:
             return None
         self._imagery_init()       # the first _refresh_imagery beats the init
@@ -2832,9 +3376,9 @@ class _MapImageryMixin:
                 del self._img_cache[key]
                 return None
             self._img_cache.move_to_end(key)
-            return hit[0], hit[1]
+            return hit[0], hit[1], hit[4]
 
-    def _drape_cached(self, pairs, caption):
+    def _drape_cached(self, pairs, caption, bar=None):
         """Put a cached frame up now, superseding anything still in flight.
         Routed through _gate like a fetch, so a hidden panel still queues it
         (latest wins) rather than painting behind the user's back."""
@@ -2843,7 +3387,8 @@ class _MapImageryMixin:
 
         def _go():
             self._img_token += 1
-            self._on_imagery_ready(pairs, caption, self._img_token)
+            self._on_imagery_ready([(pairs, caption, bar)], "",
+                                   self._img_token)
         self._gate("imagery", _go)
 
     def _cancel_pending(self):
@@ -2922,11 +3467,17 @@ class _MapImageryMixin:
         frame = frames[idx]
         if isinstance(frame, tuple) and len(frame) >= 2:
             pairs, caption = frame[0], frame[1]
+            # (ident, valid) for the data bar when the producer supplied one.
+            # A cached still and the radar insets hand back plain 2-tuples and
+            # simply get no strip, rather than one parsed out of a caption.
+            bar = frame[2] if len(frame) > 2 else None
             for panel, qimg in (pairs or []):
                 if panel is None or getattr(panel, "_cancelled", False):
                     continue
                 try:
                     panel.set_imagery(qimg)
+                    if bar:
+                        panel.set_databar(*bar)
                 except RuntimeError:
                     pass
             if caption:
@@ -2974,9 +3525,18 @@ class _MapImageryMixin:
                 try:
                     out = worker(token)
                 except Exception as e:          # never take the panel down
-                    # ...but say WHY on stderr: the caption can only afford the
-                    # exception's name, and a bare "unavailable" hides real bugs
-                    # behind what looks like an upstream outage.
+                    # Closing the app mid-fetch is not a failure: the thread
+                    # pools these fetches use refuse new work from the moment
+                    # concurrent.futures' atexit hook runs ("cannot schedule
+                    # new futures after interpreter shutdown"), which is before
+                    # sys.is_finalizing() flips — so both are checked. Printing
+                    # that traceback made every exit that caught a loop
+                    # mid-flight look like a crash.
+                    if sys.is_finalizing() or "interpreter shutdown" in str(e):
+                        return
+                    # ...but otherwise say WHY on stderr: the caption can only
+                    # afford the exception's name, and a bare "unavailable"
+                    # hides real bugs behind what looks like an upstream outage.
                     import traceback
                     print("[sector_map] imagery fetch failed:", file=sys.stderr)
                     traceback.print_exc()
@@ -3373,31 +3933,62 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         loading = (f"Loading {bird} · "
                    f"{preview_product_label(ids[0], product)}…")
         if hit is not None:
-            self._drape_cached([(panel, hit[0])], hit[1])
+            self._drape_cached([(panel, hit[0])], hit[1], hit[2])
             loading = f"{hit[1]}  ·  loading the loop…"
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
-        def _work(_token):
+        def _frame(arr, ts, source, no_prod):
+            """One fetched frame -> ([(panel, QImage)], caption, data bar).
+
+            The bar is built here rather than parsed back out of the caption:
+            the caption grows notes ("night side", "loading the loop") and a
+            second line for the EUMETSAT credit, and none of that belongs on a
+            strip whose whole job is what and when."""
+            cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
+            if no_prod:
+                cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
+            elif _mostly_dark(arr):
+                cap += "  \u00b7  night side \u2014 this channel is dark now"
+            if ids[0] in _EUMETVIEW_LAYERS:
+                cap += "\n" + _eumetsat_credit()
+            return ([(panel, _qimage_from_array(arr))], cap,
+                    (f"{bird} \u00b7 {source}", ts))
+
+        def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+            # THE NEWEST FRAME FIRST, then the loop behind it. A 12-frame loop
+            # is a dozen tile blocks off a shared public service -- half a
+            # minute cold -- and waiting for all of them meant the map sat
+            # empty for that whole time, launch included: the boot window gives
+            # the satellite panel ten seconds and then opens on "Loading\u2026".
+            # One still lands in about five, which is inside that budget, so
+            # the app now opens with the sky on the map and the loop fills in
+            # underneath. Skipped when a cached still is already draped as the
+            # bridge (above) -- that frame is doing this job already.
+            first = None
+            if hit is None:
+                first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product)
+                if first is not None:
+                    pairs, cap, bar = _frame(*first)
+                    # Say the animation is still coming. Play works off the
+                    # frames that have landed, so pressing it on the still
+                    # looks like a dead button unless the caption owns up.
+                    self._emit_imagery(
+                        [(pairs, f"{cap}  ·  loading the loop…", bar)],
+                        "", token)
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames)
             if not raw_loop:
-                return ([], "Live imagery unavailable right now.")
-            frames_out = []
-            for arr, ts, source, no_prod in raw_loop:
-                cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
-                if no_prod:
-                    cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
-                elif _mostly_dark(arr):
-                    cap += "  \u00b7  night side \u2014 this channel is dark now"
-                if ids[0] in _EUMETVIEW_LAYERS:
-                    cap += "\n" + _eumetsat_credit()
-                qimg = _qimage_from_array(arr)
-                frames_out.append(([(panel, qimg)], cap))
+                # The still may already be up; don't paint over it with an
+                # error the map has just disproved.
+                if hit is not None or first is None:
+                    return ([], "Live imagery unavailable right now.")
+                return [_frame(*first)]
+            frames_out = [_frame(*f) for f in raw_loop]
             if frames_out:
-                last_qimg, last_cap = frames_out[-1][0][0][1], frames_out[-1][1]
-                self._cache_frame(want, last_qimg, last_cap)
+                last = frames_out[-1]
+                self._cache_frame(want, last[0][0][1], last[1], last[2])
             return frames_out
 
         # Name the channel while it loads, not just the bird: with the product
@@ -4243,9 +4834,15 @@ class _EmbeddedMixin:
       early is the boot splash — see warm().
     - When the panel is shown again later and its imagery has gone stale
       (>_STALE_S), _show_selected refetches it.
+    - The map can take the whole tab without becoming a window: see
+      enable_expand.
     """
 
-    _STALE_S = 600.0
+    _STALE_S = 300.0
+    # The map pane never goes below this, even on a short window -- the page it
+    # sits on scrolls instead. Under it the imagery is a letterbox strip and
+    # the sector boxes stack into each other.
+    _MIN_MAP_H = 360
 
     def _embed_init(self, on_picked):
         self._on_picked_cb = on_picked
@@ -4257,6 +4854,50 @@ class _EmbeddedMixin:
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
+        self.view.setMinimumHeight(self._MIN_MAP_H)
+
+    # -- full-pane map -----------------------------------------------------
+    # Every pixel above the map is a pixel of weather you can't see, and on a
+    # 1080p window the card, the breadcrumb and the Jobs dock between them
+    # leave the map about a third of the tab. This gives it the whole tab
+    # instead -- still the same inline panel, not a window that has to be
+    # dragged around and closed: the button hides the card over it and folds
+    # the Jobs dock away, and pressing it again puts both back exactly as they
+    # were (a Jobs dock the user had already collapsed stays collapsed).
+    def enable_expand(self, hide_widgets=(), on_expand=None):
+        """Add the expand toggle. `hide_widgets` are the ones above the map on
+        this tab; `on_expand(bool)` handles chrome the panel doesn't own."""
+        self._expand_hides = list(hide_widgets)
+        self._expand_cb = on_expand
+        self._expanded = False
+        self.expand_btn = QPushButton("⛶ Full pane")
+        self.expand_btn.setCheckable(True)
+        self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_btn.setToolTip(
+            "Give the map the whole tab — hides the controls above it and "
+            "folds the Jobs dock away.\nPress again to bring them back.")
+        self.expand_btn.toggled.connect(self._set_expanded)
+        self.crumb_row.addWidget(self.expand_btn)
+
+    def _set_expanded(self, on):
+        self._expanded = bool(on)
+        for w in getattr(self, "_expand_hides", ()):
+            try:
+                w.setVisible(not on)
+            except Exception:
+                pass
+        btn = getattr(self, "expand_btn", None)
+        if btn is not None:
+            btn.setText("⛶ Exit full pane" if on else "⛶ Full pane")
+        cb = getattr(self, "_expand_cb", None)
+        if cb is not None:
+            try:
+                cb(bool(on))
+            except Exception:
+                pass
+        # The scene was fitted to the old, shorter pane; refit so the new room
+        # actually goes to the imagery instead of to the margins around it.
+        QTimer.singleShot(0, self.view.fit_all)
     # -- dialog-close semantics removed ----------------------------------
     def accept(self):
         info = {"key": self.picked_key, "label": self.picked_label,
