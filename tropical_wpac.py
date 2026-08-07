@@ -3171,11 +3171,34 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
         df_a = df_a[(df_a['lat'].notna()) & (df_a['lon'].notna())]
         df_a = df_a[(df_a['lat'] != 0.0) | (df_a['lon'] != 0.0)]
         
+        # STORMNAME -- but only from the cycles that belong to the system being plotted.
+        # RAL's aggregated a<basin><num><year>.dat holds EVERY system that wore an invest
+        # number this season in ONE file (90-99 recycle all season), so scanning the whole
+        # frame and taking the first hit returns the OLDEST system's name. That is how the
+        # August 97W came out titled HAISHEN: a single UKM row at 2026071312, left behind
+        # by the July 97W that went on to be named, still sits at the top of a wp972026.dat.
+        # Walk back from the newest cycle, at most NAME_WINDOW_H hours, newest cycle wins,
+        # and reject the ATCF placeholders -- including the bare number+basin form ('97W',
+        # '12L'), which some aids write into the field and which is not a name.
         if 'stormname' in df_a.columns and storm_name == 'INVEST':
-            valid_names = df_a['stormname'].dropna().astype(str).str.strip().unique()
-            for n in valid_names:
-                if n.upper() not in ['INVEST', 'NONAME', 'NN', '']:
+            NAME_WINDOW_H = 48
+            _cyc = pd.to_datetime(
+                pd.to_numeric(df_a['date'], errors='coerce').astype('Int64').astype(str),
+                format='%Y%m%d%H', errors='coerce')
+            _newest = _cyc.max()
+            if pd.notna(_newest):
+                _cand = pd.DataFrame({'cyc': _cyc, 'name': df_a['stormname']})
+                _cand = _cand[_cand['cyc'] >= _newest - pd.Timedelta(hours=NAME_WINDOW_H)]
+                _cand = _cand.sort_values('cyc', ascending=False, kind='mergesort')
+                valid_names = _cand['name'].dropna().astype(str).str.strip().unique()
+                for n in valid_names:
+                    if n.upper() in ('INVEST', 'NONAME', 'NN', '', 'NAN'):
+                        continue
+                    if re.fullmatch(r'\d+[A-Z]?', n.upper()):
+                        continue
                     storm_name = n.upper()
+                    print(f"[DEBUG] A-deck STORMNAME within {NAME_WINDOW_H}h of "
+                          f"{_newest:%Y%m%d%H}Z: {storm_name}", flush=True)
                     break
 
         jtwc_df = df_a[(df_a['model'].isin(['JTWC', 'OFCL'])) & (df_a['fhr'] >= 0)]
