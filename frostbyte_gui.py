@@ -746,6 +746,8 @@ PLAIN_ENGLISH = {
     "AIRMET / SIGMET (Aviation)": "Aviation hazard advisories — turbulence, icing, thunderstorms for pilots.",
     "Climate Indices (MJO/ENSO)": "Big-picture climate patterns like El Nino/La Nina, MJO, AO and NAO.",
     "Anomaly Maps": "How far above or below normal the weather is (departures from average).",
+    "CFS Seasonal Outlook": "Next season's temperature, rain, ocean and pattern forecast from the CFS climate model.",
+    "CFS ENSO / Point Outlook": "El Nino forecast tracks and a month-by-month outlook for one spot.",
     "Hydrology / Rivers": "River levels and streamflow — flooding and drought conditions.",
     "Single River Gauge": "Water level and flow history at one specific river gauge.",
     "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
@@ -814,6 +816,12 @@ PRODUCT_SYNONYMS = {
     "Ensemble Plume (GEFS)": ["spaghetti", "ensemble", "confidence", "spread"],
     "AIRMET / SIGMET (Aviation)": ["aviation", "pilot", "turbulence", "icing", "flying"],
     "Climate Indices (MJO/ENSO)": ["el nino", "la nina", "enso", "mjo", "oscillation", "teleconnection"],
+    "CFS Seasonal Outlook": ["cfs", "cfsv2", "seasonal", "season", "outlook",
+                             "months ahead", "long range", "climate forecast",
+                             "winter outlook", "summer outlook", "hovmoller"],
+    "CFS ENSO / Point Outlook": ["cfs", "cfsv2", "nino", "nino 3.4", "el nino",
+                                 "la nina", "enso forecast", "seasonal plume",
+                                 "seasonal outlook for"],
     "Hydrology / Rivers": ["river", "flood", "streamflow", "drought", "water level"],
     "Snow (Depth & Water)": ["snow", "snowpack", "snowfall", "winter", "swe"],
     "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
@@ -888,7 +896,8 @@ SPECIALTY_SUBTAB_HINTS = {
     "Windrose": "Windrose — wind direction and speed climatology for a station.",
     "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
                      "disc, space weather and HF propagation.",
-    "Climate": "Climate — teleconnection indices and anomaly maps against normals.",
+    "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
+               "and CFSv2 seasonal outlooks out to nine months.",
     "Hydrology": "Hydrology — river flood and streamflow maps, plus single-gauge "
                  "hydrographs.",
     "Snow": "Snow — snow depth, snow water equivalent and snowfall analyses.",
@@ -1267,6 +1276,10 @@ SCRIPT_FILES = {
     "gefs_plume": "gefs_plume_meteogram.py",
     "climate_indices": "climate_indices.py",
     "anomaly_maps": "anomaly_maps.py",
+    # CFSv2 seasonal outlooks — maps + Hovmoller (cfs_maps) and the ENSO plume
+    # + point seasonal meteogram (cfs_plume); shared fetch layer in cfs_common.
+    "cfs_maps": "cfs_maps.py",
+    "cfs_plume": "cfs_plume.py",
     "hydro_maps": "hydro_maps.py",
     "snow_maps": "snow_maps.py",
     "gis_export": "gis_export.py",
@@ -5576,6 +5589,8 @@ class WeatherLauncherApp(QMainWindow):
             ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
             ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
             ("Anomaly Maps", "Specialty Plots", "anomaly_product", "on_run_anomaly"),
+            ("CFS Seasonal Outlook", "Specialty Plots", "cfs_product", "on_run_cfs_maps"),
+            ("CFS ENSO / Point Outlook", "Specialty Plots", "cfs_plume_product", "on_run_cfs_plume"),
             ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
             ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
@@ -5620,6 +5635,7 @@ class WeatherLauncherApp(QMainWindow):
         "Meteogram (Observations)": "meteogram_icao",
         "Meteogram (Forecast)": "fcst_meteo_loc",
         "Ensemble Plume (GEFS)": "gefs_plume_loc",
+        "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
         "Sun / Day-Night World Map": "astro_loc",
         "Single River Gauge": "hydro_gauge_loc",
@@ -13059,10 +13075,10 @@ class WeatherLauncherApp(QMainWindow):
     # payloads may fill — explicit whitelists, never a raw getattr on
     # page-supplied names.
     _SPECIALTY_SET_COMBOS = ("airsig_region", "anomaly_region",
-                             "hydro_region", "snow_region")
+                             "hydro_region", "snow_region", "cfs_region")
     _SPECIALTY_POINT_TARGETS = ("fcst_meteo_loc", "gefs_plume_loc",
                                 "astro_loc", "hydro_gauge_loc",
-                                "wave_pt", "bathy_loc")
+                                "wave_pt", "bathy_loc", "cfs_meteo_loc")
 
     def _on_specialty_action(self, payload):
         """Specialty-hub click:
@@ -13800,6 +13816,57 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_anomaly, width=60))
         self._specialty_named_rows["anomaly"] = r.parentWidget()
+
+        # CFSv2 seasonal outlooks — the same departure-from-normal idea as the
+        # row above, but for next month/season instead of today, and against the
+        # MODEL's own hindcast climatology so its seasonal drift cancels.
+        r = _hrow(clim)
+        r.addWidget(_bold("CFS Seasonal"))
+        self.cfs_product = _combo(
+            ["2-m temperature", "Precipitation", "Sea-surface temp",
+             "500-hPa height", "Hovmöller (monthly)",
+             "Hovmöller (weekly, big DL)"],
+            "2-m temperature", width=210)
+        r.addWidget(self.cfs_product)
+        self.cfs_region = _combo(
+            ["Global", "N. Hemisphere", "S. Hemisphere", "CONUS",
+             "North America", "Europe", "Tropical Pacific", "Atlantic"],
+            "Global", width=150)
+        r.addWidget(self.cfs_region)
+        r.addWidget(QLabel("lead:"))
+        self.cfs_lead = _combo([f"+{k} mo" for k in range(0, 9)], "+1 mo",
+                               width=78)
+        r.addWidget(self.cfs_lead)
+        self.cfs_span = _combo(["1 month", "3-month season"], "1 month",
+                               width=132)
+        r.addWidget(self.cfs_span)
+        self.cfs_members = _entry("members (dflt 16)", width=132)
+        r.addWidget(self.cfs_members)
+        gl = QLabel("CFSv2 vs its own 1992–2019 hindcast normal · first run "
+                    "fetches (~1 min)")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_cfs_maps, width=60))
+        self._specialty_named_rows["cfs"] = r.parentWidget()
+
+        # The time-series half: the ENSO plume everyone watches, and a
+        # month-by-month outlook for one point.
+        r = _hrow(clim)
+        r.addWidget(_bold("CFS ENSO / Point"))
+        self.cfs_plume_product = _combo(
+            ["Niño-3.4 plume", "Niño-3 plume", "Niño-4 plume",
+             "Niño-1+2 plume", "Point seasonal outlook"],
+            "Niño-3.4 plume", width=185)
+        r.addWidget(self.cfs_plume_product)
+        self.cfs_meteo_loc = _entry("point outlook: ICAO or lat/lon "
+                                    "(e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.cfs_meteo_loc, 1)
+        _LazyCompleter(self.cfs_meteo_loc, _airport_items, self)
+        gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_cfs_plume, width=60))
+        self._specialty_named_rows["cfs_plume"] = r.parentWidget()
 
         # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
         hyd = sub_pages["Hydrology"]
@@ -15252,6 +15319,77 @@ class WeatherLauncherApp(QMainWindow):
         out = os.path.join(self._out_dir("anomaly_maps"),
                            f"anomaly_{prod}_{region}.png")
         cmd = [sys.executable, script, prod, out, "--region", region]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_cfs_maps(self):
+        prod = {"2-m temperature": "t2m", "Precipitation": "prate",
+                "Sea-surface temp": "sst", "500-hPa height": "z500",
+                "Hovmöller (monthly)": "hovmoller",
+                "Hovmöller (weekly, big DL)": "hovmoller_weekly"}[
+                    self.cfs_product.currentText()]
+        region = {"Global": "global", "N. Hemisphere": "nhem",
+                  "S. Hemisphere": "shem", "CONUS": "conus",
+                  "North America": "namer", "Europe": "europe",
+                  "Tropical Pacific": "tropical_pacific",
+                  "Atlantic": "atlantic"}[self.cfs_region.currentText()]
+        script = SCRIPT_FILES.get("cfs_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        lead = int(self.cfs_lead.currentText().strip("+ mo"))
+        span = 3 if self.cfs_span.currentText().startswith("3") else 1
+        if lead + span - 1 > 8:
+            self._error("CFS runs 8 months past the initialization month — "
+                        f"lead +{lead} with a 3-month season runs past its end.")
+            return
+        if prod.startswith("hovmoller"):
+            # A Hovmoller is a longitude/time panel, so the region combo picks
+            # its latitude BAND rather than a map extent — the tropical choices
+            # give the equatorial ENSO strip, the northern ones the mid-latitude
+            # storm track. SST over the equator, 2-m T over land.
+            cadence = "weekly" if prod.endswith("weekly") else "monthly"
+            band = {"N. Hemisphere": "midlat_n", "CONUS": "midlat_n",
+                    "North America": "midlat_n", "Europe": "midlat_n",
+                    "Atlantic": "tropics"}.get(
+                        self.cfs_region.currentText(), "equator")
+            hov_field = "t2m" if band == "midlat_n" else "sst"
+            out = os.path.join(
+                self._out_dir("cfs_maps"),
+                f"cfs_hovmoller_{hov_field}_{band}_{cadence}.png")
+            cmd = [sys.executable, script, "hovmoller", out,
+                   "--hov-field", hov_field, "--band", band,
+                   "--cadence", cadence]
+        else:
+            out = os.path.join(self._out_dir("cfs_maps"),
+                               f"cfs_{prod}_{region}_lead{lead}.png")
+            cmd = [sys.executable, script, prod, out, "--region", region,
+                   "--lead", str(lead), "--span", str(span)]
+        mem = self.cfs_members.text().strip()
+        if mem.isdigit():
+            cmd.extend(["--members", mem])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_cfs_plume(self):
+        choice = self.cfs_plume_product.currentText()
+        script = SCRIPT_FILES.get("cfs_plume")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        if choice.startswith("Point"):
+            loc = self.cfs_meteo_loc.text().strip()
+            if not loc:
+                self._error("Valid ICAO or lat/lon required "
+                            "(e.g., KATL or 34.1/-84.8).")
+                return
+            tag = loc.replace('/', '_')
+            out = os.path.join(self._out_dir("cfs_plume"),
+                               f"cfs_seasonal_{tag}.png")
+            cmd = [sys.executable, script, "meteogram", out, "--location", loc]
+        else:
+            box = choice.split()[0].replace("Niño-", "")
+            out = os.path.join(self._out_dir("cfs_plume"),
+                               f"cfs_nino{box.replace('.', '')}.png")
+            cmd = [sys.executable, script, "nino", out, "--box", box]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_hydro(self):
