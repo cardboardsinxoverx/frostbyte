@@ -1227,8 +1227,12 @@ def run_mslp():
     if FHR <= 0:
         wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=ME_EXTENT)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the surface key (wm.key_plate) -- the strip the
+    # CONUS plate reserves, so every basin reads the same way.
+    _fig_size, _map_rect = wm.key_plate(ME_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0))
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(ME_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1293,21 +1297,18 @@ def run_mslp():
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
-    leg = ax.legend(handles=surf_handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Analysis", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
 
     # Title kept <= ~55 chars: see the header-width note in run_wind300.
     wm.draw_glass_map_header(
         fig, ("Mideast Surface Analysis — MSLP, Temp & Winds (GFS)"
               if FHR <= 0 else
               f"Mideast Surface F{FHR:03d} — MSLP, Temp & Winds (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # The key goes in the band under the map -- after the header, which is
+    # the last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
 
@@ -1451,8 +1452,13 @@ def run_dust():
         logging.error("No GFS gust data; aborting dust map.")
         return
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Two rows of band: the gate line ('dry = RH₂ₘ ≤ 25%, soil ≤ 0.15') is a
+    # sentence, not a label — the CONUS dust plate reserves the same.
+    _fig_size, _map_rect = wm.key_plate(ME_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0),
+                                        rows=wm.DUST_KEY_ROWS)
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(ME_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1517,19 +1523,15 @@ def run_dust():
     gate_line = mlines.Line2D([], [], color='none',
                               label=f'dry = RH₂ₘ ≤ {DUST_RH_MAX_PCT:.0f}%'
                                     + (f', soil ≤ {DUST_SOIL_MAX:.2f}' if g_soil is not None else ''))
-    leg = ax.legend(handles=[isobar_line, mod_patch, high_patch, gate_line],
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Dust / Shamal", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, ("Mideast Dust / Shamal Potential (GFS)" if FHR <= 0 else
               f"Mideast Dust / Shamal Potential F{FHR:03d} (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    wm.draw_key_band(fig, ax, [isobar_line, mod_patch, high_patch, gate_line],
+                     "Dust / Shamal", fontsize=10, rows=wm.DUST_KEY_ROWS)
 
     wm.add_clean_colorbar(fig, ax, cf_gust, '10 m Wind Gust (knots)')
 

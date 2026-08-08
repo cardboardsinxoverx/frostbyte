@@ -4449,7 +4449,11 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                         min_depth_m=None, debug_rejects=False,
                         tc_suppress=False,
                         tc_vort_thresh=8.0,          # x1e-5 s^-1, compute_vorticity units
-                        tc_exclusion_radius_km=900.0):
+                        tc_exclusion_radius_km=900.0,
+                        key_into=None):              # collect the key's handles
+                        # instead of drawing a corner legend (the CONUS engine
+                        # puts them in the band under the map -- draw_key_band).
+                        # Adapters that don't pass it keep the in-map legend.
     """Trough & Ridge axes from the HEIGHT FIELD's contour curvature, detected
     on a CONFORMAL STEREOGRAPHIC WORKING PLANE (the polar_vorticity pattern).
 
@@ -6241,6 +6245,11 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                path_effects=[pe.Stroke(linewidth=5,
                                                        foreground='#00CED1'),
                                              pe.Normal()])
+    if key_into is not None:
+        # The caller is putting the key in the band under the map instead.
+        key_into.extend([trough_line, ridge_line])
+        return trough_count, ridge_count
+
     leg_waves = ax.legend(handles=[trough_line, ridge_line], loc='lower right',
                           facecolor=LAND_COLOR, edgecolor='black',
                           labelcolor='white', fontsize=10,
@@ -6259,6 +6268,18 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
 # call-time kwargs — so generate_upper_air_map only passes the native CONUS
 # seed floor when the engine is still this unpatched function.
 _NATIVE_AXES_ENGINE = draw_shortwave_axes
+
+
+def _axes_engine_takes_key():
+    """True when the axes engine in play is this module's (possibly wrapped in
+    an adapter's partial), and so understands `key_into`. An adapter that swaps
+    in a function of its OWN — a different signature — keeps the in-map legend,
+    and the caller must not reserve a band for a key that won't be handed over."""
+    engine = draw_shortwave_axes
+    seen = 0
+    while hasattr(engine, 'func') and seen < 8:      # unwrap functools.partial
+        engine, seen = engine.func, seen + 1
+    return engine is _NATIVE_AXES_ENGINE
 
 # ====================================================================
 # 3. Model Fetchers (Surface & Upper-Air)
@@ -8786,6 +8807,157 @@ def _cbar_rect_under_map(ax, y=0.08, h=0.025, inset=0.004):
     return [p.x0 + inset, y, p.width - 2 * inset, h]
 
 
+# ---- The key's band ---------------------------------------------------------
+# A key in the map's lower-right corner is a panel parked on the Atlantic. It
+# covers the ground it is describing, it sits wherever the corner happens to be
+# rather than anywhere the eye goes looking for it, and it grows UP the frame on
+# exactly the days it has the most to say — the surface plate's key is MSLP,
+# four front types and two obs classes, stacked seven rows deep over the map.
+#
+# So it is plate furniture now, not map furniture: a strip under the frame,
+# below the longitude labels and above whatever already occupies the bottom
+# margin (the colorbar, or a hazard list panel), exactly as wide as the map,
+# with the entries laid out ACROSS it rather than down the map. Same treatment
+# the radar plate's hazard key got (see radar_mrms.wwa_map_layout).
+KEY_LABEL_IN = 0.30      # the longitude labels' own room under the map frame
+KEY_GAP_IN = 0.16        # clear air between the strip and whatever is below it
+KEY_PAD_IN = 0.14        # the legend frame's own top + bottom padding
+KEY_TITLE_IN = 0.22      # its title row
+KEY_ROW_IN = 0.26        # each row of entries
+KEY_FS_FLOOR = 6.5       # never shrink the type past this to make a row fit
+CB_TOP_FRAC = 0.12       # add_clean_colorbar's bar: y=0.095 + h=0.025
+UA_CB_TOP_FRAC = 0.105   # _cbar_rect_under_map's default: y=0.08 + h=0.025
+SFC_MAP_RECT = (0.08, 0.16, 0.86, 0.75)   # the surface/CAPE/dust plate
+UA_MAP_RECT = (0.06, 0.16, 0.88, 0.75)    # the upper-air / thickness plate
+SFC_FIG_IN = (18.0, 11.0)
+DUST_KEY_ROWS = 2        # the dust key carries sentence-length gate lines
+WWA_KEY_ROWS = 2         # ...and the hazard key, a dozen warning names
+
+
+def key_band_in(rows=1):
+    """Inches of band a key needs: its frame padding, its title row, and `rows`
+    rows of entries."""
+    return KEY_PAD_IN + KEY_TITLE_IN + max(1, rows) * KEY_ROW_IN
+
+
+def key_plate(extent, rect=SFC_MAP_RECT, figsize=SFC_FIG_IN, rows=1,
+              floor_frac=CB_TOP_FRAC, floor_in=0.0):
+    """(figsize, map_rect) for a plate whose key lives UNDER the map.
+
+    The key needs its band plus the longitude labels' strip between the map and
+    whatever is already parked at the bottom of the canvas — `floor_frac` for a
+    colorbar (whose y is a figure FRACTION, so it rises as the canvas grows) and
+    `floor_in` for furniture measured in inches (an outlook's city table, a
+    hazard chart's list panel).
+
+    A domain WIDER than its axes box brings some of that room with it: cartopy
+    centres the shrunk map in the box, and the slack under it counts toward the
+    band. A domain that fills the box top to bottom (every zoomed sector) has
+    none. Either way the FIGURE grows by whatever is still short — nothing on
+    the squattest domains, ~0.6 in on a sector, ~0.55 in on CONUS, which clears
+    its box by only a hair.
+
+    THE BAND COSTS THE MAP NOTHING either way. The map keeps its inches, its
+    1:1 degree aspect and its clear air above; only the canvas gets taller, and
+    the header rides up with it because it anchors to the map's drawn edge.
+    """
+    fig_w, fig_h = figsize
+    x0, bottom_frac, w_frac, h_frac = rect
+    box_w, box_h = w_frac * fig_w, h_frac * fig_h
+    bottom = bottom_frac * fig_h
+
+    lon_span = abs(extent[1] - extent[0]) or 1.0
+    lat_span = abs(extent[3] - extent[2]) or 1.0
+    drawn_h = min(box_h, box_w * (lat_span / lon_span))
+    slack = (box_h - drawn_h) / 2.0        # cartopy centres the shrunk map
+
+    # Solve for the growth that satisfies, on the TALLER figure:
+    #   map_bottom - labels - band - gap >= floor
+    # hence the (1 - floor_frac) divisor rather than a straight subtraction.
+    need = KEY_LABEL_IN + key_band_in(rows) + KEY_GAP_IN
+    grow = max(0.0, (floor_frac * fig_h + floor_in + need - bottom - slack)
+               / (1.0 - floor_frac))
+    new_h = fig_h + grow
+    return (fig_w, new_h), [x0, (bottom + grow) / new_h, w_frac, box_h / new_h]
+
+
+def key_band_box(fig, ax, rows=1, floor_frac=CB_TOP_FRAC, floor_in=0.0):
+    """(x0, y0, w, h) in FIGURE coords for the strip under the map: the map's
+    own drawn width, hung under the longitude labels, never allowed down onto
+    whatever `floor_frac` / `floor_in` say is parked at the bottom of the canvas
+    (a wide domain's map floats up off the bottom of its box; a tall one's does
+    not, and that clamp is the case it is for)."""
+    try:
+        ax.apply_aspect()
+    except Exception:
+        pass
+    pos = ax.get_position()
+    fig_h = fig.get_size_inches()[1]
+    band = key_band_in(rows) / fig_h
+    y0 = max(pos.y0 - KEY_LABEL_IN / fig_h - band,
+             floor_frac + (floor_in + KEY_GAP_IN) / fig_h)
+    return pos.x0, y0, pos.width, band
+
+
+def _key_fit_fontsize(handles, map_w_in, fontsize, ncol):
+    """Point size at which `ncol` equal columns of `handles` fit across a map
+    `map_w_in` wide. `mode="expand"` gives every column the SAME width, so the
+    binding entry is the longest label, not the total: one 34-character jet-class
+    label decides the whole row. Estimated from DejaVu Sans' ~0.55 em average
+    glyph, plus the 4.1 em the handle, its pad and the column gap take."""
+    try:
+        widest = max(len(h.get_label() or '') for h in handles)
+    except ValueError:
+        return fontsize
+    em_per_entry = 4.1 + 0.55 * widest
+    want = ncol * em_per_entry * fontsize / 72.0
+    if want <= map_w_in or want <= 0:
+        return fontsize
+    return max(KEY_FS_FLOOR, fontsize * map_w_in / want)
+
+
+def draw_key_band(fig, ax, handles, title, *, handler_map=None, fontsize=9,
+                  rows=1, floor_frac=CB_TOP_FRAC, floor_in=0.0):
+    """Draw `handles` ACROSS the band under the map: under the longitude labels,
+    above the colorbar (or whatever `floor_frac` / `floor_in` say is down there),
+    spanning the map's ACTUAL drawn width after cartopy's equal-aspect shrink,
+    so the key lines up with the frame above it.
+
+    Call this AFTER draw_glass_map_header — the banner's clearance shrink can
+    lift the map's bottom edge, and the band follows it. Pass the same `rows`
+    the plate reserved with key_plate; the type shrinks to fit that many rows
+    when a key's labels are long (see _key_fit_fontsize).
+
+    `mode="expand"` is the part that matters: without it a legend is as wide as
+    its longest label, and the whole point is that this one is as wide as the
+    map. borderaxespad=0 too, or matplotlib's default inset leaves it a few
+    pixels narrower on each side, which reads as a mistake rather than a margin.
+    """
+    if not handles:
+        return None
+    rows = max(1, rows)
+    x0, y0, width, band = key_band_box(fig, ax, rows, floor_frac, floor_in)
+    ncol = (len(handles) + rows - 1) // rows
+    fs = _key_fit_fontsize(handles, width * fig.get_size_inches()[0],
+                           fontsize, ncol)
+    leg = fig.legend(handles=handles, handler_map=handler_map or {},
+                     loc='upper left',
+                     bbox_to_anchor=(x0, y0, width, band),
+                     bbox_transform=fig.transFigure, mode='expand',
+                     borderaxespad=0.0, ncol=ncol,
+                     facecolor=LAND_COLOR, edgecolor='black', labelcolor='white',
+                     fontsize=fs, framealpha=1.0, borderpad=0.5,
+                     labelspacing=0.4, handlelength=2.0, handleheight=1.2,
+                     handletextpad=0.5, columnspacing=1.6, fancybox=True,
+                     title=title)
+    leg.get_title().set_color('white')
+    leg.get_title().set_fontweight('bold')
+    # zorder 50: frosts the frame (cyan rim, translucent body) and lifts the key
+    # clear of every in-map annotation and of the list panels drawn beside it.
+    outline_legend(leg, zorder=50)
+    return leg
+
+
 def add_clean_colorbar(fig, ax, cf, label, ticks=None):
     """House colorbar under the map. `ticks` overrides the label-keyword tick
     ladder below — pass it when a product's units don't match any of the fixed
@@ -8864,10 +9036,13 @@ def generate_mslp_temp_map():
     #     re-enables the classic buoy plots. ---
     buoy_obs = ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    # Room under the map for the surface key (see key_plate): a band between the
+    # longitude labels and the colorbar. Bought from the canvas, not from the map.
+    _fig_size, _map_rect = key_plate(EXTENT)
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
-    
+
     draw_geo_cyan(ax)
     
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
@@ -8972,20 +9147,14 @@ def generate_mslp_temp_map():
                           markerfacecolor='none', markeredgecolor='white',
                           markeredgewidth=1.2, label='METAR Obs (AWC style)'))
 
-    leg = ax.legend(handles=legend_elements, handler_map=front_handler_map,
-                    loc='lower right', facecolor=LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=8, framealpha=1.0, borderpad=0.5,
-                    labelspacing=0.4, handlelength=2.0, handleheight=1.2,
-                    handletextpad=0.5, fancybox=True, title="Surface Analysis")
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    leg.get_frame().set_linewidth(1.5)
-    outline_legend(leg)
-    attach_legend(ax, leg)
-
-
     draw_glass_map_header(fig, "CONUS Surface Analysis & High-Terrain Adjusted MSLP Gradient",
-                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+                          width=_map_rect[2], tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    # The key goes in the band under the map — after the header, which is the
+    # last thing that can move the map's bottom edge.
+    draw_key_band(fig, ax, legend_elements, "Surface Analysis",
+                  handler_map=front_handler_map)
 
     add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
     
@@ -9571,8 +9740,10 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
     rh_max = HABOOB_RH_MAX_PCT if kind == 'haboob' else DUST_RH_MAX_PCT
     soil_max = HABOOB_SOIL_MAX if kind == 'haboob' else DUST_SOIL_MAX
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the dust/haboob key (see key_plate).
+    _fig_size, _map_rect = key_plate(EXTENT, rows=DUST_KEY_ROWS)
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
@@ -9674,15 +9845,6 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
     if gates:
         handles.append(mlines.Line2D([], [], color='none',
                                      label='dry = ' + ', '.join(gates)))
-    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
-                    edgecolor='black', labelcolor='white', fontsize=10,
-                    title=('Haboob Potential' if kind == 'haboob' else 'Dust Potential'),
-                    fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    outline_legend(leg)
-    attach_legend(ax, leg)
-
     if src_note:
         ax.text(0.008, 0.012, src_note, transform=ax.transAxes, fontsize=8.5,
                 color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
@@ -9691,7 +9853,13 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
                           boxstyle='round,pad=0.35', alpha=0.85))
 
     draw_glass_map_header(fig, title, run_date.strftime('%d %B %Y %H:%MZ'),
-                          x0=0.08, width=0.86, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+                          x0=_map_rect[0], width=_map_rect[2], tray=_tray,
+                          badge_text="FROSTBYTE", ax=ax)
+    # Two rows: the gate line ('dry = RH ≤ 20%, soil ≤ ...') is a sentence, not
+    # a label, and six of those across one row is unreadable at any point size.
+    draw_key_band(fig, ax, handles,
+                  'Haboob Potential' if kind == 'haboob' else 'Dust Potential',
+                  fontsize=10, rows=DUST_KEY_ROWS)
     add_clean_colorbar(fig, ax, cf,
                        ('10 m Sustained Wind (knots)' if sustained
                         else '10 m Wind Gust (knots)'))
@@ -11085,8 +11253,14 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
         fld = _nan_gaussian(fld, smooth_sigma)
     show = np.where(fld >= spec['mask'], fld, np.nan)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, 0.16, 0.86, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the CIN key, reserved whenever inhibition was
+    # HANDED to us -- whether any of it survives the fill-footprint clip isn't
+    # known until it is drawn, and a chart that ends up uncapped just carries a
+    # slightly deeper bottom margin.
+    _fig_size, _map_rect = (key_plate(EXTENT) if cin is not None
+                            else (SFC_FIG_IN, list(SFC_MAP_RECT)))
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
     draw_geo_cyan(ax)
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
@@ -11150,9 +11324,11 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
     reset_label_anchors()
     draw_major_cities(ax)
 
-    # CIN key -- the dash/hatch conventions mean nothing unspoken. Only drawn
+    # CIN key -- the dash/hatch conventions mean nothing unspoken. Only built
     # when inhibition actually survived the fill-footprint clip, so charts
     # with an uncapped warm sector don't carry a legend for absent contours.
+    # (Drawn below the map, after the header — see the draw_key_band call.)
+    cin_handles = []
     if cin_drawn:
         import matplotlib.lines as mlines
         import matplotlib.patches as mpatches
@@ -11166,20 +11342,6 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
             mpatches.Patch(facecolor='none', edgecolor='#1E90FF', hatch='xxx',
                            linewidth=0.0, label='≤ −100 J/kg (strong cap)'),
         ]
-        # clears the barb chip in the same corner when a combo chart has both
-        anchor = (1.0, 0.055) if barb_note else (1.0, 0.0)
-        cleg = ax.legend(handles=cin_handles, loc='lower right',
-                         bbox_to_anchor=anchor, facecolor=LAND_COLOR,
-                         edgecolor='black', labelcolor='white', fontsize=8,
-                         framealpha=0.9, borderpad=0.5, labelspacing=0.4,
-                         handlelength=2.0, handleheight=1.2, handletextpad=0.5,
-                         fancybox=True, title='Convective Inhibition')
-        cleg.get_title().set_color('white')
-        cleg.get_title().set_fontweight('bold')
-        cleg.get_frame().set_linewidth(1.5)
-        cleg.set_zorder(10)
-        outline_legend(cleg)
-        ax.add_artist(cleg)
 
     # max-value stamp (inside the frame)
     inframe = ((grid_x >= EXTENT[0]) & (grid_x <= EXTENT[1]) &
@@ -11197,8 +11359,9 @@ def render_cape_chart(grid_x, grid_y, field, kind, valid_date, title, file_tag,
                           boxstyle='round,pad=0.35', alpha=0.85))
 
     draw_glass_map_header(fig, title, valid_date.strftime('%d %B %Y %H:%MZ'),
-                          x0=0.08, width=0.86, tray=_tray,
+                          x0=_map_rect[0], width=_map_rect[2], tray=_tray,
                           badge_text="FROSTBYTE", ax=ax)
+    draw_key_band(fig, ax, cin_handles, 'Convective Inhibition', fontsize=8)
     add_clean_colorbar(fig, ax, cf, spec['label'])
 
     buf = io.BytesIO()
@@ -12012,6 +12175,9 @@ _CT_LABEL_W = 2.85      # inches: chip + category-label column width
 _CT_LINE_H = 0.245      # inches per wrapped city line
 _CT_CAPTION_H = 0.34    # inches: caption + hairline rule
 _CT_CITY_FS = 10.5      # city-list font size (pt)
+_CT_CAPTION_TOP_IN = 0.10   # clear air above the caption (see the `y` in
+                            # _draw_outlook_city_table) -- the table block's
+                            # top edge, which the risk key's band sits above
 
 
 def _fmt_metro_pop(p):
@@ -12123,7 +12289,7 @@ def _draw_outlook_city_table(fig, ax, tbl):
         logging.warning(f"City table ax-alignment failed, using margin: {e}")
         x0 = 0.08 * fw
     xf, yf = (lambda xi: xi / fw), (lambda yi: yi / fh)
-    y = tbl['height'] + 0.10            # table top edge, inches above bottom
+    y = tbl['height'] + _CT_CAPTION_TOP_IN   # table top edge, inches above bottom
     fig.text(xf(x0), yf(y), "LARGER POPULATION CENTERS BY RISK AREA",
              color=GLASS_ACCENT, fontsize=10, fontweight='bold',
              ha='left', va='top', zorder=33)
@@ -12668,12 +12834,16 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
     table_h = tbl['height'] if tbl else 0.0
 
     run_date = datetime.now(timezone.utc)
-    fig = plt.figure(figsize=(18, 11 + table_h), facecolor=FIG_BG_COLOR)
-    # No colorbar on outlook charts -> let the map use the bottom band the
-    # other products reserve for one (the leftover dead bands are collapsed
-    # by the _crop_sides_and_rows post-save hook below).
-    ax = fig.add_axes([0.08, (0.55 + table_h) / (11 + table_h), 0.86,
-                       9.46 / (11 + table_h)], projection=ccrs.PlateCarree())
+    # No colorbar on outlook charts -> the map uses the bottom band the other
+    # products reserve for one, and the risk key's band is measured from the
+    # CITY TABLE's top edge (caption included) instead of from a colorbar.
+    _fig_size, _map_rect = key_plate(
+        EXTENT, figsize=(18.0, 11.0 + table_h),
+        rect=(0.08, (0.55 + table_h) / (11 + table_h),
+              0.86, 9.46 / (11 + table_h)),
+        floor_frac=0.0, floor_in=(table_h + _CT_CAPTION_TOP_IN) if tbl else 0.0)
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
     # Shared accent geography: the translucent risk fills sit ON the map, so
@@ -12763,14 +12933,6 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
         leg_title = f"{SPC_PROB_HAZARDS[kind][0]} Probability"
     else:
         leg_title = "Risk Categories"
-    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
-                    edgecolor='black', labelcolor='white', fontsize=10,
-                    title=leg_title, fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    outline_legend(leg)
-    attach_legend(ax, leg)
-
     if meta:
         ax.text(0.008, 0.012, meta, transform=ax.transAxes, fontsize=8.5,
                 color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
@@ -12783,8 +12945,12 @@ def generate_outlook_map(kind, day=1, lead=None, var=None):
 
     # NOTE: draw_glass_map_header applies sector_title() itself — pass raw.
     draw_glass_map_header(fig, title,
-                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+                          width=_map_rect[2],
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # The risk key rides between the map and the city table.
+    draw_key_band(fig, ax, handles, leg_title, fontsize=10, floor_frac=0.0,
+                  floor_in=(tbl['height'] + _CT_CAPTION_TOP_IN) if tbl else 0.0)
 
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
@@ -12834,9 +13000,19 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         elif variable == 'frontogenesis': data = frontogenesis_700hPa(temp, u, v, grid_y, grid_x, level_pa=level)
         else: data = np.zeros_like(grid_x)
 
-        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-        ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
+        # Which key this chart carries decides whether it reserves a band for
+        # one: the jet-core key on the 200/300 wind charts, the trough/ridge key
+        # on 500/700. Every other upper-air chart (RH, temp, advection) has no
+        # key and lays out exactly as it always did.
+        _key_jets = level in (30000, 20000) and variable == 'wind_speed'
+        _key_axes = level in [50000, 70000] and _axes_engine_takes_key()
+        _fig_size, _map_rect = (
+            key_plate(EXTENT, rect=UA_MAP_RECT, floor_frac=UA_CB_TOP_FRAC)
+            if (_key_jets or _key_axes) else (SFC_FIG_IN, list(UA_MAP_RECT)))
+        fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+        key_handles, key_title = [], None
 
         # Shared accent geography, except on the 200/300-hPa jet charts and any
         # WV-satellite background, which go RED over the black halo — the same
@@ -12845,7 +13021,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         # greyscale WV image gives cyan nothing to bite on; nothing else on
         # either chart is a red line. Both cases are decided HERE — the caller
         # (run_upper_air_pipeline) no longer has to pre-set the globals.
-        _jet_level = level in (30000, 20000) and variable == 'wind_speed'
+        _jet_level = _key_jets
         draw_geo_cyan(ax, color='red' if (_jet_level or wv_background) else None)
 
         gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR, alpha=0.4, linestyle='--')
@@ -13413,13 +13589,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                              label='Jet max (kt)', path_effects=_fx))
 
             if handles:
-                leg_jets = ax.legend(handles=handles, loc='lower right',
-                                     facecolor=LAND_COLOR, edgecolor='black', labelcolor='white',
-                                     fontsize=10, title="Jet Stream Cores", fancybox=True)
-                leg_jets.get_title().set_color('white')
-                leg_jets.get_title().set_fontweight('bold')
-                outline_legend(leg_jets)
-                attach_legend(ax, leg_jets)
+                # Into the band under the map, drawn after the header.
+                key_handles, key_title = handles, "Jet Stream Cores"
 
             print("="*50 + "\n")
 
@@ -13441,6 +13612,11 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # not grow trough axes (Evan: nothing barotropic).
                 _axes_kw = dict(min_seed_lat=28.0, seed_lat_only=True,
                                 tc_suppress=True)
+            if _key_axes:
+                # Hand the trough/ridge key back instead of letting the engine
+                # park it in the map's corner; it goes in the band below.
+                key_handles, key_title = [], "Kinematic Axes"
+                _axes_kw['key_into'] = key_handles
             draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                                 **_axes_kw)
 
@@ -13472,7 +13648,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                             color='black', linewidth=BARB_LW, zorder=4), 'black')
 
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
-                              x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+                              x0=_map_rect[0], width=_map_rect[2], tray=_tray,
+                              badge_text="FROSTBYTE", ax=ax)
+        # Jet cores or kinematic axes — whichever this level carries — in the
+        # band under the map. The colorbar here sits a notch lower than the
+        # house one (_cbar_rect_under_map's y=0.08), hence UA_CB_TOP_FRAC.
+        draw_key_band(fig, ax, key_handles, key_title, fontsize=10,
+                      floor_frac=UA_CB_TOP_FRAC)
 
         buf = io.BytesIO()
         plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
@@ -13729,8 +13911,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         logging.warning(f"Thickness: precip layer unavailable ({_e}).")
 
     try:
-        fig = plt.figure(figsize=(18, 11), facecolor=FIG_BG_COLOR)
-        ax = fig.add_axes([0.06, 0.16, 0.88, 0.75], projection=ccrs.PlateCarree())
+        # Band under the map for the reference-line key (see key_plate). This
+        # plate's bars are the house pair at y=0.095, not the upper-air one.
+        _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT)
+        fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
         draw_geo_cyan(ax)
@@ -13798,6 +13983,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
 
         # Compact key for the three accented reference lines (self-documents
         # the color code without the reader needing to know the convention).
+        # Built here, drawn in the band under the map after the header.
+        _thk_key = []
         try:
             from matplotlib.lines import Line2D
             _thk_key = [
@@ -13808,12 +13995,6 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 Line2D([0], [0], color='#FF8C1A', lw=3.0, ls='--',
                        label='570 — warm-side airmass edge'),
             ]
-            leg = ax.legend(handles=_thk_key, loc='upper left', fontsize=9,
-                            framealpha=0.35, facecolor='black', edgecolor='white',
-                            labelcolor='white', borderpad=0.6, handlelength=2.4)
-            leg.set_zorder(20)  # above the reference city names (z 12)
-            for _lt in leg.get_texts():
-                _lt.set_path_effects(TEXT_OUTLINE)
         except Exception as _e:
             logging.warning(f"Thickness: reference-line key skipped ({_e}).")
 
@@ -13899,7 +14080,9 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             add_clean_colorbar(fig, ax, cf, '1000–500 hPa Thickness (dam)')
 
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
-                              x0=0.06, width=0.88, tray=_tray, badge_text="FROSTBYTE", ax=ax)
+                              x0=_map_rect[0], width=_map_rect[2], tray=_tray,
+                              badge_text="FROSTBYTE", ax=ax)
+        draw_key_band(fig, ax, _thk_key, 'Thickness Reference Lines', fontsize=9)
 
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
@@ -14097,19 +14280,10 @@ def _drawn_map_w_in(extent):
         return _MAP_BOX_W_IN
 
 
-def _aspect_slack_in(extent):
-    """Unused inches BELOW the map inside its box. The map is equal-aspect, so a
-    domain wider than the box (CONUS: 0.46 tall vs the box's 0.61) is
-    width-limited -- cartopy shrinks it in height and CENTRES it, leaving dead
-    background above and below. The hazard plate has to know about that half
-    beneath the map, or it reserves a band the chart already had."""
-    try:
-        lon_span = abs(extent[1] - extent[0]) or 1.0
-        drawn_h = min(_MAP_BOX_H_IN,
-                      _MAP_BOX_W_IN * abs(extent[3] - extent[2]) / lon_span)
-        return max(0.0, (_MAP_BOX_H_IN - drawn_h) / 2.0)
-    except Exception:
-        return 0.0
+# (The hazard charts' old _aspect_slack_in lived here: the dead background a
+# width-limited domain already leaves under its map, which the panel band could
+# move up into before growing the figure. key_plate owns that arithmetic now --
+# it lays out the whole bottom stack, key band included, in one place.)
 
 
 def _panel_metrics(map_w_in, cols=_PANEL_COLS):
@@ -14192,7 +14366,7 @@ def _panel_block(header_text, rows, *, map_w_in=_MAP_BOX_W_IN,
     block for the band beneath a map. Used by the hazard charts and the
     mesoscale-discussion chart, so both read identically.
 
-    Returns {'header', 'columns', 'rows', 'height_in', 'band_in'} or None when
+    Returns {'header', 'columns', 'rows', 'height_in', ...} or None when
     `rows` is empty. NOTHING is truncated: text wraps to the column width, and
     what bounds the plate is how many ENTRIES fit in `max_lines` of wrapped text
     -- the caller reports the remainder (see the '{n} listed' headers) and prints
@@ -14229,15 +14403,13 @@ def _panel_block(header_text, rows, *, map_w_in=_MAP_BOX_W_IN,
         footer[-1] += " …"
 
     # Header row + the tallest column + the roll-up, in inches, plus the plate's
-    # own padding.
+    # own padding. The caller turns this into figure height via key_plate, which
+    # stacks the lon labels, the key's band and this plate in one calculation.
     height_in = (1 + rows_n + len(footer)) * _PANEL_FS * _PANEL_LS / 72.0 + 0.16
-    # Extra figure height needed = the plate, its bottom margin and the lon-label
-    # strip, LESS the map box's own 0.55" bottom margin (the plate reuses it).
-    band_in = height_in + _PANEL_BOT_IN + _PANEL_LABEL_IN - 0.55
     return {"header": header_text.replace("{n}", str(len(packed))),
             "columns": columns, "rows": rows_n, "n_shown": len(packed),
             "cols": cols, "footer": footer, "footer_truncated": foot_cut,
-            "height_in": height_in, "band_in": band_in}
+            "height_in": height_in}
 
 
 def _wwa_panel_block(alerts, watches, *, kind='conv', limit=8,
@@ -14328,7 +14500,7 @@ def _wwa_panel_block(alerts, watches, *, kind='conv', limit=8,
     return block
 
 
-def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
+def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86, ceiling=None):
     """Draw the hazard list `block` (from _wwa_panel_block) into the band at the
     bottom of the figure: a framed plate on the background, the header on top,
     then the entries down two columns.
@@ -14338,7 +14510,11 @@ def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
     bar: same left/right edges, and its top tucked one lon-label strip under the
     map's bottom edge so no background band opens up between map and plate. Its
     text scales with that width so a squarer sector's narrower plate doesn't
-    overrun. Figure coords throughout."""
+    overrun. Figure coords throughout.
+
+    `ceiling` (a figure fraction) caps how high the plate may ride: on the
+    hazard charts the key's band takes the strip immediately under the map, so
+    the list starts below THAT instead of under the labels."""
     if not block:
         return
     import matplotlib.patches as mpatches
@@ -14350,8 +14526,12 @@ def _draw_list_panel(fig, block, ax=None, *, x0=0.08, width=0.86):
             ax.apply_aspect()
             pos = ax.get_position()
             x0, width = pos.x0, pos.width
-            # Ride up under the map's drawn bottom edge; never off-figure.
-            y0 = max(y0, pos.y0 - (_PANEL_LABEL_IN / fig_h) - h)
+            # Ride up under the map's drawn bottom edge -- or under the key's
+            # band when one is in the way; never off-figure.
+            top = pos.y0 - (_PANEL_LABEL_IN / fig_h)
+            if ceiling is not None:
+                top = min(top, ceiling)
+            y0 = max(y0, top - h)
         except Exception as e:
             logging.warning(f"Hazard panel ax-alignment failed: {e}")
     # Font tuned for the full-width CONUS bar; narrow (squarer) domains scale it
@@ -14507,19 +14687,23 @@ def generate_wwa_map(radar=False, kind='conv'):
     except Exception as e:
         logging.warning(f"Hazard list panel skipped: {e}")
         panel = None
-    # The band is ADDED to the figure height rather than taken out of the map
-    # box: the map is equal-aspect, so a shorter box shrinks it in width too.
-    # A width-limited domain (CONUS) already leaves dead background under the
-    # map inside its box -- the plate moves up into THAT first, so only what's
-    # left over grows the figure.
-    band = max(0.0, panel["band_in"] - _aspect_slack_in(extent)) if panel else 0.0
-    fig_h = 11.0 + band
+    # Everything under the map, in one stack: the lon labels, the hazard KEY's
+    # band, then the list plate. key_plate adds it to the figure height rather
+    # than taking it out of the map box (the map is equal-aspect, so a shorter
+    # box shrinks it in width too) and charges a width-limited domain (CONUS)
+    # only for what its own dead background under the map doesn't already
+    # cover. `floor_in` is the list plate: the key sits on top of it.
+    _panel_top_in = (_PANEL_BOT_IN + panel["height_in"]) if panel else 0.0
+    _fig_size, _map_rect = key_plate(
+        EXTENT, rect=(0.08, 0.55 / 11.0, 0.86, 9.46 / 11.0),
+        figsize=(18.0, 11.0), rows=WWA_KEY_ROWS,
+        floor_frac=0.0, floor_in=_panel_top_in)
+    fig_h = _fig_size[1]
 
-    fig = plt.figure(figsize=(18, fig_h), facecolor=FIG_BG_COLOR)
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
     # Same map box as every other chart (1.44 / 0.55 / 15.48 / 9.46 inches),
-    # just floated up by the band so the panel has the strip beneath it.
-    ax = fig.add_axes([0.08, (0.55 + band) / fig_h, 0.86, 9.46 / fig_h],
-                      projection=ccrs.PlateCarree())
+    # just floated up so the key and the panel have the strip beneath it.
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
     # Shared accent geography so boundaries stay legible under the translucent
@@ -14591,9 +14775,12 @@ def generate_wwa_map(radar=False, kind='conv'):
     draw_major_cities(ax)
 
     # --- Hazard LIST panel, in the band reserved beneath the map (aligned to
-    #     the map's drawn width, like the header bar). ---
+    #     the map's drawn width, like the header bar) -- under the key's band,
+    #     which owns the strip directly below the longitude labels. ---
     try:
-        _draw_list_panel(fig, panel, ax)
+        _draw_list_panel(fig, panel, ax, ceiling=(
+            key_band_box(fig, ax, rows=WWA_KEY_ROWS, floor_frac=0.0,
+                         floor_in=_panel_top_in)[1] - KEY_GAP_IN / fig_h))
     except Exception as e:
         logging.warning(f"Hazard list panel skipped: {e}")
 
@@ -14609,16 +14796,7 @@ def generate_wwa_map(radar=False, kind='conv'):
                                   'nonconv': 'No active non-convective warnings / watches',
                                   'advisory': 'No active advisories'}[kind])]
         title = "Active Hazards"
-    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
-                    edgecolor='black', labelcolor='white', fontsize=9,
-                    title=title, fancybox=True,
-                    ncol=2 if len(handles) > 8 else 1, columnspacing=0.8,
-                    handletextpad=0.4)
-    leg.set_zorder(50)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    outline_legend(leg)
-    attach_legend(ax, leg)
+    _key_title = title
 
     # Source / valid-time stamp, bottom-left.
     stamps = []
@@ -14640,8 +14818,13 @@ def generate_wwa_map(radar=False, kind='conv'):
                               'conv': "CONUS Convective Watches, Warnings & Statements",
                               'nonconv': "CONUS Non-Convective Watches & Warnings",
                               'advisory': "CONUS Advisories"}[kind],
-                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+                          width=_map_rect[2],
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # Two rows: a busy afternoon puts a dozen warning names up, and 'Severe
+    # Thunderstorm Warning' does not shrink into a twelfth of a CONUS frame.
+    draw_key_band(fig, ax, handles, _key_title, fontsize=9, rows=WWA_KEY_ROWS,
+                  floor_frac=0.0, floor_in=_panel_top_in)
 
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
@@ -14799,12 +14982,16 @@ def generate_md_map(radar=False):
     except Exception as e:
         logging.warning(f"Discussion list panel skipped: {e}")
         panel = None
-    band = max(0.0, panel["band_in"] - _aspect_slack_in(extent)) if panel else 0.0
-    fig_h = 11.0 + band
+    # Same stack as the hazard charts: labels, the key's band, the list plate
+    # (see generate_wwa_map).
+    _panel_top_in = (_PANEL_BOT_IN + panel["height_in"]) if panel else 0.0
+    _fig_size, _map_rect = key_plate(
+        EXTENT, rect=(0.08, 0.55 / 11.0, 0.86, 9.46 / 11.0),
+        figsize=(18.0, 11.0), floor_frac=0.0, floor_in=_panel_top_in)
+    fig_h = _fig_size[1]
 
-    fig = plt.figure(figsize=(18, fig_h), facecolor=FIG_BG_COLOR)
-    ax = fig.add_axes([0.08, (0.55 + band) / fig_h, 0.86, 9.46 / fig_h],
-                      projection=ccrs.PlateCarree())
+    fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
 
     # Shared accent geography (matches the WWA chart).
@@ -14853,9 +15040,12 @@ def generate_md_map(radar=False):
     draw_interstates_from_shapefile(ax)
     draw_major_cities(ax)
 
-    # --- Active-discussion list plate, in the band reserved beneath the map ---
+    # --- Active-discussion list plate, in the band reserved beneath the map,
+    #     below the key's strip ---
     try:
-        _draw_list_panel(fig, panel, ax)
+        _draw_list_panel(fig, panel, ax, ceiling=(
+            key_band_box(fig, ax, floor_frac=0.0,
+                         floor_in=_panel_top_in)[1] - KEY_GAP_IN / fig_h))
     except Exception as e:
         logging.warning(f"Discussion list panel skipped: {e}")
 
@@ -14873,15 +15063,6 @@ def generate_md_map(radar=False):
         handles = [mpatches.Patch(facecolor=mcolors.to_rgba('#006400', 0.4),
                                   edgecolor='#00B000', linewidth=1.6,
                                   label='No active mesoscale discussions')]
-    leg = ax.legend(handles=handles, loc='lower right', facecolor=LAND_COLOR,
-                    edgecolor='black', labelcolor='white', fontsize=9,
-                    title="Mesoscale Discussions", fancybox=True,
-                    handletextpad=0.4)
-    leg.set_zorder(50)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    outline_legend(leg)
-    attach_legend(ax, leg)
 
     # Source / valid-time stamp, bottom-left.
     stamps = ["SPC MCDs · WPC MPDs via IEM"]
@@ -14897,8 +15078,11 @@ def generate_md_map(radar=False):
 
     # NOTE: draw_glass_map_header applies sector_title() itself -- pass raw.
     draw_glass_map_header(fig, "Mesoscale Discussions  ·  SPC + WPC",
-                          run_date.strftime('%d %B %Y %H:%MZ'), x0=0.08, width=0.86,
+                          run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+                          width=_map_rect[2],
                           tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    draw_key_band(fig, ax, handles, "Mesoscale Discussions", fontsize=9,
+                  floor_frac=0.0, floor_in=_panel_top_in)
 
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())

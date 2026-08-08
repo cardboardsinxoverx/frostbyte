@@ -1004,8 +1004,12 @@ def run_mslp():
     if FHR <= 0:
         wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=WPAC_EXTENT)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the surface key (wm.key_plate) -- the strip the
+    # CONUS plate reserves, so every basin reads the same way.
+    _fig_size, _map_rect = wm.key_plate(WPAC_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0))
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(WPAC_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1070,20 +1074,17 @@ def run_mslp():
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
-    leg = ax.legend(handles=surf_handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Analysis", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, ("West Pacific Surface Analysis — MSLP, Temperature & Winds (GFS)"
               if FHR <= 0 else
               f"West Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Winds (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # The key goes in the band under the map -- after the header, which is
+    # the last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
 

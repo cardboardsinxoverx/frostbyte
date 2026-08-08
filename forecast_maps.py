@@ -76,7 +76,6 @@ from siphon.catalog import TDSCatalog
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
 import fb_prs_profile                 # CAM full-depth profiles (wrfprs/nest)
-from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -1345,8 +1344,11 @@ def run_mslp():
      g_cover) = _surface_to_display(raw, extent)
     run_date = VALID_DT or datetime.now(timezone.utc)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Room under the map for the surface key, same band the analysis plate
+    # reserves (wm.key_plate) — the two products are read side by side.
+    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75))
+    fig = plt.figure(figsize=fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
 
     # Surface-analysis boundary theme: cyan-over-black, heavier than the shared
@@ -1397,23 +1399,18 @@ def run_mslp():
                     [], [], color=col, linewidth=2.5, label=lab,
                     path_effects=[pe.Stroke(linewidth=4.0, foreground='black'),
                                   pe.Normal()]))
-    leg = ax.legend(handles=handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Forecast",
-                    fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
-
     # Banner chip: the model INIT cycle. The sub-bar carries the VALID time, so
     # the run behind the forecast is the official clock that isn't shown yet.
     _banner_run_stamp()
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
              f"({md['label']})",
-        run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=0.085, width=0.855,
-        tray=_tray, badge_text="FROSTBYTE", ax=ax)
+        run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=map_rect[0],
+        width=map_rect[2], tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    # The key goes in the band under the map \u2014 after the header, which is the
+    # last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
 
