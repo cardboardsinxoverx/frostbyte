@@ -127,6 +127,7 @@ from scipy.interpolate import NearestNDInterpolator
 # card sizes -- so every run puts every card in the same place.
 from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
 from fb_legend import attach_legend   # single-draw legend attach
+import fb_statekey                    # the key band under the map
 
 # LOCAL
 
@@ -3785,7 +3786,7 @@ def add_non_wv_veil(ax, extent, clip_patch=None, facecolor=FIG_BG_COLOR,
 
 def build_wv_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
                       header_text='white', right_badge="LIVE", add_cities=True,
-                      shield_zorder=3.5):
+                      shield_zorder=3.5, key_rows=None):
     """Construct the shared FrostByte GA base map and return (fig, ax, clip_patch).
 
     Mirrors the base-geography stack of generate_west_virginia_weather_map (glossy
@@ -3795,14 +3796,19 @@ def build_wv_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
     layer drawn on top."""
     # landscape canvas sized to hug the drawn map (WV extent is wide —
     # on the old square canvas ~1/3 of the width was dead #333 background).
-    fig = plt.figure(figsize=(16.0, 12.86), facecolor=FIG_BG_COLOR)
+    # `key_rows` is whatever band the CALLER means to draw under the map; the
+    # canvas has to buy it here, at figure-creation time, because it is paid for
+    # in figure height. Left None the plate is sized exactly as it always was.
+    _fig_in, _map_rect = fb_statekey.plate((16.0, 12.86), (0.095, 0.06, 0.83, 0.74),
+                                           key_rows or (), extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     draw_broadcast_header(fig, main_title, sub_title, right_badge_text=right_badge,
                           title_bg_color=header_bg, title_text_color=header_text)
 
     # Slot sized so the equal-aspect drawn map fills it exactly (8.51in wide at
     # the 0.73x16in height): no letterbox slack inside the slot.
-    map_x, map_y, map_w, map_h = 0.095, 0.06, 0.83, 0.74
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -4367,7 +4373,12 @@ def generate_west_virginia_weather_map():
     print("\n• Initializing Matplotlib Figure...", end=" ", flush=True)
     # landscape canvas sized to hug the drawn map (WV extent is wide —
     # on the old square canvas ~1/3 of the width was dead #333 background).
-    fig = plt.figure(figsize=(16.0, 12.86), facecolor=FIG_BG_COLOR)
+    # The canvas buys the key band up front: the keys live UNDER the map now
+    # (see fb_statekey), and their room is paid for in figure height so the map
+    # keeps every inch it had.
+    _fig_in, _map_rect = fb_statekey.plate((16.0, 12.86), (0.095, 0.06, 0.83, 0.74),
+                                           fb_statekey.WX_ROWS, extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     current_time = datetime.now().strftime('%Y-%m-%d %I:%M %p') 
     
@@ -4380,7 +4391,7 @@ def generate_west_virginia_weather_map():
     # 3.1 Create the Map Axis (ax)
     # Slot sized so the equal-aspect drawn map fills it exactly (8.51in wide at
     # the 0.73x16in height): no letterbox slack inside the slot.
-    map_x, map_y, map_w, map_h = 0.095, 0.06, 0.83, 0.74
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -4731,15 +4742,14 @@ def generate_west_virginia_weather_map():
 
     # Deterministic sat.py-style card slots: a pure function of the
     # static station geometry and the frame, so each card lands in the
-    # same place on every run. The bottom-left corner is reserved for
-    # the two legends built below.
+    # same place on every run. No corner is reserved any more -- the keys
+    # moved off the map into the band beneath it (fb_statekey).
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
         MAP_EXTENT, ax=ax,
         card_pt=(170.0 * _CARD_FS, 80.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
-        reserved_axes_fracs=[(0.0, 0.0, 0.40, 0.30)],
     )
 
     for icao, data in all_station_data.items():
@@ -4891,22 +4901,6 @@ def generate_west_virginia_weather_map():
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
-    # Its corner is pre-reserved in plan_card_slots.
-    leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=7,
-                    bbox_to_anchor=(0.0, 0.0), facecolor='white', framealpha=0.9,
-                    edgecolor=HEADER_ACCENT, fancybox=True, ncol=2,
-                    handletextpad=0.4, borderpad=0.3, columnspacing=0.7,
-                    labelspacing=0.35, handlelength=1.6, markerscale=0.85)
-    leg.set_zorder(100)
-
-    main_leg_stroke = [pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()]
-    
-    for t in leg.get_texts(): 
-        t.set_color(HEADER_ACCENT) 
-        t.set_fontweight('bold')   
-        t.set_path_effects(main_leg_stroke) 
-
-    # --- FLIGHT CATEGORY LEGEND (Bottom Left) ---
     arrow_icon = mlines.Line2D([], [], color='black', marker='>',
                                linestyle='None', markersize=10,
                                mec='black', mfc='black', label='Wind Direction')
@@ -4923,40 +4917,20 @@ def generate_west_virginia_weather_map():
         arrow_icon 
     ]
 
-        # Both legends stack in the BOTTOM-LEFT so neither covers the state: the
-    # big data key on the bottom, Station Flight Rules directly above it. The
-    # offset is measured from the drawn key -- its height changes with the row
-    # count, so a hardcoded gap overlaps on some states and floats on others.
-    try:
-        _fl_y = ax.transAxes.inverted().transform(
-            leg.get_window_extent(renderer=fig.canvas.get_renderer()).p1)[1] + 0.012
-    except Exception:
-        _fl_y = 0.22
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=7,
-                           title="Station Flight Rules",
-                           bbox_to_anchor=(0.0, _fl_y), facecolor='white',
-                           framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True,
-                           handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
-    leg_flight.set_zorder(100)
-
-    title = leg_flight.get_title()
-    title.set_color(HEADER_ACCENT) 
-    title.set_fontweight('bold')
-    title.set_path_effects([pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
-
-    thin_black_stroke = [pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()]
-    
-    for text in leg_flight.get_texts():
-        text.set_color(HEADER_ACCENT) 
-        text.set_fontweight('normal') 
-        text.set_path_effects(thin_black_stroke)
-
-    # FrostByte cyan rim on both legends (weather_maps.py style)
-    outline_legend(leg)
-    outline_legend(leg_flight)
-
-    attach_legend(ax, leg)
-    attach_legend(ax, leg_flight)
+    # Both keys are PLATE furniture now, not map furniture: a strip under the
+    # frame, map-wide, entries laid across it -- the data key on top, Station
+    # Flight Rules beneath it. The room was bought from the canvas at figure
+    # creation (fb_statekey.WX_ROWS above), so the map lost nothing for it.
+    # Drawn last, after the colorbars and the header, because every band is
+    # measured off the axes exactly as it ended up sitting.
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(legend_handles, title="Map Key",
+                            rows=fb_statekey.WX_ROWS[0], fontsize=12,
+                            labelcolor=HEADER_ACCENT),
+        fb_statekey.KeySpec(flight_handles, title="Station Flight Rules",
+                            rows=fb_statekey.WX_ROWS[1], fontsize=10,
+                            labelcolor=HEADER_ACCENT),
+    ], accent=HEADER_ACCENT, outline=outline_legend)
 
 
     # --- SAVE LOGIC ---
@@ -4969,8 +4943,8 @@ def generate_west_virginia_weather_map():
     if not os.path.exists(OUTPUT_DIR): 
         os.makedirs(OUTPUT_DIR)
     
-    # FrostByte watermark: bottom-right here -- the Station Flight Rules
-    # legend owns this map's bottom-left corner.
+    # FrostByte watermark: bottom-right here -- the keys moved off the
+    # map into the band beneath it, so both bottom corners are free.
     if draw_map_watermark:
         draw_map_watermark(ax, corner='tr')
     # Quiet creator credit, bottom-right corner (matches the split-out GA

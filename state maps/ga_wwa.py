@@ -32,7 +32,7 @@ import matplotlib.patheffects as pe
 import cartopy.crs as ccrs
 from datetime import datetime
 from shapely.geometry import Polygon as ShpPolygon
-from fb_legend import attach_legend   # single-draw legend attach
+import fb_statekey                    # the key band under the map
 
 # SPC watches (keyless, from IEM -- same host the METAR/radar feeds use):
 # parallelogram boxes. Mesoscale discussions (SPC MCDs / WPC MPDs) now live on
@@ -441,7 +441,7 @@ def generate_ga_wwa_map(kind='conv'):
         # Interstate shields ride at 5.5 -- ABOVE the alert fills/hatches (5.0-5.25)
         # so the highway reference reads through a hazard, but still UNDER the
         # non-state gray veil (6.5) so out-of-state shields stay dimmed.
-        shield_zorder=5.5)
+        shield_zorder=5.5, key_rows=fb_statekey.WWA_ROWS)
 
     # --- Live radar + left-margin reflectivity colorbars (the same winterized
     #     MRMS stack the main GA surface map carries). Radar paints at zorder 3.5:
@@ -567,23 +567,20 @@ def generate_ga_wwa_map(kind='conv'):
     if not advisory:
         print(f"  {n_watch} SPC watch(es) over GA.")
 
-    # --- Legend (or an "all clear" banner if nothing is active) ---
+    # --- Key band under the map (or an "all clear" banner if nothing is active) ---
     if alert_handles:
         sorted_alerts = sorted(alert_handles.values(), key=lambda x: x.get_label())
-        num_cols = 2 if len(sorted_alerts) > 6 else 1
-        leg = ax.legend(handles=sorted_alerts, loc='upper left', bbox_to_anchor=(0.0, 1.0),
-                        title="Active Hazards", fontsize=8.5, facecolor='white',
-                        framealpha=0.9, edgecolor='red', fancybox=True, ncol=num_cols,
-                        columnspacing=0.8, handletextpad=0.3)
-        leg.set_zorder(101)
-        leg.get_title().set_color("red")
-        leg.get_title().set_fontweight("bold")
-        leg.get_title().set_fontsize(11)
-        for t in leg.get_texts():
-            t.set_color("black")
-            t.set_fontweight("bold")
-        outline_legend(leg, accent='red')
-        attach_legend(ax, leg)
+        # The base-layer swatch rides in the SAME band rather than on its own
+        # plate in a corner: once the key is a strip under the map, a second
+        # plate ON the map is exactly what the strip exists to get rid of.
+        sorted_alerts.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
+                                            lw=0.6, alpha=0.55, label='Urban Area'))
+        fb_statekey.draw_key_bands(fig, ax, [
+            fb_statekey.KeySpec(sorted_alerts, title="Active Hazards",
+                                rows=fb_statekey.WWA_ROWS[0], fontsize=8.5,
+                                labelcolor='black', title_color='red',
+                                edgecolor='red', stroke=None),
+        ], accent='red', outline=lambda l: outline_legend(l, accent='red'))
     else:
         ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
                            'nonconv': "No Active Non-Convective\nWatches or Warnings",
@@ -594,9 +591,11 @@ def generate_ga_wwa_map(kind='conv'):
                           edgecolor='white', linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
-    # Base-layer key on its own plate -- drawn in BOTH branches above
-    # (the all-clear banner path has no legend of its own).
-    base.add_urban_area_legend(ax)
+    # The all-clear path has no band of its own, so the base-layer key keeps
+    # its corner plate there (see add_urban_area_legend); the hazard path
+    # already folded the swatch into its band above.
+    if not alert_handles:
+        base.add_urban_area_legend(ax)
 
     # --- Hazard-list plate, composited BENEATH the map (state_hazard_panel):
     #     the digest with full hazard wording on the convective chart, an index

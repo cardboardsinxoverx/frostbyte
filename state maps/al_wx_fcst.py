@@ -139,7 +139,7 @@ from cartopy.mpl.path import shapely_to_path
 import pickle
 import time
 from xarray.backends import NetCDF4DataStore
-from fb_legend import attach_legend   # single-draw legend attach
+import fb_statekey                    # the key band under the map
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -2103,14 +2103,19 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     
     # 11.7x16: canvas narrowed to hug the drawn map (AL extent is portrait —
     # on the old square canvas ~1/3 of the width was dead #333 background).
-    fig = plt.figure(figsize=(11.7, 16), facecolor=FIG_BG_COLOR)
+    # The canvas buys the key band up front: the keys live UNDER the map now
+    # (see fb_statekey), and their room is paid for in figure height so the map
+    # keeps every inch it had.
+    _fig_in, _map_rect = fb_statekey.plate((11.7, 16), (0.1368, 0.12, 0.7277, 0.73),
+                                           fb_statekey.FCST_ROWS, extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     model_src = nam_overlays.get('source', 'Model') if nam_overlays else "Model"
     
     draw_broadcast_header(fig, title.upper(), f"VALID: {radar_time_str} | SOURCE: {model_src}", "FORECAST")
     
     # Slot sized so the equal-aspect drawn map fills it exactly — see al_wx.py.
-    map_x = 0.1368; map_y = 0.12; map_w = 0.7277; map_h = 0.73  
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -2290,14 +2295,12 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         
         # Deterministic sat.py-style card slots: a pure function of the
         # static city geometry and the frame, so each card lands in the
-        # same place on every run. The legend corners are reserved so no
-        # card hides under them.
+        # same place on every run. No corner is reserved any more -- the keys
+        # moved off the map into the band beneath it (fb_statekey).
         _card_slots = plan_card_slots(
             {c: tuple(ld['pos']) for c, ld in CITIES.items()},
             MAP_EXTENT, ax=ax, card_pt=(135.0, 80.0), gap_pt=12.0,
             priority=GLOW_CITIES,
-            reserved_axes_fracs=[(0.68, 0.86, 1.0, 1.0),   # main legend (upper right)
-                                 (0.0, 0.0, 0.22, 0.18)],  # flight rules (lower left)
         )
 
         for city, layout_data in CITIES.items():
@@ -2394,22 +2397,22 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
 
     flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=12, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
     flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=12, mec='black', mfc='black', label='Wind Direction'))
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=10, title="Station Flight Rules", bbox_to_anchor=(0.02, 0.02), facecolor='white', framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True)
-    leg_flight.set_zorder(100)
-    leg_flight.get_title().set_color(HEADER_ACCENT)
-    leg_flight.get_title().set_fontweight('bold')
-    leg_flight.get_title().set_path_effects(text_outline)
-    for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
-    attach_legend(ax, leg_flight)
-
     legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
-    leg = ax.legend(handles=legend_handles, loc='upper right', fontsize=10.5, bbox_to_anchor=(0.99, 0.99), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.8, handletextpad=0.4, borderpad=0.4)
-    leg.set_zorder(100)
-    for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-    attach_legend(ax, leg)
 
-    # FrostByte watermark: bottom-right here -- the Station Flight Rules
-    # legend owns this map's bottom-left corner.
+    # Both keys are PLATE furniture now, not map furniture: a strip under the
+    # frame, map-wide, entries laid across it (see fb_statekey). The room was
+    # bought from the canvas at figure creation, so the map lost nothing.
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(legend_handles, title="Map Key",
+                            rows=fb_statekey.FCST_ROWS[0], fontsize=10.5,
+                            labelcolor=HEADER_ACCENT),
+        fb_statekey.KeySpec(flight_handles, title="Station Flight Rules",
+                            rows=fb_statekey.FCST_ROWS[1], fontsize=10,
+                            labelcolor=HEADER_ACCENT),
+    ], accent=HEADER_ACCENT)
+
+    # FrostByte watermark: bottom-right here -- the keys moved off the
+    # map into the band beneath it, so both bottom corners are free.
     if draw_map_watermark:
         draw_map_watermark(ax, corner='br')
     # Quiet creator credit, bottom-right corner (same as the other GA maps).
