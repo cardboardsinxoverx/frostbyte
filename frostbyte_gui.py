@@ -48,6 +48,7 @@ import json
 import time
 import shlex
 import atexit
+import inspect
 import shutil
 import pathlib
 import webbrowser
@@ -1010,6 +1011,21 @@ def _tokenize(text):
         return set()
     return {t for t in re.findall(r"[a-z0-9]+", str(text).lower())
             if len(t) > 1 and t not in _SEARCH_STOP}
+
+
+def _accepted_arg_count(fn):
+    """How many positional arguments `fn` will take, or None when it takes
+    any number (*args) and the question doesn't apply. Used to keep a
+    pass-through wrapper from forwarding a Qt signal argument the wrapped
+    method never asked for."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is p.VAR_POSITIONAL for p in params):
+        return None
+    return sum(1 for p in params
+               if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
 
 
 def _is_subsequence(sub, s):
@@ -4304,6 +4320,9 @@ class WeatherLauncherApp(QMainWindow):
         self.setStyleSheet(build_stylesheet())
         self._init_tab_text_colors()
 
+        # Before the tabs: the Generate buttons built below bind the handler
+        # they find now, so the "used it" wrappers have to be in place first.
+        self._install_recent_tracking()
         self.setup_state_maps_tab()
         self.setup_regional_maps_tab()
         self.setup_sat_radar_tab()
@@ -5671,7 +5690,137 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:                       # noqa: BLE001
             self._error(f"Could not open that product:\n{e}")
 
+    # Which product each run handler files under "Recent". Recents used to be
+    # written by the palette alone, so a regular who works straight off the
+    # tabs -- the normal way to use this app -- never saw their own products in
+    # the chip strip or the palette's empty state; it showed the curated
+    # starter set forever. A plain string is the product's index title; a
+    # callable is handed (self, *the handler's own arguments) and returns it,
+    # because a whole region row shares ONE handler and the product is whatever
+    # its picker holds at the moment of the run. Every title here has to match
+    # one _build_product_index() emits (test_recent_products.py pins that).
+    _RECENT_PRODUCT_TITLES = {
+        # Regional Maps — the picker names the product.
+        "on_run_conus":      lambda s, *a, **k: s.conus_map_type.currentText(),
+        "on_run_conus_past": lambda s, *a, **k: s.conus_past_type.currentText(),
+        "on_run_fcst":       lambda s, *a, **k: s.fcst_map_type.currentText(),
+        "on_run_atl":        lambda s, *a, **k: s.atl_map_type.currentText(),
+        "on_run_au":         lambda s, *a, **k: s.au_map_type.currentText(),
+        "on_run_antarctica": lambda s, *a, **k: s.ant_map_type.currentText(),
+        "on_run_arctic":     lambda s, *a, **k: s.arc_map_type.currentText(),
+        "on_run_wpac":       lambda s, *a, **k: s.wpac_map_type.currentText(),
+        "on_run_epac":       lambda s, *a, **k: s.epac_map_type.currentText(),
+        "on_run_cpac":       lambda s, *a, **k: s.cpac_map_type.currentText(),
+        "on_run_eu":         lambda s, *a, **k: s.eu_map_type.currentText(),
+        "on_run_mideast":    lambda s, *a, **k: s.mideast_map_type.currentText(),
+        "on_run_antarctica_polar": "Polar Chart (Antarctic)",
+        "on_run_arctic_polar":     "Polar Chart (Arctic)",
+        # State Maps — the day-per-button suites carry the day in their args.
+        "on_generate_state_map":      "State Weather Map",
+        "on_generate_ndfd_map":       "State NDFD Forecast",
+        "on_generate_city7day":       "City 7-Day Forecast Poster",
+        "on_generate_climate_report": "Daily Climate Report (Gauges)",
+        "on_generate_state_wwa":      "State Warnings & Alerts (WWA)",
+        "on_generate_state_wwanc":    "State Non-Convective W/W",
+        "on_generate_state_wwaadv":   "State Advisories",
+        "on_generate_state_spc":
+            lambda s, code=None, day=1, *a, **k:
+                f"State Severe Outlook (SPC Day {day})",
+        "on_generate_state_ero":
+            lambda s, code=None, day=1, *a, **k:
+                f"State Excessive Rain (WPC Day {day})",
+        # Satellite & Radar
+        "on_run_radar": "Radar (Rain & Storms)",
+        "on_run_sat":   "Satellite Imagery",
+        # Specialty Plots
+        "on_run_tropical":      "Storm Tracker / Hurricanes",
+        "on_run_7day_outlook":  "Tropical Outlook (7-Day)",
+        "on_run_atl_shear":     "Tropical Wind Shear",
+        "on_run_sst_currents":  "Ocean Temps & Currents (SST)",
+        "on_run_tc_diag":       "Hurricane Diagnostics",
+        "on_run_tc_ace":        "Cumulative ACE (Season)",
+        "on_run_recon":         "Hurricane Hunter Recon",
+        "on_run_meso":          "Mesoscale (W. Pacific)",
+        "on_run_skewt":         "Skew-T Sounding",
+        "on_run_cross_section": "Cross-Section",
+        "on_run_windrose":      "Wind Rose",
+        "on_run_meteogram":     "Meteogram (Observations)",
+        "on_run_fcst_meteogram": "Meteogram (Forecast)",
+        "on_run_gefs_plume":    "Ensemble Plume (GEFS)",
+        "on_run_airsigmet":     "AIRMET / SIGMET (Aviation)",
+        "on_run_climate":       "Climate Indices (MJO/ENSO)",
+        "on_run_anomaly":       "Anomaly Maps",
+        "on_run_cfs_maps":      "CFS Seasonal Outlook",
+        "on_run_cfs_plume":     "CFS ENSO / Point Outlook",
+        "on_run_hydro":         "Hydrology / Rivers",
+        "on_run_hydro_gauge":   "Single River Gauge",
+        "on_run_snow":          "Snow (Depth & Water)",
+        "on_run_astro":         "Astronomy (Sun & Moon)",
+        "on_run_sun_map":       "Sun / Day-Night World Map",
+        "on_run_space_wx":      "Space Weather / Aurora",
+        "on_run_space_wx_chart": "Space Weather Dashboard",
+        "on_run_radio_hf":      "HF Radio Propagation",
+        "on_run_gfswave":       "Ocean Waves (GFS-Wave)",
+        "on_run_bathy":         "Bathymetry (Seabed Depth)",
+        # Utilities
+        "on_run_metar":    "Airport Weather (METAR)",
+        "on_run_taf":      "Airport Forecast (TAF)",
+        "on_run_alerts":   "State Alerts List",
+        "on_run_forecast": "Point Forecast",
+        "on_run_utc":      "World Times / Clock",
+        "on_run_convert":  "Unit Converter",
+    }
+
+    def _install_recent_tracking(self):
+        """Wrap every product handler so a run started from the product's own
+        tab counts as use, exactly as a pick from the palette does.
+
+        Runs BEFORE the tabs are built, and that ordering is the whole trick: a
+        Generate button wired with `_btn("Generate", self.on_run_sat)` keeps a
+        reference to the method it found at that moment, so a wrapper installed
+        afterwards would only ever be seen by the palette."""
+        self._recent_pending = None
+        for attr, title in self._RECENT_PRODUCT_TITLES.items():
+            fn = getattr(self, attr, None)
+            if callable(fn):
+                setattr(self, attr, self._recording_handler(fn, title))
+
+    def _recording_handler(self, fn, title):
+        """`fn` with the used-it bookkeeping around it. The title is resolved
+        BEFORE the run (the handler is free to move a picker) but filed only
+        AFTER it, so a handler that bailed to _error() files nothing.
+
+        The wrapper takes *args and Qt reads that as "this slot wants the
+        signal's arguments", so a plain Generate button starts handing its
+        `clicked(bool)` to handlers that take nothing. Trim the call back to
+        the arity of the method actually being wrapped."""
+        take = _accepted_arg_count(fn)
+
+        def _run(*a, **kw):
+            if take is not None:
+                a = a[:take]
+            try:
+                self._recent_pending = (title(self, *a, **kw)
+                                        if callable(title) else title)
+            except Exception:                            # noqa: BLE001
+                self._recent_pending = None              # never block a run
+            try:
+                return fn(*a, **kw)
+            finally:
+                used, self._recent_pending = self._recent_pending, None
+                if used:
+                    self._push_recent(used)
+        return _run
+
     def _push_recent(self, title):
+        """File a product as just-used: newest first, capped at eight, saved.
+        A title the index doesn't know is dropped rather than stored — the
+        region rows carry products the CONUS-based index doesn't list (MIDEAST's
+        "Dust / Shamal Potential"), and a recent nothing can look up is a chip
+        that can't be drawn and a palette row that can't be opened."""
+        idx = getattr(self, "_product_index", None)
+        if not title or (idx and not any(e["title"] == title for e in idx)):
+            return
         rp = [t for t in getattr(self, "_recent_products", []) if t != title]
         rp.insert(0, title)
         self._recent_products = rp[:8]
@@ -6714,6 +6863,9 @@ class WeatherLauncherApp(QMainWindow):
 
     # --- small dialogs ---
     def _error(self, msg, title="Error"):
+        # As far as Recents are concerned, a run that ends in this dialog never
+        # happened: a bad ICAO or a missing script is not a product you used.
+        self._recent_pending = None
         QMessageBox.critical(self, title, str(msg))
 
     def _info(self, title, msg):
