@@ -6152,16 +6152,283 @@ _BASIN_TROPYCAL = {
 }
 
 
-def fetch_active_systems(basin='wpac'):
-    """Active invests AND cyclones for a basin via Tropycal, so the GUI can offer a
-    storm selection and a floater can center on one. Each item:
-        {id, name, kind ('invest'|'cyclone'), lat, lon, vmax}   (lon in 0-360)
-    `basin` is a key of _BASIN_TROPYCAL ('wpac','atlantic','epac','cpac','nio',
-    'shem','all'). 'cpac' fetches the east_pacific feed (Tropycal has no separate
-    Central Pacific basin) and keeps only systems inside the CPHC band (140W-180).
-    Invests are ATCF numbers 90-99; everything else is a warned cyclone.
-    """
+# --- Direct b-deck read --------------------------------------------------------
+# Tropycal's Realtime drops any system whose newest best-track entry is 12 h old
+# (9 h for invests). JTWC works the 6-hourly synoptic cycle and posts several
+# hours behind it, so every WPac system falls out of Tropycal for a stretch of
+# each cycle: at 18Z on 8 Aug 2026, 12W/DOLPHIN was a warned 75-kt typhoon whose
+# newest best track was 06Z, 12.4 h back, and Tropycal reported the whole globe
+# quiet. So read the same b-decks Tropycal reads, off UCAR's TCGP mirror, on a
+# window wide enough to ride out the gap. Tropycal stays as the fallback.
+_BDECK_DIR = "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/"
+_BDECK_MAX_AGE_H = 24.0     # hold a system this long past its newest best track
+_BDECK_MTIME_H = 72.0       # listing-mtime prefilter (loose: server-local clock)
+_BASIN_ATCF = {
+    'wpac':     ('WP',),
+    'atlantic': ('AL',),
+    'epac':     ('EP', 'CP'),
+    'cpac':     ('EP', 'CP'),
+    'nio':      ('IO',),
+    'shem':     ('SH',),
+    'all':      ('WP', 'AL', 'EP', 'CP', 'IO', 'SH'),
+}
+
+
+def _norm_system(atcf, name, lat, lon, vmax, fix_time=None, course=None, speed=None):
+    """One {id,name,kind,lat,lon,vmax} item, however the track was sourced. Invests
+    (ATCF 90-99) and unnamed cyclones get their JTWC designation as the name.
+    `fix_time` (naive UTC) and the `course`/`speed` motion vector (degrees true /
+    knots) ride along when the source knows them, so dr_advance can run the fix up
+    to the present. Nothing downstream has to care that they're there."""
     import re
+    lat = float(lat); lon = float(lon) % 360.0
+    m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', str(atcf))
+    num = int(m.group(1)) if m else None
+    kind = 'invest' if (num is not None and num >= 90) else 'cyclone'
+    name = str(name or '').strip()
+    if not name or name.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+        tag = {'WP': 'W', 'IO': 'B', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
+        name = f"{m.group(1)}{tag.get(str(atcf)[:2].upper(), 'W')}" if m else str(atcf)
+    return {'id': str(atcf), 'name': name, 'kind': kind,
+            'lat': lat, 'lon': lon, 'vmax': vmax,
+            'fix_time': fix_time, 'course': course, 'speed': speed}
+
+
+# --- Dead reckoning ------------------------------------------------------------
+# A best-track fix is a synoptic-hour analysis and lands hours late, so a floater
+# centered on the raw fix trails the storm by however far it has run since --
+# 6 kt for half a day put DOLPHIN more than a degree west of its 06Z position.
+# Advance the fix along its own motion vector to the time we're actually imaging.
+# Straight-line DR, so cross-track error grows on a recurving storm: hold it to
+# _DR_MAX_LEAD_H and let the crop box absorb the rest.
+_DR_MAX_LEAD_H = 12.0       # advance no further than this past the fix
+_DR_MAX_SPEED_KT = 60.0     # sanity bound; fast extratropical transitions hit 40+
+
+
+def _course_speed(lat0, lon0, lat1, lon1, dt_h):
+    """(course true, speed kt) for the run from fix 0 to fix 1 over `dt_h` hours.
+    Flat-earth over a single 6-h leg — the error against a great circle is far
+    under the fix precision (0.1 deg)."""
+    dlat = lat1 - lat0
+    dlon = (lon1 - lon0 + 180.0) % 360.0 - 180.0        # shortest way, dateline-safe
+    ns = dlat * 60.0                                     # nm north
+    ew = dlon * 60.0 * math.cos(math.radians((lat0 + lat1) / 2.0))
+    dist = math.hypot(ns, ew)
+    if dt_h <= 0 or dist <= 0:
+        return None, None
+    speed = dist / dt_h
+    if not (0 < speed <= _DR_MAX_SPEED_KT):
+        return None, None
+    return math.degrees(math.atan2(ew, ns)) % 360.0, speed
+
+
+def dr_advance(storm, target_time=None, max_lead_h=_DR_MAX_LEAD_H):
+    """`storm` with lat/lon dead reckoned forward to `target_time` (default now).
+    Returns the dict unchanged when there's no motion vector, no fix time, or
+    nothing to advance; the advanced copy gains 'dr_hours' and keeps the analyzed
+    position in 'fix_lat'/'fix_lon' so a caller can still show where JTWC put it."""
+    if not storm or storm.get('fix_time') is None or not storm.get('speed'):
+        return storm
+    if target_time is None:
+        target_time = dt.now(timezone.utc).replace(tzinfo=None)
+    lead = (target_time - storm['fix_time']).total_seconds() / 3600.0
+    if lead <= 0:
+        return storm                            # fix is current (or ahead) — leave it
+    if lead > max_lead_h:
+        logging.info(f"{storm.get('name', 'storm')}: fix is {lead:.1f} h old; "
+                     f"dead reckoning capped at {max_lead_h:.0f} h.")
+        lead = max_lead_h
+
+    dist = storm['speed'] * lead                          # nm run
+    theta = math.radians(storm['course'])
+    dlat = dist * math.cos(theta) / 60.0
+    lat = max(-89.0, min(89.0, storm['lat'] + dlat))
+    # cos correction at the midpoint of the run, not the start
+    cos_mid = math.cos(math.radians((storm['lat'] + lat) / 2.0))
+    dlon = (dist * math.sin(theta) / (60.0 * cos_mid)) if abs(cos_mid) > 1e-6 else 0.0
+
+    out = dict(storm)
+    out['fix_lat'], out['fix_lon'] = storm['lat'], storm['lon']
+    out['lat'] = lat
+    out['lon'] = (storm['lon'] + dlon) % 360.0
+    out['dr_hours'] = lead
+    logging.info(
+        f"{storm.get('name', 'storm')}: {storm['fix_time']:%d/%H%M}Z fix "
+        f"{storm['lat']:.1f}N {_norm_lon180(storm['lon']):.1f}E advanced {lead:.1f} h "
+        f"on {storm['course']:03.0f}/{storm['speed']:.0f} kt -> "
+        f"{out['lat']:.1f}N {_norm_lon180(out['lon']):.1f}E")
+    return out
+
+
+def _bdeck_coord(tok):
+    """26.6 from '266N', -126.5 from '1265W'. None if the token isn't a coordinate."""
+    tok = str(tok or '').strip().upper()
+    if len(tok) < 2 or tok[-1] not in 'NSEW' or not tok[:-1].isdigit():
+        return None
+    val = int(tok[:-1]) * 0.1
+    return -val if tok[-1] in 'SW' else val
+
+
+def _read_bdeck(url):
+    """(system dict, newest best-track time) from one ATCF b-deck, or (None, None).
+    Works off the file's LAST fix time, so a recycled invest number (90-99 come
+    back around inside a season) reports its current occupant, not its first.
+
+    Also carries the motion vector out, for dr_advance. Preference is the b-deck's
+    own DIR/SPEED (fields 25/26 — the analyst's motion at fix time, already
+    smoothed); a finite difference off the previous fix is the backstop for decks
+    that leave those blank."""
+    try:
+        txt = requests.get(url, timeout=25).text
+    except Exception as e:
+        logging.debug(f"b-deck fetch failed ({url}): {e}")
+        return None, None
+
+    # time -> fields. A fix repeats once per wind-radii threshold (34/50/64 kt);
+    # they agree on position and motion, so last-one-wins is fine.
+    fixes = {}
+    for line in txt.splitlines():
+        f = [c.strip() for c in line.split(',')]
+        if len(f) < 10 or f[4].upper() != 'BEST':
+            continue
+        try:
+            fixes[dt.strptime(f[2], '%Y%m%d%H')] = f
+        except ValueError:
+            continue
+    if not fixes:
+        return None, None
+    times = sorted(fixes)
+    when = times[-1]
+    last = fixes[when]
+
+    lat, lon = _bdeck_coord(last[6]), _bdeck_coord(last[7])
+    if lat is None or lon is None:
+        return None, None
+    try:
+        vmax = float(last[8])
+        vmax = vmax if vmax > 0 else None
+    except (ValueError, IndexError):
+        vmax = None
+    name = last[27] if len(last) > 27 else ''
+
+    course = speed = None
+    try:                                        # the deck's own motion vector
+        c, s = float(last[25]), float(last[26])
+        if 0.0 <= c <= 360.0 and 0.0 < s <= _DR_MAX_SPEED_KT:
+            course, speed = c % 360.0, s
+    except (ValueError, IndexError):
+        pass
+    if speed is None and len(times) >= 2:       # backstop: difference the fixes
+        prev = fixes[times[-2]]
+        plat, plon = _bdeck_coord(prev[6]), _bdeck_coord(prev[7])
+        dt_h = (when - times[-2]).total_seconds() / 3600.0
+        if plat is not None and plon is not None and 0 < dt_h <= 24.0:
+            course, speed = _course_speed(plat, plon, lat, lon, dt_h)
+
+    # ID off the FILENAME, not the ob date: a Southern-Hemisphere season is filed
+    # under the year it ends in, so bsh012027.dat carries December-2026 obs that
+    # still belong to SH012027.
+    import re
+    m = re.search(r'b([a-z]{2})(\d{2})(\d{4})\.dat$', url, re.I)
+    atcf = (f"{m.group(1).upper()}{m.group(2)}{m.group(3)}" if m
+            else f"{last[0].upper()}{int(last[1]):02d}{when.year}")
+    return _norm_system(atcf, name, lat, lon, vmax,
+                        fix_time=when, course=course, speed=speed), when
+
+
+def fetch_bdeck_systems(basin='wpac', max_age_h=_BDECK_MAX_AGE_H):
+    """Active systems straight off the UCAR b-deck mirror — same shape as
+    fetch_active_systems, no Tropycal, and ~10x faster than its Realtime read.
+    A system counts as active while its newest BEST entry is under `max_age_h`.
+    Returns [] for a basin that really is quiet, None if the mirror couldn't be
+    read at all — the caller falls back to Tropycal only on the None, so a quiet
+    basin answers in seconds instead of waiting out a whole Realtime read."""
+    import re
+    if not _GEOCOLOR_DEPS:              # same guard: no requests, no b-deck read
+        return None
+    prefixes = _BASIN_ATCF.get(str(basin).lower(), ('WP',))
+    now = dt.now(timezone.utc).replace(tzinfo=None)   # naive UTC, to match b-decks
+    read_ok = False
+    # The directory listing carries each file's mtime; use it to shortlist rather
+    # than pulling all ~80 b-decks. The clock is the server's, so keep the window
+    # loose and let the in-file best-track time (UTC, authoritative) do the real cut.
+    row_re = re.compile(r'(b[a-z]{2}\d{6}\.dat)</a>.{0,300}?'
+                        r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', re.S)
+    urls = []
+    for year in (now.year, now.year + 1):       # SH files roll into the next year
+        base = _BDECK_DIR.format(year=year)
+        try:
+            listing = requests.get(base, timeout=25).text
+        except Exception as e:
+            logging.debug(f"b-deck listing failed ({base}): {e}")
+            continue
+        read_ok = True
+        rows = row_re.findall(listing)
+        if not rows:                            # listing style changed — take all
+            rows = [(f, '') for f in re.findall(r'b[a-z]{2}\d{6}\.dat', listing)]
+        for fname, mtime in rows:
+            if fname[1:3].upper() not in prefixes:
+                continue
+            if mtime:
+                try:
+                    age = abs((now - dt.strptime(mtime, '%Y-%m-%d %H:%M')).total_seconds())
+                    if age / 3600.0 > _BDECK_MTIME_H:
+                        continue
+                except ValueError:
+                    pass
+            u = base + fname
+            if u not in urls:
+                urls.append(u)
+    if not urls:
+        return [] if read_ok else None
+
+    systems, seen = [], set()
+    with ThreadPoolExecutor(max_workers=min(12, len(urls))) as ex:
+        for sysd, when in ex.map(_read_bdeck, urls):
+            if sysd is None:
+                continue
+            hours = (now - when).total_seconds() / 3600.0
+            if hours > max_age_h or hours < -48.0:
+                continue
+            if sysd['id'].upper() in seen:
+                continue
+            seen.add(sysd['id'].upper())
+            systems.append(sysd)
+    return systems
+
+
+def _tropycal_motion(st, lat, lon):
+    """(fix time, course, speed) off a RealtimeStorm's track, so a Tropycal-sourced
+    system dead reckons like a b-deck one. Tropycal exposes no motion vector, so
+    this is always the finite difference off the previous fix. All-None when the
+    track is too short or the times don't parse."""
+    try:
+        times = list(getattr(st, 'time', None) or [])
+        lats = list(getattr(st, 'lat', None) or [])
+        lons = list(getattr(st, 'lon', None) or [])
+    except TypeError:
+        return None, None, None
+    if not times:
+        return None, None, None
+    when = times[-1]
+    if getattr(when, 'tzinfo', None) is not None:
+        when = when.astimezone(timezone.utc).replace(tzinfo=None)
+    if len(times) < 2 or len(lats) < 2 or len(lons) < 2:
+        return when, None, None
+    try:
+        plat, plon = float(lats[-2]), float(lons[-2]) % 360.0
+        dt_h = (times[-1] - times[-2]).total_seconds() / 3600.0
+    except (TypeError, ValueError):
+        return when, None, None
+    if not (np.isfinite(plat) and np.isfinite(plon)) or not (0 < dt_h <= 24.0):
+        return when, None, None
+    course, speed = _course_speed(plat, plon, lat, lon, dt_h)
+    return when, course, speed
+
+
+def _fetch_active_systems_tropycal(basin='wpac'):
+    """Tropycal's take on the active list — the fallback for fetch_bdeck_systems.
+    Same item shape; no cpac narrowing or sorting (the caller does both)."""
     trop_basins = _BASIN_TROPYCAL.get(str(basin).lower(), ['west_pacific'])
     systems, seen = [], set()
     try:
@@ -6202,21 +6469,34 @@ def fetch_active_systems(basin='wpac'):
                 atcf = str(getattr(st, 'id', sid) or sid)
                 if atcf.upper() in seen:            # dedup across sub-basins (shem)
                     continue
-                m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', atcf)
-                num = int(m.group(1)) if m else None
-                kind = 'invest' if (num is not None and num >= 90) else 'cyclone'
-                name = getattr(st, 'name', None) or sid
-                if not name or str(name).upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
-                    tag = {'WP': 'W', 'IO': 'B', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
-                    name = f"{m.group(1)}{tag.get(atcf[:2].upper(), 'W')}" if m else str(sid)
                 seen.add(atcf.upper())
-                systems.append({'id': atcf, 'name': str(name), 'kind': kind,
-                                'lat': lat, 'lon': lon, 'vmax': vmax})
+                _t, _c, _s = _tropycal_motion(st, lat, lon)
+                systems.append(_norm_system(atcf, getattr(st, 'name', None) or sid,
+                                            lat, lon, vmax,
+                                            fix_time=_t, course=_c, speed=_s))
                 got_any = True
         if got_any:
             break
-    # 'cpac' rides the east_pacific fetch (no distinct Tropycal basin); narrow to
-    # the CPHC longitude band so the picker shows only central-Pacific systems.
+    return systems
+
+
+def fetch_active_systems(basin='wpac'):
+    """Active invests AND cyclones for a basin, so the GUI can offer a storm
+    selection and a floater can center on one. Each item:
+        {id, name, kind ('invest'|'cyclone'), lat, lon, vmax}   (lon in 0-360)
+    `basin` is a key of _BASIN_TROPYCAL ('wpac','atlantic','epac','cpac','nio',
+    'shem','all'). 'cpac' rides the east_pacific feed (neither the b-decks nor
+    Tropycal split out a Central Pacific basin) and keeps only systems inside the
+    CPHC band (140W-180). Invests are ATCF numbers 90-99; the rest are warned
+    cyclones. Reads the b-decks direct, falling back to Tropycal.
+    """
+    systems = fetch_bdeck_systems(basin)
+    if systems is None:                 # mirror unreachable — not merely quiet
+        logging.warning("b-deck mirror unreadable; falling back to Tropycal.")
+        systems = _fetch_active_systems_tropycal(basin)
+
+    # 'cpac' rides the east_pacific fetch (no distinct Central Pacific basin);
+    # narrow to the CPHC longitude band so the picker shows only central systems.
     if str(basin).lower() == 'cpac':
         lo, hi = _CPAC_LON_BAND
         systems = [s for s in systems if lo <= (float(s['lon']) % 360.0) <= hi]
@@ -6296,20 +6576,27 @@ def resolve_wpac_storm(query, systems=None):
     return None
 
 
-def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin='wpac'):
+def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin='wpac',
+                           dead_reckon=True):
     """Resolve a floater target to a storm dict {id,name,kind,lat,lon,vmax}.
     Explicit lat/lon wins; otherwise `storm_id` is matched against the basin's
     active systems (widening to all basins once if it looks like another basin's
     designation). Raises RuntimeError with a helpful message if nothing matches.
 
-    This does the (slow) Tropycal read, so callers that render many frames should
-    call it ONCE and pass the result back in via sat(..., storm_obj=...)."""
+    The resolved center is dead reckoned from the best-track fix to now, so the
+    crop sits on the storm rather than on where it was at the last synoptic hour;
+    `dead_reckon=False` returns the analyzed fix. Explicit --lat/--lon is taken
+    as given either way.
+
+    This does the b-deck read, so callers that render many frames should call it
+    ONCE and pass the result back in via sat(..., storm_obj=...)."""
     if storm_lat is not None and storm_lon is not None:
         _sid = str(storm_id or '')
         _is_inv = _sid[:2].isdigit() and _sid[:2] >= '90'
         return {'id': storm_id or 'STORM', 'name': storm_id or 'STORM',
                 'kind': 'invest' if _is_inv else 'cyclone',
-                'lat': float(storm_lat), 'lon': float(storm_lon), 'vmax': None}
+                'lat': float(storm_lat), 'lon': float(storm_lon), 'vmax': None,
+                'fix_time': None, 'course': None, 'speed': None}
     if storm_id:
         systems = fetch_active_systems(basin)
         match = resolve_wpac_storm(storm_id, systems=systems)
@@ -6326,7 +6613,7 @@ def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin=
             raise RuntimeError(f"Storm '{storm_id}' not found among active {basin} systems. "
                                f"Active now: {active}. "
                                f"Run with --list-storms --basin {basin} to see them.")
-        return match
+        return dr_advance(match) if dead_reckon else match
     raise RuntimeError("himawari_floater needs --storm <id> or --lat/--lon.")
 
 
