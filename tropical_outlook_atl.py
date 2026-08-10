@@ -493,7 +493,19 @@ async def seven_day_outlook_ATL(output_path):
             left_margin_in = 0.5
             right_margin_in = 0.5
             top_margin_in = 1.6  # Room for title, legend, and logo
-            bottom_margin_in = 0.5
+            # The key comes off the map and into the strip beneath it (same move
+            # the shear plates got in b245e20). There is no colorbar down here to
+            # hang it beside, so the strip is sized for the key itself: the
+            # creator credit keeps the floor, the key sits above it, and the
+            # CANVAS grows by the difference. The map keeps every inch it had.
+            #
+            # key_h_in is this chart's key as DRAWN -- six entries in two columns
+            # at 7.5 pt, measured on Agg, not guessed -- plus 0.18 in of clear air
+            # between its top and the map frame.
+            key_fs, key_ncol = 7.5, 2
+            key_h_in = 0.49
+            key_floor_in = 0.34          # clear of the creator credit at 0.03
+            bottom_margin_in = key_floor_in + key_h_in + 0.18
 
             ax_width_in = fig_width - left_margin_in - right_margin_in
             # Axes box shaped exactly to the extent's lon:lat span ratio (the map
@@ -791,12 +803,13 @@ async def seven_day_outlook_ATL(output_path):
                 td_handle, ts_handle, hu_handle
             ]
 
-            # Scaled down fontsize and padding to match the logo's height proportionally
+            # --- KEY (bottom strip, flush right against the map) ---
             leg = ax.legend(handles=legend_elements,
                       labels=[h.get_label() if h not in legend_labels else legend_labels[h] for h in legend_elements],
-                      handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
-                      bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
-                      fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
+                      handler_map=handler_map, loc='lower right', ncol=key_ncol,
+                      bbox_to_anchor=(ax_x0 + ax_w, key_floor_in / fig_height),
+                      bbox_transform=fig.transFigure,
+                      fontsize=key_fs, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                       fancybox=True, labelspacing=0.25, borderpad=0.6, handletextpad=0.4, handlelength=1.0)
             leg.get_frame().set_linewidth(1.6)
             
