@@ -12,8 +12,6 @@ carries only the basin identity. The differences that are NOT cosmetic:
     does) is not safe here -- see fetch_shapefile_data.
   * Background. GOES-West + GOES-East composite, both on public S3, so none of
     the Atlantic's EUMETSAT credential/throttle scaffolding applies.
-
-The old pre-theme version of this script is kept as tropical_outlook_epac_legacy.py.
 """
 
 import os
