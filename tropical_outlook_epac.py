@@ -64,6 +64,8 @@ from tropycal import realtime as realtime_obj
 # carries the identical brand mark (SVG rasterizer + degenerate-render guard
 # live there).
 from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SIZE
+# One copy of the GTWO motion-arrow drawing, so the basins cannot drift.
+from tropical_outlook_atl import draw_outlook_track
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -449,6 +451,36 @@ async def fetch_shapefile_data(session):
                         zero_percent_points.append({'lon': x_lon, 'lat': x_lat,
                                                     'chance': p_chance})
 
+            # NHC's own motion track. They ship one only for areas they mean to
+            # mark, so no line means no arrow -- see tropical_outlook_atl.py.
+            l_sf, l_field_names = _read_layer(zf, namelist, 'gtwo_lines_')
+            if l_sf is not None and by_area:
+                l_basin_index = (l_field_names.index('BASIN')
+                                 if 'BASIN' in l_field_names else None)
+                l_area_index = (l_field_names.index('AREA')
+                                if 'AREA' in l_field_names else None)
+
+                for k, l_shape in enumerate(l_sf.shapes()):
+                    l_record = l_sf.records()[k]
+                    if l_basin_index is not None and \
+                            str(l_record[l_basin_index]).strip().lower() != 'pacific':
+                        continue
+                    if not l_shape.points or l_area_index is None:
+                        continue
+
+                    dist = by_area.get(str(l_record[l_area_index]).strip())
+                    if dist is None:
+                        continue
+
+                    track = [(pt[0], pt[1]) for pt in l_shape.points]
+                    if dist.get('x_marker'):
+                        xl, xt = dist['x_marker']
+                        d_head = (track[0][0] - xl) ** 2 + (track[0][1] - xt) ** 2
+                        d_tail = (track[-1][0] - xl) ** 2 + (track[-1][1] - xt) ** 2
+                        if d_tail < d_head:
+                            track.reverse()
+                    dist['track'] = track
+
         logging.info(f"GTWO: {len(disturbances)} Pacific area(s), "
                      f"{len(zero_percent_points)} standalone point(s).")
         return disturbances, zero_percent_points
@@ -727,14 +759,7 @@ async def seven_day_outlook_EPAC(output_path):
                 marker_lat = dist['x_marker'][1] if dist.get('x_marker') else (sum(lats) / len(lats))
 
                 if is_within_extent(marker_lon, marker_lat):
-                    if dist.get('x_marker'):
-                        arrow = FancyArrowPatch((marker_lon, marker_lat),
-                                                (sum(lons) / len(lons), sum(lats) / len(lats)),
-                                                connectionstyle="arc3,rad=0.3",
-                                                arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15,
-                                                color=color, linewidth=8,
-                                                transform=ccrs.PlateCarree(), zorder=4.5)
-                        ax.add_patch(arrow)
+                    draw_outlook_track(ax, dist, color)
 
                     ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(), fontsize=18,
                             fontweight='bold', ha='center', va='center', color=color, zorder=5,

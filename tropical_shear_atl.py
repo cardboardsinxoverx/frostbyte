@@ -67,6 +67,7 @@ from tropical_outlook_atl import (
     GLASS_ACCENT, GLASS_FILL, icon_dir, proj, x_min, x_max, y_min, y_max,
     fetch_composite_ir, fetch_satellite_image, fetch_shapefile_data,
     get_color_from_chance, get_category_color, is_within_extent, ImageHandler,
+    draw_outlook_track,
 )
 
 # FrostByte emblem badge -- shared with the WPac outlook so every product
@@ -361,14 +362,7 @@ async def shear_map_ATL(output_path):
         marker_lat = dist['x_marker'][1] if dist.get('x_marker') else (sum(lats) / len(lats))
 
         if is_within_extent(marker_lon, marker_lat):
-            if dist.get('x_marker'):
-                arrow = FancyArrowPatch((marker_lon, marker_lat),
-                                        (sum(lons) / len(lons), sum(lats) / len(lats)),
-                                        connectionstyle="arc3,rad=0.3",
-                                        arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15,
-                                        color=color, linewidth=8,
-                                        transform=ccrs.PlateCarree(), zorder=4.5)
-                ax.add_patch(arrow)
+            draw_outlook_track(ax, dist, color)
 
             ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(),
                     fontsize=18, fontweight='bold', ha='center', va='center',

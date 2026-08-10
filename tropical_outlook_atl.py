@@ -25,6 +25,7 @@ import matplotlib.colors as mcolors
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 from matplotlib.patches import Polygon, FancyArrowPatch, FancyBboxPatch, Rectangle
+from matplotlib.path import Path as MplPath
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 from datetime import datetime, timedelta, timezone
 import re
@@ -444,6 +445,45 @@ async def fetch_shapefile_data(session):
                                 'chance': p_chance
                             })
 
+            # gtwo_lines is NHC's own motion track, and they only draw one when
+            # they mean it -- most areas of concern ship no line at all. Anything
+            # we synthesize instead (the old X-to-centroid arc) is a forecast
+            # movement NHC never issued, so a missing line means NO arrow.
+            line_files = [f for f in namelist if f.startswith('gtwo_lines_') and f.endswith('.shp')]
+            if line_files and by_area:
+                line_base = line_files[0].rsplit('.', 1)[0]
+                l_sf = shapefile.Reader(shp=BytesIO(zf.read(line_base + '.shp')),
+                                        dbf=BytesIO(zf.read(line_base + '.dbf')),
+                                        shx=BytesIO(zf.read(line_base + '.shx')))
+                l_field_names = [field[0] for field in l_sf.fields[1:]]
+                l_basin_index = (l_field_names.index('BASIN')
+                                 if 'BASIN' in l_field_names else None)
+                l_area_index = (l_field_names.index('AREA')
+                                if 'AREA' in l_field_names else None)
+
+                for k, l_shape in enumerate(l_sf.shapes()):
+                    l_record = l_sf.records()[k]
+                    if l_basin_index is not None and \
+                            str(l_record[l_basin_index]).strip().lower() != 'atlantic':
+                        continue
+                    if not l_shape.points or l_area_index is None:
+                        continue
+
+                    dist = by_area.get(str(l_record[l_area_index]).strip())
+                    if dist is None:
+                        continue
+
+                    track = [(pt[0], pt[1]) for pt in l_shape.points]
+                    # Point the head downstream: whichever end starts at the X is
+                    # the tail. NHC's vertex order is not guaranteed.
+                    if dist.get('x_marker'):
+                        xl, xt = dist['x_marker']
+                        d_head = (track[0][0] - xl) ** 2 + (track[0][1] - xt) ** 2
+                        d_tail = (track[-1][0] - xl) ** 2 + (track[-1][1] - xt) ** 2
+                        if d_tail < d_head:
+                            track.reverse()
+                    dist['track'] = track
+
         return disturbances, zero_percent_points
     except Exception as e:
         logging.error(f"An unexpected error occurred in fetch_shapefile_data: {e}")
@@ -453,6 +493,30 @@ def get_color_from_chance(chance):
     if chance < 40: return 'yellow'
     elif chance <= 60: return 'orange'
     else: return 'red'
+
+
+def draw_outlook_track(ax, dist, color, zorder=4.5):
+    """Draw NHC's motion arrow for one outlook area, if they issued one.
+
+    The arrow follows the gtwo_lines geometry -- we do not invent a direction
+    for an area NHC left unmarked. Returns True if an arrow was drawn.
+    """
+    track = dist.get('track')
+    if not track or len(track) < 2:
+        return False
+
+    # 300 vertices is far more than an 8pt shaft can show; thin them out but
+    # always keep the last one so the head lands where NHC put it.
+    step = max(1, len(track) // 24)
+    pts = track[::step]
+    if pts[-1] != track[-1]:
+        pts.append(track[-1])
+
+    ax.add_patch(FancyArrowPatch(
+        path=MplPath(pts), arrowstyle="->,head_width=0.9,head_length=1.2",
+        mutation_scale=15, color=color, linewidth=8,
+        transform=ccrs.PlateCarree(), zorder=zorder))
+    return True
 
 def get_category_color(vmax_kt):
     if vmax_kt < 34: return '#00BFFF', '^' 
@@ -683,9 +747,7 @@ async def seven_day_outlook_ATL(output_path):
                 marker_lat = dist['x_marker'][1] if dist.get('x_marker') else (sum(lats) / len(lats))
 
                 if is_within_extent(marker_lon, marker_lat):
-                    if dist.get('x_marker'):
-                        arrow = FancyArrowPatch((marker_lon, marker_lat), (sum(lons)/len(lons), sum(lats)/len(lats)), connectionstyle="arc3,rad=0.3", arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15, color=color, linewidth=8, transform=ccrs.PlateCarree(), zorder=4.5)
-                        ax.add_patch(arrow)
+                    draw_outlook_track(ax, dist, color)
 
                     ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(), fontsize=18, fontweight='bold', ha='center', va='center', color=color, zorder=5, path_effects=text_outline)
                     ax.text(marker_lon + 1, marker_lat, f"{dist['formation_chance']}%", 
