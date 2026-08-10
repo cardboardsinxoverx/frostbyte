@@ -70,6 +70,68 @@ def test_conus_sector_geometry():
     assert fd["clip"] is None and fd["side"] == -2 * fd["left"]
 
 
+def test_the_index_map_is_framed_to_the_whole_disk():
+    """A bird's index page frames the disk it can see, not a crop of it.
+
+    Framed to the sector boxes alone, Himawari-9 came out 85.5E-182.5E: a tall
+    slice through the middle of its own disk, with the western Pacific east of
+    182.5E off the map entirely. The frame edge has to land where the drawn
+    disk ends — at _LIMB_TRIM of the SCAN radius, which is nowhere near
+    _LIMB_TRIM of the ground. Geometry only, no tiles fetched."""
+    from pyproj import Proj
+
+    for sat in ("goes-19", "goes-18", "himawari", "meteosat-0deg", "meteosat-9"):
+        meta = sector_map._SLIDER_GEO[sat]
+        w, e, s, n = sector_map.geo_disk_extent(sat)
+        assert abs((w + e) / 2 - meta["lon"]) < 1e-6      # centred on the bird
+        assert abs(n + s) < 1e-6                          # and on the equator
+        # 71.5 deg of ground east-west, not the 8.7 deg of scan angle — and
+        # 1.2 deg taller than that, which is the ellipsoid, not a typo.
+        assert 71.0 < (e - w) / 2 < 72.0
+        assert 1.0 < (n - s) / 2 - (e - w) / 2 < 1.4
+
+        # Every edge midpoint sits on the trimmed limb the warp draws out to,
+        # so the disk meets the frame N/S/E/W with no dead ring and no clip.
+        p = Proj(proj="geos", h=sector_map._SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        X = sector_map._SLIDER_H * meta["half"]
+        for lon, lat in ((e, 0.0), (w, 0.0), (meta["lon"], n), (meta["lon"], s)):
+            gx, gy = p(lon, lat)
+            r = (gx * gx + gy * gy) ** 0.5
+            assert r <= X                                  # inside the limb
+            assert abs(r - sector_map._LIMB_TRIM * X) < 0.001 * X
+
+
+def test_index_frame_keeps_a_sector_that_runs_past_the_limb():
+    """The disk sets the frame and the boxes ride on it — but a box reaching
+    over the horizon (GOES-East's Arctic sectors) grows the frame rather than
+    falling off the map. The composites keep their union: they are drawn from
+    two disks, and their sectors deliberately reach past either limb."""
+    D = sector_map.SatSectorMapDialog
+    ext = sector_map.load_sat_extents()
+
+    def geo_for(bird, sats):
+        return {key: (label, ext[key])
+                for label, key in sats[bird]["sectors"].items()
+                if ext.get(key) is not None and not sector_map._is_side_sector(key)}
+
+    sats = sector_map.load_gui_satellites()
+    geo = geo_for("GOES-East (GOES-19)", sats)
+    disk = sector_map.geo_disk_extent("goes-19")
+    frame = D._index_extent("GOES-East (GOES-19)", geo)
+    assert frame[0] == disk[0] and frame[1] == disk[1]
+    assert frame[3] > disk[3]                       # north to hold the Arctic
+    assert frame[3] == max(b[3] for _, b in geo.values()) + 2.5
+    for _key, (_label, box) in geo.items():         # nothing left off the map
+        assert frame[0] <= box[0] and box[1] <= frame[1]
+        assert frame[2] <= box[2] and box[3] <= frame[3]
+
+    comp = "GOES East + West (Composite)"
+    if comp in sats:
+        cgeo = geo_for(comp, sats)
+        assert D._index_extent(comp, cgeo) == D._auto_extent(cgeo)
+
+
 def test_conus_cover_and_sector_pick():
     """A US map goes to the 5-minute scan; anything the scan doesn't reach
     stays on the 10-minute full disk."""

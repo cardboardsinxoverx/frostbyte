@@ -2423,6 +2423,45 @@ def _slider_product_for(sat_id, code):
 _LIMB_TRIM = 0.985      # fraction of the limb radius kept (see fetch_slider_map)
 
 
+_WGS84_F = 1 / 298.257223563    # flattening; the disk is not round on the ground
+
+
+def geo_disk_extent(sat_id, trim=_LIMB_TRIM):
+    """The lat/lon box a geostationary bird's disk fills, or None for an id
+    with no geometry here. What a picker map frames itself to.
+
+    `half` in _SLIDER_GEO is the limb SCAN angle -- asin(Re/(Re+H)), 8.70 deg
+    -- and a plate-carree frame needs the EARTH-CENTRAL angle to the same
+    point, which is a different number entirely: the horizon sits 81.30 deg of
+    ground away. Since sin(half) IS Re/(Re+H), the conversion needs no radii of
+    its own: for a scan angle a, the central angle is asin(sin a / sin half) - a.
+
+    Framed to the TRIMMED radius rather than the geometric horizon, because the
+    outer 1.5% of the scan radius is what _slider_warp drops (aliased limb
+    smear, see there) -- and near the limb that 1.5% of scan is ~10 deg of
+    ground. Frame to the horizon and every disk floats inside a ring of bare
+    basemap it can never fill; frame here and the drawn disk meets the edge of
+    the map north, south, east and west.
+
+    Taller than it is wide, by 1.2 deg: the same scan angle reaches FURTHER in
+    latitude than in longitude, because the flattened Earth curves away more
+    slowly along a meridian. Squaring the box off the equatorial figure alone
+    shaved the top and bottom off every disk -- the one direction where the
+    ellipsoid is worth the constant (it lands within 0.05 deg of what pyproj
+    gives, checked in test_sat_preview)."""
+    meta = _SLIDER_GEO.get(sat_id)
+    if meta is None:
+        return None
+    a = float(trim) * meta["half"]
+
+    def _central(sin_limb):
+        return math.degrees(math.asin(min(1.0, math.sin(a) / sin_limb)) - a)
+
+    s = math.sin(meta["half"])
+    lon_r, lat_r = _central(s), _central(s * (1 - _WGS84_F))
+    return [meta["lon"] - lon_r, meta["lon"] + lon_r, -lat_r, lat_r]
+
+
 def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                  sector="full_disk"):
@@ -3698,6 +3737,35 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self.picked_bird = self.bird_combo.currentText()
         super().on_pick(key, label)
 
+    @classmethod
+    def _index_extent(cls, bird, geo):
+        """Framing for the bird index: the whole disk this bird can see.
+
+        The sector boxes alone made a poor frame. Padded 2.5 deg around their
+        union, Himawari-9 came out 85.5E-182.5E -- a tall crop through the
+        middle of its own disk, letterboxed in a wide pane, with the western
+        Pacific east of 182.5E simply not on the map even though the bird
+        watches it. Every geostationary picker cropped its disk this way.
+
+        So the disk sets the frame and the boxes ride on it. The union is still
+        folded in (max/min against it) so a sector can never fall off the map,
+        which matters for a box that runs past the limb: the frame grows to
+        hold it rather than the box vanishing.
+
+        Only for a bird with ONE disk. The composites are drawn from two, and
+        their sectors deliberately reach past either limb (see
+        _imagery_ids_for_bird) -- framing to both disks would be ~220 deg of
+        mostly-empty map for three boxes.
+        """
+        auto = cls._auto_extent(geo)
+        ids = cls._imagery_ids_for_bird(bird)
+        disk = geo_disk_extent(ids[0]) if len(ids) == 1 else None
+        if disk is None:
+            return auto
+        return [min(disk[0], auto[0]), max(disk[1], auto[1]),
+                max(-85.0, min(disk[2], auto[2])),
+                min(85.0, max(disk[3], auto[3]))]
+
     def closeEvent(self, ev):
         self._alive = False
         super().closeEvent(ev)
@@ -3740,7 +3808,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             extent = region_extent(members)
             boxes = dict(members)
         elif geo:
-            extent = self._auto_extent(geo)
+            extent = self._index_extent(bird, geo)
             boxes = dict(self._loose)     # region tiles are added after the map
         if geo:
             ppd = max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
