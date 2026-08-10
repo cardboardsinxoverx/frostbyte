@@ -2892,9 +2892,17 @@ def apophis_horizons(when_utc, lat=None, lon=None, elev_m=0.0):
     return out
 
 
+_APOPHIS_TRACK_CACHE = {}
+
+
 def apophis_horizons_geo_track(t0_utc, hours=6.0, step_min=15):
     """Single-call Horizons geocentric-ecliptic track (km) of Apophis over
-    +/- `hours` about t0. Returns (x_km, y_km) arrays, or None on failure."""
+    +/- `hours` about t0. Returns (x_km, y_km) arrays, or None on failure.
+    Memoised per (t0, span, step): a run draws the flyby on both the panel
+    plate and the dome plate, and that is the same track twice."""
+    key = (t0_utc, hours, step_min)
+    if key in _APOPHIS_TRACK_CACHE:
+        return _APOPHIS_TRACK_CACHE[key]
     try:
         from astroquery.jplhorizons import Horizons
         start = t0_utc - timedelta(hours=hours)
@@ -2903,59 +2911,170 @@ def apophis_horizons_geo_track(t0_utc, hours=6.0, step_min=15):
                   'stop': stop.strftime('%Y-%m-%d %H:%M'),
                   'step': f'{int(step_min)}m'}
         v = _hz_query(Horizons, 'vectors', '@399', epochs)
-        return (np.array(v['x'], dtype=float) * AU_KM,
-                np.array(v['y'], dtype=float) * AU_KM)
+        track = (np.array(v['x'], dtype=float) * AU_KM,
+                 np.array(v['y'], dtype=float) * AU_KM)
     except Exception as e:
-        logging.info(f"Apophis flyby-inset track unavailable ({e}).")
+        logging.info(f"Apophis flyby track unavailable ({e}).")
+        track = None
+    _APOPHIS_TRACK_CACHE[key] = track
+    return track
+
+
+def apophis_flyby_track_span(lim_km):
+    """(hours, step_min) for a geocentric track that covers a view of half-width
+    `lim_km`, instead of the short stub a fixed span leaves once the box is
+    zoomed out. Apophis crosses the Earth's neighbourhood at roughly 7 km/s, so
+    covering the box takes ~1.6*lim/v either side of now. The step then cuts
+    that span into a fixed number of points, which keeps the hyperbolic bend at
+    closest approach smooth (the view is tight there, so the span is short and
+    the step fine) without asking Horizons for thousands of rows out at the edge
+    of the window. Capped at 3 days: past ~1.5 million km Apophis is well
+    outside Earth's sphere of influence and the path is a straight line, which
+    _extend_track_to_view can carry the rest of the way for free."""
+    V_KM_S = 7.0                                 # typical geocentric speed
+    hours = min(72.0, max(3.0, (lim_km * 1.6 / V_KM_S) / 3600.0))
+    return hours, max(1, int(round(hours * 0.4)))
+
+
+def _extend_track_to_view(x, y, lim):
+    """Run the track's two ends out past the view box. Horizons hands back a
+    finite arc and how far it reaches depends on Apophis's actual speed, so
+    rather than guess a span that always clears the frame, take the end
+    segments -- effectively straight that far from Earth -- and push them out
+    to 3x the view half-width. The axes clip the overshoot, so the path reads
+    edge to edge whatever the zoom."""
+    if len(x) < 2:
+        return x, y
+    reach = 3.0 * lim
+
+    def _out(x0, y0, x1, y1):
+        """Point `reach` km beyond (x1,y1) along the (x0,y0)->(x1,y1) heading."""
+        dx, dy = x1 - x0, y1 - y0
+        n = (dx * dx + dy * dy) ** 0.5
+        if n <= 0:
+            return x1, y1
+        return x1 + dx / n * reach, y1 + dy / n * reach
+
+    hx, hy = _out(x[1], y[1], x[0], y[0])        # backwards off the head
+    tx, ty = _out(x[-2], y[-2], x[-1], y[-1])    # forwards off the tail
+    return (np.concatenate(([hx], x, [tx])),
+            np.concatenate(([hy], y, [ty])))
+
+
+def apophis_flyby_km(hz):
+    """Geocentric distance (km) of Apophis from a Horizons vector, but only
+    while it is inside its close-approach window (< ~3 million km). None
+    otherwise -- which is what keeps the flyby graphic off the plates on every
+    date except the run-up to the 2029-Apr-13 encounter."""
+    if not hz or 'gx' not in hz:
         return None
+    gx, gy, gz = hz['gx'] * AU_KM, hz['gy'] * AU_KM, hz['gz'] * AU_KM
+    d = (gx * gx + gy * gy + gz * gz) ** 0.5
+    return d if d <= 0.02 * AU_KM else None
+
+
+def _paint_apophis_flyby(ax, hz, when_utc, d, glass=False, fontscale=1.0,
+                         title='Apophis flyby (geocentric)', box_aspect=1.0):
+    """Paint the flyby geometry -- Earth, the GEO ring, Apophis's track and its
+    current position -- into an axes that the caller has already placed. Set
+    `glass` when the host supplies its own frosted frame, which drops the opaque
+    fill and the cyan spines so the panel shows through. `box_aspect` is the
+    axes' physical width/height: the view is widened along the axes' long side
+    to match it, so equal aspect has no square to shrink to and the drawing
+    fills the frame it was given."""
+    gx, gy = hz['gx'] * AU_KM, hz['gy'] * AU_KM
+    if not glass:
+        ax.set_facecolor('#0B1020')
+    else:
+        ax.set_facecolor('none')
+    R_E, R_GEO = 6371.0, 42164.0
+    # `lim` is the half-width of the SHORT side of the view; the long side is
+    # stretched to the box aspect so equal aspect has no square to shrink the
+    # axes to, and the drawing fills the frame it was given.
+    lim = max(R_GEO * 1.45, d * 1.3)
+    xlim = lim * max(1.0, box_aspect)
+    ylim = lim * max(1.0, 1.0 / box_aspect)
+    th = np.linspace(0, 2 * np.pi, 240)
+    ax.plot(R_GEO * np.cos(th), R_GEO * np.sin(th), color='#5AA9E6',
+            lw=1.0, ls='--', alpha=0.85, zorder=1)
+    ax.add_patch(Circle((0, 0), R_E, facecolor='#2E6FB7',
+                        edgecolor='white', lw=0.6, zorder=3))
+    # Track span is sized to the view, then its straight ends are run out past
+    # the frame, so the path crosses the whole box instead of stubbing out.
+    track = apophis_horizons_geo_track(when_utc, *apophis_flyby_track_span(lim))
+    if track is not None:
+        tx, ty = _extend_track_to_view(track[0], track[1], max(xlim, ylim))
+        ax.plot(tx, ty, color=APOPHIS_COLOR, lw=1.3, alpha=0.75, zorder=2)
+    ax.scatter([gx], [gy], marker='*', s=90 * fontscale, color=APOPHIS_COLOR,
+               edgecolor='white', linewidths=0.6, zorder=4)
+    ax.set_xlim(-xlim, xlim)
+    ax.set_ylim(-ylim, ylim)
+    ax.set_aspect('equal')
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_title(title,
+                 fontsize=8 * fontscale,
+                 color=GLASS_ACCENT if glass else 'white',
+                 fontweight='bold' if glass else 'normal',
+                 path_effects=TEXT_OUTLINE)
+    # Earth reads BELOW its dot and GEO above-right of the ring: at the wide
+    # zoom the approach opens with, both Earth and the ring collapse toward the
+    # centre, and two labels stacked on the same side land on top of each other.
+    ax.text(0, -max(R_E * 2.4, lim * 0.05), 'Earth', fontsize=6.5 * fontscale,
+            ha='center', va='top', color='white', path_effects=TEXT_OUTLINE)
+    ax.text(R_GEO * 0.70 + lim * 0.015, R_GEO * 0.70 + lim * 0.015, 'GEO',
+            fontsize=6.0 * fontscale, color='#9CCBF0',
+            path_effects=TEXT_OUTLINE)
+    ax.text(0.5, -0.04, f'miss \u2248 {d:,.0f} km', transform=ax.transAxes,
+            ha='center', va='top', fontsize=6.5 * fontscale, color='#CFEFFF',
+            fontweight='bold' if glass else 'normal',
+            path_effects=TEXT_OUTLINE)
+    for s in ax.spines.values():
+        s.set_visible(not glass)
+        s.set_color(GLASS_ACCENT)
+        s.set_linewidth(1.2)
 
 
 def draw_apophis_flyby_inset(ax_parent, hz, when_utc):
-    """If Apophis is inside its close-approach window (< ~3 million km) and we
-    have a geocentric Horizons vector, draw a small Earth-centred inset showing
-    the flyby geometry: Earth, the GEO ring, and Apophis's track. No-op
-    otherwise (so it only appears around the 2029-Apr-13 encounter)."""
-    if not hz or 'gx' not in hz:
-        return
-    gx, gy, gz = hz['gx'] * AU_KM, hz['gy'] * AU_KM, hz['gz'] * AU_KM
-    d = (gx * gx + gy * gy + gz * gz) ** 0.5
-    if d > 0.02 * AU_KM:                         # only near the flyby
+    """If Apophis is inside its close-approach window and we have a geocentric
+    Horizons vector, draw a small Earth-centred inset off `ax_parent` showing
+    the flyby geometry. No-op otherwise."""
+    d = apophis_flyby_km(hz)
+    if d is None:
         return
     try:
-        ins = ax_parent.inset_axes([0.60, -0.04, 0.44, 0.44])
-        ins.set_facecolor('#0B1020')
-        R_E, R_GEO = 6371.0, 42164.0
-        th = np.linspace(0, 2 * np.pi, 240)
-        ins.plot(R_GEO * np.cos(th), R_GEO * np.sin(th), color='#5AA9E6',
-                 lw=1.0, ls='--', alpha=0.85, zorder=1)
-        ins.add_patch(Circle((0, 0), R_E, facecolor='#2E6FB7',
-                              edgecolor='white', lw=0.6, zorder=3))
-        track = apophis_horizons_geo_track(when_utc)
-        if track is not None:
-            ins.plot(track[0], track[1], color=APOPHIS_COLOR, lw=1.3,
-                     alpha=0.75, zorder=2)
-        ins.scatter([gx], [gy], marker='*', s=90, color=APOPHIS_COLOR,
-                    edgecolor='white', linewidths=0.6, zorder=4)
-        lim = max(R_GEO * 1.45, d * 1.3)
-        ins.set_xlim(-lim, lim)
-        ins.set_ylim(-lim, lim)
-        ins.set_aspect('equal')
-        ins.set_xticks([])
-        ins.set_yticks([])
-        ins.set_title('Apophis flyby (geocentric)', fontsize=8, color='white',
-                      path_effects=TEXT_OUTLINE)
-        ins.text(0, R_E * 2.4, 'Earth', fontsize=6.5, ha='center',
-                 color='white', path_effects=TEXT_OUTLINE)
-        ins.text(R_GEO * 0.70, R_GEO * 0.70, 'GEO', fontsize=6.0,
-                 color='#9CCBF0', path_effects=TEXT_OUTLINE)
-        ins.text(0.5, -0.10, f'miss \u2248 {d:,.0f} km', transform=ins.transAxes,
-                 ha='center', va='top', fontsize=6.5, color='#CFEFFF',
-                 path_effects=TEXT_OUTLINE)
-        for s in ins.spines.values():
-            s.set_color(GLASS_ACCENT)
-            s.set_linewidth(1.2)
+        _paint_apophis_flyby(ax_parent.inset_axes([0.60, -0.04, 0.44, 0.44]),
+                             hz, when_utc, d)
     except Exception:
         pass
+
+
+def draw_apophis_flyby_panel(fig, rect, hz, when_utc, fontscale=1.0,
+                             title='Apophis flyby'):
+    """The same flyby graphic as a standalone frosted-glass panel on `fig`. The
+    dome plate has no solar-system axes to hang an inset off, so it gets the
+    figure-level version instead. `rect` is (x, y, w, h) in figure fractions;
+    the plot fills it wall to wall, leaving room for the title above and the
+    miss distance below. No-op away from the close approach (the corner just
+    stays empty), returns True when it drew."""
+    d = apophis_flyby_km(hz)
+    if d is None:
+        return False
+    try:
+        x, y, w, h = rect
+        add_glass_panel(fig, x, y, w, h, alpha=0.85, radius=0.012, zorder=6)
+        aw, ah = w - 0.012, h - 0.068         # plot area, minus title/caption
+        ax = fig.add_axes([x + 0.006, y + 0.030, aw, ah], zorder=7)
+        # Physical (inch) aspect, not the fraction one: the dome plate is not
+        # square, so a 'wider than tall' rect in figure units may be neither.
+        fw, fh = fig.get_size_inches()
+        _paint_apophis_flyby(ax, hz, when_utc, d, glass=True,
+                             fontscale=fontscale, title=title,
+                             box_aspect=(aw * fw) / (ah * fh))
+        return True
+    except Exception:
+        logging.info("Apophis flyby panel skipped.", exc_info=True)
+        return False
 
 
 def load_celestial_bodies():
@@ -5489,6 +5608,12 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 except Exception:
                     pass
+                # Apophis close-approach panel, mirroring the moon panel across
+                # the plate: same size, same baseline, right edge at 0.96 to
+                # match the moon panel's left edge at 0.04. Only draws inside
+                # the flyby window, so the corner is empty on ordinary dates.
+                draw_apophis_flyby_panel(dome_fig, (0.845, 0.19, 0.115, 0.165),
+                                         apophis_hz, now_utc, fontscale=1.35)
                 draw_glass_astro_header(
                     dome_fig,
                     header_title,
