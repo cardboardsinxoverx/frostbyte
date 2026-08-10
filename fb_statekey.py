@@ -58,6 +58,7 @@ FCST_ROWS = (1, 1)       # the NDFD forecast plate's own key is five entries
 SPC_ROWS = (1,)          # at most six risk categories are ever active
 WWA_ROWS = (2,)          # ...but an active regime runs a dozen hazard names
 MD_ROWS = (1,)           # an MCD, an MPD, and the base-layer swatch. Never more.
+ERO_ROWS = (1,)          # WPC ships four risk categories; five entries with the swatch
 
 
 class KeySpec(object):

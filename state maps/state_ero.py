@@ -41,10 +41,10 @@ from shapely.ops import unary_union
 from shapely.geometry import box as _shp_box
 
 from weather_maps import fetch_wpc_ero, WPC_ERO_CATS
-from fb_legend import attach_legend
+import fb_statekey                    # the key band under the map
 
 # state code -> (base module, base-map builder, state-polygon getter, full name).
-# Kept in step with state_md._STATES -- same nine ported states.
+# Kept in step with state_md._STATES -- the same ported states.
 _STATES = {
     "ga": ("ga_wx_old", "build_ga_base_map", "get_georgia_polygon",        "Georgia"),
     "al": ("al_wx",     "build_al_base_map", "get_alabama_polygon",        "Alabama"),
@@ -125,7 +125,6 @@ def generate_state_ero(state, day=1):
     build_base = getattr(base, builder_name)
     save_fig = getattr(base, "save_frostbyte_figure")
     outline_legend = getattr(base, "outline_legend", None)
-    urban_legend = getattr(base, "add_urban_area_legend", None)
     accent = getattr(base, "HEADER_ACCENT", "#00BFFF")
 
     now = datetime.now().strftime("%Y-%m-%d %I:%M %p")
@@ -158,7 +157,8 @@ def generate_state_ero(state, day=1):
 
     print("• Building base map...", flush=True)
     fig, ax, clip_patch = build_base(f"{full_name} · Excessive Rainfall",
-                                     sub, right_badge="WPC")
+                                     sub, right_badge="WPC",
+                                     key_rows=fb_statekey.ERO_ROWS)
 
     # Legend honesty: a High risk over Texas must not put "High" in a Georgia
     # legend, so only bands that actually reach this frame are drawn/listed.
@@ -193,21 +193,8 @@ def generate_state_ero(state, day=1):
     # approaching ERO area should be visible before it arrives.
     print(f"  {n_drawn} risk area(s) in the {state.upper()} frame.")
 
-    # --- Legend (or an all-clear banner, matching the WWA / MD maps) ---
-    if handles:
-        leg = ax.legend(handles=handles, loc="upper right", bbox_to_anchor=(1.0, 1.0),
-                        title=f"WPC Excessive Rain · Day {day}", fontsize=11,
-                        facecolor="white", framealpha=0.92, edgecolor=accent,
-                        fancybox=True, ncol=1)
-        leg.set_zorder(101)
-        leg.get_title().set_color(accent)
-        leg.get_title().set_fontweight("bold")
-        for t in leg.get_texts():
-            t.set_fontweight("bold")
-        if outline_legend:
-            outline_legend(leg)
-        attach_legend(ax, leg)
-    else:
+    # --- All-clear banner (the message, not a key -- it stays on the map) ---
+    if not handles:
         ax.text(0.5, 0.5, f"No Day-{day} Excessive\nRainfall Risk Areas",
                 transform=ax.transAxes, ha="center", va="center", fontsize=20,
                 fontweight="bold", color="white", zorder=100,
@@ -215,10 +202,24 @@ def generate_state_ero(state, day=1):
                           edgecolor="white", linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground="black")])
 
-    # Base-layer key on its own plate; getattr-guarded like the other optional
-    # base hooks so an un-ported state module can't break the map.
-    if urban_legend:
-        urban_legend(ax)
+    # --- Key band under the map ---
+    # Last of the state charts to come off the map (bca9b40, e56c61c). The risk
+    # key held the upper-RIGHT corner and the base-layer swatch a plate in
+    # another, so four categories at most cost this chart two corners of the
+    # state. Both go under the frame, and the swatch rides in the band whether
+    # or not there are risk areas above it -- the all-clear day is the common
+    # one here, and a plate parked on the state for it is what the band exists
+    # to get rid of. The title names what is actually in the band.
+    key_handles = list(handles)
+    key_handles.append(mpatches.Patch(facecolor="#111111", edgecolor="#555555",
+                                      lw=0.6, alpha=0.55, label="Urban Area"))
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(key_handles,
+                            title=(f"WPC Excessive Rain · Day {day}" if handles
+                                   else "Map Key"),
+                            rows=fb_statekey.ERO_ROWS[0], fontsize=11,
+                            labelcolor="black", title_color=accent, stroke=None),
+    ], accent=accent, outline=outline_legend)
 
     print("• Saving...", flush=True)
     save_fig(fig, f"{state}_ero_day{day}")
