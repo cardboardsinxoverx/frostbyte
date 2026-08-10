@@ -379,12 +379,20 @@ def _emit(basin2, num, dtg, tech, rec):
     return out
 
 
+def _fold_lons_to(lons, ref):
+    """Fold longitudes onto the continuous frame within +/-180 deg of `ref`. Identity
+    when every value is already within 180 deg of the reference, so it is a no-op away
+    from the dateline."""
+    return [ref + ((float(x) - ref + 180.0) % 360.0) - 180.0 for x in lons]
+
+
 def _ens_mean(members):
     recs = [r for r in members.values() if r['fhr']]
     if not recs:
         return None
     fhrs = sorted({f for r in recs for f in r['fhr']})
     mean = {'fhr': [], 'lat': [], 'lon': [], 'vmax': [], 'mslp': []}
+    ref_lon = None                       # running frame anchor: the previous tau's mean
     for fh in fhrs:
         la, lo, v, p = [], [], [], []
         for r in recs:
@@ -397,8 +405,20 @@ def _ens_mean(members):
                 if vv > 0: v.append(vv)
                 if pp > 0: p.append(pp)
         if len(la) >= max(2, int(0.25 * len(recs))):
+            # The BUFR reports longitude in [-180, 180], so members that have crossed the
+            # dateline come back as -172..-179 while the rest of the cloud sits at +176.
+            # Averaging those RAW puts the mean thousands of km west of every member it is
+            # made of -- WP13 PEILOU @18z 2026-08-09 had 4 of 15 members past 180 at 120 h
+            # and the mean landed at 72.7E, drawing a straight line off the west edge of the
+            # EPS and model-guidance plates. Fold each member onto one continuous frame
+            # first, anchored on the previous tau's mean (a member cannot move 180 deg in
+            # 6 h), so the mean stays inside the cloud and simply carries on past 180.
+            # _emit re-folds to 0-360 and writes the E/W hemisphere, so a >180 mean is fine.
+            base = ref_lon if ref_lon is not None else float(lo[0])
+            mean_lon = float(np.mean(_fold_lons_to(lo, base)))
+            ref_lon = mean_lon
             mean['fhr'].append(fh)
-            mean['lat'].append(float(np.mean(la))); mean['lon'].append(float(np.mean(lo)))
+            mean['lat'].append(float(np.mean(la))); mean['lon'].append(mean_lon)
             mean['vmax'].append(int(round(np.mean(v))) if v else 0)
             mean['mslp'].append(int(round(np.mean(p))) if p else 0)
     return mean
