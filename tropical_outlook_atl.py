@@ -330,6 +330,11 @@ async def fetch_shapefile_data(session):
             # Atlantic disturbance. (2026-07-17 came within ~3° of exactly that:
             # NHC's Pacific area 3 was centred at -102.8.) See tropical_outlook_epac.py.
             basin_index = field_names.index('BASIN') if 'BASIN' in field_names else None
+            # AREA ('1', '2', '3'...) is what ties a point to its own area polygon.
+            # Two areas routinely share a formation chance, so the odds alone can't
+            # pair them. See the point loop below.
+            area_index = field_names.index('AREA') if 'AREA' in field_names else None
+            by_area = {}
 
             for i in range(len(sf.shapes())):
                 shape = sf.shapes()[i]
@@ -362,11 +367,14 @@ async def fetch_shapefile_data(session):
                 center_lat = sum(lats) / len(lats)
 
                 if EXTENT_LON_MIN <= center_lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= center_lat <= EXTENT_LAT_MAX:
-                    disturbances.append({
+                    dist = {
                         'polygon': coords,
                         'formation_chance': chance,
                         'x_marker': None,
-                    })
+                    }
+                    disturbances.append(dist)
+                    if area_index is not None:
+                        by_area[str(record[area_index]).strip()] = dist
 
             point_files = [f for f in namelist if f.startswith('gtwo_points_') and f.endswith('.shp')]
             if point_files:
@@ -379,6 +387,7 @@ async def fetch_shapefile_data(session):
                 p_field_names = [field[0] for field in p_sf.fields[1:]]
                 p_prob7_index = p_field_names.index('PROB7DAY') if 'PROB7DAY' in p_field_names else None
                 p_basin_index = p_field_names.index('BASIN') if 'BASIN' in p_field_names else None
+                p_area_index = p_field_names.index('AREA') if 'AREA' in p_field_names else None
 
                 for j in range(len(p_sf.shapes())):
                     p_shape = p_sf.shapes()[j]
@@ -405,12 +414,29 @@ async def fetch_shapefile_data(session):
 
                     if EXTENT_LON_MIN <= x_lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= x_lat <= EXTENT_LAT_MAX:
                         if p_chance > 0:
-                            matched = False
-                            for dist in disturbances:
-                                if dist['formation_chance'] == p_chance:
-                                    dist['x_marker'] = (x_lon, x_lat)
-                                    matched = True
-                                    break
+                            # Pair on AREA. Matching on the odds instead put a point
+                            # on whichever area first carried the same percentage --
+                            # with two 10% areas that handed the northern X to the
+                            # southern polygon and drew a basin-long arrow between
+                            # two unrelated disturbances (2026-08-10 12Z).
+                            key = (str(p_record[p_area_index]).strip()
+                                   if p_area_index is not None else None)
+                            dist = by_area.get(key)
+                            if dist is None:
+                                # No AREA field (older zips): fall back to the odds,
+                                # but never overwrite a point already placed.
+                                dist = next((d for d in disturbances
+                                             if d['formation_chance'] == p_chance
+                                             and d['x_marker'] is None), None)
+                            if dist is not None:
+                                dist['x_marker'] = (x_lon, x_lat)
+                            else:
+                                # No polygon owns this point -- draw it on its own
+                                # rather than dropping the disturbance entirely.
+                                logging.info(f"GTWO Atlantic point AREA={key} has no "
+                                             "matching area polygon; drawing it standalone.")
+                                zero_percent_points.append({'lon': x_lon, 'lat': x_lat,
+                                                            'chance': p_chance})
                         else:
                             zero_percent_points.append({
                                 'lon': x_lon,
@@ -658,7 +684,7 @@ async def seven_day_outlook_ATL(output_path):
 
                 if is_within_extent(marker_lon, marker_lat):
                     if dist.get('x_marker'):
-                        arrow = FancyArrowPatch((marker_lon, marker_lat), (sum(lons)/len(lons), sum(lats)/len(lats)), connectionstyle="arc3,rad=0.3", arrowstyle="->,head_width=4.0,head_length=4.0", color=color, linewidth=8, transform=ccrs.PlateCarree(), zorder=4.5)
+                        arrow = FancyArrowPatch((marker_lon, marker_lat), (sum(lons)/len(lons), sum(lats)/len(lats)), connectionstyle="arc3,rad=0.3", arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15, color=color, linewidth=8, transform=ccrs.PlateCarree(), zorder=4.5)
                         ax.add_patch(arrow)
 
                     ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(), fontsize=18, fontweight='bold', ha='center', va='center', color=color, zorder=5, path_effects=text_outline)

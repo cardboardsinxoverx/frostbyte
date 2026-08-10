@@ -548,7 +548,7 @@ async def seven_day_outlook_EPAC(output_path):
                         if dist.get('x_marker'):
                             arrow = FancyArrowPatch((marker_lon, marker_lat), (center_lon, center_lat),
                                                     connectionstyle="arc3,rad=0.3",  # Adjust rad for curvature (positive for one direction, negative for other)
-                                                    arrowstyle="->,head_width=4.0,head_length=4.0", color=color, linewidth=8,
+                                                    arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15, color=color, linewidth=8,
                                                     transform=ccrs.PlateCarree(), zorder=4.5)
                             ax.add_patch(arrow)
                             logging.info(f"Plotted arrow from marker to center for {dist['formation_chance']}%")

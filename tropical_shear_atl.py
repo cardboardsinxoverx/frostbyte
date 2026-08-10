@@ -365,7 +365,7 @@ async def shear_map_ATL(output_path):
                 arrow = FancyArrowPatch((marker_lon, marker_lat),
                                         (sum(lons) / len(lons), sum(lats) / len(lats)),
                                         connectionstyle="arc3,rad=0.3",
-                                        arrowstyle="->,head_width=4.0,head_length=4.0",
+                                        arrowstyle="->,head_width=0.9,head_length=1.2", mutation_scale=15,
                                         color=color, linewidth=8,
                                         transform=ccrs.PlateCarree(), zorder=4.5)
                 ax.add_patch(arrow)
