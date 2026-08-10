@@ -18,7 +18,6 @@ import logging
 
 # Make sibling modules (ne_wx, city_cards) importable no matter the CWD.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ne_wx as base
 from ne_wx import (build_ne_base_map, load_nws_zone_lookup, get_nws_alerts,
                        decide_alert_color, determine_headline, save_frostbyte_figure,
                        outline_legend, load_json_cache, save_json_cache,
@@ -567,21 +566,8 @@ def generate_ne_wwa_map(kind='conv'):
     if not advisory:
         print(f"  {n_watch} SPC watch(es) over SC.")
 
-    # --- Legend (or an "all clear" banner if nothing is active) ---
-    if alert_handles:
-        sorted_alerts = sorted(alert_handles.values(), key=lambda x: x.get_label())
-        # The base-layer swatch rides in the SAME band rather than on its own
-        # plate in a corner: once the key is a strip under the map, a second
-        # plate ON the map is exactly what the strip exists to get rid of.
-        sorted_alerts.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
-                                            lw=0.6, alpha=0.55, label='Urban Area'))
-        fb_statekey.draw_key_bands(fig, ax, [
-            fb_statekey.KeySpec(sorted_alerts, title="Active Hazards",
-                                rows=fb_statekey.WWA_ROWS[0], fontsize=8.5,
-                                labelcolor='black', title_color='red',
-                                edgecolor='red', stroke=None),
-        ], accent='red', outline=lambda l: outline_legend(l, accent='red'))
-    else:
+    # --- All-clear banner (the message, not a key -- it stays on the map) ---
+    if not alert_handles:
         ax.text(0.5, 0.5, {'conv': "No Active Convective\nWatches or Warnings",
                            'nonconv': "No Active Non-Convective\nWatches or Warnings",
                            'advisory': "No Active\nAdvisories"}[kind],
@@ -591,10 +577,23 @@ def generate_ne_wwa_map(kind='conv'):
                           edgecolor='white', linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground='black')])
 
-    # Base-layer key on its own plate -- the ALL-CLEAR branch only now;
-    # the hazard branch folds the swatch into its band.
-    if not alert_handles:
-        base.add_urban_area_legend(ax, loc='upper right', bbox_to_anchor=(0.995, 0.98))
+    # --- Key band under the map ---
+    # The base-layer swatch rides in the band whether or not there are hazards
+    # above it. It used to fall back to a plate in a corner of the state on the
+    # quiet days, which is most days -- so the corner the band was built to free
+    # was occupied nearly all the time anyway. On a quiet day the band now
+    # carries the one entry, and the title follows suit: "Active Hazards" over a
+    # lone Urban Area swatch would be naming the wrong thing.
+    key_handles = sorted(alert_handles.values(), key=lambda x: x.get_label())
+    key_handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
+                                      lw=0.6, alpha=0.55, label='Urban Area'))
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(key_handles,
+                            title="Active Hazards" if alert_handles else "Map Key",
+                            rows=fb_statekey.WWA_ROWS[0], fontsize=8.5,
+                            labelcolor='black', title_color='red',
+                            edgecolor='red', stroke=None),
+    ], accent='red', outline=lambda l: outline_legend(l, accent='red'))
     # ^ upper-right, NOT the helper's lower-right default: this map's own
     #   legend already owns the lower-right corner and the watermark owns the
     #   lower-left. Upper-right is veiled neighbour / open water on this frame;
