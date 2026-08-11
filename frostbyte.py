@@ -275,11 +275,39 @@ def style_legend(legend):
 
 # Section 4: Locally Defined Commands
 
+# --- AWC fetch helper (shared by the METAR and TAF commands) ---
+# AWC's gateway drops the occasional 502/503 that clears on the next request:
+# a station with a perfectly good report on the ADDS page can fail one call and
+# fetch fine a second later. Ride out those transients instead of handing the
+# user a "no data" error for a station that has some.
+_AWC_RETRY_STATUS = {500, 502, 503, 504}
+_AWC_HEADERS = {'User-Agent': 'FrostbyteForecastTool/1.0'}
+
+def _awc_get(url, tries=3, timeout=15, pause=1.5):
+    """GET an AWC endpoint, retrying gateway errors and connection drops."""
+    for attempt in range(1, tries + 1):
+        last = attempt == tries
+        try:
+            response = requests.get(url, timeout=timeout, headers=_AWC_HEADERS)
+            # On the last try hand back whatever came, 5xx included, so the
+            # caller's raise_for_status still reports the real status.
+            if last or response.status_code not in _AWC_RETRY_STATUS:
+                return response
+            reason = f"HTTP {response.status_code}"
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if last:
+                raise
+            reason = e.__class__.__name__
+        logging.debug(f"AWC request failed ({reason}); retrying "
+                      f"({attempt}/{tries - 1}) in {pause:.1f}s: {url}")
+        time.sleep(pause)
+
 # --- METAR Command ---
 def get_metar(icao, hoursback=0, format='json'):
     try:
         metar_url = f'https://aviationweather.gov/api/data/metar?ids={icao}&format={format}&hours={hoursback}'
-        response = requests.get(metar_url, timeout=15)
+        response = _awc_get(metar_url)
         response.raise_for_status()
         json_data = response.json()
 
@@ -297,7 +325,7 @@ def get_metar(icao, hoursback=0, format='json'):
 def run_metar(args):
     """Fetches and prints METAR data."""
     airport_code = args.airport_code.upper()
-    hoursback = args.hoursback
+    hoursback = args.hours if args.hours is not None else (args.hoursback or 0)
     try:
         raw_metars = get_metar(airport_code, hoursback)
         
@@ -333,7 +361,7 @@ def run_meteogram(args):
 def get_taf(icao):
     url = f"https://aviationweather.gov/api/data/taf?ids={icao}&format=json"
     try:
-        response = requests.get(url, timeout=15)
+        response = _awc_get(url)
         response.raise_for_status()
         # A station with no current TAF returns 204/empty body, not JSON.
         if response.status_code == 204 or not response.text.strip():
@@ -720,7 +748,13 @@ def main():
 
     metar_parser = subparsers.add_parser('metar', help='Fetches METAR for an airport.')
     metar_parser.add_argument('airport_code', type=str, help='ICAO airport code (e.g., KATL).')
-    metar_parser.add_argument('--hoursback', type=int, default=0, help='Hours of previous METARs (default: 0 for latest).')
+    # History reads either way: positionally, matching `meteogram ICAO HOURS`,
+    # or as --hoursback, which the GUI and older scripts already pass. The
+    # positional wins if somebody supplies both.
+    metar_parser.add_argument('hours', type=int, nargs='?', default=None,
+                              help='Hours of previous METARs (default: 0 for latest).')
+    metar_parser.add_argument('--hoursback', type=int, default=None,
+                              help='Same as HOURS; kept for existing scripts.')
 
     meteo_parser = subparsers.add_parser('meteogram', help='Generates a meteogram for an airport.')
     meteo_parser.add_argument('icao', type=str, help='ICAO airport code (e.g., KFFC).')
