@@ -2847,18 +2847,24 @@ def _fill_gap(base, fill):
     return True
 
 
-# How far the fill bird's brightness may be pushed to meet the base bird's.
-# Wide enough for two providers' enhancement curves (the composite birds pair
-# CIRA's GeoColor against EUMETView's GeoColour), and deliberately NOT wide
-# enough to follow a mismatch that big honestly is: the two frames can be a scan
-# cycle or more apart, so "shared ground" may be sunlit on one bird and past the
-# terminator on the other. A ratio that extreme is more likely that than a
-# genuine exposure difference, and half a map dragged to white or black is worse
-# than a residual step. Past these limits it corrects as far as it can and
-# leaves the rest.
-_LEVEL_GAIN_LIMITS = (0.60, 1.70)
-_LEVEL_MIN_PX = 2000        # too little shared ground to measure a ratio on
-_LEVEL_MIN_LUMA = 12.0      # both sides essentially black (deep night): leave it
+# TWO quantiles, not one. The composite birds' halves come from different
+# services, and each renders the product its own way -- so what separates them
+# is a CURVE, not a brightness. Measured live on the 10.3 um window
+# (2026-08-11, GOES-19 via SLIDER against Meteosat-0 via EUMETView): CIRA's ramp
+# ran 3.2x EUMETView's at the 5th percentile and 1.1x at the 95th. A single gain
+# moved the mean quantile gap from 43 counts to 39 -- it changed how the map
+# looked without joining the halves. Matching level AND spread takes it under 2.
+_LEVEL_QUANTILES = (10.0, 90.0)
+# Bounds. The two frames can be a scan cycle or more apart, so "shared ground"
+# may be sunlit on one bird and past the terminator on the other; a fit that
+# extreme is likelier to be that than a genuine difference of rendering, and
+# half a map dragged to white is worse than a residual step. Past these it
+# corrects as far as it can and leaves the rest.
+_LEVEL_SPREAD_LIMITS = (0.40, 2.50)   # how far the fill's contrast may be rescaled
+_LEVEL_SHIFT_LIMIT = 96.0             # counts its black point may be moved
+_LEVEL_MIN_PX = 2000        # too little shared ground to fit anything on
+_LEVEL_MIN_LUMA = 12.0      # a side that is essentially black: leave it alone
+_LEVEL_MIN_SPREAD = 4.0     # a flat raster has no ramp to match
 
 
 def _level_to(base, fill, both):
@@ -2870,26 +2876,36 @@ def _level_to(base, fill, both):
     the join down the middle. Geometry decides which bird owns a pixel
     (_blend_view_pair); this decides they at least agree on exposure first.
 
-    One multiplicative gain on all three channels -- brightness only, hue left
-    alone, since the two services' colorizations are legitimately different and
-    forcing them to match per-channel would recolor cloud and sea. Measured on
-    medians (a cloud field in one half must not drag the level) over the overlap
-    only, and skipped rather than guessed at when there is too little shared
-    ground or both sides are effectively black. Returns `fill` itself when it
-    declines, so callers can assign unconditionally."""
+    One affine on luminance -- fitted so the fill's two _LEVEL_QUANTILES land on
+    the base's, then applied to all three channels together, which moves level
+    and contrast while leaving hue alone. Per-channel fits would also neutralise
+    colour, and the two services' colorizations are legitimately different: a
+    cold top enhanced blue by one and red by the other should stay blue and red,
+    not be argued into a common cast.
+
+    Fitted on quantiles rather than extremes, so a cloud field on one side or a
+    stray bright limb pixel can't set the ramp, and skipped rather than guessed
+    at when there is too little shared ground, when a side is essentially black,
+    or when either ramp is flat. Returns `fill` itself when it declines, so
+    callers can assign unconditionally."""
     import numpy as _np
     if both is None or both.sum() < _LEVEL_MIN_PX:
         return fill
     b = base[..., :3][both].astype(_np.float32).mean(axis=1)
     f = fill[..., :3][both].astype(_np.float32).mean(axis=1)
-    b_med, f_med = float(_np.median(b)), float(_np.median(f))
-    if b_med < _LEVEL_MIN_LUMA or f_med < _LEVEL_MIN_LUMA:
+    if float(_np.median(b)) < _LEVEL_MIN_LUMA or float(_np.median(f)) < _LEVEL_MIN_LUMA:
         return fill
-    gain = float(_np.clip(b_med / f_med, *_LEVEL_GAIN_LIMITS))
-    if abs(gain - 1.0) < 0.02:           # already matched; don't touch the bytes
+    lo_b, hi_b = (float(v) for v in _np.percentile(b, _LEVEL_QUANTILES))
+    lo_f, hi_f = (float(v) for v in _np.percentile(f, _LEVEL_QUANTILES))
+    if (hi_b - lo_b) < _LEVEL_MIN_SPREAD or (hi_f - lo_f) < _LEVEL_MIN_SPREAD:
         return fill
+    spread = float(_np.clip((hi_b - lo_b) / (hi_f - lo_f), *_LEVEL_SPREAD_LIMITS))
+    shift = float(_np.clip(lo_b - spread * lo_f,
+                           -_LEVEL_SHIFT_LIMIT, _LEVEL_SHIFT_LIMIT))
+    if abs(spread - 1.0) < 0.02 and abs(shift) < 2.0:
+        return fill                      # already matched; don't touch the bytes
     out = fill.copy()
-    out[..., :3] = _np.clip(fill[..., :3].astype(_np.float32) * gain,
+    out[..., :3] = _np.clip(fill[..., :3].astype(_np.float32) * spread + shift,
                             0, 255).round().astype(_np.uint8)
     return out
 
@@ -3049,11 +3065,24 @@ _EUMETVIEW_SLOTS = 8      # how far back to walk for a populated frame
 # Single-channel picks are served straight, with NO night fill: a visible
 # channel at night IS black, and that is exactly what Generate would render.
 # The fill only belongs on the default view, which is meant to read as a map.
+# The IR window, ENHANCED. GeoServer publishes three styles against
+# mtg_fd:ir105_hrfi and defaults to none of them, so the layer came back plain
+# greyscale -- which on a composite bird put a black-and-white half next to
+# SLIDER's rainbow-enhanced band_13 half and looked, in a word, goofy. style_02
+# is the one that matches: grey background, cyan/blue rim, green-yellow-orange-
+# red cores, the same ramp CIRA renders band_13 with (measured 2026-08-11:
+# coloured pixels 5.19% against band_13's 5.54%). style_01 is a different
+# purple/magenta palette and grayscale is the plain default under another name.
+_MTG_IR_ENHANCED = ("mtg_fd:ir105_hrfi", "mtg_fd:mtg_fd_ir105_hrfi_style_02")
+
 _EUMETVIEW_BY_CODE = {
     "meteosat-0deg": {
         "2":   ("mtg_fd:vis06_hrfi", "MTG Visible (0.64 µm)"),
-        "14":  ("mtg_fd:ir105_hrfi", "MTG IR Window (10.5 µm)"),
-        "114": ("mtg_fd:ir105_hrfi", "MTG IR Window (10.5 µm — no BD enhancement)"),
+        "14":  (_MTG_IR_ENHANCED, "MTG IR Window (10.5 µm)"),
+        # SLIDER serves the same enhanced band_13 tiles for 114 as for 14 (it
+        # has no BD product either), so this half stays enhanced too and the
+        # two match under both codes.
+        "114": (_MTG_IR_ENHANCED, "MTG IR Window (10.5 µm — no BD enhancement)"),
         "201": ("mtg_fd:rgb_cloudphase", "MTG Day Cloud Phase RGB"),
         "206": ("mtg_fd:rgb_dust", "MTG Dust RGB"),
     },
@@ -3084,16 +3113,21 @@ def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60):
     """One WMS GetMap, as an (H, W, 4) uint8 array (None if the server answered
     with anything but an image).
 
+    `layer` is a layer name, or a (layer, style) pair to ask for one of the
+    named styles GeoServer publishes against it -- which is how the Meteosat IR
+    window gets an enhancement instead of the plain grey default.
+
     TIME is always explicit and never omitted: without it GeoServer serves the
     layer's default slot, which for these Meteosat layers comes back an empty
     raster even while frames from minutes ago render fine."""
     import numpy as _np
     import requests
     from PIL import Image as _PILImage
+    layer, style = layer if isinstance(layer, tuple) else (layer, "")
     lon0, lon1, lat0, lat1 = (float(v) for v in extent)
     r = requests.get(_EUMETVIEW, timeout=timeout, headers=_SLIDER_UA, params={
         "service": "WMS", "request": "GetMap", "version": "1.3.0",
-        "layers": layer, "styles": "", "format": "image/png",
+        "layers": layer, "styles": style, "format": "image/png",
         "transparent": "true", "crs": "EPSG:4326",
         "time": when.strftime("%Y-%m-%dT%H:%M:00.000Z"),
         # WMS 1.3.0 + EPSG:4326 is lat/lon axis order, NOT lon/lat

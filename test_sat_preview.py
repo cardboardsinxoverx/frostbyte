@@ -799,12 +799,65 @@ def test_levelling_declines_rather_than_guessing():
     # Already matched -- leave the bytes alone.
     assert sector_map._level_to(base, base.copy(), full).tolist() == base.tolist()
 
+    # A flat raster has no ramp to fit against.
+    flat = np.zeros_like(fill)
+    flat[..., :3] = 90
+    flat[..., 3] = 255
+    assert sector_map._level_to(base, flat, full) is flat
+
     # A wildly different scene is clamped, never allowed to blow out the map.
     _, very_dark = _two_bird_pair(0.05)
     out = sector_map._level_to(base, very_dark, full)
-    lo, hi = sector_map._LEVEL_GAIN_LIMITS
-    ratio = float(np.median(out[..., :3])) / max(float(np.median(very_dark[..., :3])), 1)
-    assert ratio <= hi + 0.05, f"gain {ratio:.2f} exceeded the {hi} ceiling"
+    _lo, hi = sector_map._LEVEL_SPREAD_LIMITS
+
+    def _spread(a):
+        lum = a[..., :3].astype(float).mean(axis=2).ravel()
+        return float(np.percentile(lum, 90) - np.percentile(lum, 10))
+
+    grew = _spread(out) / max(_spread(very_dark), 1e-6)
+    assert grew <= hi + 0.05, f"contrast grew {grew:.2f}x, past the {hi} ceiling"
+
+
+def test_levelling_matches_a_curve_not_just_a_brightness():
+    """The halves differ by an enhancement RAMP, so level alone won't join them.
+
+    Modelled on the live 10.3 um measurement (2026-08-11): over the same ground
+    CIRA's IR ramp spanned 73..164 counts where EUMETView's spanned 23..150 --
+    3.2x apart at the dark end, 1.1x at the bright end. Correcting brightness
+    alone moved the mean quantile gap 43 -> 39 counts, which changed how the map
+    looked without joining the halves."""
+    rng = np.random.default_rng(11)
+    h, w = 200, 300
+    scene = rng.uniform(0.0, 1.0, size=(h, w))
+
+    def rgba(lo, hi):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., :3] = (lo + scene * (hi - lo)).round().astype(np.uint8)[..., None]
+        a[..., 3] = 255
+        return a
+
+    base, fill = rgba(73, 164), rgba(23, 150)      # same scene, different ramps
+    both = np.ones((h, w), bool)
+    qs = [10, 25, 50, 75, 90]
+
+    def gap(a):
+        lum = lambda x: x[..., :3].astype(float).mean(axis=2)[both]
+        return float(np.abs(np.percentile(lum(a), qs)
+                            - np.percentile(lum(base), qs)).mean())
+
+    # What a brightness-only correction would manage, for contrast.
+    ratio = float(np.median(fill[..., :3])) and (
+        float(np.median(base[..., :3])) / float(np.median(fill[..., :3])))
+    scaled = fill.copy()
+    scaled[..., :3] = np.clip(fill[..., :3].astype(float) * ratio,
+                              0, 255).round().astype(np.uint8)
+
+    before, gain_only, after = gap(fill), gap(scaled), gap(sector_map._level_to(
+        base, fill, both))
+    assert after < 3.0, f"ramps still {after:.1f} counts apart"
+    assert after < gain_only / 4, (
+        f"no better than brightness alone ({after:.1f} vs {gain_only:.1f})")
+    assert before > 20.0, "test scene no longer models the measured mismatch"
 
 
 def test_blend_view_pair_levels_before_apportioning():
@@ -891,3 +944,56 @@ def test_eumetview_loop_survives_a_dead_service(monkeypatch):
 def hashlib_md5(a):
     import hashlib
     return hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
+
+
+def test_meteosat_ir_asks_for_the_enhanced_style():
+    """Both halves of a composite bird must be the same KIND of IR.
+
+    GeoServer publishes three styles against mtg_fd:ir105_hrfi and defaults to
+    none of them, so the Meteosat half came back plain greyscale next to
+    SLIDER's rainbow-enhanced band_13 half. style_02 is the ramp that matches
+    (measured 2026-08-11: coloured pixels 5.19% against band_13's 5.54%, hue
+    histograms 80% overlapping); style_01 is a purple/magenta palette."""
+    for code in ("14", "114"):
+        cfg, missing = sector_map._eumetview_cfg_for("meteosat-0deg", code)
+        day = cfg[0]
+        assert isinstance(day, tuple), f"code {code} asks for no style: {day!r}"
+        layer, style = day
+        assert layer == "mtg_fd:ir105_hrfi"
+        assert style.endswith("style_02"), style
+        assert missing is None
+
+    # A code with no style stays a bare layer name.
+    cfg, _ = sector_map._eumetview_cfg_for("meteosat-0deg", "2")
+    assert cfg[0] == "mtg_fd:vis06_hrfi"
+    # And the default view is untouched -- GeoColour is already colour.
+    cfg, _ = sector_map._eumetview_cfg_for("meteosat-0deg", None)
+    assert cfg[0] == "mtg_fd:rgb_geocolour"
+
+
+def test_getmap_sends_the_style_it_was_given(monkeypatch):
+    """A (layer, style) pair has to reach the WMS as STYLES, or the enhancement
+    silently falls back to the plain grey default."""
+    import datetime as _dt
+    sent = {}
+
+    class _Resp:
+        headers = {"Content-Type": "image/png"}
+        content = None
+
+    def _fake_get(url, **kw):
+        sent.update(kw.get("params", {}))
+        raise RuntimeError("stop here -- params captured")
+
+    monkeypatch.setattr("requests.get", _fake_get)
+    when = _dt.datetime(2026, 8, 11, 5, 30)
+    for layer, want_layer, want_style in (
+            (("mtg_fd:ir105_hrfi", "sty"), "mtg_fd:ir105_hrfi", "sty"),
+            ("mtg_fd:vis06_hrfi", "mtg_fd:vis06_hrfi", "")):
+        sent.clear()
+        try:
+            sector_map._eumetview_getmap(layer, [-95, 20, 0, 60], 64, 64, when)
+        except RuntimeError:
+            pass
+        assert sent.get("layers") == want_layer, sent.get("layers")
+        assert sent.get("styles") == want_style, sent.get("styles")
