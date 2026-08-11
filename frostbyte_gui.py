@@ -2861,6 +2861,19 @@ def _airport_items():
     return [f"{c}  {n}" for c, n in zip(codes, names)]
 
 
+def _route_airport_items():
+    """Worldwide METAR-ish airports, for the cross-section waypoint fields.
+
+    Those fields feed cross_section.py, which resolves any ICAO through the AWC
+    station lookup and cuts great-circle legs anywhere GFS reaches — and the
+    route map is now a world map, so a drawn route can write YPPH into the End
+    box. Validating that box against the US/CA catalog tinted it bad for a
+    waypoint the picker itself had just chosen."""
+    import sector_map as SM
+    codes, names, _lats, _lons = SM._airport_catalog("world")
+    return [f"{c}  {n}" for c, n in zip(codes, names)]
+
+
 def _world_airport_items():
     """Worldwide ICAO catalog for the Astro field. astro.py resolves any ICAO
     on the planet via airportsdata, so validating this field against the US/CA
@@ -13372,13 +13385,13 @@ class WeatherLauncherApp(QMainWindow):
         r = _hrow(avn)
         r.addWidget(_bold("Cross-Sect"))
         self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start, 1)
-        _LazyCompleter(self.cross_start, _airport_items, self)
+        _LazyCompleter(self.cross_start, _route_airport_items, self)
         self.cross_via = _entry("Via waypoint(s), space-separated (opt)")
         self.cross_via.setToolTip("Optional intermediate waypoints (ICAO or lat,lon), separated "
                                   "by spaces, e.g. 'KMEM 32.9,-97.0'. Legs follow great circles.")
         r.addWidget(self.cross_via, 1)
         self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end, 1)
-        _LazyCompleter(self.cross_end, _airport_items, self)
+        _LazyCompleter(self.cross_end, _route_airport_items, self)
         self.cross_steps = _entry("Steps", width=60); r.addWidget(self.cross_steps)
         route_b = _btn("🗺 Route", self.on_cross_route_map, width=76, kind="outline")
         route_b.setToolTip("Draw the route on a map — click waypoints in order "

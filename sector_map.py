@@ -52,7 +52,7 @@ from io import BytesIO
 
 from PyQt6.QtCore import Qt, QRectF, QPointF, QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QFontMetricsF,
-                        QCursor, QPolygonF)
+                        QCursor, QPainterPath, QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
@@ -5450,33 +5450,55 @@ class StationMapDialog(_BaseMapDialog):
 # Airport catalog (airportsdata) — nearest-station lookups for the meteogram/
 # windrose pickers and ICAO snapping in the cross-section route builder.
 # ---------------------------------------------------------------------------
-_AIRPORTS = None
+_AIRPORTS = {}
 
 
-def _airport_catalog():
-    """(codes, names, lats[np], lons[np]) for US/CA airports with an IATA code
-    (a good proxy for METAR-reporting sites). Loaded once, lazily (~1 s)."""
-    global _AIRPORTS
-    if _AIRPORTS is None:
+def fmt_lonlat(lat, lon):
+    """'33.64°N 84.43°W' — hemispheres from the sign, both of them. The station
+    pickers only ever looked at North America and hard-coded N/W; the route map
+    is a world map, so half the planet would have been labeled wrong."""
+    lon = ((lon + 180.0) % 360.0) - 180.0
+    return (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'} "
+            f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+
+
+def _airport_catalog(scope="usca"):
+    """(codes, names, lats[np], lons[np]) for airports with an IATA code (a good
+    proxy for METAR-reporting sites), loaded once per scope, lazily (~1 s).
+
+    'usca' is the US/Canada network the meteogram and windrose pickers offer.
+    'world' is every country, for the cross-section route map: that map spans
+    the globe, and a US/CA-only catalog out there means a click on Perth snaps
+    to nothing and the readout names an airport an ocean away."""
+    cached = _AIRPORTS.get(scope)
+    if cached is None:
         import numpy as np
         import airportsdata
-        rows = [(a["icao"], f"{a['name']}, {a['city']} {a['subd']}",
+        world = scope == "world"
+        rows = [(a["icao"],
+                 f"{a['name']}, {a['city']} {a['subd']}"
+                 + (f" ({a['country']})" if world else ""),
                  a["lat"], a["lon"])
                 for a in airportsdata.load("icao").values()
-                if a["country"] in ("US", "CA") and a["iata"]]
+                if a["iata"] and (world or a["country"] in ("US", "CA"))]
         rows.sort()
-        _AIRPORTS = ([r[0] for r in rows], [r[1] for r in rows],
-                     np.array([r[2] for r in rows]),
-                     np.array([r[3] for r in rows]))
-    return _AIRPORTS
+        cached = _AIRPORTS[scope] = (
+            [r[0] for r in rows], [r[1] for r in rows],
+            np.array([r[2] for r in rows]),
+            np.array([r[3] for r in rows]))
+    return cached
 
 
-def _nearest_airport(lat, lon):
-    """(icao, name, lat, lon, km) of the closest catalog airport."""
+def _nearest_airport(lat, lon, scope="usca"):
+    """(icao, name, lat, lon, km) of the closest catalog airport.
+
+    Equirectangular distance, but the longitude difference is WRAPPED: on a
+    world map 179°E and 179°W are two degrees apart, not 358."""
     import numpy as np
-    codes, names, lats, lons = _airport_catalog()
+    codes, names, lats, lons = _airport_catalog(scope)
     coslat = np.cos(np.radians(lat))
-    d2 = (lats - lat) ** 2 + ((lons - lon) * coslat) ** 2
+    dlon = (lons - lon + 180.0) % 360.0 - 180.0
+    d2 = (lats - lat) ** 2 + (dlon * coslat) ** 2
     i = int(np.argmin(d2))
     return codes[i], names[i], float(lats[i]), float(lons[i]), \
         float(np.sqrt(d2[i]) * 111.2)
@@ -5486,10 +5508,16 @@ class _NearestAirportMixin:
     """Adds a full-map hover catcher: as the cursor moves, the closest airport
     lights up (marker + readout); a click hands it to _on_airport_click()."""
 
-    def _init_nearest(self, panel, dot_layer=True):
+    def _init_nearest(self, panel, dot_layer=True, scope="usca",
+                      far_km=float("inf")):
         self._panel = panel
+        self._ap_scope = scope
+        # Past this, the nearest airport is not what the cursor is pointing at:
+        # the marker would be flung to the far side of an ocean. Hide it and let
+        # the readout speak for the cursor instead.
+        self._near_far_km = far_km
         if dot_layer:   # faint density layer so the network is visible
-            _, _, lats, lons = _airport_catalog()
+            _, _, lats, lons = _airport_catalog(scope)
             c = QColor(PAL["cyan"]); c.setAlpha(70)
             e = panel.extent
             for la, lo in zip(lats, lons):
@@ -5526,15 +5554,22 @@ class _NearestAirportMixin:
 
     def _on_catcher_move(self, scene_pos):
         lon, lat = self._lonlat_at(scene_pos)
-        icao, name, alat, alon, km = _nearest_airport(lat, lon)
+        scope = getattr(self, "_ap_scope", "usca")
+        icao, name, alat, alon, km = _nearest_airport(lat, lon, scope)
         self._near_icao = icao
         self._near_marker.setPos(self._panel.pos_for(alon, alat))
-        self._near_marker.setVisible(True)
+        self._near_marker.setVisible(km <= getattr(self, "_near_far_km",
+                                                   float("inf")))
         self._near_tag.setText(icao)
-        self.readout.setText(
-            f"{icao} — {name}   ·   {abs(alat):.2f}°N {abs(alon):.2f}°W"
-            f"   ({km:.0f} km from cursor)")
+        self.readout.setText(self._near_readout(icao, name, alat, alon, km,
+                                                lon, lat))
         self._hover_lonlat = (lon, lat)
+
+    def _near_readout(self, icao, name, alat, alon, km, lon, lat):
+        """Readout line for the airport under the cursor. Overridden where a
+        click does something other than select that airport."""
+        return (f"{icao} — {name}   ·   {fmt_lonlat(alat, alon)}"
+                f"   ({km:.0f} km from cursor)")
 
     def _on_catcher_leave(self):
         self._near_marker.setVisible(False)
@@ -5680,19 +5715,61 @@ class NearestStationDialog(_BaseMapDialog, _NearestAirportMixin):
 # ---------------------------------------------------------------------------
 # Cross-section route builder — click waypoints, snap to airports, use route
 # ---------------------------------------------------------------------------
+def _great_circle(a, b, n=48):
+    """(lon, lat) samples along the geodesic from waypoint a to b, endpoints
+    included. WGS84 via pyproj — the same ellipsoid cross_section.py walks — so
+    the drawn leg is the leg that gets plotted. Without pyproj the endpoints
+    alone are returned, which is the straight line this used to draw."""
+    (lon_a, lat_a), (lon_b, lat_b) = a, b
+    try:
+        from pyproj import Geod
+        mid = Geod(ellps="WGS84").npts(lon_a, lat_a, lon_b, lat_b, n)
+    except Exception:
+        mid = []
+    return [(lon_a, lat_a)] + [(lo, la) for lo, la in mid] + [(lon_b, lat_b)]
+
+
+def _split_dateline(pts, edge=180.0):
+    """Split a lon/lat track into runs wherever it crosses the antimeridian,
+    carrying the crossing point out to the edge of each run so the two pieces
+    meet the frame at the same latitude."""
+    runs, cur = [], [pts[0]]
+    for (lo0, la0), (lo1, la1) in zip(pts, pts[1:]):
+        if abs(lo1 - lo0) > 180.0:                      # wrapped
+            step = ((lo1 - lo0 + 180.0) % 360.0) - 180.0
+            side = edge if step > 0 else -edge
+            f = (side - lo0) / step if step else 0.0
+            lat_x = la0 + f * (la1 - la0)
+            cur.append((side, lat_x))
+            runs.append(cur)
+            cur = [(-side, lat_x)]
+        cur.append((lo1, la1))
+    runs.append(cur)
+    return runs
+
+
 class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
     """Build a cross_section.py waypoint route by clicking the map. Clicks
     within ~15 km of a catalog airport snap to its ICAO; elsewhere they become
-    lat,lon waypoints. picked_route is the ordered list of waypoint strings."""
+    lat,lon waypoints. picked_route is the ordered list of waypoint strings.
+
+    The map is the whole world, because the product is. cross_section.py cuts
+    great-circle legs through any waypoint GFS covers, and typing KATL YPPH into
+    the card always worked — only the picker was North America, so any route
+    that left that frame had to be entered by hand."""
 
     SNAP_KM = 15.0
+    # Nearest-airport marker gives up past this — mid-Pacific there is nothing
+    # under the cursor worth pointing at, and a click there is a lat,lon anyway.
+    FAR_KM = 900.0
 
     def __init__(self, parent=None):
         super().__init__(parent, "Draw cross-section route on map")
         self.picked_route = []
         self._wp_items = []
         self._hint = ("Click to add waypoints (snaps to airports within "
-                      "15 km) · ↶ removes the last · ✓ Use route when done")
+                      "15 km) · ↶ removes the last · ✓ Use route when done"
+                      " · wheel zooms, middle-drag pans")
         self.readout.setText(self._hint)
         self.generate_chk.setText("Generate on Use route")
         self.top_row.addWidget(QLabel("Great-circle legs between waypoints — "
@@ -5706,19 +5783,37 @@ class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
         self.top_row.addWidget(use_b)
         self.side_scroll.setVisible(False)
 
-        extent = [-168.0, -52.0, 15.0, 72.0]
+        # 3600 px wide, not the 1500 the framed pickers use: this sheet is 360°
+        # across and still gets zoomed down to a terminal area, so at their
+        # width the coastline would be a smear by the time you were picking an
+        # airport. 10 px/deg is about what the old North America frame gave, and
+        # it renders in ~1.3 s — once, then it's cached.
+        extent = [-180.0, 180.0, -90.0, 90.0]
         panel = MapPanel(self.scene, self, extent, {},
-                         1500.0 / (extent[1] - extent[0]))
-        self._init_nearest(panel, dot_layer=True)
+                         3600.0 / (extent[1] - extent[0]))
+        self._init_nearest(panel, dot_layer=True, scope="world",
+                           far_km=self.FAR_KM)
         pen = QPen(QColor(PAL["cyan_hi"])); pen.setWidthF(2.0)
         pen.setCosmetic(True)
         self._route_pen = pen
         self._line_items = []
         self.view.fit_all()
 
+    def _near_readout(self, icao, name, alat, alon, km, lon, lat):
+        """Out here most of the map is nowhere near an airport, so say what the
+        click will actually drop rather than only naming the nearest field."""
+        if km <= self.SNAP_KM:
+            return (f"{icao} — {name}   ·   {fmt_lonlat(alat, alon)}"
+                    f"   · click snaps to {icao}")
+        near = (f"   (nearest {icao}, {km:.0f} km)" if km <= self.FAR_KM
+                else "")
+        return f"Click adds waypoint {lat:.2f},{lon:.2f}" \
+               f"   ·   {fmt_lonlat(lat, lon)}{near}"
+
     def _on_airport_click(self, scene_pos):
         lon, lat = self._lonlat_at(scene_pos)
-        icao, name, alat, alon, km = _nearest_airport(lat, lon)
+        lon = ((lon + 180.0) % 360.0) - 180.0
+        icao, name, alat, alon, km = _nearest_airport(lat, lon, "world")
         if km <= self.SNAP_KM:
             wp, plat, plon = icao, alat, alon
         else:
@@ -5736,19 +5831,33 @@ class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
         tag.setBrush(QBrush(QColor(PAL["cyan_hi"])))
         tag.setPos(8, -18)
         self.scene.addItem(dot)
-        self._wp_items.append((dot, self._panel.pos_for(plon, plat)))
+        self._wp_items.append((dot, plon, plat))
         self._redraw_lines()
         self._show_route()
 
     def _redraw_lines(self):
+        """Draw each leg as the great circle it is.
+
+        A straight line in the scene is a straight line in plate carrée, which
+        is not the path the plot cuts: across the Pacific the two are thousands
+        of miles apart, and a leg that crosses the antimeridian would be drawn
+        backwards across the entire map. Sample the geodesic (pyproj, the same
+        one cross_section.py stitches with) and break the track at the dateline
+        so it leaves one edge and returns on the other."""
         for it in self._line_items:
             self.scene.removeItem(it)
         self._line_items = []
-        pts = [p for _, p in self._wp_items]
+        pts = [(lo, la) for _, lo, la in self._wp_items]
         for a, b in zip(pts, pts[1:]):
-            ln = self.scene.addLine(a.x(), a.y(), b.x(), b.y(), self._route_pen)
-            ln.setZValue(6.5e6)
-            self._line_items.append(ln)
+            for run in _split_dateline(_great_circle(a, b)):
+                if len(run) < 2:
+                    continue
+                path = QPainterPath(self._panel.pos_for(*run[0]))
+                for lo, la in run[1:]:
+                    path.lineTo(self._panel.pos_for(lo, la))
+                it = self.scene.addPath(path, self._route_pen)
+                it.setZValue(6.5e6)
+                self._line_items.append(it)
 
     def _show_route(self):
         self.readout.setText("Route:  " + "  →  ".join(self.picked_route)
@@ -5758,7 +5867,7 @@ class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
         if not self.picked_route:
             return
         self.picked_route.pop()
-        dot, _ = self._wp_items.pop()
+        dot = self._wp_items.pop()[0]
         self.scene.removeItem(dot)
         self._redraw_lines()
         self._show_route()
