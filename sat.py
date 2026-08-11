@@ -376,7 +376,7 @@ def frost_header_top_in(fig):
     return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
 
 
-def frost_databar(ax, title_top, title_bottom):
+def frost_databar(ax, title_top, title_bottom, enabled=True):
     """COD-style data bar along the bottom edge of the map itself: what this is
     on the left of a pipe, when it is good for on the right, centred, monospace
     caps, cyan on black (see fb_databar).
@@ -393,9 +393,15 @@ def frost_databar(ax, title_top, title_bottom):
     afterwards, and whatever shape cartopy finally settles the map into, move it
     with them.
 
+    `enabled=False` skips the strip entirely (no band reserved) -- for products
+    that borrow this header but don't want the bar, e.g. the rendered-satellite
+    imagery call sites below.
+
     Returns its height as a fraction of the axes (0.0 when it drew nothing), so
     what else lives in that corner -- the provider attribution -- can sit clear
     of it. Never raises: a caption strip must not be what loses a render."""
+    if not enabled:
+        return 0.0
     try:
         return fb_databar.draw_on_axes(ax, title_top, title_bottom)
     except Exception as e:
@@ -453,7 +459,7 @@ def frost_image_box(ax):
 
 
 def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
-                        stamp=None, box=None, attribution=None):
+                        stamp=None, box=None, attribution=None, databar=True):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
@@ -463,7 +469,12 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
 
     `attribution`: provider credit required by license (see fb_attribution) --
     drawn in the map's bottom-left corner. Pass it ONLY when that provider's
-    pixels are actually in the frame; it rides both header styles."""
+    pixels are actually in the frame; it rides both header styles.
+
+    `databar`: set False to skip the bottom data-bar strip (see frost_databar).
+    Defaults on since radar_mrms, radar_world, sat_tcweb and meso_wpac all
+    borrow this header and still want it; the rendered-satellite call sites in
+    this file opt out explicitly."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
@@ -477,7 +488,7 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # site each. AFTER the settle: the strip is sized in inches off the map's
     # own box, and cartopy has not finished deciding what that box is until the
     # draw above has run.
-    _bar_h = frost_databar(ax, title_top, title_bottom)
+    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar)
     # The strip reserves its band by pushing the map's bottom edge DOWN rather
     # than covering the picture, and cartopy pays for the taller view out of the
     # settled box's width. So the map is a few percent narrower than it was one
@@ -3143,7 +3154,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     _style_map_frame(ax)
     # Every plot_seviri frame IS EUMETSAT imagery -> license para. 6 attribution.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
-                        attribution=eumetsat_credit())
+                        attribution=eumetsat_credit(), databar=False)
     
     fig.canvas.draw()
     pos = ax.get_position()
@@ -4672,7 +4683,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         title_bottom = f"{title_bottom} | {_rtag}" if title_bottom else _rtag
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax), databar=False)
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -6031,7 +6042,8 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
     # GOES-GOES sectors carry no EUMETSAT pixels and must not claim the credit.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
                         attribution=(eumetsat_credit() if any(
-                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None))
+                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None),
+                        databar=False)
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -6796,7 +6808,7 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         fig.canvas.draw()
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax), databar=False)
     fig.canvas.draw()
 
     pos = ax.get_position()
@@ -6896,7 +6908,7 @@ def plot_tc_realtime_floater(pil_img, ts_str, storm, product, output_path_previe
     name = (storm.get('name') if storm else None) or 'Storm'
     prod_label = {'4kmirimg': '4 km IR', 'geocolorimg': 'GeoColor'}.get(product, product)
     title_top = f"{name} Floater \u2014 RAMMB {prod_label}"
-    _frost_title_header(ax, title_top, ts_str or "")
+    _frost_title_header(ax, title_top, ts_str or "", databar=False)
     fig.canvas.draw()
 
     logging.info(f"Saving preview image to: {output_path_preview}")
