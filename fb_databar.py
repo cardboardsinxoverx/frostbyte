@@ -1,10 +1,16 @@
 """FrostByte data bar — the black strip along the foot of a satellite or radar
 image that says what you are looking at and when.
 
-ON THE IMAGE, not under the product. It goes inside the map frame, over the
-imagery, above the colorbar — because the picture is the part that travels. Crop
-the plate down to the map, screenshot it, paste it into a chat, and the strip
-comes with it; a caption sitting under the colorbar would not.
+ON THE IMAGE, not under the product. It goes inside the map frame, at the foot
+of the map, above the colorbar — because the picture is the part that travels.
+Crop the plate down to the map, screenshot it, paste it into a chat, and the
+strip comes with it; a caption sitting under the colorbar would not.
+
+INSIDE the frame, but not ON TOP of the picture: on a map axes the strip pushes
+the map's bottom edge down by its own height first and lands in the band that
+opens up (see _reserve_band). A black bar laid over a full disk cuts the
+southern limb off mid-arc, and a picture with its edge missing is a different
+picture.
 
 The College of DuPage NEXLAB convention, measured off one of their CONUS band-13
 frames: a flat black band across the foot of the image — 12 px on a 1600x900, so
@@ -71,6 +77,59 @@ def enabled():
         "0", "false", "no", "off")
 
 
+def _reserve_band(ax, h_in, ax_h_in):
+    """Make room for the strip at the foot of the map instead of laying it over
+    the picture.
+
+    The bar is opaque, so wherever it lands it hides what is under it -- and on
+    a full-disk frame what is under it is the southern limb, chopped off
+    mid-arc. COD's bar covers imagery too, but their frames are rectangular
+    sectors where the bottom rows are more of the same scene; a disk has an EDGE
+    down there, and an edge you cannot see is a different picture.
+
+    So the map's y-range grows DOWNWARD by the strip's height before the strip
+    is drawn, and the band that opens up comes back EMPTY -- cartopy fixes the
+    axes' boundary path when the extent is set, and a later change to the limits
+    does not move it, so nothing is drawn past the edge of the view. Black space
+    under the limb on a disk, plain canvas under the frame on a sector; either
+    way the bar covers no picture.
+
+    MAP AXES ONLY, and that is the same fact from the other side: on an ordinary
+    axes there is no boundary to clip against, so a taller y-range is not a
+    margin but a longer AXIS -- it would hang the meso cross-sections' pressure
+    scale below the surface to make room for a caption. Those keep the strip
+    over the plot, as before.
+
+    The AXES BOX is left alone -- only the data range moves -- so the strip
+    stays inside the map frame and every layout the products compute off
+    ax.get_position() still holds. Cartopy's fixed aspect narrows the settled
+    box by the same fraction (~4% on the sat family), which is why callers must
+    re-read the position after the header rather than before.
+
+    Once per axes: an animation that reuses its figure would otherwise walk the
+    bottom edge down a band per frame."""
+    if getattr(ax, "_fb_databar_band", None) is not None:
+        return
+    # Duck-typed rather than an isinstance against cartopy: this module is meant
+    # to import nothing heavier than a matplotlib patch, and a GeoAxes is the
+    # only axes carrying both a projection and a map extent.
+    if not (hasattr(ax, "projection") and hasattr(ax, "get_extent")):
+        return
+    # A locked aspect is what makes the extra range a MARGIN: the box shrinks to
+    # match and the picture keeps its shape. Let go of it (nothing in the family
+    # does, but a map axes is free to) and the same call would stretch the scene
+    # 4% flatter to fill the box it kept -- distorted imagery for a caption.
+    if ax.get_aspect() == "auto":
+        return
+    r = h_in / max(ax_h_in, 1e-6)
+    if not 0.0 < r < 0.5:
+        return
+    lo, hi = ax.get_ylim()
+    span = hi - lo                      # signed: negative on an inverted axes
+    ax.set_ylim(lo - span * r / (1.0 - r), hi)
+    ax._fb_databar_band = h_in
+
+
 def default_h_in(fig):
     """This figure's natural data-bar height in inches."""
     return max(MIN_H_IN, H_PER_WIDTH * fig.get_size_inches()[0])
@@ -132,9 +191,10 @@ def _fit(fig, text, span_frac, start_pt, floor_pt=3.5):
 
 def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
                  face="#000000"):
-    """Lay the data bar along the bottom edge of `ax` -- ON the imagery, inside
-    the map frame, which is where COD's sits and what makes it survive a crop
-    down to the picture.
+    """Lay the data bar along the bottom edge of `ax` -- inside the map frame,
+    which is where COD's sits and what makes it survive a crop down to the
+    picture. On a map axes it takes its band out of the view rather than out of
+    the imagery (see _reserve_band).
 
     NOT under the finished product. Below the colorbar it would be a caption for
     the whole plate; at the foot of the map it is part of the image, and an
@@ -164,6 +224,19 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
     # settles the map into.
     pos = ax.get_position()
     ax_h_in = max(pos.height * fh, 1e-6)
+
+    # Push the map's bottom edge down by the strip's height, then let cartopy
+    # settle the box again -- the strip lands on the band that opens up rather
+    # than on the picture. The box's HEIGHT survives (a fixed aspect trades
+    # width, not height), so the fraction below is the same either way.
+    _reserve_band(ax, h_in, ax_h_in)
+    try:
+        fig.canvas.draw()
+        pos = ax.get_position()
+        ax_h_in = max(pos.height * fh, 1e-6)
+    except Exception:
+        pass                # unsettled layout -- the strip still draws
+
     ax_w_in = max(pos.width * fw, 1e-6)
     h = min(0.5, h_in / ax_h_in)
     pad = _PAD_X_IN / ax_w_in

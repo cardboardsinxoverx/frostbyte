@@ -381,10 +381,12 @@ def frost_databar(ax, title_top, title_bottom):
     on the left of a pipe, when it is good for on the right, centred, monospace
     caps, cyan on black (see fb_databar).
 
-    ON THE IMAGERY, inside the map frame -- not under the finished plate. The
-    picture is the part that travels: cropped out of the plate, screenshotted,
-    pasted into a chat, it takes the strip with it, which a caption sitting
-    below the colorbar would not.
+    INSIDE THE MAP FRAME -- not under the finished plate. The picture is the
+    part that travels: cropped out of the plate, screenshotted, pasted into a
+    chat, it takes the strip with it, which a caption sitting below the colorbar
+    would not. It does not sit ON the picture, though: the strip pushes the
+    map's bottom edge down by its own height and takes the band that opens up,
+    so a full disk keeps its southern limb.
 
     Drawn from the header rather than at the save because it needs nothing the
     save knows -- it is placed in AXES fractions, so the colorbars that go on
@@ -467,7 +469,6 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
     except Exception:
         pass
-    pos = ax.get_position()
     # The data bar reads the SAME two strings this header does -- what it is
     # and when it is good for. Drawn here because this is the chokepoint that
     # has them AND the map axes: every sat-family product passes through (the
@@ -477,14 +478,31 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # own box, and cartopy has not finished deciding what that box is until the
     # draw above has run.
     _bar_h = frost_databar(ax, title_top, title_bottom)
+    # The strip reserves its band by pushing the map's bottom edge DOWN rather
+    # than covering the picture, and cartopy pays for the taller view out of the
+    # settled box's width. So the map is a few percent narrower than it was one
+    # line ago: re-measure before anything is framed to it. The save bboxes read
+    # their position after this call and need no help; the caller's `box` was
+    # measured before it, and a banner drawn to the old width would hang past
+    # the edges of the image the save crops.
+    pos = ax.get_position()
+    if box is not None:
+        box = frost_image_box(ax)
     # FrostByte in-map watermark. This header is the chokepoint every sat-family
     # product passes through with the image axes in hand (sat.py engines +
     # radar_mrms + sat_tcweb + meso_wpac, which all borrow it), so stamping here
     # covers the whole family; animation figures call it once, so the mark rides
     # every frame without stacking.
+    #
+    # Lifted clear of the strip, which lands in the same corner: the emblem
+    # stands 10% of the axes tall on 2.5% of padding, and the bar is deeper than
+    # that padding -- so the mark was being cut off at the ankles. pad_frac is
+    # in units of the emblem's own height, hence the divide.
     try:
         from fb_watermark import draw_map_watermark
-        draw_map_watermark(ax)
+        _wm_frac = 0.10
+        draw_map_watermark(ax, frac=_wm_frac,
+                           pad_frac=0.25 + _bar_h / _wm_frac)
     except Exception:
         pass
 
@@ -6715,15 +6733,15 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         _gtag = _draw_glm_overlay(ax, ds_glm)
         if _gtag:
             title_bottom = f"{title_bottom} | {_gtag}" if title_bottom else _gtag
-    _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
-
     from matplotlib.transforms import Bbox
     fig.canvas.draw()
 
     # Cyan gazetteer (countries/cities/small islands/regions), same layer + style as
     # the meso_wpac charts. Drawn after the canvas settles so its collision fences can
-    # measure the storm label already on the map and dodge it.
+    # measure the storm label already on the map and dodge it -- and BEFORE the
+    # header, which reserves the data bar's band by pushing the map's bottom edge
+    # down. Placed after it, the gazetteer would read the taller view and hang
+    # names in the strip's band, below the picture they belong to.
     _geo = _geo_labels()
     if _geo is not None:
         try:
@@ -6731,6 +6749,10 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         except Exception as _ge:
             logging.debug(f"geo labels skipped ({_ge})")
         fig.canvas.draw()
+
+    _style_map_frame(ax)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+    fig.canvas.draw()
 
     pos = ax.get_position()
     fw, fh = fig.get_size_inches()

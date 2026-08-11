@@ -576,6 +576,66 @@ def test_databar_sits_inside_the_map_not_under_the_plate():
     plt.close(fig)
 
 
+def test_databar_takes_its_band_out_of_the_view_not_the_picture():
+    """The strip is opaque, so on a full disk it was cutting the southern limb
+    off mid-arc. It makes its own room instead: the map's bottom edge goes down
+    by the strip's height, and the band that opens up is outside the boundary
+    cartopy clips the imagery to — empty canvas, not picture."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import fb_databar
+
+    fig = plt.figure(figsize=(15, 10))          # the sat family's canvas
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.Geostationary(
+        central_longitude=140.7, satellite_height=35785863.0))
+    fig.canvas.draw()
+    box_before = ax.get_position()
+    lo_before, hi_before = ax.get_ylim()
+
+    h = fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:10 UTC")
+    fig.canvas.draw()
+    box_after = ax.get_position()
+    lo_after, hi_after = ax.get_ylim()
+
+    assert 0.0 < h < 0.5
+    # The view grew DOWNWARD by exactly the strip's band: what used to be the
+    # bottom of the picture now sits on the bar's top edge, so the whole disk
+    # is above the strip instead of behind it.
+    assert hi_after == hi_before
+    assert abs((lo_before - lo_after) / (hi_after - lo_after) - h) < 1e-3
+    # Paid for out of the settled box's WIDTH -- its height, which every
+    # colorbar and save bbox in the family is measured against, is untouched.
+    assert abs(box_after.height - box_before.height) < 1e-9
+    assert box_after.width < box_before.width
+
+    # Once per axes: an animation reusing its figure must not walk the bottom
+    # edge down a band per frame.
+    fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:20 UTC")
+    assert ax.get_ylim() == (lo_after, hi_after)
+    plt.close(fig)
+
+
+def test_databar_leaves_a_plain_axes_alone():
+    """On a map the extra band is margin outside the boundary; on an ordinary
+    axes it would just be a longer AXIS -- the meso cross-sections' pressure
+    scale hung below the surface to make room for a caption. Those keep the
+    strip over the plot."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])
+    ax.set_ylim(1000, 150)                      # a cross-section's pressure axis
+    h = fb_databar.draw_on_axes(ax, "HAFS-A W-E cross section", "F012")
+    assert 0.0 < h < 0.5
+    assert ax.get_ylim() == (1000, 150)
+    plt.close(fig)
+
+
 def test_databar_lifts_a_legend_it_would_cover():
     """The radar frames anchor their hazard key at the map's LOWER LEFT, which
     is the band the bar takes — and because the line is centred, a tall key eats
