@@ -2456,6 +2456,32 @@ def _ledger_gauge_line():
             f"{s['hits_24h']} cache hits saved in 24 h")
 
 
+# EUMETSAT's near-real-time license gate: imagery younger than about an hour is
+# only served to accounts whose 'Meteosat < 1 hr latency' entitlement checks out
+# (see _NRT_403_MSG in fetch_seviri). Every SEVIRI request FrostByte makes is
+# aged past this, so the gate is never tripped in normal operation.
+_SEVIRI_NRT_LAG_MIN = 65
+SEVIRI_SLOT_MIN = 15                     # full-disk repeat cycle
+
+
+def _seviri_slot_time(offset=0, anchor=None):
+    """The SEVIRI repeat-cycle slot that frame `offset` should ask for: the newest
+    slot EUMETSAT will serve without the NRT license gate, stepped back one whole
+    15-min cycle per frame and snapped to the :00/:15/:30/:45 grid.
+
+    `anchor` is the loop's SHARED time origin (tz-aware UTC). Pass it for every
+    frame of an animation: a 48-frame render can span longer than one repeat
+    cycle, so letting each frame call dt.now() for itself walks the whole loop
+    forward mid-render -- neighbouring frames then land on the same slot (a dead
+    stop in the loop) or skip one (a jump), and the frames drift off the slots
+    the pre-fetch warmed, pushing workers into live Data Tailor jobs that hit the
+    3-customisation ceiling. Defaults to 'now' for single-frame callers."""
+    base = (anchor or dt.now(timezone.utc)) - timedelta(minutes=_SEVIRI_NRT_LAG_MIN)
+    base = base.replace(minute=(base.minute // SEVIRI_SLOT_MIN) * SEVIRI_SLOT_MIN,
+                        second=0, microsecond=0)
+    return base - timedelta(minutes=SEVIRI_SLOT_MIN * offset)
+
+
 def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, manage_workspace=True,
                  nrt_fallback=True):
     """
@@ -2659,12 +2685,24 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         if not nrt_fallback:
             raise RuntimeError(_NRT_403_MSG) from None
         # A slightly stale image beats no image: retry once with the newest
-        # product safely past the 1 h gate. Every frame young enough to land
-        # here resolves to this SAME aged product, so the slot cache caps the
-        # extra spend at one conversion per scene.
-        aged_end = dt.now(timezone.utc) - timedelta(minutes=65)
+        # product safely past the 1 h gate, anchored on THIS REQUEST'S OWN target
+        # rather than on 'now'. The old version ignored `date` entirely, so every
+        # frame of a loop that tripped the gate collapsed onto the one same aged
+        # scene -- the newest frames of a composite animation rendered bit-
+        # identical (verified 2026-08-11: the last 4 frames of a 48-frame Atlantic
+        # loop were pixel-for-pixel equal on BOTH panes, since the GOES side is
+        # time-matched to whatever slot Meteosat lands on). Anchoring per request
+        # keeps each frame stepping to its own neighbouring slot.
+        _req = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+        aged_end = min(_req, dt.now(timezone.utc) - timedelta(minutes=_SEVIRI_NRT_LAG_MIN))
         aged = collection.search(dtstart=aged_end - timedelta(hours=2),
                                  dtend=aged_end).first()
+        if aged is not None and str(aged) == str(product):
+            # This frame's own slot is the one that was refused; step one whole
+            # repeat cycle further back instead of handing back the same refusal.
+            aged = collection.search(
+                dtstart=aged_end - timedelta(hours=2),
+                dtend=aged_end - timedelta(minutes=SEVIRI_SLOT_MIN)).first()
         if aged is None or str(aged) == str(product):
             raise RuntimeError(_NRT_403_MSG) from None
         logging.warning(f"EUMETSAT won't serve the {date:%H:%M} image to this "
@@ -5489,7 +5527,7 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
     return x_m, y_m, proj, values, ts, channel_num
 
 
-def _composite_fetch_seviri(product_code, offset=0):
+def _composite_fetch_seviri(product_code, offset=0, anchor_time=None):
     """Meteosat-0° (SEVIRI) side for the multi-bird composite. Wraps fetch_seviri
     (EUMETSAT Data Store + Data Tailor; needs eumdac + EUMETSAT_KEY/SECRET) and
     returns the SAME tuple shape as _composite_fetch_side:
@@ -5508,8 +5546,13 @@ def _composite_fetch_seviri(product_code, offset=0):
         raise ValueError(f"Meteosat composite side supports products 2/5/9/12/14/114, "
                          f"not {product_code} (RGB composites are GOES-GOES only).")
 
-    # SEVIRI full disk repeats every 15 min; steer the catalog search back per frame.
-    when = dt.now(timezone.utc) - timedelta(minutes=15 * offset)
+    # SEVIRI full disk repeats every 15 min; steer the catalog search back per
+    # frame. Same slot math the single-bird EUMETSAT maps use -- aged past the
+    # NRT license gate and snapped to the repeat-cycle grid. This branch used to
+    # ask for a raw `now - 15*offset`, which put the newest few frames of every
+    # loop inside the gate: they 403'd, fell through to the aged-slot fallback,
+    # and all landed on one shared scene (a dead stop at the end of the loop).
+    when = _seviri_slot_time(offset, anchor_time)
     ds, var, valid = fetch_seviri(when, channel, is_iodc=False)
     arr = np.asarray(var.values, dtype='float64').squeeze()
     if arr.ndim != 2:
@@ -5571,7 +5614,8 @@ def _composite_fetch_seviri(product_code, offset=0):
 
 
 def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
-                         extent=None, progress=lambda *a, **k: None):
+                         extent=None, anchor_time=None,
+                         progress=lambda *a, **k: None):
     """Fetch GOES-East + GOES-West for one channel over `sector` and return the
     seamless blended grid WITHOUT rendering -- for callers that want the DATA (e.g.
     weather_maps' 500 mb WV background). Returns:
@@ -5609,7 +5653,7 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
                                          scan, ext, offset, skip,
                                          target_time=target_time)
         if b['kind'] == 'seviri':
-            return _composite_fetch_seviri(product_code, offset)
+            return _composite_fetch_seviri(product_code, offset, anchor_time)
         raise ValueError(f"Unknown composite bird kind '{b['kind']}'")
 
     # Cross-agency pairs: EUMETSAT's NRT license gate 403s anything under an hour
@@ -5788,7 +5832,8 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
 
 def plot_goes_composite(product_code, output_path_preview, output_path_archive=None,
                         offset=0, radar_overlay=False, glm_overlay=False,
-                        sector='composite_conus', progress=lambda *a, **k: None):
+                        sector='composite_conus', anchor_time=None,
+                        progress=lambda *a, **k: None):
     """Fetch GOES-East + GOES-West for one channel and blend them into a single
     seamless mosaic over the chosen `sector` (West west of the seam, East east of
     it, feathered). CONUS/Mexico ride the CONUS or full-disk feed per
@@ -5820,7 +5865,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         var_name = rgb_recipe['label']
     else:
         tgt_lon, tgt_lat, blended, chn, wts, ets, extent = build_composite_grid(
-            product_code, sector, offset, progress=progress)
+            product_code, sector, offset, anchor_time=anchor_time, progress=progress)
         lon0, lon1, lat0, lat1 = extent
         is_vis = chn <= 6
 
@@ -6871,7 +6916,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         basin: str = 'wpac', sat_override: str = None, storm_obj: dict = None,
         source: str = 'auto', rt_product: str = TC_RT_PRODUCT,
         slider_product: str = None, mw_product: str = None, mw_platform: str = None,
-        radar_overlay: bool = False, announce: bool = True):
+        radar_overlay: bool = False, announce: bool = True,
+        anchor_time=None):
     logging.info("=== SAT.PY START ===")
     logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}")
     region = region.lower()
@@ -7007,7 +7053,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         plot_goes_composite(product_code, output_path_preview,
                             output_path_archive=output_path_archive,
                             offset=frame_offset, radar_overlay=radar_overlay,
-                            glm_overlay=overlay_glm, sector=_sector, progress=progress)
+                            glm_overlay=overlay_glm, sector=_sector,
+                            anchor_time=anchor_time, progress=progress)
         progress(1.0, "Done")
         if announce:
             _pc = product_codes.get(region, {}).get(product_code, f"Product {product_code}")
@@ -7063,12 +7110,10 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         if channel is None and not _sev_rgb:
             raise ValueError(f"No channel defined for product code {product_code} in {region}")
 
-        now_utc = dt.now(timezone.utc)
-        safe_time = now_utc - timedelta(minutes=65)
-        # Step the search start back by whole SEVIRI slots (15 min) per frame.
-        safe_time = safe_time - timedelta(minutes=15 * frame_offset)
-        minute = (safe_time.minute // 15) * 15
-        date = safe_time.replace(minute=minute, second=0, microsecond=0)
+        # Newest slot past the NRT license gate, stepped back one whole SEVIRI
+        # repeat cycle (15 min) per frame. `anchor_time` pins the whole loop to
+        # one time origin so a long render can't walk the slots forward mid-flight.
+        date = _seviri_slot_time(frame_offset, anchor_time)
 
         iodc_regions = IODC_REGIONS
         is_iodc = region in iodc_regions
@@ -7864,7 +7909,8 @@ def _render_frame_task(payload):
             source=payload["source"], rt_product=payload["rt_product"],
             slider_product=payload.get("slider_product"),
             mw_product=payload.get("mw_product"), mw_platform=payload.get("mw_platform"),
-            radar_overlay=payload.get("radar_overlay", False))
+            radar_overlay=payload.get("radar_overlay", False),
+            anchor_time=payload.get("anchor_time"))
         ok = os.path.exists(payload["tmp_path"])
         return (k, payload["tmp_path"] if ok else None, None if ok else "no output file")
     except Exception as e:
@@ -7896,17 +7942,18 @@ def _sector_uses_seviri(sector):
     return any(COMPOSITE_BIRDS.get(b, {}).get('kind') == 'seviri' for b in birds)
 
 
-def _seviri_prefetch_plan(region, product_code, n_frames):
+def _seviri_prefetch_plan(region, product_code, n_frames, anchor=None):
     """(date, channel, is_iodc) for every SEVIRI slot this animation's frames will
-    request, so sat_animate can warm the /tmp slot cache BEFORE fanning out. It
-    mirrors the exact date math of the two live fetch paths, so the product each
-    plan entry resolves matches what the frame later looks up (the cache key is
-    the resolved product id):
-      * composite sectors  -> _composite_fetch_seviri: now - 15min*offset, Meteosat-0.
-      * single EUMETSAT map -> sat(): now - 65min - 15min*offset, snapped to the
-                                      15-min grid, IODC where applicable.
-    Returns [] when the region has no SEVIRI dependency (pure GOES / Himawari),
-    which makes the pre-fetch a no-op for those animations."""
+    request, so sat_animate can warm the /tmp slot cache BEFORE fanning out.
+
+    Both live fetch paths -- _composite_fetch_seviri (Meteosat-0 composite pane)
+    and sat()'s single EUMETSAT map (IODC where applicable) -- now resolve their
+    slot through _seviri_slot_time, so this plan is built from the same helper
+    with the same `anchor`. That shared origin is what makes the plan match what
+    the frames later ask for: build it from a bare dt.now() and a render long
+    enough to cross a repeat cycle leaves the workers requesting slots nobody
+    warmed. Returns [] when the region has no SEVIRI dependency (pure GOES /
+    Himawari), which makes the pre-fetch a no-op for those animations."""
     channel = {2: 'VIS006', 9: 'WV_062', 14: 'IR_108', 114: 'IR_108',
                5: 'IR_016', 12: 'IR_097'}.get(int(product_code))
     # RGB composites (201-205) pre-warm EVERY recipe channel per slot.
@@ -7914,23 +7961,15 @@ def _seviri_prefetch_plan(region, product_code, n_frames):
         if int(product_code) in SEVIRI_RGB_RECIPES else ([channel] if channel else [])
     if not chans:
         return []
-    now_utc = dt.now(timezone.utc)
-    plan = []
     if region in COMPOSITE_SECTORS and _sector_uses_seviri(region):
         # (composite sectors only ever request 2/9/14 -> one channel here)
-        for k in range(n_frames):
-            for ch in chans:
-                plan.append({'date': now_utc - timedelta(minutes=15 * k),
-                             'channel': ch, 'is_iodc': False})
+        is_iodc = False
     elif region in EUMETSAT_REGIONS:
         is_iodc = region in IODC_REGIONS
-        for k in range(n_frames):
-            safe = now_utc - timedelta(minutes=65) - timedelta(minutes=15 * k)
-            m = (safe.minute // 15) * 15
-            for ch in chans:
-                plan.append({'date': safe.replace(minute=m, second=0, microsecond=0),
-                             'channel': ch, 'is_iodc': is_iodc})
-    return plan
+    else:
+        return []
+    return [{'date': _seviri_slot_time(k, anchor), 'channel': ch, 'is_iodc': is_iodc}
+            for k in range(n_frames) for ch in chans]
 
 
 def _prefetch_seviri_slots(plan):
@@ -8068,9 +8107,18 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
 
     rendered = []  # (offset, temp_path)
 
+    # ONE time origin for the whole loop, resolved here and handed to every frame
+    # (same pattern as storm_obj above). Frames used to each call dt.now() when
+    # they computed their own SEVIRI slot, so a render that outlasted a 15-min
+    # repeat cycle -- routine at 48 frames -- walked the slots forward mid-flight:
+    # neighbouring frames collided on one slot or skipped one, and they drifted
+    # off the slots the pre-fetch had just warmed.
+    anchor_time = dt.now(timezone.utc)
+
     # Every frame is an independent render, so fan them out across CPU cores.
     # Each payload is a fully self-contained job for a worker process.
     payloads = [dict(k=k, tmp_path=os.path.join(run_dir, f"_off_{k:03d}.png"),
+                     anchor_time=anchor_time,
                      region=region, product_code=product_code, overlay_glm=overlay_glm,
                      storm_id=storm_id, storm_lat=storm_lat, storm_lon=storm_lon,
                      geo_zoom=geo_zoom, box_deg=box_deg, basin=basin,
@@ -8088,7 +8136,8 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
     # and keep full GOES-speed parallelism. No-op for pure GOES/Himawari regions,
     # and wrapped so a pre-fetch hiccup can never sink the whole animation.
     try:
-        seviri_plan = _seviri_prefetch_plan(region, product_code, n_frames)
+        seviri_plan = _seviri_prefetch_plan(region, product_code, n_frames,
+                                            anchor=anchor_time)
         if seviri_plan:
             _prefetch_seviri_slots(seviri_plan)
     except Exception as e:
@@ -8151,7 +8200,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                     basin=basin, sat_override=sat_override, storm_obj=storm_obj,
                     source=source, rt_product=rt_product, slider_product=slider_product,
                     mw_product=mw_product, mw_platform=mw_platform,
-                    radar_overlay=radar_overlay)
+                    radar_overlay=radar_overlay, anchor_time=anchor_time)
                 if os.path.exists(tmp_path):
                     rendered.append((k, tmp_path))
                 else:

@@ -2665,8 +2665,8 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None, num_frame
     cadence the instrument really scans this map on: 5 minutes where the CONUS
     scan covers it, 10 on the full disk."""
     if sat_id in _EUMETVIEW_LAYERS:
-        got = fetch_eumetview_map(sat_id, extent, out_w, out_h, product)
-        return [got] if got else []
+        return fetch_eumetview_loop(sat_id, extent, out_w, out_h, product,
+                                    num_frames=num_frames)
 
     pid, label, missing = _slider_product_for(sat_id, product)
     # The same sector fetch_slider_map's auto path will pick for these frames --
@@ -2847,6 +2847,53 @@ def _fill_gap(base, fill):
     return True
 
 
+# How far the fill bird's brightness may be pushed to meet the base bird's.
+# Wide enough for two providers' enhancement curves (the composite birds pair
+# CIRA's GeoColor against EUMETView's GeoColour), and deliberately NOT wide
+# enough to follow a mismatch that big honestly is: the two frames can be a scan
+# cycle or more apart, so "shared ground" may be sunlit on one bird and past the
+# terminator on the other. A ratio that extreme is more likely that than a
+# genuine exposure difference, and half a map dragged to white or black is worse
+# than a residual step. Past these limits it corrects as far as it can and
+# leaves the rest.
+_LEVEL_GAIN_LIMITS = (0.60, 1.70)
+_LEVEL_MIN_PX = 2000        # too little shared ground to measure a ratio on
+_LEVEL_MIN_LUMA = 12.0      # both sides essentially black (deep night): leave it
+
+
+def _level_to(base, fill, both):
+    """`fill` re-levelled to `base`'s brightness over the ground they SHARE.
+
+    The composite birds draw their two halves from different services, and each
+    renders its own way: the same cloud deck comes back materially brighter from
+    one than the other, so the map reads as a bright half and a dark half with
+    the join down the middle. Geometry decides which bird owns a pixel
+    (_blend_view_pair); this decides they at least agree on exposure first.
+
+    One multiplicative gain on all three channels -- brightness only, hue left
+    alone, since the two services' colorizations are legitimately different and
+    forcing them to match per-channel would recolor cloud and sea. Measured on
+    medians (a cloud field in one half must not drag the level) over the overlap
+    only, and skipped rather than guessed at when there is too little shared
+    ground or both sides are effectively black. Returns `fill` itself when it
+    declines, so callers can assign unconditionally."""
+    import numpy as _np
+    if both is None or both.sum() < _LEVEL_MIN_PX:
+        return fill
+    b = base[..., :3][both].astype(_np.float32).mean(axis=1)
+    f = fill[..., :3][both].astype(_np.float32).mean(axis=1)
+    b_med, f_med = float(_np.median(b)), float(_np.median(f))
+    if b_med < _LEVEL_MIN_LUMA or f_med < _LEVEL_MIN_LUMA:
+        return fill
+    gain = float(_np.clip(b_med / f_med, *_LEVEL_GAIN_LIMITS))
+    if abs(gain - 1.0) < 0.02:           # already matched; don't touch the bytes
+        return fill
+    out = fill.copy()
+    out[..., :3] = _np.clip(fill[..., :3].astype(_np.float32) * gain,
+                            0, 255).round().astype(_np.uint8)
+    return out
+
+
 def _blend_view_pair(base, base_rad, fill, fill_rad):
     """Merge `fill` into `base` in place, per pixel, by which bird sees the
     ground there at the better angle -- with a feather across the crossover so
@@ -2860,16 +2907,21 @@ def _blend_view_pair(base, base_rad, fill, fill_rad):
     scale is worse than one bird's honest coverage."""
     if base.shape != fill.shape:
         return False
-    if base_rad is None or fill_rad is None:
-        return _fill_gap(base, fill)
-    if base_rad.shape != base.shape[:2] or fill_rad.shape != base.shape[:2]:
-        return _fill_gap(base, fill)
     import numpy as _np
     b_on = base[..., 3] > 0
     f_on = fill[..., 3] > 0
     if not f_on.any():
         return False
     both = b_on & f_on
+    # Match exposure BEFORE deciding how the pixels are apportioned, so the
+    # gap-fill fallback below gets a levelled fill too -- that path paints whole
+    # regions of the map from the second bird, where a brightness mismatch shows
+    # even more plainly than it does across a feathered crossover.
+    fill = _level_to(base, fill, both)
+    if base_rad is None or fill_rad is None:
+        return _fill_gap(base, fill)
+    if base_rad.shape != base.shape[:2] or fill_rad.shape != base.shape[:2]:
+        return _fill_gap(base, fill)
     # Weight ON THE FILL: 0.5 where the two see the ground equally well, 0 or 1
     # once one of them is a feather-width closer to its own nadir.
     w = _np.zeros(base.shape[:2], _np.float32)
@@ -3136,6 +3188,122 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None):
     return best[:3] if best else None
 
 
+def _eumetview_clamp(out_w, out_h):
+    """The WMS renders whatever size it is asked for; keep the ask sane."""
+    return int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
+
+
+def _eumetview_cfg_for(sat_id, product):
+    """(layer cfg, unavailable_label) for a bird and a satellite-card product
+    code, or (None, None) if this bird isn't a EUMETView one. Shared by the
+    still and the loop so a product pick routes to the same layer in both --
+    they used to resolve it separately, which is exactly how a loop ends up
+    playing a different channel than the still it replaced."""
+    cfg = _EUMETVIEW_LAYERS.get(sat_id)
+    if cfg is None:
+        return None, None
+    code = (product or "").strip()
+    if code and code not in ("geocolor", _SLIDER_DEFAULT_PRODUCT):
+        hit = _EUMETVIEW_BY_CODE.get(sat_id, {}).get(code)
+        if hit is not None:
+            return (hit[0], "", hit[1], "", cfg[4]), None
+        return cfg, _PRODUCT_CARD_LABELS.get(code)
+    return cfg, None
+
+
+# The WMS is free and uncredentialed, so a loop asks for its slots a few at a
+# time rather than all at once.
+_EUMETVIEW_LOOP_WORKERS = 4
+# How many slots deep to reach for `num_frames` DISTINCT ones. The declared
+# cadence is the instrument's repeat cycle, but the published mosaic can lag it
+# (a slot that hasn't landed answers with the previous raster, not an error), so
+# a loop asking only `num_frames` slots back comes up short once the duplicates
+# are dropped. 2x covers a mosaic published at half the scan rate; the caller's
+# n + 12 ceiling keeps a long loop from fanning out unboundedly.
+_EUMETVIEW_LOOP_REACH = 2
+
+
+def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=6):
+    """`num_frames` consecutive EUMETView slots for `sat_id`, oldest to newest,
+    in fetch_map_imagery_loop's tuple shape.
+
+    Why this exists: the composite birds draw one half of the map from a
+    Meteosat disk and the other from a GOES one, and the GOES half loops off
+    SLIDER's slot list. This path had no loop at all -- it answered with the
+    single newest frame -- so _nearest_frame handed that same frame to every
+    frame of the GOES loop and the Meteosat half of the picker sat perfectly
+    still while weather moved on the other side of the seam.
+
+    Anchored on the newest COMPLETE slot (_eumetview_walk, which also settles
+    the ingest-hole test and its learned coverage norm) rather than on the wall
+    clock, so the newest frame of the loop is exactly the frame the still would
+    have shown. Older slots step back at the layer's own scan cadence.
+
+    Slots that don't render, or that come back holed, are DROPPED rather than
+    substituted. A short honest loop beats one padded out with a repeated frame
+    -- a frozen half is the artefact this function exists to remove.
+
+    So are REPEATS: asked for a slot it hasn't published yet, this WMS answers
+    with the newest raster it does have rather than a 502, so consecutive slot
+    times can hand back the same image (observed 2026-08-11: the 0-degree
+    GeoColour mosaic returned one raster for both 05:20 and 05:30). Frames are
+    therefore de-duplicated on content and keep the EARLIEST slot that served
+    them -- which is when the imagery is actually from -- and the walk reaches
+    back past `num_frames` slots to make the count up out of distinct ones."""
+    import datetime as _dt
+    cfg, missing = _eumetview_cfg_for(sat_id, product)
+    if cfg is None or extent is None:
+        return []
+    out_w, out_h = _eumetview_clamp(out_w, out_h)
+    n = max(1, int(num_frames))
+    try:
+        anchor = _eumetview_walk(cfg, extent, out_w, out_h, sat_id)
+    except Exception:
+        return []
+    if anchor is None:
+        return []
+    arr, when, label = anchor
+    out = [(arr, when, label)]
+    if n > 1:
+        step = _dt.timedelta(minutes=cfg[4])
+        older = [when - step * i
+                 for i in range(1, min(_EUMETVIEW_LOOP_REACH * n, n + 12))]
+        # The norm the walk just learned for this box: an older slot is only
+        # worth showing if it paints about as much of the map as the newest one
+        # did, or the loop flickers between full frames and granule-holed ones.
+        key = (sat_id, cfg[0], tuple(round(float(v), 2) for v in extent))
+        want = _eumetview_cov.get(key)
+        floor = 0.5 if want is None else 0.97 * want
+
+        def _one(w):
+            try:
+                got = _eumetview_frame(cfg, extent, out_w, out_h, w)
+            except Exception:
+                return None
+            if got is None:
+                return None
+            a, lbl = got
+            return (a, w, lbl) if float((a[..., 3] > 0).mean()) >= floor else None
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(
+                max_workers=min(_EUMETVIEW_LOOP_WORKERS, len(older))) as pool:
+            out.extend(f for f in pool.map(_one, older) if f is not None)
+
+    # One entry per distinct raster, stamped with the earliest slot that served
+    # it, then the newest `n` of those.
+    import numpy as _np
+    best = {}
+    for a, w, lbl in out:
+        h = hashlib.md5(_np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
+        prev = best.get(h)
+        if prev is None or w < prev[1]:
+            best[h] = (a, w, lbl)
+    picked = sorted(best.values(), key=lambda f: f[1])[-n:]
+    return [(a, w.strftime("%Y-%m-%d %H:%M UTC"), lbl, missing)
+            for a, w, lbl in picked]
+
+
 def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None):
     """Live Meteosat imagery for `extent`, already on the map's own grid (the
     WMS reprojects to EPSG:4326 server-side, so there is nothing to warp).
@@ -3143,18 +3311,10 @@ def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None):
     day/night view). Returns (rgba, ts_str, source_label, unavailable) or None,
     where `unavailable` names the picked product when this WMS can't serve it
     and the default view was drawn instead."""
-    cfg = _EUMETVIEW_LAYERS.get(sat_id)
+    cfg, missing = _eumetview_cfg_for(sat_id, product)
     if cfg is None or extent is None:
         return None
-    code = (product or "").strip()
-    missing = None
-    if code and code not in ("geocolor", _SLIDER_DEFAULT_PRODUCT):
-        hit = _EUMETVIEW_BY_CODE.get(sat_id, {}).get(code)
-        if hit is not None:
-            cfg = (hit[0], "", hit[1], "", cfg[4])
-        else:
-            missing = _PRODUCT_CARD_LABELS.get(code)
-    out_w, out_h = int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
+    out_w, out_h = _eumetview_clamp(out_w, out_h)
     try:
         got = _eumetview_walk(cfg, extent, out_w, out_h, sat_id)
         if got is None:

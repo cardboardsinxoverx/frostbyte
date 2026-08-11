@@ -688,3 +688,206 @@ def test_databar_switches_off():
     assert fb_databar.draw_on_axes(ax, "", "") == 0.0
     assert not ax.patches and not ax.texts
     plt.close(fig)
+
+
+def test_seviri_slot_time_steps_one_repeat_cycle_per_frame():
+    """Every frame of a loop gets its OWN SEVIRI slot, aged past EUMETSAT's
+    near-real-time license gate.
+
+    Regression: the composite pane used to ask for a raw `now - 15min*offset`.
+    The newest few frames landed inside the ~65 min gate, EUMETSAT 403'd them,
+    and fetch_seviri's fallback -- which ignored the requested time entirely --
+    dropped all of them onto one shared scene. The end of a 48-frame Atlantic
+    loop rendered bit-identical on both panes (the GOES side is time-matched to
+    whatever slot Meteosat lands on), so the loop simply stopped moving while
+    the databar clock kept counting."""
+    import sat
+
+    anchor = dt.datetime(2026, 8, 11, 4, 46, 17, tzinfo=dt.timezone.utc)
+    slots = [sat._seviri_slot_time(k, anchor) for k in range(48)]
+
+    assert len(set(slots)) == len(slots)
+    assert all(a - b == dt.timedelta(minutes=sat.SEVIRI_SLOT_MIN)
+               for a, b in zip(slots, slots[1:]))
+    # Snapped to the :00/:15/:30/:45 repeat-cycle grid...
+    assert all(s.minute % sat.SEVIRI_SLOT_MIN == 0 and s.second == 0 for s in slots)
+    # ...and even the newest frame clears the license gate.
+    assert (anchor - slots[0]) >= dt.timedelta(minutes=sat._SEVIRI_NRT_LAG_MIN)
+
+
+def test_seviri_slot_time_ignores_the_wall_clock_when_anchored():
+    """A long render must not walk the loop forward underneath itself.
+
+    Frames used to each call dt.now() when resolving their own slot, so a render
+    outlasting one 15-min repeat cycle -- routine at 48 frames -- left neighbours
+    colliding on a slot or skipping one, and drifted them off the slots the
+    pre-fetch had warmed (pushing workers into live Data Tailor jobs that hit the
+    3-customisation ceiling). sat_animate now resolves one origin per run."""
+    import sat
+
+    anchor = dt.datetime(2026, 8, 11, 4, 46, 17, tzinfo=dt.timezone.utc)
+
+    class _NoClock:
+        @staticmethod
+        def now(*a, **k):
+            raise AssertionError("dt.now() consulted despite an explicit anchor")
+
+    real = sat.dt
+    sat.dt = _NoClock
+    try:
+        anchored = [sat._seviri_slot_time(k, anchor) for k in (0, 7, 47)]
+        # The pre-fetch plan must land on exactly the slots the frames ask for.
+        plan = sat._seviri_prefetch_plan("composite_atlantic", 14, 48, anchor=anchor)
+        assert [p["date"] for p in plan] == [sat._seviri_slot_time(k, anchor)
+                                             for k in range(48)]
+    finally:
+        sat.dt = real
+
+    # An anchor 20 min later is a DIFFERENT origin; within one run it is shared.
+    assert anchored[0] != sat._seviri_slot_time(0, anchor + dt.timedelta(minutes=20))
+    assert sat._seviri_prefetch_plan("conus", 14, 12, anchor=anchor) == []
+    assert all(p["is_iodc"] for p in
+               sat._seviri_prefetch_plan("east_africa_iodc", 14, 4, anchor=anchor))
+
+
+def _two_bird_pair(gain, h=200, w=300):
+    """A scene both birds see, rendered darker by one of them by `gain`."""
+    rng = np.random.default_rng(7)
+    scene = rng.integers(40, 210, size=(h, w), dtype=np.int16)
+    def rgba(g):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., :3] = np.clip(scene * g, 0, 255).astype(np.uint8)[..., None]
+        a[..., 3] = 255
+        return a
+    return rgba(1.0), rgba(gain)
+
+
+def test_second_bird_is_levelled_to_the_first():
+    """The composite birds' two halves must not read as a bright half and a dark
+    half joined down the middle.
+
+    Their map imagery comes from two different services -- CIRA's GeoColor for
+    the GOES disk, EUMETView's GeoColour for Meteosat-0 -- which render the same
+    cloud at materially different brightness. Geometry decides which bird owns a
+    pixel; exposure has to be reconciled first or the join is a visible step."""
+    base, fill = _two_bird_pair(0.75)          # fill renders ~25% darker
+    both = np.ones(base.shape[:2], bool)
+
+    before = abs(float(np.median(fill[..., :3])) - float(np.median(base[..., :3])))
+    levelled = sector_map._level_to(base, fill, both)
+    after = abs(float(np.median(levelled[..., :3])) - float(np.median(base[..., :3])))
+    assert after < before / 4, f"still {after:.1f} counts apart (was {before:.1f})"
+    assert levelled is not fill, "must not mutate the caller's raster in place"
+    assert (fill[..., 3] == levelled[..., 3]).all(), "alpha must survive levelling"
+
+
+def test_levelling_declines_rather_than_guessing():
+    """It corrects exposure; it does not invent one."""
+    base, fill = _two_bird_pair(0.75)
+    full = np.ones(base.shape[:2], bool)
+
+    # Too little shared ground to measure a ratio on.
+    tiny = np.zeros(base.shape[:2], bool)
+    tiny[:2, :2] = True
+    assert sector_map._level_to(base, fill, tiny) is fill
+    assert sector_map._level_to(base, fill, None) is fill
+
+    # Deep night on both sides: a ratio between two near-blacks is noise.
+    night_b, night_f = (b // 40 for b in _two_bird_pair(0.75))
+    assert sector_map._level_to(night_b, night_f, full) is night_f
+
+    # Already matched -- leave the bytes alone.
+    assert sector_map._level_to(base, base.copy(), full).tolist() == base.tolist()
+
+    # A wildly different scene is clamped, never allowed to blow out the map.
+    _, very_dark = _two_bird_pair(0.05)
+    out = sector_map._level_to(base, very_dark, full)
+    lo, hi = sector_map._LEVEL_GAIN_LIMITS
+    ratio = float(np.median(out[..., :3])) / max(float(np.median(very_dark[..., :3])), 1)
+    assert ratio <= hi + 0.05, f"gain {ratio:.2f} exceeded the {hi} ceiling"
+
+
+def test_blend_view_pair_levels_before_apportioning():
+    """The whole-map gap-fill path gets a levelled fill too, not just the
+    feathered geometry crossover."""
+    base, fill = _two_bird_pair(0.75)
+    base[:, 150:, 3] = 0                       # base blind over the right half
+    dark_before = float(np.median(fill[:, 150:, :3]))
+    # radii unknown -> _fill_gap fallback
+    assert sector_map._blend_view_pair(base, None, fill, None)
+    painted = float(np.median(base[:, 150:, :3]))
+    assert painted > dark_before * 1.2, "gap fill painted the unlevelled raster"
+
+
+def _stub_eumetview(monkeypatch, publish_every=1, cadence=10, cov=0.9):
+    """Stand in for the WMS: a distinct raster per PUBLISHED slot, and -- as the
+    real service does -- the newest published raster for any slot after it."""
+    import datetime as _dt
+    anchor = _dt.datetime(2026, 8, 11, 5, 30)
+    served = []
+
+    def _raster(slot_ix):
+        a = np.zeros((40, 60, 4), np.uint8)
+        a[..., :3] = (slot_ix * 7) % 251
+        a[..., 3] = np.where(np.arange(60)[None, :] < 60 * cov, 255, 0)
+        return a
+
+    def _frame(cfg, extent, w, h, when):
+        served.append(when)
+        back = int((anchor - when).total_seconds() // 60) // cadence
+        return _raster((back // publish_every) * publish_every), "MTG-I GeoColour"
+
+    monkeypatch.setattr(sector_map, "_eumetview_frame", _frame)
+    monkeypatch.setattr(sector_map, "_eumetview_walk",
+                        lambda cfg, e, w, h, sid=None:
+                        (_raster(0), anchor, "MTG-I GeoColour"))
+    monkeypatch.setattr(sector_map, "_eumetview_cov", {})
+    return anchor, served
+
+
+def test_eumetview_bird_returns_a_real_loop(monkeypatch):
+    """The Meteosat half of a composite picker must animate.
+
+    Regression: this path had no loop -- it answered with the single newest
+    frame -- so _nearest_frame handed that one frame to every frame of the GOES
+    loop and half the map sat still while weather moved on the other side."""
+    _stub_eumetview(monkeypatch)
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-95, 20, 0, 60],
+                                           700, 370, num_frames=6)
+    assert len(fr) == 6, f"got {len(fr)} frames, not a full-length loop"
+    assert [f[1] for f in fr] == sorted(f[1] for f in fr), "not oldest -> newest"
+    shots = {hashlib_md5(f[0]) for f in fr}
+    assert len(shots) == 6, f"only {len(shots)} distinct frames in a 6-frame loop"
+
+
+def test_eumetview_loop_drops_repeats_and_keeps_the_earliest_slot(monkeypatch):
+    """A slot the WMS hasn't published yet comes back as the previous raster.
+    Those must not enter the loop as separate frames stamped with a time whose
+    imagery they aren't."""
+    anchor, _served = _stub_eumetview(monkeypatch, publish_every=2)   # 20-min mosaic
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-95, 20, 0, 60],
+                                           700, 370, num_frames=4)
+    assert len({hashlib_md5(f[0]) for f in fr}) == len(fr), "repeats survived"
+    stamps = [f[1] for f in fr]
+    assert len(fr) == 4, f"reach did not make the count up: {stamps}"
+    # Published every 20 min, so kept slots are 20 min apart -- and each is the
+    # EARLIER of the pair that served that raster.
+    mins = [int(s[11:13]) * 60 + int(s[14:16]) for s in stamps]
+    assert all(b - a == 20 for a, b in zip(mins, mins[1:])), stamps
+
+
+def test_eumetview_loop_survives_a_dead_service(monkeypatch):
+    """No newest frame at all -> empty list, and the caller falls back to the
+    other bird rather than raising into the picker rebuild."""
+    monkeypatch.setattr(sector_map, "_eumetview_walk",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("502")))
+    assert sector_map.fetch_map_imagery_loop(
+        "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
+    monkeypatch.setattr(sector_map, "_eumetview_walk", lambda *a, **k: None)
+    assert sector_map.fetch_map_imagery_loop(
+        "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
+
+
+def hashlib_md5(a):
+    import hashlib
+    return hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
