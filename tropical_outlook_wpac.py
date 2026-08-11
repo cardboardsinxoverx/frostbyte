@@ -548,16 +548,23 @@ async def tropical_outlook_WPAC(output_path):
             #
             # key_h_in is this chart's key as DRAWN -- seven entries in two
             # columns at 8 pt, measured on Agg, not guessed -- plus 0.18 in of
-            # clear air between its top and the map frame. It runs taller than
-            # the Atlantic and East Pacific keys because this basin's key has an
-            # extra row and roomier spacing (labelspacing 0.6, handleheight 1.4),
-            # which is the price of its own styling, not of the strip. The refit
-            # further down shrinks the type if a label change ever outgrows this,
-            # so it is a reservation rather than a promise.
+            # clear air above it. That clear air is measured from the LONGITUDE
+            # LABELS, not the map frame: this basin hand-places its bottom
+            # labels 8 pt under the frame (see the graticule block below), so at
+            # 9.5 pt bold their ink reaches lon_label_h_in past it. Budgeting
+            # only to the frame ran the key's top edge through them.
+            #
+            # The key runs taller than the Atlantic and East Pacific keys
+            # because this basin's key has an extra row and roomier spacing
+            # (labelspacing 0.6, handleheight 1.4), which is the price of its
+            # own styling, not of the strip. The refit further down shrinks the
+            # type if a label change ever outgrows this, so it is a reservation
+            # rather than a promise.
             key_fs, key_ncol = 8.0, 2
             key_h_in = 0.89
             key_floor_in = 0.34          # clear of the creator credit at 0.03
-            bottom_margin_in = key_floor_in + key_h_in + 0.18
+            lon_label_h_in = 0.25        # 9.5 pt labels at -8 pt, measured on Agg
+            bottom_margin_in = key_floor_in + key_h_in + lon_label_h_in + 0.18
             ax_width_in = fig_width - left_margin_in - right_margin_in
             map_aspect = 1.9  # tuned to the cropped geostationary proj extent; if you
             #                   see thin bars above/below the map, nudge this value

@@ -591,11 +591,18 @@ async def seven_day_outlook_ATL(output_path):
             #
             # key_h_in is this chart's key as DRAWN -- six entries in two columns
             # at 7.5 pt, measured on Agg, not guessed -- plus 0.18 in of clear air
-            # between its top and the map frame.
+            # above it.
+            #
+            # That clear air is measured from the LONGITUDE LABELS, not the map
+            # frame: cartopy hangs the bottom gridline labels outside the axes,
+            # and at 10 pt they reach lon_label_h_in below it. Budgeting only to
+            # the frame put the key's top edge through the easternmost label
+            # (0°W on ATL, 80°W on EPAC).
             key_fs, key_ncol = 7.5, 2
             key_h_in = 0.49
             key_floor_in = 0.34          # clear of the creator credit at 0.03
-            bottom_margin_in = key_floor_in + key_h_in + 0.18
+            lon_label_h_in = 0.21        # 10 pt bottom labels, measured on Agg
+            bottom_margin_in = key_floor_in + key_h_in + lon_label_h_in + 0.18
 
             ax_width_in = fig_width - left_margin_in - right_margin_in
             # Axes box shaped exactly to the extent's lon:lat span ratio (the map
