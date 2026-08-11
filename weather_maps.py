@@ -1846,15 +1846,35 @@ def compute_cyclonic_curvature(u, v, lat, lon, smooth_sigma=1.0, kappa_sigma=3.0
 # ====================================================================
 # The near-equatorial trough where the trade winds (open-ocean ITCZ) or the
 # monsoon flow (land monsoon trough) converge into a cyclonic shear line.
-# Located objectively as the LOW-LEVEL (850 hPa) ZONAL-WIND REVERSAL on its
-# cyclonic-shear side — the line where u crosses zero with westerlies
-# (monsoon / equatorial flow) equatorward and trade easterlies poleward —
-# traced as a quasi-zonal polyline with the SAME offscreen zero-contour trick
-# the synthesized fronts use. Working from u=0 rather than relative vorticity
-# (a wind derivative, hence noise-amplifying) keeps the axis on the SYNOPTIC
-# reversal instead of chasing mesoscale wind wrinkles. Drawn in the WMO
-# surface-analysis convention: a black-cased line carrying a repeating
-# long-dash / double-dot pattern.
+# Located objectively at 850 hPa from TWO channels, both of which an analyst
+# uses at the board, and both anchored on the same cyclonic-shear requirement:
+#
+#   ZONAL REVERSAL (u = 0)  — westerlies (monsoon / equatorial flow) equatorward,
+#       trade easterlies poleward. The strongest, least ambiguous signature, but
+#       it only exists where the cross-equatorial monsoon actually reaches: over
+#       the Atlantic that is roughly Africa to ~50W, and NOTHING west of it.
+#   TRADE CONFLUENCE (v = 0 with dv/dphi < 0) — the trades meeting head-on
+#       across the axis (equatorward flow poleward of it, poleward flow
+#       equatorward of it). Holds in BOTH hemispheres in true-latitude terms,
+#       and it is what carries the axis through the long stretches where the
+#       flow is easterly on BOTH flanks and u never crosses zero at all.
+#
+# Both channels are working from FIELDS (u, v) rather than relative vorticity
+# (a wind derivative, hence noise-amplifying), so the axis stays on the SYNOPTIC
+# feature instead of chasing mesoscale wind wrinkles; the cyclonic-shear gate is
+# what keeps a confluence line off e.g. the sheared flank of the Caribbean
+# low-level jet, which is a jet flank and not a trough.
+#
+# Candidates are picked per MERIDIAN and then linked into tracks by latitude
+# continuity, bridging short gaps. The old build contoured the zero line inside
+# the cyclonic-shear mask, which meant every momentary flip of the shear sign
+# chopped one physical axis into fragments and each fragment then had to clear
+# the basin-scale length floor alone — the reason a real, basin-long ITCZ could
+# draw as one short piece with the rest of the belt bare. Linking the axis
+# across those gaps is the same thing the analyst does by hand.
+#
+# Drawn in the WMO surface-analysis convention: a black-cased line carrying a
+# repeating long-dash / double-dot pattern.
 #
 # Every regional adapter already fetches 850 hPa u/v for its upper-air
 # products (fetch_gfs_upper(85000)), so this is a draw-time overlay: hand
@@ -1873,33 +1893,116 @@ ITCZ_SMOOTH_SIG = 5.0         # gaussian sigma (grid cells) on the 850 u field;
 ITCZ_SHEAR_MIN  = 0.6         # (m/s)/deg: minimum cyclonic meridional shear
                               # across the axis, so a real wind reversal qualifies
                               # and a u=0 wiggle in near-calm air does not
-ITCZ_MIN_KM     = 2200.0      # minimum along-axis length: basin-scale only. The
+ITCZ_MIN_KM     = 1800.0      # minimum along-axis length: basin-scale only. The
                               # overlay is opt-in and conservative by design —
-                              # better to draw nothing than a spurious squiggle
+                              # better to draw nothing than a spurious squiggle.
+                              # 1800 (was 2200) now that continuity linking, not
+                              # a fragment of a zero contour, is what is being
+                              # measured: 2200 was throwing away whole real
+                              # branches, e.g. the ~2000 km E Pac ITCZ segment
+                              # east of the Papagayo gap
+ITCZ_EDGE_MIN_FRAC = 0.6      # an axis that runs off the LEFT/RIGHT frame edge is
+                              # only showing the part of itself the map contains,
+                              # so it clears this fraction of ITCZ_MIN_KM instead
+                              # of the whole thing
+ITCZ_EDGE_CLIP_DEG = 2.5      # deg of longitude within which a track's end counts
+                              # as cut off by the frame rather than ended by the
+                              # atmosphere. Generous on purpose: the smoothing
+                              # stencil and the extent gate both fray the last
+                              # degree or two, so an axis crossing the frame
+                              # usually stops just short of it
 ITCZ_MAX_TILT   = 0.9         # sum|dlat|/sum|dlon| ceiling -> quasi-zonal only;
                               # rejects the near-meridional u=0 crossings a
                               # closed low or a col in the flow would throw off
 ITCZ_EDGE_DEG   = 0.6         # keep the axis this far off the map frame (deg)
-ITCZ_MAX_COUNT  = 2           # at most N axes (e.g. a split ITCZ / twin trough)
+ITCZ_MAX_COUNT  = 3           # at most N axes (e.g. a split ITCZ / twin trough,
+                              # or an ITCZ the size of a basin broken by a genuine
+                              # trade-wind gap into two analyzable branches)
 ITCZ_LON_OVERLAP = 0.25       # two axes sharing more than this fraction of the
                               # shorter one's longitude span are a fork, not two
                               # features -> keep the equatorward (ITCZ) branch
+ITCZ_LABEL_MIN_SPAN_DEG = 16.0  # only an axis at least this wide seats the
+                              # "ITCZ / MONSOON TROUGH" text without the label
+                              # overhanging both ends of the line it names
+ITCZ_DUP_DLAT   = 2.5         # deg: two candidates this close on one meridian are
+                              # the same axis seen by both channels -> keep one
+ITCZ_LINK_DLAT  = 1.2         # deg: latitude tolerance when linking the next
+                              # meridian's candidate onto a track...
+ITCZ_LINK_SLOPE = 0.55        # ...widened by this much per degree of longitude
+                              # gap, so a bridged gap may drift but a step cannot
+ITCZ_LINK_GAP_DEG = 6.0       # deg of longitude a track may jump before it is
+                              # closed. The ITCZ routinely goes briefly
+                              # undetectable under a passing wave; it does not
+                              # cease to exist for 6 degrees and then resume
+
+# --- Frame-spanning (analysis convention) ---------------------------------
+# Detection above is a DETECTOR: it answers "where is the reversal / confluence
+# strong enough to be sure", and it goes quiet over the long stretches where the
+# belt is weak — mid-summer Caribbean being the standard example. A hand
+# analysis does not go quiet there. TAFB/WPC carry the ITCZ / monsoon trough
+# across the chart as one line, because the belt IS continuous even where its
+# signature is; the analyst runs it through the weak stretch on the best
+# available trough position.
+#
+# So the detected branches become ANCHORS, and the stretches between them (and
+# out to the frame) are filled by following the strongest trough signal
+# available — cyclonic shear plus low-level convergence — inside a window
+# around the interpolation between the anchors either side. Where even that is
+# flat the line simply interpolates. Nothing is drawn on a map with NO anchor
+# at all, so a domain with no ITCZ in it (AU/NZ in winter) still gets a clean
+# chart rather than a line invented from nothing.
+ITCZ_SPAN_FRAME = True        # carry the axis edge to edge off its anchors
+ITCZ_SPAN_WINDOW_DEG = 5.0    # deg of latitude either side of the interpolated
+                              # guide that the fill may search for the trough
+ITCZ_SPAN_EDGE_WINDOW_DEG = 2.5  # ...but only this much on the runs BEYOND the
+                              # outermost anchor. A stretch bracketed by anchors
+                              # is pinned at both ends and can be let out; an
+                              # extension to the frame answers to nothing, and a
+                              # wide window there lets it wander onto whatever
+                              # else the belt contains (observed: an east-Pacific
+                              # extension climbing to the |lat| ceiling)
+ITCZ_SPAN_GAIN  = 1.15        # the fill leaves its guide only for a signal this
+                              # RATIO stronger than the one the guide itself sits
+                              # on. Deviating needs a reason, and a ratio is the
+                              # test that travels: the quiet stretches are quiet
+                              # in absolute terms by definition, so an absolute
+                              # bar there just pins the line to the
+                              # interpolation and ignores the trough that IS
+                              # visible, only faintly. A dead-flat belt still
+                              # keeps the interpolation, which is what the hand
+                              # analysis draws through a dead stretch
+ITCZ_SPAN_SLOPE = 0.5         # deg of latitude the fill may drift per deg of
+                              # longitude — the belt leans, it does not zigzag
+ITCZ_SPAN_FILL_STEP_DEG = 1.0 # deg of longitude between the fill's decisions.
+                              # It has to exceed the mesh spacing by enough that
+                              # the slope budget (above) clears a whole grid row:
+                              # step with the mesh and a 0.25 deg row costs
+                              # 0.125 deg of budget to reach, which it never has,
+                              # and the fill can only ever sit on its guide
+ITCZ_SPAN_SMOOTH_DEG = 3.0    # smoothing length (deg lon) on the finished line,
+                              # so anchored and filled stretches join seamlessly
 
 
 def locate_itcz(lon2d, lat2d, u, v, extent=None):
-    """Place the monsoonal trough / ITCZ axis as the low-level ZONAL-WIND
-    REVERSAL on its cyclonic-shear side: the line where the (heavily smoothed)
-    850 hPa zonal wind crosses zero with u decreasing polewards — monsoon /
-    equatorial westerlies on the equatorward flank, trade easterlies on the
-    poleward flank. Tracing u=0 (a field, not a derivative) keeps the axis on
-    the synoptic reversal instead of chasing the mesoscale noise a vorticity
-    field is full of. Returns (xs, ys) lon/lat polylines, strongest first.
+    """Place the monsoonal trough / ITCZ axis from an 850 hPa wind mesh, using
+    both tropical signatures of the same feature: the ZONAL-WIND REVERSAL
+    (u crosses zero, monsoon / equatorial westerlies equatorward and trade
+    easterlies poleward) and the TRADE CONFLUENCE (v crosses zero with
+    dv/dphi < 0, the trades meeting head-on across the line). Both are taken
+    only where the meridional shear across the line is cyclonic and biting, so
+    the confluence channel cannot pick up the sheared flank of a low-level jet.
 
-    ``v`` is accepted for API symmetry (and a possible future convergence gate)
-    but is not used by the current zonal-reversal method."""
+    Candidates are picked one MERIDIAN at a time and linked into quasi-zonal
+    tracks by latitude continuity, bridging up to ITCZ_LINK_GAP_DEG of longitude
+    — the ITCZ goes briefly undetectable under a passing wave without ceasing to
+    exist, and the old zero-contour-inside-a-mask approach turned every such
+    lapse into a fragment that then had to clear the length floor on its own.
+
+    Returns (xs, ys) lon/lat polylines, strongest first."""
     lon2d = np.asarray(lon2d, dtype=float)
     lat2d = np.asarray(lat2d, dtype=float)
     u = np.asarray(u, dtype=float)
+    v = np.asarray(v, dtype=float)
     # GFS hands back 0..360 longitudes; a signed-frame domain (Atlantic / E Pac,
     # extent[0] < 0) needs them wrapped to -180..180 so the extent gate and the
     # drawn axis land in the map's own frame. Positive-frame boxes (WPac / AU /
@@ -1908,15 +2011,20 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
         lon2d = ((lon2d + 180.0) % 360.0) - 180.0
 
     us = _nan_gaussian(u, ITCZ_SMOOTH_SIG)
-    # Meridional shear in TRUE-latitude terms (signed by the mesh's row order),
-    # then hemisphere-normalised so shear < 0 == CYCLONIC in BOTH hemispheres.
+    vs = _nan_gaussian(v, ITCZ_SMOOTH_SIG)
+    # Meridional derivatives in TRUE-latitude terms (signed by the mesh's row
+    # order). The shear is hemisphere-normalised so shear < 0 == CYCLONIC in
+    # BOTH hemispheres; dv/dphi needs no such flip, because the trades converge
+    # ONTO the axis from both sides either side of the equator, which is
+    # dv/dphi < 0 in true latitude in the north and the south alike.
     dlat_deg = np.gradient(lat2d, axis=0)
     dphi = np.where(np.abs(dlat_deg) < 1e-6, np.nan, dlat_deg)
     dudy = np.gradient(us, axis=0) / dphi              # (m/s)/deg, +ve = northward
     shear = dudy * np.sign(lat2d)
+    dvdy = np.gradient(vs, axis=0) / dphi
 
     abslat = np.abs(lat2d)
-    zone = (np.isfinite(us) & (shear < 0)
+    zone = (np.isfinite(us) & np.isfinite(vs)
             & (abslat <= ITCZ_BELT_LAT) & (abslat >= ITCZ_EQ_SKIP))
     if extent is not None:
         zone &= ((lon2d >= extent[0] + ITCZ_EDGE_DEG)
@@ -1925,60 +2033,124 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
                  & (lat2d <= extent[3] - ITCZ_EDGE_DEG))
     if not zone.any():
         return []
-    masked = np.where(zone, us, np.nan)
 
-    figt = plt.figure(figsize=(1, 1))
-    axt = figt.add_subplot(111)
-    try:
-        cs = axt.contour(lon2d, lat2d, masked, levels=[0.0])
-        segs = [s for lev in cs.allsegs for s in lev]
-    finally:
-        plt.close(figt)
-    if not segs:
+    # --- Candidate axis points, one meridian at a time ------------------
+    # A cell PAIR (rows i, i+1 of one column) hosts a candidate where the
+    # channel's field changes sign across it AND the cyclonic shear there is
+    # real, not a zero-crossing wiggle in near-calm air.
+    pair = zone[:-1, :] & zone[1:, :]
+    shear_mid = 0.5 * (shear[:-1, :] + shear[1:, :])
+    pair &= np.isfinite(shear_mid) & (shear_mid <= -ITCZ_SHEAR_MIN)
+    lat_a, lat_b = lat2d[:-1, :], lat2d[1:, :]
+
+    def _crossings(field, extra=None):
+        """(hit mask, interpolated crossing latitude) for one channel. A field
+        that lands EXACTLY on zero at a grid row still crosses there — counted
+        on the pair it opens, never on the one it closes, so it is found once."""
+        a, b = field[:-1, :], field[1:, :]
+        hit = pair & ((a * b < 0) | ((a == 0.0) & (b != 0.0)))
+        if extra is not None:
+            hit &= extra
+        with np.errstate(invalid='ignore', divide='ignore'):
+            t = a / (a - b)
+        return hit, lat_a + t * (lat_b - lat_a)
+
+    hit_u, lat_u = _crossings(us)
+    hit_v, lat_v = _crossings(vs, extra=(0.5 * (dvdy[:-1, :] + dvdy[1:, :]) < 0))
+    strength = np.abs(shear_mid)
+
+    lon1d = lon2d[0, :]
+    cols = []
+    for j in np.argsort(lon1d):
+        cand = []
+        for hit, lats, reversal in ((hit_u, lat_u, True), (hit_v, lat_v, False)):
+            for i in np.flatnonzero(hit[:, j]):
+                cand.append((float(lats[i, j]), float(strength[i, j]), reversal))
+        if not cand:
+            continue
+        # One axis routinely shows in BOTH channels a fraction of a degree
+        # apart; the reversal is the stronger evidence, so it wins the merge.
+        cand.sort(key=lambda c: (not c[2], -c[1]))
+        keep = []
+        for c in cand:
+            if all(abs(c[0] - k[0]) > ITCZ_DUP_DLAT for k in keep):
+                keep.append(c)
+        cols.append((float(lon1d[j]), keep))
+    if not cols:
         return []
 
-    # Mesh-aware O(1) nearest-cell sampler (regular GFS grid; a signed step
-    # handles a N->S mesh because both terms flip together).
-    lon1d, lat1d = lon2d[0, :], lat2d[:, 0]
-    slon = lon1d[1] - lon1d[0]
-    slat = lat1d[1] - lat1d[0]
-    ny, nx = us.shape
-
-    def sample(field, seg):
-        ii = np.clip(np.round((seg[:, 0] - lon1d[0]) / slon).astype(int), 0, nx - 1)
-        jj = np.clip(np.round((seg[:, 1] - lat1d[0]) / slat).astype(int), 0, ny - 1)
-        return field[jj, ii]
+    # --- Link candidates across meridians into tracks -------------------
+    # Greedy nearest-in-latitude, with the tolerance widening as a gap is
+    # bridged: a bridged stretch may DRIFT, but a single 0.25 deg step may not
+    # jump, so two axes passing close never swap identities.
+    tracks, live = [], []
+    for lon, cand in cols:
+        taken, nxt = set(), []
+        for tr in live:
+            gap = lon - tr['lon'][-1]
+            if gap > ITCZ_LINK_GAP_DEG:
+                tracks.append(tr)
+                continue
+            tol = ITCZ_LINK_DLAT + ITCZ_LINK_SLOPE * gap
+            best, best_d = None, np.inf
+            for k, c in enumerate(cand):
+                if k in taken:
+                    continue
+                d = abs(c[0] - tr['lat'][-1])
+                if d <= tol and d < best_d:
+                    best, best_d = k, d
+            if best is None:
+                nxt.append(tr)
+                continue
+            taken.add(best)
+            tr['lon'].append(lon)
+            tr['lat'].append(cand[best][0])
+            tr['shear'].append(cand[best][1])
+            nxt.append(tr)
+        for k, c in enumerate(cand):
+            if k not in taken:
+                nxt.append({'lon': [lon], 'lat': [c[0]], 'shear': [c[1]]})
+        live = nxt
+    tracks.extend(live)
 
     from scipy.ndimage import gaussian_filter1d
+    lon_lo = extent[0] if extent is not None else -np.inf
+    lon_hi = extent[1] if extent is not None else np.inf
     out = []
-    for seg in segs:
-        if len(seg) < 8:
+    for tr in tracks:
+        xs = np.asarray(tr['lon'], dtype=float)
+        ys = np.asarray(tr['lat'], dtype=float)
+        if len(xs) < 8:
             continue
-        dlon_seg = np.abs(np.diff(seg[:, 0]))
-        dlat_seg = np.abs(np.diff(seg[:, 1]))
-        zonal = float(dlon_seg.sum())
-        if zonal < 1e-6 or float(dlat_seg.sum()) / zonal > ITCZ_MAX_TILT:
+        zonal = float(np.abs(np.diff(xs)).sum())
+        if zonal < 1e-6 or float(np.abs(np.diff(ys)).sum()) / zonal > ITCZ_MAX_TILT:
             continue                                   # quasi-zonal only
         path_km = float(np.hypot(
-            np.diff(seg[:, 0]) * 111.0 * np.cos(np.radians(seg[:-1, 1])),
-            np.diff(seg[:, 1]) * 111.0).sum())
-        if path_km < ITCZ_MIN_KM:
+            np.diff(xs) * 111.0 * np.cos(np.radians(ys[:-1])),
+            np.diff(ys) * 111.0).sum())
+        # An axis that runs off the left or right frame is only showing the part
+        # of itself this map contains, so it answers to a shorter floor than a
+        # free-standing one -- otherwise a basin edge silently deletes the
+        # neighbouring basin's ITCZ where it reaches into the frame.
+        clipped = (xs.min() <= lon_lo + ITCZ_EDGE_CLIP_DEG or
+                   xs.max() >= lon_hi - ITCZ_EDGE_CLIP_DEG)
+        if path_km < ITCZ_MIN_KM * (ITCZ_EDGE_MIN_FRAC if clipped else 1.0):
             continue
-        # A genuine reversal: the cross-axis cyclonic shear must actually bite.
-        strength = float(np.nanmean(np.abs(sample(shear, seg))))
-        if not np.isfinite(strength) or strength < ITCZ_SHEAR_MIN:
-            continue
-        xs = gaussian_filter1d(seg[:, 0], 1.5)
-        ys = gaussian_filter1d(seg[:, 1], 1.5)
+        strength_mean = float(np.mean(tr['shear']))
+        # Smooth the LATITUDES only: the track is lat(lon) on an uneven
+        # longitude spacing wherever a gap was bridged, so smoothing xs would
+        # drag the axis along its own length.
+        ys = gaussian_filter1d(ys, 2.0)
         step = max(1, len(xs) // 150)
-        out.append((strength * path_km, xs[::step], ys[::step]))
+        idx = np.unique(np.r_[np.arange(0, len(xs), step), len(xs) - 1])
+        out.append((strength_mean * path_km, xs[idx], ys[idx]))
 
-    # De-fork: two u=0 reversals stacked at the SAME meridians (e.g. off West
-    # Africa the ITCZ near 12N and the Saharan intertropical-discontinuity near
-    # 20N) would draw as a fork. Walk candidates equatorward-first and keep one
-    # only if it doesn't overlap an already-kept axis in longitude — so the
-    # ITCZ proper wins and the poleward branch is dropped, while a genuinely
-    # SPLIT ITCZ (separate longitude bands, no overlap) keeps both.
+    # De-fork: two axes stacked at the SAME meridians (e.g. off West Africa the
+    # ITCZ near 12N and the Saharan intertropical-discontinuity near 20N) would
+    # draw as a fork. Walk candidates equatorward-first and keep one only if it
+    # doesn't overlap an already-kept axis in longitude — so the ITCZ proper
+    # wins and the poleward branch is dropped, while a genuinely SPLIT ITCZ
+    # (separate longitude bands, no overlap) keeps both.
     out.sort(key=lambda t: (abs(float(np.mean(t[2]))), -t[0]))
     kept = []
     for cand in out:
@@ -1996,7 +2168,154 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
             kept.append(cand)
         if len(kept) >= ITCZ_MAX_COUNT:
             break
-    return [(xs, ys) for _, xs, ys in kept]
+    axes = [(xs, ys) for _, xs, ys in kept]
+    if not axes or not ITCZ_SPAN_FRAME:
+        return axes
+    return _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent)
+
+
+def _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent):
+    """Carry the detected axes across the frame as ONE line, the way the axis is
+    analyzed by hand: the detections are anchors, and every stretch between them
+    — and from the outermost anchor out to each frame edge — is filled by
+    following the best trough signal in the flow, inside a window around the
+    interpolation between the anchors either side.
+
+    The signal is cyclonic meridional shear plus low-level convergence, each
+    scaled by its own upper quartile inside the belt so the two contribute
+    comparably whatever the regime. Where neither says anything the fill is just
+    the interpolation, which is what a hand analysis draws through a dead
+    stretch anyway. Returns a single [(xs, ys)] polyline."""
+    lon1d, lat1d = lon2d[0, :], lat2d[:, 0]
+    order = np.argsort(lon1d)
+    lon1d = lon1d[order]
+
+    # --- Trough signal --------------------------------------------------
+    with np.errstate(invalid='ignore', divide='ignore'):
+        dx = 111e3 * np.cos(np.radians(lat2d)) * np.gradient(lon2d, axis=1)
+        dy = 111e3 * np.gradient(lat2d, axis=0)
+        conv = -(np.gradient(us, axis=1) / dx + np.gradient(vs, axis=0) / dy)
+    cyc = np.where(np.isfinite(shear), np.maximum(-shear, 0.0), 0.0)
+    conv = np.where(np.isfinite(conv), np.maximum(conv, 0.0), 0.0)
+
+    def _scale(field):
+        vals = field[zone & (field > 0)]
+        q = float(np.percentile(vals, 75)) if vals.size else 0.0
+        return q if q > 1e-12 else 1.0
+
+    score = np.where(zone, cyc / _scale(cyc) + conv / _scale(conv), -np.inf)
+    score = score[:, order]
+
+    # --- Anchors, as one latitude per anchored meridian ------------------
+    a_lon = np.concatenate([xs for xs, _ in axes])
+    a_lat = np.concatenate([ys for _, ys in axes])
+    srt = np.argsort(a_lon)
+    a_lon, a_lat = a_lon[srt], a_lat[srt]
+    covered = [(float(xs.min()), float(xs.max())) for xs, _ in axes]
+
+    lo = (extent[0] + ITCZ_EDGE_DEG) if extent is not None else float(lon1d[0])
+    hi = (extent[1] - ITCZ_EDGE_DEG) if extent is not None else float(lon1d[-1])
+    cols = np.flatnonzero((lon1d >= lo) & (lon1d <= hi))
+    if cols.size < 8:
+        return axes
+    xs_out = lon1d[cols]
+    guide = np.interp(xs_out, a_lon, a_lat)        # flat beyond the end anchors
+    anchored = np.zeros(xs_out.shape, dtype=bool)
+    for c_lo, c_hi in covered:
+        anchored |= (xs_out >= c_lo) & (xs_out <= c_hi)
+    ys_out = np.where(anchored, guide, np.nan)
+
+    def _best(col, guide_lat, prev_lat, dlon, width):
+        """Latitude of the strongest trough signal on one meridian, inside the
+        window around the guide and within one step's drift of where the line
+        already is -- but only if that signal is meaningfully better than what
+        the guide itself sits on. Otherwise the guide stands."""
+        def _held():
+            if prev_lat is None:
+                return float(guide_lat)
+            step = ITCZ_SPAN_SLOPE * abs(dlon)
+            return float(np.clip(guide_lat, prev_lat - step, prev_lat + step))
+
+        window = np.abs(lat1d - guide_lat) <= width
+        if prev_lat is not None:
+            window &= np.abs(lat1d - prev_lat) <= ITCZ_SPAN_SLOPE * abs(dlon) + 0.05
+        s = np.where(window, score[:, col], -np.inf)
+        best = int(np.argmax(s))
+        if not np.isfinite(s[best]) or s[best] <= 0.0:
+            return _held()                     # nothing to follow at all
+        here = score[int(np.argmin(np.abs(lat1d - _held()))), col]
+        if not np.isfinite(here):
+            here = 0.0
+        return float(lat1d[best]) if s[best] >= max(here * ITCZ_SPAN_GAIN,
+                                                    1e-9) else _held()
+
+    # --- Fill every unanchored run --------------------------------------
+    # Interior runs are walked from BOTH anchored ends and blended, so the fill
+    # leaves one anchor and arrives at the next without a kink at either join.
+    # The two end runs are walked outward from their single anchor.
+    idx = np.flatnonzero(~anchored)
+    if idx.size:
+        runs, start = [], idx[0]
+        for a, b in zip(idx[:-1], idx[1:]):
+            if b != a + 1:
+                runs.append((start, a))
+                start = b
+        runs.append((start, idx[-1]))
+        mesh_dlon = abs(float(np.median(np.diff(xs_out)))) if len(xs_out) > 1 else 0.25
+        stride = max(1, int(round(ITCZ_SPAN_FILL_STEP_DEG / max(mesh_dlon, 1e-6))))
+        for i0, i1 in runs:
+            left = ys_out[i0 - 1] if i0 > 0 else None
+            right = ys_out[i1 + 1] if i1 + 1 < len(ys_out) else None
+            n = i1 - i0 + 1
+            ks = np.unique(np.r_[np.arange(0, n, stride), n - 1])
+
+            # A run bracketed by anchors may be let out; one running off to the
+            # frame with nothing on its far side is held close to its anchor.
+            width = (ITCZ_SPAN_WINDOW_DEG
+                     if (left is not None and right is not None)
+                     else ITCZ_SPAN_EDGE_WINDOW_DEG)
+
+            def _walk(start_lat, order_ks, anchor_col):
+                """One decision per stride, then back onto every column."""
+                prev, got = start_lat, {}
+                col_prev = anchor_col
+                for k in order_ks:
+                    j = i0 + int(k)
+                    dlon = abs(xs_out[j] - xs_out[col_prev]) if col_prev is not None \
+                        else stride * mesh_dlon
+                    prev = _best(cols[j], guide[j], prev, dlon, width)
+                    got[int(k)] = prev
+                    col_prev = j
+                keys = np.array(sorted(got))
+                return np.interp(np.arange(n), keys, [got[int(k)] for k in keys])
+
+            fwd = np.full(n, np.nan)
+            if left is not None or right is None:
+                fwd = _walk(left, ks, i0 - 1 if i0 > 0 else None)
+            bwd = np.full(n, np.nan)
+            if right is not None:
+                bwd = _walk(right, ks[::-1],
+                            i1 + 1 if i1 + 1 < len(ys_out) else None)
+            if np.isnan(fwd).all():
+                ys_out[i0:i1 + 1] = bwd
+            elif np.isnan(bwd).all():
+                ys_out[i0:i1 + 1] = fwd
+            else:
+                w = np.linspace(1.0, 0.0, n) if n > 1 else np.array([0.5])
+                ys_out[i0:i1 + 1] = w * fwd + (1.0 - w) * bwd
+
+    from scipy.ndimage import gaussian_filter1d
+    dlon = float(np.median(np.diff(xs_out))) if len(xs_out) > 1 else 0.25
+    sigma = max(ITCZ_SPAN_SMOOTH_DEG / max(abs(dlon), 1e-6), 1.0)
+    ys_out = gaussian_filter1d(ys_out, sigma, mode='nearest')
+    # Keep the finished line inside the belt it is only ever analyzed in.
+    if extent is not None:
+        ys_out = np.clip(ys_out, extent[2] + ITCZ_EDGE_DEG, extent[3] - ITCZ_EDGE_DEG)
+    ys_out = np.clip(np.abs(ys_out), ITCZ_EQ_SKIP, ITCZ_BELT_LAT) * np.sign(
+        np.where(ys_out == 0.0, 1.0, ys_out))
+    step = max(1, len(xs_out) // 300)
+    sel = np.unique(np.r_[np.arange(0, len(xs_out), step), len(xs_out) - 1])
+    return [(xs_out[sel], ys_out[sel])]
 
 
 def _itcz_dashes(scale=1.0):
@@ -2028,12 +2347,21 @@ def draw_itcz(ax, axes, label=True):
                 path_effects=[pe.Stroke(linewidth=5.0, foreground='black'),
                               pe.Normal()])
     if label:
-        xs, ys = max(axes, key=lambda a: len(a[0]))
-        mid = len(xs) // 2
-        ax.text(xs[mid], ys[mid] + 0.5, 'ITCZ / MONSOON TROUGH',
-                transform=ccrs.PlateCarree(), color=ITCZ_COLOR, fontsize=9.5,
-                fontweight='bold', ha='center', va='bottom',
-                path_effects=TEXT_OUTLINE, zorder=17)
+        # The belt can carry more than one branch (a basin-long ITCZ split by a
+        # genuine trade-wind gap, or a neighbouring basin's axis reaching into
+        # the frame), and an unlabelled second line reads as a mystery. Label
+        # every branch wide enough to seat the text, and always the longest one
+        # so a map showing only short branches still says what they are.
+        longest = max(axes, key=lambda a: len(a[0]))
+        for xs, ys in axes:
+            span = float(xs.max() - xs.min())
+            if span < ITCZ_LABEL_MIN_SPAN_DEG and (xs is not longest[0]):
+                continue
+            mid = len(xs) // 2
+            ax.text(xs[mid], ys[mid] + 0.5, 'ITCZ / MONSOON TROUGH',
+                    transform=ccrs.PlateCarree(), color=ITCZ_COLOR, fontsize=9.5,
+                    fontweight='bold', ha='center', va='bottom',
+                    path_effects=TEXT_OUTLINE, zorder=17)
 
 
 def overlay_itcz(ax, extent, lon2d, lat2d, u850, v850, label=True):
