@@ -4472,7 +4472,29 @@ class WeatherLauncherApp(QMainWindow):
                             "⧉ Products reopens the last one."))
         self.preview_label.on_resized = self._anim_schedule_refit
         self.preview_label.on_map_click = self._on_preview_map_click
-        fl.addWidget(self.preview_label, 1)
+
+        # Text products (alerts, discussions, METAR/TAF …) get their own pane:
+        # a QLabel just clips everything past the frame, so a long alert list
+        # was unreadable below the fold. Read-only, so it scrolls and the text
+        # can still be selected and copied.
+        self.preview_text = QPlainTextEdit()
+        self.preview_text.setReadOnly(True)
+        self.preview_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        _pf = QFont("DejaVu Sans Mono")
+        _pf.setStyleHint(QFont.StyleHint.Monospace)
+        _pf.setPointSize(10)
+        self.preview_text.setFont(_pf)
+        self.preview_text.setStyleSheet(
+            f"QPlainTextEdit {{ background:{C('surface')}; color:{C('text')}; "
+            f"border:none; }}")
+
+        # One pane visible at a time: the image/animation label, or the text
+        # view. Stacked (not shown/hidden in place) so the label keeps its full
+        # geometry for the animation refit math.
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.preview_label)
+        self.preview_stack.addWidget(self.preview_text)
+        fl.addWidget(self.preview_stack, 1)
 
         # Animation control bar (hidden until a loop loads).
         self.anim_controls = QFrame()
@@ -4626,12 +4648,20 @@ class WeatherLauncherApp(QMainWindow):
         if self._results:
             return
         self._anim_reset()
+        self._preview_show_label()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.clear_source(("Map preview will appear here.\n\n"
                             "Runs that make several products (e.g. a hurricane stack) "
                             "open in their own pop-out window;\n"
                             "⧉ Products reopens the last one."))
         self._update_deck_nav()
+
+    def _preview_show_label(self):
+        """Bring the image/animation pane forward (the text pane covers it)."""
+        try:
+            self.preview_stack.setCurrentWidget(self.preview_label)
+        except (AttributeError, RuntimeError):
+            pass
 
     # -- result deck: one slide per finished job, arrow-navigable ------------
     def _on_image_result(self, path, title=""):
@@ -4677,6 +4707,7 @@ class WeatherLauncherApp(QMainWindow):
         """Paint whatever slide _result_idx points at (placeholder if empty)."""
         if not (0 <= self._result_idx < len(self._results)):
             self._anim_reset()
+            self._preview_show_label()
             self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.preview_label.clear_source(("Map preview will appear here.\n\n"
                             "Runs that make several products (e.g. a hurricane stack) "
@@ -4699,6 +4730,7 @@ class WeatherLauncherApp(QMainWindow):
         self._update_deck_nav()
 
     def _render_image(self, desc):
+        self._preview_show_label()
         path = desc.get("path", "")
         pix = _load_pixmap(path)
         if pix is None:
@@ -5230,9 +5262,11 @@ class WeatherLauncherApp(QMainWindow):
         self._goto_tab("Preview")
 
     def _render_text(self, desc):
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.preview_label.setWordWrap(True)
-        self.preview_label.clear_source(desc.get("text", ""))
+        """Text slide: into the scrollable pane, parked at the top."""
+        self.preview_text.setPlainText(desc.get("text", ""))
+        self.preview_text.moveCursor(QTextCursor.MoveOperation.Start)
+        self.preview_text.verticalScrollBar().setValue(0)
+        self.preview_stack.setCurrentWidget(self.preview_text)
 
     def _result_prev(self):
         if self._result_idx > 0:
@@ -11011,6 +11045,7 @@ class WeatherLauncherApp(QMainWindow):
         deck (_push_result / _render_current), not here."""
         frames_dir = desc.get("dir", "")
         self._anim_reset()
+        self._preview_show_label()
         self._anim_fps = max(1, int(desc.get("fps", 10)))
         self._anim_mp4 = desc.get("mp4", "") or ""
         self._anim_mp4_note = desc.get("note", "") or ""
