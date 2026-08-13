@@ -393,6 +393,30 @@ def _half_ramp(name: str, lo: float, hi: float):
     return colors.LinearSegmentedColormap.from_list(name, rescaled)
 
 
+def land_ramp_norm(values: np.ndarray, kind: str = "slope"):
+    """(cmap, norm, label) for a derivative computed on LAND, not seabed.
+
+    Slope and ruggedness on land and on seabed are the same quantity over
+    ranges that differ by an order of magnitude — off Kharg the seabed spans
+    about 0-2.5 degrees while the island itself reaches 47. Normalising the two
+    together on one ramp puts the entire seabed in the bottom colour and turns
+    a seabed product into a picture of the coastline. So land gets its own
+    scale, and it gets it in the ELEVATION ramp's warm half, which is already
+    what land means everywhere else in this suite. Two fields, two ranges, two
+    colorbars, no invented common denominator.
+    """
+    from matplotlib import colors
+
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        raise ValueError("nothing finite to color")
+    vmax = max(float(np.percentile(finite, 98)), 1e-6)
+    label = {"slope": "land slope (degrees)", "tri": "land TRI (m)",
+             "rugged": "land VRM (0-1)", "vrm": "land VRM (0-1)"}.get(kind, f"land {kind}")
+    return (_half_ramp("fb_terrain_land_seq", 0.5045, 1.0),
+            colors.Normalize(vmin=0.0, vmax=vmax), label)
+
+
 def ramp_norm(values: np.ndarray, kind: str = "depth"):
     """(cmap, norm, label) for an array, with the ends clipped sensibly.
 

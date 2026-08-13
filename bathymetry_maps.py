@@ -345,6 +345,71 @@ def _fit_text(fig, artist, max_right, floor=6.0):
         artist.set_fontsize(artist.get_fontsize() - 0.5)
 
 
+# The panel gives a source its half of a narrow column. Two spliced sources
+# joined by their full names shrink past readable, and the part that carries
+# the meaning — which dataset, not which agency — is the tail.
+_SOURCE_SHORT = {
+    "NOAA NCEI DEM global mosaic": "NCEI global mosaic",
+    "NOAA NCEI DEM all": "NCEI DEM all",
+    "Copernicus GLO-30": "GLO-30",
+    "GMRT": "GMRT",
+}
+
+
+def _source_label(names) -> str:
+    return " + ".join(_SOURCE_SHORT.get(n, n) for n in (names or [])) or "—"
+
+
+def _res_label(res) -> str:
+    """Cell size as one value, or as the range a spliced surface spans."""
+    if not res:
+        return "—"
+    lo, hi = res.get("min"), res.get("max")
+    if lo is None or hi is None:
+        return "—"
+    return f"{lo:.0f} m" if abs(hi - lo) < 1.0 else f"{lo:.0f}–{hi:.0f} m"
+
+
+def _footer(fig, x, y, parts, max_right=0.955, fontsize=9.0, leading=0.026):
+    """Lay the disclaimer and its warnings out as up to two measured lines.
+
+    Packing by character count mis-fits the moment a source name or a sample
+    count changes width, and shrinking a single long line to hold everything
+    drops it under the readable floor. So the parts are measured and wrapped,
+    and anything past the first line goes on the second and is shrunk to fit
+    rather than dropped — a warning that is not shown is worse than a small one.
+    """
+    sep = "   ·   "
+    try:
+        rend = fig.canvas.get_renderer()
+    except AttributeError:                                     # not yet drawn
+        fig.canvas.draw()
+        rend = fig.canvas.get_renderer()
+
+    probe = fig.text(x, y, "", fontsize=fontsize)
+
+    def fits(text: str) -> bool:
+        probe.set_text(text)
+        return probe.get_window_extent(renderer=rend).x1 / fig.bbox.width <= max_right
+
+    head, rest = "", []
+    for i, p in enumerate(parts):
+        cand = p if not head else head + sep + p
+        if head and not fits(cand):
+            rest = list(parts[i:])
+            break
+        head = cand
+    probe.remove()
+
+    # Stacked downward from y, not upward: the space above the footer belongs
+    # to the axis label, and the space below it is empty.
+    lines = [head] + ([sep.join(rest)] if rest else [])
+    for i, line in enumerate(lines):
+        t = fig.text(x, y - i * leading, line, fontsize=fontsize,
+                     color='#B8C0CC', ha='left', va='center')
+        _fit_text(fig, t, max_right)
+
+
 def _grid_mesh(transform, shape):
     """Cell-centre lon/lat meshes for contouring, from the raster transform."""
     height, width = shape
@@ -357,7 +422,8 @@ def _note_sources(meta):
     """Register what actually drew, for the banner's source chip."""
     try:
         import fb_banner
-        fb_banner.note_source(meta.get("source") or "NOAA NCEI DEM")
+        for src in (meta.get("sources") or [meta.get("source") or "NOAA NCEI DEM"]):
+            fb_banner.note_source(src)
     except Exception:                                          # noqa: BLE001
         pass
 
@@ -366,8 +432,12 @@ def _note_sources(meta):
 # AREA PRODUCTS — depth / slope / ruggedness
 # ===========================================================================
 def render_area(product, bbox, label, output, max_px=512, contours=True,
-                warnings=None, marker=None, extra_bits=None):
-    """Fill an area with elevation, slope or ruggedness, over depth contours."""
+                warnings=None, marker=None, extra_bits=None, show_land=True):
+    """Fill an area with elevation, slope or ruggedness, over depth contours.
+
+    show_land keeps the topographic half of a slope or ruggedness map, on its
+    own ramp beside the seabed's. Pass it off for a seabed-only product.
+    """
     import matplotlib
     matplotlib.use('Agg')
     import cartopy.crs as ccrs
@@ -387,21 +457,51 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
         values, kind = bathy_terr.vrm(arr, transform), "rugged"
     else:
         values, kind = arr, "depth"
-    # A derivative is only meaningful in the water; on land it is the shape of
-    # the topography, which is a different product wearing this one's colours.
+    # A derivative on land is the shape of the topography, not of the seabed.
+    # It used to be discarded outright — with land at 405 m it was a smear of a
+    # coastline wearing the seabed's colours. Now that land arrives at 30 m it
+    # is a real measurement, so it is kept, but on its OWN ramp and its own
+    # scale: see bathy_terr.land_ramp_norm for why sharing one is not an option.
+    land_values = None
     if product in ("slope", "rugged"):
-        values = np.where(np.isfinite(arr) & (arr < 0), values, np.nan)
-        if not np.any(np.isfinite(values)):
+        wet = np.isfinite(arr) & (arr < 0)
+        dry = np.isfinite(arr) & (arr >= 0)
+        if show_land and np.any(dry):
+            land_values = np.where(dry, values, np.nan)
+        values = np.where(wet, values, np.nan)
+        if not np.any(np.isfinite(values)) and land_values is None:
             raise bathy_src.SourceError(
                 f"the {product} product needs water in the box, and every cell "
                 "here is at or above sea level")
 
-    cmap, norm, cbar_label = bathy_terr.ramp_norm(values, kind)
+    has_water = bool(np.any(np.isfinite(values)))
+    cmap = norm = None
+    cbar_label = ""
+    if has_water:
+        cmap, norm, cbar_label = bathy_terr.ramp_norm(values, kind)
 
     fig, ax, geom = sc['ocean_figure']([gw, ge, gs, gn])
-    im = ax.imshow(np.ma.masked_invalid(values), extent=(gw, ge, gs, gn),
-                   origin='upper', transform=ccrs.PlateCarree(), cmap=cmap,
-                   norm=norm, interpolation='bilinear', zorder=2)
+    im = None
+    if has_water:
+        im = ax.imshow(np.ma.masked_invalid(values), extent=(gw, ge, gs, gn),
+                       origin='upper', transform=ccrs.PlateCarree(), cmap=cmap,
+                       norm=norm, interpolation='bilinear', zorder=2)
+    im_land = None
+    if land_values is not None and np.any(np.isfinite(land_values)):
+        lcmap, lnorm, land_label = bathy_terr.land_ramp_norm(land_values, kind)
+        # Provenance rides on the bar, not in the banner. The banner is one
+        # line already carrying sources, grid, disclaimer and the plotted-at
+        # stamp, and a caveat long enough to be useful pushes the timestamp
+        # off the end. A reader checking what the warm ramp means is looking
+        # at the warm ramp.
+        land_label += (" · GLO-30 30 m" if meta.get("land_refined_cells")
+                       else " · coarse mosaic")
+        # Nearest, not bilinear, for the land layer: interpolating across the
+        # NaN boundary at the coast bleeds the warm ramp a cell or two out over
+        # the water and draws a halo the two-ramp split exists to avoid.
+        im_land = ax.imshow(np.ma.masked_invalid(land_values), extent=(gw, ge, gs, gn),
+                            origin='upper', transform=ccrs.PlateCarree(), cmap=lcmap,
+                            norm=lnorm, interpolation='nearest', zorder=2.1)
 
     # Depth contours ride on every product, not just `depth`: on a slope or
     # ruggedness map they are the reference frame that says which feature you
@@ -442,7 +542,15 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
                         fontsize=11, fontweight='bold', zorder=9,
                         path_effects=sc['text_outline'])
 
-    sc['glass_cbar'](fig, geom, im, 0.0, 0.50, cbar_label, extend='neither')
+    # One bar fills the left half; two split it, because the stats panel owns
+    # everything from 0.545 rightward and a bar that overruns it collides.
+    if im is not None and im_land is not None:
+        sc['glass_cbar'](fig, geom, im, 0.0, 0.225, cbar_label, extend='neither')
+        sc['glass_cbar'](fig, geom, im_land, 0.275, 0.225, land_label, extend='neither')
+    elif im is not None:
+        sc['glass_cbar'](fig, geom, im, 0.0, 0.50, cbar_label, extend='neither')
+    elif im_land is not None:
+        sc['glass_cbar'](fig, geom, im_land, 0.0, 0.50, land_label, extend='neither')
 
     depth = stats.get("depth_m") or {}
     slope_s = stats.get("slope_deg") or {}
@@ -450,7 +558,7 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
     cell = stats.get("cell_size_m") or {}
     cell_m = (cell.get("x_min", 0) + cell.get("x_max", 0)) / 2.0 if cell else None
     wfrac = stats.get("water_fraction")
-    _stats_panel(fig, geom, sc, [
+    items = [
         ("Depth range", f"{_num(depth.get('min'), '', 0)}–{_num(depth.get('max'), ' m', 0)}"),
         ("Mean depth", _num(stats.get("mean_depth_m") or depth.get("mean"), " m", 0)),
         ("Area", _num(stats.get("area_km2"), " km²", 0)),
@@ -459,9 +567,28 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
         ("Mean slope", _num(slope_s.get("mean"), "°", 2)),
         ("Mean VRM", _num(vrm_s.get("mean"), "", 4)),
         ("Cell size", _num(cell_m, " m", 0)),
-    ], x_frac=0.545, w_frac=0.455)
+    ]
+    # area_summary reports the seabed, which is the right default for a seabed
+    # product. When the land layer is drawn its own mean belongs beside it,
+    # or the panel describes half of what is on the map.
+    if im_land is not None:
+        lv = land_values[np.isfinite(land_values)]
+        items.append(("Mean land slope", _num(float(lv.mean()), "°", 2))
+                     if product == "slope" else
+                     ("Mean land VRM", _num(float(lv.mean()), "", 4)))
+    _stats_panel(fig, geom, sc, items, x_frac=0.545, w_frac=0.455)
 
-    bits = [meta["source"],
+    # Logged, deliberately NOT banner-ed. The banner already carries sources,
+    # grid, disclaimer and the plotted-at stamp, and it is full: a fourth bit
+    # of any length pushes the timestamp off the end. This caveat has a better
+    # home on the land colorbar's own title, so the banner keeps the stamp.
+    log_only = (["Land and seabed are scaled separately; see each colorbar."]
+                if im_land is not None else [])
+
+    # meta["sources"], not meta["source"]: where land has been spliced the grid
+    # holds two datasets, and a banner naming only the mosaic would credit the
+    # coarse source for detail it did not supply.
+    bits = [_source_label(meta.get("sources") or [meta["source"]]),
             f"{meta['width']}×{meta['height']} grid · ~{_num(cell_m, ' m', 0)} cells",
             DISCLAIMER]
     bits.extend(extra_bits or [])
@@ -472,6 +599,8 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
     for line in warnings:
         log.warning(line)
         bits.append(line)
+    for line in log_only:
+        log.warning(line)
 
     title = f"{TITLES[product]} — {label}"
     return sc['finish'](fig, ax, geom, title, bits, output)
@@ -548,10 +677,18 @@ def render_profile(coords, label, output, samples=200, warnings=None):
             path_effects=TEXT_OUTLINE)
     # Sea level is the one line on this chart that is not data — the neutral
     # slate from the ramp's midpoint, so it reads as a datum, not a series.
-    ax.axhline(0.0, color=stops.get(0.50, '#7A8397'), linewidth=1.6,
-               linestyle=(0, (6, 3)), zorder=3.4)
-    ax.text(dist_km[-1], 0.0, "  sea level", color='#B8C0CC', fontsize=9,
-            va='center', ha='left', fontweight='bold', zorder=3.5)
+    #
+    # Only when it is actually in view. A track that stays entirely on land, or
+    # entirely in deep water, has a y-range that excludes zero: axhline then
+    # draws nothing, but the label is placed in DATA coordinates and matplotlib
+    # does not clip Text to the axes, so it escaped the plot and landed on the
+    # footer. All-land profiles were rare while land was a 405 m smear and are
+    # ordinary now, which is how this surfaced.
+    if floor <= 0.0 <= ceiling:
+        ax.axhline(0.0, color=stops.get(0.50, '#7A8397'), linewidth=1.6,
+                   linestyle=(0, (6, 3)), zorder=3.4)
+        ax.text(dist_km[-1], 0.0, "  sea level", color='#B8C0CC', fontsize=9,
+                va='center', ha='left', fontweight='bold', zorder=3.5)
 
     # Deepest sample, called out — the number a profile is usually run to find.
     if np.any(np.isfinite(water)):
@@ -629,7 +766,8 @@ def render_profile(coords, label, output, samples=200, warnings=None):
         ("Max depth", _num(float(np.max(wvals)) if wvals.size else None, " m", 0)),
         ("On land", _plural(summary['land'], "sample") if summary['land'] else "none"),
         ("No data", _plural(summary['missing'], "sample") if summary['missing'] else "none"),
-        ("Source", ", ".join(prof.get("sources") or []) or "—"),
+        ("Cell size", _res_label(prof.get("resolution_m"))),
+        ("Source", _source_label(prof.get("sources"))),
     ]
     # Same glass panel as the maps, positioned in figure fractions here because
     # a chart has no map-axes geometry to hang it off. It fills the sidebar
@@ -664,15 +802,32 @@ def render_profile(coords, label, output, samples=200, warnings=None):
         _fit_text(fig, tv, cx + cell_w - 0.008)
 
     if prof.get("oversampled"):
+        n_over = prof.get("oversampled_samples") or len(elev)
+        where = (f"under {n_over} of {len(elev)} samples"
+                 if n_over < len(elev) else "along the whole track")
         warnings.append(
             f"Sample spacing ({prof['spacing_m']:.0f} m) is finer than the source "
-            "grid, so the curve is smoother than the real data.")
+            f"grid {where}, so the curve is smoother than the real data there.")
     if summary["land"]:
         warnings.append(f"{summary['land']} of {len(elev)} samples are on land; "
                         "the track crosses a shoreline.")
+    # The seabed disclaimer says nothing about land, and spliced land is a
+    # SURFACE model — over a port or a canopy the curve is the top of what is
+    # standing there, not the ground.
+    if prof.get("refined_samples"):
+        warnings.append(
+            f"Land is Copernicus GLO-30 at 30 m ({prof['refined_samples']} samples), "
+            "a surface model — buildings and canopy are in the heights.")
+    if prof.get("promoted_samples"):
+        warnings.append(
+            f"{prof['promoted_samples']} samples the coarse grid called water are dry "
+            "land at 30 m.")
+    if prof.get("waterline_samples"):
+        warnings.append(
+            f"{prof['waterline_samples']} shoreline samples sit where the coarse cell "
+            "straddles the coast; they are drawn at sea level, not at its average.")
 
-    note = "   ·   ".join([DISCLAIMER] + warnings)
-    fig.text(0.060, 0.070, note, fontsize=9, color='#B8C0CC', ha='left', va='center')
+    _footer(fig, 0.060, 0.070, [DISCLAIMER] + warnings)
     for line in warnings:
         log.warning(line)
 
@@ -680,8 +835,12 @@ def render_profile(coords, label, output, samples=200, warnings=None):
     # Mirror what the map path's _finish does with the banner: a chart with a
     # bare title would be the only bathymetry product not naming its source and
     # its disclaimer in the header band.
-    sub_bits = list(prof.get("sources") or []) + [
-        f"{len(elev)} samples · {_num(prof['spacing_m'], ' m', 0)} apart", DISCLAIMER]
+    # One joined short label, not one bit per source: a spliced profile names
+    # two datasets, and their full titles pushed the plotted-at stamp off the
+    # end of the banner.
+    sub_bits = [_source_label(prof.get("sources")),
+                f"{len(elev)} samples · {_num(prof['spacing_m'], ' m', 0)} apart",
+                DISCLAIMER]
     try:
         import fb_banner
         banner_on = fb_banner.banner_enabled()
@@ -813,7 +972,8 @@ def build(args):
             warnings.append("Location is a route; showing the area it crosses.")
     bbox = _sane_box(bbox, warnings)
     return render_area(args.product, bbox, label, args.out, max_px=args.max_px,
-                       contours=not args.no_contours, warnings=warnings)
+                       contours=not args.no_contours, warnings=warnings,
+                       show_land=not args.no_land)
 
 
 def main(argv=None):
@@ -838,6 +998,10 @@ def main(argv=None):
     p.add_argument("--samples", type=int, default=200,
                    help="profile sample count (default 200)")
     p.add_argument("--no-contours", action="store_true")
+    p.add_argument("--no-land", action="store_true",
+                   help="slope/rugged: drop the topographic layer and map the "
+                        "seabed alone, as these products did before land "
+                        "arrived at 30 m")
     p.add_argument("--no-cross-check", action="store_true",
                    help="skip the GMRT second opinion on a point")
     args = p.parse_args(argv)
