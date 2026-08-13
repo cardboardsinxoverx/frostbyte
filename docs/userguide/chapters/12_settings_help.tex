@@ -10,16 +10,60 @@ reading guides, credentials, and the built-in documentation.
 \textbf{Find it:} \menu{Utilities} tab.
 \end{findbox}
 
-The \menu{Utilities} tab is a grid of small, instant text tools---no map rendering, just an
-answer. Type an identifier and press \uikey{Run} or \uikey{Show}:
+The \menu{Utilities} tab holds the tools that answer a question instead of drawing a
+map---text products, observations, the desk arithmetic, and the app's own housekeeping.
+It is grouped into cards by what you are doing. Everything that fetches lands in the
+preview pane, which scrolls, so a long alert list or a full forecast discussion reads
+end to end.
 
-\begin{optbox}[Utilities]
+\begin{optbox}[Aviation]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{METAR} / \menu{TAF} & Raw and decoded station observations and terminal forecasts.\\
 \menu{AIRMET/SIGMET}      & Text of the active aviation advisories.\\
-\menu{NWS Alerts} / \menu{NWS Forecast} & Watches, warnings, and the point forecast for a location.\\
-\menu{World Times}        & Current time across time zones.\\
-\menu{Convert}            & Meteorological unit conversions.\\
+\menu{PIREP}              & Pilot reports within a radius of a field, newest first, with an optional plain-language line under each: level, aircraft, turbulence, icing, sky. PIREPs are voluntary---an empty answer is a real answer, not a broken feed.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[National Weather Service text]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Alerts} / \menu{Point forecast} & Watches, warnings, and the point forecast for a location.\\
+\menu{Office product} & Any NWS text product by its \textsc{pil} and issuing office: the \textsc{afd} the forecast came out of, the hazardous weather outlook, storm reports, climate reports, the tropical discussions and advisories. The menu lists the common ones and the box is editable, so any three-letter \textsc{pil} works. \uikey{Offices\ldots} lists who issues the type you picked.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Marine]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Buoy obs}   & A single \textsc{ndbc} station's recent history, or every station within a radius of a point, sorted by range. Winds in knots, seas in feet, pressure in hPa, temperatures in $^\circ$C.\\
+\menu{Ship obs}   & Voluntary Observing Ship reports, worldwide or near a point. Past the buoy line and short of a satellite pass these are frequently the only surface truth there is; they are posted for a couple of hours and not archived.\\
+\menu{Marine forecast} & Coastal waters, nearshore, offshore and high seas forecasts. High seas comes from the basin offices (\textsc{at1}/\textsc{at2} Atlantic, \textsc{ep1}/\textsc{ep2} Pacific, \textsc{np} north Pacific); coastal and nearshore come from the coastal \textsc{wfo}.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Upper air and data feeds]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Soundings} & Which radiosonde sites actually have a sounding at a cycle, with each site's surveyed launch schedule beside it. The whole network no longer flies 00Z and 12Z---sites fly 06/18, 00/18, 12/18, and a few fly once a day---so a missing site is not necessarily a missing balloon.\\
+\menu{Data status} & The latest cycle or frame each source actually has: \textsc{gfs}, \textsc{hrrr}, \textsc{nam}, \textsc{ecmwf}, both \textsc{goes} birds, \textsc{mrms}, active \textsc{nhc} systems, and the two text \textsc{api}s. A cycle rolling over on the clock is not the same event as its data landing, so this answers ``is 12Z up yet'' \emph{before} you queue a batch instead of after a job fails.\\
+\end{tabularx}
+\end{optbox}
+
+The calculator cards do their arithmetic in the app and answer immediately---no job, no
+render, no waiting.
+
+\begin{optbox}[Calculators]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Weather calculator} & Heat index, wind chill, wet bulb, dew point and relative humidity from each other, station pressure, sea level pressure, pressure altitude and density altitude. Fill in what you have; anything computable comes back, and anything needing a field you left blank says which field.\\
+\menu{Wind components} & Head, tail and crosswind on a heading---a runway designator (09, 27L) or a true heading works.\\
+\menu{Position \& navigation} & Range and bearing between two points on the \textsc{wgs84} ellipsoid, the point a bearing and range puts you at, and a position converted between decimal degrees, degrees-minutes, degrees-minutes-seconds and \textsc{mgrs}. Every position box on the tab accepts all of those formats.\\
+\menu{Time \& \textsc{dtg}} & An arbitrary time between Zulu and any zone, date-time groups read and written, and the synoptic cycle a moment belongs to. \menu{World Times} still shows the current time everywhere.\\
+\menu{Unit converter}  & Every pair inside a category, both directions, with the units in menus rather than blank boxes.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Housekeeping and watches]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Cache}  & Size and file count on demand, a per-folder breakdown, and \uikey{Prune now}, which sweeps stale downloads without waiting for the next reboot. It lists what it is about to remove and asks first; nothing written in the last hour is ever touched.\\
+\menu{Output} & The same measurement for the output tree, and \uikey{Older than\ldots}, which removes whole dated product folders past an age you choose---after showing you the exact list and the total. These are products you chose to keep, so it asks plainly.\\
+\menu{Watches} & The threshold watchers: add a location watch with a rule, list them, and run a check now. \menu{A-deck guidance} answers whether this cycle's model guidance has actually landed for a storm.\\
 \end{tabularx}
 \end{optbox}
 
