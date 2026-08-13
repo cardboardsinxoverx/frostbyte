@@ -696,60 +696,39 @@ def run_worldtimes(args):
                   .rstrip() + ("  = Zulu" if off == "UTC" else ""))
 
 # --- Convert Command ---
-conversion_factors = {
-    "C": {"F": lambda x: (9/5) * x + 32, "K": lambda x: x + 273.15},
-    "F": {"C": lambda x: (5/9) * (x - 32), "K": lambda x: (5/9) * (x - 32) + 273.15},
-    "K": {"C": lambda x: x - 273.15, "F": lambda x: (9/5) * (x - 273.15) + 32},
-    "M": {"KM": lambda x: x * 0.001, "FT": lambda x: x * 3.28084, "MI": lambda x: x * 0.000621371, "NM": lambda x: x * 0.000539957,
-          "CM": lambda x: x * 100, "MM": lambda x: x * 1000, "IN": lambda x: x * 39.3701},
-    "KM": {"M": lambda x: x * 1000, "FT": lambda x: x * 3280.84, "MI": lambda x: x * 0.621371, "NM": lambda x: x * 0.539957},
-    "FT": {"M": lambda x: x * 0.3048, "KM": lambda x: x * 0.0003048, "MI": lambda x: x * 0.000189394, "NM": lambda x: x * 0.000164579,
-          "CM": lambda x: x * 30.48, "MM": lambda x: x * 304.8, "IN": lambda x: x * 12},
-    "MI": {"M": lambda x: x * 1609.34, "KM": lambda x: x * 1.60934, "FT": lambda x: x * 5280, "NM": lambda x: x * 0.868976},
-    "NM": {"M": lambda x: x * 1852, "KM": lambda x: x * 1.852, "FT": lambda x: x * 6076.12, "MI": lambda x: x * 1.15078},
-    "AU": {"KM": lambda x: x * 149597870.7, "M": lambda x: x * 149597870700},
-    "LY": {"KM": lambda x: x * 9.461e+12, "M": lambda x: x * 9.461e+15},
-    "PC": {"LY": lambda x: x * 3.26156, "AU": lambda x: x * 206264.806},
-    "CM": {"M": lambda x: x / 100, "IN": lambda x: x / 2.54, "MM": lambda x: x * 10},
-    "MM": {"M": lambda x: x / 1000, "IN": lambda x: x / 25.4, "CM": lambda x: x / 10},
-    "IN": {"M": lambda x: x / 39.3701, "CM": lambda x: x * 2.54, "MM": lambda x: x * 25.4},
-    "ACRE": {"M^2": lambda x: x * 4046.86, "KM^2": lambda x: x * 0.00404686, "HA": lambda x: x * 0.404686},
-    "MI^2": {"KM^2": lambda x: x * 2.58999},
-    "GAL_US": {"L": lambda x: x * 3.78541}, "GAL_IMP": {"L": lambda x: x * 4.54609},
-    "FT^3": {"M^3": lambda x: x * 0.0283168}, "BBL": {"L": lambda x: x * 158.987, "GAL_US": lambda x: x * 42},
-    "LB": {"KG": lambda x: x * 0.453592}, "OZ": {"G": lambda x: x * 28.3495},
-    "TON_US": {"KG": lambda x: x * 907.185}, "TONNE": {"KG": lambda x: x * 1000},
-    "N": {"LBF": lambda x: x * 0.224809}, "W": {"HP": lambda x: x * 0.00134102}, "HP": {"W": lambda x: x / 0.00134102},
-    "N_M": {"LB_FT": lambda x: x * 0.737562}, "LB_FT": {"N_M": lambda x: x / 0.737562},
-    "HP_TO_TORQUE": lambda hp, rpm: (hp * 5252) / rpm,
-    "TORQUE_TO_HP": lambda torque, rpm: (torque * rpm) / 5252,
-    "KT": {"MPH": lambda x: x * 1.15078, "KPH": lambda x: x * 1.852, "M/S": lambda x: x * 0.514444},
-    "MPH": {"KT": lambda x: x / 1.15078, "KPH": lambda x: x * 1.609344, "M/S": lambda x: x * 0.44704},
-    "KPH": {"MPH": lambda x: x / 1.609344, "KT": lambda x: x / 1.852, "M/S": lambda x: x * 0.277778},
-    "M/S": {"MPH": lambda x: x / 0.44704, "KPH": lambda x: x / 0.277778, "KT": lambda x: x / 0.514444},
-    "ATM": {"PA": lambda x: x * 101325, "KPA": lambda x: x * 101.325, "BAR": lambda x: x * 1.01325, "MB": lambda x: x * 1013.25, "INHG": lambda x: x * 29.92126},
-    "INHG": {"MMHG": lambda x: x * 25.4, "PA": lambda x: x * 3386.38816, "ATM": lambda x: x / 29.92126, "MB": lambda x: x * 33.863886666667},
-    "PSI": {"PA": lambda x: x * 6894.76, "KPA": lambda x: x * 6.89476},
-    "MB": {"INHG": lambda x: x / 33.863886666667},
-    "J": {"CAL": lambda x: x * 0.239006, "KCAL": lambda x: x * 0.000239006, "BTU": lambda x: x * 0.000947817},
-    "EV": {"J": lambda x: x * 1.60218e-19},
-    "DEG": {"RAD": lambda x: math.radians(x)}, "RAD": {"DEG": lambda x: math.degrees(x)},
-    "SIN_DEG": {"": lambda x: math.sin(math.radians(x))},
-    "COS_DEG": {"": lambda x: math.cos(math.radians(x))},
-    "TAN_DEG": {"": lambda x: math.tan(math.radians(x))},
-    "DERIVATIVE_AT": {"": lambda coeffs, point: sum(c * i * point**(i-1) for i, c in enumerate(coeffs) if i > 0)}
-}
+# The table moved to fb_units.py so the GUI can read the unit list without
+# importing this module (and with it cartopy, geopandas and matplotlib) just to
+# populate two combo boxes. Rebuilt from per-unit factors there, so every pair
+# inside a category now works -- `convert 1013 mb pa` used to answer
+# "Unsupported conversion" for a conversion that plainly is supported.
+from fb_units import conversion_factors
+
+
+def _is_number(tok):
+    try:
+        float(tok)
+        return True
+    except (TypeError, ValueError):
+        return False
+
 
 def run_convert(args_list):
+    # The horsepower/torque modes are selected by a leading '1' or '2', which
+    # collided with every conversion whose VALUE is 1: `convert 1 nm ft` read
+    # the 1 as "mode 1" and then died trying to parse 'nm' as horsepower. The
+    # modes now require their remaining two arguments to be numbers, so a mode
+    # selector and a value of 1 can be told apart.
+    mode = (args_list[0] if len(args_list) == 3
+            and _is_number(args_list[1]) and _is_number(args_list[2]) else None)
     try:
-        if len(args_list) == 3 and args_list[0] == '1':
+        if mode == '1':
             hp, rpm = float(args_list[1]), float(args_list[2])
             torque = conversion_factors["HP_TO_TORQUE"](hp, rpm)
             print("--- Conversion Result ---")
             print(f"Horsepower: {hp} HP")
             print(f"RPM: {rpm} RPM")
             print(f"Torque: {torque:.4f} lb-ft")
-        elif len(args_list) == 3 and args_list[0] == '2':
+        elif mode == '2':
             torque, rpm = float(args_list[1]), float(args_list[2])
             hp = conversion_factors["TORQUE_TO_HP"](torque, rpm)
             print("--- Conversion Result ---")
@@ -757,17 +736,21 @@ def run_convert(args_list):
             print(f"RPM: {rpm} RPM")
             print(f"Horsepower: {hp:.4f} HP")
         elif len(args_list) == 3:
+            import fb_units
             value, from_unit, to_unit = args_list
-            value = float(value)
-            from_unit = from_unit.upper()
-            to_unit = to_unit.upper()
-            if from_unit in conversion_factors and to_unit in conversion_factors[from_unit]:
-                converted_value = conversion_factors[from_unit][to_unit](value)
-                print("--- Conversion Result ---")
-                print(f"Original Value: {value} {from_unit}")
-                print(f"Converted Value: {converted_value:.4f} {to_unit}")
-            else:
-                print("Unsupported conversion or units. Please check your input.")
+            try:
+                # fb_units.convert says WHICH unit it did not recognize and
+                # what else lives in that category; the old branch answered
+                # "Unsupported conversion or units" for every failure, which
+                # never told you which half was wrong.
+                converted_value = fb_units.convert(value, from_unit, to_unit)
+            except ValueError as e:
+                print(f"{e}")
+                return
+            frm, to = fb_units._norm(from_unit), fb_units._norm(to_unit)
+            print("--- Conversion Result ---")
+            print(f"Original Value: {float(value)} {frm} ({fb_units.label(frm)})")
+            print(f"Converted Value: {converted_value:.4f} {to} ({fb_units.label(to)})")
         else:
             print("Invalid conversion format. Use: <value> <from_unit> <to_unit> OR 1 <hp> <rpm> OR 2 <torque> <rpm>")
     except Exception as e:
