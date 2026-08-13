@@ -31,6 +31,7 @@ import tempfile
 import time
 import traceback
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 # Third-party libraries
 import aiohttp
@@ -62,7 +63,6 @@ from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
 import fb_banner        # broadcast banner (shared house header)
 import pandas as pd
-import pytz
 from timezonefinder import TimezoneFinder
 from geopy.geocoders import Nominatim
 from PIL import Image
@@ -629,35 +629,71 @@ async def run_forecast(args):
         print(f"An error occurred: {str(e)}")
 
 # --- Time Command ---
-def run_worldtimes(args):
-    print(f"--- World Times ---")
-    utc_now = pytz.utc.localize(datetime.utcnow())
-    
-    us_timezones = {
-        "Hawaii": "Pacific/Honolulu", "Alaska": "America/Anchorage",
-        "Pacific": "America/Los_Angeles", "Mountain": "America/Denver",
-        "Central": "America/Chicago", "Eastern": "America/New_York"
-    }
-    international_timezones = {
-        "London": "Europe/London", "Berlin": "Europe/Berlin",
-        "Tokyo": "Asia/Tokyo", "Sydney": "Australia/Sydney",
-        "Tehran (Iran)": "Asia/Tehran", "Jerusalem (Israel)": "Asia/Jerusalem",
-        "Moscow": "Europe/Moscow", "Beijing": "Asia/Shanghai"
-    }
-    
-    all_times = {}
-    for region, timezone_str in us_timezones.items():
-        timezone = pytz.timezone(timezone_str)
-        local_time = utc_now.astimezone(timezone)
-        all_times[f"{region} (US)"] = local_time.strftime('%H:%M:%S')
+US_TIMEZONES = {
+    "Hawaii": "Pacific/Honolulu", "Alaska": "America/Anchorage",
+    "Pacific": "America/Los_Angeles", "Mountain": "America/Denver",
+    "Central": "America/Chicago", "Eastern": "America/New_York"
+}
+INTERNATIONAL_TIMEZONES = {
+    "London": "Europe/London", "Berlin": "Europe/Berlin",
+    "Tokyo": "Asia/Tokyo", "Sydney": "Australia/Sydney",
+    "Tehran (Iran)": "Asia/Tehran", "Jerusalem (Israel)": "Asia/Jerusalem",
+    "Moscow": "Europe/Moscow", "Beijing": "Asia/Shanghai"
+}
 
-    for city, timezone_str in international_timezones.items():
-        timezone = pytz.timezone(timezone_str)
-        local_time = utc_now.astimezone(timezone)
-        all_times[city] = local_time.strftime('%H:%M:%S')
-    
-    for name, time_str in all_times.items():
-        print(f"{name:<20} {time_str}")
+
+def _utc_offset_str(dt):
+    """'UTC', 'UTC-4', 'UTC+3:30' for a tz-aware datetime. Minutes only when
+    non-zero, because several zones (Tehran, Kabul, Chatham) are not on the hour."""
+    total = int((dt.utcoffset() or timedelta(0)).total_seconds())
+    if total == 0:
+        return "UTC"
+    h, m = divmod(abs(total) // 60, 60)
+    return f"UTC{'+' if total > 0 else '-'}{h}" + (f":{m:02d}" if m else "")
+
+
+def run_worldtimes(args):
+    print("--- World Times ---")
+    utc_now = datetime.now(timezone.utc)
+
+    # --- ZULU ---------------------------------------------------------------------
+    # Zulu is UTC and has no seasonal shift, ever. That is worth stating on the face
+    # of the tool rather than leaving implied, because the usual way to get it wrong
+    # is to read a London clock as the reference: the UK is on GMT (= UTC) only from
+    # late October to late March and on BST (UTC+1) the rest of the year. Every zone
+    # below therefore carries its CURRENT offset, and any zone actually sitting on
+    # 00:00 right now is marked -- so London earns the mark in winter and loses it in
+    # summer, which is the whole point.
+    cycle = utc_now.replace(minute=0, second=0, microsecond=0)
+    cycle = cycle.replace(hour=(cycle.hour // 6) * 6)
+    nxt = cycle + timedelta(hours=6)
+    to_next = int((nxt - utc_now).total_seconds())
+
+    # Derive the label column from the longest label actually present, so adding a
+    # city to either dict above can't quietly break the alignment.
+    w = max(len(n) for n in (*US_TIMEZONES, *INTERNATIONAL_TIMEZONES, "Synoptic cycle"))
+
+    zulu_dtg = f"{utc_now:%d/%H%MZ}"
+    cycle_txt = f"{cycle:%d/%H}Z"
+    next_txt = (f"next {nxt:%d/%H}Z in "
+                f"{to_next // 3600:02d}:{to_next % 3600 // 60:02d}")
+
+    print()
+    print("ZULU / UTC")
+    print(f"  {'Zulu':<{w}} {zulu_dtg:<12}"
+          f"({utc_now:%a %d %b %Y}, {utc_now:%H:%M:%S}Z)")
+    print(f"  {'DTG':<{w}} {utc_now:%Y%m%d%H}")
+    print(f"  {'Synoptic cycle':<{w}} {cycle_txt:<12}{next_txt}")
+
+    for heading, zones in (("US", US_TIMEZONES),
+                           ("INTERNATIONAL", INTERNATIONAL_TIMEZONES)):
+        print()
+        print(heading)
+        for name, tz_name in zones.items():
+            local = utc_now.astimezone(ZoneInfo(tz_name))
+            off = _utc_offset_str(local)
+            print(f"  {name:<{w}} {local:%H:%M:%S}  {local.tzname():<5} {off:<8}"
+                  .rstrip() + ("  = Zulu" if off == "UTC" else ""))
 
 # --- Convert Command ---
 conversion_factors = {

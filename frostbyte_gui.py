@@ -779,7 +779,8 @@ PLAIN_ENGLISH = {
     "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
     "State Alerts List": "A text list of active alerts for a state.",
     "Point Forecast": "The plain forecast for a city, ZIP or coordinates.",
-    "World Times / Clock": "Current time in time zones around the world (and UTC/Zulu).",
+    "World Times / Clock": "Zulu time, DTG and the current synoptic cycle, plus the "
+                           "time in zones around the world with their offsets.",
     "Unit Converter": "Convert between weather units (temperature, wind, pressure, distance).",
 }
 
