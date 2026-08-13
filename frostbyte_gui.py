@@ -62,7 +62,7 @@ try:
 except Exception:
     def _wrap_command(cmd, **_kw):
         return list(cmd)
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # matplotlib must resolve its Qt binding to PyQt6 for the embedded skew-T canvas.
 os.environ.setdefault("QT_API", "pyqt6")
@@ -867,8 +867,9 @@ TAB_HINTS = {
                          "what that view looks like right now.",
     "Preview": "Preview — finished maps and animation loops land here; use the player "
                "controls to step, loop or export frames.",
-    "Utilities": "Utilities — housekeeping and one-off tools that sit outside the map "
-                 "products.",
+    "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
+                 "discussions, buoys and ships), the feed-status board, the desk "
+                 "calculators, and housekeeping for the cache and output folders.",
     "Guides": "Guides — the Weather School course plus the reading guides for satellite "
               "RGB products, radio weather and bathymetry.",
     "Settings": "Settings — API keys, defaults and preferences. Nothing here renders a map.",
@@ -1309,7 +1310,75 @@ SCRIPT_FILES = {
     # unreviewed path runs inside the poster script instead.
     "city_discussion": "city_discussion.py",
     "tc_recon": "tc_recon.py",
+    # Text products, marine observations and the feed-status board. Deliberately
+    # a separate CLI from main_cli: frostbyte.py imports cartopy, geopandas and
+    # matplotlib at module scope, which is four seconds of nothing before an
+    # 8 KB forecast discussion can come back.
+    "wx_text": "wx_text.py",
+    "location_watch": "location_watch.py",
+    "adeck_watch": "adeck_watch.py",
 }
+
+# --- Utilities menus --------------------------------------------------------
+# The NWS text products worth putting in a menu, and what they are. Any PIL the
+# NWS issues works — the combo is editable — so this is the common set, not a
+# whitelist. Kept beside the GUI rather than imported from wx_text so building
+# the tab never depends on the fetch layer being importable.
+_NWS_PILS = [
+    ("AFD", "Area Forecast Discussion — the reasoning behind the forecast"),
+    ("HWO", "Hazardous Weather Outlook — days 1-7 hazards"),
+    ("SPS", "Special Weather Statement — sub-warning hazards now"),
+    ("NOW", "Short Term Forecast — the next few hours"),
+    ("ZFP", "Zone Forecast Product — the worded public forecast"),
+    ("LSR", "Local Storm Report — what was observed on the ground"),
+    ("PNS", "Public Information Statement — surveys, records, notices"),
+    ("CLI", "Daily Climate Report — yesterday against the record"),
+    ("RWR", "Regional Weather Roundup — a state's obs in one table"),
+    ("RTP", "Regional Temperature/Precipitation table"),
+    ("FWF", "Fire Weather Forecast"),
+    ("ESF", "Hydrologic Outlook"),
+    ("FFA", "Flood Watch"),
+    ("SVS", "Severe Weather Statement — follow-ups on live warnings"),
+    ("TCD", "Tropical Cyclone Discussion (NHC/CPHC)"),
+    ("TCP", "Tropical Cyclone Public Advisory"),
+    ("TCM", "Tropical Cyclone Forecast/Advisory — the numbers"),
+    ("TWO", "Tropical Weather Outlook — 7-day formation odds"),
+    ("TWD", "Tropical Weather Discussion — the whole basin"),
+]
+_MARINE_PILS = [
+    ("CWF", "Coastal Waters Forecast"),
+    ("NSH", "Nearshore Marine Forecast"),
+    ("OFF", "Offshore Waters Forecast"),
+    ("HSF", "High Seas Forecast"),
+    ("MIM", "Marine Interpretation Message"),
+    ("SMW", "Special Marine Warning"),
+    ("MWS", "Marine Weather Statement"),
+]
+
+# Zones offered in the time card. 'local' resolves at conversion time to
+# whatever the workstation is set to, which is the one people want most and the
+# one an IANA list cannot name. The rest are the ones a US forecaster with an
+# overseas beat actually reaches for; the combo is editable for the others.
+_TIMEZONE_CHOICES = [
+    "local", "UTC", "US/Eastern", "US/Central", "US/Mountain", "US/Pacific",
+    "US/Alaska", "Pacific/Honolulu", "Europe/London", "Europe/Berlin",
+    "Asia/Tokyo", "Asia/Manila", "Asia/Dubai", "Australia/Sydney",
+]
+
+try:
+    import fb_units
+    _UNIT_CATEGORIES = fb_units.categories()
+except Exception:                                            # noqa: BLE001
+    fb_units = None
+    _UNIT_CATEGORIES = {}
+
+# The desk math behind the calculator cards. Imported directly, not shelled
+# out to: it is pure stdlib arithmetic with no network and no matplotlib, so a
+# heat index answers in the time it takes to click the button.
+try:
+    import fb_wxmath
+except Exception:                                            # noqa: BLE001
+    fb_wxmath = None
 
 # The output root as it stood at import. Settings → Output folder can move it
 # mid-session, so anything that RUNS later must read fb_paths.OUTPUT_DIR rather
@@ -5678,6 +5747,27 @@ class WeatherLauncherApp(QMainWindow):
             ("Point Forecast", "Utilities", None, "on_run_forecast"),
             ("World Times / Clock", "Utilities", None, "on_run_utc"),
             ("Unit Converter", "Utilities", None, "on_run_convert"),
+            ("Pilot Reports (PIREP)", "Utilities", "pirep_icao", "on_run_pirep"),
+            ("Forecast Discussion (AFD) & NWS Text", "Utilities",
+             "nwstext_type", "on_run_nws_text"),
+            ("Buoy Observations", "Utilities", "buoy_station", "on_run_buoy"),
+            ("Ship Observations", "Utilities", "ship_near", "on_run_ship"),
+            ("Marine Forecast (Coastal / Offshore / High Seas)", "Utilities",
+             "marine_type", "on_run_marine"),
+            ("Sounding Availability (RAOB)", "Utilities", "raob_cycle",
+             "on_run_raob"),
+            ("Data Status — is the run up yet?", "Utilities", "status_filter",
+             "on_run_datastatus"),
+            ("Weather Calculator (heat index, density altitude)", "Utilities",
+             "calc_temp", "on_calc_weather"),
+            ("Wind Components (head / cross)", "Utilities", "windc_heading",
+             "on_calc_wind"),
+            ("Range & Bearing", "Utilities", "nav_from", "on_calc_nav"),
+            ("Coordinate Converter (DD / DMS / MGRS)", "Utilities",
+             "coord_in", "on_calc_coords"),
+            ("Time & DTG Converter", "Utilities", "dtg_in", "on_calc_time"),
+            ("Cache & Output Housekeeping", "Utilities", None, "on_cache_scan"),
+            ("Location Watches", "Utilities", "watch_name", "on_watch_list"),
         ]
         for title, tab, anchor_attr, handler in STATIC:
             anchor = getattr(self, anchor_attr, None) if anchor_attr else None
@@ -5817,6 +5907,13 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_forecast": "Point Forecast",
         "on_run_utc":      "World Times / Clock",
         "on_run_convert":  "Unit Converter",
+        "on_run_pirep":    "Pilot Reports (PIREP)",
+        "on_run_nws_text": "Forecast Discussion (AFD) & NWS Text",
+        "on_run_buoy":     "Buoy Observations",
+        "on_run_ship":     "Ship Observations",
+        "on_run_marine":   "Marine Forecast (Coastal / Offshore / High Seas)",
+        "on_run_raob":     "Sounding Availability (RAOB)",
+        "on_run_datastatus": "Data Status — is the run up yet?",
     }
 
     def _install_recent_tracking(self):
@@ -15766,61 +15863,370 @@ class WeatherLauncherApp(QMainWindow):
     # Utilities tab
     # ----------------------------------------------------------------------
     def setup_utilities_tab(self):
+        """Text products, observations, desk calculators and housekeeping.
+
+        This was a two-column grid of seven one-line cells, all of them network
+        fetches, and the tab's own description promised housekeeping tools it
+        did not have. It is now grouped into cards by what you are actually
+        doing — flying, forecasting, going to sea, checking whether the data is
+        even there, working out a number, or cleaning up after the app.
+
+        The calculators do NOT spawn jobs. Everything else here shells out to a
+        script and lands in the preview deck, but a heat index is four
+        milliseconds of arithmetic and waiting four seconds for a Python
+        interpreter to answer it would be absurd, so those compute inline and
+        write their answer into the card."""
         page = self._tab_pages["Utilities"]
         lay = page.layout()
-        grid_w = QWidget()
-        g = QGridLayout(grid_w)
-        lay.addWidget(grid_w)
-        lay.addStretch(1)
 
-        def _cell(row, col):
-            cw = QWidget()
-            h = QHBoxLayout(cw)
-            h.setContentsMargins(5, 5, 5, 5)
-            g.addWidget(cw, row, col)
+        def _card(title, hint=None):
+            card = QFrame(); card.setObjectName("Card")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(10, 8, 10, 8)
+            v.addWidget(_section_header(title, hint))
+            lay.addWidget(card)
+            return v
+
+        def _row(parent, tag=None, tag_width=118):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 3, 0, 3)
+            h.setSpacing(6)
+            if tag is not None:
+                lab = _bold(tag); lab.setFixedWidth(tag_width)
+                h.addWidget(lab)
+            parent.addWidget(w)
             return h
 
-        h = _cell(0, 0)
-        h.addWidget(_bold("METAR"))
-        self.metar_icao = _entry("ICAO"); h.addWidget(self.metar_icao, 1)
-        self.metar_hours = _entry("Hours", width=80); h.addWidget(self.metar_hours)
+        def _readout(parent, lines=3, hint=""):
+            """The answer panel on a calculator card: monospace, read-only,
+            selectable — a number you cannot copy is half a tool."""
+            box = QPlainTextEdit()
+            box.setReadOnly(True)
+            box.setObjectName("Terminal")
+            box.setFixedHeight(18 * lines + 12)
+            if hint:
+                box.setPlaceholderText(hint)
+            parent.addWidget(box)
+            return box
+
+        # ==================================================================
+        # Aviation
+        # ==================================================================
+        av = _card("Aviation",
+                   "Observations and forecasts for a field. PIREPs are the "
+                   "observational leg — voluntary, so an empty answer is a "
+                   "real answer, not a broken feed.")
+
+        h = _row(av, "METAR")
+        self.metar_icao = _entry("ICAO", width=150); h.addWidget(self.metar_icao)
+        self.metar_hours = _entry("Hours back", width=90); h.addWidget(self.metar_hours)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_metar, width=60))
 
-        h = _cell(1, 0)
-        h.addWidget(_bold("TAF"))
-        self.taf_icao = _entry("ICAO"); h.addWidget(self.taf_icao, 1)
+        h = _row(av, "TAF")
+        self.taf_icao = _entry("ICAO", width=150); h.addWidget(self.taf_icao)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_taf, width=60))
 
-        h = _cell(2, 0)
-        h.addWidget(_bold("AIRMET/SIGMET"))
-        self.mets_icao = _entry("ICAO"); h.addWidget(self.mets_icao, 1)
+        h = _row(av, "AIRMET/SIGMET")
+        self.mets_icao = _entry("ICAO", width=150); h.addWidget(self.mets_icao)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_mets, width=60))
 
-        # (Radar moved to the Regional Maps tab, under the Satellite card.)
+        h = _row(av, "PIREP")
+        self.pirep_icao = _entry("ICAO", width=150); h.addWidget(self.pirep_icao)
+        self.pirep_radius = _entry("nm", width=70, text="200"); h.addWidget(self.pirep_radius)
+        self.pirep_age = _entry("hours", width=70, text="3"); h.addWidget(self.pirep_age)
+        self.pirep_decode = _switch("Decode")
+        self.pirep_decode.setChecked(True)
+        self.pirep_decode.setToolTip("Add a plain-language line under each "
+                                     "report: level, aircraft, turbulence, "
+                                     "icing, sky")
+        h.addWidget(self.pirep_decode)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_pirep, width=60))
 
-        h = _cell(0, 1)
-        h.addWidget(_bold("NWS Alerts"))
-        self.alerts_state = _entry("State (GA)"); h.addWidget(self.alerts_state, 1)
+        # ==================================================================
+        # NWS text
+        # ==================================================================
+        nt = _card("National Weather Service text",
+                   "The worded products, including the discussion the forecast "
+                   "came out of. Any three-letter PIL works — the menu is the "
+                   "common ones, not the limit.")
+
+        h = _row(nt, "Alerts")
+        self.alerts_state = _entry("State (GA)", width=150); h.addWidget(self.alerts_state)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_alerts, width=60))
 
-        h = _cell(1, 1)
-        h.addWidget(_bold("NWS Forecast"))
-        self.forecast_loc = _entry("City, ZIP, ICAO, lat/lon"); h.addWidget(self.forecast_loc, 1)
+        h = _row(nt, "Point forecast")
+        self.forecast_loc = _entry("City, ZIP, ICAO, lat/lon", width=320)
+        h.addWidget(self.forecast_loc)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_forecast, width=60))
 
-        h = _cell(2, 1)
-        h.addWidget(_bold("World Times"))
+        h = _row(nt, "Office product")
+        self.nwstext_type = _combo(
+            [f"{code} — {blurb.split(' — ')[0]}" for code, blurb in _NWS_PILS],
+            width=300, editable=True)
+        self.nwstext_type.setToolTip("Product type (PIL). Editable — type any "
+                                     "three-letter PIL the NWS issues.")
+        h.addWidget(self.nwstext_type)
+        self.nwstext_office = _entry("Office (FFC)", width=110)
+        self.nwstext_office.setToolTip("Issuing office, e.g. FFC for Peachtree "
+                                       "City. Leave blank for the newest from "
+                                       "any office.")
+        h.addWidget(self.nwstext_office)
+        self.nwstext_count = _entry("#", width=48, text="1")
+        self.nwstext_count.setToolTip("How many of the most recent to fetch")
+        h.addWidget(self.nwstext_count)
+        h.addStretch(1)
+        h.addWidget(_btn("Offices…", self.on_list_nws_offices, width=88,
+                         kind="outline"))
+        h.addWidget(_btn("Run", self.on_run_nws_text, width=60))
+
+        # ==================================================================
+        # Marine
+        # ==================================================================
+        mr = _card("Marine",
+                   "Surface truth at sea. Buoys were only ever plotted on maps "
+                   "and ship reports were not in the app at all — offshore they "
+                   "are often the only observation between the coast and the "
+                   "satellite.")
+
+        h = _row(mr, "Buoy obs")
+        self.buoy_station = _entry("Station (41008)", width=140)
+        h.addWidget(self.buoy_station)
+        h.addWidget(QLabel("or near"))
+        self.buoy_near = _entry("lat,lon · DMS · MGRS", width=280)
+        h.addWidget(self.buoy_near)
+        self.buoy_radius = _entry("nm", width=64, text="200"); h.addWidget(self.buoy_radius)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_buoy, width=60))
+
+        h = _row(mr, "Ship obs")
+        self.ship_near = _entry("lat,lon · DMS · MGRS (blank = worldwide)", width=320)
+        h.addWidget(self.ship_near)
+        self.ship_radius = _entry("nm", width=64, text="300"); h.addWidget(self.ship_radius)
+        self.ship_hours = _entry("hours", width=64, text="2"); h.addWidget(self.ship_hours)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_ship, width=60))
+
+        h = _row(mr, "Marine forecast")
+        self.marine_type = _combo(
+            [f"{code} — {blurb.split(' — ')[0]}" for code, blurb in _MARINE_PILS],
+            width=300)
+        h.addWidget(self.marine_type)
+        self.marine_office = _entry("Office (AT2)", width=110)
+        self.marine_office.setToolTip("High seas: AT1/AT2 Atlantic, EP1/EP2 "
+                                      "Pacific, NP north Pacific. Coastal and "
+                                      "nearshore: the coastal WFO.")
+        h.addWidget(self.marine_office)
+        h.addStretch(1)
+        h.addWidget(_btn("Offices…", self.on_list_marine_offices, width=88,
+                         kind="outline"))
+        h.addWidget(_btn("Run", self.on_run_marine, width=60))
+
+        # ==================================================================
+        # Upper air and feed status
+        # ==================================================================
+        du = _card("Upper air & data feeds",
+                   "What is actually on the wire. The whole radiosonde network "
+                   "no longer flies 00Z and 12Z, and a cycle rolling over on "
+                   "the clock is not the same event as its data landing.")
+
+        h = _row(du, "Soundings")
+        h.addWidget(QLabel("Cycle"))
+        self.raob_cycle = _combo(["auto", "00Z", "06Z", "12Z", "18Z"], width=90)
+        self.raob_cycle.setToolTip("auto picks the last main cycle that has "
+                                   "had time to post")
+        h.addWidget(self.raob_cycle)
+        h.addWidget(QLabel("— which sites have a sounding at this cycle"))
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_raob, width=60))
+
+        h = _row(du, "Data status")
+        self.status_filter = _entry("Filter (gfs,goes…) — blank for everything", width=320)
+        h.addWidget(self.status_filter)
+        h.addStretch(1)
+        h.addWidget(_btn("Check feeds", self.on_run_datastatus, width=104))
+
+        # ==================================================================
+        # Calculators — inline, no job spawned
+        # ==================================================================
+        wc = _card("Weather calculator",
+                   "Derived quantities, computed here as you ask for them. "
+                   "Fill in what you have; anything computable from it comes "
+                   "back, and anything that needs a field you left blank says "
+                   "so.")
+        h = _row(wc, "Observation")
+        self.calc_temp = _entry("Temp", width=76); h.addWidget(self.calc_temp)
+        self.calc_temp_unit = _combo(["°F", "°C"], width=62)
+        h.addWidget(self.calc_temp_unit)
+        self.calc_rh = _entry("RH %", width=70); h.addWidget(self.calc_rh)
+        h.addWidget(QLabel("or Td"))
+        self.calc_dewp = _entry("Dewpoint", width=86); h.addWidget(self.calc_dewp)
+        self.calc_wind = _entry("Wind", width=70); h.addWidget(self.calc_wind)
+        self.calc_wind_unit = _combo(["kt", "mph", "m/s"], width=66)
+        h.addWidget(self.calc_wind_unit)
+        h.addStretch(1)
+
+        h = _row(wc, "Pressure")
+        self.calc_alt = _entry("Altimeter", width=92)
+        self.calc_alt.setToolTip("Altimeter setting — inHg (29.92) or hPa "
+                                 "(1013); the units are told apart by size")
+        h.addWidget(self.calc_alt)
+        self.calc_elev = _entry("Elevation", width=92); h.addWidget(self.calc_elev)
+        self.calc_elev_unit = _combo(["ft", "m"], width=58)
+        h.addWidget(self.calc_elev_unit)
+        h.addStretch(1)
+        h.addWidget(_btn("Compute", self.on_calc_weather, width=88))
+        self.calc_out = _readout(wc, lines=8,
+                                 hint="Heat index, wind chill, wet bulb, dew "
+                                      "point / RH, station pressure, sea level "
+                                      "pressure, pressure and density altitude.")
+
+        wnd = _card("Wind components",
+                    "Head, tail and crosswind on a heading — runway, ship's "
+                    "course, or a firing line.")
+        h = _row(wnd, "Wind on")
+        h.addWidget(QLabel("Heading"))
+        self.windc_heading = _entry("090 or 09", width=84)
+        self.windc_heading.setToolTip("Runway designator (09, 27L) or a true "
+                                      "heading in degrees")
+        h.addWidget(self.windc_heading)
+        h.addWidget(QLabel("Wind"))
+        self.windc_dir = _entry("from °", width=80); h.addWidget(self.windc_dir)
+        h.addWidget(QLabel("at"))
+        self.windc_speed = _entry("speed", width=80); h.addWidget(self.windc_speed)
+        h.addStretch(1)
+        h.addWidget(_btn("Compute", self.on_calc_wind, width=88))
+        self.windc_out = _readout(wnd, lines=3,
+                                  hint="Component along the heading and across "
+                                       "it, with the side the crosswind is on.")
+
+        nav = _card("Position & navigation",
+                    "Range and bearing on the WGS84 ellipsoid, a position "
+                    "written every way anyone writes it, and MGRS.")
+        h = _row(nav, "Range/bearing")
+        self.nav_from = _entry("From: lat,lon · DMS · MGRS", width=300)
+        h.addWidget(self.nav_from)
+        self.nav_to = _entry("To: lat,lon · DMS · MGRS", width=300); h.addWidget(self.nav_to)
+        h.addStretch(1); h.addWidget(_btn("Compute", self.on_calc_nav, width=88))
+
+        h = _row(nav, "Point from")
+        self.dest_from = _entry("Start: lat,lon · DMS · MGRS", width=300)
+        h.addWidget(self.dest_from)
+        h.addWidget(QLabel("bearing"))
+        self.dest_bearing = _entry("°T", width=70); h.addWidget(self.dest_bearing)
+        h.addWidget(QLabel("range"))
+        self.dest_range = _entry("nm", width=80); h.addWidget(self.dest_range)
+        h.addStretch(1); h.addWidget(_btn("Compute", self.on_calc_dest, width=88))
+
+        h = _row(nav, "Convert a position")
+        self.coord_in = _entry("Any format — 33.75,-84.39 · 3345N08423W · "
+                               "18S UJ 234 064", width=420)
+        h.addWidget(self.coord_in)
+        h.addStretch(1); h.addWidget(_btn("Convert", self.on_calc_coords, width=88))
+        self.nav_out = _readout(nav, lines=6,
+                                hint="Decimal degrees, degrees-minutes, "
+                                     "degrees-minutes-seconds and MGRS, plus "
+                                     "range and bearing when you give two "
+                                     "points.")
+
+        tm = _card("Time & date-time groups",
+                   "World Times shows now. This converts an arbitrary time, "
+                   "reads and writes a DTG, and says which synoptic cycle a "
+                   "moment belongs to.")
+        h = _row(tm, "World times")
+        h.addWidget(QLabel("Current time in every zone the clock carries"))
         h.addStretch(1); h.addWidget(_btn("Show", self.on_run_utc, width=60))
 
-        h = _cell(3, 1)
-        h.addWidget(_bold("Convert"))
-        self.convert_val = _entry("Value", width=80); h.addWidget(self.convert_val)
-        self.convert_from = _entry("From", width=80); h.addWidget(self.convert_from)
-        self.convert_to = _entry("To", width=80); h.addWidget(self.convert_to)
-        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_convert, width=60))
+        h = _row(tm, "DTG / time")
+        self.dtg_in = _entry("131200ZAUG26 · 2026-08-13 12:00 · now", width=340)
+        h.addWidget(self.dtg_in)
+        h.addWidget(QLabel("in"))
+        self.dtg_zone = _combo(_TIMEZONE_CHOICES, default="local", width=190,
+                               editable=True)
+        self.dtg_zone.setToolTip("Zone to show alongside Zulu. Editable — any "
+                                 "IANA name works (Asia/Manila).")
+        h.addWidget(self.dtg_zone)
+        h.addStretch(1)
+        h.addWidget(_btn("Now", self.on_calc_time_now, width=62, kind="outline"))
+        h.addWidget(_btn("Convert", self.on_calc_time, width=88))
+        self.dtg_out = _readout(tm, lines=5,
+                                hint="Zulu, the zone you picked, the date-time "
+                                     "group, and the synoptic cycle it falls "
+                                     "in.")
 
-        g.setColumnStretch(0, 1)
-        g.setColumnStretch(1, 1)
+        cv = _card("Unit converter",
+                   "Every pair inside a category, both directions. The old "
+                   "three blank boxes could not tell you which units existed, "
+                   "and half the table only converted one way.")
+        h = _row(cv, "Convert")
+        self.convert_val = _entry("Value", width=110); h.addWidget(self.convert_val)
+        self.convert_cat = _combo(list(_UNIT_CATEGORIES), width=126,
+                                  on_change=self._on_convert_category)
+        h.addWidget(self.convert_cat)
+        self.convert_from = _combo(width=190); h.addWidget(self.convert_from)
+        h.addWidget(QLabel("→"))
+        self.convert_to = _combo(width=190); h.addWidget(self.convert_to)
+        h.addStretch(1)
+        h.addWidget(_btn("Swap", self.on_convert_swap, width=68, kind="outline"))
+        h.addWidget(_btn("Convert", self.on_run_convert, width=88))
+        self.convert_out = _readout(cv, lines=2,
+                                    hint="Pick a category and the two units "
+                                         "fill in with what that category has.")
+        self._on_convert_category(self.convert_cat.currentText())
+
+        # ==================================================================
+        # Housekeeping
+        # ==================================================================
+        hk = _card("Housekeeping",
+                   "This tab has always described itself as housekeeping and "
+                   "had none. Sizes are measured on demand — walking the trees "
+                   "takes a moment and is done off the UI thread.")
+        h = _row(hk, "Cache")
+        self.cache_out = QLabel("Not measured yet.")
+        self.cache_out.setStyleSheet(f"color:{C('text_muted')};")
+        h.addWidget(self.cache_out, 1)
+        h.addStretch(1)
+        h.addWidget(_btn("Measure", self.on_cache_scan, width=88, kind="outline"))
+        h.addWidget(_btn("Prune now", self.on_cache_prune, width=92))
+        h.addWidget(_btn("Open", self.on_open_cache_folder, width=64, kind="outline"))
+
+        h = _row(hk, "Output")
+        self.output_out = QLabel("Not measured yet.")
+        self.output_out.setStyleSheet(f"color:{C('text_muted')};")
+        h.addWidget(self.output_out, 1)
+        h.addStretch(1)
+        h.addWidget(_btn("Measure", self.on_output_scan, width=88, kind="outline"))
+        h.addWidget(_btn("Older than…", self.on_output_prune, width=104))
+        h.addWidget(_btn("Open", self._open_output_folder, width=64, kind="outline"))
+        self.house_out = _readout(hk, lines=6,
+                                  hint="Per-product breakdown lands here after "
+                                       "a measure.")
+
+        # ==================================================================
+        # Watches
+        # ==================================================================
+        wt = _card("Watches",
+                   "The threshold watchers, which until now could only be "
+                   "driven from a shell. These are cron entry points, not "
+                   "daemons — Check runs one pass right now.")
+        h = _row(wt, "Locations")
+        self.watch_name = _entry("Name", width=130); h.addWidget(self.watch_name)
+        self.watch_loc = _entry("lat,lon", width=170); h.addWidget(self.watch_loc)
+        self.watch_rule = _entry("Rule (high_temp>95)", width=190)
+        self.watch_rule.setToolTip("Threshold rule, e.g. high_temp>95, "
+                                   "wind_speed>25, pop>60. Vars lists them all.")
+        h.addWidget(self.watch_rule)
+        h.addStretch(1)
+        h.addWidget(_btn("Add", self.on_watch_add, width=60, kind="outline"))
+        h.addWidget(_btn("Vars", self.on_watch_vars, width=60, kind="outline"))
+        h.addWidget(_btn("List", self.on_watch_list, width=60, kind="outline"))
+        h.addWidget(_btn("Check now", self.on_watch_check, width=96))
+
+        h = _row(wt, "A-deck guidance")
+        self.adeck_storm = _entry("Storm ID (al062026)", width=170)
+        h.addWidget(self.adeck_storm)
+        h.addWidget(QLabel("— has this cycle's model guidance actually landed?"))
+        h.addStretch(1)
+        h.addWidget(_btn("Check", self.on_adeck_check, width=76))
+
+        lay.addStretch(1)
 
     def on_run_metar(self):
         icao = self.metar_icao.text().strip()
@@ -15959,15 +16365,675 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_utc(self):
         self._spawn_job([sys.executable, SCRIPT_FILES["main_cli"], "utc"])
 
-    def on_run_convert(self):
-        val = self.convert_val.text().strip()
-        from_unit = self.convert_from.text().strip()
-        to_unit = self.convert_to.text().strip()
-        if not val or not from_unit or not to_unit:
-            self._error("Value, from, and to units required.")
+    # ------------------------------------------------------------------
+    # Utilities: shared plumbing for the text tools
+    # ------------------------------------------------------------------
+    def _wx_text_job(self, *args):
+        """Run a wx_text.py subcommand as a job; stdout lands in the preview."""
+        script = SCRIPT_FILES.get("wx_text")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return None
+        return self._spawn_job([sys.executable, script,
+                                *[str(a) for a in args if a not in (None, "")]])
+
+    @staticmethod
+    def _pil_code(combo):
+        """'AFD — Area Forecast Discussion' -> 'AFD'. The combo is editable, so
+        a bare PIL typed in by hand has to survive this too."""
+        text = (combo.currentText() if hasattr(combo, "currentText")
+                else str(combo)).strip()
+        return (text.split("—")[0].strip() or text).upper()
+
+    def _field_num(self, entry, label, default=None, required=False):
+        """A number out of a text box, or None. Raises ValueError with the field
+        NAMED — 'enter a number for Elevation' beats 'invalid literal'."""
+        raw = entry.text().strip() if hasattr(entry, "text") else str(entry)
+        if not raw:
+            if required:
+                raise ValueError(f"{label} is required")
+            return default
+        try:
+            return float(raw)
+        except ValueError:
+            raise ValueError(f"{label}: {raw!r} is not a number") from None
+
+    # ------------------------------------------------------------------
+    # Utilities: aviation / NWS text / marine / feeds
+    # ------------------------------------------------------------------
+    def on_run_pirep(self):
+        icao = self.pirep_icao.text().strip().upper()
+        if not icao or not self.validate_icao(icao):
+            self._error("Valid ICAO required, e.g. KATL.")
             return
-        cmd = [sys.executable, SCRIPT_FILES["main_cli"], "convert", val, from_unit, to_unit]
-        self._spawn_job(cmd)
+        try:
+            radius = self._field_num(self.pirep_radius, "Radius", 200.0)
+            age = self._field_num(self.pirep_age, "Hours", 3.0)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        args = ["pirep", icao, "--radius", f"{radius:g}", "--age", f"{age:g}"]
+        if self.pirep_decode.isChecked():
+            args.append("--decode")
+        self._wx_text_job(*args)
+
+    def on_run_nws_text(self):
+        pil = self._pil_code(self.nwstext_type)
+        if not re.match(r'^[A-Z]{3}$', pil):
+            self._error("A product type is a three-letter PIL, e.g. AFD.")
+            return
+        try:
+            count = int(self._field_num(self.nwstext_count, "Count", 1.0))
+        except ValueError as e:
+            self._error(str(e))
+            return
+        office = self.nwstext_office.text().strip().upper()
+        self._wx_text_job("product", pil, *(["--office", office] if office else []),
+                          "--count", max(1, count))
+
+    def on_list_nws_offices(self):
+        pil = self._pil_code(self.nwstext_type)
+        if not re.match(r'^[A-Z]{3}$', pil):
+            self._error("Pick or type a product type first, e.g. AFD.")
+            return
+        self._wx_text_job("product", pil, "--list-offices")
+
+    def on_run_buoy(self):
+        station = self.buoy_station.text().strip().upper()
+        near = self.buoy_near.text().strip()
+        if not station and not near:
+            self._error("Give a buoy station (41008) or a position to search "
+                        "near.\n\nA station is five characters; the position "
+                        "takes lat/lon, DMS or MGRS.")
+            return
+        if station:
+            self._wx_text_job("buoy", "--station", station, "--count", 30)
+            return
+        try:
+            radius = self._field_num(self.buoy_radius, "Radius", 200.0)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        self._wx_text_job("buoy", "--near", near, "--radius", f"{radius:g}")
+
+    def on_run_ship(self):
+        try:
+            radius = self._field_num(self.ship_radius, "Radius", 300.0)
+            hours = int(self._field_num(self.ship_hours, "Hours", 2.0))
+        except ValueError as e:
+            self._error(str(e))
+            return
+        near = self.ship_near.text().strip()
+        args = ["ship", "--hours", max(1, min(24, hours))]
+        if near:
+            args += ["--near", near, "--radius", f"{radius:g}"]
+        self._wx_text_job(*args)
+
+    def on_run_marine(self):
+        pil = self._pil_code(self.marine_type)
+        office = self.marine_office.text().strip().upper()
+        self._wx_text_job("marine", "--type", pil,
+                          *(["--office", office] if office else []))
+
+    def on_list_marine_offices(self):
+        self._wx_text_job("marine", "--type", self._pil_code(self.marine_type),
+                          "--list-offices")
+
+    def on_run_raob(self):
+        cycle = self.raob_cycle.currentText().strip()
+        args = ["raob"]
+        if cycle and cycle.lower() != "auto":
+            args += ["--cycle", cycle.rstrip("Zz")]
+        self._wx_text_job(*args)
+
+    def on_run_datastatus(self):
+        only = self.status_filter.text().strip()
+        self._wx_text_job("status", *(["--only", only] if only else []))
+
+    # ------------------------------------------------------------------
+    # Utilities: calculators. These do their own arithmetic and write into
+    # the card — no job, no subprocess, no preview slide.
+    # ------------------------------------------------------------------
+    def _calc_guard(self):
+        if fb_wxmath is None:
+            self._error("fb_wxmath.py is missing, so the calculators can't "
+                        "run. Everything else on this tab still works.")
+            return False
+        return True
+
+    def on_calc_weather(self):
+        """Everything derivable from what was filled in, and nothing more.
+
+        The design point: partial input is the normal case. A METAR gives you
+        temperature, dew point and altimeter but not elevation; a forecast
+        gives temperature and RH and no pressure at all. So each block is
+        attempted independently and the ones that lack a field say which field
+        they lack, rather than the whole card refusing."""
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        out = []
+        try:
+            temp = self._field_num(self.calc_temp, "Temperature")
+            rh = self._field_num(self.calc_rh, "RH")
+            dewp = self._field_num(self.calc_dewp, "Dew point")
+            wind = self._field_num(self.calc_wind, "Wind")
+            alt = self._field_num(self.calc_alt, "Altimeter")
+            elev = self._field_num(self.calc_elev, "Elevation")
+        except ValueError as e:
+            self.calc_out.setPlainText(str(e))
+            return
+
+        in_f = self.calc_temp_unit.currentText().endswith("F")
+        temp_c = temp_f = None
+        if temp is not None:
+            temp_c = W.f_to_c(temp) if in_f else temp
+            temp_f = temp if in_f else W.c_to_f(temp)
+
+        # Humidity: RH and dew point are two ways of saying the same thing, so
+        # whichever one you gave produces the other.
+        if temp_c is not None and rh is None and dewp is not None:
+            dewp_c = W.f_to_c(dewp) if in_f else dewp
+            rh = W.rh_from_dewpoint(temp_c, dewp_c)
+            out.append(f"Relative humidity   {rh:.0f} %   (from T and Td)")
+        elif temp_c is not None and rh is not None:
+            dewp_c = W.dewpoint_c(temp_c, rh)
+            out.append(f"Dew point           {W.c_to_f(dewp_c):.1f} °F / "
+                       f"{dewp_c:.1f} °C")
+
+        if temp_f is not None and rh is not None:
+            wind_mph = None
+            if wind is not None:
+                unit = self.calc_wind_unit.currentText()
+                wind_mph = (wind * 1.15078 if unit == "kt"
+                            else wind * 2.23694 if unit == "m/s" else wind)
+            feels, which, note = W.apparent_temp(temp_f, rh, wind_mph or 0.0)
+            tail = f"   ({note})" if note else ""
+            out.append(f"Feels like          {feels:.1f} °F / "
+                       f"{W.f_to_c(feels):.1f} °C   [{which}]{tail}")
+            if wind_mph is None and temp_f <= 50:
+                out.append("                    (wind chill needs a wind speed)")
+            tw, tw_note = W.wet_bulb_c(temp_c, rh)
+            tail = f"   ({tw_note})" if tw_note else ""
+            out.append(f"Wet bulb            {W.c_to_f(tw):.1f} °F / "
+                       f"{tw:.1f} °C{tail}")
+        elif temp is not None:
+            out.append("Humidity            give RH or a dew point for heat "
+                       "index and wet bulb")
+
+        # Pressure block. The altimeter box takes inHg or hPa and tells them
+        # apart by size: nothing is 29 hPa and nothing is 1013 inHg.
+        if alt is not None:
+            alt_hpa = alt if alt > 200 else W.inhg_to_hpa(alt)
+            alt_inhg = W.hpa_to_inhg(alt_hpa)
+            out.append(f"Altimeter           {alt_inhg:.2f} inHg / "
+                       f"{alt_hpa:.1f} hPa")
+            if elev is not None:
+                elev_m = (W.ft_to_m(elev)
+                          if self.calc_elev_unit.currentText() == "ft" else elev)
+                elev_ft = elev if self.calc_elev_unit.currentText() == "ft" \
+                    else W.m_to_ft(elev)
+                stn_hpa = W.altimeter_to_station(alt_hpa, elev_m)
+                out.append(f"Station pressure    {W.hpa_to_inhg(stn_hpa):.2f} "
+                           f"inHg / {stn_hpa:.1f} hPa")
+                pa = W.pressure_altitude_ft(alt_inhg, elev_ft)
+                out.append(f"Pressure altitude   {pa:,.0f} ft")
+                if temp_f is not None:
+                    da = W.density_altitude_ft(W.hpa_to_inhg(stn_hpa), temp_f)
+                    out.append(f"Density altitude    {da:,.0f} ft"
+                               f"   ({da - elev_ft:+,.0f} ft on the field)")
+                    slp = W.sea_level_pressure(stn_hpa, elev_m, temp_c)
+                    out.append(f"Sea level pressure  {slp:.1f} hPa   "
+                               f"(current-temperature reduction, not the "
+                               f"12-hour mean the METAR uses)")
+                else:
+                    out.append("Density altitude    needs a temperature")
+            else:
+                out.append("Station pressure    needs a field elevation")
+        if not out:
+            out = ["Fill in what you have — a temperature alone gets you a dew "
+                   "point,\nadd RH for heat index and wet bulb, add altimeter "
+                   "and elevation for\npressure and density altitude."]
+        self.calc_out.setPlainText("\n".join(out))
+
+    def on_calc_wind(self):
+        if not self._calc_guard():
+            return
+        raw = self.windc_heading.text().strip().upper()
+        # A runway designator is its heading in tens of degrees: 09 is 090,
+        # 27L is 270. Anything three digits or more is already a heading.
+        m = re.match(r'^(\d{1,2})[LRC]?$', raw)
+        heading = float(m.group(1)) * 10.0 if m else None
+        if heading is None:
+            try:
+                heading = self._field_num(self.windc_heading, "Heading",
+                                          required=True)
+            except ValueError as e:
+                self.windc_out.setPlainText(str(e))
+                return
+        try:
+            wdir = self._field_num(self.windc_dir, "Wind direction", required=True)
+            wspd = self._field_num(self.windc_speed, "Wind speed", required=True)
+        except ValueError as e:
+            self.windc_out.setPlainText(str(e))
+            return
+        r = fb_wxmath.wind_components(heading, wdir, wspd)
+        self.windc_out.setPlainText(
+            f"Heading {heading:03.0f}°, wind {wdir:03.0f}° at {wspd:g}\n"
+            f"{r['along_label'].capitalize():<10} {r['along_mag']:6.1f}\n"
+            f"Crosswind  {r['cross_mag']:6.1f}   {r['cross_label']}")
+
+    def on_calc_nav(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat1, lon1 = W.parse_latlon(self.nav_from.text())
+            lat2, lon2 = W.parse_latlon(self.nav_to.text())
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        r = W.great_circle(lat1, lon1, lat2, lon2)
+        self.nav_out.setPlainText(
+            f"From  {W.format_dd(lat1, lon1)}   ({W.format_dms(lat1, lon1)})\n"
+            f"To    {W.format_dd(lat2, lon2)}   ({W.format_dms(lat2, lon2)})\n"
+            f"Range   {r['nm']:,.1f} nm   {r['km']:,.1f} km   {r['sm']:,.1f} sm\n"
+            f"Bearing {r['initial_bearing']:05.1f}°T leaving, "
+            f"{r['final_bearing']:05.1f}°T arriving\n"
+            f"({r['method']})")
+
+    def on_calc_dest(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat, lon = W.parse_latlon(self.dest_from.text())
+            brg = self._field_num(self.dest_bearing, "Bearing", required=True)
+            rng = self._field_num(self.dest_range, "Range", required=True)
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        dlat, dlon = W.destination_point(lat, lon, brg, rng)
+        mgrs = self._safe_mgrs(dlat, dlon)
+        self.nav_out.setPlainText(
+            f"From    {W.format_dd(lat, lon)}\n"
+            f"Along   {brg:05.1f}°T for {rng:g} nm\n"
+            f"Arrive  {W.format_dd(dlat, dlon)}\n"
+            f"        {W.format_dms(dlat, dlon)}\n"
+            f"        {W.format_ddm(dlat, dlon)}\n"
+            f"        {mgrs}")
+
+    def on_calc_coords(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat, lon = W.parse_latlon(self.coord_in.text())
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        self.nav_out.setPlainText(
+            f"Decimal degrees   {W.format_dd(lat, lon)}\n"
+            f"Deg-min           {W.format_ddm(lat, lon)}\n"
+            f"Deg-min-sec       {W.format_dms(lat, lon)}\n"
+            f"MGRS              {self._safe_mgrs(lat, lon)}\n"
+            f"UTM zone          {W.utm_zone(lat, lon)}")
+
+    @staticmethod
+    def _safe_mgrs(lat, lon):
+        """MGRS or the reason there isn't one — the polar caps use UPS, which
+        this does not implement, and saying so beats an empty field."""
+        try:
+            return fb_wxmath.to_mgrs(lat, lon)
+        except Exception as e:                               # noqa: BLE001
+            return f"(no MGRS: {e})"
+
+    def on_calc_time_now(self):
+        self.dtg_in.setText("now")
+        self.on_calc_time()
+
+    def on_calc_time(self):
+        """Read a time in any of the forms it gets written and show them all."""
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        raw = self.dtg_in.text().strip()
+        now = datetime.now(timezone.utc)
+        when = None
+        if not raw or raw.lower() in ("now", "n"):
+            when = now
+        else:
+            try:
+                when = W.parse_dtg(raw)
+            except ValueError:
+                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H%M",
+                            "%Y%m%d%H%M", "%Y%m%d %H%M", "%H:%M", "%H%M"):
+                    try:
+                        parsed = datetime.strptime(raw, fmt)
+                        if fmt in ("%H:%M", "%H%M"):
+                            parsed = parsed.replace(year=now.year,
+                                                    month=now.month, day=now.day)
+                        when = parsed.replace(tzinfo=timezone.utc)
+                        break
+                    except ValueError:
+                        continue
+        if when is None:
+            self.dtg_out.setPlainText(
+                f"Couldn't read {raw!r}.\nTry a DTG (131200ZAUG26), a "
+                f"timestamp (2026-08-13 12:00), a bare time (1200), or 'now'.")
+            return
+
+        zone_name = self.dtg_zone.currentText().strip() or "local"
+        try:
+            if zone_name.lower() == "local":
+                local = when.astimezone()
+                zone_label = local.tzname() or "local"
+            else:
+                from zoneinfo import ZoneInfo
+                local = when.astimezone(ZoneInfo(zone_name))
+                zone_label = zone_name
+        except Exception:                                    # noqa: BLE001
+            self.dtg_out.setPlainText(
+                f"{zone_name!r} is not a time zone this system knows.\n"
+                f"Use an IANA name like Asia/Manila, or 'local'.")
+            return
+        cycle6 = W.synoptic_cycle(when, every_hours=6)
+        cycle12 = W.synoptic_cycle(when, every_hours=12)
+        self.dtg_out.setPlainText(
+            f"Zulu        {when:%Y-%m-%d %H:%M}Z   ({when:%A})\n"
+            f"{zone_label[:11]:<11} {local:%Y-%m-%d %H:%M} "
+            f"{local:%Z} (UTC{local:%z})\n"
+            f"DTG         {W.format_dtg(when)}\n"
+            f"Cycle       {cycle6:%H}Z 6-hourly · {cycle12:%H}Z 12-hourly\n"
+            f"Age         {W.cycle_age_hours(when, now):+.1f} h from now")
+
+    # --- unit converter -------------------------------------------------
+    def _on_convert_category(self, category):
+        """Repopulate the two unit menus for the chosen category. This is the
+        whole point of the rebuild: the old card was three blank boxes with no
+        way to discover that the app knew what a fathom was."""
+        units = _UNIT_CATEGORIES.get(category, [])
+        for combo in (self.convert_from, self.convert_to):
+            combo.blockSignals(True)
+            combo.clear()
+            for u in units:
+                combo.addItem(f"{u} — {fb_units.label(u)}" if fb_units else u, u)
+            combo.blockSignals(False)
+        if len(units) > 1:
+            self.convert_to.setCurrentIndex(1)
+
+    def _convert_unit(self, combo):
+        return combo.currentData() or combo.currentText().split("—")[0].strip()
+
+    def on_convert_swap(self):
+        a, b = self.convert_from.currentIndex(), self.convert_to.currentIndex()
+        self.convert_from.setCurrentIndex(b)
+        self.convert_to.setCurrentIndex(a)
+        if self.convert_val.text().strip():
+            self.on_run_convert()
+
+    def on_run_convert(self):
+        if fb_units is None:
+            self._error("fb_units.py is missing, so the converter can't run.")
+            return
+        try:
+            value = self._field_num(self.convert_val, "Value", required=True)
+        except ValueError as e:
+            self.convert_out.setPlainText(str(e))
+            return
+        frm, to = (self._convert_unit(self.convert_from),
+                   self._convert_unit(self.convert_to))
+        try:
+            result = fb_units.convert(value, frm, to)
+        except ValueError as e:
+            self.convert_out.setPlainText(str(e))
+            return
+        self.convert_out.setPlainText(
+            f"{value:g} {frm} ({fb_units.label(frm)})\n"
+            f"= {result:,.4f} {to} ({fb_units.label(to)})")
+
+    # ------------------------------------------------------------------
+    # Utilities: housekeeping
+    # ------------------------------------------------------------------
+    def _tree_size(self, root):
+        """(bytes, files, {top-level child: bytes}). Walks; call it off the UI
+        thread — the output tree can be tens of thousands of files."""
+        total = files = 0
+        by_child = {}
+        for dirpath, _dirs, names in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            child = "." if rel == "." else rel.split(os.sep)[0]
+            for name in names:
+                try:
+                    size = os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                total += size
+                files += 1
+                by_child[child] = by_child.get(child, 0) + size
+        return total, files, by_child
+
+    @staticmethod
+    def _mb(n):
+        gb = n / 1073741824.0
+        return f"{gb:.2f} GB" if gb >= 1 else f"{n / 1048576.0:.0f} MB"
+
+    def _scan_tree_async(self, root, label_widget, title):
+        """Measure a tree in a worker and write the result back on the UI thread."""
+        if not os.path.isdir(root):
+            label_widget.setText(f"{root} does not exist yet.")
+            return
+        label_widget.setText(f"Measuring {title}…")
+
+        def _work():
+            total, files, by_child = self._tree_size(root)
+
+            def _apply():
+                label_widget.setText(
+                    f"{self._mb(total)} in {files:,} files — {root}")
+                top = sorted(by_child.items(), key=lambda kv: kv[1], reverse=True)
+                lines = [f"{title}: {self._mb(total)} in {files:,} files",
+                         f"  {root}", ""]
+                for name, size in top[:12]:
+                    lines.append(f"  {self._mb(size):>10}   {name}")
+                if len(top) > 12:
+                    lines.append(f"  … and {len(top) - 12} more")
+                self.house_out.setPlainText("\n".join(lines))
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def on_cache_scan(self):
+        self._scan_tree_async(fb_paths.CACHE_DIR, self.cache_out, "Cache")
+
+    def on_output_scan(self):
+        self._scan_tree_async(fb_paths.OUTPUT_DIR, self.output_out, "Output")
+
+    def on_open_cache_folder(self):
+        self._reveal_in_file_browser(fb_paths.CACHE_DIR)
+
+    def on_cache_prune(self):
+        """Sweep stale cache files now, instead of waiting for the next boot.
+
+        The policy is fb_cache_prune's own — 7 days, 30 for the basemaps and
+        bathymetry, never anything written in the last hour. What is different
+        here is that a hand-run sweep must not be gated on the boot marker, and
+        must say what it is about to delete BEFORE it does it: these are
+        regenerable downloads, but some of them are a 785 MB refetch."""
+        try:
+            import fb_cache_prune as CP
+        except Exception as e:                               # noqa: BLE001
+            self._error(f"fb_cache_prune isn't importable: {e}")
+            return
+        root = fb_paths.CACHE_DIR
+        if not os.path.isdir(root):
+            self._info("Nothing to prune", f"No cache directory at {root}.")
+            return
+        now = time.time()
+        doomed, freed = [], 0
+        for dirpath, _dirs, names in os.walk(root):
+            parts = os.path.relpath(dirpath, root).split(os.sep)
+            ttl = (CP.SECTOR_MAX_AGE_DAYS
+                   if ("sector_maps" in parts or "bathy" in parts)
+                   else CP.MAX_AGE_DAYS) * 86400.0
+            for name in names:
+                if name.startswith(".") or name in CP.KEEP_NAMES:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if (now - st.st_mtime) < max(ttl, CP.MIN_QUIET_SECS):
+                    continue
+                doomed.append(path)
+                freed += st.st_size
+        if not doomed:
+            self._info("Nothing stale",
+                       "Every cached file is either recent or on the keep "
+                       "list. Nothing to remove.")
+            return
+        sample = "\n".join(f"  {os.path.relpath(p, root)}" for p in doomed[:8])
+        more = f"\n  … and {len(doomed) - 8} more" if len(doomed) > 8 else ""
+        resp = QMessageBox.question(
+            self, "Prune the cache?",
+            f"Delete {len(doomed)} stale cached file(s), freeing "
+            f"{self._mb(freed)}?\n\n{sample}{more}\n\n"
+            f"These are downloads the products refetch on demand. Nothing "
+            f"written in the last hour is touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        for path in doomed:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+        self.house_out.setPlainText(
+            f"Pruned {removed} of {len(doomed)} stale cache file(s), "
+            f"{self._mb(freed)} freed.")
+        self._flash_status(f"Cache pruned: {removed} files, {self._mb(freed)}.")
+        self.on_cache_scan()
+
+    def on_output_prune(self):
+        """Delete whole dated output folders older than N days, on confirmation.
+
+        Deliberately coarser and more cautious than the cache sweep. These are
+        products someone chose to keep, so this asks for the age, shows the
+        exact folders and the total, and only then removes them."""
+        root = fb_paths.OUTPUT_DIR
+        if not os.path.isdir(root):
+            self._info("Nothing to clean", f"No output directory at {root}.")
+            return
+        days, ok = QInputDialog.getInt(
+            self, "Clean the output tree",
+            "Remove dated product folders older than how many days?\n\n"
+            "Only whole <product>/<YYYYMMDD>/ folders are considered, and "
+            "nothing is deleted until you confirm the list.",
+            90, 1, 3650, 1)
+        if not ok:
+            return
+        cutoff = datetime.now() - timedelta(days=days)
+        victims, total = [], 0
+        for product in sorted(os.listdir(root)):
+            pdir = os.path.join(root, product)
+            if not os.path.isdir(pdir) or product.startswith("_"):
+                continue
+            for stamp in sorted(os.listdir(pdir)):
+                if not re.match(r'^\d{8}$', stamp):
+                    continue
+                try:
+                    when = datetime.strptime(stamp, "%Y%m%d")
+                except ValueError:
+                    continue
+                if when >= cutoff:
+                    continue
+                path = os.path.join(pdir, stamp)
+                size, _files, _ = self._tree_size(path)
+                victims.append((path, size))
+                total += size
+        if not victims:
+            self._info("Nothing that old",
+                       f"No dated product folder in the output tree is older "
+                       f"than {days} days.")
+            return
+        sample = "\n".join(f"  {os.path.relpath(p, root)}   {self._mb(s)}"
+                           for p, s in victims[:10])
+        more = f"\n  … and {len(victims) - 10} more" if len(victims) > 10 else ""
+        resp = QMessageBox.warning(
+            self, "Delete these output folders?",
+            f"{len(victims)} folder(s) older than {days} days, "
+            f"{self._mb(total)} total.\n\n{sample}{more}\n\n"
+            f"These are finished products you saved. This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        for path, _size in victims:
+            try:
+                shutil.rmtree(path)
+                removed += 1
+            except OSError as e:
+                print(f"[GUI] could not remove {path}: {e}")
+        self.house_out.setPlainText(
+            f"Removed {removed} of {len(victims)} dated folder(s) older than "
+            f"{days} days, {self._mb(total)} freed.")
+        self._flash_status(f"Output cleaned: {removed} folders, {self._mb(total)}.")
+        self.on_output_scan()
+
+    # ------------------------------------------------------------------
+    # Utilities: watches
+    # ------------------------------------------------------------------
+    def _watch_job(self, *args):
+        script = SCRIPT_FILES.get("location_watch")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        self._spawn_job([sys.executable, script, *[str(a) for a in args]])
+
+    def on_watch_list(self):
+        self._watch_job("list")
+
+    def on_watch_vars(self):
+        self._watch_job("vars")
+
+    def on_watch_check(self):
+        self._watch_job("check", "--notify")
+
+    def on_watch_add(self):
+        name = self.watch_name.text().strip()
+        loc = self.watch_loc.text().strip()
+        rule = self.watch_rule.text().strip()
+        if not (name and loc and rule):
+            self._error("A watch needs a name, a location and at least one "
+                        "rule.\n\nExample: name 'Home', location "
+                        "'33.64,-84.43', rule 'high_temp>95'.\n\nVars lists "
+                        "every variable a rule can test.")
+            return
+        if fb_wxmath is not None:
+            try:
+                lat, lon = fb_wxmath.parse_latlon(loc)
+                loc = f"{lat}/{lon}"        # location_watch wants lat/lon
+            except ValueError as e:
+                self._error(str(e))
+                return
+        self._watch_job("add", name, loc, "--rule", rule)
+
+    def on_adeck_check(self):
+        storm = self.adeck_storm.text().strip().lower()
+        if not re.match(r'^[a-z]{2}\d{6}$', storm):
+            self._error("A storm ID looks like al062026 — basin, number, "
+                        "year.")
+            return
+        script = SCRIPT_FILES.get("adeck_watch")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        self._spawn_job([sys.executable, script, "check", storm, "--list"])
 
 
 if __name__ == "__main__":
