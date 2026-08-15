@@ -2629,6 +2629,16 @@ class HtmlWindow(QDialog):
         lay.addWidget(self._view, 1)
         self.reload_page()
 
+    def set_path(self, path):
+        """Point the pane at a DIFFERENT document. Callers that keep one window
+        per kind rather than one per file (the interactive Skew-T, which
+        repopulates the way the figure viewer does) use this; keying by path
+        would otherwise leave a window per sounding open forever."""
+        if os.path.abspath(path) != os.path.abspath(self._path):
+            self._path = path
+            self._mtime = None          # force the load; it is a new document
+        self.reload_page()
+
     def reload_page(self):
         """Load from disk, but only when the file actually changed — so
         re-opening a static page (Weather School) keeps the reader's place,
@@ -4647,7 +4657,8 @@ class WeatherLauncherApp(QMainWindow):
             if win is None:
                 win = wins[key] = HtmlWindow(title, path, self)
             else:
-                win.reload_page()
+                win.setWindowTitle(title)
+                win.set_path(path)
             win.show()
             # show() on an already-minimized window leaves it minimized, so
             # re-clicking the card would look like nothing happened. Clear only
@@ -14629,8 +14640,28 @@ class WeatherLauncherApp(QMainWindow):
         scroll.setWidget(canvas)
         v.addWidget(scroll, 1)
 
+        bar = QHBoxLayout()
         toolbar = NavigationToolbar2QT(canvas, dlg)
-        v.addWidget(toolbar)
+        bar.addWidget(toolbar, 1)
+
+        # The figure is the record copy; the interactive one is where you lift a
+        # parcel off a level that isn't the surface. skewt.py wrote it beside the
+        # PNG and hung the path on the figure — no path means the export failed,
+        # so say why rather than opening an empty window.
+        html_path = getattr(fig, "_fb_skewt_html", None)
+        ib = _btn("🌐 Interactive", lambda _=False: self._show_html(
+            html_path or "", f"Interactive Skew-T — {icao.upper()} ({obs_type})",
+            key="skewt-interactive"), width=118, kind="outline")
+        if html_path and os.path.exists(html_path):
+            ib.setToolTip("Open this sounding in the interactive viewer — click a "
+                          "level to lift a parcel from it, drag to measure a "
+                          "layer's shear, SRH and lapse rate.")
+        else:
+            ib.setEnabled(False)
+            ib.setToolTip("The interactive copy was not written for this run — "
+                          "see the log for the reason.")
+        bar.addWidget(ib)
+        v.addLayout(bar)
 
         self._skewt_windows.append(dlg)
         dlg.finished.connect(lambda _r, d=dlg: self._skewt_windows.remove(d)
