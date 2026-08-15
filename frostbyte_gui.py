@@ -13778,8 +13778,11 @@ class WeatherLauncherApp(QMainWindow):
         self._active_storm_rows.append(r.parentWidget())
 
         # Hurricane Hunter recon (tc_recon.py): HDOB flight-track map + time
-        # series for the newest NOAA/USAF mission (NHC recon archive is
-        # near-real-time; --date/--year in the CLI reach archived flights).
+        # series for one NOAA/USAF mission (NHC recon archive is near-real-time;
+        # --date/--year in the CLI reach archived flights). A well-covered storm
+        # has three or four aircraft in the same 4-day window — hence the ⟳
+        # mission picker, so Generate plots the flight you meant rather than
+        # whichever one transmitted last.
         r = _hrow(trop)
         r.addWidget(_bold("Aircraft Recon"))
         self.recon_basin = _combo(["Both basins", "Atlantic", "E. Pacific"],
@@ -13792,7 +13795,7 @@ class WeatherLauncherApp(QMainWindow):
                                      "Drop Composite Sheet", "Everything"],
                                     "Track Map + Time Series", width=180)
         self.recon_product.setToolTip(
-            "Newest Hurricane Hunter mission in the last 4 days (HDOB via NHC):\n"
+            "What to draw for the mission the picker holds (HDOB via NHC):\n"
             "Track map — flight path, FL wind barbs + SFMR dots on the "
             "Saffir-Simpson scale, vortex fixes, dropsonde splash points.\n"
             "Time series — FL/peak/SFMR winds, extrap pressure/D-value + height, "
@@ -13803,6 +13806,38 @@ class WeatherLauncherApp(QMainWindow):
             "Storm filter accepts a name (ERIN), ATCF id (AL05/EP052026) or "
             "callsign (AF308, NOAA2).")
         r.addWidget(self.recon_product)
+        # Which FLIGHT. Storms under real coverage get a fix pass, a
+        # surveillance leg and the next tasking all inside the scan window, so
+        # "the newest mission" is a coin toss between aircraft doing entirely
+        # different jobs. ⟳ inventories them; the menu carries each mission's
+        # CALLSIGN-MISSIONID as item data.
+        self.recon_mission = _combo(width=215)
+        self.recon_mission.view().setMinimumWidth(560)
+        self.recon_mission.setToolTip(
+            "Which flight to plot.\n"
+            "Newest mission — whichever aircraft transmitted last (the old "
+            "behavior). Fine for one plane on one storm; a coin toss when "
+            "several are working it.\n"
+            "All missions — renders every flight in the window in one run, so a "
+            "whole day of coverage lands in the result deck together.\n"
+            "⟳ — scan the archive and list the missions by name: aircraft, "
+            "storm, times, pass type, and ob/fix/drop counts. Pick the P-3 "
+            "eyewall pass or the G-IV surveillance leg deliberately. Honors the "
+            "basin + storm filters, and changing either clears the list.")
+        self._fill_recon_missions()
+        r.addWidget(self.recon_mission)
+        self.recon_find_btn = _btn("⟳", self.on_recon_find_missions, width=28,
+                                   kind="outline")
+        self.recon_find_btn.setToolTip("List the recon missions flown in the "
+                                       "last 4 days (one archive scan).")
+        r.addWidget(self.recon_find_btn)
+        # A filter change invalidates the inventory: a mission id from the other
+        # basin (or another storm) can't be plotted under the new filter, so drop
+        # back to the standing choices instead of holding a stale pick.
+        self.recon_basin.currentTextChanged.connect(
+            lambda *_: self._fill_recon_missions())
+        self.recon_storm.textChanged.connect(
+            lambda *_: self._fill_recon_missions())
         r.addStretch(1)
         self.recon_planned_btn = _btn("Planned", self.on_planned_recon,
                                       width=75, kind="outline")
@@ -15166,13 +15201,25 @@ class WeatherLauncherApp(QMainWindow):
         btn.setText("checking…")
 
         def _work():
-            body, err = "", None
+            body, err, found = "", None, []
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True,
                                       timeout=timeout)
-                # Drop the machine-readable STATUS line from the human readout.
-                lines = [ln for ln in (proc.stdout or "").splitlines()
-                         if not ln.startswith("STATUS ")]
+                # Drop the machine-readable lines from the human readout — and
+                # keep the MISSION ones, which fill the picker for free: status
+                # already decoded these flights, so Check Active leaves you able
+                # to plot what it just found without a second scan.
+                lines = []
+                for ln in (proc.stdout or "").splitlines():
+                    if ln.startswith("STATUS "):
+                        continue
+                    if ln.startswith("MISSION "):
+                        key, _sep, label = ln[len("MISSION "):].partition("|")
+                        if key.strip():
+                            found.append((key.strip(),
+                                          label.strip() or key.strip()))
+                        continue
+                    lines.append(ln)
                 body = "\n".join(lines).strip()
                 if not body:
                     tail = (proc.stderr or "").strip().splitlines()
@@ -15187,12 +15234,16 @@ class WeatherLauncherApp(QMainWindow):
             def _apply():
                 btn.setEnabled(True)
                 btn.setText(btn_label)
+                if found and (self.recon_basin.currentText(),
+                              self.recon_storm.text().strip()) == scanned_under:
+                    self._fill_recon_missions(found)
                 if err:
                     self._error(err, title="Aircraft Recon")
                 else:
                     self._show_report(title, body)
             self.sig_invoke.emit(_apply)
 
+        scanned_under = (self.recon_basin.currentText(), storm)
         threading.Thread(target=_work, daemon=True).start()
 
     def on_check_recon(self):
@@ -15206,6 +15257,105 @@ class WeatherLauncherApp(QMainWindow):
         self._run_recon_query(["tcpod"],
                               "Aircraft Recon — planned sorties (TCPOD)",
                               self.recon_planned_btn, "Planned", timeout=60)
+
+    # The two standing entries of the mission menu. Data "" = let tc_recon take
+    # the newest flight (its default); "all" = render every one in the window.
+    _RECON_NEWEST = "Newest mission"
+    _RECON_ALL = "All missions · last 4 days"
+
+    def _fill_recon_missions(self, found=()):
+        """Rebuild the mission menu: the two standing choices, then one entry
+        per flight the scan turned up (newest first), each carrying its
+        CALLSIGN-MISSIONID as item data. Called with no missions to reset.
+
+        The current pick survives a rebuild when the same mission is still in
+        the new list — a rescan mid-storm shouldn't move the aircraft you were
+        working under your cursor."""
+        cur = self.recon_mission.currentData()
+        self.recon_mission.blockSignals(True)
+        self.recon_mission.clear()
+        self.recon_mission.addItem(self._RECON_NEWEST, "")
+        self.recon_mission.addItem(self._RECON_ALL, "all")
+        for key, label in found:
+            self.recon_mission.addItem(label, key)
+            # The closed box is narrow; the popup is wide and the tooltip wider
+            # still, so a long label reads in full either way.
+            self.recon_mission.setItemData(self.recon_mission.count() - 1,
+                                           label, Qt.ItemDataRole.ToolTipRole)
+        if not found:
+            # Say so, in the menu. Two entries and no aircraft reads like the
+            # picker is broken rather than unloaded — which is exactly how it
+            # looks when you open it before scanning anything.
+            self.recon_mission.addItem("— ⟳ or Check Active to list flights —",
+                                       "")
+            item = self.recon_mission.model().item(
+                self.recon_mission.count() - 1)
+            if item is not None:
+                item.setEnabled(False)
+        idx = self.recon_mission.findData(cur) if cur else 0
+        self.recon_mission.setCurrentIndex(max(idx, 0))
+        self.recon_mission.blockSignals(False)
+
+    def on_recon_find_missions(self):
+        """Inventory the recon missions in the window and load them into the
+        picker (tc_recon 'list' prints one MISSION key|label line per flight).
+        Same archive scan the plot does, so it is not instant."""
+        script = SCRIPT_FILES.get("tc_recon")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        basin = {"Atlantic": "atl", "E. Pacific": "epac"}.get(
+            self.recon_basin.currentText(), "both")
+        cmd = [sys.executable, script, "list", "--basin", basin]
+        storm = self.recon_storm.text().strip()
+        if storm:
+            cmd += ["--storm", storm]
+        scanned_under = (self.recon_basin.currentText(), storm)
+        self.recon_mission.blockSignals(True)
+        self.recon_mission.clear()
+        self.recon_mission.addItem("scanning the archive…", "")
+        self.recon_mission.blockSignals(False)
+        self.recon_find_btn.setEnabled(False)
+
+        def _probe():
+            found, why = [], None
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=300)
+                for ln in (proc.stdout or "").splitlines():
+                    if ln.startswith("MISSION "):
+                        key, _sep, label = ln[len("MISSION "):].partition("|")
+                        key = key.strip()
+                        if key:
+                            found.append((key, label.strip() or key))
+                if not found:
+                    said = [ln for ln in (proc.stdout or "").splitlines()
+                            if ln.startswith(("No recon missions",
+                                              "SCRIPT FAILED"))]
+                    tail = (proc.stderr or "").strip().splitlines()
+                    why = (said[0] if said else
+                           (tail[-1] if tail else f"exit {proc.returncode}"))
+            except subprocess.TimeoutExpired:
+                why = ("The mission scan timed out (5 min) — the NHC recon "
+                       "archive may be slow right now. Try again, or narrow it "
+                       "with a basin and a storm filter.")
+            except Exception as e:
+                why = f"Mission scan failed: {e}"
+
+            def _apply():
+                self.recon_find_btn.setEnabled(True)
+                # The scan takes a minute or two of archive reads; if the
+                # filters moved while it ran, its answer is about a different
+                # question. The reset the filter change already did stands.
+                if (self.recon_basin.currentText(),
+                        self.recon_storm.text().strip()) != scanned_under:
+                    return
+                self._fill_recon_missions(found)
+                if not found:
+                    self._info("Aircraft Recon", why)
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     def on_run_recon(self):
         script = SCRIPT_FILES.get("tc_recon")
@@ -15223,8 +15373,14 @@ class WeatherLauncherApp(QMainWindow):
         storm = self.recon_storm.text().strip()
         if storm:
             cmd += ["--storm", storm]
+        # Empty = tc_recon's own newest-flight default, so the command line
+        # stays exactly what it was before the picker existed.
+        mission = (self.recon_mission.currentData() or "").strip()
+        if mission:
+            cmd += ["--mission", mission]
         # DYNAMIC_CONUS: the runner scrapes '✅ Generated <path>' lines, so the
-        # map and the time series both land in the result deck.
+        # map and the time series both land in the result deck — and with 'All
+        # missions', every flight's products do too.
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     _MESO_PRODUCT_KEYS = {

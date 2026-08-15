@@ -143,6 +143,61 @@ dropsondes into skew-$T$ profiles.
 \shot[0.9]{recon.png}{Decoded dropsonde soundings from a reconnaissance mission---the
 vertical temperature, moisture, and wind structure through the storm.}{fig:recon}
 
+\subsection{Which flight you get}
+
+A storm under real coverage has several aircraft in the air across the four-day scan
+window---a C-130 on the $850$\,mb fix, a P-3 at $700$, a G-IV flying synoptic surveillance
+above them all---and they are not interchangeable. The mission box is how you say which
+one. Press the refresh button beside it to inventory the window: each entry names the
+aircraft and mission id, the storm, the times flown, the kind of pass, and how many
+observations, center fixes, and sondes came back, so you can pick the eyewall pass or the
+surveillance leg deliberately. \uikey{Check Active} fills the same list as a side effect of
+its scan, so the ordinary look-then-plot pass costs one trip to the archive rather than
+two. Until one of the two has run, the menu says so---there is nothing to choose from
+before something has been scanned.
+
+\begin{optbox}[Mission selection]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Newest mission} & Whichever aircraft transmitted last. Right for one plane on one storm; a coin toss when several are working it---and the last aircraft up may have flown only a short leg so far.\\
+\uikey{All missions}   & Render every flight in the window in one run. A whole day of coverage lands in the result deck together, ready to page through.\\
+\uikey{A named flight} & Exactly that mission, e.g.\ \texttt{NOAA2-0901C}. Survives a rescan, so the aircraft you were working stays selected.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The list honors the basin and storm filters, and changing either clears it---a mission id
+from another basin cannot be plotted under the new filter. \uikey{All missions} runs the
+chosen product for each flight in turn; a fix-only sortie with no sondes is noted and
+skipped rather than failing the run.
+
+\subsection{Both products frame the pattern, not the ferry}
+
+A deployed sortie spends most of its track getting there. A WC-130J out of Travis to a
+Central Pacific storm burns two thousand kilometers on transit, and a window drawn around
+every observation shrinks the eyewall passes---the reason you opened the map---into one
+corner of it. So the track map frames the \emph{tasked pattern}: the envelope of the
+dropsonde splash points and center fixes, plus the observations inside it. The transit legs
+still draw, they simply run off the edge, which the legend says outright. In place of
+take-off and recovery times you get \textbf{on station} and \textbf{off station}---when the
+aircraft reached the work area and when it left.
+
+The time series takes the same window on its $x$-axis, and the difference is the same: a
+deployment leg squeezes the center passes into the last third of the chart. Every trace is
+still drawn in full---only the window moves---but each panel's scale is measured
+\emph{inside} it, so a climb-out temperature or a ferry rain shower cannot flatten what
+happened on station. The time span on the axis label names the on-station hours alongside
+the flight's dates.
+
+A flight already spent almost entirely on station is framed as before, and so is one with
+too few sondes and fixes to define an envelope. Pass \texttt{-{}-full-track} on the command
+line to frame every observation including the ferry.
+
+\begin{optbox}[Why a mission's pass type can change]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Profile} & The pass type in the header, the picker, and the inventory is read from the median flight level \emph{on station}. A C-130 that ferries at FL270 and then works the storm at $10{,}000$\,ft is an $850$/$700$-mb fix mission, not synoptic surveillance---which is exactly the distinction you choose an aircraft by. A G-IV works at altitude, so it still reads as surveillance.\\
+\end{tabularx}
+\end{optbox}
+
 \section{Basin outlook}
 
 The \menu{Trop Outlook} card renders the Tropical Weather Outlook---the seven-day genesis
