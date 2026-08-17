@@ -2705,10 +2705,28 @@ def _draw_mslp_overlay(ax, mslp_got, hl=True):
         logging.warning(f"H/L markers skipped ({e}).")
 
 
+# Arrow length easing (see _draw_wind_vectors). LEN_REF is the speed whose
+# arrow keeps its true linear length; below it arrows are stretched, above it
+# compressed, and LEN_MIN is the floor that keeps a near-calm grid point
+# readable instead of a 4-pixel nub.
+_ARROW_LEN_REF = 25.0        # kt — the pivot, drawn at its literal length
+_ARROW_LEN_MIN = 11.0        # kt-equivalent — shortest arrow that still reads
+
+
 def _draw_wind_vectors(ax, wind_got):
-    """COD-style 10 m wind arrows (kt): light gray with a thin black edge so
-    they read over both the dark bed and bright echo cores. Decimated to a
-    fixed on-screen density regardless of the source mesh."""
+    """COD-style 10 m wind arrows: light gray with a thin black edge so they
+    read over both the dark bed and bright echo cores. Decimated to a fixed
+    on-screen density regardless of the source mesh.
+
+    Length is EASED, not linear in knots. A straight kt->length mapping tuned
+    so a 40 kt jet doesn't overrun the frame leaves the 3-6 kt boundary-layer
+    winds that cover most of a daytime land mask drawing at a few pixels —
+    they were on the chart all along, just too short to see, so the map read
+    as 'arrows over water only'. sqrt easing about _ARROW_LEN_REF pulls the
+    light end up without letting the strong end run away (50 kt lands at 35
+    kt-equivalent), and _ARROW_LEN_MIN floors the near-calm points. Direction
+    is untouched; longer still means stronger, it just isn't a scale you can
+    measure a speed off of — which is what the source line now says."""
     if wind_got is None:
         return False
     u_ms, v_ms, la, lo = wind_got
@@ -2721,12 +2739,28 @@ def _draw_wind_vectors(ax, wind_got):
     vis = ((np.asarray(lo) >= wm.EXTENT[0]) & (np.asarray(lo) <= wm.EXTENT[1]))
     cols_vis = max(1, int(vis.any(axis=0).sum()))
     skip = max(1, int(round(cols_vis / 46.0)))
+    u_kt, v_kt = u_kt[::skip, ::skip], v_kt[::skip, ::skip]
+    # Re-length each vector along its own direction. Guard the divide so a
+    # dead-calm point (spd == 0) has no direction to stretch and stays put.
+    spd = np.hypot(u_kt, v_kt)
+    eased = np.maximum(_ARROW_LEN_MIN,
+                       np.sqrt(np.maximum(spd, 0.0) * _ARROW_LEN_REF))
+    gain = np.where(spd > 0.05, eased / np.where(spd > 0.05, spd, 1.0), 0.0)
     ax.quiver(lo[::skip, ::skip], la[::skip, ::skip],
-              u_kt[::skip, ::skip], v_kt[::skip, ::skip],
+              u_kt * gain, v_kt * gain,
               transform=ccrs.PlateCarree(), color='#d4dae2',
-              edgecolor='black', linewidth=0.35, width=0.0015,
-              scale=1500, scale_units='width', headwidth=3.6,
-              headlength=4.2, minshaft=1.8, zorder=2.6, alpha=0.95)
+              # Head geometry is in units of shaft WIDTH, so the old fat
+              # 0.0015 shaft grew a head longer than a floored arrow — the
+              # light-wind points came out as headless darts. A finer shaft
+              # with a shorter head leaves a real tail at the floor and still
+              # reads at 40 kt; it's also closer to the COD arrow.
+              edgecolor='black', linewidth=0.35, width=0.0011,
+              scale=1500, scale_units='width', headwidth=3.2,
+              # minshaft=1.8 shrank the whole arrow — head and all — below
+              # ~17 kt, double-penalizing exactly the light winds the easing
+              # above is there to rescue. 1.0 (matplotlib's default) only
+              # kicks in under the floor, where nothing is left to shrink.
+              headlength=3.4, minshaft=1.0, zorder=2.6, alpha=0.95)
     return True
 
 
@@ -3252,7 +3286,7 @@ def run_refc():
     arrows = _draw_wind_vectors(ax, _fetch_wind10())
     src = (f"{_md()['label']} · simulated composite reflectivity "
            f"(entire column max) · white: MSLP"
-           + (" · arrows: 10 m wind (kt)" if arrows else ""))
+           + (" · arrows: 10 m wind (longer = stronger)" if arrows else ""))
     _glass_cbar(fig, ax, pm, 'Simulated Composite Reflectivity (dBZ)',
                 ticks=_DBZ_BOUNDS[::2], extend='max')
     _finish_chart(fig, ax, tray, _title('Simulated Composite Reflectivity'),
