@@ -188,6 +188,16 @@ def _box_shadow(offset=(2.4, -2.4), alpha=0.38):
                                     alpha=alpha)
 
 
+# In-process capture, set by render_interactive() while the GUI renders astro
+# inside its own process. Two things follow from it: the run hands its hover
+# panels over ON THE FIGURE instead of standing up the Tk window below (the Qt
+# viewer owns the window and binds the hover itself -- a second toolkit's
+# mainloop inside the Qt app hangs it, and the render runs off the UI thread
+# besides), and the interactive path is taken whether or not argv asked for it,
+# because an in-process render is the interactive view by definition.
+_INTERACTIVE_CAPTURE = False
+
+
 def show_figure_scrollable(fig, attach=None, win_title="FrostByte \u2014 interactive"):
     """Show `fig` in a scrollable Tk window at its NATIVE size instead of letting
     the backend squash a tall portrait figure into a landscape window (which
@@ -3927,6 +3937,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             (_R_SKY, _R_SKYLEG, _R_TOP,
              _R_SIDE, _R_LEG, _R_TXT) = 0, 1, 2, 3, 4, 5
         fig.set_facecolor(FIG_BG_COLOR)
+        # Page identity for the GUI's interactive viewer (see render_interactive).
+        # The location already rides in the figure header and the job title, so
+        # the label says which page this is, not where it is.
+        fig._fb_page_title = "Sky & Solar System"
+        fig._fb_page_order = 0
         
         ax1 = fig.add_subplot(gs[_R_SKY, :])
         ax1.set_facecolor(AXES_BG_COLOR)
@@ -5493,11 +5508,14 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # its own Tk root, after which creating another figure can fail, so all
         # file outputs must be flushed first. Same data as the in-figure dome,
         # rendered big on its own square canvas so it never needs zooming.
+        dome_fig = dome_ax = None
         if also_polar:
             try:
                 dome_fig = plt.figure(figsize=(16, 13.5))
                 _dome_bg = twilight_figure_bg(current_sun_alt)
                 dome_fig.set_facecolor(_dome_bg)
+                dome_fig._fb_page_title = "Sky Dome"
+                dome_fig._fb_page_order = 1
                 # Wide dome filling the frame; banner on top, data box underneath.
                 # Dome rect is an exact 0.64 aspect so it fills width edge-to-edge
                 # with no internal dead band.
@@ -5632,7 +5650,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 dome_fig.savefig(os.path.join(fb_paths.output_dir(), "astro_polar.png"), dpi=130,
                                  facecolor=dome_fig.get_facecolor())
                 plt.close(dome_fig)
-                logging.info(f"✅ Generated {dome_dynamic}")
+                if not _INTERACTIVE_CAPTURE:
+                    logging.info(f"✅ Generated {dome_dynamic}")
             except Exception:
                 logging.error("Standalone polar dome image failed.",
                               exc_info=True)
@@ -5805,21 +5824,38 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                         pass
                     return panels
 
-                # Render at native size in a scrollable window so a landscape
-                # screen can't squash the tall portrait layout (which is what
-                # jumbled the titles/labels). Hover binds to the live canvas.
-                logging.info("Interactive window open: hover bodies to inspect "
-                             "(read-only). Scroll to pan; layout matches the "
-                             "saved PNG. Close the window to continue.")
-                show_figure_scrollable(
-                    fig, attach=lambda f: attach_hover_tooltips(f, _build_hover_panels()))
+                if _INTERACTIVE_CAPTURE:
+                    # In-process: hand the panels over on the figure and let the
+                    # Qt viewer bind them. Same panels, same hit-testing -- only
+                    # the window they land in is different.
+                    _panels = _build_hover_panels()
+                    fig._fb_hover_panels = _panels
+                    # The standalone dome is the same projection as ax1 when the
+                    # sky panel IS a dome, so the identical body coordinates land
+                    # on it: give that page the same readouts rather than a page
+                    # you can only look at.
+                    if POLAR_SKY and dome_fig is not None and dome_ax is not None and _panels:
+                        dome_fig._fb_hover_panels = [dict(_panels[0], ax=dome_ax)]
+                else:
+                    # Render at native size in a scrollable window so a landscape
+                    # screen can't squash the tall portrait layout (which is what
+                    # jumbled the titles/labels). Hover binds to the live canvas.
+                    logging.info("Interactive window open: hover bodies to inspect "
+                                 "(read-only). Scroll to pan; layout matches the "
+                                 "saved PNG. Close the window to continue.")
+                    show_figure_scrollable(
+                        fig, attach=lambda f: attach_hover_tooltips(f, _build_hover_panels()))
             except Exception as e:
                 logging.warning(f"Interactive mode failed ({e!r}); the image "
                                 f"files were still saved.")
 
         plt.close(fig)
 
-        logging.info(f"✅ Generated {dynamic_filename}")
+        if _INTERACTIVE_CAPTURE:
+            logging.info("✅ Figures handed to the interactive viewer "
+                         "(nothing written — save from the viewer).")
+        else:
+            logging.info(f"✅ Generated {dynamic_filename}")
         print("\n" + "="*30)
         print("Astronomical Data")
         print("="*30)
@@ -5948,6 +5984,8 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         WORLD = [-180.0, 180.0, -90.0, 90.0]
         wm.EXTENT[:] = list(WORLD)
         fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+        fig._fb_page_title = "Day/Night World Map"
+        fig._fb_page_order = 0
         # Inset a touch from the old full-bleed rect: this opens a clean strip of
         # background beneath the map for the colorbar + twilight key (so they no
         # longer crowd each other) and leaves side margins for the lat labels.
@@ -6128,9 +6166,13 @@ nautical / astronomical twilight tiers on the night side.
 _SUNMAP_KEYWORDS = ('sunmap', 'sun-map', 'daynight', 'day-night', 'worldsun',
                     'twilightmap', 'terminator')
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        location_arg = sys.argv[1]
+def main(argv=None):
+    """The command line, as a function. `__main__` and the interactive hook both
+    come through here, so an in-process render dispatches on exactly the same
+    argv the CLI does and there is no second entry point to keep in step."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv:
+        location_arg = argv[0]
         # Extra args may be a date and/or a time, in any order -- classify by
         # format so old "astro.py LOC HH:MM" calls keep working unchanged.
         date_arg = None
@@ -6140,7 +6182,7 @@ if __name__ == "__main__":
         light_arg = False
         # Global daylight/twilight world map -- no location; date/time are UTC.
         if location_arg.lower() in _SUNMAP_KEYWORDS:
-            for extra in sys.argv[2:]:
+            for extra in argv[1:]:
                 extra = extra.strip()
                 if re.match(r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$', extra):
                     time_arg = extra
@@ -6148,8 +6190,8 @@ if __name__ == "__main__":
                       or re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', extra)):
                     date_arg = extra
             generate_sun_map(date_arg, time_arg)
-            sys.exit(0)
-        for extra in sys.argv[2:]:
+            return
+        for extra in argv[1:]:
             extra = extra.strip()
             if re.match(r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$', extra):
                 time_arg = extra
@@ -6164,13 +6206,14 @@ if __name__ == "__main__":
             elif extra.lower() in ('-l', '--light', 'light', 'print'):
                 light_arg = True
         generate_astro_plot(location_arg, time_arg, date_arg,
-                            also_polar=also_polar_arg, interactive=interactive_arg,
+                            also_polar=also_polar_arg,
+                            interactive=interactive_arg or _INTERACTIVE_CAPTURE,
                             light=light_arg)
-        sys.exit(0)
+        return
 
     print("--- Standalone Astronomical Plot Generator ---")
     print("Type 'help' for instructions or 'quit' to exit.")
-    
+
     try:
         while True:
             location = input("\nEnter location (ICAO or lat/lon): ").strip()
@@ -6196,3 +6239,39 @@ if __name__ == "__main__":
     except Exception as e:
         logging.error(f"A critical error occurred: {e}", exc_info=True)
         print(f"A critical error occurred: {e}")
+
+
+def render_interactive(argv):
+    """FrostByte interactive hook: run the SAME pipeline the command line runs
+    and hand the GUI the live figures instead of writing PNGs.
+
+    The capture rides on the `plt.close()` every figure here already ends with
+    (see fb_figcapture), so there is no second rendering path to keep in step.
+    On top of the generic capture this does two astro-specific things: it forces
+    the interactive path on -- which is what builds the hover bodies -- and it
+    carries each figure's own page label and running order across, so the viewer
+    opens on the poster rather than on whichever figure happened to close first.
+    """
+    global _INTERACTIVE_CAPTURE
+    import fb_figcapture
+    _INTERACTIVE_CAPTURE = True
+    try:
+        pages = fb_figcapture.run(main, argv)
+    finally:
+        _INTERACTIVE_CAPTURE = False
+    for page in pages:
+        title = getattr(page.fig, "_fb_page_title", None)
+        if title:
+            page.title = title
+        panels = getattr(page.fig, "_fb_hover_panels", None)
+        if panels:
+            page.panels = panels
+    # Capture order is close order, and the standalone dome is flushed to disk
+    # before the poster it was cut from. Sort back into reading order, leaving
+    # anything unlabeled at the end in the order it was drawn.
+    pages.sort(key=lambda pg: getattr(pg.fig, "_fb_page_order", 99))
+    return pages
+
+
+if __name__ == "__main__":
+    main()

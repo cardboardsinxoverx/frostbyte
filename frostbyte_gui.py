@@ -7215,18 +7215,27 @@ class WeatherLauncherApp(QMainWindow):
                 break
             self._remove_job_card(victim)
 
-    def _spawn_job(self, command, output_image_name=None, want_anim=False):
+    def _spawn_job(self, command, output_image_name=None, want_anim=False,
+                   interactive=None):
         """Create a fresh Job card and run `command` against ITS widgets. When
         Interactive mode is on (and this isn't an animation), route to the
-        in-process live-figure renderer; otherwise run the static subprocess."""
+        in-process live-figure renderer; otherwise run the static subprocess.
+
+        `interactive=True` forces the live-figure route for THIS run whatever the
+        global preference says — for a product that carries its own Interactive
+        switch on its row (Astro) rather than the shared one."""
         card = self._make_job_card(self._job_title(command), closable=True)
-        self._dispatch_to_card(card, command, output_image_name, want_anim)
+        self._dispatch_to_card(card, command, output_image_name, want_anim,
+                               interactive)
         return card
 
-    def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False):
+    def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False,
+                          interactive=None):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
-        own progress on it, and then hand the real run to the SAME card."""
+        own progress on it, and then hand the real run to the SAME card.
+
+        `interactive` is a per-run override: None follows the global preference."""
         # Timing starts at dispatch (post-pre-flight) so the banked duration is
         # the render itself; the estimate from past runs shows immediately.
         card._dur_key = self._job_title(command)
@@ -7241,7 +7250,9 @@ class WeatherLauncherApp(QMainWindow):
         # what a batch replays is exactly what the app just ran.
         self._last_run_command = [str(a) for a in command]
         self._last_run_title = card._dur_key
-        if getattr(self, "_interactive_pref", False) and not want_anim:
+        if interactive is None:
+            interactive = getattr(self, "_interactive_pref", False)
+        if interactive and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
             self._attach_runner(card, command, output_image_name, want_anim)
@@ -14719,7 +14730,13 @@ class WeatherLauncherApp(QMainWindow):
         self.astro_time = _entry("Time HH:MM (opt)", width=120); r.addWidget(self.astro_time)
         self._wire_time_entry(self.astro_time, colon=True)
         self.astro_light = _switch("Light"); r.addWidget(self.astro_light)
-        self.astro_interactive = _switch("Interactive"); r.addWidget(self.astro_interactive)
+        self.astro_interactive = _switch("Interactive")
+        self.astro_interactive.setToolTip(
+            "Render the poster as a live figure in the app — pan, zoom and hover "
+            "the Sun, Moon, planets, stars and deep-sky objects for their az/alt, "
+            "phase, magnitude and distance — instead of writing a PNG. Nothing is "
+            "saved: press 💾 in the viewer, or turn this off, to get a file.")
+        r.addWidget(self.astro_interactive)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_astro, width=60))
         # Global daylight/twilight world map — ignores the location field; the
@@ -16531,15 +16548,20 @@ class WeatherLauncherApp(QMainWindow):
                 self._error("Time must be HH:MM.")
                 return
             cmd.append(time_str)
-        if self.astro_interactive.isChecked():
-            cmd.append("--interactive")
         if self.astro_light.isChecked():
             cmd.append("--light")
         # astro.py writes to a dated dir (output/astro/<YYYYMMDD>/) and logs the
         # real path via "✅ Generated <path>". Scrape THAT from the log rather
         # than a bare "astro_plot.png" basename, which resolves against the CWD
         # and silently previews a stale root-level file (the old KVPC default).
-        self._spawn_job(cmd, "DYNAMIC_CONUS")
+        #
+        # The Interactive switch used to append --interactive, which had the
+        # subprocess stand up its own Tk window beside the app. astro.py now
+        # implements render_interactive, so the switch takes the same in-process
+        # route every other product's does and the poster lands in the shared
+        # viewer — pan, zoom and the same hover readouts, no second toolkit.
+        self._spawn_job(cmd, "DYNAMIC_CONUS",
+                        interactive=True if self.astro_interactive.isChecked() else None)
 
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
