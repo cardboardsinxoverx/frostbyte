@@ -530,25 +530,32 @@ def frame_workers(n_jobs):
 
 
 def _render_frame_job(job):
-    """(index, hour, out_dir) -> (index, hour, [png names], captured log).
+    """(index, hour, out_dir, capture) -> (index, hour, [png names], log).
 
     Runs in a FORKED child, so it inherits the caller's resolved run, patched
     fetchers, warmed caches and loaded basemap geometry, and needs nothing
-    passed but the hour and where to put the file. Output is captured rather
-    than printed: six workers writing to one terminal interleave into mush,
-    and the GUI parses these lines. The parent replays each frame whole."""
+    passed but the hour and where to put the file.
+
+    ``capture`` is for POOL WORKERS ONLY: six of them writing to one terminal
+    interleave into mush, and the GUI parses these lines, so a worker buffers
+    its frame and the parent replays it whole. A frame rendered right here in
+    the parent — hour 0 always, and every hour when the pool is off — logs
+    LIVE. Buffering those was the reason a one-shot chart sat silent for the
+    whole run and then dumped its log at the end, with nothing on screen to
+    say it was alive."""
     global OUTPUT_DIR
-    idx, h, out_dir = job
+    idx, h, out_dir, capture = job
     _FRAME_SET_HOUR(h)
     os.makedirs(out_dir, exist_ok=True)
     OUTPUT_DIR = out_dir
-    cap = io.StringIO()
+    cap = io.StringIO() if capture else None
     root = logging.getLogger()
     saved_handlers, saved_stdout = root.handlers, sys.stdout
-    handler = logging.StreamHandler(cap)
-    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    root.handlers = [handler]
-    sys.stdout = cap
+    if capture:
+        handler = logging.StreamHandler(cap)
+        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+        root.handlers = [handler]
+        sys.stdout = cap
     try:
         _FRAME_DISPATCH()
     except Exception as e:
@@ -560,7 +567,7 @@ def _render_frame_job(job):
                        if fn.lower().endswith('.png'))
     except OSError:
         names = []
-    return idx, h, names, cap.getvalue()
+    return idx, h, names, (cap.getvalue() if capture else '')
 
 
 def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
@@ -587,22 +594,32 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
     keep_out = OUTPUT_DIR
     results, n = {}, len(hours)
 
-    def _emit(res):
+    def _header(h):
+        """The frame banner. Goes out BEFORE a live frame renders and after a
+        buffered one comes back, so in both cases it sits above its own log."""
+        if n <= 1:
+            return
+        lab = valid_label(h) if valid_label else None
+        print(f"\n===== F{h:03d}" + (f"  ({lab})" if lab else "")
+              + " =====", flush=True)
+
+    def _emit(res, headed=False):
         idx, h, names, log = res
         results[idx] = names
         done = len(results)
         if n > 1:
             print(f"PROGRESS {0.02 + 0.90 * done / n:.3f} "
                   f"Rendered F{h:03d} ({done}/{n})...", flush=True)
-            lab = valid_label(h) if valid_label else None
-            print(f"\n===== F{h:03d}" + (f"  ({lab})" if lab else "")
-                  + " =====", flush=True)
+        if not headed:
+            _header(h)
         if log:
             sys.stdout.write(log)
             sys.stdout.flush()
 
     try:
-        _emit(_render_frame_job((0, hours[0], out_dir_for(0))))
+        _header(hours[0])
+        _emit(_render_frame_job((0, hours[0], out_dir_for(0), False)),
+              headed=True)
         rest = [(i, h, out_dir_for(i)) for i, h in enumerate(hours) if i]
         n_w = frame_workers(len(rest)) if results.get(0) else 1
         if n_w > 1:
@@ -610,11 +627,13 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
                          f"at a time (they don't depend on each other).")
             import multiprocessing as mp
             with mp.get_context('fork').Pool(n_w) as pool:
-                for res in pool.imap_unordered(_render_frame_job, rest):
+                for res in pool.imap_unordered(
+                        _render_frame_job, [j + (True,) for j in rest]):
                     _emit(res)
         else:
             for job in rest:
-                _emit(_render_frame_job(job))
+                _header(job[1])
+                _emit(_render_frame_job(job + (False,)), headed=True)
                 OUTPUT_DIR = keep_out
                 # Nothing has rendered AT ALL several hours in: the failure is
                 # structural (bad gate, absent field, dead feed) and every
@@ -3140,6 +3159,13 @@ def fetch_and_plot_wpc_fronts(ax, extent):
         logging.info("WPC fronts skipped: the drawn-front feed is "
                      "current-issuance only, no archive at past hours.")
         return
+    if FORECAST_HOUR > 0:
+        # Same reason in the other direction: the feed is valid NOW, so
+        # stamping it on an F096 frame draws today's fronts over next
+        # week's model field.
+        logging.info(f"WPC fronts skipped at F{FORECAST_HOUR:03d}: the drawn "
+                     f"fronts are valid at analysis time, not this frame.")
+        return
     logging.info("Fetching WPC Fronts (ArcGIS Source)...")
     print("\n--- FETCHING FRONTS (ARCGIS API) ---")
     
@@ -3330,6 +3356,13 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     if ANALYSIS_DT is not None:
         logging.info("WPC pressure centers skipped: the drawn H/L feed is "
                      "current-issuance only, no archive at past hours.")
+        return
+    if FORECAST_HOUR > 0:
+        # The H/L are analysis-time centers; the model's own forecast lows
+        # are already in the isobars on a forecast frame, and these would
+        # sit wherever the systems WERE.
+        logging.info(f"WPC pressure centers skipped at F{FORECAST_HOUR:03d}: "
+                     f"the drawn H/L are valid at analysis time.")
         return
     logging.info("Fetching WPC Pressure Centers (ArcGIS Source)...")
     print("\n--- FETCHING PRESSURE CENTERS (WPC) ---")

@@ -1326,9 +1326,151 @@ def generate_meteogram(icao, hoursback):
 
         plt.close(fig)
 
+        # Interactive copy next to the PNG. Non-fatal: the figure is already
+        # saved and reported, so a failure costs only the browser-side copy.
+        try:
+            _emit_interactive(df, icao, out_path)
+        except Exception as e:                               # noqa: BLE001
+            logging.warning(f"Interactive meteogram export skipped "
+                            f"({type(e).__name__}): {e}")
+
     except Exception as e:
         print(f"An error occurred generating the meteogram: {str(e)}")
         logging.error(f"Error in meteogram command for {icao}: {traceback.format_exc()}")
+
+
+# ---------------------------------------------------------------------------
+# Interactive export — the observed traces the figure above just drew, handed
+# to fb_meteogram_web for a browser-side copy next to the PNG. Cloud bases and
+# precip are scatter/bar on the figure and lines here; everything else matches
+# one for one. Nothing is recomputed.
+# ---------------------------------------------------------------------------
+# Precip-type colors, matching the figure's bar coloring one for one.
+_PRECIP_COLORS = (
+    (('RA', '+RA', '-RA', 'SHRA', 'TSRA'), '#6BCB77'),      # rain
+    (('SN', '+SN', '-SN', 'SHSN'),         '#4D96FF'),      # snow
+    (('FZRA', 'FZDZ'),                     '#C780FA'),      # freezing rain
+    (('PL', 'GS'),                         '#FF6B6B'),      # sleet
+)
+
+
+def _precip_type_color(codes):
+    """The figure's precip-type color for one hour's weather groups. Order
+    matters and mirrors the figure's if/elif chain: freezing rain reported
+    alongside rain is FREEZING rain, and the chain has to agree or the two
+    products color the same hour differently."""
+    codes = codes if isinstance(codes, (list, tuple)) else []
+    for group, color in _PRECIP_COLORS:
+        if any(c in codes for c in group):
+            return color
+    return 'gray'
+
+
+def _precip_series(df):
+    """Hourly precipitation as type-colored bars, or None when the period was
+    dry. Bars rather than a line: the value is the hour's TOTAL, so joining
+    bucket to bucket would imply a rate between them."""
+    import fb_meteogram_web as W
+    if 'hourly_precipitation_in' not in df.columns:
+        return None
+    amounts = df['hourly_precipitation_in']
+    if amounts.isnull().all() or float(np.nansum(amounts.values)) <= 0:
+        return None
+    codes = (df['present_weather_codes'] if 'present_weather_codes' in df.columns
+             else [[]] * len(df))
+    return W.series("precip", "Hourly precipitation", list(amounts), "#6BCB77",
+                    2.0, emphasis=True, mode="bars",
+                    point_colors=[_precip_type_color(c) for c in codes])
+
+
+def _rh_band(df):
+    """The figure's +/-5 point RH envelope, clipped to 0-100, or no band when
+    the frame carries no humidity at all."""
+    import fb_meteogram_web as W
+    if 'relative_humidity' not in df.columns or df['relative_humidity'].isnull().all():
+        return []
+    rh = np.asarray(getattr(df['relative_humidity'].values, 'magnitude',
+                            df['relative_humidity'].values), dtype=float)
+    return [W.band("rhband", "RH range (±5)", np.maximum(0, rh - 5),
+                   np.minimum(100, rh + 5), "#4D96FF", 0.30)]
+
+
+def _emit_interactive(df, icao, png_path):
+    import fb_meteogram_web as W
+
+    def line(key, label, name, color, width=2.0, dash=None, emphasis=False,
+             mode="line"):
+        if name not in df.columns:
+            return None
+        return W.series(key, label, list(df[name]), color, width, dash,
+                        emphasis=emphasis, mode=mode)
+
+    def keep(*items):
+        return [s for s in items if s is not None]
+
+    panels = [
+        W.panel("temp", "Temperature (°F)", unit="°F", color="#FF6B6B", digits=1,
+                series_=keep(
+                    line("t", "Temperature", "tempF", "#FF6B6B", 3.0, emphasis=True),
+                    line("td", "Dewpoint", "dewF", "#6BCB77", 3.0),
+                    line("hx", "Heat index", "heat_index", "#C780FA", 1.6, [6, 3]),
+                    line("wc", "Wind chill", "wind_chill", "#00FFFF", 1.6, [6, 3]))),
+        W.panel("wind", "Wind (kt)", unit="kt", color="#00BFFF", digits=1, floor=0,
+                series_=keep(
+                    line("spd", "Sustained", "wind_speed", "#00BFFF", 2.4, emphasis=True),
+                    line("gst", "Gusts", "wind_gusts", "#FFD700", 1.8, [4, 2]))),
+        # Direction is CIRCULAR: a line from 350 to 10 degrees draws a stripe
+        # down the whole panel at every wrap, which is why the figure scatters
+        # it against a fixed N/E/S/W ladder. Same treatment here.
+        W.panel("wdir", "Wind direction", unit="°", color="#FFD700", digits=0,
+                yticks=[(0, "N"), (90, "E"), (180, "S"), (270, "W"), (360, "N")],
+                series_=keep(line("dir", "Direction", "wind_direction",
+                                  "#FFD700", 1.6, emphasis=True, mode="dots"))),
+        W.panel("pres", "Pressure (hPa)", unit="hPa", color="#E066FF", digits=2,
+                series_=keep(line("p", "Pressure", "pressure", "#E066FF",
+                                  3.0, emphasis=True))),
+        # Cloud bases exist only in the hours a layer was actually reported, so
+        # they are scatter on the figure too — joining two reports six hours
+        # apart draws a ceiling trend nobody observed.
+        W.panel("cloud", "Cloud base (ft)", unit="ft", color="#6BCB77", digits=0,
+                floor=0,
+                series_=keep(
+                    line("low", "Low clouds", "low_clouds", "#6BCB77", 1.6,
+                         emphasis=True, mode="dots"),
+                    line("mid", "Mid clouds", "mid_clouds", "#4D96FF", 1.6,
+                         mode="dots"),
+                    line("high", "High clouds", "high_clouds", "#FF6B6B", 1.6,
+                         mode="dots"),
+                    line("vv", "Vertical visibility", "vertical_visibility",
+                         "#C780FA", 1.6, mode="dots"))),
+        # Hourly precipitation, colored by type the way the figure's bars are:
+        # a tenth of an inch of freezing rain and a tenth of rain are not the
+        # same hour, and the color is the only thing that says so.
+        W.panel("precip", "Precipitation (in)", unit="in", color="#6BCB77",
+                digits=2, floor=0,
+                series_=keep(_precip_series(df))),
+        # relative_humidity is already scaled to percent upstream. The figure
+        # draws a +/-5 point band around it to own the observation's slop;
+        # the same band travels here rather than implying a precision the
+        # dewpoint-derived value does not have.
+        W.panel("rh", "Relative humidity (%)", unit="%", color="#4D96FF",
+                digits=0, floor=0,
+                series_=keep(line("rh", "Relative humidity", "relative_humidity",
+                                  "#4D96FF", 2.2, emphasis=True)),
+                bands=_rh_band(df)),
+    ]
+    panels = [p for p in panels if p["series"]]
+
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return W.emit(
+        os.path.dirname(png_path) or ".", base,
+        meta={"title": f"Observed Meteogram — {icao}",
+              "subtitle": "METAR observations",
+              "location": icao,
+              "stamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %HZ"),
+              "slug": base},
+        times=list(df['time']), panels=panels,
+        png_name=os.path.basename(png_path))
 
 
 def main():

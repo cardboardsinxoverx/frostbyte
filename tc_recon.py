@@ -2174,7 +2174,110 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     fig.savefig(out, dpi=170, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Generated {out}")
+
+    # Interactive copy. A recon trace is the product where "what exactly was
+    # the SFMR wind at 1843Z" is the question, and a 170-dpi PNG of a
+    # ten-hour pattern cannot answer it. Non-fatal, like every other export.
+    try:
+        _emit_interactive_ts(mi, a, vis, p_series, out)
+    except Exception as e:                                      # noqa: BLE001
+        _dbg(f"{mi.key}: interactive time series skipped ({type(e).__name__}: {e})")
     return out
+
+
+def _emit_interactive_ts(mi, a, vis, p_series, png_path):
+    """Hand the recon time series to fb_meteogram_web.
+
+    The figure stacks three panels and hangs a twin axis off two of them;
+    stacked panels each own their y-axis here, so the twins (geopotential
+    height, SFMR rain rate) become panels of their own. That is not a
+    compromise — a twin axis is how you fit two units on one panel when
+    vertical space is scarce, and scrolling space is not.
+
+    Only the WINDOWED samples travel, so the page opens on the same stretch of
+    the flight the figure shows. Everything is already computed; the estimated
+    surface wind is the one derived series, and it uses the figure's own
+    _sfc_reduction so the two cannot disagree."""
+    import fb_meteogram_web as W
+
+    def col(key):
+        arr = np.asarray(a[key], dtype=float)[vis]
+        return [None if not np.isfinite(v) else float(v) for v in arr]
+
+    times = [t for t, keep in zip(a["t"], vis) if keep]
+
+    est = np.asarray(a["wspd"], dtype=float) * _sfc_reduction(a["p_stat"])
+    est = [None if not np.isfinite(v) else float(v) for v in est[vis]]
+
+    def keep(*ss):
+        return [x for x in ss if x is not None]
+
+    def line(key, label, name, color, width=2.0, dash=None, emphasis=False,
+             mode="line", values=None):
+        vals = values if values is not None else col(name)
+        if not any(v is not None for v in vals):
+            return None
+        return W.series(key, label, vals, color, width, dash,
+                        emphasis=emphasis, mode=mode)
+
+    panels = [
+        W.panel("wind", "Wind (kt)", unit="kt", color="#00BFFF", digits=0,
+                floor=0,
+                series_=keep(
+                    line("wspd", "Flight-level wind", "wspd", "#00BFFF", 2.3,
+                         emphasis=True),
+                    line("sfmr", "SFMR surface wind", "sfmr", "#FFA500", 2.3),
+                    line("est", "Est. sfc wind", None, "#A9E8FF", 1.8, [4, 2],
+                         values=est),
+                    line("peak", "Peak 10-s FL wind", "peak", "#FFFFFF", 1.0))),
+    ]
+
+    if p_series == "p_sfc":
+        panels.append(W.panel("psfc", "Extrap sfc pressure (hPa)", unit="hPa",
+                              color="#7CFC00", digits=1,
+                              series_=keep(line("psfc", "Extrapolated sfc pressure",
+                                                "p_sfc", "#7CFC00", 2.3,
+                                                emphasis=True))))
+    elif p_series == "d_val":
+        panels.append(W.panel("dval", "D-value (m)", unit="m", color="#7CFC00",
+                              digits=0,
+                              series_=keep(line("dval", "D-value (obs − std height)",
+                                                "d_val", "#7CFC00", 2.3,
+                                                emphasis=True))))
+
+    panels += [
+        W.panel("ght", "Flight geopot. height (m)", unit="m", color="#9C9C9C",
+                digits=0,
+                series_=keep(line("ght", "Geopotential height", "ght",
+                                  "#9C9C9C", 1.6, [5, 3], emphasis=True))),
+        W.panel("thermo", "Flight-level T / Td (°C)", unit="°C",
+                color="#FF6347", digits=1,
+                series_=keep(
+                    line("t", "Temperature", "temp", "#FF6347", 2.0,
+                         emphasis=True),
+                    line("td", "Dew point", "dewp", "#32CD32", 1.8))),
+        # Rain rate is a bucket amount, not a value sampled at an instant —
+        # bars on the figure, bars here.
+        W.panel("rain", "SFMR rain rate (mm/h)", unit="mm/h", color="#4A90D9",
+                digits=1, floor=0,
+                series_=keep(line("rain", "SFMR rain rate", "rain", "#4A90D9",
+                                  2.0, mode="bars", emphasis=True))),
+    ]
+
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return W.emit(
+        os.path.dirname(png_path), base,
+        # The subtitle already opens with the aircraft label, so naming the
+        # airframe in the title too says it twice and identifies the FLIGHT
+        # not at all — the callsign and the storm are what tell two sorties
+        # apart on a day with four aircraft up.
+        meta={"title": " — ".join(x for x in (
+                  "Recon", mi.callsign.replace("-", " "),
+                  (mi.storm if mi.storm and mi.storm != "UNKNOWN" else "")) if x),
+              "subtitle": _mission_subtitle(mi),
+              "stamp": f"{mi.t1:%Y-%m-%d %H%MZ}",
+              "slug": mi.slug},
+        times=times, panels=panels, png_name=os.path.basename(png_path))
 
 
 # =============================================================================

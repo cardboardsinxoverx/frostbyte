@@ -265,6 +265,10 @@ function fit() {
 
 /* ------------------------------------------------------------------ scene */
 var hover = null, flash = null, flashT0 = 0;
+/* What the launcher is currently aimed at, per mode — the hub switches
+   sub-tabs, and an aim made on Tropical should still be showing when you come
+   back to it rather than bleeding onto Aviation. */
+var armed = {};
 function keyOf(t){ return t.label; }
 
 function drawBox(r, hot, glow) {
@@ -376,9 +380,48 @@ function render() {
   for (k = 0; k < mode.badges.length; k++)
     drawBadge(mode.badges[k], k, keyOf(mode.badges[k]) === hover,
               keyOf(mode.badges[k]) === flash ? fGlow : 0);
+  if (armed[modeName]) armedRing(armed[modeName]);
   if (fGlow > 0) requestAnimationFrame(render);
   else if (flash) flash = null;
 }
+
+/* A standing amber outline on the launcher's current aim. Boxes, discs and
+   badges are all pickable here, so the ring has to find whichever kind owns
+   the key rather than assuming a rectangle. */
+function armedRing(key) {
+  var i, t;
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,176,32,.95)";
+  ctx.lineWidth = 2.0;
+  ctx.setLineDash([5, 3]);
+  for (i = 0; i < mode.boxes.length; i++) {
+    t = mode.boxes[i];
+    if (keyOf(t) !== key) continue;
+    var x0 = lon2x(t.box[0]), x1 = lon2x(t.box[1]);
+    var y0 = lat2y(t.box[3]), y1 = lat2y(t.box[2]);
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  }
+  for (i = 0; i < mode.discs.length; i++) {
+    t = mode.discs[i];
+    if (keyOf(t) !== key) continue;
+    var xy = discXY(t);
+    ctx.beginPath(); ctx.arc(xy[0], xy[1], 18, 0, 6.2832); ctx.stroke();
+  }
+  for (i = 0; i < mode.badges.length; i++) {
+    t = mode.badges[i];
+    if (keyOf(t) !== key) continue;
+    var b = badgeRect(i);
+    ctx.strokeRect(b[0] - 2, b[1] - 2, b[2] + 4, b[3] + 4);
+  }
+  ctx.restore();
+}
+
+/* Qt pushes the launcher's aim here, keyed by the mode it was made in. */
+window.setArmed = function (name, key) {
+  if (!name) return;
+  if (key) armed[name] = key; else delete armed[name];
+  render();
+};
 
 /* ---------------------------------------------------------------- picking */
 function pickAt(px, py) {
@@ -425,6 +468,12 @@ cv.addEventListener("click", function (e) {
   var t = pickAt(e.offsetX, e.offsetY);
   if (t) {
     flash = keyOf(t); flashT0 = performance.now();
+    // Armed here rather than pushed back from Qt: the hub's payloads carry a
+    // combo name and a value, not the label the ring is keyed on, and deriving
+    // one from the other would be a mapping to keep in step forever. The flash
+    // already fires locally on the same click, so the two agree by
+    // construction.
+    armed[modeName] = keyOf(t);
     render();
     sendAction(t.payload);
     return;

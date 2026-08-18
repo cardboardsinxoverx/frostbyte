@@ -171,6 +171,7 @@ RUN_DT = None      # model cycle time (UTC)
 VALID_DT = None    # RUN_DT + FHR
 RUN_PIN = None     # --run YYYYMMDDHH: pin a specific cycle instead of latest
 _PIN_CAT = None    # resolved per-run THREDDS catalog URL when RUN_PIN is set
+HRRR_NOMADS_RUN = False   # active HRRR cycle is one THREDDS doesn't carry yet
 
 
 def _banner_run_stamp():
@@ -199,7 +200,12 @@ def _active_catalog():
     None for models with no THREDDS collection at all (the NAM 3 km nest):
     their profile products read the model's own pressure-level files, so the
     catalog argument is carried through the engine signatures and never
-    opened."""
+    opened. Also None on an HRRR cycle THREDDS hasn't relayed yet — falling
+    back to 'latest.xml' there would quietly draw the PREVIOUS cycle's fields
+    under this one's title, which is the failure the per-run pin exists to
+    prevent."""
+    if HRRR_NOMADS_RUN:
+        return None
     return _PIN_CAT or _md().get('cat')
 
 
@@ -218,11 +224,71 @@ def _thredds_run_refs():
     return runs
 
 
-def _apply_run_pin():
+# --- HRRR: NCEP posts a cycle about an hour before UCAR relays it -----
+# The UCAR collection is fed by the NOAAPort/IDD broadcast, so its newest
+# HRRR run trails NCEP's own site by roughly a cycle (measured 2026-08-13:
+# at 1644Z the newest run on THREDDS was 14Z while 15Z had been complete
+# through F18 on NOMADS since ~1550Z). Products that read the wrfsfc files
+# end to end have no reason to wait for the relay — they resolve 'latest'
+# against NOMADS instead. Anything drawn off the THREDDS feed still does.
+
+
+def _hrrr_nomads_posted(run, fhr=0):
+    """Has NOMADS posted this HRRR cycle out to hour ``fhr``? HEADs the
+    file's .idx — a few kB against the wrfsfc file's ~130 MB, and NCEP writes
+    it only once the grib2 beside it is complete."""
+    md = MODELS['hrrr']
+    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+           + md['file_tpl'].format(hh=run.hour, fhr=int(fhr)) + '.idx')
+    try:
+        return _retry(lambda: requests.head(url, timeout=15,
+                                            allow_redirects=True).status_code,
+                      'HRRR cycle probe', tries=1) == 200
+    except Exception:
+        return False
+
+
+def _hrrr_nomads_latest(need_fhr=0):
+    """Newest HRRR cycle NOMADS carries THROUGH hour ``need_fhr`` -> run
+    datetime, or None when the site answers nothing at all.
+
+    Probing the hour the request actually needs is the whole point: the cycle
+    being written right now answers for f00 a good while before it answers
+    for f18, and half a run is worse than the previous whole one. Every HRRR
+    cycle reaches F18, so that's the ceiling worth probing — past it,
+    _preflight_hours does the 00/06/12/18Z trimming as it always has."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    need = max(0, min(int(need_fhr), 18))
+    for back in range(0, 8):
+        run = now - timedelta(hours=back)
+        if _hrrr_nomads_posted(run, need):
+            return run
+    return None
+
+
+def _hrrr_nomads_run_refs(limit=30, newer_than=None):
+    """HRRR cycles on NOMADS that THREDDS hasn't relayed yet, newest first.
+    Walked back hourly from the newest complete cycle and stopped at
+    ``newer_than`` (the newest run the THREDDS catalog already lists), so the
+    run picker only pays for the gap between the two feeds — usually one
+    cycle, occasionally two."""
+    newest = _hrrr_nomads_latest(18)
+    if newest is None:
+        return []
+    out = []
+    for back in range(0, limit):
+        run = newest - timedelta(hours=back)
+        if newer_than is not None and run <= newer_than:
+            break
+        out.append(run)
+    return out
+
+
+def _apply_run_pin(command=None, need_fhr=0):
     """Aim the process at the --run cycle (validating it actually exists on
     the model's feed) instead of resolving 'latest'. Raises RuntimeError with
     a `runs`-command hint when the cycle isn't posted / already purged."""
-    global RUN_DT, _PIN_CAT
+    global RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN
     md = _md()
     hint = f"; `forecast_maps.py runs --model {MODEL}` lists what's available"
     if md['kind'] == 'thredds':
@@ -234,6 +300,27 @@ def _apply_run_pin():
                 logging.info(f"Pinned {md['label']} cycle {RUN_PIN:%Y-%m-%d %HZ} "
                              f"({name}).")
                 return
+        # The newest HRRR cycle or two live on NOMADS before UCAR relays
+        # them, and the run picker offers them (flagged). Honor the pin for
+        # the products that read those files anyway; for the rest, say which
+        # feed is missing it rather than 'not posted yet'.
+        if MODEL == 'hrrr':
+            need = max(0, min(int(need_fhr), 18))
+            if _hrrr_nomads_only(command) and _hrrr_nomads_posted(RUN_PIN, need):
+                RUN_DT = RUN_PIN
+                HRRR_NOMADS_RUN = True
+                logging.info(f"Pinned {md['label']} cycle "
+                             f"{RUN_PIN:%Y-%m-%d %HZ} (NOMADS wrfsfc — UCAR's "
+                             f"feed hasn't relayed this cycle yet).")
+                return
+            if _hrrr_nomads_posted(RUN_PIN):
+                raise RuntimeError(
+                    f"The {RUN_PIN:%HZ} HRRR is posted at NCEP but hasn't "
+                    f"reached UCAR's feed yet, and this chart is drawn from "
+                    f"that feed (it usually relays about an hour behind). "
+                    f"Pick the newest unflagged cycle for this product, or "
+                    f"use {RUN_PIN:%HZ} for simulated reflectivity/satellite, "
+                    f"smoke or the precip totals.")
         raise RuntimeError(f"{md['label']} has no {want} run on THREDDS "
                            f"(not posted yet, or already purged){hint}.")
     if RUN_PIN.hour not in md.get('cycles', range(24)):
@@ -262,8 +349,26 @@ def list_runs():
     sites cycle-by-cycle (HEAD requests, throttled)."""
     md = _md()
     runs = []
+    notes = {}
     if md['kind'] == 'thredds':
-        runs = [dt for dt, _ in _thredds_run_refs()][:30]
+        if MODEL == 'hrrr':
+            # The relay lag leaves the newest cycle or two on NOMADS only.
+            # They're real, complete runs and the imagery/precip products
+            # draw them fine, so list them — flagged, because the upper-air
+            # charts and the parcel products can't reach them yet. UCAR being
+            # unreachable is not a reason to list nothing: the cycles NCEP has
+            # are still worth offering, all of them flagged.
+            try:
+                runs = [dt for dt, _ in _thredds_run_refs()][:30]
+            except Exception as e:
+                logging.warning(f"UCAR's HRRR catalog didn't answer ({e}); "
+                                f"listing the cycles NCEP has instead.")
+            ahead = _hrrr_nomads_run_refs(
+                newer_than=runs[0] if runs else None)
+            notes = {r: ' (imagery/precip only)' for r in ahead}
+            runs = sorted(set(ahead) | set(runs), reverse=True)[:30]
+        else:
+            runs = [dt for dt, _ in _thredds_run_refs()][:30]
     else:
         now = datetime.now(timezone.utc)
         days = 3 if md['kind'] == 'ecmwf' else 2
@@ -292,7 +397,8 @@ def list_runs():
         raise RuntimeError("no cycles found (posting site unreachable, or "
                            "collection empty)")
     for run in runs:
-        print(f"RUN {run:%Y%m%d%H} {run:%d %b %HZ}", flush=True)
+        print(f"RUN {run:%Y%m%d%H} {run:%d %b %HZ}{notes.get(run, '')}",
+              flush=True)
 
 
 def _parse_fhr_spec(spec, max_fhr):
@@ -444,8 +550,29 @@ _TR_CACHE = {}
 HOURS_SPAN = None   # (first_valid, last_valid); set by main() for multi-hour runs
 
 
-def _thredds_resolve_run():
-    global RUN_DT, _PIN_CAT
+def _thredds_resolve_run(command=None, need_fhr=0):
+    global RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN
+    # HRRR products served entirely off NOMADS take NCEP's newest cycle
+    # rather than UCAR's, which is a cycle older (see _hrrr_nomads_latest).
+    # A miss here is not fatal: fall through to the relay and draw the run
+    # THREDDS does have.
+    if _hrrr_nomads_only(command):
+        run = _hrrr_nomads_latest(need_fhr)
+        if run is not None:
+            newest_relayed = None
+            try:
+                newest_relayed = (_thredds_run_refs() or [(None, '')])[0][0]
+            except Exception:
+                pass
+            if newest_relayed is None or run > newest_relayed:
+                RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN = run, None, True
+                ahead = ('' if newest_relayed is None else
+                         f" — UCAR's feed is still on "
+                         f"{newest_relayed:%HZ}")
+                logging.info(f"HRRR cycle {run:%Y-%m-%d %HZ} off NOMADS"
+                             f"{ahead}. This product reads NCEP's wrfsfc "
+                             f"files, so it doesn't wait for the relay.")
+                return
     try:
         def go():
             cat = TDSCatalog(_md()['cat'])
@@ -2232,6 +2359,8 @@ def _hrrr_off_thredds_span():
     2.5 km mid-animation. Same rule the APCP router uses."""
     if MODEL != 'hrrr':
         return False
+    if HRRR_NOMADS_RUN:
+        return True     # THREDDS doesn't carry this cycle at ANY hour yet
     end = float(FHR)
     if HOURS_SPAN and RUN_DT is not None:
         end = max(end, (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
@@ -2422,8 +2551,10 @@ def _hrrr_apcp_nomads(h0, h1):
     t1, la, lo = total_at(h1)
     t0, _, _ = total_at(h0)
     amt = t1 - (t0 if not np.isscalar(t0) else 0.0)
+    why = ("UCAR hasn't relayed this cycle yet" if HRRR_NOMADS_RUN
+           else "THREDDS feed stops at F18")
     logging.info(f"    HRRR window F{int(h0):03d}→F{int(h1):03d} via NOMADS "
-                 f"run-total differencing (THREDDS feed stops at F18).")
+                 f"run-total differencing ({why}).")
     return np.clip(amt, 0.0, None), la, lo
 
 
@@ -2458,7 +2589,7 @@ def fetch_accum_precip(kind, h0, h1):
         if HOURS_SPAN and RUN_DT is not None:
             span_end = max(span_end,
                            (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
-        if MODEL == 'hrrr' and span_end > 18:
+        if MODEL == 'hrrr' and (span_end > 18 or HRRR_NOMADS_RUN):
             try:
                 return _hrrr_apcp_nomads(h0, h1)
             except Exception as e:
@@ -4601,12 +4732,12 @@ def _apply_model_patches():
     wm.fetch_goes_wv_single = lambda *a, **k: None
 
 
-def _resolve_run():
+def _resolve_run(command=None, need_fhr=0):
     kind = _md()['kind']
     if RUN_PIN is not None:
-        _apply_run_pin()
+        _apply_run_pin(command, need_fhr)
     elif kind == 'thredds':
-        _thredds_resolve_run()
+        _thredds_resolve_run(command, need_fhr)
     elif kind == 'nomads_filter':
         _nomads_resolve_run()
     else:
@@ -4914,7 +5045,10 @@ def main(argv=None):
     hours = _parse_fhr_spec(args.fhr, MODELS[MODEL]['max_fhr'])
     _apply_model_patches()
     try:
-        _resolve_run()
+        # The command decides which feed 'latest' is resolved against, and the
+        # furthest hour asked for decides how much of that cycle has to be on
+        # the wire before it counts as posted.
+        _resolve_run(args.command, max(hours) if hours else 0)
     except Exception as e:
         logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)

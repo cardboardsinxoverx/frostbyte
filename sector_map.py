@@ -142,6 +142,38 @@ def _load_palette():
 PAL = _load_palette()
 
 
+def _chevron_qss(color, width=20, margin=6):
+    """QSS for a combo box's drop-down arrow, in `color`. Styling
+    QComboBox::drop-down at all suppresses the platform arrow, and Qt paints the
+    CSS transparent-border triangle as a solid box, so the indicator has to be
+    an image; this writes one to the cache on first use. Returns "" if the cache
+    is not writable, which leaves the drop-down unstyled and hands the arrow
+    back to the platform rather than losing it. Mirrors frostbyte_gui's
+    _chevron_asset -- kept local because the GUI imports this module, not the
+    other way round."""
+    # The chevron lives beside the basemap cache, not inside it: it is a UI
+    # asset and must survive a _PAL_VERSION basemap sweep.
+    root = os.path.dirname(CACHE_DIR)
+    path = os.path.join(root, f"chevron_{color.lstrip('#')}.svg")
+    try:
+        if not os.path.isfile(path):
+            os.makedirs(root, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="10" '
+                    'height="7" viewBox="0 0 10 7"><path d="M1 1.5 L5 5.5 L9 '
+                    f'1.5" fill="none" stroke="{color}" stroke-width="1.6" '
+                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    except Exception:
+        return ""
+    return (
+        f"QComboBox::drop-down {{ subcontrol-origin:padding; "
+        f"subcontrol-position:center right; border:0px; width:{width}px; }}"
+        f"QComboBox::down-arrow {{ image:url({path.replace(chr(92), '/')}); "
+        f"width:10px; height:7px; margin-right:{margin}px; }}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sector geometry -- AST-extracted from sat.py / radar_mrms.py so the boxes
 # can never drift from what the render scripts actually crop.
@@ -1440,7 +1472,7 @@ class MapPlayerControls(QFrame):
             f"QComboBox {{ background:{PAL['surface']}; color:{PAL['cyan']}; "
             f"font-weight:bold; font-size:11px; border:1px solid {PAL['border']}; "
             f"border-radius:4px; padding:1px 4px; }}"
-            f"QComboBox::drop-down {{ border:0px; }}"
+            + _chevron_qss(PAL['cyan'], width=16, margin=4) +
             f"QComboBox QAbstractItemView {{ background:{PAL['surface']}; color:{PAL['text']}; "
             f"selection-background-color:{PAL['border']}; }}"
         )

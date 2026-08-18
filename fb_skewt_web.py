@@ -151,9 +151,12 @@ def write_viewer(payload, out_path, template=None):
 
 
 def emit(out_dir, basename, **kwargs):
-    """Build the payload and write `<out_dir>/<basename>.html`. Returns the path."""
+    """Build the payload and write `<out_dir>/<basename>.html`. Returns the
+    path, and prints the marker the GUI's job runner scrapes so the run's
+    Interactive button knows the export happened."""
     payload = build_payload(**kwargs)
     out_path = os.path.join(out_dir, f"{basename}.html")
     write_viewer(payload, out_path)
     logger.info("Interactive Skew-T written to: %s", out_path)
+    print(f"🌐 Interactive: {out_path}", flush=True)
     return out_path

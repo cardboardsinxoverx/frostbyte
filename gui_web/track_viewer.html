@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Interactive Track Map</title>
+<style>__FB_CORE_CSS__</style>
+<style>
+/* Viewer-specific chrome. Everything general lives in fb_core.css. */
+#plot-pane{background:#0b1622}
+#side{flex:0 0 300px}
+#legend{max-height:none}
+.grouphd{
+  color:var(--accent); font-size:10px; letter-spacing:.8px; text-transform:uppercase;
+  margin:7px 0 3px; border-bottom:1px solid var(--rule);
+}
+.grouphd:first-child{margin-top:0}
+#cats{display:flex; flex-direction:column; gap:2px}
+#cats .c{display:flex; align-items:center; gap:6px; font-size:11px}
+#cats .c .sw{width:11px; height:11px; border-radius:50%; border:1px solid #0b1622}
+#pt td.k{color:var(--dim)}
+#pt .hd{color:var(--accent); font-weight:700; text-align:left}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Track Map</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <span class="lbl">Show</span>
+    <button class="btn" data-layer="tracks">Guidance</button>
+    <button class="btn" data-layer="official">Official</button>
+    <button class="btn" data-layer="cone">Cone</button>
+    <button class="btn" data-layer="history">Best track</button>
+    <button class="btn" data-layer="dots">Category dots</button>
+    <button class="btn" data-layer="labels">Tau labels</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-all">All on</button>
+    <button class="btn" id="btn-none">All off</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-fit">Fit</button>
+    <button class="btn" id="btn-png">⭳ PNG</button>
+    <button class="btn" id="btn-help">? Keys</button>
+  </div>
+
+  <main>
+    <div id="plot-pane">
+      <canvas id="bg"></canvas>
+      <canvas id="fg"></canvas>
+      <div class="help" id="help">
+        <div class="box">
+          <h3>Interactive track map — controls</h3>
+          <dl>
+            <dt>Move</dt><dd>Reads the nearest forecast point: tau, position, wind, pressure.</dd>
+            <dt>Click</dt><dd>On a track, isolates it; click empty water to release.</dd>
+            <dt>Legend</dt><dd>Click a model to hide it, Ctrl-click to isolate it.</dd>
+            <dt>Drag</dt><dd>Pan the map.</dd>
+            <dt>Wheel</dt><dd>Zoom about the cursor.</dd>
+            <dt>Double-click</dt><dd>Fit the frame again.</dd>
+            <dt>Esc</dt><dd>Release the isolated track and refit.</dd>
+            <dt>H</dt><dd>This panel.</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <div id="side">
+      <div class="card">
+        <h2>Point <span id="pt-src">hover a track</span></h2>
+        <table id="pt"></table>
+      </div>
+
+      <div class="card">
+        <h2>Guidance <span id="leg-count"></span></h2>
+        <div id="legend"></div>
+      </div>
+
+      <div class="card">
+        <h2>Intensity</h2>
+        <div id="cats"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span id="png-link"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-track" type="application/json">__FB_TRACK_DATA__</script>
+<script>__FB_CORE_JS__</script>
+<script>__FB_COAST_JS__</script>
+<script>
+"use strict";
+/* =====================================================================
+ * FrostByte interactive tropical track map
+ *
+ * The one thing a spaghetti PNG cannot do is stop showing you a model.
+ * Everything here follows from that: a legend whose chips are controls, a
+ * hover readout that names the line under the cursor, and a click that
+ * isolates it.
+ *
+ * Geography is the same baked coastline the region picker draws, on the
+ * same plain equirectangular frame — lon to x, lat to y. At basin scale
+ * that is what the figure's PlateCarree does too, so the shapes agree.
+ * ===================================================================== */
+
+var D = FB.payload("fb-track");
+if (D) { boot(); }
+
+function boot() {
+
+var TRACKS = D.tracks || [];
+var GROUPS = D.groups || [];
+var LAYER = {tracks: true, official: true, cone: true, history: true,
+             dots: true, labels: false};
+var hiddenTrack = {};      // track key -> true when hidden
+var soloKey = null;        // isolated track key
+var hover = null;          // {t, i, px, py}
+var drag = null;           // pan in progress
+
+var pane = document.getElementById("plot-pane");
+var bg = document.getElementById("bg"), fg = document.getElementById("fg");
+var tip = new FB.Tip(pane);
+var view = new FB.View(D.frame.slice(), [10, 10, 10, 10]);
+
+/* Longitudes arrive already unwrapped per track, so a dateline crosser can
+ * sit outside [-180, 180]. The coastline has to be drawn in the same frame
+ * or Asia lands on the wrong side of a West Pacific map — so each coast
+ * polyline is offered at -360/0/+360 and the copies that intersect the
+ * view are the ones that draw. */
+var LON_SHIFTS = [-360, 0, 360];
+
+function visible(t) {
+  if (!LAYER.tracks) return false;
+  if (soloKey) return t.key === soloKey;
+  return !hiddenTrack[t.key];
+}
+
+/* ------------------------------------------------------------ drawing */
+function drawBG() {
+  var f = FB.fit(bg);
+  var c = f.ctx;
+  view.size(f.w, f.h);
+  view.equalize();          // square degrees, like the figure's PlateCarree
+  c.clearRect(0, 0, f.w, f.h);
+  var b = view.plot();
+
+  c.save();
+  c.beginPath();
+  c.rect(b.x, b.y, b.w, b.h);
+  c.clip();
+
+  c.fillStyle = "#0b1622";
+  c.fillRect(b.x, b.y, b.w, b.h);
+
+  graticule(c);
+  coast(c);
+
+  if (LAYER.cone && D.cone) {
+    c.beginPath();
+    D.cone.forEach(function (p, i) {
+      var x = view.x2p(p[0]), y = view.y2p(p[1]);
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.closePath();
+    c.fillStyle = "rgba(255,255,255,.10)";
+    c.strokeStyle = "rgba(255,255,255,.55)";
+    c.lineWidth = 1.2;
+    c.fill();
+    c.stroke();
+  }
+
+  if (LAYER.tracks) {
+    TRACKS.forEach(function (t) {
+      if (!visible(t)) return;
+      c.strokeStyle = t.color;
+      c.lineWidth = soloKey === t.key ? t.width + 1.4 : t.width;
+      c.globalAlpha = soloKey && soloKey !== t.key ? 0.25 : 1;
+      c.setLineDash(t.dash || []);
+      linePath(c, t.lon, t.lat);
+      c.setLineDash([]);
+      c.globalAlpha = 1;
+    });
+  }
+
+  if (LAYER.history && D.history) {
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = 2.4;
+    c.setLineDash([6, 3]);
+    linePath(c, D.history.lon, D.history.lat);
+    c.setLineDash([]);
+  }
+
+  if (LAYER.official && D.official) {
+    c.strokeStyle = "#FF3B30";
+    c.lineWidth = 3.2;
+    linePath(c, D.official.lon, D.official.lat);
+    if (LAYER.dots) dots(c, D.official, true);
+  }
+
+  if (LAYER.dots) {
+    // Category dots only on the isolated track (or the official one) — a dot
+    // on every point of forty models is a pile of confetti with the track
+    // shapes lost underneath it.
+    if (soloKey) {
+      var t = TRACKS.find(function (q) { return q.key === soloKey; });
+      if (t) dots(c, t, false);
+    }
+    if (LAYER.history && D.history && D.history.vmax) dots(c, D.history, false);
+  }
+
+  c.restore();
+
+  frame(c, b);
+}
+
+function linePath(c, lon, lat) {
+  c.beginPath();
+  for (var i = 0; i < lon.length; i++) {
+    var x = view.x2p(lon[i]), y = view.y2p(lat[i]);
+    if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  c.stroke();
+}
+
+function dots(c, t, official) {
+  var v = t.vmax || [];
+  for (var i = 0; i < t.lon.length; i++) {
+    var col = catColor(v[i]);
+    if (!col) continue;
+    var x = view.x2p(t.lon[i]), y = view.y2p(t.lat[i]);
+    c.beginPath();
+    c.arc(x, y, official ? 5 : 4, 0, 6.2832);
+    c.fillStyle = col;
+    c.fill();
+    c.strokeStyle = "#0b1622";
+    c.lineWidth = 1;
+    c.stroke();
+    if (LAYER.labels && t.fhr && t.fhr[i] != null && t.fhr[i] % 24 === 0) {
+      c.fillStyle = "#e4eef8";
+      c.font = "9px 'DejaVu Sans',sans-serif";
+      c.textAlign = "left";
+      c.textBaseline = "bottom";
+      c.fillText(t.fhr[i] + "h", x + 6, y - 4);
+    }
+  }
+}
+
+function catColor(vmax) {
+  if (vmax == null) return null;
+  var cats = D.categories || [];
+  for (var i = 0; i < cats.length; i++) {
+    if (vmax < cats[i].max) return cats[i].color;
+  }
+  return cats.length ? cats[cats.length - 1].color : null;
+}
+
+function catLabel(vmax) {
+  if (vmax == null) return null;
+  var cats = D.categories || [];
+  for (var i = 0; i < cats.length; i++) {
+    if (vmax < cats[i].max) return cats[i].label;
+  }
+  return null;
+}
+
+function graticule(c) {
+  var span = view.cur[1] - view.cur[0];
+  var step = span > 60 ? 10 : span > 25 ? 5 : span > 10 ? 2 : 1;
+  c.strokeStyle = "rgba(120,150,180,.20)";
+  c.lineWidth = 0.6;
+  c.fillStyle = "rgba(180,205,225,.55)";
+  c.font = "9px 'DejaVu Sans',sans-serif";
+  var b = view.plot();
+  var lo;
+  for (lo = Math.ceil(view.cur[0] / step) * step; lo <= view.cur[1]; lo += step) {
+    var x = view.x2p(lo);
+    c.beginPath(); c.moveTo(x, b.y); c.lineTo(x, b.y + b.h); c.stroke();
+    var d = ((lo + 180) % 360 + 360) % 360 - 180;
+    c.textAlign = "center"; c.textBaseline = "bottom";
+    c.fillText(Math.abs(d).toFixed(0) + (d < 0 ? "W" : "E"), x, b.y + b.h - 3);
+  }
+  for (var la = Math.ceil(view.cur[2] / step) * step; la <= view.cur[3]; la += step) {
+    var y = view.y2p(la);
+    c.beginPath(); c.moveTo(b.x, y); c.lineTo(b.x + b.w, y); c.stroke();
+    c.textAlign = "left"; c.textBaseline = "middle";
+    c.fillText(Math.abs(la).toFixed(0) + (la < 0 ? "S" : "N"), b.x + 4, y);
+  }
+}
+
+function coast(c) {
+  c.strokeStyle = "#5b7c96";
+  c.lineWidth = 1;
+  c.fillStyle = "#16232f";
+  for (var s = 0; s < LON_SHIFTS.length; s++) {
+    var off = LON_SHIFTS[s];
+    for (var k = 0; k < COAST.length; k++) {
+      var lons = COAST[k][0], lats = COAST[k][1];
+      // Cheap reject: skip a landmass wholly outside the window in this copy.
+      var mn = Infinity, mx = -Infinity;
+      for (var i = 0; i < lons.length; i++) {
+        var L = lons[i] + off;
+        if (L < mn) mn = L;
+        if (L > mx) mx = L;
+      }
+      if (mx < view.cur[0] || mn > view.cur[1]) continue;
+      c.beginPath();
+      for (var j = 0; j < lons.length; j++) {
+        var x = view.x2p(lons[j] + off), y = view.y2p(lats[j]);
+        if (j === 0) c.moveTo(x, y); else c.lineTo(x, y);
+      }
+      c.closePath();
+      c.fill();
+      c.stroke();
+    }
+  }
+}
+
+function frame(c, b) {
+  c.strokeStyle = "#00BFFF";
+  c.lineWidth = 1;
+  c.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
+}
+
+function drawFG() {
+  var f = FB.fit(fg);
+  var c = f.ctx;
+  c.clearRect(0, 0, f.w, f.h);
+  if (!hover) return;
+  var t = hover.t, i = hover.i;
+  var x = view.x2p(t.lon[i]), y = view.y2p(t.lat[i]);
+  c.strokeStyle = "#FFD700";
+  c.lineWidth = 2;
+  c.beginPath();
+  c.arc(x, y, 7, 0, 6.2832);
+  c.stroke();
+  c.beginPath();
+  c.moveTo(x - 12, y); c.lineTo(x - 8, y);
+  c.moveTo(x + 8, y); c.lineTo(x + 12, y);
+  c.moveTo(x, y - 12); c.lineTo(x, y - 8);
+  c.moveTo(x, y + 8); c.lineTo(x, y + 12);
+  c.stroke();
+}
+
+function redraw() { drawBG(); drawFG(); }
+
+/* ------------------------------------------------------------ hit test */
+/** Nearest point on any VISIBLE track, in pixels. Returns {t, i, d} or null.
+ *  Everything hit-tests in pixel space so the tolerance means the same thing
+ *  at every zoom — the trick sector_map.py uses for the same reason. */
+function pick(px, py, tol) {
+  tol = tol || 14;
+  var best = null;
+  function consider(t, isExtra) {
+    for (var i = 0; i < t.lon.length; i++) {
+      var dx = view.x2p(t.lon[i]) - px, dy = view.y2p(t.lat[i]) - py;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < tol && (best === null || d < best.d)) {
+        best = {t: t, i: i, d: d, extra: !!isExtra};
+      }
+    }
+  }
+  TRACKS.forEach(function (t) { if (visible(t)) consider(t, false); });
+  if (LAYER.official && D.official) {
+    consider(Object.assign({key: "__official__", label: "Official forecast",
+                            color: "#FF3B30"}, D.official), true);
+  }
+  return best;
+}
+
+/* ------------------------------------------------------------- readout */
+function fillPoint(h) {
+  var tbl = document.getElementById("pt");
+  var src = document.getElementById("pt-src");
+  if (!h) {
+    tbl.innerHTML = "";
+    src.textContent = soloKey ? "isolated — Esc to release" : "hover a track";
+    return;
+  }
+  var t = h.t, i = h.i;
+  src.textContent = t.label;
+  var lat = t.lat[i], lon = t.lon[i];
+  var d = ((lon + 180) % 360 + 360) % 360 - 180;
+  var rows = [
+    ["Model", t.label],
+    ["Tau", t.fhr && t.fhr[i] != null ? "F" + t.fhr[i].toFixed(0) : null],
+    ["Position", Math.abs(lat).toFixed(2) + (lat < 0 ? "S " : "N ")
+                 + Math.abs(d).toFixed(2) + (d < 0 ? "W" : "E")],
+    ["Wind", t.vmax && t.vmax[i] != null ? t.vmax[i].toFixed(0) + " kt" : null],
+    ["Category", t.vmax ? catLabel(t.vmax[i]) : null],
+    ["Pressure", t.mslp && t.mslp[i] != null ? t.mslp[i].toFixed(0) + " mb" : null],
+    ["Init", t.init ? String(t.init) : null]
+  ];
+  var html = "";
+  rows.forEach(function (r) {
+    if (r[1] == null || r[1] === "") return;
+    html += '<tr><td class="k">' + FB.esc(r[0]) + '</td><td class="val">'
+          + FB.esc(r[1]) + "</td></tr>";
+  });
+  tbl.innerHTML = html;
+}
+
+/* ------------------------------------------------------------- events */
+fg.addEventListener("mousemove", function (ev) {
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  if (drag) {
+    var dx = view.p2x(px) - view.p2x(drag.px);
+    var dy = view.p2y(py) - view.p2y(drag.py);
+    view.pan(-dx, -dy);
+    drag.px = px; drag.py = py;
+    redraw();
+    return;
+  }
+  var h = pick(px, py);
+  if (h) {
+    hover = {t: h.t, i: h.i, px: px, py: py};
+    fg.style.cursor = "pointer";
+    var lat = h.t.lat[h.i], lon = h.t.lon[h.i];
+    var dd = ((lon + 180) % 360 + 360) % 360 - 180;
+    tip.show(px, py, FB.Tip.rows(h.t.label, [
+      ["Tau", h.t.fhr && h.t.fhr[h.i] != null ? "F" + h.t.fhr[h.i].toFixed(0) : null],
+      ["Position", Math.abs(lat).toFixed(1) + (lat < 0 ? "S " : "N ")
+                   + Math.abs(dd).toFixed(1) + (dd < 0 ? "W" : "E")],
+      ["Wind", h.t.vmax && h.t.vmax[h.i] != null ? h.t.vmax[h.i].toFixed(0) + " kt" : null],
+      ["Pressure", h.t.mslp && h.t.mslp[h.i] != null ? h.t.mslp[h.i].toFixed(0) + " mb" : null]
+    ]));
+  } else {
+    hover = null;
+    fg.style.cursor = "grab";
+    tip.hide();
+  }
+  drawFG();
+  fillPoint(hover);
+});
+
+fg.addEventListener("mouseleave", function () {
+  hover = null; drag = null; tip.hide(); drawFG(); fillPoint(null);
+});
+
+fg.addEventListener("mousedown", function (ev) {
+  if (ev.button !== 0) return;
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  var h = pick(px, py);
+  if (h && !h.extra) {
+    soloKey = (soloKey === h.t.key) ? null : h.t.key;
+    paintLegend();
+    redraw();
+    status(soloKey ? "Isolated " + h.t.label + "." : "Released.");
+    return;
+  }
+  drag = {px: px, py: py};
+  fg.style.cursor = "grabbing";
+});
+
+window.addEventListener("mouseup", function () {
+  if (drag) { drag = null; fg.style.cursor = "grab"; }
+});
+
+fg.addEventListener("wheel", function (ev) {
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  ev.preventDefault();
+  var k = ev.deltaY > 0 ? 1.2 : 0.83;
+  view.zoom(k, k, view.p2x(px), view.p2y(py));
+  redraw();
+}, {passive: false});
+
+fg.addEventListener("dblclick", function () {
+  view.reset(); redraw(); status("Fit to frame.");
+});
+
+window.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape") {
+    soloKey = null; view.reset(); paintLegend(); redraw(); fillPoint(null);
+    status("Cleared.");
+  } else if (ev.key === "h" || ev.key === "H") {
+    document.getElementById("help").classList.toggle("show");
+  }
+});
+
+document.getElementById("help").addEventListener("click", function () {
+  this.classList.remove("show");
+});
+document.getElementById("btn-help").addEventListener("click", function () {
+  document.getElementById("help").classList.toggle("show");
+});
+document.getElementById("btn-fit").addEventListener("click", function () {
+  view.reset(); redraw(); status("Fit to frame.");
+});
+document.getElementById("btn-png").addEventListener("click", function () {
+  FB.png([bg, fg], (D.meta.slug || "track_map") + ".png", "#0b1622");
+  status("PNG saved.");
+});
+document.getElementById("btn-all").addEventListener("click", function () {
+  hiddenTrack = {}; soloKey = null; paintLegend(); redraw();
+  status("All guidance shown.");
+});
+document.getElementById("btn-none").addEventListener("click", function () {
+  TRACKS.forEach(function (t) { hiddenTrack[t.key] = true; });
+  soloKey = null; paintLegend(); redraw();
+  status("All guidance hidden.");
+});
+
+Array.prototype.forEach.call(document.querySelectorAll("[data-layer]"), function (b) {
+  b.classList.toggle("on", !!LAYER[b.dataset.layer]);
+  b.addEventListener("click", function () {
+    LAYER[b.dataset.layer] = !LAYER[b.dataset.layer];
+    b.classList.toggle("on", LAYER[b.dataset.layer]);
+    redraw();
+  });
+});
+
+/* -------------------------------------------------------------- legend */
+/* Deterministic models get a chip each — that is the list a forecaster
+ * actually reasons about. Ensembles get ONE chip for the whole group: 51
+ * EPS members as 51 chips is not a legend, it is a wall. */
+function paintLegend() {
+  var host = document.getElementById("legend");
+  host.innerHTML = "";
+  GROUPS.forEach(function (g) {
+    var mine = TRACKS.filter(function (t) { return t.group === g.key; });
+    if (!mine.length) return;
+    var hd = document.createElement("div");
+    hd.className = "grouphd";
+    hd.textContent = g.label + (g.kind === "ensemble"
+      ? " (" + mine.length + " members)" : "");
+    host.appendChild(hd);
+
+    var box = document.createElement("div");
+    box.className = "legend";
+    host.appendChild(box);
+
+    var items = g.kind === "ensemble"
+      ? [{key: "__grp__" + g.key, label: g.label, color: g.color, members: mine}]
+      : mine.map(function (t) {
+          return {key: t.key, label: t.label, color: t.color, members: [t]};
+        });
+
+    items.forEach(function (it) {
+      var off = it.members.every(function (t) { return hiddenTrack[t.key]; });
+      var isSolo = it.members.length === 1 && soloKey === it.members[0].key;
+      var chip = document.createElement("span");
+      chip.className = "chip" + (off ? " off" : "") + (isSolo ? " solo" : "");
+      chip.title = it.label + " — click to hide, Ctrl-click to isolate";
+      var sw = document.createElement("span");
+      sw.className = "sw";
+      sw.style.background = it.color;
+      var nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = it.label;
+      chip.appendChild(sw);
+      chip.appendChild(nm);
+      chip.addEventListener("click", function (ev) {
+        if (ev.ctrlKey || ev.metaKey) {
+          // Isolate: only meaningful for a single track, so an ensemble
+          // group solos by hiding everything that is not in it.
+          if (it.members.length === 1) {
+            soloKey = soloKey === it.members[0].key ? null : it.members[0].key;
+          } else {
+            soloKey = null;
+            var keep = {};
+            it.members.forEach(function (t) { keep[t.key] = 1; });
+            hiddenTrack = {};
+            TRACKS.forEach(function (t) { if (!keep[t.key]) hiddenTrack[t.key] = true; });
+          }
+        } else {
+          soloKey = null;
+          it.members.forEach(function (t) { hiddenTrack[t.key] = !off; });
+        }
+        paintLegend();
+        redraw();
+      });
+      box.appendChild(chip);
+    });
+  });
+  var shown = TRACKS.filter(visible).length;
+  document.getElementById("leg-count").textContent =
+    shown + " / " + TRACKS.length + " shown";
+}
+
+(function paintCats() {
+  var host = document.getElementById("cats");
+  (D.categories || []).forEach(function (c) {
+    var row = document.createElement("div");
+    row.className = "c";
+    var sw = document.createElement("span");
+    sw.className = "sw";
+    sw.style.background = c.color;
+    var nm = document.createElement("span");
+    nm.textContent = c.label;
+    row.appendChild(sw);
+    row.appendChild(nm);
+    host.appendChild(row);
+  });
+})();
+
+/* ---------------------------------------------------------------- head */
+function status(s) { document.getElementById("status").textContent = s; }
+
+(function head() {
+  var m = D.meta || {};
+  document.getElementById("h-title").textContent = m.title || "Track Map";
+  document.getElementById("h-sub").textContent = m.subtitle || "";
+  document.getElementById("h-stamp").textContent = m.stamp || "";
+  document.title = "FrostByte — " + (m.title || "Track Map");
+  if (D.png) {
+    document.getElementById("png-link").innerHTML =
+      "figure: <b>" + FB.esc(D.png) + "</b>";
+  }
+})();
+
+paintLegend();
+FB.observe(pane, redraw);
+redraw();
+fillPoint(null);
+status(TRACKS.length + " tracks · frame "
+       + D.frame[0].toFixed(1) + " to " + D.frame[1].toFixed(1) + " lon");
+
+}
+</script>
+</body>
+</html>

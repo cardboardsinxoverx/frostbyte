@@ -40,6 +40,21 @@ if (window.qt && window.qt.webChannelTransport) {
   };
   document.head.appendChild(s);
 }
+/* ---------------------------------------------------- launcher -> page */
+/* The bridge below carries clicks OUT; these two carry state back IN, so the
+   map can show what the launcher is actually aimed at and which states it
+   will actually act on. Both are no-ops in a plain browser. */
+window.setArmed = function (key) {
+  armed = key || null;
+  render();
+};
+window.setActive = function (codes) {
+  if (!codes || !codes.length) return;
+  ACTIVE = {};
+  for (var i = 0; i < codes.length; i++) ACTIVE[String(codes[i]).toUpperCase()] = 1;
+  render();
+};
+
 function sendAction(obj) {
   var payload = JSON.stringify(obj);
   if (bridge) bridge.action(payload);
@@ -51,6 +66,12 @@ function sendAction(obj) {
    still takes a click — it aims the Daily Climate Report card, which is
    nationwide. Keep in sync with combo_states / _SPECIALTY_STATES in
    frostbyte_gui.py. */
+/* Which states carry the full specialty suite.
+   This table is only a FALLBACK for opening the page outside the app: the
+   launcher owns the real list (_SPECIALTY_STATES) and pushes it through
+   setActive() on load. Two hardcoded copies of the same set are identical
+   today and free to drift tomorrow, and the drift is silent — a state goes
+   bright here while the click does nothing there. */
 var ACTIVE = {GA:1, FL:1, AL:1, MS:1, LA:1, PA:1, TN:1, SC:1, NC:1,
               TX:1, CA:1, MT:1, MN:1, OK:1, VA:1, WV:1, KS:1, NE:1, CO:1,
               MO:1, AR:1, IA:1, IL:1, OH:1};
@@ -112,6 +133,10 @@ function fit() {
 
 /* ------------------------------------------------------------------ scene */
 var hover = null, flash = null, flashT0 = 0;   // "st:GA" or "ct:Rome, GA"
+/* What the launcher is currently aimed at. `flash` is a 550 ms confirmation
+   that a click landed; `armed` persists, because once the flash decayed the
+   map went back to looking like nothing had ever been picked. */
+var armed = null;
 
 function tracePolys(code) {
   var st = STATES[code];
@@ -142,6 +167,21 @@ function drawState(code, hot, glow) {
     ctx.lineWidth = hot ? 1.2 : 0.7;
   }
   ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+/* A standing amber outline on whatever the launcher is aimed at. Amber
+   rather than the picker's cyan: cyan already means "active" and "hovered"
+   here, and a third meaning on the same hue is not a distinction anyone can
+   read at a glance. */
+function armedRing(code) {
+  if (!STATES[code]) return;
+  ctx.save();
+  tracePolys(code);
+  ctx.strokeStyle = "rgba(255,176,32,.95)";
+  ctx.lineWidth = 2.0;
+  ctx.setLineDash([5, 3]);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -191,7 +231,9 @@ function render() {
   for (code in STATES) {
     if ("st:" + code === hover) drawState(code, true, .6);
     else if ("st:" + code === flash && fGlow > 0) drawState(code, true, fGlow);
+    else if ("st:" + code === armed) drawState(code, true, .22);
   }
+  if (armed && armed.slice(0, 3) === "st:") armedRing(armed.slice(3));
   for (var i = 0; i < CITIES.length; i++) {
     var key = "ct:" + CITIES[i].city;
     drawCity(CITIES[i], key === hover, key === flash ? fGlow : 0);

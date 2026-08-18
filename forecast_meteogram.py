@@ -1087,6 +1087,92 @@ def generate_forecast_meteogram(df, lat, lon, hours_forward, place=None,
     logging.info(f"✅ Generated {out_path}")
     plt.close(fig)
 
+    # Interactive copy next to the PNG — the same six panels, hoverable for
+    # the exact value at each forecast hour. Non-fatal: the figure is already
+    # saved and reported, so a failure here costs only the browser-side copy.
+    try:
+        _emit_interactive(df, lat, lon, place, out_path)
+    except Exception as e:                                   # noqa: BLE001
+        logging.warning(f"Interactive meteogram export skipped "
+                        f"({type(e).__name__}): {e}")
+
+
+# ---------------------------------------------------------------------------
+# Interactive export — mirrors the six data panels above. Every series is a
+# column the figure already plotted, so the two read the same numbers.
+# ---------------------------------------------------------------------------
+def _emit_interactive(df, lat, lon, place, png_path):
+    import fb_meteogram_web as W
+
+    def cols(name):
+        """A DataFrame column as a plain list, or None when the frame has no
+        such column (the NWS grid does not always carry every element)."""
+        return list(df[name]) if name in df.columns else None
+
+    def line(key, label, name, color, width=2.0, dash=None, emphasis=False,
+             mode="line"):
+        vals = cols(name)
+        return None if vals is None else W.series(key, label, vals, color,
+                                                  width, dash, emphasis=emphasis,
+                                                  mode=mode)
+
+    def keep(*items):
+        return [s for s in items if s is not None]
+
+    panels = [
+        W.panel("temp", "Temperature (°F)", unit="°F", color="#FF6B6B", digits=1,
+                series_=keep(
+                    line("t", "Temperature", "tempF", "#FF6B6B", 3.0, emphasis=True),
+                    line("td", "Dewpoint", "dewF", "#6BCB77", 3.0),
+                    line("wb", "Wet bulb", "wet_bulb", "#4D96FF", 2.0, [2, 2]),
+                    line("hx", "Heat index", "heat_index", "#C780FA", 1.6, [6, 3]),
+                    line("wc", "Wind chill", "wind_chill", "#00FFFF", 1.6, [6, 3]))),
+        W.panel("wind", "Wind (kt)", unit="kt", color="#00BFFF", digits=1, floor=0,
+                series_=keep(
+                    line("spd", "Sustained", "wind_speed", "#00BFFF", 2.4, emphasis=True),
+                    line("gst", "Gusts", "wind_gusts", "#FFD700", 1.8, [4, 2]))),
+        W.panel("pop", "Precip probability (%)", unit="%", color="#4D96FF",
+                digits=0, floor=0,
+                series_=keep(line("pop", "PoP", "probabilityOfPrecipitation",
+                                  "#4D96FF", 2.2, emphasis=True))),
+        W.panel("sky", "Sky cover (%)", unit="%", color="#8D9EFF",
+                digits=0, floor=0,
+                series_=keep(line("sky", "Sky cover", "skyCover", "#8D9EFF",
+                                  2.2, emphasis=True))),
+        # Bars, like the figure: each value is that hour's accumulation, not a
+        # rate sampled at the top of the hour.
+        W.panel("qpf", "Precipitation (in)", unit="in", color="#6BCB77",
+                digits=2, floor=0,
+                series_=keep(
+                    line("qpf", "QPF (liquid)", "precip_in", "#6BCB77", 2.2,
+                         emphasis=True, mode="bars"),
+                    line("snow", "Snowfall", "snow_in", "#BFE9FF", 1.8,
+                         mode="bars"),
+                    line("ice", "Ice accretion", "ice_in", "#FF9F45", 1.8,
+                         mode="bars"))),
+        W.panel("rh", "Relative humidity (%)", unit="%", color="#4D96FF",
+                digits=0, floor=0,
+                series_=keep(line("rh", "Relative humidity", "relativeHumidity",
+                                  "#4D96FF", 2.2, emphasis=True))),
+    ]
+    # A panel whose every element is missing from the grid would draw an empty
+    # frame; drop it rather than ship a blank.
+    panels = [p for p in panels if p["series"]]
+
+    hemi_ns, hemi_ew = ('N' if lat >= 0 else 'S'), ('E' if lon >= 0 else 'W')
+    where = place or f"{abs(lat):.2f}°{hemi_ns}, {abs(lon):.2f}°{hemi_ew}"
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return W.emit(
+        os.path.dirname(png_path) or ".", base,
+        meta={"title": f"Forecast Meteogram — {where}",
+              "subtitle": (f"{abs(lat):.2f}°{hemi_ns}, {abs(lon):.2f}°{hemi_ew}"
+                           f" · NWS gridded forecast"),
+              "location": where, "lat": float(lat), "lon": float(lon),
+              "stamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %HZ"),
+              "slug": base},
+        times=list(df['time']), panels=panels,
+        png_name=os.path.basename(png_path))
+
 def main():
     parser = argparse.ArgumentParser(description="Standalone FrostByte Forecast Meteogram Generator")
     parser.add_argument('location', type=str, help="ICAO or Lat/Lon separated by a slash (e.g., KATL or 34.16/-84.79)")

@@ -11,10 +11,12 @@ THE BUGS THESE PIN.
    to sanitize because it is metadata, not data. So the guard is a recursive
    pass over the whole payload rather than a check per field.
 
-2. The viewer file is only written when the plot run reaches the export. If it
-   did not, `fig._fb_skewt_html` is None and the Interactive button must come
-   up disabled — clicking through to an empty web pane reads as a broken
-   product rather than a skipped step.
+2. The viewer file is only written when the plot run reaches the export, and it
+   lands beside the PNG under the same stem. That stem is the whole contract:
+   the preview bar's Interactive button is offered for the slide on screen by
+   looking for it, and shows itself only when it is really there. Clicking
+   through to an empty web pane reads as a broken product rather than a step
+   that has not happened yet.
 """
 import json
 import os
@@ -214,31 +216,96 @@ def window():
     return _win
 
 
-def _interactive_button(dlg):
-    for b in dlg.findChildren(QPushButton):
-        if "Interactive" in b.text():
-            return b
-    return None
+def _sounding(tmp_path, stem="skewt_KFFC_12Z", viewer=True):
+    """A plotted sounding on disk: the PNG, and beside it the viewer the run
+    would have written."""
+    png = tmp_path / f"{stem}.png"
+    png.write_bytes(b"png")
+    if viewer:
+        (tmp_path / f"{stem}.html").write_text("<html></html>", encoding="utf-8")
+    return str(png)
 
 
-@pytest.mark.parametrize("has_html", [True, False])
-def test_interactive_button_tracks_whether_the_export_happened(tmp_path, has_html):
-    from matplotlib.figure import Figure
-
+def test_the_button_is_hidden_until_a_slide_has_an_interactive_copy(tmp_path):
+    """Bug 2. Most products never write one, and the sounding has none until it
+    has been plotted — an empty deck, and a product without a viewer, must both
+    leave the button away rather than opening an empty web pane."""
     win = window()
-    fig = Figure(figsize=(6, 3))
-    if has_html:
-        page = tmp_path / "skewt_KFFC.html"
-        page.write_text("<html></html>", encoding="utf-8")
-        fig._fb_skewt_html = str(page)
-    else:
-        fig._fb_skewt_html = None           # the export was skipped this run
+    win._refresh_web_btn(None)                      # empty deck
+    assert win.deck_web_btn.isHidden() is True
+    assert win._deck_web_page is None
+    win._open_deck_web()                            # a no-op, not a traceback
 
-    win._open_skewt_window(fig, "KFFC", "Observed")
-    dlg = win._skewt_windows[-1]
+    win._refresh_web_btn(_sounding(tmp_path, "surface_conus", viewer=False))
+    assert win.deck_web_btn.isHidden() is True
+
+
+def test_the_slide_on_screen_finds_its_viewer_beside_it(tmp_path):
+    """The button belongs to the RESULT, not to the run that made it: it reads
+    the sounding on screen and finds the viewer under the same stem, which is
+    the pairing _keep_preview also relies on."""
+    win = window()
+    png = _sounding(tmp_path)
     try:
-        btn = _interactive_button(dlg)
-        assert btn is not None
-        assert btn.isEnabled() is has_html
+        win._refresh_web_btn(png)
+        assert win._deck_web_page == str(tmp_path / "skewt_KFFC_12Z.html")
+        assert "skewt_KFFC_12Z" in win.deck_web_btn.toolTip()
     finally:
-        dlg.close()
+        win._refresh_web_btn(None)
+
+
+def test_paging_to_a_product_without_a_viewer_takes_the_button_away(tmp_path):
+    """A deck holds whatever has been run. Stepping off the sounding onto a map
+    that has no interactive copy must not leave the previous one's button —
+    and its page — sitting there to be opened."""
+    win = window()
+    win._refresh_web_btn(_sounding(tmp_path))
+    assert win._deck_web_page is not None
+
+    win._refresh_web_btn(_sounding(tmp_path, "surface_conus", viewer=False))
+    assert win.deck_web_btn.isHidden() is True
+    assert win._deck_web_page is None
+
+
+def test_the_deck_lights_the_button_for_a_real_sounding_slide(tmp_path):
+    """End to end through the deck: a Skew-T run's PNG arrives as a slide and
+    the preview bar offers its interactive copy without anyone telling it the
+    product was a sounding."""
+    win = window()
+    png = _sounding(tmp_path, "skewt_FFC_HRRR_Analysis")
+    try:
+        win._on_image_result(png, "skewt · FFC")
+        assert win.deck_web_btn.isHidden() is False
+        assert win._deck_web_page.endswith("skewt_FFC_HRRR_Analysis.html")
+    finally:
+        win._result_clear()
+
+
+def test_the_saved_sounding_takes_its_viewer_with_it(tmp_path, monkeypatch):
+    """With preview-first on, the sounding is written into the scratch and only
+    reaches the output tree when 💾 Save copies it — and the sweep deletes
+    whatever is left behind. 💾 Save finds the viewer by stem, so this is what
+    couples emit()'s naming to _keep_preview's lookup: name the HTML anything
+    other than the PNG's stem and the interactive copy silently stops being
+    kept. Nothing else would notice.
+    """
+    scratch, out = tmp_path / "scratch", tmp_path / "out"
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(scratch))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(out))
+    run_dir = scratch / "skewt" / "20260817"
+    run_dir.mkdir(parents=True)
+
+    # The run: skewt.py saves skewt_<title>.png and hands emit() the same stem.
+    stem = "skewt_FFC_HRRR_Analysis_0_hr_(2026_08_17_06Z)"
+    png = run_dir / f"{stem}.png"
+    png.write_bytes(b"png")
+    p, z, t, td, u, v = _levels()
+    fb_skewt_web.emit(str(run_dir), stem, meta={"station": "FFC"},
+                      p=p, z=z, t=t, td=td, u_kt=u, v_kt=v,
+                      png_name=png.name)
+
+    kept = frostbyte_gui.WeatherLauncherApp._keep_preview(str(png))
+
+    assert kept == str(out / "skewt" / "20260817" / f"{stem}.png")
+    assert (out / "skewt" / "20260817" / f"{stem}.html").exists(), \
+        "the interactive sounding was left in the scratch for the sweep"

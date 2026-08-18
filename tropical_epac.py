@@ -408,11 +408,16 @@ def render_interactive(argv):
 COAST_RES = '10m'
 
 
-def _draw_base_features(ax):
+def _draw_base_features(ax, ocean_alpha=1.0):
     """Styled dark base map for when there's no satellite/imagery underlay:
     navy sea, cool-slate land, filled lakes, and a soft steel land rim. The cyan
-    coastline (added later, over this) provides the crisp outline on top."""
-    ax.add_feature(cfeature.OCEAN.with_scale(COAST_RES), facecolor=OCEAN_COLOR, zorder=1.0)
+    coastline (added later, over this) provides the crisp outline on top.
+
+    `ocean_alpha` lets the ocean product punch through to the SST fill beneath
+    (zorder 0.5) exactly like the satellite fallback does (same 0.82), so a
+    failed satellite fetch doesn't leave the fill fully opaque-covered while a
+    successful one shows it translucently."""
+    ax.add_feature(cfeature.OCEAN.with_scale(COAST_RES), facecolor=OCEAN_COLOR, alpha=ocean_alpha, zorder=1.0)
     ax.add_feature(cfeature.LAND.with_scale(COAST_RES),
                    facecolor=LAND_COLOR, edgecolor=LAND_EDGE, linewidth=0.4, zorder=1.05)
     try:
@@ -5154,7 +5159,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         except Exception as e:
             print(f"[DEBUG] Failed to plot GOES GeoColor: {e}")
     if not _bg_drawn:
-        _draw_base_features(ax)
+        _draw_base_features(ax, ocean_alpha=(0.82 if _sst_drawn else 1.0))
 
     if product_kind == 'ocean' and lats_oc is not None and w_temp is not None:
         try:
@@ -6538,6 +6543,23 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         plt.close()
     print(f"[DEBUG] {title_suffix} plot successfully generated. Saved to: {map_image_path}")
     print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes: one slide per product
+
+    # Interactive copy next to the PNG: the same tracks with a legend you can
+    # switch models out of. Non-fatal — the figure is already saved and
+    # reported, so a failure costs only the browser-side map.
+    try:
+        import fb_track_web
+        fb_track_web.emit_from_product(
+            tracks, colors, map_image_path, storm_id, storm_name, title_suffix,
+            official_forecast=official_forecast, obs_lats=obs_lats,
+            obs_lons=obs_lons, obs_vmax=obs_vmax, is_ensemble=is_ensemble,
+            ensemble_name=ensemble_name,
+            cone_lons=locals().get('cone_lons'),
+            cone_lats=locals().get('cone_lats'),
+            stamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ"))
+    except Exception as _e:                                   # noqa: BLE001
+        print(f"[DEBUG] interactive track export skipped ({type(_e).__name__}): {_e}")
+
 
 # ---- Model-intensity chart styling -------------------------------------------------------
 # Declutter the spaghetti by grouping it: each ensemble FAMILY gets a hue and its raw members are

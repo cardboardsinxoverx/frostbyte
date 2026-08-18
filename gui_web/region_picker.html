@@ -45,6 +45,14 @@ if (window.qt && window.qt.webChannelTransport) {
   };
   document.head.appendChild(s);
 }
+/* ---------------------------------------------------- launcher -> page */
+/* sendPick carries clicks OUT; setArmed carries the launcher's aim back IN,
+   so the map is not silent about what the tab below is pointed at. */
+window.setArmed = function (key) {
+  armed = key || null;
+  render();
+};
+
 function sendPick(key) {
   if (bridge) bridge.regionPicked(key);
   else console.log("regionPicked:", key);
@@ -138,6 +146,10 @@ function fit() {
 
 /* ------------------------------------------------------------------ scene */
 var hover = null, flash = null, flashT0 = 0;
+/* What the launcher is currently aimed at. `flash` confirms a click for
+   550 ms; `armed` persists, so the map still shows which row the tab below
+   is pointed at once the glow has gone. */
+var armed = null;
 
 function drawBox(r, hot, glow) {
   var x0 = lon2x(r.box[0]), x1 = lon2x(r.box[1]);
@@ -176,6 +188,30 @@ function drawDisc(d, hot, glow) {
   ctx.fillStyle = hot ? "#ffd894" : "rgba(255,176,32,.65)";
   var tw = ctx.measureText(d.label).width;
   ctx.fillText(d.label, xy[0] - tw - DISC_R - 6, xy[1] + 3.5);
+}
+
+/* A standing amber outline on whatever the launcher is aimed at. Amber
+   because cyan already carries "hovered" here, and the polar discs are the
+   only other amber thing on the map — a dashed rectangle reads as neither. */
+function armedRing(key) {
+  var i, r = null, d = null;
+  for (i = 0; i < REGIONS.length; i++) if (REGIONS[i].key === key) r = REGIONS[i];
+  for (i = 0; i < DISCS.length; i++) if (DISCS[i].key === key) d = DISCS[i];
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,176,32,.95)";
+  ctx.lineWidth = 2.0;
+  ctx.setLineDash([5, 3]);
+  if (r) {
+    var x0 = lon2x(r.box[0]), x1 = lon2x(r.box[1]);
+    var y0 = lat2y(r.box[3]), y1 = lat2y(r.box[2]);
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  } else if (d && discVisible(d)) {
+    var xy = discXY(d);
+    ctx.beginPath();
+    ctx.arc(xy[0], xy[1], DISC_R + 3, 0, 6.2832);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function render() {
@@ -229,6 +265,7 @@ function render() {
     if (DISCS[k].key === hover) drawDisc(DISCS[k], true, .6);
     else if (DISCS[k].key === flash && fGlow > 0) drawDisc(DISCS[k], true, fGlow);
   }
+  if (armed) armedRing(armed);
   if (fGlow > 0) requestAnimationFrame(render);
   else if (flash) flash = null;
 }

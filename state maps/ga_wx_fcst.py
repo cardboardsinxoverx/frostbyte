@@ -1285,7 +1285,10 @@ def fetch_model_data(target_time_utc):
         print(f"--- DEBUG: Trying {model_name} {run_str} F{fxx:02d} ---")
         
         try:
-            H = Herbie(run_str, model=model_name, product=product, fxx=fxx)
+            # Skip pando (the Utah archive is offline, and Herbie's source
+            # probes have no connect timeout, so each one stalls ~2 min).
+            H = Herbie(run_str, model=model_name, product=product, fxx=fxx,
+                       priority=['aws', 'nomads', 'google', 'azure'])
             
             # --- 1. REFLECTIVITY ---
             ds_refl = None
@@ -1407,16 +1410,15 @@ def fetch_model_data(target_time_utc):
 
     # STRATEGY 1: HRRR (Primary)
     hrrr_attempts = []
-    latest_hrrr_run = now_utc - timedelta(hours=1) 
+    latest_hrrr_run = now_utc - timedelta(hours=1)
     latest_hrrr_run = latest_hrrr_run.replace(minute=0, second=0, microsecond=0)
-    fxx_latest = int((target_time_utc - latest_hrrr_run).total_seconds() / 3600)
-    
-    if 0 <= fxx_latest <= 18: hrrr_attempts.append((latest_hrrr_run, fxx_latest))
+
     for hb in range(0, 24):
         past = latest_hrrr_run - timedelta(hours=hb)
-        if past.hour % 1 == 0:
-            fx = int((target_time_utc - past).total_seconds() / 3600)
-            if 0 <= fx <= 48: hrrr_attempts.append((past, fx))
+        # Only the 00/06/12/18Z cycles run out to F48; the rest stop at F18.
+        max_fxx = 48 if past.hour % 6 == 0 else 18
+        fx = int((target_time_utc - past).total_seconds() / 3600)
+        if 0 <= fx <= max_fxx: hrrr_attempts.append((past, fx))
                 
     for run_time, fxx in hrrr_attempts:
         res = try_fetch('hrrr', 'sfc', run_time, fxx)

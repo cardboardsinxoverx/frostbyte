@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Interactive Field</title>
+<style>
+__FB_CORE_CSS__
+#stage{
+  flex:1 1 auto; min-height:0; position:relative; overflow:hidden;
+  background:var(--axes-bg); display:flex; align-items:center;
+  justify-content:center; cursor:crosshair;
+}
+#wrap{position:relative; display:inline-block; max-width:100%; max-height:100%}
+#fig{display:block; max-width:100%; max-height:100%; user-select:none;
+  -webkit-user-drag:none}
+#over{position:absolute; left:0; top:0; pointer-events:none}
+#side{flex:0 0 300px}
+.rd{display:flex; justify-content:space-between; gap:10px; font-size:12.5px;
+  padding:1px 0}
+.rd i{color:var(--dim); font-style:normal}
+.rd em{font-style:normal; font-weight:700; font-variant-numeric:tabular-nums}
+#pos{font-variant-numeric:tabular-nums; color:var(--accent); font-weight:700}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Cross-Section</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <span class="lbl">Show</span>
+    <button class="btn on" data-layer="cross">Crosshair</button>
+    <button class="btn on" data-layer="marks">Waypoints</button>
+    <button class="btn" data-layer="lock">Lock readout</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-help">? Keys</button>
+  </div>
+
+  <main>
+    <div id="stage">
+      <div id="wrap">
+        <img id="fig" alt="cross-section">
+        <canvas id="over"></canvas>
+      </div>
+      <div class="help" id="help">
+        <div class="box">
+          <h3>Interactive field — controls</h3>
+          <dl>
+            <dt>Move</dt><dd>Read every field at the grid cell under the cursor.</dd>
+            <dt>Click</dt><dd>Lock the readout there, so you can compare two spots.</dd>
+            <dt>Esc</dt><dd>Unlock.</dd>
+            <dt>H</dt><dd>This panel.</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <div id="side">
+      <div class="card">
+        <h2>At cursor <span id="pos">—</span></h2>
+        <div id="readout"><span class="muted">Hover the section.</span></div>
+      </div>
+      <div class="card" id="mark-card" style="display:none">
+        <h2>Waypoints</h2>
+        <div id="marks"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span id="gridnote"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-field" type="application/json">__FB_FIELD_DATA__</script>
+<script>
+__FB_CORE_JS__
+</script>
+<script>
+"use strict";
+/* =====================================================================
+ * FrostByte interactive field
+ *
+ * The matplotlib figure IS the picture — this only maps the cursor back
+ * through the axes transform onto the grid behind it. See fb_field_web.py
+ * for why the plot is not redrawn.
+ * ===================================================================== */
+var D = FB.payload("fb-field");
+if (!D || !D.image) {
+  document.body.innerHTML = '<div id="err">This page has no field baked into it.</div>';
+} else { (function () {
+
+var img = document.getElementById("fig");
+var over = document.getElementById("over");
+var wrap = document.getElementById("wrap");
+var readout = document.getElementById("readout");
+var posEl = document.getElementById("pos");
+var LAYER = {cross: true, marks: true, lock: false};
+var locked = null;                 // {ix, iy} held until unlocked
+
+img.src = "data:" + D.image.mime + ";base64," + D.image.data;
+
+var AX = D.axes, GX = D.grid.x, GY = D.grid.y;
+
+/* The backdrop is displayed scaled to fit the pane, so every pixel mapping
+   goes through this ratio. Recomputed on resize rather than cached: the Qt
+   pane is resizable and a stale scale silently offsets every readout. */
+function scale() { return img.clientWidth / D.image.w; }
+
+/* pixel (in displayed image space) -> data coordinates */
+function px2x(px) {
+  var s = scale(), r = AX.px;
+  var t = (px / s - r[0]) / (r[2] - r[0]);
+  return AX.xlim[0] + t * (AX.xlim[1] - AX.xlim[0]);
+}
+function px2y(py) {
+  var s = scale(), r = AX.px;
+  // t runs from the BOTTOM of the axes upward, because matplotlib's ylim is
+  // (bottom, top) — and on a pressure axis that pair is inverted (1030, 100).
+  // Measuring t from the top instead silently returns the mirror level: 1000
+  // hPa reads as 100.
+  var t = (r[3] - py / s) / (r[3] - r[1]);
+  if (AX.ylog) {
+    // A pressure axis is usually log, and treating it as linear puts the
+    // readout a couple of thousand feet off in the mid-levels — the exact
+    // place a forecaster is looking.
+    var a = Math.log(AX.ylim[0]), b = Math.log(AX.ylim[1]);
+    return Math.exp(a + t * (b - a));
+  }
+  return AX.ylim[0] + t * (AX.ylim[1] - AX.ylim[0]);
+}
+function x2px(x) {
+  var s = scale(), r = AX.px;
+  var t = (x - AX.xlim[0]) / (AX.xlim[1] - AX.xlim[0]);
+  return (r[0] + t * (r[2] - r[0])) * s;
+}
+function inAxes(px, py) {
+  var s = scale(), r = AX.px;
+  return px >= r[0] * s && px <= r[2] * s && py >= r[1] * s && py <= r[3] * s;
+}
+
+function fit() {
+  over.width = img.clientWidth;
+  over.height = img.clientHeight;
+  over.style.width = img.clientWidth + "px";
+  over.style.height = img.clientHeight + "px";
+  draw();
+}
+
+function cellAt(px, py) {
+  var xi = FB.nearest(GX, px2x(px));
+  // The y grid is pressure, which DESCENDS down the array; FB.nearest wants
+  // ascending, so search a reversed view and map the index back.
+  var yv = px2y(py);
+  var best = 0, bd = Infinity;
+  for (var i = 0; i < GY.length; i++) {
+    var d = Math.abs(GY[i] - yv);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return {ix: xi, iy: best};
+}
+
+function draw(cell) {
+  var c = over.getContext("2d");
+  c.clearRect(0, 0, over.width, over.height);
+  var s = scale(), r = AX.px;
+  if (LAYER.marks && D.marks && D.marks.length) {
+    c.save();
+    c.strokeStyle = "rgba(255,176,32,.8)";
+    c.setLineDash([4, 3]);
+    c.lineWidth = 1;
+    D.marks.forEach(function (m) {
+      var x = x2px(m.x);
+      c.beginPath(); c.moveTo(x, r[1] * s); c.lineTo(x, r[3] * s); c.stroke();
+    });
+    c.restore();
+  }
+  var show = locked || cell;
+  if (LAYER.cross && show) {
+    var x = x2px(GX[show.ix]);
+    var yv = GY[show.iy], t;
+    if (AX.ylog) {
+      var a = Math.log(AX.ylim[0]), b = Math.log(AX.ylim[1]);
+      t = (Math.log(yv) - a) / (b - a);
+    } else {
+      t = (yv - AX.ylim[0]) / (AX.ylim[1] - AX.ylim[0]);
+    }
+    // t is measured from the bottom, matching px2y.
+    var y = (r[3] - t * (r[3] - r[1])) * s;
+    c.save();
+    c.strokeStyle = locked ? "rgba(255,215,0,.95)" : "rgba(0,191,255,.9)";
+    c.lineWidth = 1;
+    c.beginPath();
+    c.moveTo(r[0] * s, y); c.lineTo(r[2] * s, y);
+    c.moveTo(x, r[1] * s); c.lineTo(x, r[3] * s);
+    c.stroke();
+    c.fillStyle = locked ? "rgba(255,215,0,.95)" : "rgba(0,191,255,.9)";
+    c.beginPath(); c.arc(x, y, 3.5, 0, 6.2832); c.fill();
+    c.restore();
+  }
+}
+
+function report(cell) {
+  if (!cell) {
+    posEl.textContent = "—";
+    readout.innerHTML = '<span class="muted">Hover the section.</span>';
+    return;
+  }
+  var xv = GX[cell.ix], yv = GY[cell.iy];
+  posEl.textContent = FB.num(xv, 0, D.meta.xunit || "nm")
+                    + " · " + FB.num(yv, 0, D.meta.yunit || "hPa");
+  var h = "";
+  D.fields.forEach(function (f) {
+    var row = f.values[cell.iy];
+    var v = row ? row[cell.ix] : null;
+    h += '<div class="rd"><i>' + FB.esc(f.label) + "</i><em>"
+       + (v == null ? "—" : FB.num(v, f.digits, f.unit || "")) + "</em></div>";
+  });
+  readout.innerHTML = h;
+}
+
+/* ------------------------------------------------------------- events */
+over.style.pointerEvents = "none";
+document.getElementById("stage").addEventListener("mousemove", function (ev) {
+  if (locked) return;
+  var b = img.getBoundingClientRect();
+  var px = ev.clientX - b.left, py = ev.clientY - b.top;
+  if (!inAxes(px, py)) { draw(null); report(null); return; }
+  var cell = cellAt(px, py);
+  draw(cell); report(cell);
+});
+document.getElementById("stage").addEventListener("mouseleave", function () {
+  if (!locked) { draw(null); report(null); }
+});
+document.getElementById("stage").addEventListener("click", function (ev) {
+  var b = img.getBoundingClientRect();
+  var px = ev.clientX - b.left, py = ev.clientY - b.top;
+  if (locked) { locked = null; }
+  else if (inAxes(px, py)) { locked = cellAt(px, py); }
+  document.querySelector('[data-layer="lock"]').classList.toggle("on", !!locked);
+  draw(locked); report(locked);
+});
+
+Array.prototype.forEach.call(document.querySelectorAll("[data-layer]"), function (b) {
+  b.addEventListener("click", function (ev) {
+    if (b.dataset.layer === "lock") { ev.stopPropagation(); return; }
+    LAYER[b.dataset.layer] = !LAYER[b.dataset.layer];
+    b.classList.toggle("on", LAYER[b.dataset.layer]);
+    draw(locked);
+  });
+});
+document.getElementById("btn-help").addEventListener("click", function () {
+  document.getElementById("help").classList.toggle("show");
+});
+document.getElementById("help").addEventListener("click", function () {
+  this.classList.remove("show");
+});
+window.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape") {
+    locked = null;
+    document.querySelector('[data-layer="lock"]').classList.remove("on");
+    draw(null); report(null);
+  } else if (ev.key === "h" || ev.key === "H") {
+    document.getElementById("help").classList.toggle("show");
+  }
+});
+
+/* ------------------------------------------------------------ startup */
+var m = D.meta || {};
+document.getElementById("h-title").textContent = m.title || "Cross-Section";
+document.getElementById("h-sub").textContent = m.subtitle || "";
+document.getElementById("h-stamp").textContent = m.stamp || "";
+document.getElementById("status").textContent =
+  GX.length + " × " + GY.length + " grid";
+if (D.grid.thinned > 1) {
+  document.getElementById("gridnote").textContent =
+    "1 of every " + D.grid.thinned + " columns";
+}
+if (D.marks && D.marks.length) {
+  document.getElementById("mark-card").style.display = "";
+  document.getElementById("marks").innerHTML = D.marks.map(function (mk) {
+    return '<div class="rd"><i>' + FB.esc(mk.label || "") + "</i><em>"
+         + FB.num(mk.x, 0, m.xunit || "nm") + "</em></div>";
+  }).join("");
+}
+if (img.complete) fit(); else img.addEventListener("load", fit);
+FB.onResize(fit);
+})(); }
+</script>
+</body>
+</html>

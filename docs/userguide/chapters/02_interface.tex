@@ -53,7 +53,7 @@ and the \menu{Preview} tab shows \emph{what came out}.
         minimum height=1.0cm, anchor=north west] at (0,2.7) {};
   \node[anchor=west, text=frostice, font=\sffamily\bfseries] at (0.25,2.2) {Jobs};
   \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt, inner sep=3pt,
-        minimum height=5.5mm, anchor=west] at (1.35,2.2) {Open output folder};
+        minimum height=5.5mm, anchor=west] at (1.35,2.2) {Parent product folder};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
         minimum height=5.5mm, anchor=west] at (5.55,2.2) {User Guide};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
@@ -160,7 +160,11 @@ are:
 
 \begin{optbox}[Jobs-bar controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Open output folder} & Opens the folder where every finished PNG (and MP4) is saved. Pick a different folder under \menu{Settings} (Chapter~\ref{ch:settings}).\\
+\uikey{Parent product folder} & Opens the \emph{product} folder for the result on screen---one
+level up from the map, so you see every dated run of that product rather than the root of the
+output tree. With nothing on screen it uses the product of your most recent saved result. For
+the map itself use \uikey{Find my map} on the Preview deck; to browse the whole tree, or to put
+it somewhere else, use \menu{Settings $\rightarrow$ Output folder} (Chapter~\ref{ch:settings}).\\
 \uikey{Clear finished}     & Removes completed job cards from the bar.\\
 \uikey{User Guide} \; \uikey{Theory \& Math} & Open this guide and the mathematical reference (Chapter~\ref{ch:settings}).\\
 \end{tabularx}
@@ -175,7 +179,10 @@ When a job finishes, its image lands in the \menu{Preview} tab. Preview is a
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{‹} \; \uikey{›} & Page to the previous / next result; the counter shows \emph{i\,/\,n}.\\
 \uikey{Save}         & Keep this chart---copy it into your output folder (below).\\
-\uikey{Folder}       & Open the folder holding this result, with the file selected.\\
+\uikey{Find my map}  & Open the folder holding this result---the specific
+\texttt{output/\emph{product}/\emph{date}/} subfolder, with the file selected. If the result has not been
+saved yet it says so and offers to \uikey{Save} it first, because until you do it is not in the
+output folder at all.\\
 \uikey{GIS}          & Export the current map as GeoTIFF + KMZ + world file (Chapter~\ref{ch:interactive}).\\
 \uikey{Explain}      & Have Claude read the chart on screen and describe what is on it in plain language. Needs an API key---reading an image is Claude-only (Chapter~\ref{ch:settings}).\\
 \uikey{$\times$ this} \; \uikey{Clear all} & Remove the current slide, or empty the deck.\\
@@ -189,7 +196,7 @@ A \uikey{Generate} does not write to your output folder. The chart is rendered i
 \textbf{scratch area} and shown to you first; pressing \uikey{Save} on the Preview bar is
 what files a copy under \texttt{output/\emph{product}/\emph{date}/}---the same folder and
 the same filename it would have had if it went there directly. The button reads
-\uikey{$\checkmark$ Saved} afterwards, and from then on \uikey{Folder} and \uikey{GIS}
+\uikey{$\checkmark$ Saved} afterwards, and from then on \uikey{Find my map} and \uikey{GIS}
 work off the copy you kept.
 
 The point is an output folder that holds the maps you meant to keep instead of every

@@ -904,8 +904,51 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     plt.savefig(final_output_path, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
     logger.info(f"✅ Cross-section plot saved to: {final_output_path}")
     print(f"✅ Generated {final_output_path}", flush=True)
+
+    # Interactive copy: the same figure with the grid behind it, so the chart
+    # can answer "what is the RH at FL240 over that ridge" instead of only
+    # raising the question. Non-fatal — a failure costs the interactive copy
+    # and nothing else, exactly like the Skew-T export.
+    try:
+        _emit_interactive(fig, ax1, final_output_path, dist_nm,
+                          isobaric_pa / 100.0, RH, TMP_C, WIND_SPEED_KT, HGT,
+                          waypoints, wp_dists, model, valid_time)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("Interactive cross-section export skipped (%s): %s",
+                       type(e).__name__, e)
+
     plt.close(fig)
     return final_output_path
+
+
+def _emit_interactive(fig, ax1, png_path, dist_nm, levels_hpa, RH, TMP_C,
+                      WIND_KT, HGT, waypoints, wp_dists, model, valid_time):
+    """Hand the finished section to fb_field_web.
+
+    Everything passed here was already computed for the figure — nothing is
+    recalculated, so the readout cannot disagree with the picture it sits on."""
+    import fb_field_web
+
+    fields = [
+        fb_field_web.field("rh", "Relative humidity", RH, "%", digits=0),
+        fb_field_web.field("t", "Temperature", TMP_C, "°C", digits=1),
+        fb_field_web.field("wind", "Wind speed", WIND_KT, "kt", digits=0),
+        fb_field_web.field("hgt", "Geopotential height", HGT, "m", digits=0),
+    ]
+    marks = [{"x": float(d), "label": wp.get("name") or f"{wp['lat']:.2f}, {wp['lon']:.2f}"}
+             for wp, d in zip(waypoints, wp_dists)]
+
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return fb_field_web.emit(
+        os.path.dirname(png_path), base, fig=fig, ax=ax1,
+        x=dist_nm, y=levels_hpa, fields=fields, marks=marks,
+        meta={"title": "Cross-Section",
+              "subtitle": " → ".join(
+                  (wp.get("name") or f"{wp['lat']:.2f}/{wp['lon']:.2f}")
+                  for wp in waypoints),
+              "stamp": f"{model['title']} · valid {valid_time:%Y-%m-%d %H%MZ}",
+              "xunit": "nm", "yunit": "hPa"},
+        png_name=os.path.basename(png_path))
 
 def parse_location(loc_string):
     loc_string = loc_string.strip()

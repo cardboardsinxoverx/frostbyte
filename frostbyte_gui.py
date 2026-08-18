@@ -12,7 +12,7 @@ side changes. The only thing that changed is the toolkit:
                               same FrostByte color tokens
     tk .after() UI marshal -> Qt signals/slots (thread-safe queued connections)
     tk.Canvas RangeSlider  -> a QWidget with a custom paintEvent
-    FigureCanvasTkAgg      -> FigureCanvasQTAgg (skew-T popup)
+    FigureCanvasTkAgg      -> FigureCanvasQTAgg (the live-figure viewer)
 
 Run:  python3 frostbyte_gui_qt.py
 Deps: pip install PyQt6   (matplotlib/Pillow already required by the project)
@@ -316,13 +316,8 @@ from PIL import Image
 # them), so each gets a line on the boot window on its way past. The fractions
 # are an honest ordering of the work, not a timer — see fb_splash.
 if _BOOT:
-    _BOOT.step("Loading the plotting engine…", 0.10,
-               "matplotlib · Skew-T · sounding math")
-# skewt.py returns a matplotlib Figure; we embed it with the Qt Agg canvas.
-from skewt import generate_skewt_plot
-
-if _BOOT:
-    _BOOT.step("Loading the interactive viewer…", 0.22)
+    _BOOT.step("Loading the interactive viewer…", 0.10,
+               "matplotlib · Qt figure canvas")
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
@@ -394,10 +389,45 @@ def C(token):
     return _BRAND_FALLBACK.get(token, "#FF00FF")
 
 
+def _chevron_asset():
+    """Path to the combo-box drop-down chevron, written to the cache on first
+    use. Styling QComboBox::drop-down in QSS suppresses the platform arrow, and
+    Qt does not honor the CSS transparent-border triangle trick (it paints a
+    solid box), so the indicator has to come from an image. Returns a QSS-safe
+    url() path, or "" if the cache is not writable — the caller then leaves the
+    drop-down unstyled so the platform arrow comes back rather than nothing."""
+    color = C('text_muted')
+    path = os.path.join(fb_paths.CACHE_DIR, f"chevron_{color.lstrip('#')}.svg")
+    try:
+        if not os.path.isfile(path):
+            os.makedirs(fb_paths.CACHE_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="10" '
+                    'height="7" viewBox="0 0 10 7"><path d="M1 1.5 L5 5.5 L9 '
+                    f'1.5" fill="none" stroke="{color}" stroke-width="1.6" '
+                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    except Exception:                                        # noqa: BLE001
+        return ""
+    return path.replace("\\", "/")
+
+
 def build_stylesheet():
     """Assemble the app-wide QSS from the FrostByte color tokens. This is the Qt
     equivalent of the customtkinter theme: every widget class is styled once here
     so the whole app reads as one dark, cyan-accented system."""
+    _chevron = _chevron_asset()
+    # Every combo in the app is a picker; without an arrow a closed one reads as
+    # a plain text box, and an editable one (the DTG zone) doubly so.
+    _drop_down = f"""
+    QComboBox::drop-down {{
+        subcontrol-origin: padding; subcontrol-position: center right;
+        border: none; width: 20px;
+    }}
+    QComboBox::down-arrow {{
+        image: url({_chevron}); width: 10px; height: 7px; margin-right: 6px;
+    }}
+    """ if _chevron else ""
     return f"""
     QWidget {{
         background-color: {C('bg')};
@@ -470,7 +500,7 @@ def build_stylesheet():
         padding: 4px 8px;
     }}
     QComboBox:disabled {{ color: {C('text_faint')}; background-color: {C('inset')}; }}
-    QComboBox::drop-down {{ border: none; width: 18px; }}
+    {_drop_down}
     QComboBox QAbstractItemView {{
         background-color: {C('inset')};
         color: {C('text')};
@@ -1475,6 +1505,37 @@ PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
 # a second output tree.
 PREVIEW_KEEP_DAYS = 3
 
+# How many dated folders "📁 Find my map" will step back through looking for one
+# that actually holds a file, when there is no result on screen to answer with.
+# A handful covers the empty folders a cancelled or failed run leaves behind
+# without turning a button press into a walk of the whole tree.
+_NEWEST_OUTPUT_TRIES = 8
+
+# Products that ship a browser-side copy (the interactive Skew-T, meteogram,
+# plume and track viewers) announce it on stdout the same way they announce the
+# PNG. Keeping it to a marker line means a product opts in by printing one
+# string, and the GUI needs no per-product table of which ones have an export.
+#
+# BOTH run paths need this: the static subprocess reads it off the pipe, and the
+# in-process interactive renderer tees the product's stdout into the job card,
+# where the same line arrives. A tropical run in Interactive mode still writes
+# its track viewer — it just used to have no way to offer it.
+_INTERACTIVE_RE = re.compile(r'🌐\s*Interactive:\s*(\S+\.html)')
+
+
+def _resolve_interactive_pages(log_text):
+    """Every interactive viewer a run reported, in save order, deduped and
+    filtered to files that actually exist — a product that announced an export
+    it did not finish would otherwise get a button onto an empty pane."""
+    out, seen = [], set()
+    for m in _INTERACTIVE_RE.finditer(log_text or ""):
+        p = m.group(1).strip()
+        if p not in seen and os.path.exists(p):
+            seen.add(p)
+            out.append(p)
+    return out
+
+
 # ============================================================================
 # Script runner — the CTk run_script_in_thread, re-expressed with Qt signals.
 # The subprocess-reading loop is byte-for-byte the same; only the UI marshaling
@@ -1492,6 +1553,7 @@ class ScriptRunner(QObject):
     sig_preview_text = pyqtSignal(str)
     sig_anim = pyqtSignal(str, int, int, str, str)   # dir, count, fps, mp4, note
     sig_error_box = pyqtSignal(str)
+    sig_interactive = pyqtSignal(list)     # emitted HTML viewers this run wrote
     sig_done = pyqtSignal(bool)
 
     def __init__(self, command, output_image_name=None, want_anim=False,
@@ -1564,6 +1626,13 @@ class ScriptRunner(QObject):
             if m:
                 return [m[-1].strip()]
         return []
+
+    def _resolve_interactive(self, log_text_pure):
+        """Every interactive viewer this run reported. See the module-level
+        _resolve_interactive_pages — the in-process renderer needs the same
+        scrape, so the implementation is shared rather than living on whichever
+        runner grew it first."""
+        return _resolve_interactive_pages(log_text_pure)
 
     def _execute(self):
         _finstate = {"done": False}
@@ -1668,6 +1737,13 @@ class ScriptRunner(QObject):
                         self.sig_log.emit("\nAnimation manifest missing/short; nothing to play.\n")
                     return
 
+                # Interactive viewers are independent of the preview path: a
+                # product can write one whether or not the GUI asked for a
+                # preview, and a text-only run can still have produced one.
+                _pages = self._resolve_interactive("\n".join(stdout_lines))
+                if _pages:
+                    self.sig_interactive.emit(_pages)
+
                 if self.want_preview and self.output_image_name:
                     time.sleep(0.3)
                     log_text_pure = "\n".join(stdout_lines)
@@ -1719,29 +1795,6 @@ class ScriptRunner(QObject):
 
 
 # ============================================================================
-# Skew-T worker — runs generate_skewt_plot off-thread, hands the Figure back.
-# ============================================================================
-class SkewtWorker(QObject):
-    sig_fig = pyqtSignal(object)
-    sig_error = pyqtSignal(str)
-
-    def __init__(self, args):
-        super().__init__()
-        self.args = args
-
-    def start(self):
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
-        import asyncio
-        try:
-            fig = asyncio.run(generate_skewt_plot(self.args))
-            self.sig_fig.emit(fig)
-        except Exception as e:
-            self.sig_error.emit(str(e))
-
-
-# ============================================================================
 # In-process product rendering — the mechanism behind "Interactive" mode.
 # A worker script that implements `render_interactive(argv) -> list[Page]` is
 # imported once and called off-thread; its live figures are handed to the shared
@@ -1775,12 +1828,16 @@ class ProductRenderWorker(QObject):
     sig_unsupported = pyqtSignal()         # no render_interactive hook -> fall back
     sig_error = pyqtSignal(str)
     sig_log = pyqtSignal(str)
+    sig_interactive = pyqtSignal(list)     # browser-side viewers this run wrote
 
     def __init__(self, script_path, argv, run_title):
         super().__init__()
         self.script_path = script_path
         self.argv = list(argv)
         self.run_title = run_title
+        # The teed stdout, kept so the interactive-viewer marker can be scraped
+        # out of it once the render finishes.
+        self._out = []
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -1822,10 +1879,20 @@ class ProductRenderWorker(QObject):
                     self._emit(s)
                 return len(s)
 
-        tee = _Tee(self.sig_log.emit)
+        def _keep(s):
+            # Buffer as well as forward: an in-process render still writes its
+            # browser-side viewer, and the marker announcing it comes through
+            # here rather than off a subprocess pipe.
+            self._out.append(s)
+            self.sig_log.emit(s)
+
+        tee = _Tee(_keep)
         try:
             with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
                 pages = hook(self.argv)
+            _pages = _resolve_interactive_pages("".join(self._out))
+            if _pages:
+                self.sig_interactive.emit(_pages)
             self.sig_pages.emit(pages, self.run_title)
         except Exception:
             self.sig_error.emit(traceback.format_exc())
@@ -1909,6 +1976,50 @@ class JobCard(QFrame):
         self.log.setReadOnly(True)
         self.log.setFixedHeight(104)
         root.addWidget(self.log)
+
+        # Row for the interactive viewers this run wrote. Hidden until a run
+        # actually reports one, so a card for a product with no browser-side
+        # copy looks exactly as it always has.
+        self._web_host = QWidget()
+        self._web_row = QHBoxLayout(self._web_host)
+        self._web_row.setContentsMargins(0, 2, 0, 0)
+        self._web_row.setSpacing(6)
+        self._web_row.addStretch(1)          # buttons insert ahead of this
+        self._web_host.hide()
+        root.addWidget(self._web_host)
+        self._web_pages = []
+
+    def add_interactive(self, paths, opener):
+        """Show a button per interactive viewer this run produced. `opener` is
+        called with the path when one is clicked."""
+        try:
+            for p in paths:
+                if p in self._web_pages:
+                    continue
+                self._web_pages.append(p)
+                name = os.path.splitext(os.path.basename(p))[0]
+                # The basename is the product's full slug (storm, cycle, tau);
+                # a card is narrow, so lead with the verb and let the tooltip
+                # carry the identity.
+                btn = QPushButton("🌐 Interactive")
+                btn.setToolTip(f"Open the interactive version of this product\n"
+                               f"in a browser pane:\n    {name}")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setStyleSheet(
+                    "QPushButton {"
+                    f"  background:{C('outline_btn_bg')}; color:{C('cyan')};"
+                    f"  border:1px solid {C('cyan')}; border-radius:5px;"
+                    "   padding:2px 10px; font-size:11px; font-weight:bold;"
+                    "}"
+                    f"QPushButton:hover {{ background:{C('outline_btn_hover')}; }}")
+                btn.clicked.connect(lambda _=False, path=p: opener(path))
+                # Insert before the trailing stretch so a second viewer lands
+                # next to the first rather than after the spacer.
+                self._web_row.insertWidget(self._web_row.count() - 1, btn)
+            if self._web_pages:
+                self._web_host.show()
+        except RuntimeError:
+            pass
 
     def _set_border(self, color):
         try:
@@ -4273,7 +4384,7 @@ class WeatherLauncherApp(QMainWindow):
         self._ai_workers = set()       # keep in-flight AiWorker threads alive
         self._explain_dlg = None       # the one reusable ExplainDialog
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
-        self._skewt_windows = []       # keep skew-T dialogs alive
+        self._deck_web_page = None     # interactive copy of the slide on screen
         self._viewer = None            # the one reusable InteractiveViewer
         self._interactive_switches = []   # every switch onto the same mode
 
@@ -4435,11 +4546,22 @@ class WeatherLauncherApp(QMainWindow):
         jobs_header.addStretch(1)
         # The Interactive toggle lives in the Storm Tracker row (built later in
         # setup_specialty_plots_tab); it's created there and stored on self.
-        # "Open output folder" gives users a one-click path to their saved maps and
-        # a-deck .dat files, wherever fb_paths put them (in-tree in dev, a visible
-        # ~/Documents/FrostByte folder when installed) — no hunting through the OS.
-        jobs_header.addWidget(_btn("📁 Open output folder", self._open_output_folder,
-                                   width=170, kind="outline"))
+        # One level up from the file: the product's own folder, holding every
+        # dated run of it. This used to open the ROOT of the output tree and be
+        # called "Open output folder", which is what people pressed when they
+        # wanted their map — and the root is a hundred product folders none of
+        # which is obviously theirs. The map itself is 📁 Find my map on the
+        # Preview deck; this is the browse-around button, and says so.
+        parent_btn = _btn("📁 Parent product folder",
+                          self._open_parent_product_folder,
+                          width=196, kind="outline")
+        parent_btn.setToolTip(
+            "Open the product folder for the result on screen — one level up "
+            "from the map, so you see every dated run of that product. Nothing "
+            "on screen: the product of your most recent saved result.\n"
+            "For the map itself, use 📁 Find my map on the Preview deck; for the "
+            "whole tree, Settings → Output folder → Open folder.")
+        jobs_header.addWidget(parent_btn)
         jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
                                    width=120, kind="outline"))
         # Bundled documentation — always one click away on every tab.
@@ -4574,13 +4696,23 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_explain_btn.setEnabled(False)
         # Opens the file browser at the exact per-product/date subfolder holding
         # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
-        # itself where the OS supports it — no more hunting from the root.
-        self.deck_folder_btn = _btn("📁 Folder", self._open_current_result_folder,
-                                    width=84, kind="outline")
+        # itself where the OS supports it — no more hunting from the root. Named
+        # for the question people were actually asking when they pressed the
+        # bottom bar's folder button and got a wall of product folders.
+        self.deck_folder_btn = _btn("📁 Find my map", self._find_my_output,
+                                    width=140, kind="outline")
         self.deck_folder_btn.setToolTip("Open the folder for this result — the "
                                         "specific product/date subfolder, with "
                                         "the file selected")
         self.deck_folder_btn.setEnabled(False)
+        # The browser-side copy of the result on screen, for the products that
+        # write one (the Skew-T, the meteograms, the plume and track pages).
+        # It belongs here rather than beside the button that PLOTS the product:
+        # this bar is where you act on the thing you are looking at, and the
+        # interactive copy is the same sounding, not a second run.
+        self.deck_web_btn = _btn("🌐 Interactive", self._open_deck_web,
+                                 width=118, kind="outline")
+        self.deck_web_btn.setVisible(False)
         # Renders land in the preview scratch; this is what puts one in the
         # output folder. Hidden entirely when preview-first is off — then a
         # render is already saved and a Save button would be a lie.
@@ -4607,6 +4739,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_title, 1)
         dbl.addWidget(self.deck_explain_btn)
         dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_web_btn)
         dbl.addWidget(self.deck_save_btn)
         dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
@@ -4673,6 +4806,16 @@ class WeatherLauncherApp(QMainWindow):
         acl.addWidget(self.fps_label)
         self.mp4_btn = _btn("Open MP4", self._anim_open_mp4, width=90, kind="outline")
         acl.addWidget(self.mp4_btn)
+        # The loop as a file you can send someone. An MP4 loses per-frame
+        # control and a folder of PNGs loses the ordering and the timing;
+        # this keeps both, in one file, with no player to install.
+        self.loop_html_btn = _btn("🌐 Save loop", self._anim_save_html,
+                                  width=110, kind="outline")
+        self.loop_html_btn.setToolTip(
+            "Save this loop as a single self-contained web page — scrub, step, "
+            "rock, and blink any two frames against each other. Works with no "
+            "network and nothing installed, so it can be emailed as-is.")
+        acl.addWidget(self.loop_html_btn)
         fl.addWidget(self.anim_controls)
         self.anim_controls.setVisible(False)
 
@@ -5500,6 +5643,7 @@ class WeatherLauncherApp(QMainWindow):
                       self.deck_save_btn):
                 b.setEnabled(False)
             self._refresh_save_btn(None)
+            self._refresh_web_btn(None)
             self._update_explain_tip()
             self._set_deck_badge(False)
             return
@@ -5510,7 +5654,10 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_clear_btn.setEnabled(True)
         # Folder button is live whenever the slide on screen is backed by a
         # real file (images + animations; text results have none).
-        self.deck_folder_btn.setEnabled(bool(self._current_result_path()))
+        cur_path = self._current_result_path()
+        self.deck_folder_btn.setEnabled(bool(cur_path))
+        # …and the interactive copy, if this product wrote one, sits beside it.
+        self._refresh_web_btn(cur_path)
         # Explain reads a still image, so it is offered for image slides only
         # (an animation's frames and a text card have nothing to look at), and
         # only when an engine that can actually see an image is configured —
@@ -5546,14 +5693,54 @@ class WeatherLauncherApp(QMainWindow):
         unkept = bool(src and self._is_preview_path(src) and os.path.exists(src))
         btn.setText("💾 Save")
         btn.setEnabled(unkept)
-        # Say where Folder actually lands while a result is still a preview —
-        # it opens the scratch, which is a surprise if the strip claims it is
-        # the output folder.
+        # Say what Find my map will do while a result is still a preview: there
+        # is no folder in the output tree to open yet, so it says so and offers
+        # the Save that makes one, rather than opening the scratch unannounced.
         self.deck_folder_btn.setToolTip(
-            "Open this result where it currently lives — the preview scratch. "
-            "Press 💾 Save first to put it in your output folder." if unkept else
+            "This result hasn't been saved yet, so it isn't in your output "
+            "folder — pressing this says so and offers to 💾 Save it first."
+            if unkept else
             "Open the folder for this result — the specific product/date "
             "subfolder, with the file selected")
+
+    @staticmethod
+    def _interactive_copy_for(path):
+        """The browser-side viewer belonging to a result, or None.
+
+        A product that writes one puts it beside the image under the same stem
+        — the same convention _keep_preview carries across when a preview is
+        saved, so the pair stays together into the output tree and this keeps
+        finding it after 💾 Save."""
+        if not path:
+            return None
+        side = os.path.splitext(path)[0] + ".html"
+        return side if side != path and os.path.isfile(side) else None
+
+    def _refresh_web_btn(self, path):
+        """🌐 Interactive is offered only for a result that HAS an interactive
+        copy. Hidden rather than disabled: most products never write one, and a
+        permanently dead button on this bar is furniture nobody can use."""
+        btn = getattr(self, "deck_web_btn", None)
+        if btn is None:
+            return
+        page = self._interactive_copy_for(path)
+        self._deck_web_page = page
+        btn.setVisible(page is not None)
+        if page:
+            btn.setToolTip(
+                "Open the interactive copy of this product in a browser pane. "
+                "On a sounding: click a level to lift a parcel from it, drag to "
+                "measure a layer's shear, SRH and lapse rate.\n    "
+                f"{os.path.splitext(os.path.basename(page))[0]}")
+
+    def _open_deck_web(self):
+        """One pane, repopulated as you page the deck — keyed by kind rather
+        than by file, so stepping through a run's slides doesn't leave a window
+        open per product."""
+        page = getattr(self, "_deck_web_page", None)
+        if page and os.path.exists(page):
+            self._show_html(page, os.path.splitext(os.path.basename(page))[0],
+                            key="preview-interactive")
 
     def _set_deck_badge(self, on):
         col = C("cyan") if on else C("text_muted")
@@ -6490,6 +6677,163 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:
             print(f"[GUI] could not open output folder {out}: {e}")
 
+    # --- "where is my map?" -------------------------------------------------
+    # The root of the output tree is a bad answer to that question. It holds one
+    # folder per product and a dated folder inside each of those, so a hundred
+    # folders open and none of them is obviously yours — and with preview-first
+    # on, the render still on screen is not in the tree AT ALL until 💾 Save.
+    # People pressed the bottom-bar button, got the root, and concluded their
+    # product hadn't been made. So the bottom-bar button lands on the file
+    # itself; the plain root opener stays on the Settings and Utilities buttons,
+    # where the root is what was actually asked for.
+    def _find_my_output(self):
+        path = self._current_result_path()
+        if path and os.path.exists(path) and not self._is_preview_path(path):
+            self._reveal_in_file_browser(path)
+            self._flash_status(f"📁 Opened {os.path.dirname(os.path.abspath(path))}")
+            return
+
+        # On screen but never kept: say so, rather than opening a folder it
+        # isn't in and letting the empty listing do the explaining.
+        if 0 <= self._result_idx < len(self._results):
+            d = self._results[self._result_idx]
+            src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
+            if src and self._is_preview_path(src) and os.path.exists(src):
+                self._offer_save_then_reveal()
+                return
+
+        # Nothing usable on screen: the most recent thing actually saved is the
+        # next best answer.
+        newest = self._newest_saved_path()
+        if newest:
+            self._reveal_in_file_browser(newest)
+            self._flash_status(f"📁 Opened your most recent saved result — "
+                               f"{os.path.dirname(newest)}")
+            return
+
+        self._open_output_folder()
+        self._info("Nothing saved yet",
+                   "Your output folder is empty:\n\n"
+                   f"{fb_paths.OUTPUT_DIR}\n\n"
+                   "Renders show up in the Preview deck first and land here only "
+                   "when you press 💾 Save. Once you do, they are filed as\n"
+                   "output/<product>/<date>/ — one folder per product, one per "
+                   "day inside it.\n\n"
+                   "Turn this off under Settings → Preview before saving if you "
+                   "would rather every render went straight to the folder.")
+
+    def _open_parent_product_folder(self):
+        """📁 Parent product folder: one level up from the map — the product's
+        own folder, holding every dated run of it. The answer to "what else have
+        I made of this?", where Find my map answers "where is this one?".
+
+        A preview that was never saved names a product with no folder in the
+        output tree yet; that falls back to the root and says why, rather than
+        opening a folder that isn't there."""
+        path = self._current_result_path() or self._newest_saved_path()
+        folder = self._product_folder_for(path)
+        if folder:
+            self._reveal_in_file_browser(folder)
+            self._flash_status(f"📁 Opened {folder} — every dated run of that "
+                               f"product.")
+            return
+        self._open_output_folder()
+        if path and self._is_preview_path(path):
+            self._flash_status("Nothing saved for that product yet — opened your "
+                               "output folder instead. 💾 Save puts the result on "
+                               "screen into a folder of its own.")
+
+    @staticmethod
+    def _product_folder_for(path):
+        """``<OUTPUT_DIR>/<product>/`` for a result path, or None.
+
+        The product is the first component of the path relative to whichever root
+        it sits under; the scratch mirrors the output tree's <product>/<date>/
+        shape exactly, so an unkept preview names its product just as well as a
+        kept file does. The folder still has to exist to be worth opening."""
+        if not path:
+            return None
+        path = os.path.abspath(path)
+        for root in (fb_paths.OUTPUT_DIR, PREVIEW_ROOT):
+            try:
+                rel = os.path.relpath(path, root)
+            except ValueError:            # different drive on Windows
+                continue
+            if rel.startswith(os.pardir) or rel == os.curdir:
+                continue
+            folder = os.path.join(fb_paths.OUTPUT_DIR, rel.split(os.sep)[0])
+            if os.path.isdir(folder):
+                return folder
+        return None
+
+    def _newest_saved_path(self):
+        """Most recent result that is actually in the output tree: this session's
+        slides first, then the tree itself. None when nothing has been saved."""
+        for d in reversed(self._results):
+            kept = d.get("saved")
+            if kept and os.path.exists(kept):
+                return os.path.abspath(kept)
+        return self._newest_output_file()
+
+    def _offer_save_then_reveal(self):
+        """The on-screen result is still an unkept preview. Explain that in the
+        one place the user will read it, and offer the press that fixes it."""
+        resp = QMessageBox.question(
+            self, "Not saved yet",
+            "The result on screen hasn't been saved, so it isn't in your output "
+            "folder yet — that's why it isn't there.\n\n"
+            "Renders wait in the preview scratch while you look at them; 💾 Save "
+            "is what copies one into output/<product>/<date>/.\n\n"
+            "Save it now and open its folder?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if resp != QMessageBox.StandardButton.Yes:
+            self._open_output_folder()
+            return
+        self._save_current_result()
+        path = self._current_result_path()
+        if path and os.path.exists(path) and not self._is_preview_path(path):
+            self._reveal_in_file_browser(path)
+        else:                                 # save failed and already said so
+            self._open_output_folder()
+
+    @staticmethod
+    def _newest_output_file():
+        """Newest file in the output tree, found by walking the two levels the
+        tree actually has (<product>/<YYYYMMDD>/) rather than the whole thing —
+        a season's worth of animation frames is not something to walk to answer
+        a button press. Returns None for an empty or unreadable tree.
+
+        Empty dated folders are stepped over rather than opened: a run that made
+        its folder and then wrote nothing is the most recent thing in the tree by
+        mtime, and landing someone in it is the very confusion this is here to
+        end."""
+        root = fb_paths.OUTPUT_DIR
+        days = []
+        try:
+            for product in os.scandir(root):
+                if not product.is_dir() or product.name.startswith("_"):
+                    continue              # _attic and friends aren't products
+                try:
+                    days += [(d.stat().st_mtime, d.path)
+                             for d in os.scandir(product.path) if d.is_dir()]
+                except OSError:
+                    continue
+        except OSError:
+            return None
+        for _, day in sorted(days, reverse=True)[:_NEWEST_OUTPUT_TRIES]:
+            newest, newest_m = None, -1.0
+            try:
+                for entry in os.scandir(day):
+                    m = entry.stat().st_mtime
+                    if m > newest_m:
+                        newest, newest_m = entry.path, m
+            except OSError:
+                continue
+            if newest:
+                return newest
+        return None
+
     # --- preview scratch: look first, keep on purpose -----------------------
     # A render used to land in the output tree whether or not it was any good,
     # so the folder filled with attempts and the keepers had to be picked out
@@ -6555,7 +6899,17 @@ class WeatherLauncherApp(QMainWindow):
 
         The relative path is what carries <product>/<YYYYMMDD>/<name> across, so
         a kept file is indistinguishable from one a pre-preview build wrote —
-        same folder, same name, and the Folder button lands on it."""
+        same folder, same name, and the Folder button lands on it.
+
+        The browser-side viewer rides along. A product that writes one (the
+        interactive Skew-T, meteogram, plume and track pages) puts it beside the
+        image under the same stem, and keeping only the image left it in the
+        scratch for the sweep to delete three days later — half of a saved
+        product quietly expiring, with the button that opens it still on screen.
+        Carrying it is best-effort and deliberately silent on failure: the
+        return value is still the file the caller asked to keep, which is what
+        ✓ Saved and the Folder button key off, and a sidecar that will not copy
+        must not turn a successful save into an error dialog."""
         src = os.path.abspath(path)
         rel = os.path.relpath(src, PREVIEW_ROOT)
         # fb_paths at call time, not the module constant: a preview kept after
@@ -6563,9 +6917,19 @@ class WeatherLauncherApp(QMainWindow):
         dst = os.path.join(fb_paths.OUTPUT_DIR, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.isdir(src):
+            # An animation: the whole frames folder (MP4 included) comes across
+            # as one tree, and there is no sidecar to look for beside it.
             shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dst)
+            return dst
+        shutil.copy2(src, dst)
+        side = os.path.splitext(src)[0] + ".html"
+        # `side != src` matters: keeping the viewer itself would otherwise copy
+        # the file onto its own destination.
+        if side != src and os.path.isfile(side):
+            try:
+                shutil.copy2(side, os.path.splitext(dst)[0] + ".html")
+            except OSError as e:
+                print(f"[GUI] could not keep the interactive copy {side}: {e}")
         return dst
 
     def _sweep_preview_scratch(self):
@@ -6770,16 +7134,6 @@ class WeatherLauncherApp(QMainWindow):
         if kind == "anim":
             return d.get("mp4") or d.get("dir") or None
         return None
-
-    def _open_current_result_folder(self):
-        """Reveal the on-screen result's file in the OS browser — i.e. its
-        specific …/output/<product>/<YYYYMMDD>/ subfolder, not the root. Falls
-        back to the output root for a text slide or a missing file."""
-        path = self._current_result_path()
-        if path and os.path.exists(path):
-            self._reveal_in_file_browser(path)
-        else:
-            self._open_output_folder()
 
     def _reveal_in_file_browser(self, path):
         """Open the OS file browser at `path`'s containing folder, selecting the
@@ -6998,8 +7352,18 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_anim.connect(
             lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
         runner.sig_error_box.connect(self._job_error)
+        runner.sig_interactive.connect(
+            lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
         runner.sig_done.connect(lambda _ok, r=runner: self._runners.discard(r))
         runner.start()
+
+    def _open_interactive(self, path):
+        """Open an emitted viewer in the in-app browser pane, one window per
+        file. Falls back to the system browser where QtWebEngine is missing —
+        the pages are ordinary self-contained HTML, so that is a real fallback
+        and not a degraded one."""
+        self._show_html(path, os.path.splitext(os.path.basename(path))[0],
+                        key=path)
 
     # --- live-figure mode ---------------------------------------------------
     # One mode, more than one switch. It started as a single toggle in the
@@ -7081,6 +7445,8 @@ class WeatherLauncherApp(QMainWindow):
             card.append_log(f"Interactive render error:\n{msg}\n")
             card.mark_done(False)
 
+        worker.sig_interactive.connect(
+            lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
         worker.sig_pages.connect(on_pages)
         worker.sig_unsupported.connect(on_unsupported)
         worker.sig_error.connect(on_err)
@@ -7163,6 +7529,13 @@ class WeatherLauncherApp(QMainWindow):
         self._state_channel = QWebChannel(view.page())
         self._state_channel.registerObject("frostbyte", self._state_bridge)
         view.page().setWebChannel(self._state_channel)
+        # Held so state can be pushed back INTO the page. Same loadFinished
+        # gate the specialty hub uses: calling into a page whose inline script
+        # has not run yet is a ReferenceError on the console, and a console
+        # full of harmless errors is how a real one goes unnoticed.
+        self._state_view = view
+        self._state_ready = False
+        view.loadFinished.connect(self._on_state_page_ready)
         view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         v.addWidget(view)
 
@@ -7201,11 +7574,15 @@ class WeatherLauncherApp(QMainWindow):
                     if name in cards:
                         self._flash_row(cards[name])
                 self.combo_states.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._arm_state(f"st:{code}")
             elif i >= 0:
                 if "climrep" in cards:
                     self._flash_row(cards["climrep"])
                 self.combo_climrep_state.setFocus(
                     Qt.FocusReason.OtherFocusReason)
+                # A dim state still aims the nationwide climate report, so it
+                # is a real aim and the map should say so.
+                self._arm_state(f"st:{code}")
         elif kind == "city":
             # The city list is now per-state, so the state combo has to move
             # first or findText looks in the wrong state's cities.
@@ -7224,6 +7601,7 @@ class WeatherLauncherApp(QMainWindow):
                 if "city7" in cards:
                     self._flash_row(cards["city7"])
                 self.combo_city7day.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._arm_state(f"ct:{city}")
 
     def setup_state_maps_tab(self):
         page = self._tab_pages["State Maps"]
@@ -7749,6 +8127,9 @@ class WeatherLauncherApp(QMainWindow):
         self._region_channel = QWebChannel(view.page())
         self._region_channel.registerObject("frostbyte", self._region_bridge)
         view.page().setWebChannel(self._region_channel)
+        self._region_view = view
+        self._region_ready = False
+        view.loadFinished.connect(self._on_region_page_ready)
         view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         v.addWidget(view)
 
@@ -7758,6 +8139,65 @@ class WeatherLauncherApp(QMainWindow):
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
+
+    # ---------------------------------------------------------------- #
+    # Launcher -> picker pages.
+    #
+    # The pickers have always talked one way: a click crosses the bridge and
+    # the tab below reacts. Nothing came back, so the map went quiet the
+    # moment its 550 ms click flash decayed — you could not tell by looking
+    # which region the rows underneath were actually aimed at.
+    #
+    # These push the launcher's own state in: the standing aim, and (for the
+    # state map) which states the launcher will really act on, so the page
+    # stops keeping a second hardcoded copy of that list.
+    # ---------------------------------------------------------------- #
+    def _push_js(self, view_attr, ready_attr, call):
+        """Run `call` in a picker page, if that page exists and has loaded.
+        Silently does nothing otherwise — every caller is a UI reaction, and a
+        picker that failed to build must not take the click with it."""
+        view = getattr(self, view_attr, None)
+        if view is None or not getattr(self, ready_attr, False):
+            return
+        try:
+            view.page().runJavaScript(call)
+        except RuntimeError:
+            # The view was destroyed between the ready flag and this call
+            # (window closing); nothing to update.
+            pass
+
+    def _on_state_page_ready(self, ok):
+        """State map loaded: hand it the authoritative active-state list.
+
+        _SPECIALTY_STATES is what actually decides whether a click does
+        anything (see _on_state_action), and the page carries its own copy
+        only as a fallback for opening the file outside the app. Pushing it
+        means the bright/dim rendering cannot drift from the behavior."""
+        self._state_ready = bool(ok)
+        if not ok:
+            return
+        codes = sorted(c.upper() for c in self._SPECIALTY_STATES)
+        self._push_js("_state_view", "_state_ready",
+                      f"setActive({json.dumps(codes)})")
+        armed = getattr(self, "_armed_state", None)
+        if armed:
+            self._push_js("_state_view", "_state_ready",
+                          f"setArmed({json.dumps(armed)})")
+
+    def _arm_state(self, key):
+        """Mark the state map as aimed at `key` ("st:GA" / "ct:Rome, GA")."""
+        self._armed_state = key
+        self._push_js("_state_view", "_state_ready",
+                      f"setArmed({json.dumps(key)})")
+
+    def _on_region_page_ready(self, ok):
+        """World map loaded: restore the standing aim, so switching tabs away
+        and back does not silently forget it."""
+        self._region_ready = bool(ok)
+        armed = getattr(self, "_armed_region", None)
+        if ok and armed:
+            self._push_js("_region_view", "_region_ready",
+                          f"setArmed({json.dumps(armed)})")
 
     def _on_region_picked(self, key):
         """Region-picker click: scroll the row into view, flash it, focus its
@@ -7773,6 +8213,11 @@ class WeatherLauncherApp(QMainWindow):
         if focus is not None:
             focus.setFocus(Qt.FocusReason.OtherFocusReason)
         self._flash_row(w)
+        # Armed only once the row was found — a key with no row jumps nowhere,
+        # and marking the map as aimed at it would be a lie.
+        self._armed_region = key
+        self._push_js("_region_view", "_region_ready",
+                      f"setArmed({json.dumps(key)})")
 
     def setup_regional_maps_tab(self):
         page = self._tab_pages["Regional Maps"]
@@ -8481,8 +8926,15 @@ class WeatherLauncherApp(QMainWindow):
         # ⟳ asks forecast_maps.py `runs --model X` for what's actually up and
         # fills the combo; picking one adds --run YYYYMMDDHH to the job.
         self.fcst_run = _combo(["Latest"], "Latest", width=112)
-        self.fcst_run.setToolTip("Model cycle: Latest, or a specific posted "
-                                 "run (hit ⟳ to list them — hourly for HRRR)")
+        self.fcst_run.setToolTip(
+            "Model cycle: Latest, or a specific posted run (hit ⟳ to list "
+            "them — hourly for HRRR).\n"
+            "A cycle marked 'imagery/precip only' is posted at NCEP but "
+            "hasn't reached UCAR's feed yet, which lags about an hour: "
+            "simulated radar/satellite, smoke and the precip totals can "
+            "draw it, upper-air and parcel charts can't.\n"
+            "On Latest, each product picks the newest cycle its own feed "
+            "carries.")
         self._fcst_run_stamps = {}
         top.addWidget(self.fcst_run)
         self.fcst_run_btn = _btn("⟳", self.on_refresh_runs, width=30)
@@ -11449,6 +11901,59 @@ class WeatherLauncherApp(QMainWindow):
         self._anim_box = box
         self._anim_show(self._anim_idx)
 
+    def _anim_save_html(self):
+        """Bake the current loop into one shareable HTML page.
+
+        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
+        re-encoding it takes a few seconds, which on the UI thread reads as the
+        app having hung mid-loop."""
+        paths = list(getattr(self, "_anim_paths", []))
+        if len(paths) < 2:
+            self._info("No loop to save",
+                       "Load an animation into the preview first.")
+            return
+
+        out_dir = getattr(self, "_anim_dir", "") or os.path.dirname(paths[0])
+        out_path = os.path.join(out_dir, "loop.html")
+        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
+
+        self.loop_html_btn.setEnabled(False)
+        self.loop_html_btn.setText("Saving…")
+
+        fps = getattr(self, "_anim_fps", 10)
+
+        def _work():
+            # sig_invoke is the class's existing way back onto the GUI thread;
+            # no new signals needed for a one-shot job like this.
+            try:
+                import fb_loop_web
+                info = fb_loop_web.emit(
+                    out_path, paths,
+                    meta={"title": title,
+                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
+                    fps=fps)
+                self.sig_invoke.emit(lambda: self._on_loop_saved(info))
+            except Exception as e:                              # noqa: BLE001
+                msg = f"{type(e).__name__}: {e}"
+                self.sig_invoke.emit(lambda: self._on_loop_failed(msg))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _reset_loop_btn(self):
+        self.loop_html_btn.setEnabled(True)
+        self.loop_html_btn.setText("🌐 Save loop")
+
+    def _on_loop_saved(self, info):
+        """Opening the page IS the confirmation, so there is no dialog to
+        dismiss; what the export actually did (re-encoded? scaled?) rides in
+        the page's own header rather than in a message the user loses."""
+        self._reset_loop_btn()
+        self._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
+
+    def _on_loop_failed(self, msg):
+        self._reset_loop_btn()
+        self._info("Could not save the loop", msg)
+
     def _anim_open_mp4(self):
         if self._anim_mp4 and os.path.exists(self._anim_mp4):
             try:
@@ -12319,6 +12824,9 @@ class WeatherLauncherApp(QMainWindow):
         odesc = QLabel(
             "Every rendered map, animation and data file lands here, sorted into "
             "one folder per product and per day.\n"
+            "  •  With Preview before saving on (below), a render arrives here "
+            "when you press 💾 Save — the Preview deck's 📁 Find my map then "
+            "goes straight to it\n"
             "  •  Point it at a big drive, a network share, or a folder your "
             "other software already watches\n"
             "  •  Applies to everything from the next run on — products launched "
@@ -14681,7 +15189,15 @@ class WeatherLauncherApp(QMainWindow):
             self.skewt_fhr.setEnabled(True)
 
     # ----------------------------------------------------------------------
-    # Skew-T (in-process Figure -> scrollable Qt canvas popup)
+    # Skew-T — an ordinary product run: the PNG lands on the Preview tab like
+    # every other map, and the browser-side copy is a button away.
+    #
+    # It used to render in-process and throw its Figure into a scrollable
+    # dialog of its own, which meant the sounding was the one product that
+    # never appeared where the user looks for products, and left two
+    # interactive paths side by side: matplotlib's pan/zoom in the popup, and
+    # the real one in the viewer. The popup is gone; the viewer is the
+    # interactive Skew-T.
     # ----------------------------------------------------------------------
     @staticmethod
     def _skewt_station_code(icao):
@@ -14711,100 +15227,8 @@ class WeatherLauncherApp(QMainWindow):
                 return
             args = [self._skewt_station_code(icao), model, fhr]
 
-        card = self._make_job_card(f"skewt · {icao.upper()}", closable=True)
-        card.set_status(f"Generating {obs_type} Skew-T…")
-        card.append_log(f"Generating {obs_type} Skew-T for {icao.upper()}...\n")
-        card.set_progress(0.3)
-
-        worker = SkewtWorker(args)
-        self._runners.add(worker)
-
-        def build_gui(fig):
-            self._runners.discard(worker)
-            card.set_progress(1.0)
-            if fig is None:
-                card.set_status("Failed.")
-                card.append_log("Error: Failed to fetch data or generate plot.\n")
-                card.mark_done(False)
-                return
-            self._open_skewt_window(fig, icao, obs_type)
-            card.set_status("Plot displayed.")
-            card.append_log("Skew-T plot displayed (scrollable, native layout).\n")
-            card.mark_done(True)
-
-        def handle_error(msg):
-            self._runners.discard(worker)
-            card.set_progress(0.0)
-            card.set_status("Failed.")
-            card.append_log(f"Skew-T Error: {msg}\n")
-            card.mark_done(False)
-
-        worker.sig_fig.connect(build_gui)
-        worker.sig_error.connect(handle_error)
-        worker.start()
-
-    def _open_skewt_window(self, fig, icao, obs_type):
-        """Embed the 30x15" figure at its native aspect ratio inside a scrollable
-        dialog (Qt equivalent of the scrollable Tk window): freeze the layout,
-        pick a DPI that fits screen width, and let it scroll — so the on-screen
-        layout matches the saved PNG instead of being squashed."""
-        from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
-                                                        NavigationToolbar2QT)
-        screen = self.screen() or QApplication.primaryScreen()
-        geo = screen.availableGeometry()
-        sw, sh = geo.width(), geo.height()
-
-        try:
-            fig.set_constrained_layout(False)
-        except Exception:
-            pass
-        fig_w_in = max(fig.get_figwidth(), 1.0)
-        fig_h_in = max(fig.get_figheight(), 1.0)
-        dpi = max(40.0, min(140.0, (sw * 0.90) / fig_w_in))
-        fig.set_dpi(dpi)
-        fig_w_px = int(fig_w_in * dpi)
-        fig_h_px = int(fig_h_in * dpi)
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Skew-T for {icao.upper()} ({obs_type})")
-        dlg.resize(min(fig_w_px + 40, int(sw * 0.95)), min(fig_h_px + 90, int(sh * 0.92)))
-        v = QVBoxLayout(dlg)
-        v.setContentsMargins(4, 4, 4, 4)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(False)
-        canvas = FigureCanvasQTAgg(fig)
-        canvas.setFixedSize(fig_w_px, fig_h_px)
-        scroll.setWidget(canvas)
-        v.addWidget(scroll, 1)
-
-        bar = QHBoxLayout()
-        toolbar = NavigationToolbar2QT(canvas, dlg)
-        bar.addWidget(toolbar, 1)
-
-        # The figure is the record copy; the interactive one is where you lift a
-        # parcel off a level that isn't the surface. skewt.py wrote it beside the
-        # PNG and hung the path on the figure — no path means the export failed,
-        # so say why rather than opening an empty window.
-        html_path = getattr(fig, "_fb_skewt_html", None)
-        ib = _btn("🌐 Interactive", lambda _=False: self._show_html(
-            html_path or "", f"Interactive Skew-T — {icao.upper()} ({obs_type})",
-            key="skewt-interactive"), width=118, kind="outline")
-        if html_path and os.path.exists(html_path):
-            ib.setToolTip("Open this sounding in the interactive viewer — click a "
-                          "level to lift a parcel from it, drag to measure a "
-                          "layer's shear, SRH and lapse rate.")
-        else:
-            ib.setEnabled(False)
-            ib.setToolTip("The interactive copy was not written for this run — "
-                          "see the log for the reason.")
-        bar.addWidget(ib)
-        v.addLayout(bar)
-
-        self._skewt_windows.append(dlg)
-        dlg.finished.connect(lambda _r, d=dlg: self._skewt_windows.remove(d)
-                             if d in self._skewt_windows else None)
-        dlg.show()
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
 
     # ----------------------------------------------------------------------
     # Remaining specialty handlers

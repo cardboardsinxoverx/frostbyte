@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import io
 import multiprocessing
+import threading
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from glob import glob
 import token
@@ -2493,8 +2494,42 @@ def _seviri_slot_time(offset=0, anchor=None):
     return base - timedelta(minutes=SEVIRI_SLOT_MIN * offset)
 
 
+# netCDF4's bundled HDF5 is NOT built thread-safe, so two threads inside it at
+# once scribble on HDF5's H5FL free lists. Verified 2026-08-11 against 49 cached
+# SEVIRI slots: opening them one at a time is clean, two threads SIGSEGV in
+# H5FL_reg_malloc immediately, and the same corruption survived a whole 48-frame
+# Atlantic loop only to abort the process at exit ("double free or corruption
+# (fasttop)", SIGABRT in H5FL_garbage_coll under HDF5's atexit teardown) -- after
+# every frame and the MP4 had already been written, so the run looked like a
+# failure the launcher couldn't explain. Every netCDF open in this module that a
+# thread can reach takes this lock. Processes are unaffected (separate heaps);
+# this is threads only.
+_NETCDF_OPEN_LOCK = threading.Lock()
+
+
+def _slot_is_readable(path):
+    """True if `path` is a netCDF that actually opens.
+
+    Size is not proof. A download cut short leaves a valid HDF5 superblock with
+    the payload missing, so it sails past any "bigger than a stub" check and only
+    fails ~50 MB later, inside whichever render reaches for the data. Opening it
+    is the only honest test, and it costs milliseconds next to the Data Tailor
+    job it guards."""
+    try:
+        if os.path.getsize(path) < 1_000_000:
+            return False
+    except OSError:
+        return False
+    try:
+        with _NETCDF_OPEN_LOCK:
+            xr.open_dataset(path, engine='netcdf4').close()
+        return True
+    except Exception:
+        return False
+
+
 def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, manage_workspace=True,
-                 nrt_fallback=True):
+                 nrt_fallback=True, parse=True):
     """
     Fetch SEVIRI Level1.5 data via EUMETSAT Data Store and Data Tailor API.
     Replaces the permanently deprecated THREDDS server.
@@ -2503,6 +2538,11 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
     slot (see _NRT_403_MSG below), retry once with the newest unrestricted
     (>=65 min old) slot; the returned valid date is then THAT product's sensing
     time, so map headers and solar-geometry corrections stay honest.
+
+    parse=False stops after the slot is on disk and returns (None, None, valid),
+    for callers that only want the cache warmed (the animation pre-fetch). It
+    keeps the netCDF entirely unopened, which matters because that caller is
+    threaded -- see _NETCDF_OPEN_LOCK above.
     """
     # Credentials come from the environment ONLY -- never hardcode the secret in source
     # (it ends up in git / backups / screenshares). Set them once in your shell profile:
@@ -2583,11 +2623,26 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         _stamp = _re.sub(r'[^A-Za-z0-9]', '', str(prod))[-24:]   # unique per repeat cycle
         local_path = os.path.join(temp_dir, f"fb_seviri_{channel}_{_stamp}.nc")
 
-        if os.path.exists(local_path) and os.path.getsize(local_path) > 1_000_000:
-            logging.info(f"SEVIRI slot cache hit: {os.path.basename(local_path)} "
-                         "(skipping Data Tailor job).")
-            _ledger_append("cache_hit", channel=channel)
-            return local_path
+        if os.path.exists(local_path):
+            if _slot_is_readable(local_path):
+                logging.info(f"SEVIRI slot cache hit: {os.path.basename(local_path)} "
+                             "(skipping Data Tailor job).")
+                _ledger_append("cache_hit", channel=channel)
+                return local_path
+            # A short or otherwise unreadable slot is worse than no slot: it used
+            # to be waved through on size alone and then blow up in whichever
+            # frame drew it (frame 43 of the 2026-08-11 Atlantic loop died on a
+            # 51,249,152-byte file where every good slot was 55,201,923), and it
+            # stayed poisonous for the cache's whole 6 h life. Drop it and
+            # re-convert.
+            logging.warning(f"SEVIRI slot cache entry {os.path.basename(local_path)} "
+                            "is unreadable (short or corrupt download); discarding "
+                            "and re-converting.")
+            _ledger_append("cache_discard", channel=channel)
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
 
         logging.info(f"Found product: {prod}. Dispatching to Data Tailor for NetCDF conversion...")
         logging.info(_ledger_gauge_line())
@@ -2663,14 +2718,36 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
 
         logging.info(f"Conversion complete. Downloading NetCDF payload to {local_path}...")
 
+        # Stream to a private .part file and rename only once it opens. os.replace
+        # is atomic, so no reader ever sees a half-written slot and a download that
+        # dies mid-stream leaves nothing behind to be mistaken for a cache hit. The
+        # pid keeps two processes converting the same slot out of each other's way.
+        part_path = f"{local_path}.{os.getpid()}.part"
         output_file = list(job.outputs)[0]
-        with job.stream_output(output_file) as stream, open(local_path, mode='wb') as fdst:
+        with job.stream_output(output_file) as stream, open(part_path, mode='wb') as fdst:
             shutil.copyfileobj(stream, fdst)
 
         try:
             job.delete()
         except Exception:
             pass
+
+        if not _slot_is_readable(part_path):
+            try:
+                _bad_sz = os.path.getsize(part_path)
+            except OSError:
+                _bad_sz = 0
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            _ledger_append("short_download", channel=channel, bytes=_bad_sz)
+            raise RuntimeError(
+                f"EUMETSAT Data Tailor download for {channel} came back unreadable "
+                f"({_bad_sz} bytes; the netCDF won't open). Nothing was cached. "
+                "Usually a truncated stream -- retry, and check free space on "
+                f"{temp_dir} if it repeats.")
+        os.replace(part_path, local_path)
 
         try:
             _sz = os.path.getsize(local_path)
@@ -2680,9 +2757,12 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         logging.info("Download recorded -- " + _ledger_gauge_line())
 
         # Prune cached slots older than 6 h so /tmp doesn't accumulate disks.
+        # .part files are swept on the same clock: they only outlive their download
+        # if the process died mid-stream, and then they're dead weight.
         try:
             for _fn in os.listdir(temp_dir):
-                if _fn.startswith("fb_seviri_") and _fn.endswith(".nc"):
+                if _fn.startswith("fb_seviri_") and (_fn.endswith(".nc")
+                                                     or _fn.endswith(".part")):
                     _p = os.path.join(temp_dir, _fn)
                     if time.time() - os.path.getmtime(_p) > 6 * 3600:
                         os.remove(_p)
@@ -2734,9 +2814,16 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         # Honest valid time downstream (map header + solar-zenith correction).
         date = _sensing_time(aged) or date
 
+    if not parse:
+        # Cache-warming caller: the slot is on disk and validated, which is all it
+        # wanted. Opening it here would put netCDF4's HDF5 on a worker thread for
+        # no gain (see _NETCDF_OPEN_LOCK).
+        return None, None, date
+
     logging.info("Parsing into Xarray.")
-    ds = xr.open_dataset(local_filename, engine='netcdf4')
-    
+    with _NETCDF_OPEN_LOCK:
+        ds = xr.open_dataset(local_filename, engine='netcdf4')
+
     # Dynamically locate spatial variable based on standard or projected dimensions
     var = None
     for v_name in ds.data_vars:
@@ -8012,12 +8099,13 @@ def _prefetch_seviri_slots(plan):
 
     def _one(p, manage):
         try:
-            ds, _v, _t = fetch_seviri(p['date'], p['channel'],
-                                      is_iodc=p['is_iodc'], manage_workspace=manage)
-            try:
-                ds.close()
-            except Exception:
-                pass
+            # parse=False: warming the cache means getting the netCDF onto disk,
+            # nothing more. These calls run on threads, and netCDF4's HDF5 is not
+            # thread-safe -- parsing here used to hand it 3 concurrent threads and
+            # corrupt its free lists (see _NETCDF_OPEN_LOCK), which is what aborted
+            # the 2026-08-11 Atlantic loop at exit with every frame already on disk.
+            fetch_seviri(p['date'], p['channel'],
+                         is_iodc=p['is_iodc'], manage_workspace=manage, parse=False)
             return True
         except Exception as e:
             logging.warning(f"SEVIRI pre-fetch slot {p['date']:%Y-%m-%d %H:%M} "

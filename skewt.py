@@ -656,9 +656,10 @@ def station_location_label(station_code):
     return icao if icao else station_code
 
 # NOTE: the per-run output dir is resolved at SAVE time in generate_skewt_plot
-# with an explicit 'skewt' product — the GUI imports this module and runs it
-# in-process, so fb_paths.output_dir()'s __main__ inference would otherwise
-# file the PNG under a frostbyte_gui/ folder instead of skewt/.
+# with an explicit 'skewt' product rather than by fb_paths.output_dir()'s
+# __main__ inference, so the PNG files under skewt/ for whoever calls the
+# function — the GUI runs this as a subprocess, but anything importing it
+# would otherwise land its sounding under its own name.
 
 def parse_bufkit_text(bufkit_text, forecast_hour):
     lines = bufkit_text.splitlines()
@@ -3789,6 +3790,9 @@ async def generate_skewt_plot(args):
             fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(),
                         **({} if fb_banner.banner_enabled() else {'bbox_inches': 'tight'}))
             logger.info(f"✅ Skew-T diagram saved to: {out_path}")
+            # The marker every product prints: it is how the GUI learns which
+            # file this run made, and what its preview pane then shows.
+            print(f"✅ Saved: {out_path}", flush=True)
         except Exception as e:
             logger.error(f"Failed to save Skew-T image: {e}")
 
@@ -3796,9 +3800,11 @@ async def generate_skewt_plot(args):
         # The PNG is the record; the HTML beside it is the one you can poke
         # at (lift a parcel off any level, sweep a layer for its shear).
         # Best-effort by design: this runs after the figure is finished and
-        # saved, so nothing it does can cost us the plot.
+        # saved, so nothing it does can cost us the plot. fb_skewt_web prints
+        # the "🌐 Interactive:" marker on its way out — that line, not an
+        # attribute on the figure, is what tells the GUI the copy exists.
         try:
-            fig._fb_skewt_html = _emit_interactive(
+            _emit_interactive(
                 out_dir, f"skewt_{clean_title}",
                 png_name=os.path.basename(out_path),
                 station_code=station_code, title=title, banner_stamp=banner_stamp,
@@ -3815,7 +3821,6 @@ async def generate_skewt_plot(args):
                 format_value=format_value)
         except Exception as e:
             logger.error(f"Interactive Skew-T export skipped: {e}")
-            fig._fb_skewt_html = None
 
         return fig
     
@@ -3838,8 +3843,12 @@ if __name__ == "__main__":
     # Grab terminal arguments (excluding the script name itself)
     terminal_args = sys.argv[1:]
     
-    # Run the async plotting function loop
+    # Run the async plotting function loop. A failure has to leave a non-zero
+    # status behind: the GUI runs this as a subprocess and reads the exit code,
+    # so swallowing the exception here reported a sounding that was never
+    # plotted as a run that completed successfully.
     try:
         asyncio.run(generate_skewt_plot(terminal_args))
     except Exception as e:
         print(f"Execution failed: {e}")
+        sys.exit(1)
