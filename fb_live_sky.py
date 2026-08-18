@@ -603,7 +603,8 @@ def draw_background(ax, model, frame, detail="full"):
         # the layout reserved, in three columns so it stays one band deep --
         # inside the ellipse there is nowhere a box this size does not collide
         # with the rim or with a body sitting low in the west.
-        legend_bbox=_legend_anchor(ax), **LEGEND_KW,
+        legend_bbox=LEGEND_ANCHOR,
+        legend_bbox_transform=ax.get_figure().transFigure, **LEGEND_KW,
         sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=DOME_PX,
                         eclipse_frac=frame['eclipse_frac'],
                         eclipse_total=frame['eclipse_total']))
@@ -709,13 +710,21 @@ def _match_dome_axes(ax, view=LIVE_DOME_VIEW):
     ax.patch.set_visible(False)
 
 
-def _legend_anchor(ax):
-    """Bottom-left of the figure, expressed in the dome axes' coordinates."""
-    try:
-        pos = ax.get_position()
-        return ((0.02 - pos.x0) / pos.width, (0.02 - pos.y0) / pos.height)
-    except Exception:
-        return None
+# Where the legend's lower-left corner sits, in FIGURE coordinates.
+#
+# Figure coordinates and not the axes' own, which is what this used to be, via a
+# helper that converted a figure point into axes fractions off the axes box. It
+# worked on the first frame and then put the legend 295 px to the left on every
+# rebuild after it, so all you could see was its third column hanging off the
+# edge of the frame -- the first build was right, which is what made it look
+# like drift rather than a placement bug.
+#
+# An anchor is only a pair of numbers until a transform resolves it, and the
+# default transform for a legend anchor is the AXES'. Pinning it to the figure
+# instead takes the axes box out of the question entirely, which is the honest
+# fix: the corner of the frame is what this legend is positioned against, so the
+# frame is what it should be measured in.
+LEGEND_ANCHOR = (0.02, 0.02)
 
 
 # ===========================================================================

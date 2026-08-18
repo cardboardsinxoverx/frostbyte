@@ -410,7 +410,8 @@ def test_a_blitted_frame_is_the_same_picture(model):
         moon_alpha=frame['moon_alpha'],
         # Same legend settings the live path uses, from the same constant — a
         # copy here would silently make this test compare two different pictures.
-        legend_bbox=L._legend_anchor(ax2), **L.LEGEND_KW,
+        legend_bbox=L.LEGEND_ANCHOR,
+        legend_bbox_transform=fig2.transFigure, **L.LEGEND_KW,
         sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=L.DOME_PX,
                         eclipse_frac=frame['eclipse_frac'],
                         eclipse_total=frame['eclipse_total']))
@@ -456,6 +457,54 @@ def _fake_frame(**over):
                 eclipse_frac=0.0, eclipse_total=False, view=0.7)
     base.update(over)
     return base
+
+
+def test_the_legend_stays_put_across_rebuilds(model):
+    """THE bug behind a legend with only its third column on screen.
+
+    An anchor is a pair of numbers until a transform resolves it, and a legend's
+    anchor defaults to the AXES' transform. Anchored that way it landed
+    correctly on the FIRST background and then 295 px to the left on every
+    rebuild after — so the panel looked right when it opened and lost its legend
+    the moment the sky turned far enough to redraw. Anchoring to the figure
+    takes the axes box out of it.
+    """
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    px_w, px_h, dpi = L.render_size(1888, 912)
+    fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_axes(L.dome_rect(fig))
+
+    seen = []
+    when = L.SkyClock().now()
+    for i in range(4):
+        L.draw_background(ax, model, model.frame(when + timedelta(minutes=25 * i)),
+                          "fast")
+        canvas.draw()
+        box = ax.get_legend().get_window_extent(canvas.get_renderer())
+        seen.append((round(box.x0), round(box.y0)))
+
+    assert len(set(seen)) == 1, f"legend moved between rebuilds: {seen}"
+    assert seen[0][0] > 0, f"legend starts off the left edge at {seen[0]}"
+
+
+def test_the_legend_is_whole_and_on_screen(model):
+    """The symptom, checked directly: all sixteen entries, inside the frame."""
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    px_w, px_h, dpi = L.render_size(1888, 912)
+    fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_axes(L.dome_rect(fig))
+    L.draw_background(ax, model, model.frame(L.SkyClock().now()), "full")
+    canvas.draw()
+
+    leg = ax.get_legend()
+    assert len(leg.get_texts()) == 16
+    box = leg.get_window_extent(canvas.get_renderer())
+    assert box.x0 >= 0 and box.y0 >= 0
+    assert box.x1 <= px_w and box.y1 <= px_h
 
 
 def test_the_crop_holds_the_days_tracks_when_it_can(model):

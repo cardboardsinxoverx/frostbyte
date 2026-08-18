@@ -2522,7 +2522,8 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          eclipse_callout=None, draw_bodies=True,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
                          legend_fontsize=7.0, legend_ncol=1,
-                         legend_labelspacing=0.38, legend_columnspacing=1.1):
+                         legend_labelspacing=0.38, legend_columnspacing=1.1,
+                         legend_bbox_transform=None):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
     failure in one element can't blank the panel.
 
@@ -2705,6 +2706,11 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     # label clear of the curve.
     if legend_bbox is not None:
         _leg_kw['bbox_to_anchor'] = legend_bbox
+        # An anchor is resolved through a transform, and the default one is the
+        # AXES', which moves with the axes box. Callers that want the anchor
+        # pinned to the figure instead pass transFigure here.
+        if legend_bbox_transform is not None:
+            _leg_kw['bbox_transform'] = legend_bbox_transform
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
 
 
