@@ -36,7 +36,7 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, and HRRR smoke.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
 \menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
@@ -78,6 +78,94 @@ precipitation, cloud cover, simulated reflectivity, and simulated satellite).
 \shot[0.62]{map_gfs850.png}{An 850\,mb wind-speed forecast at F024 from the
 \menu{Upper Air} category. On the CONUS \menu{MSLP} product a \emph{Fronts} toggle
 overlays analyzed frontal boundaries.}{fig:gfs850}
+
+\section{Visibility, ceiling and flight category}
+\label{sec:visibility}
+
+Two charts, one question. \menu{Surface Visibility \& Fog} answers how far you can see
+along the ground; \menu{Cloud Ceiling \& Flight Category} answers how low the deck is.
+Between them they are what the FAA flight category is actually the worse of. Both are in
+the \menu{Surface} category on the analysis and forecast cards, and both have state-level
+twins (Chapter~\ref{ch:state}).
+
+The fill is surface visibility in statute miles, and the colors are the
+\textbf{flight categories} they define---magenta LIFR below a mile, red IFR from one to
+three, blue MVFR from three to five, green VFR above five. Air with better than six
+miles' visibility is \emph{not painted at all}, so the terrain, the interstates and the
+city labels read straight through on the clear part of the map and your eye goes to the
+restriction. The shades within each category get finer toward the bottom of the scale:
+there are six bands below one mile, because a quarter mile and three quarters of a mile
+are very different mornings.
+
+\begin{tipbox}
+\textbf{The category here is visibility only.} The FAA's flight category is the worse of
+visibility \emph{and} ceiling; this chart analyzes visibility. Turn on \emph{Station
+models} and the METAR plots drawn over the fill carry the true, both-halves category in
+their sky-cover symbol---so a station showing IFR over a green field is telling you the
+ceiling is what is low.
+\end{tipbox}
+
+\subsection*{Where the numbers come from}
+
+The analysis blends three feeds in priority order---RTMA first (it publishes its own
+observation-assimilated visibility analysis), then HRRR, then RAP---and \textbf{then
+nudges the result onto the METAR visibility network}, because an airport's visibility
+sensor is the instrument the category is defined by, while a model's visibility is
+inferred from what it thinks is in the air. On a foggy morning that correction is worth
+a factor of eight. The source line in the bottom-left corner of every chart names the
+tiers that drew and how many observations were folded in.
+
+Restricted reports are checked for physical sense rather than against their neighbors:
+visibility below three miles has to come with near-saturated air or a reported
+obscuration (fog, mist, dust, smoke, precipitation). That is deliberate---fog is patchy,
+and a river-valley station reading a quarter mile while the ridge station twenty
+kilometers away reads ten is not an error, it is the most useful observation on the map.
+
+The forecast version carries no observations---there are none at a future valid time---so
+it shows the model's own diagnostic, and says so on the chart. Every model but ECMWF
+provides one; the ECMWF open-data set has no visibility parameter, and picking it returns
+a note rather than a blank map. HRRR is the one to reach for: at 2.5\,km it is the only
+model here that resolves valley fog as valley fog.
+
+\subsection*{The ceiling chart}
+
+\menu{Cloud Ceiling \& Flight Category} draws the same ladder over the other quantity:
+magenta LIFR below 500\,ft, red IFR from 500 to 1000, blue MVFR from 1000 to 3000, green
+VFR above. Anything above 4000\,ft is unpainted, for the same reason the visibility chart
+leaves clear air alone. The scale is in feet above ground.
+
+\begin{tipbox}
+\textbf{Above ground, not above sea level.} The models publish ceiling as a geopotential
+height above \emph{mean sea level}; a ceiling is by definition height above \emph{ground}.
+FrostByte subtracts the terrain before drawing. It matters most exactly where you would
+care---a 1500\,m deck over a 1400\,m ridge is a 330\,ft LIFR ceiling, but taken raw it
+would read as nearly 5000\,ft and not be drawn at all.
+\end{tipbox}
+
+Like the visibility chart, this one leads with an \textbf{RTMA analysis} rather than a
+model forecast---and RTMA's ceiling is already measured above ground, so it skips the
+reduction described above entirely. HRRR and GFS fill in behind it. A note for anyone
+reading the code: RTMA's ceiling does not ride the same feed as its visibility, which is
+why it can look absent; it lives in RTMA's own files rather than the relay FrostByte
+takes most analysis fields from.
+
+METAR ceilometers correct the blend on top of that, and they matter most wherever RTMA
+does not reach and a model tier is carrying the pixel. A station reporting \emph{no}
+ceiling is folded in as an unlimited one rather than dropped, so a model's spurious deck
+gets cleared away over stations that are looking at clear sky.
+
+\begin{tipbox}
+\textbf{Round bullseyes are single stations.} Where one airport reports a deck the
+background missed entirely, the correction spreads from that station alone and draws as a
+ring. That is the analysis telling you the truth about its evidence---one observation,
+limited reach---not an artifact to squint past. You will see far fewer of them now that
+the chart starts from an analysis instead of a forecast.
+\end{tipbox}
+
+On the forecast card the ceiling chart runs on \menu{HRRR}, \menu{NAM 3km} and
+\menu{GFS}, at the same forecast range as every other product from those models.
+\menu{NAM} (12\,km) and \menu{ECMWF} publish no ceiling field at all and will tell you
+so rather than draw a blank map.
 
 \section{Live hazards: watches, warnings, and advisories}
 \label{sec:hazards}

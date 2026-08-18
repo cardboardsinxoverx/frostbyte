@@ -639,6 +639,8 @@ PLAIN_ENGLISH = {
     "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
     "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
     "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
+    "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
+    "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
     # ---- Upper air ----
     "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
@@ -771,6 +773,8 @@ PLAIN_ENGLISH = {
     "State Warnings & Alerts (WWA)": "Active convective hazards for your state — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch boxes.",
     "State Non-Convective W/W": "Active synoptic watches and warnings for your state — winter, heat and cold, wind, fire, marine, tropical.",
     "State Advisories": "Active advisories for your state — heat, fog, wind, air quality — on their own map.",
+    "State Visibility & Fog": "How far you can see across your state right now, colored by flight category — where fog is down to a quarter mile and where it is not.",
+    "State Ceiling": "How low the cloud deck is across your state, colored by flight category — the other half of what makes conditions IFR.",
     "State Excessive Rain (WPC Day 1)": "Today's flash-flood / excessive-rainfall risk for your state, from the Weather Prediction Center.",
     "State Excessive Rain (WPC Day 2)": "Tomorrow's flash-flood / excessive-rainfall risk for your state.",
     "State Excessive Rain (WPC Day 3)": "Day-3 flash-flood / excessive-rainfall risk for your state.",
@@ -791,6 +795,13 @@ PRODUCT_SYNONYMS = {
     "Cumulative ACE (Season)": ["ace", "accumulated cyclone energy", "season activity", "hurricane season", "busy season"],
     "Precipitable Water (PWAT)": ["moisture", "humid", "muggy", "tropical moisture", "atmospheric river"],
     "Surface 2 m Dewpoint": ["muggy", "sticky", "humidity", "comfort"],
+    "Surface Visibility & Fog": ["fog", "visibility", "vis", "mist", "haze",
+                                 "flight", "category", "ifr", "lifr", "mvfr",
+                                 "vfr", "aviation", "ceiling", "obscuration"],
+    "Cloud Ceiling & Flight Category": ["ceiling", "cig", "cloud base", "deck",
+                                        "stratus", "overcast", "flight",
+                                        "category", "ifr", "lifr", "mvfr",
+                                        "vfr", "aviation", "low clouds"],
     "1000-500 mb Thickness": ["rain snow line", "snow", "cold air"],
     "500 mb Relative Vorticity": ["trough", "ridge", "spin", "energy aloft"],
     "300 mb Wind Speed": ["jet stream", "upper winds"],
@@ -845,6 +856,12 @@ PRODUCT_SYNONYMS = {
                                       "special weather statement", "sps", "convective"],
     "State Non-Convective W/W": ["winter storm warning", "heat warning", "freeze",
                                  "wind warning", "red flag", "non-convective", "state"],
+    "State Visibility & Fog": ["fog", "visibility", "vis", "mist", "haze",
+                               "flight", "category", "ifr", "lifr", "mvfr",
+                               "vfr", "aviation", "valley fog", "obscuration"],
+    "State Ceiling": ["ceiling", "cig", "cloud base", "deck", "stratus",
+                      "overcast", "flight", "category", "ifr", "lifr", "mvfr",
+                      "vfr", "aviation", "low clouds"],
     "State Advisories": ["advisory", "advisories", "heat advisory", "dense fog",
                          "air quality", "state"],
     "State Excessive Rain (WPC Day 1)": ["flash flood", "flooding", "heavy rain",
@@ -1091,6 +1108,58 @@ SCRIPT_FILES = {
     "tn_md": "state maps/tn_md.py",
     "sc_md": "state maps/sc_md.py",
     "nc_md": "state maps/nc_md.py",
+    # State surface visibility / flight category -- the fog chart.
+    # Shared state_vis implementation; one thin wrapper per state.
+    "ga_vis": "state maps/ga_vis.py",
+    "fl_vis": "state maps/fl_vis.py",
+    "al_vis": "state maps/al_vis.py",
+    "ms_vis": "state maps/ms_vis.py",
+    "la_vis": "state maps/la_vis.py",
+    "pa_vis": "state maps/pa_vis.py",
+    "tn_vis": "state maps/tn_vis.py",
+    "sc_vis": "state maps/sc_vis.py",
+    "nc_vis": "state maps/nc_vis.py",
+    "ar_vis": "state maps/ar_vis.py",
+    "ca_vis": "state maps/ca_vis.py",
+    "co_vis": "state maps/co_vis.py",
+    "il_vis": "state maps/il_vis.py",
+    "ia_vis": "state maps/ia_vis.py",
+    "ks_vis": "state maps/ks_vis.py",
+    "mn_vis": "state maps/mn_vis.py",
+    "mo_vis": "state maps/mo_vis.py",
+    "mt_vis": "state maps/mt_vis.py",
+    "ne_vis": "state maps/ne_vis.py",
+    "oh_vis": "state maps/oh_vis.py",
+    "ok_vis": "state maps/ok_vis.py",
+    "tx_vis": "state maps/tx_vis.py",
+    "va_vis": "state maps/va_vis.py",
+    "wv_vis": "state maps/wv_vis.py",
+    # State cloud ceiling / flight category. Shares state_flightcat
+    # with the visibility chart; one thin wrapper per state.
+    "ga_ceil": "state maps/ga_ceil.py",
+    "fl_ceil": "state maps/fl_ceil.py",
+    "al_ceil": "state maps/al_ceil.py",
+    "ms_ceil": "state maps/ms_ceil.py",
+    "la_ceil": "state maps/la_ceil.py",
+    "pa_ceil": "state maps/pa_ceil.py",
+    "tn_ceil": "state maps/tn_ceil.py",
+    "sc_ceil": "state maps/sc_ceil.py",
+    "nc_ceil": "state maps/nc_ceil.py",
+    "ar_ceil": "state maps/ar_ceil.py",
+    "ca_ceil": "state maps/ca_ceil.py",
+    "co_ceil": "state maps/co_ceil.py",
+    "il_ceil": "state maps/il_ceil.py",
+    "ia_ceil": "state maps/ia_ceil.py",
+    "ks_ceil": "state maps/ks_ceil.py",
+    "mn_ceil": "state maps/mn_ceil.py",
+    "mo_ceil": "state maps/mo_ceil.py",
+    "mt_ceil": "state maps/mt_ceil.py",
+    "ne_ceil": "state maps/ne_ceil.py",
+    "oh_ceil": "state maps/oh_ceil.py",
+    "ok_ceil": "state maps/ok_ceil.py",
+    "tx_ceil": "state maps/tx_ceil.py",
+    "va_ceil": "state maps/va_ceil.py",
+    "wv_ceil": "state maps/wv_ceil.py",
     # State WPC Excessive Rainfall Outlook. One script per state; the day
     # (1/2/3) rides in as --day, the way the WWA split uses --non-convective.
     "ga_wpc": "state maps/ga_wpc.py",
@@ -5694,6 +5763,14 @@ class WeatherLauncherApp(QMainWindow):
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
             self.on_generate_state_wwa(code)
 
+        def _run_state_vis():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_vis(code)
+
+        def _run_state_ceil():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_ceil(code)
+
         def _mk_run_state_ero(day):
             def _run():
                 code = self.combo_states.currentText().split()[-1].strip("()").lower()
@@ -5712,6 +5789,8 @@ class WeatherLauncherApp(QMainWindow):
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
             ("State Non-Convective W/W", "State Maps", "combo_states", _run_state_wwanc),
             ("State Advisories", "State Maps", "combo_states", _run_state_wwaadv),
+            ("State Visibility & Fog", "State Maps", "combo_states", _run_state_vis),
+            ("State Ceiling", "State Maps", "combo_states", _run_state_ceil),
             ("State Excessive Rain (WPC Day 1)", "State Maps", "combo_states", _mk_run_state_ero(1)),
             ("State Excessive Rain (WPC Day 2)", "State Maps", "combo_states", _mk_run_state_ero(2)),
             ("State Excessive Rain (WPC Day 3)", "State Maps", "combo_states", _mk_run_state_ero(3)),
@@ -5872,6 +5951,8 @@ class WeatherLauncherApp(QMainWindow):
         "on_generate_state_wwa":      "State Warnings & Alerts (WWA)",
         "on_generate_state_wwanc":    "State Non-Convective W/W",
         "on_generate_state_wwaadv":   "State Advisories",
+        "on_generate_state_vis":      "State Visibility & Fog",
+        "on_generate_state_ceil":     "State Ceiling",
         "on_generate_state_spc":
             lambda s, code=None, day=1, *a, **k:
                 f"State Severe Outlook (SPC Day {day})",
@@ -7245,12 +7326,28 @@ class WeatherLauncherApp(QMainWindow):
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
                         "pick any state in the menu")
+        vis_b = _menu_btn("Visibility / Fog  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_vis)
+        cig_b = _menu_btn("Ceiling  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_ceil)
+        cig_b.setToolTip("Cloud ceiling on the flight-category ladder "
+                         "(LIFR / IFR / MVFR / VFR) — the other half of what "
+                         "makes conditions IFR. HRRR's ceiling reduced to feet "
+                         "above ground and corrected onto the state's METAR "
+                         "ceilometers. Pick any state in the menu.")
+        vis_b.setToolTip("Surface visibility on the flight-category ladder "
+                         "(LIFR / IFR / MVFR / VFR) — the RTMA analysis nudged "
+                         "onto the state's METAR visibility reports. The state "
+                         "frame is where a valley fog bank and the ridge above "
+                         "it are separate features. Pick any state in the menu.")
         for _b in spc_btns:
             c2.addWidget(_b)
         c2.addWidget(wwa_b)
         c2.addWidget(ncv_b)
         c2.addWidget(adv_b)
         c2.addWidget(md_b)
+        c2.addWidget(vis_b)
+        c2.addWidget(cig_b)
         # WPC Excessive Rainfall: one button PER DAY, so the day is chosen the
         # same way the Regional Maps tab does it (a distinct entry per day)
         # rather than by a separate combo. Each button's menu picks the state,
@@ -7446,6 +7543,25 @@ class WeatherLauncherApp(QMainWindow):
             self.run_simple_script(f"{code}_md", "DYNAMIC_CONUS")
         else:
             self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
+
+    def on_generate_state_vis(self, code):
+        """State surface visibility / flight category (the fog chart). One
+        script per state over the shared state_vis implementation, the same
+        shape as the MD wrapper."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_vis", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No visibility map is configured for {code.upper()} yet.")
+
+    def on_generate_state_ceil(self, code):
+        """State cloud ceiling / flight category. Shares state_flightcat with
+        the visibility chart; one script per state, same shape as its twin."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_ceil", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No ceiling map is configured for {code.upper()} yet.")
 
     def on_generate_state_ero(self, code, day=1):
         """State WPC Excessive Rainfall Outlook. One script per state with the
@@ -7795,7 +7911,9 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)"]
+                            "Column Smoke (HRRR)",
+                            "Surface Visibility & Fog",
+                            "Cloud Ceiling & Flight Category"]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
                 # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
                 # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
@@ -7833,7 +7951,9 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)"]
+                            "Column Smoke (HRRR)",
+                            "Surface Visibility & Fog",
+                            "Cloud Ceiling & Flight Category"]
                 groups["Precip & Clouds"] = list(PRECIP_ITEMS)
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
@@ -10220,6 +10340,16 @@ class WeatherLauncherApp(QMainWindow):
         "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
         # HRRR-Smoke pair (NOMADS MASSDEN/COLMD; analysis = cycle F00).
         "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+        # Surface visibility / flight category -- the fog chart. Analysis is
+        # the RTMA>HRRR>RAP blend nudged onto the METAR vis network; the
+        # forecast is the model's own diagnostic (every model but ECMWF,
+        # whose open-data set carries no visibility parameter).
+        "Surface Visibility & Fog": "vis",
+        # The other half of the flight category. Analysis leads with RTMA's
+        # analyzed ceiling (off NOMADS, not the relay); the forecast side runs
+        # hrrr/nam3k/gfs at their full range. NAM 12 km and ECMWF publish no
+        # ceiling field at all.
+        "Cloud Ceiling & Flight Category": "ceil",
         # CONUS-only product (weather_maps.py): HRRR>RAP>GFS tiered blend
         # corrected against GOES-19 L2 clear-sky TPW. On the OCONUS adapters
         # the same 'pwat' task serves the GFS column PWAT instead.
@@ -10870,6 +11000,8 @@ class WeatherLauncherApp(QMainWindow):
             "200 mb Wind Speed": "wind200", "Dust / Shamal Potential": "dust",
             "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
             "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+            "Surface Visibility & Fog": "vis",
+            "Cloud Ceiling & Flight Category": "ceil",
             "Precipitable Water (PWAT)": "pwat",
             "Surface 2 m Relative Humidity": "surfrh",
             "Surface 2 m Dewpoint": "surfdew",
@@ -14503,6 +14635,8 @@ class WeatherLauncherApp(QMainWindow):
         a_ncv = menu.addAction(f"Non-Convective — {code.upper()}")
         a_adv = menu.addAction(f"Advisories — {code.upper()}")
         a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
+        a_vis = menu.addAction(f"Visibility / Fog — {code.upper()}")
+        a_cig = menu.addAction(f"Ceiling — {code.upper()}")
         a_ero = {d: menu.addAction(f"Excessive Rain D{d} — {code.upper()}")
                  for d in (1, 2, 3)}
         chosen = menu.exec(QCursor.pos())
@@ -14522,6 +14656,10 @@ class WeatherLauncherApp(QMainWindow):
             self.on_generate_state_wwaadv(code)
         elif chosen is a_md:
             self.on_generate_state_md(code)
+        elif chosen is a_vis:
+            self.on_generate_state_vis(code)
+        elif chosen is a_cig:
+            self.on_generate_state_ceil(code)
 
     def toggle_skewt_fields(self, choice):
         if choice == "Observed":

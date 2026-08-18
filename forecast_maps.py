@@ -2178,6 +2178,8 @@ _HRRR_SFC_REQ = {
              ('10u', 'u10', 'u')),
     'v':    ({'lev_10_m_above_ground': 'on', 'var_VGRD': 'on'},
              ('10v', 'v10', 'v')),
+    'vis':  ({'lev_surface': 'on', 'var_VIS': 'on'},
+             ('vis', 'visib')),
 }
 _HRRR_SFC_CACHE = {}   # ONE hour's fields; reset when the frame moves on
 
@@ -3664,6 +3666,221 @@ def _fcst_smoke(kind):
                  f"(NOMADS wrfsfc) · F{FHR:03d}")
 
 
+# --- Ceiling off the NOMADS grib filter (HRRR wrfsfc / NAM 3 km nest) -----
+# THE TWO-REQUEST TRICK. A ceiling has to be reduced from the file's MSL
+# geopotential height to height above ground, so the fetch needs BOTH
+# HGT:cloud ceiling and HGT:surface. Asked for together they come back as two
+# records that both decode to shortName 'gh', and nothing in the message
+# distinguishes them -- which is why this product originally stopped at the
+# THREDDS feed's F18 wall. Asked for SEPARATELY, one level per request, each
+# reply carries exactly one record and there is nothing to disambiguate.
+#
+# The cost is one extra round trip per frame, and it is paid once per run:
+# terrain does not move, so the surface request is cached per (model, box) and
+# an animation's remaining frames reuse it.
+_TERRAIN_CACHE = {}      # (MODEL, box tuple) -> (field, lat2d, lon2d)
+
+
+def _nomads_terrain(box):
+    """HGT:surface for the active model and box -> (field, lat2d, lon2d) or
+    None. Cached: the ground is the same at every forecast hour, so a 48-frame
+    animation fetches it once rather than 48 times."""
+    key = (MODEL, tuple(sorted(box.items())))
+    if key not in _TERRAIN_CACHE:
+        got = _nam3k_field({'lev_surface': 'on', 'var_HGT': 'on'},
+                           ('gh', 'orog', 'hgt'), what='surface height')
+        _TERRAIN_CACHE[key] = got
+    return _TERRAIN_CACHE[key]
+
+
+def _nomads_ceiling_agl():
+    """Cloud ceiling in HUNDREDS OF FEET AGL at F{FHR} off the grib filter,
+    for the models whose ceiling is not on the THREDDS relay (HRRR past F18,
+    and the NAM 3 km nest at any hour) -> (ceil_hft, lat2d, lon2d) or None.
+
+    Two requests, one level each — see the note above. Both are cropped
+    server-side to the active box, so a --sector frame pays for what it draws.
+
+    (_nam3k_field is named for the model it was written for, but it reads the
+    file and filter templates off the ACTIVE model like every other NOMADS
+    helper here, so it serves the HRRR wrfsfc path unchanged.)
+    """
+    got = _nam3k_field({'lev_cloud_ceiling': 'on', 'var_HGT': 'on'},
+                       ('gh', 'ceil', 'hgt'), what='cloud ceiling')
+    if got is None:
+        return None
+    ter = _nomads_terrain(_fetch_box())
+    if ter is None:
+        logging.error("The run carries a ceiling field but no surface height "
+                      "to reduce it against, so an AGL ceiling can't be built "
+                      "— the chart is skipped rather than drawn as MSL.")
+        return None
+    ceil_msl_m, la, lo = got
+    terrain_m = np.asarray(ter[0], dtype='float64')
+    ceil_msl_m = np.asarray(ceil_msl_m, dtype='float64')
+    if terrain_m.shape != ceil_msl_m.shape:
+        logging.error(f"Ceiling mesh {ceil_msl_m.shape} and terrain mesh "
+                      f"{terrain_m.shape} disagree; the reduction to AGL would "
+                      f"be meaningless. Chart skipped.")
+        return None
+    no_deck = ~np.isfinite(ceil_msl_m) | (np.abs(ceil_msl_m) > 1e10)
+    ceil_hft = np.clip((ceil_msl_m - terrain_m) / wm._CEIL_M_PER_FT / 100.0,
+                       0.0, wm._CEIL_MAX_HFT)
+    ceil_hft[no_deck] = wm._CEIL_MAX_HFT
+    return ceil_hft, la, lo
+
+
+def run_ceil():
+    """Cloud ceiling & flight category FORECAST — the other half of the flight
+    category at F{FHR}, sharing wm.render_ceil_chart (and therefore the ladder,
+    palette and key band) with the CONUS analysis.
+
+    EVERY MODEL BUT NAM 12 km AND ECMWF, which publish no ceiling anywhere.
+    GFS and HRRR-through-F18 read the field off the THREDDS relay; HRRR past
+    F18 and the NAM 3 km nest read it off the NOMADS grib filter with the
+    two-request fetch above, which is what lets the ceiling chart reach the
+    same F048 the visibility product does.
+
+    Every path reduces the model's MSL geopotential height to height above
+    ground before drawing (see the ceiling section in weather_maps.py). The
+    analysis chart skips that step entirely — RTMA's ceiling is already AGL.
+
+    No ob assimilation: there are no observations at a future valid time.
+
+    No ob assimilation: there are no observations at a future valid time."""
+    md = _md()
+    if MODEL not in ('hrrr', 'gfs', 'nam3k'):
+        logging.error(f"{md['label']} doesn't publish a cloud-ceiling field, so "
+                      f"there's no ceiling chart from this model — switch the "
+                      f"model to HRRR or the NAM 3 km nest (both resolve low "
+                      f"stratus) or GFS.")
+        return
+    logging.info(f"CONUS cloud ceiling forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'nam3k' or (MODEL == 'hrrr' and _hrrr_off_thredds_span()):
+            got = _nomads_ceiling_agl()
+            if got is None:
+                return
+            ceil_hft, la, lo = got
+        else:
+            raw = _thredds_at_valid(['Geopotential_height_cloud_ceiling'])
+            ter = _thredds_at_valid(['Geopotential_height_surface'])
+            if raw is None:
+                return
+            if ter is None:
+                logging.error("The run carries a ceiling field but no surface "
+                              "height to reduce it against, so an AGL ceiling "
+                              "can't be built — the chart is skipped rather "
+                              "than drawn as MSL.")
+                return
+            ceil_msl_m, la, lo = raw
+            terrain_m = np.asarray(ter[0], dtype='float64')
+            ceil_msl_m = np.asarray(ceil_msl_m, dtype='float64')
+            if terrain_m.shape != ceil_msl_m.shape:
+                logging.error(f"Ceiling mesh {ceil_msl_m.shape} and terrain "
+                              f"mesh {terrain_m.shape} disagree; the reduction "
+                              f"to AGL would be meaningless. Chart skipped.")
+                return
+            # A deckless cell (NaN on HRRR, a cirrus-height value on GFS) lands
+            # past the ladder either way.
+            no_deck = ~np.isfinite(ceil_msl_m) | (np.abs(ceil_msl_m) > 1e10)
+            ceil_hft = np.clip(
+                (ceil_msl_m - terrain_m) / wm._CEIL_M_PER_FT / 100.0,
+                0.0, wm._CEIL_MAX_HFT)
+            ceil_hft[no_deck] = wm._CEIL_MAX_HFT
+    except Exception as e:
+        logging.error(f"Ceiling fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+
+    mslp_got, wind_got = _fetch_mslp_hpa(), _fetch_wind10()
+
+    def _overlay(ax):
+        _draw_mslp_overlay(ax, mslp_got)
+        _draw_wind_vectors(ax, wind_got)
+
+    arrows = wind_got is not None
+    src = (f"{md['label']} · cloud ceiling (MSL reduced to AGL) · F{FHR:03d} · "
+           f"model diagnostic, no obs"
+           + ("  ·  white: MSLP" if mslp_got else "")
+           + ("  ·  arrows: 10 m wind (longer = stronger)" if arrows else ""))
+    wm.render_ceil_chart(
+        lo, la, ceil_hft, VALID_DT or datetime.now(timezone.utc),
+        _title('Cloud Ceiling & Flight Category'),
+        f"fcst_{MODEL}_ceil_f{FHR:03d}",
+        src_note=src,
+        overlay=_overlay if (mslp_got is not None or arrows) else None,
+        # Current observations over a future valid time; never.
+        station_plots=False)
+
+
+def run_vis():
+    """Surface visibility & flight category FORECAST — the fog chart at
+    F{FHR}, sharing wm.render_vis_chart (and therefore the exact ladder,
+    palette and key band) with the CONUS analysis.
+
+    Every model here except ECMWF diagnoses a surface visibility field.
+    ECMWF's open-data set carries no visibility parameter at all, so that
+    backend is turned away with a note rather than silently drawing nothing.
+
+    NO OB ASSIMILATION, unlike the analysis: there are no observations at a
+    future valid time. What the chart shows is the model's own diagnostic,
+    and the source line says so.
+
+    HRRR reaches past the THREDDS feed's F18 wall through the same wrfsfc
+    side door the reflectivity and smoke products use."""
+    md = _md()
+    if md['kind'] == 'ecmwf':
+        logging.error("ECMWF's open-data set doesn't include a surface "
+                      "visibility field, so there's no fog chart from this "
+                      "model — switch the model to HRRR (best for fog), "
+                      "NAM 3 km, NAM or GFS.")
+        return
+    logging.info(f"CONUS surface visibility forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'hrrr' and _hrrr_off_thredds_span():
+            got = _hrrr_wrfsfc(('vis',))['vis']
+        elif md['kind'] == 'thredds':
+            got = _thredds_at_valid(['Visibility_surface'])
+        else:
+            got = _nam3k_field({'lev_surface': 'on', 'var_VIS': 'on'},
+                               ('vis', 'visib'), what='VIS')
+    except Exception as e:
+        logging.error(f"Visibility fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+    if got is None:
+        return
+    vis_m, la, lo = got
+    # Metres on every feed. The sanity ceiling is the engine's, not the top of
+    # the display ladder — the fill's transparent over-side is what leaves
+    # unrestricted air unpainted, and it only fires above the last boundary.
+    vis_sm = _phys(np.asarray(vis_m, dtype='float64') * wm._VIS_SM_PER_M,
+                   0.0, wm._VIS_MAX_SM)
+
+    mslp_got, wind_got = _fetch_mslp_hpa(), _fetch_wind10()
+
+    def _overlay(ax):
+        """The forecast side's own native-mesh overlays: house isobars with
+        H/L markers, and the eased 10 m wind arrows. Each rides its own model
+        mesh, which is why render_vis_chart takes a callback rather than a
+        second set of grids."""
+        _draw_mslp_overlay(ax, mslp_got)
+        _draw_wind_vectors(ax, wind_got)
+
+    arrows = wind_got is not None
+    src = (f"{md['label']} · surface visibility · F{FHR:03d} · model "
+           f"diagnostic, no obs" + ("  ·  white: MSLP" if mslp_got else "")
+           + ("  ·  arrows: 10 m wind (longer = stronger)" if arrows else ""))
+    wm.render_vis_chart(
+        lo, la, vis_sm, VALID_DT or datetime.now(timezone.utc),
+        _title('Surface Visibility & Flight Category'),
+        f"fcst_{MODEL}_vis_f{FHR:03d}",
+        src_note=src,
+        overlay=_overlay if (mslp_got is not None or arrows) else None,
+        # Never: the station models carry CURRENT observations, and this chart
+        # is valid in the future.
+        station_plots=False)
+
+
 def run_smoke(): _fcst_smoke('sfc')
 def run_smokecol(): _fcst_smoke('col')
 
@@ -4217,6 +4434,8 @@ COMMANDS = {
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
+    'vis': run_vis,
+    'ceil': run_ceil,
     'dust': run_dust,
     'haboob': run_haboob,
     'smoke': run_smoke,
@@ -4402,7 +4621,25 @@ def _resolve_run():
 # 00/06/12/18z cycles) rather than the THREDDS NOAAPort feed (F18 on EVERY
 # cycle). Everything else on hrrr is THREDDS-fed and stops at F18.
 _HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol', 'refc',
-                     'slpprecip', 'ptotal', 'p6', 'p12', 'p24'}
+                     'slpprecip', 'ptotal', 'p6', 'p12', 'p24', 'vis',
+                     'ceil'}
+
+# ...and the subset of those that touch NO THREDDS data at any hour, so they
+# can be drawn from a cycle UCAR hasn't relayed yet (_hrrr_nomads_latest).
+# The fill, the isobars and the wind arrows all come out of the same wrfsfc
+# file, and no engine call is handed a catalog.
+#
+# slpprecip is deliberately NOT here: its 1000-500 thickness dashes come off
+# the THREDDS isobaric feed, and running a cycle ahead of that feed would
+# either drop the lines or draw the previous run's. The profile family is out
+# for the same reason — it reaches the wrfprs files through the wm engines,
+# which are handed _active_catalog() for their own overlays.
+_HRRR_WRFSFC_ONLY_CMDS = _HRRR_NOMADS_CMDS - {'slpprecip'}
+
+
+def _hrrr_nomads_only(command):
+    """True when THIS request can run a cycle ahead of the UCAR relay."""
+    return MODEL == 'hrrr' and command in _HRRR_WRFSFC_ONLY_CMDS
 
 
 def _hrrr_off_thredds(command):
@@ -4601,6 +4838,8 @@ def main(argv=None):
         ('refc', 'Simulated composite reflectivity + 10 m wind (hrrr/nam3k only)'),
         ('simsat', 'Simulated IR satellite (hrrr/nam3k only)'),
         ('simwv', 'Simulated mid-level water vapor (hrrr only)'),
+        ('vis', 'Surface visibility & flight category / fog (not ecmwf)'),
+        ('ceil', 'Cloud ceiling & flight category (not nam/ecmwf)'),
         ('dust', 'Dust / blowing-dust potential (gust + dryness gates)'),
         ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
         ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),

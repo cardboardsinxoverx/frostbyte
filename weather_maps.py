@@ -23,6 +23,7 @@ if _fb_root not in _sys.path:
 import fb_paths
 # --- end FrostByte paths ---
 import re
+import collections
 import shutil
 import sys
 import pandas as pd
@@ -4418,8 +4419,16 @@ def fetch_metar_obs(extent, max_age_h=2.0):
             base = num(row[jb] if jb < len(row) else '', 0, 50000)
             if tok in ('BKN', 'OVC', 'OVX') and base is not None:
                 ceil_ft = base if ceil_ft is None else min(ceil_ft, base)
-        vv = num(cell(row, 'vert_vis_ft'), 0, 20000) if 'vert_vis_ft' in col else None
-        if vv is not None:
+        # UNITS TRAP: the AWC column is named 'vert_vis_ft' but carries the
+        # METAR VV group verbatim -- HUNDREDS of feet. VV002 arrives as '2',
+        # not '200'. Read as feet it produced a 2-FOOT ceiling, which then won
+        # every min() against a real cloud base and printed as '0' on the
+        # station plot -- and it did so on exactly the obscured-sky stations a
+        # fog chart is read for. Verified against the live cache 2026-08-18:
+        # every VV row's column value equals its raw VVddd group / 100.
+        vv_hft = num(cell(row, 'vert_vis_ft'), 0, 200) if 'vert_vis_ft' in col else None
+        if vv_hft is not None:
+            vv = vv_hft * 100.0
             ceil_ft = vv if ceil_ft is None else min(ceil_ft, vv)
         fltcat = (cell(row, 'flight_category') or '').strip().upper() \
             if 'flight_category' in col else ''
@@ -9714,6 +9723,1106 @@ def generate_surface_dewpoint_map():
         logging.info(f"✅ Surface Dewpoint Map Saved: {out_path}")
         print(f"✅ Saved: {out_path}", flush=True)
     return buf, run_date
+
+# ====================================================================
+# --- SURFACE VISIBILITY / FLIGHT CATEGORY (FOG) ---------------------
+# ====================================================================
+# The fog chart. Surface visibility is a real analyzed field on all three
+# CONUS feeds -- RTMA carries `Visibility_Analysis_surface` (its own
+# obs-assimilated 2.5 km analysis), HRRR and RAP carry the model's
+# `Visibility_surface` -- so this product ANALYZES visibility rather than
+# inferring fog from a dewpoint-depression proxy.
+#
+# The ramp's band edges ARE the FAA/AWC flight-category thresholds, and each
+# category's shades are built around the SAME anchor color the METAR station
+# plots use (_FLTCAT_COLORS), so the fill and the station models on top of it
+# agree by construction. Sub-bands crowd the low end (1/16 sm through 1 sm in
+# six steps) because that is the half of the scale a fog forecast lives in --
+# above 10 sm the fill goes fully transparent, so the chart paints only where
+# visibility is actually restricted and clear air keeps the terrain.
+#
+# CATEGORY BY VISIBILITY ALONE, which is the honest label: AWC's flight
+# category is the worse of visibility and ceiling, and this chart analyzes
+# visibility. The --metar-plots station models carry the true (vis + ceiling)
+# category in their sky-cover symbol, so the two read together.
+_VIS_SM_PER_M = 1.0 / 1609.344
+
+# Sanity ceiling for a decoded visibility, in statute miles. Deliberately well
+# ABOVE the top of the display ladder: the fill's transparent over-side is what
+# leaves unrestricted air unpainted, and `set_over` only fires on values that
+# actually EXCEED the last boundary. Clipping the data to the ladder's top
+# instead is the bug that washes out the whole map -- every clear pixel lands
+# IN the top band rather than over it.
+_VIS_MAX_SM = 20.0
+
+# Boundaries in statute miles. The ladder stops at 6 because this is a FOG
+# chart: 6 sm and better is unrestricted for any practical purpose, and leaving
+# it unpainted is what lets the terrain, roads and cities read through on the
+# (usually large) clear part of the map.
+_VIS_BOUNDS = [0.0, 0.0625, 0.125, 0.25, 0.5, 0.75, 1.0,
+               1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+# 13 bands: 6 LIFR (< 1), 4 IFR (1-3), 2 MVFR (3-5), 1 VFR (5-6). Each family
+# is shaded around its _FLTCAT_COLORS anchor so the fill and the METAR station
+# models agree. The dark end stays recognisably MAGENTA rather than running to
+# near-black -- at 1/16 sm the reader still has to see which category it is.
+_VIS_COLORS = ['#6B0F9C', '#8A1FB8', '#A730D4', '#C04AE8', '#D65CFF', '#E795FF',
+               '#8C1111', '#C22222', '#FF4D4D', '#FF8A7A',
+               '#0D5FA8', '#35A7FF',
+               '#00D26A88']
+# Ticks the eye actually reads off a visibility scale (the 1/16 and 1/8 edges
+# are drawn but not labeled -- they would collide at this bar width).
+_VIS_TICKS = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+_VIS_TICK_LABELS = ['¼', '½', '¾', '1', '1½', '2', '2½', '3', '4', '5', '6']
+# (label, vis range, anchor color) -- the key band under the map.
+_VIS_CATS = [('LIFR', '< 1 sm', '#C04AE8'), ('IFR', '1 – 3 sm', '#FF4D4D'),
+             ('MVFR', '3 – 5 sm', '#35A7FF'),
+             ('VFR', '> 5 sm — unshaded above 6', '#00D26A')]
+
+
+# Self-consistency QC for a METAR visibility report (see ingest_vis_obs):
+# below _VIS_QC_SM, a report needs either near-saturated air or one of these
+# obscuration / precipitation groups behind it. The list is the WMO present-
+# weather tokens that actually restrict visibility -- fog and mist through
+# blowing dust, smoke, volcanic ash and every precipitation type (heavy snow
+# and blowing dust both restrict visibility in air nowhere near saturated).
+_VIS_QC_SM = 3.0          # only restricted reports are questioned at all
+_VIS_QC_DEP_F = 6.0       # dewpoint depression that still counts as saturated
+_VIS_OBSCURATIONS = ('FG', 'BR', 'HZ', 'FU', 'DU', 'SA', 'PY', 'VA', 'SS',
+                     'DS', 'PO', 'RA', 'SN', 'DZ', 'SG', 'PL', 'GR', 'GS',
+                     'IC', 'UP', 'SQ', 'TS')
+
+
+def vis_flight_category(vis_sm):
+    """FAA/AWC flight category from VISIBILITY alone (statute miles).
+
+    'LIFR' < 1, 'IFR' 1–<3, 'MVFR' 3–≤5, 'VFR' > 5. Scalar in, string out;
+    None for a missing/nonsense value. The true category is the worse of this
+    and the ceiling category -- this is the visibility half, which is what the
+    fill on the vis chart shows."""
+    try:
+        v = float(vis_sm)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(v) or v < 0.0:
+        return None
+    if v < 1.0:
+        return 'LIFR'
+    if v < 3.0:
+        return 'IFR'
+    if v <= 5.0:
+        return 'MVFR'
+    return 'VFR'
+
+
+def _fetch_vis_field(extent, catalog, var_names, label, buffer=8.0):
+    """One feed's surface visibility over `extent` -> dict(lat, lon, vis_sm),
+    or None. Shared by the RTMA / HRRR / RAP tiers: the three differ only in
+    catalog and variable spelling. Metres on the wire (all three), converted
+    here, clipped to the 10 sm display top. Honors --past through
+    _apply_analysis_time exactly like every other analysis fetch."""
+    logging.info(f"Fetching {label} surface visibility...")
+    try:
+        bbox = [extent[2] - buffer, extent[3] + buffer,
+                extent[0] - buffer, extent[1] + buffer]
+        ncss = _tds_subset(catalog)
+        available = set(ncss.variables)
+        var = next((v for v in var_names if v in available), None)
+        if var is None:
+            logging.info(f"{label}: feed carries no visibility field; tier skipped.")
+            _drop_last_model()
+            return None
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(var)
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+
+        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
+        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        vis_m = np.ma.filled(np.squeeze(data.variables[var][:]), np.nan)
+        while np.ndim(vis_m) > 2:
+            vis_m = vis_m[0]
+        vis_m = np.asarray(vis_m, dtype='float64')
+        # Coded-missing and the odd negative both mean 'no retrieval'.
+        vis_m[~np.isfinite(vis_m) | (vis_m < 0.0) | (vis_m > 1e6)] = np.nan
+        vis_sm = np.clip(vis_m * _VIS_SM_PER_M, 0.0, _VIS_MAX_SM)
+        lat = np.ma.filled(np.squeeze(data.variables[lat_var][:]), np.nan)
+        lon = np.ma.filled(np.squeeze(data.variables[lon_var][:]), np.nan)
+        if np.ndim(lat) == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        logging.info(f"✅ {label} visibility fetched ({vis_sm.shape}).")
+        return {'lat': lat, 'lon': lon, 'vis_sm': vis_sm}
+    except Exception as e:
+        logging.error(f"{label} visibility fetch failed: {e}")
+        _drop_last_model()
+        return None
+
+
+def fetch_rtma_vis(extent):
+    """RTMA 2.5 km analyzed surface visibility — the authoritative tier."""
+    return _fetch_vis_field(
+        extent, 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RTMA/CONUS_2p5km/latest.xml',
+        ['Visibility_Analysis_surface', 'Visibility_surface'], 'RTMA')
+
+
+def fetch_hrrr_vis(extent):
+    """HRRR 2.5 km surface visibility — fills where RTMA doesn't reach."""
+    return _fetch_vis_field(
+        extent, 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml',
+        ['Visibility_surface'], 'HRRR')
+
+
+def fetch_rap_vis(extent):
+    """RAP 13 km surface visibility — the outer fringe tier."""
+    return _fetch_vis_field(
+        extent, 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/RAP/CONUS_13km/latest.xml',
+        ['Visibility_surface'], 'RAP')
+
+
+def blend_vis_tiered(rtma_data, hrrr_data, rap_data, extent, res=None):
+    """Priority-tiered visibility blend (RTMA > HRRR > RAP), the twin of
+    blend_pwat_tiered with RTMA promoted to the top tier: it is a real
+    obs-assimilated analysis of this very field, where HRRR/RAP only carry the
+    model's diagnostic.
+
+    BLENDED IN LOG SPACE. Visibility spans two and a half decades over the map
+    and its useful resolution is multiplicative — the difference between 1/4
+    and 1/2 sm matters as much as the one between 5 and 10 — so a linear
+    average of a 1/4 sm tier against a 10 sm tier would erase the fog. The
+    handoffs feather over ~1.65 deg beyond each source's native coverage, same
+    as PWAT.
+
+    `res` overrides the shared blend mesh spacing, for callers whose domain is
+    smaller than anything blend_grid_res() was scaled for -- a single state's
+    frame is a quarter the width of the narrowest --sector, and 0.05 deg there
+    would draw fog banks as visible rectangles. Returns (grid_y, grid_x,
+    vis_sm) or Nones."""
+    from scipy.spatial import cKDTree
+    logging.info("Blending Tiered Visibility (RTMA > HRRR > RAP)...")
+
+    res = blend_grid_res() if res is None else float(res)
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
+    # Floor the log at 1/32 sm — below that every value is 'zero visibility'
+    # and the only thing a smaller floor buys is a longer tail to average over.
+    vis_floor = 0.03125
+
+    def grid_source(data_dict, step):
+        """-> (gridded log10(vis), dist to nearest native point) or None."""
+        if not data_dict or data_dict.get('vis_sm') is None:
+            return None
+        lon = np.ma.filled(data_dict['lon'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lat = np.ma.filled(data_dict['lat'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lon = np.where(lon > 180, lon - 360, lon)
+        vs = np.ma.filled(data_dict['vis_sm'][::step, ::step], np.nan).flatten()
+        valid = (np.isfinite(lon) & np.isfinite(lat) & np.isfinite(vs)
+                 & (vs >= 0.0) & (vs <= _VIS_MAX_SM + 1e-6))
+        if valid.sum() < 100:
+            return None
+        pts = np.column_stack((lon[valid], lat[valid]))
+        vals = np.log10(np.maximum(vs[valid], vis_floor))
+        out = griddata(pts, vals, (grid_x, grid_y), method='linear')
+        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
+        nan_mask = np.isnan(out)
+        if np.any(nan_mask):
+            out[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
+        return out, dists.reshape(grid_x.shape)
+
+    def coverage_weight(dist):
+        """1.0 on native coverage, feathering to 0 by ~1.65 deg beyond it."""
+        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+
+    tiers = []
+    for name, data, step in [('RTMA', rtma_data, 3), ('HRRR', hrrr_data, 3),
+                             ('RAP', rap_data, 1)]:
+        g = grid_source(data, step)
+        if g is not None:
+            tiers.append((name, g[0], coverage_weight(g[1])))
+        else:
+            logging.warning(f"Visibility blend: {name} unavailable, tier skipped.")
+    if not tiers:
+        logging.error("Visibility blend: no sources available.")
+        return None, None, None
+
+    blend = np.zeros_like(grid_x)
+    total_w = np.zeros_like(grid_x)
+    remaining = np.ones_like(grid_x)
+    for name, field, w in tiers:
+        w = w * remaining * np.isfinite(field)
+        blend += w * np.nan_to_num(field)
+        total_w += w
+        remaining = np.clip(1.0 - total_w, 0.0, 1.0)
+        logging.info(f"Visibility blend: {name} mean weight {w.mean():.2f}")
+
+    with np.errstate(invalid='ignore'):
+        blend = np.where(total_w > 0.05, blend / np.maximum(total_w, 1e-6), np.nan)
+    mask_nan = np.isnan(blend)
+    if np.any(mask_nan) and not np.all(mask_nan):
+        fill_idx = ndimage.distance_transform_edt(
+            mask_nan, return_distances=False, return_indices=True)
+        blend[mask_nan] = blend[tuple(i[mask_nan] for i in fill_idx)]
+    # Smooth in log space too, then come back to statute miles.
+    blend = gaussian_filter(blend, sigma=1.0)
+    return grid_y, grid_x, np.clip(10.0 ** blend, 0.0, _VIS_MAX_SM)
+
+
+def ingest_vis_obs(grid_y, grid_x, g_vis, extent=None):
+    """Fetch → QC → assimilate METAR visibility into `g_vis` IN PLACE (so call
+    it before anything is contoured). The land twin of ingest_metar_obs for
+    this one field, and the reason the chart can be trusted at 1/4 sm: an ASOS
+    visibility sensor is the instrument the category is DEFINED by, while the
+    model's diagnostic is an inference from hydrometeor and aerosol content.
+
+    IN LOG SPACE, for the same reason the blend is: a station reporting 1/4 sm
+    against a 6 sm background is a factor-24 innovation, and spreading that as
+    '-5.75 sm' would drive every neighbor to zero.
+
+    THE GROSS-ERROR GATE IS NOT A SPATIAL ONE, and that is the whole point.
+    qc_buoy_obs drops any ob far from its neighbors' median residual, which is
+    right for a smooth field and wrong for this one: visibility is PATCHY.
+    Appalachian river-valley radiation fog is a sub-grid phenomenon, and a
+    station legitimately reading 1/4 sm while the ridge station 20 km away
+    reads 10 is the single most valuable ob on the chart. Run live against a
+    spatial gate, this threw out a dozen genuine dense-fog reports on an
+    August radiation-fog morning -- KSCX, KJAU, KGKT, KDNN and friends, every
+    one of them a valley site, every one of them the thing the chart exists to
+    show. A tighter buddy radius does not fix it; at any radius the buddies
+    are on the ridge.
+
+    So each ob is judged against ITSELF instead, the way a forecaster does it:
+    visibility below 3 sm is physically possible only in saturated air or in
+    an obscuration the station is also reporting. An ob restricted below 3 sm
+    with a dewpoint depression above _VIS_QC_DEP_F and NO obscuration or
+    precipitation in its weather group is not a fog report, it is a dirty
+    lens, and only that is dropped. Nothing on the clear side is ever dropped:
+    a station reporting 10 sm cannot corrupt an analysis, and above a fog bank
+    it is simply right.
+
+    The Cressman footprint is tighter than the temperature pass's for the same
+    reason (sigma 25 km / cutoff 80 km): an isolated valley-fog report should
+    sharpen its own neighborhood, not smear a quarter-mile across three
+    counties.
+
+    Returns the obs list for optional station plotting; [] when disabled
+    (--no-metars) or anything fails, leaving the pure model blend."""
+    if not _METAR_OBS:
+        return []
+    try:
+        obs = fetch_metar_obs(extent if extent is not None else EXTENT)
+        obs = [o for o in obs if o.get('vis_mi') is not None]
+        if not obs:
+            return []
+        w_water = _water_weight(grid_y, grid_x)
+        w_land = (np.clip(1.0 - w_water, 0.0, 1.0).astype(np.float32)
+                  if w_water is not None else None)
+
+        vis_floor = 0.03125
+        log_bg = np.log10(np.maximum(g_vis, vis_floor))
+        ys, xs = grid_y[:, 0], grid_x[0, :]
+        res_deg = ys[1] - ys[0]
+        # Both sides of the difference are capped at the METAR reporting top:
+        # a station sending '10+' against a 15 sm model background agrees with
+        # it, and must not read as a 1.5x innovation.
+        ob_top = 10.0
+        for o in obs:
+            iy = int(np.clip(round((o['lat'] - ys[0]) / res_deg), 0, len(ys) - 1))
+            ix = int(np.clip(round((o['lon'] - xs[0]) / (xs[1] - xs[0])), 0, len(xs) - 1))
+            bg = float(log_bg[iy, ix])
+            if not np.isfinite(bg):
+                continue
+            v = min(max(float(o['vis_mi']), vis_floor), ob_top)
+            o['_v_res'] = np.log10(v) - min(bg, np.log10(ob_top))
+            o['_land'] = True
+
+        # Self-consistency check (see the docstring): a restricted report needs
+        # either saturated air or a reported obscuration behind it. An ob
+        # missing T/Td can't be judged and is kept -- absent data is not
+        # evidence of a bad sensor.
+        n_drop = 0
+        for o in obs:
+            if o.get('_v_res') is None or float(o['vis_mi']) >= _VIS_QC_SM:
+                continue
+            t, d = o.get('atmp_f'), o.get('dewp_f')
+            if t is None or d is None:
+                continue
+            wx = (o.get('wx') or '').upper()
+            if any(tok in wx for tok in _VIS_OBSCURATIONS):
+                continue
+            if t - d <= _VIS_QC_DEP_F:
+                continue
+            logging.info(f"METAR vis QC: dropped {o['id']} {o['vis_mi']:.2f} sm "
+                         f"— {t - d:.0f}°F dewpoint depression and no "
+                         f"obscuration reported.")
+            o['_v_res'] = None
+            n_drop += 1
+        if n_drop:
+            logging.info(f"METAR vis QC: {n_drop} of {len(obs)} reports failed "
+                         f"the saturation/obscuration check.")
+
+        used = apply_buoy_corrections(
+            grid_y, grid_x, ((log_bg, '_v_res', 'visibility (log10 sm)'),),
+            obs, sigma_km=25.0, cutoff_km=80.0,
+            w_water=w_land, flag_key='_land')
+        for label, (n, mx) in used.items():
+            logging.info(f"METAR assimilation: {label} corrected with {n} obs, "
+                         f"max adjustment {mx:.2f} decades.")
+        # apply_buoy_corrections works on the array it is handed, so fold the
+        # corrected log field back into the caller's grid.
+        g_vis[:] = np.clip(10.0 ** log_bg, 0.0, _VIS_MAX_SM)
+        return obs
+    except Exception as e:
+        logging.error(f"Visibility ob ingest failed; rendering the pure "
+                      f"model blend: {e}")
+        return []
+
+
+# One flight-category plate, two quantities. Visibility and ceiling produce
+# structurally identical charts -- a discrete category ladder with a
+# transparent over-side, the same four-entry key band, the same glass
+# colorbar -- differing only in their numbers and units, so the ladder is
+# passed in rather than hard-coded and both products share one renderer.
+_Ladder = collections.namedtuple(
+    '_Ladder', 'bounds colors ticks ticklabels cats cb_label key_title what')
+
+
+def render_ladder_chart(ladder, lon2d, lat2d, field, run_date, title, file_tag,
+                        src_note=None, obs=None, overlay=None,
+                        station_plots=None):
+    """Shared flight-category renderer — visibility and ceiling, analysis and
+    forecast, all four combinations route here.
+
+    What is shared is the substance: the flight-category ladder, the fill on
+    the caller's own mesh (`lon2d`/`lat2d` may be a blend grid or a model's
+    native one), the category key band, the fractional-mile colorbar, the
+    optional --metar-plots station models, the header and the save.
+
+    OVERLAYS ARE THE CALLER'S, through the `overlay(ax)` callback, because the
+    two sides draw them from different places: the analysis has MSLP and wind
+    on the same blend grid as the fill, while the forecast side carries each
+    layer on its own native model mesh and has its own isobar/H-L and arrow
+    routines for them. A shared renderer that insisted on one mesh for all
+    three would force one of them to regrid for no gain.
+
+    `station_plots` defaults to the --metar-plots global, and the FORECAST
+    caller passes False explicitly: those are CURRENT observations, and drawing
+    them over a future valid time would state as observed fact something that
+    has not happened yet. An explicit argument rather than trust in the global
+    staying false, since main() sets it process-wide and never clears it.
+
+    Uses the module-global EXTENT. Returns the saved path, or None."""
+    import matplotlib.patches as mpatches
+    import matplotlib.lines as mlines
+    if field is None:
+        logging.error(f"No {ladder.what} field; aborting {ladder.what} map.")
+        return None
+    try:
+        cmap = mcolors.ListedColormap(ladder.colors)
+        cmap.set_over((0, 0, 0, 0))     # past the ladder: unrestricted, unpainted
+        cmap.set_bad((0, 0, 0, 0))
+        norm = mcolors.BoundaryNorm(ladder.bounds, cmap.N)
+
+        _fig_size, _map_rect = key_plate(EXTENT)
+        fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
+        ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
+        ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+
+        draw_geo_cyan(ax)
+        gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
+                          alpha=0.4, linestyle='--')
+        gl.top_labels = False; gl.right_labels = False
+        gl.xlabel_style = LABEL_STYLE; gl.ylabel_style = LABEL_STYLE
+        _tray = add_map_glass_tray(fig, ax)
+
+        # pcolormesh, not contourf: the ladder is categorical and its lowest
+        # bands are a sixteenth of a mile (or a hundred feet) wide —
+        # contouring would round the fog edge off exactly where the chart is
+        # read hardest.
+        pm = ax.pcolormesh(lon2d, lat2d,
+                           np.ma.masked_invalid(field),
+                           cmap=cmap, norm=norm, transform=ccrs.PlateCarree(),
+                           zorder=1.6, shading='auto')
+
+        if callable(overlay):
+            try:
+                overlay(ax)
+            except Exception as e:
+                logging.warning(f"{ladder.what.capitalize()} chart overlay "
+                                f"failed ({e}); the fill is drawn without it.")
+
+        reset_label_anchors()
+        draw_interstates_from_shapefile(ax)
+        draw_major_cities(ax)
+
+        n_metars = 0
+        want_plots = _METAR_PLOTS if station_plots is None else station_plots
+        if want_plots:
+            try:
+                # `obs` is this chart's already-fetched list (filtered to the
+                # stations that report the quantity), so the plots cost no
+                # second fetch; draw_metar_obs fetches its own when None.
+                n_metars = draw_metar_obs(ax, EXTENT, obs=obs)
+            except Exception as e:
+                logging.error(f"Failed to plot METAR station models on the "
+                              f"{ladder.what} map: {e}")
+
+        if src_note:
+            ax.text(0.008, 0.012, src_note, transform=ax.transAxes, fontsize=8.5,
+                    color='white', fontweight='bold', va='bottom', ha='left', zorder=10,
+                    path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                    bbox=dict(facecolor=LAND_COLOR, edgecolor='black',
+                              boxstyle='round,pad=0.35', alpha=0.85))
+
+        draw_glass_map_header(fig, title, run_date.strftime('%d %B %Y %H:%MZ'),
+                              x0=_map_rect[0], width=_map_rect[2], tray=_tray,
+                              badge_text="FROSTBYTE", ax=ax)
+
+        handles = [mpatches.Patch(facecolor=c, edgecolor='black',
+                                  label=f"{name}  ({rng})")
+                   for name, rng, c in ladder.cats]
+        # draw_isobars is black-on-white suite-wide (see its docstring), so
+        # the key swatch is too. Only drawn when an overlay actually ran.
+        if callable(overlay):
+            handles.append(mlines.Line2D(
+                [], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'),
+                              pe.Normal()]))
+        if n_metars:
+            handles.append(
+                mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
+                              markerfacecolor='none', markeredgecolor='white',
+                              markeredgewidth=1.2,
+                              label='METAR Obs (category = vis + ceiling)'))
+        draw_key_band(fig, ax, handles, ladder.key_title)
+
+        # Custom bar: add_clean_colorbar forces extend='both', and this scale
+        # wants a transparent over-side (unrestricted) and fractional ticks.
+        try:
+            ax.apply_aspect()
+        except Exception:
+            pass
+        pos = ax.get_position()
+        cax = fig.add_axes([pos.x0 + 0.004, 0.095, pos.width - 0.008, 0.025])
+        cb = fig.colorbar(pm, cax=cax, orientation='horizontal', extend='neither')
+        cb.set_label(ladder.cb_label, fontsize=13,
+                     fontweight='bold', color=GLASS_ACCENT, labelpad=10,
+                     path_effects=TEXT_OUTLINE)
+        cb.ax.xaxis.label.set_path_effects(TEXT_OUTLINE)
+        cb.set_ticks(ladder.ticks)
+        cb.ax.set_xticklabels(ladder.ticklabels)
+        cb.ax.tick_params(axis='x', length=0, colors='white')
+        for tl in cb.ax.get_xticklabels():
+            tl.set_fontsize(10); tl.set_fontweight('bold'); tl.set_color('white')
+            tl.set_path_effects(TEXT_OUTLINE)
+        glassify_colorbar(fig, cb)
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        buf.seek(0)
+        out_path = os.path.join(OUTPUT_DIR, sector_filename(
+            f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png"))
+        save_map_buf(buf, out_path)
+        return out_path
+    except Exception as e:
+        logging.error(f"{ladder.what.capitalize()} map generation error: {e}",
+                      exc_info=True)
+        return None
+
+
+def render_vis_chart(*args, **kw):
+    """The visibility chart: render_ladder_chart on the visibility ladder.
+    Kept as its own name because three callers (the CONUS analysis, the
+    forecast product, and the state maps' palette import) reach for it."""
+    return render_ladder_chart(VIS_LADDER, *args, **kw)
+
+
+def render_ceil_chart(*args, **kw):
+    """The ceiling chart: the same renderer on the ceiling ladder."""
+    return render_ladder_chart(CEIL_LADDER, *args, **kw)
+
+
+def generate_vis_map():
+    """CONUS surface visibility / fog analysis. RTMA > HRRR > RAP visibility
+    blended in log space, nudged onto the METAR visibility network, drawn on
+    the flight-category ladder over MSLP isobars and 10 m barbs from the same
+    surface blend the other analysis charts use. Honors --sector / --past."""
+    logging.info("Starting Surface Visibility / Fog Generator...")
+    run_date = analysis_stamp()
+
+    rtma_vis = fetch_rtma_vis(EXTENT)
+    hrrr_vis = fetch_hrrr_vis(EXTENT)
+    rap_vis = fetch_rap_vis(EXTENT)
+    grid_y, grid_x, g_vis = blend_vis_tiered(rtma_vis, hrrr_vis, rap_vis, EXTENT)
+    tier_names = [n for n, d in (('RTMA', rtma_vis), ('HRRR', hrrr_vis),
+                                 ('RAP', rap_vis)) if d is not None]
+    del rtma_vis, hrrr_vis, rap_vis
+    if g_vis is None:
+        logging.error("Visibility map aborted: no source produced a field.")
+        return None, run_date
+
+    # Wind and MSLP ride the standard surface blend, so the barbs and isobars
+    # on this chart are the same ones the surface analysis draws.
+    g_u = g_v = g_p = None
+    try:
+        rap_data = fetch_rap_full(EXTENT)
+        hrrr_data = fetch_hrrr_sfc(EXTENT)
+        rtma_data = fetch_rtma_sfc(EXTENT)
+        b_y, b_x, b_t, b_dp, b_u, b_v, b_p = blend_surface_models(
+            rap_data, hrrr_data, rtma_data, EXTENT)
+        del rap_data, hrrr_data, rtma_data
+        # The surface blend and the visibility blend are built on the SAME
+        # mesh (blend_grid_res over the same padded extent), so the fields
+        # align cell for cell; guard anyway rather than trust it.
+        if b_u is not None and np.shape(b_u) == np.shape(g_vis):
+            g_u, g_v, g_p = b_u, b_v, b_p
+        else:
+            logging.info("Surface blend mesh differs from the visibility mesh; "
+                         "the chart renders without barbs and isobars.")
+    except Exception as e:
+        logging.warning(f"Surface wind/MSLP unavailable for the visibility "
+                        f"chart ({e}); fill only.")
+
+    obs = ingest_vis_obs(grid_y, grid_x, g_vis, extent=EXTENT)
+
+    def _overlay(ax):
+        """MSLP isobars and 10 m barbs, both on the same blend grid as the
+        fill. Fog lives or dies on the low-level wind, and the pressure
+        pattern is what tells radiation fog from advection fog."""
+        if g_p is not None:
+            draw_isobars(ax, grid_x, grid_y, g_p, np.arange(920, 1064, 4),
+                         fmt='%d mb')
+        if g_u is not None and g_v is not None:
+            skip = sector_barb_skip(24)
+            ys = grid_y[::skip, ::skip]
+            barb_style(ax.barbs(grid_x[::skip, ::skip], ys,
+                                g_u[::skip, ::skip], g_v[::skip, ::skip],
+                                transform=ccrs.PlateCarree(), length=BARB_LEN,
+                                color='black', linewidth=BARB_LW, zorder=4,
+                                flip_barb=(ys < 0)), 'black')
+
+    src = ' > '.join(tier_names) if tier_names else 'model'
+    out = render_vis_chart(
+        grid_x, grid_y, g_vis, run_date,
+        'CONUS Surface Visibility & Flight Category', 'vis',
+        src_note=f"{src} surface visibility"
+                 + (f" · {len(obs)} METAR vis obs assimilated" if obs else ""),
+        obs=obs,
+        overlay=_overlay if (g_p is not None or g_u is not None) else None)
+    return out, run_date
+
+
+def run_vis():
+    generate_vis_map()
+
+
+# ====================================================================
+# --- CEILING / FLIGHT CATEGORY --------------------------------------
+# ====================================================================
+# The other half of the flight category. The visibility chart above analyzes
+# how far you can see along the ground; this one analyzes how low the deck is,
+# and together they are what the FAA category is actually the worse of.
+#
+# THREE THINGS MAKE THIS CHART DIFFERENT FROM THE VISIBILITY ONE, and all
+# three are the kind of thing that silently draws a wrong map:
+#
+#   1. THE GRIDDED FIELD IS MSL, THE CATEGORY IS AGL. `Geopotential_height_
+#      cloud_ceiling` is exactly what its name says -- geopotential height
+#      above MEAN SEA LEVEL -- while a ceiling is by definition height above
+#      GROUND. The surface geopotential height is subtracted here. Validated
+#      against 68 in-frame METAR ceilings on 2026-08-18: as MSL-minus-terrain
+#      the median error is 183 m, taken raw it is 454 m.
+#
+#   2. NO CEILING IS NOT MISSING DATA. Where the model has no deck the field
+#      is NaN -- 96 % of a clear domain -- and that NaN means 'unlimited', not
+#      'unknown'. Interpolating across it would invent ceilings over clear
+#      air, so NaN is mapped to the unlimited sentinel BEFORE any gridding.
+#
+#   3. RTMA'S CEILING IS ON NOMADS, NOT ON THE RELAY. The UCAR NOAAPort feed
+#      that serves this module's other analysis fields carries RTMA's analyzed
+#      VISIBILITY but not its analyzed CEILING, which is easy to read as 'RTMA
+#      has no ceiling' -- it does, as CEIL:cloud ceiling:anl in its own
+#      2dvaranl file, and unlike the model fields above it is ALREADY AGL and
+#      needs no reduction. It is worth the extra grib-filter round trip: against
+#      in-frame METARs on 2026-08-18 it scored a 136 m median error where the
+#      HRRR diagnostic scored 183 m. So this chart leads with a real
+#      observation analysis, exactly like its visibility twin, and falls back
+#      to the model tiers only where RTMA does not reach.
+_CEIL_M_PER_FT = 0.3048
+# Hundreds of feet AGL throughout -- the unit a ceiling is reported, cleared
+# and read in, and the one the METAR station model already prints.
+_CEIL_MAX_HFT = 250.0        # 25,000 ft: the unlimited sentinel and sanity cap
+
+# FAA thresholds: LIFR < 500 ft, IFR 500-<1000, MVFR 1000-3000, VFR > 3000.
+# The ladder stops at 40 (4,000 ft) for the same reason the visibility one
+# stops at 6 sm -- above it the sky is not the problem, and leaving it
+# unpainted is what lets the map read underneath.
+_CEIL_BOUNDS = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0,
+                15.0, 20.0, 25.0, 30.0, 40.0]
+# 13 bands: 5 LIFR (< 5), 3 IFR (5-10), 4 MVFR (10-30), 1 VFR (30-40). Same
+# family anchors as the visibility ladder, so the two charts read as one pair
+# and both agree with the METAR station models' category colors.
+_CEIL_COLORS = ['#6B0F9C', '#8A1FB8', '#A730D4', '#C04AE8', '#D65CFF',
+                '#8C1111', '#C22222', '#FF4D4D',
+                '#0D5FA8', '#1E7FD0', '#35A7FF', '#7BC8FF',
+                '#00D26A88']
+_CEIL_TICKS = [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0]
+_CEIL_TICK_LABELS = ['100', '200', '300', '500', '1000', '1500', '2000',
+                     '2500', '3000', '4000']
+_CEIL_CATS = [('LIFR', '< 500 ft', '#C04AE8'), ('IFR', '500 – 1000 ft', '#FF4D4D'),
+              ('MVFR', '1000 – 3000 ft', '#35A7FF'),
+              ('VFR', '> 3000 ft — unshaded above 4000', '#00D26A')]
+
+VIS_LADDER = _Ladder(_VIS_BOUNDS, _VIS_COLORS, _VIS_TICKS, _VIS_TICK_LABELS,
+                     _VIS_CATS, 'Surface Visibility (statute miles)',
+                     'Flight Category by Visibility', 'visibility')
+CEIL_LADDER = _Ladder(_CEIL_BOUNDS, _CEIL_COLORS, _CEIL_TICKS, _CEIL_TICK_LABELS,
+                      _CEIL_CATS, 'Cloud Ceiling (feet AGL)',
+                      'Flight Category by Ceiling', 'ceiling')
+
+
+def ceil_flight_category(ceil_hft):
+    """FAA/AWC flight category from CEILING alone, in hundreds of feet AGL.
+
+    'LIFR' < 500 ft, 'IFR' 500–<1000, 'MVFR' 1000–3000, 'VFR' > 3000. None for
+    a missing value — but note that None on an OB means 'no ceiling reported',
+    which is VFR, not unknown; that distinction is the caller's to make, and
+    ingest_ceil_obs makes it explicitly. The true category is the worse of this
+    and the visibility category (see vis_flight_category)."""
+    try:
+        v = float(ceil_hft)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(v) or v < 0.0:
+        return None
+    if v < 5.0:
+        return 'LIFR'
+    if v < 10.0:
+        return 'IFR'
+    if v <= 30.0:
+        return 'MVFR'
+    return 'VFR'
+
+
+def _fetch_ceil_field(extent, catalog, label, buffer=8.0):
+    """One feed's cloud ceiling over `extent` -> dict(lat, lon, ceil_hft), or
+    None. Hundreds of feet AGL, converted here from the feed's MSL geopotential
+    metres by subtracting the surface geopotential height (see the section
+    note — this is the step that makes the field mean what its category
+    claims). Cells with no deck come back as the unlimited sentinel rather than
+    NaN, so downstream gridding cannot invent a ceiling over clear air.
+
+    THE TWO FEEDS SPELL 'CLEAR' DIFFERENTLY, and both land in the same place.
+    HRRR leaves a deckless cell NaN (96 % of a clear domain). GFS never does —
+    it reports the highest cloud instead, so its field is finite everywhere and
+    runs to ~20,000 m MSL, about 65,000 ft AGL. Either way the value ends up
+    past the top of the ladder and is left unpainted, which is what 'no
+    ceiling' should look like; the sentinel just makes HRRR's version explicit
+    rather than letting an interpolator treat it as unknown."""
+    logging.info(f"Fetching {label} cloud ceiling...")
+    try:
+        bbox = [extent[2] - buffer, extent[3] + buffer,
+                extent[0] - buffer, extent[1] + buffer]
+        ncss = _tds_subset(catalog)
+        available = set(ncss.variables)
+        c_var = next((v for v in ('Geopotential_height_cloud_ceiling',
+                                  'Ceiling_cloud_ceiling') if v in available), None)
+        g_var = next((v for v in ('Geopotential_height_surface',
+                                  'HGT_surface') if v in available), None)
+        if c_var is None:
+            logging.info(f"{label}: feed carries no ceiling field; tier skipped.")
+            _drop_last_model()
+            return None
+        if g_var is None:
+            logging.warning(f"{label}: no surface geopotential height, so an MSL "
+                            f"ceiling cannot be reduced to AGL; tier skipped "
+                            f"rather than drawn wrong.")
+            _drop_last_model()
+            return None
+        query = ncss.query()
+        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.accept('netcdf4')
+        query.add_lonlat(True)
+        query.variables(c_var, g_var)
+        _apply_analysis_time(query)
+        data = ncss.get_data(query)
+
+        def get(name):
+            v = np.ma.filled(np.squeeze(data.variables[name][:]), np.nan)
+            while np.ndim(v) > 2:
+                v = v[0]
+            return np.asarray(v, dtype='float64')
+
+        ceil_msl_m, terrain_m = get(c_var), get(g_var)
+        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
+        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        lat = np.ma.filled(np.squeeze(data.variables[lat_var][:]), np.nan)
+        lon = np.ma.filled(np.squeeze(data.variables[lon_var][:]), np.nan)
+        if np.ndim(lat) == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        if extent[0] < 0:
+            lon = np.where(lon > 180.0, lon - 360.0, lon)
+
+        no_deck = ~np.isfinite(ceil_msl_m) | (np.abs(ceil_msl_m) > 1e10)
+        agl_m = ceil_msl_m - terrain_m
+        # A deck the reduction puts below ground is a terrain/field mismatch at
+        # the cell, not a basement ceiling: floor it at the surface.
+        ceil_hft = np.clip(agl_m / _CEIL_M_PER_FT / 100.0, 0.0, _CEIL_MAX_HFT)
+        ceil_hft[no_deck] = _CEIL_MAX_HFT          # unlimited, NOT unknown
+        n_deck = int(np.sum(~no_deck))
+        logging.info(f"✅ {label} ceiling fetched ({ceil_hft.shape}; "
+                     f"{n_deck} of {ceil_hft.size} cells carry a deck).")
+        return {'lat': lat, 'lon': lon, 'ceil_hft': ceil_hft}
+    except Exception as e:
+        logging.error(f"{label} ceiling fetch failed: {e}")
+        _drop_last_model()
+        return None
+
+
+_RTMA_FILTER_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_rtma2p5.pl'
+_RTMA_PUB = 'https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtma/prod/rtma2p5.{ymd}/'
+_RTMA_FILE = 'rtma2p5.t{hh}z.2dvaranl_ndfd.grb2_wexp'
+# RTMA codes an unrestricted ceiling as a flat 16 km, the same cap its
+# visibility analysis saturates at. Anything at or above this is 'no ceiling'.
+_RTMA_CEIL_UNLIMITED_M = 15999.0
+
+
+def _resolve_rtma_run():
+    """RTMA cycle serving the analysis hour: ANALYSIS_DT's own cycle under
+    --past (RTMA runs hourly, so the archive hour IS a cycle), else the newest
+    posted one. Mirrors _resolve_hrrr_smoke_run."""
+    def posted(run):
+        url = (_RTMA_PUB.format(ymd=run.strftime('%Y%m%d'))
+               + _RTMA_FILE.format(hh=run.strftime('%H')) + '.idx')
+        try:
+            return requests.head(url, timeout=20,
+                                 allow_redirects=True).status_code == 200
+        except Exception:
+            return False
+
+    if ANALYSIS_DT is not None:
+        run = ANALYSIS_DT.replace(minute=0, second=0, microsecond=0)
+        if not posted(run):
+            raise RuntimeError(f"RTMA {run:%Y-%m-%d %HZ} is no longer on NOMADS "
+                               f"(~2-day retention); the ceiling analysis falls "
+                               f"back to the model tiers for this hour.")
+        return run
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    for back in range(0, 5):
+        run = now - timedelta(hours=back)
+        if posted(run):
+            return run
+    raise RuntimeError("No recent RTMA cycle reachable on NOMADS.")
+
+
+def fetch_rtma_ceil(extent):
+    """RTMA 2.5 km ANALYZED cloud ceiling — the authoritative tier.
+
+    Off the NOMADS grib filter rather than the UCAR relay, which does not carry
+    this field (see the section note). Two things make it the tier to lead
+    with: it is an observation analysis rather than a model diagnostic, and its
+    CEIL parameter is ALREADY height above ground, so it skips the MSL
+    reduction that every model tier here has to survive.
+
+    Returns dict(lat, lon, ceil_hft) or None — never raises, so a NOMADS
+    hiccup drops the chart to HRRR rather than losing it."""
+    import tempfile
+    logging.info("Fetching RTMA analyzed cloud ceiling (NOMADS)..."
+                 + (f" ({ANALYSIS_DT:%d %b %HZ} archive)" if ANALYSIS_DT else ""))
+    path = None
+    try:
+        run = _resolve_rtma_run()
+        params = {'file': _RTMA_FILE.format(hh=run.strftime('%H')),
+                  'dir': f'/rtma2p5.{run:%Y%m%d}',
+                  'var_CEIL': 'on', 'lev_cloud_ceiling': 'on', 'subregion': '',
+                  'leftlon': extent[0] - 1.0, 'rightlon': extent[1] + 1.0,
+                  'toplat': extent[3] + 1.0, 'bottomlat': extent[2] - 1.0}
+        r = requests.get(_RTMA_FILTER_CGI, params=params, timeout=180)
+        r.raise_for_status()
+        if not r.content.startswith(b'GRIB'):
+            raise RuntimeError("NOMADS filter returned non-GRIB reply: "
+                               + r.content[:160].decode('utf-8', 'replace'))
+        tf = tempfile.NamedTemporaryFile(suffix='.grib2', delete=False)
+        tf.write(r.content)
+        tf.close()
+        path = tf.name
+        msgs = _read_grib_msgs_small(path)
+        got = next((msgs[k] for k in ('ceil', 'CEIL', 'unknown') if k in msgs),
+                   None)
+        if got is None and len(msgs) == 1:
+            got = next(iter(msgs.values()))     # the request asked for one field
+        if got is None:
+            logging.error("RTMA reply carried no ceiling message.")
+            return None
+        ceil_m, la, lo = _grib_box_small(*got, list(extent))
+        # Already AGL — no terrain to subtract. Unlimited is a flat cap, and
+        # is mapped to the sentinel so it lands past the ladder unpainted.
+        unlimited = ~np.isfinite(ceil_m) | (ceil_m >= _RTMA_CEIL_UNLIMITED_M)
+        ceil_hft = np.clip(ceil_m / _CEIL_M_PER_FT / 100.0, 0.0, _CEIL_MAX_HFT)
+        ceil_hft[unlimited] = _CEIL_MAX_HFT
+        n_deck = int(np.sum(~unlimited))
+        logging.info(f"✅ RTMA ceiling fetched (cycle {run:%Y-%m-%d %HZ}, "
+                     f"{ceil_hft.shape}; {n_deck} of {ceil_hft.size} cells "
+                     f"carry a deck).")
+        fb_banner.note_source(f"RTMA CEIL {run:%H}Z")
+        return {'lat': la, 'lon': lo, 'ceil_hft': ceil_hft}
+    except Exception as e:
+        logging.warning(f"RTMA ceiling unavailable ({e}); the chart falls back "
+                        f"to the model tiers.")
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def fetch_hrrr_ceil(extent):
+    """HRRR 2.5 km cloud ceiling — the model tier behind RTMA's analysis."""
+    return _fetch_ceil_field(
+        extent, 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/HRRR/CONUS_2p5km/latest.xml',
+        'HRRR')
+
+
+def fetch_gfs_ceil(extent):
+    """GFS 0.25° cloud ceiling — the fringe tier past the HRRR domain."""
+    return _fetch_ceil_field(
+        extent, 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml',
+        'GFS')
+
+
+def blend_ceil_tiered(rtma_data, hrrr_data, gfs_data, extent, res=None):
+    """Priority-tiered ceiling blend (RTMA > HRRR > GFS), the twin of
+    blend_vis_tiered. Log space for the same reason: the difference between a
+    200 ft and a 400 ft deck matters as much as the one between 2,000 and
+    4,000, and a linear average of a low deck against clear air erases it.
+
+    RTMA leads for the same reason it leads on the visibility chart — it is an
+    analysis of the field rather than a forecast of it. NAM is absent because
+    it genuinely publishes no ceiling anywhere, relay or NOMADS; the NAM 3 km
+    nest does, but it is a forecast model and belongs on the forecast card.
+    Returns (grid_y, grid_x, ceil_hft) or Nones."""
+    from scipy.spatial import cKDTree
+    logging.info("Blending Tiered Ceiling (RTMA > HRRR > GFS)...")
+
+    res = blend_grid_res() if res is None else float(res)
+    grid_lon = np.arange(extent[0] - 0.5, extent[1] + 0.5, res)
+    grid_lat = np.arange(extent[2] - 0.5, extent[3] + 0.5, res)
+    grid_x, grid_y = np.meshgrid(grid_lon, grid_lat)
+    grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
+    floor_hft = 0.1                     # 10 ft — below this it is all 'on the deck'
+
+    def grid_source(data_dict, step):
+        if not data_dict or data_dict.get('ceil_hft') is None:
+            return None
+        lon = np.ma.filled(data_dict['lon'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lat = np.ma.filled(data_dict['lat'][::step, ::step].astype(np.float64), np.nan).flatten()
+        lon = np.where(lon > 180, lon - 360, lon)
+        cv = np.ma.filled(data_dict['ceil_hft'][::step, ::step], np.nan).flatten()
+        valid = (np.isfinite(lon) & np.isfinite(lat) & np.isfinite(cv)
+                 & (cv >= 0.0) & (cv <= _CEIL_MAX_HFT + 1e-6))
+        if valid.sum() < 100:
+            return None
+        pts = np.column_stack((lon[valid], lat[valid]))
+        vals = np.log10(np.maximum(cv[valid], floor_hft))
+        out = griddata(pts, vals, (grid_x, grid_y), method='linear')
+        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
+        nan_mask = np.isnan(out)
+        if np.any(nan_mask):
+            out[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
+        return out, dists.reshape(grid_x.shape)
+
+    def coverage_weight(dist):
+        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+
+    tiers = []
+    for name, data, step in [('RTMA', rtma_data, 3), ('HRRR', hrrr_data, 3),
+                             ('GFS', gfs_data, 1)]:
+        g = grid_source(data, step)
+        if g is not None:
+            tiers.append((name, g[0], coverage_weight(g[1])))
+        else:
+            logging.warning(f"Ceiling blend: {name} unavailable, tier skipped.")
+    if not tiers:
+        logging.error("Ceiling blend: no sources available.")
+        return None, None, None
+
+    blend = np.zeros_like(grid_x)
+    total_w = np.zeros_like(grid_x)
+    remaining = np.ones_like(grid_x)
+    for name, field, w in tiers:
+        w = w * remaining * np.isfinite(field)
+        blend += w * np.nan_to_num(field)
+        total_w += w
+        remaining = np.clip(1.0 - total_w, 0.0, 1.0)
+        logging.info(f"Ceiling blend: {name} mean weight {w.mean():.2f}")
+
+    with np.errstate(invalid='ignore'):
+        blend = np.where(total_w > 0.05, blend / np.maximum(total_w, 1e-6), np.nan)
+    mask_nan = np.isnan(blend)
+    if np.any(mask_nan) and not np.all(mask_nan):
+        fill_idx = ndimage.distance_transform_edt(
+            mask_nan, return_distances=False, return_indices=True)
+        blend[mask_nan] = blend[tuple(i[mask_nan] for i in fill_idx)]
+    blend = gaussian_filter(blend, sigma=1.0)
+    return grid_y, grid_x, np.clip(10.0 ** blend, 0.0, _CEIL_MAX_HFT)
+
+
+def ingest_ceil_obs(grid_y, grid_x, g_ceil, extent=None):
+    """Fetch → assimilate METAR ceilings into `g_ceil` IN PLACE. The ceiling
+    twin of ingest_vis_obs. Both charts now start from an RTMA analysis, so
+    this is a refinement rather than a rescue — but it still matters most
+    wherever RTMA does not reach and a model tier is carrying the pixel: the
+    HRRR diagnostic's median error against in-frame METARs was 183 m,
+    comfortably enough to cross the 500 ft LIFR/IFR line.
+
+    A STATION REPORTING NO CEILING IS REPORTING AN UNLIMITED ONE, not a
+    missing one, and both are `ceil_hft is None` on the parsed ob. Dropping
+    those would assimilate only the cloudy half of the network and leave the
+    model's spurious decks standing over stations that are looking at clear
+    sky — so a clear report is folded in AT the unlimited sentinel instead.
+    Whether a sky-cover group was decoded at all is what separates the two.
+
+    NO PHYSICAL-CONSISTENCY GATE, unlike the visibility pass. A restricted
+    visibility can be checked against the air it is reported in (fog needs
+    saturation); a low deck cannot. Stratus over a dry surface layer is
+    ordinary, not suspect — there is no surface measurement that contradicts a
+    ceilometer, so inventing a gate here would only throw away good obs. The
+    parsed value is already bounded, which is the whole of the QC this can
+    honestly do."""
+    if not _METAR_OBS:
+        return []
+    try:
+        obs = fetch_metar_obs(extent if extent is not None else EXTENT)
+        usable = []
+        for o in obs:
+            if o.get('ceil_hft') is not None:
+                o['_c_val'] = min(float(o['ceil_hft']), _CEIL_MAX_HFT)
+                usable.append(o)
+            elif o.get('sky') is not None:
+                # Sky cover decoded, no broken-or-worse layer: unlimited.
+                o['_c_val'] = _CEIL_MAX_HFT
+                usable.append(o)
+        if not usable:
+            return []
+        w_water = _water_weight(grid_y, grid_x)
+        w_land = (np.clip(1.0 - w_water, 0.0, 1.0).astype(np.float32)
+                  if w_water is not None else None)
+        if w_land is None:
+            logging.info("Ceiling assimilation: land mask unavailable; the "
+                         "correction is applied unscaled.")
+
+        floor_hft = 0.1
+        log_bg = np.log10(np.maximum(g_ceil, floor_hft))
+        ys, xs = grid_y[:, 0], grid_x[0, :]
+        res_deg = ys[1] - ys[0]
+        top = np.log10(_CEIL_MAX_HFT)
+        for o in usable:
+            iy = int(np.clip(round((o['lat'] - ys[0]) / res_deg), 0, len(ys) - 1))
+            ix = int(np.clip(round((o['lon'] - xs[0]) / (xs[1] - xs[0])), 0, len(xs) - 1))
+            bg = float(log_bg[iy, ix])
+            if not np.isfinite(bg):
+                continue
+            o['_c_res'] = np.log10(max(o['_c_val'], floor_hft)) - min(bg, top)
+            o['_land'] = True
+
+        used = apply_buoy_corrections(
+            grid_y, grid_x, ((log_bg, '_c_res', 'ceiling (log10 hft)'),),
+            usable, sigma_km=25.0, cutoff_km=80.0,
+            w_water=w_land, flag_key='_land')
+        for label, (n, mx) in used.items():
+            logging.info(f"METAR assimilation: {label} corrected with {n} obs, "
+                         f"max adjustment {mx:.2f} decades.")
+        g_ceil[:] = np.clip(10.0 ** log_bg, 0.0, _CEIL_MAX_HFT)
+        n_deck = sum(1 for o in usable if o['_c_val'] < _CEIL_MAX_HFT)
+        logging.info(f"METAR ceilings: {n_deck} station(s) reporting a deck, "
+                     f"{len(usable) - n_deck} reporting unlimited.")
+        return usable
+    except Exception as e:
+        logging.error(f"Ceiling ob ingest failed; rendering the pure model "
+                      f"blend: {e}")
+        return []
+
+
+def generate_ceil_map():
+    """CONUS cloud ceiling / flight category analysis. RTMA's analyzed ceiling
+    on top (already AGL), HRRR and GFS reduced from MSL behind it, blended in
+    log space and corrected onto the METAR ceilometer network, drawn on the
+    flight-category ladder over MSLP isobars and 10 m barbs. Honors
+    --sector / --past."""
+    logging.info("Starting Cloud Ceiling / Flight Category Generator...")
+    run_date = analysis_stamp()
+
+    rtma_ceil = fetch_rtma_ceil(EXTENT)
+    hrrr_ceil = fetch_hrrr_ceil(EXTENT)
+    gfs_ceil = fetch_gfs_ceil(EXTENT)
+    grid_y, grid_x, g_ceil = blend_ceil_tiered(rtma_ceil, hrrr_ceil, gfs_ceil,
+                                               EXTENT)
+    tier_names = [n for n, d in (('RTMA', rtma_ceil), ('HRRR', hrrr_ceil),
+                                 ('GFS', gfs_ceil)) if d is not None]
+    analyzed = rtma_ceil is not None
+    del rtma_ceil, hrrr_ceil, gfs_ceil
+    if g_ceil is None:
+        logging.error("Ceiling map aborted: no source produced a field.")
+        return None, run_date
+
+    g_u = g_v = g_p = None
+    try:
+        rap_data = fetch_rap_full(EXTENT)
+        hrrr_data = fetch_hrrr_sfc(EXTENT)
+        rtma_data = fetch_rtma_sfc(EXTENT)
+        b_y, b_x, b_t, b_dp, b_u, b_v, b_p = blend_surface_models(
+            rap_data, hrrr_data, rtma_data, EXTENT)
+        del rap_data, hrrr_data, rtma_data
+        if b_u is not None and np.shape(b_u) == np.shape(g_ceil):
+            g_u, g_v, g_p = b_u, b_v, b_p
+        else:
+            logging.info("Surface blend mesh differs from the ceiling mesh; "
+                         "the chart renders without barbs and isobars.")
+    except Exception as e:
+        logging.warning(f"Surface wind/MSLP unavailable for the ceiling "
+                        f"chart ({e}); fill only.")
+
+    obs = ingest_ceil_obs(grid_y, grid_x, g_ceil, extent=EXTENT)
+
+    def _overlay(ax):
+        """MSLP isobars and 10 m barbs on the same blend grid as the fill —
+        the pressure pattern is what separates a stratus deck advecting in
+        from one burning off in place."""
+        if g_p is not None:
+            draw_isobars(ax, grid_x, grid_y, g_p, np.arange(920, 1064, 4),
+                         fmt='%d mb')
+        if g_u is not None and g_v is not None:
+            skip = sector_barb_skip(24)
+            ys = grid_y[::skip, ::skip]
+            barb_style(ax.barbs(grid_x[::skip, ::skip], ys,
+                                g_u[::skip, ::skip], g_v[::skip, ::skip],
+                                transform=ccrs.PlateCarree(), length=BARB_LEN,
+                                color='black', linewidth=BARB_LW, zorder=4,
+                                flip_barb=(ys < 0)), 'black')
+
+    src = ' > '.join(tier_names) if tier_names else 'model'
+    # RTMA's CEIL is already AGL; the model tiers are reduced from MSL. Say
+    # which of those actually drew rather than claiming one blanket provenance.
+    prov = ('RTMA analysis, AGL' if analyzed
+            else 'model diagnostic, MSL reduced to AGL')
+    out = render_ceil_chart(
+        grid_x, grid_y, g_ceil, run_date,
+        'CONUS Cloud Ceiling & Flight Category', 'ceil',
+        src_note=f"{src} ceiling · {prov}"
+                 + (f" · {len(obs)} METAR ceilings assimilated" if obs else ""),
+        obs=obs,
+        overlay=_overlay if (g_p is not None or g_u is not None) else None)
+    return out, run_date
+
+
+def run_ceil():
+    generate_ceil_map()
+
 
 def get_pwat_cmap():
     """WPC-style PW ramp: earth browns (dry) -> greens -> blues -> purples (juicy)."""
@@ -15627,6 +16736,26 @@ def main(argv=None):
                         help='ignore NDBC buoy / C-MAN obs entirely (pure model blend)')
         _p.add_argument('--no-metars', action='store_true',
                         help='ignore METAR land obs entirely (pure model blend)')
+    # Visibility rides the same METAR assimilation as the surface charts, and
+    # additionally offers the AWC station models (--metar-plots) because the
+    # reported category is the natural check on the analyzed one.
+    _vis_p = subparsers.add_parser('vis', parents=[sector_parent],
+                                   help='Surface visibility & flight category / fog (RTMA>HRRR>RAP + METAR vis obs)')
+    _vis_p.add_argument('--no-metars', action='store_true',
+                        help='ignore METAR visibility obs entirely (pure model blend)')
+    _vis_p.add_argument('--metar-plots', action='store_true',
+                        help='also draw the AWC-style METAR station plots over '
+                             'the fill (their category is vis AND ceiling)')
+    # The other half of the flight category. Same switches as vis; RTMA's
+    # analyzed ceiling leads (off NOMADS, not the relay -- see the ceiling
+    # section's notes), with the model tiers behind it.
+    _ceil_p = subparsers.add_parser('ceil', parents=[sector_parent],
+                                    help='Cloud ceiling & flight category (RTMA analysis > HRRR > GFS, AGL, + METAR ceilings)')
+    _ceil_p.add_argument('--no-metars', action='store_true',
+                         help='ignore METAR ceiling obs entirely (pure model blend)')
+    _ceil_p.add_argument('--metar-plots', action='store_true',
+                         help='also draw the AWC-style METAR station plots over '
+                              'the fill (their category is vis AND ceiling)')
     subparsers.add_parser('dust', parents=[sector_parent], help='Dust / blowing-dust potential (RAP gust + dryness gates)')
     subparsers.add_parser('haboob', parents=[sector_parent], help='Haboob potential (dust gate near >=35 dBZ storm outflow)')
     subparsers.add_parser('smoke', parents=[sector_parent], help='HRRR-Smoke near-surface smoke (MASSDEN 8 m, F00)')
@@ -15773,6 +16902,8 @@ def main(argv=None):
         'pwat': run_pwat,
         'surfrh': run_surfrh,
         'surfdew': run_surfdew,
+        'vis': run_vis,
+        'ceil': run_ceil,
         'dust': run_dust,
         'haboob': run_haboob,
         'smoke': run_smoke,
