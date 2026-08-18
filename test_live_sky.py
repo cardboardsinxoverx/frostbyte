@@ -266,6 +266,68 @@ def test_the_view_never_collapses_on_an_extreme_frame():
 
 
 # ---------------------------------------------------------------------------
+# Earthshine
+# ---------------------------------------------------------------------------
+# astro.make_moon_image again rather than this module, but the live panel is
+# where a moving Moon makes it worth having, so the pins live here.
+
+def _night_side(illum, earthshine):
+    """Mean brightness of the Moon's unlit hemisphere, and its variation.
+
+    waning=False with no limb angle puts the lit limb on the RIGHT, so the left
+    of the disc is the night side. Sampled inside R<0.85 to stay clear of the
+    anti-aliased rim.
+    """
+    img = astro.make_moon_image(illum, False, px=220, with_glow=False,
+                                earthshine=earthshine)
+    n = img.shape[0]
+    lin = np.linspace(-astro.GLYPH_SPAN, astro.GLYPH_SPAN, n)
+    X, Y = np.meshgrid(lin, -lin)
+    dark = (X < -0.30) & (np.sqrt(X * X + Y * Y) < 0.85)
+    px = img[..., :3][dark]
+    return px.mean(), px.std()
+
+
+def test_a_thin_crescent_lights_its_night_side():
+    """The Earth's phase seen from the Moon is the complement of the Moon's seen
+    from here, so a 2% crescent for us is a nearly full Earth lighting the rest
+    of that disc."""
+    with_es, _ = _night_side(0.02, True)
+    without, _ = _night_side(0.02, False)
+    assert with_es > without * 1.5
+
+
+def test_a_gibbous_moon_gets_none():
+    """Past a fat crescent the Earth lighting the night side is itself only a
+    crescent, and the sunlit limb drowns what is left."""
+    for illum in (0.50, 0.75, 0.95):
+        assert _night_side(illum, True) == _night_side(illum, False)
+
+
+def test_earthshine_fades_as_the_crescent_fattens():
+    """Monotone in illumination — it is a ramp off the phase, not a flourish."""
+    lit = [_night_side(f, True)[0] for f in (0.02, 0.10, 0.20, 0.32, 0.45)]
+    assert lit == sorted(lit, reverse=True), lit
+
+
+def test_earthshine_never_rivals_the_sunlit_limb():
+    """It is roughly a ten-thousandth of the crescent in life. Symbolic here,
+    but it still has to read as night rather than as a second lit face."""
+    night, _ = _night_side(0.02, True)
+    img = astro.make_moon_image(0.02, False, px=220, with_glow=False,
+                                earthshine=True)
+    assert night < 0.55 * img[..., :3].max()
+
+
+def test_the_maria_still_read_through_the_earthlight():
+    """Applied before the albedo map multiplies in, so the surface shows — which
+    is how the real thing photographs. A flat wash would mean it went on after.
+    """
+    _mean, spread = _night_side(0.06, True)
+    assert spread > 0.01
+
+
+# ---------------------------------------------------------------------------
 # The star field, batched
 # ---------------------------------------------------------------------------
 # These cover astro.draw_constellations / draw_ecliptic rather than this module,

@@ -1567,10 +1567,16 @@ def _clip_glyph_to_horizon(ax, offset_image, above=True):
         pass
 
 
+# Earthshine: the colour the Moon's night side takes when the Earth is lighting
+# it. Cool and blue-grey because that is what it is -- sunlight off ocean and
+# cloud. Well above the unlit dark_col below, nowhere near the sunlit limb.
+EARTHSHINE_COL = np.array([0.33, 0.385, 0.48])
+
+
 def make_moon_image(illum_frac, waning, px=420, with_glow=True,
                     glow_color=(0.82, 0.90, 1.0), glow_reach=1.95,
                     glow_strength=0.55, eclipse=None, alt_deg=None,
-                    limb_angle=None):
+                    limb_angle=None, earthshine=True):
     """RGBA image of the Moon showing its current phase.
 
     illum_frac : fraction illuminated, 0..1 (ephem's moon.phase / 100).
@@ -1586,6 +1592,13 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
         total  : True when the Moon is fully inside the umbra (blood moon)
     The shadowed part of the disc is darkened and tinted coppery-red with a
     curved umbra edge; a total eclipse paints the whole disc blood-red.
+
+    earthshine: light the night side with earthlight, strongest at a thin
+    crescent. Physical rather than decorative -- the Earth's phase seen from the
+    Moon is the complement of the Moon's seen from here, so a thin crescent for
+    us means a nearly full Earth for the Moon's dark side. It is why "the old
+    Moon in the new Moon's arms" is a crescent-only sight and never a gibbous
+    one, and the ramp below follows that rather than a taste in glows.
     """
     illum_frac = float(np.clip(illum_frac, 0.0, 1.0))
     span = GLYPH_SPAN
@@ -1630,6 +1643,16 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
     base = np.empty((px, px, 3))
     base[:] = dark_col
     base[lit_full] = lit_col
+    if earthshine:
+        # Full by ~2% illuminated, gone by ~45%, which is about where the real
+        # thing stops being visible: past a fat crescent the Earth lighting the
+        # night side is itself only a crescent, and the sunlit limb beside it is
+        # bright enough to drown what is left. Applied BEFORE the albedo map
+        # multiplies in, so the maria still read through the earthlight -- which
+        # is exactly how it looks in a photograph.
+        _es = _smoothstep(0.45, 0.02, illum_frac)
+        if _es > 0.0:
+            base[~lit_full] = dark_col + _es * (EARTHSHINE_COL - dark_col)
     shade = np.clip(1.0 - 0.16 * R, 0.80, 1.0)     # gentle 3-D shading
     base *= shade[..., None]
     tex = _moon_map_texture(X, Y)                    # real albedo map if configured
