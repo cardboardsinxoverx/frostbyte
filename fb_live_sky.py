@@ -115,6 +115,22 @@ NOMINAL_H_IN = 8.0                  # 0.80 -- the dome's 0.64 plus a legend stri
 # sky on a screen stops looking better.
 MAX_RENDER_PX = (1920, 1080)
 
+# How much sky sits inside the frame, as a radius in dome units where the bowl's
+# outer rim is 1.0. The poster leaves 1.13 because it hangs the dome in a poster
+# with room around it; a live panel is a window with nothing else in it, so the
+# bowl runs nearly to the edge and the legend rides in the corner it cannot
+# reach. (Poster-side astro.DOME_VIEW is untouched — this is applied to the live
+# axes after the panel has drawn.)
+LIVE_DOME_VIEW = 1.02
+
+# How the panel's legend is set, in one place. It rides in the corner of the
+# frame the ellipse cannot reach, three columns deep so it stays one band. The
+# column spacing is well above the poster's 1.1 because the middle column is the
+# wordy one -- "Current Moon Position", "Geostationary sats" -- and at the
+# poster's setting its labels run right into the third column's swatches.
+LEGEND_KW = dict(legend_loc="lower left", legend_fontsize=6.0, legend_ncol=3,
+                 legend_labelspacing=0.5, legend_columnspacing=2.4)
+
 
 class SkyClock:
     """Simulated time: where the panel's "now" is, and how fast it moves.
@@ -493,28 +509,25 @@ def render_size(avail_w, avail_h):
 
 
 def dome_rect(fig):
-    """The largest 0.64-aspect rect that fits the figure with a legend strip
-    left under it, centered horizontally.
+    """The largest 0.64-aspect rect that fits the figure, centered.
 
     0.64 is DOME_TILT, the squash the dome is drawn with. An axes of any other
     aspect leaves the ellipse floating in dead canvas -- which is why the
     poster's own standalone dome is a 15.68 x 10.04 inch rect and not a square.
+
+    Nothing is reserved around it. A dome this flat cannot fill a window whatever
+    is done to it -- the picture is 1.56:1 and a maximized screen is nearer 2:1 --
+    so the leftovers are corners the ellipse was never going to reach, and the
+    legend sits in one of them, over the sky rather than beside it.
     """
     fw, fh = fig.get_size_inches()
-    w_in = 0.98 * fw
-    if w_in * astro.DOME_TILT <= 0.80 * fh:
-        # Tall frame: the dome spans the full width and a strip is left clear
-        # beneath it for the legend.
-        h_in = w_in * astro.DOME_TILT
-    else:
-        # Wide frame (a maximized 16:9 window): reserving that strip would cost
-        # the dome more than it is worth, and it is not needed -- an ellipse
-        # this flat leaves its own corners empty, so the legend goes in one of
-        # them and the dome takes the whole height.
-        h_in = 0.96 * fh
+    w_in = fw
+    h_in = w_in * astro.DOME_TILT
+    if h_in > fh:                       # wide frame: height is what binds
+        h_in = fh
         w_in = h_in / astro.DOME_TILT
     w, h = w_in / fw, h_in / fh
-    return [(1.0 - w) / 2.0, 0.98 - h, w, h]
+    return [(1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h]
 
 
 def draw_background(ax, model, frame, detail="full"):
@@ -563,8 +576,7 @@ def draw_background(ax, model, frame, detail="full"):
         # the layout reserved, in three columns so it stays one band deep --
         # inside the ellipse there is nowhere a box this size does not collide
         # with the rim or with a body sitting low in the west.
-        legend_loc="lower left", legend_bbox=_legend_anchor(ax),
-        legend_fontsize=6.0, legend_ncol=3, legend_labelspacing=0.5,
+        legend_bbox=_legend_anchor(ax), **LEGEND_KW,
         sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=DOME_PX,
                         eclipse_frac=frame['eclipse_frac'],
                         eclipse_total=frame['eclipse_total']))
@@ -583,6 +595,10 @@ def draw_background(ax, model, frame, detail="full"):
             sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
             sun_img=None, moon_img=None,
             starlink_zone=frame['starlink'])
+    # The panel sets the poster's roomier view box; take it back in so the bowl
+    # runs to the frame. Done last, after everything that could touch the limits.
+    ax.set_xlim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
+    ax.set_ylim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
 
 
 def draw_foreground(ax, frame):
@@ -610,15 +626,15 @@ def draw_foreground(ax, frame):
 
 
 def _match_dome_axes(ax):
-    """Put an overlay axes in the dome's coordinate frame.
+    """Put an axes in the live panel's dome frame.
 
-    The limits are read off the panel's own constants rather than copied as
-    numbers: an overlay half a percent out of register would put every body
-    slightly off the track drawn underneath it, which is exactly the kind of
-    error that looks like an ephemeris bug.
+    Used for BOTH layers, and it has to be: an overlay half a percent out of
+    register with the background would put every body slightly off the track
+    drawn underneath it, which is exactly the kind of error that reads as an
+    ephemeris bug. One function, called on each, so they cannot disagree.
     """
-    ax.set_xlim(-astro.DOME_VIEW, astro.DOME_VIEW)
-    ax.set_ylim(-astro.DOME_VIEW, astro.DOME_VIEW)
+    ax.set_xlim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
+    ax.set_ylim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
     ax.set_aspect(astro.DOME_TILT)
     ax.axis("off")
     ax.patch.set_visible(False)
@@ -684,7 +700,7 @@ def _legend_anchor(ax):
 # than the picture changes.
 
 try:
-    from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+    from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal
     from PyQt6.QtGui import QImage, QPixmap
     from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                  QPushButton, QSizePolicy, QSlider, QVBoxLayout)
@@ -736,6 +752,7 @@ class _Renderer(QThread):
         self.bg_tolerance = RATES[0][3]
         self._frames = 0            # counters, read by the tests
         self._bg_builds = 0
+        self._suspended = False
         self._stop = threading.Event()
         self._wake = threading.Event()
 
@@ -750,6 +767,16 @@ class _Renderer(QThread):
         self._stop.set()
         self._wake.set()
 
+    def set_suspended(self, suspended):
+        """Hold the loop without tearing it down (the window is minimized).
+
+        Deliberately not a thread stop: the figure, the background cache and the
+        glyph memo all survive, so restoring the window paints immediately
+        instead of paying for a cold rebuild.
+        """
+        self._suspended = bool(suspended)
+        self._wake.set()
+
     def run(self):
         import matplotlib
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -759,6 +786,10 @@ class _Renderer(QThread):
         built_for = None
         bg_cache = bg_key = None
         while not self._stop.is_set():
+            if self._suspended:
+                self._wake.wait(0.25)      # minimized: idle, keep the caches
+                self._wake.clear()
+                continue
             t0 = time.monotonic()
             try:
                 avail = self._size
@@ -849,6 +880,15 @@ class LiveSkyWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("FrostByte — Live Sky")
+        # A QDialog is decorated with a close button and nothing else, which is
+        # right for a dialog and wrong for this: it is a window you leave open
+        # and resize, and the panel renders to whatever size it is given (up to
+        # 1080p). Asking for the Window type plus the two hints gets the full
+        # set of decorations from the window manager.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
         self.setMinimumSize(640, 720)
         self.resize(900, 1000)
         self.setStyleSheet("QDialog { background: #333333; } QLabel { color: white; }")
@@ -956,6 +996,19 @@ class LiveSkyWindow(QDialog):
     def closeEvent(self, ev):
         self._stop_renderer()
         super().closeEvent(ev)
+
+    def changeEvent(self, ev):
+        """Stop drawing while minimized.
+
+        The render thread has no idea whether anyone can see it, and a minimized
+        window redrawing the sky is a core spent on a picture nobody is looking
+        at. The clock is untouched, so nothing pauses in the sky itself — on
+        restore the panel comes back at the correct instant rather than resuming
+        from where it was hidden.
+        """
+        if ev.type() == QEvent.Type.WindowStateChange and self._renderer is not None:
+            self._renderer.set_suspended(self.isMinimized())
+        super().changeEvent(ev)
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)

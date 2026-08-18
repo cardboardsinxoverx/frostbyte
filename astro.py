@@ -2522,7 +2522,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          eclipse_callout=None, draw_bodies=True,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
                          legend_fontsize=7.0, legend_ncol=1,
-                         legend_labelspacing=0.38):
+                         legend_labelspacing=0.38, legend_columnspacing=1.1):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
     failure in one element can't blank the panel.
 
@@ -2696,7 +2696,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     # with the panels stacked above/beside it.
     _leg_kw = dict(loc=legend_loc, fontsize=legend_fontsize, framealpha=0.85,
                    borderaxespad=(0.0 if legend_bbox is not None else 0.4),
-                   ncol=legend_ncol, columnspacing=1.1,
+                   ncol=legend_ncol, columnspacing=legend_columnspacing,
                    handletextpad=0.6, labelspacing=legend_labelspacing,
                    borderpad=0.9)
     # borderpad: the frosted frame is rounded (rounding_size 0.55em), and the

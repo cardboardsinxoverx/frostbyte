@@ -233,15 +233,31 @@ def test_the_dome_axes_carries_the_domes_own_aspect():
 
 
 def test_a_wide_frame_gives_the_dome_the_whole_height():
-    """A maximized 16:9 window should not reserve a legend strip it can spend on
-    sky — the flat ellipse leaves its own corners free for the legend."""
+    """Nothing is reserved around the dome. A 1.56:1 ellipse cannot fill a 2:1
+    window whatever is done to it, so what is left over are corners it was never
+    going to reach — and the legend sits in one, over the sky."""
     _aspect, (_x, _y, _w, h) = _rect_aspect(1900, 1010)
-    assert h > 0.9
+    assert h == pytest.approx(1.0, abs=0.01)
 
 
-def test_a_tall_frame_leaves_the_legend_its_strip():
-    _aspect, (_x, y, _w, _h) = _rect_aspect(900, 1000)
-    assert y > 0.1                                     # clear space underneath
+def test_a_tall_frame_gives_the_dome_the_whole_width():
+    _aspect, (x, _y, w, _h) = _rect_aspect(900, 1000)
+    assert w == pytest.approx(1.0, abs=0.01)
+    assert x == pytest.approx(0.0, abs=0.01)
+
+
+def test_the_dome_is_centered_in_whatever_is_left():
+    for box in ((1900, 1010), (900, 1000)):
+        _a, (x, y, w, h) = _rect_aspect(*box)
+        assert x == pytest.approx((1.0 - w) / 2.0, abs=1e-6)
+        assert y == pytest.approx((1.0 - h) / 2.0, abs=1e-6)
+
+
+def test_the_live_view_runs_tighter_than_the_posters():
+    """The poster hangs its dome in a page with room around it; a live panel is
+    a window with nothing else in it, so the bowl runs to the edge."""
+    assert L.LIVE_DOME_VIEW < astro.DOME_VIEW
+    assert L.LIVE_DOME_VIEW > 1.0                      # the rim itself is 1.0
 
 
 def test_the_rect_stays_inside_the_figure():
@@ -394,11 +410,17 @@ def test_a_blitted_frame_is_the_same_picture(model):
         starlink_zone=frame['starlink'], labels=frame['labels'],
         moon_labels=frame['moon_labels'], highs=frame['highs'],
         moon_alpha=frame['moon_alpha'],
-        legend_loc="lower left", legend_bbox=L._legend_anchor(ax2),
-        legend_fontsize=6.0, legend_ncol=3, legend_labelspacing=0.5,
+        # Same legend settings the live path uses, from the same constant — a
+        # copy here would silently make this test compare two different pictures.
+        legend_bbox=L._legend_anchor(ax2), **L.LEGEND_KW,
         sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=L.DOME_PX,
                         eclipse_frac=frame['eclipse_frac'],
                         eclipse_total=frame['eclipse_total']))
+    # The panel leaves the poster's roomier view box; the live path takes it
+    # back in afterwards. Match it here — what is being compared is the
+    # LAYERING, not how far the sky is zoomed.
+    ax2.set_xlim(-L.LIVE_DOME_VIEW, L.LIVE_DOME_VIEW)
+    ax2.set_ylim(-L.LIVE_DOME_VIEW, L.LIVE_DOME_VIEW)
     canvas2.draw()
     one_pass = np.asarray(canvas2.buffer_rgba()).copy()
 
@@ -567,6 +589,71 @@ def test_pause_and_now_drive_the_clock(live):
     assert live.clock.seconds_from_now() < -3000
     live._on_now()
     assert abs(live.clock.seconds_from_now()) < 5
+
+
+def test_the_window_carries_the_usual_three_buttons(live):
+    """A QDialog is decorated with a close button and nothing else. This is a
+    window you leave open and resize, so it asks for the full set."""
+    from PyQt6.QtCore import Qt
+    flags = live.windowFlags()
+    assert flags & Qt.WindowType.WindowMinimizeButtonHint
+    assert flags & Qt.WindowType.WindowMaximizeButtonHint
+    assert flags & Qt.WindowType.WindowCloseButtonHint
+    # The hints are only honored on a real top-level window.
+    assert (flags & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
+
+
+def test_maximizing_hands_the_panel_the_bigger_box(live):
+    before = live._renderer._size
+    live.showMaximized()
+    _settle(900)
+    assert live.isMaximized()
+    assert live._renderer._size != before or live._view.width() >= before[0]
+    live.showNormal()
+    _settle(400)
+
+
+def test_minimized_stops_drawing_but_keeps_the_thread():
+    """The render thread cannot see the window. Without this a minimized panel
+    sits there spending a core on a picture nobody is looking at."""
+    win = L.LiveSkyWindow()
+    win.start("KATL")
+    _settle(1500)
+    try:
+        win._renderer._frames = 0
+        win.showMinimized()
+        _settle(1000)
+        assert win.isMinimized()
+        assert win._renderer._suspended
+        assert win._renderer._frames == 0, "still drawing while minimized"
+        assert win._renderer.isRunning(), "suspended, not torn down"
+
+        # Restoring resumes, and does not pay for a cold rebuild: the figure,
+        # the background cache and the glyph memo all survived.
+        win.showNormal()
+        _settle(1500)
+        assert not win._renderer._suspended
+        assert win._renderer._frames > 0
+    finally:
+        win.close()
+        _settle(400)
+
+
+def test_the_clock_keeps_real_time_across_a_minimize():
+    """Suspending the RENDERER must not pause the sky: the clock is read off the
+    wall, so a restored window shows now, not where it was hidden."""
+    win = L.LiveSkyWindow()
+    win.start("KATL")
+    _settle(800)
+    try:
+        win.showMinimized()
+        _settle(1200)
+        win.showNormal()
+        _settle(300)
+        assert abs(win.clock.seconds_from_now()) < 5
+    finally:
+        win.close()
+        _settle(400)
 
 
 def test_closing_stops_the_thread():
