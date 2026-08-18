@@ -665,6 +665,93 @@ def test_every_rate_carries_a_budget_and_a_tolerance():
 
 
 # ---------------------------------------------------------------------------
+# Zoom and pan
+# ---------------------------------------------------------------------------
+def test_zoom_out_stops_at_the_whole_bowl():
+    """All the way out is the framing the panel had before it cropped, and
+    there is nothing further out to see: r=1.0 IS the nadir."""
+    vs = L.ViewState()
+    for _ in range(50):
+        vs.zoom(1.5)
+    assert vs.view == pytest.approx(L.ZOOM_OUT_LIMIT)
+    assert vs.view >= 1.0
+
+
+def test_zoom_in_is_effectively_unlimited():
+    vs = L.ViewState()
+    for _ in range(80):
+        vs.zoom(0.7)
+    assert vs.view == pytest.approx(L.ZOOM_IN_LIMIT)
+    assert L.ZOOM_OUT_LIMIT / vs.view > 100          # past 100x magnification
+
+
+def test_zoom_keeps_the_point_under_the_cursor():
+    """Otherwise the picture jumps to the middle on every notch and you lose
+    whatever you were zooming in on.
+
+    "Stays put" means its offset from the center, measured in units of the view
+    radius, does not change — that ratio is exactly where it lands on screen.
+    """
+    at = (0.31, -0.18)
+
+    def _screen_pos(vs):
+        return ((at[0] - vs.cx) / vs.view, (at[1] - vs.cy) / vs.view)
+
+    vs = L.ViewState()
+    vs.view, vs.cx, vs.cy = 0.7, 0.05, -0.02
+    want = _screen_pos(vs)
+    for factor in (0.5, 0.5, 2.0, 0.8):
+        vs.zoom(factor, at)
+        assert _screen_pos(vs) == pytest.approx(want, abs=1e-9)
+
+
+def test_dragging_moves_the_sky_with_the_hand():
+    """Drag right and the sky comes right, which means the CENTER goes left."""
+    vs = L.ViewState()
+    vs.pan(-0.20, 0.0)                # what a rightward drag asks for
+    assert vs.cx < 0
+
+
+def test_panning_cannot_throw_the_sky_away():
+    vs = L.ViewState()
+    for _ in range(200):
+        vs.pan(0.3, -0.2)
+    assert np.hypot(vs.cx, vs.cy) <= L.PAN_LIMIT + 1e-9
+
+
+def test_fit_returns_to_the_days_framing(model):
+    vs = L.ViewState()
+    vs.view = L.ZOOM_IN_LIMIT
+    vs.pan(1.0, 1.0)
+    frame = model.frame(L.SkyClock().now())
+    vs.fit(frame)
+    assert vs.view == frame['view']
+    assert (vs.cx, vs.cy) == (0.0, 0.0)
+
+
+def test_the_view_is_part_of_the_background_key():
+    """A pan or a zoom changes every pixel, so a cached background from the old
+    one is wrong rather than stale."""
+    f = _fake_frame()
+    a = L.background_key(f, 1.0, (0.70, 0.0, 0.0))
+    assert L.background_key(f, 1.0, (0.55, 0.0, 0.0)) != a
+    assert L.background_key(f, 1.0, (0.70, 0.10, 0.0)) != a
+    assert L.background_key(f, 1.0, (0.70, 0.0, 0.0)) == a
+
+
+def test_the_axes_take_the_pan_as_an_offset_center(model):
+    from matplotlib.figure import Figure
+    _w, _h, dpi = L.render_size(1200, 800)
+    fig = Figure(figsize=(_w / dpi, _h / dpi), dpi=dpi)
+    ax = fig.add_axes(L.dome_rect(fig))
+    L._match_dome_axes(ax, 0.7, (0.25, -0.10))
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert (x0 + x1) / 2 == pytest.approx(0.25)
+    assert (y0 + y1) / 2 == pytest.approx(-0.10)
+
+
+# ---------------------------------------------------------------------------
 # The window and the button
 # ---------------------------------------------------------------------------
 from PyQt6.QtCore import QTimer, QEventLoop                    # noqa: E402
@@ -796,6 +883,38 @@ def test_the_clock_keeps_real_time_across_a_minimize():
     finally:
         win.close()
         _settle(400)
+
+
+def test_a_drag_slides_the_frame_instead_of_re_rendering(live):
+    """A background rebuild is ~300 ms and a pan changes every pixel of it, so
+    re-rendering per mouse-move dragged at three frames a second. The picture in
+    hand is the right picture at the wrong offset, so it is blitted at the new
+    offset immediately — 0.15 ms a step — and the renderer catches up behind."""
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    view = live._view
+    _settle(600)
+    assert view._pixmap is not None, "no frame to slide"
+
+    def _ev(kind, x, y, buttons):
+        return QMouseEvent(kind, QPointF(x, y), Qt.MouseButton.LeftButton,
+                           buttons, Qt.KeyboardModifier.NoModifier)
+
+    live.on_reset_view()
+    _settle(900)
+    view.mousePressEvent(_ev(QMouseEvent.Type.MouseButtonPress, 200, 200,
+                             Qt.MouseButton.LeftButton))
+    for i in range(1, 21):
+        view.mouseMoveEvent(_ev(QMouseEvent.Type.MouseMove, 200 + i * 5, 200,
+                                Qt.MouseButton.LeftButton))
+    view.mouseReleaseEvent(_ev(QMouseEvent.Type.MouseButtonRelease, 300, 200,
+                               Qt.MouseButton.NoButton))
+
+    assert live.viewstate.cx < 0                    # sky came right with the hand
+    assert abs(view._offset_px()[0]) > 1            # showing a slid frame
+    _settle(2500)
+    assert abs(view._offset_px()[0]) < 1.5          # renderer caught up, offset gone
 
 
 def test_closing_stops_the_thread():

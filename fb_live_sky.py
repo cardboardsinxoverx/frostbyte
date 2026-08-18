@@ -143,8 +143,22 @@ MAX_RENDER_PX = (1920, 1080)
 # bodies that have set well below them, and the bowl wireframe. The readout
 # under the panel still names the Sun's and Moon's altitude when they are down,
 # so nothing is lost that was only knowable from the picture.
-LIVE_DOME_VIEW = 0.58           # floor: the horizon ring plus its N/E/S/W labels
-LIVE_DOME_VIEW_MAX = 0.70       # ceiling: see below
+LIVE_DOME_VIEW = 0.58           # floor for the AUTOMATIC fit; see day_view
+LIVE_DOME_VIEW_MAX = 0.70       # ceiling for the automatic fit; see below
+
+# Hand zoom is not bounded by those. All the way out is the whole bowl with room
+# around it -- the framing the panel had before it started cropping, and the
+# furthest out there is anything to see, since r=1.0 IS the nadir. All the way
+# in is a limit only in the sense that floating point needs one: 0.005 is the
+# horizon ring across two hundred screens.
+ZOOM_OUT_LIMIT = 1.02
+ZOOM_IN_LIMIT = 0.005
+ZOOM_STEP = 1.18                # per wheel notch
+
+# How far the center may be dragged from the zenith. Bounded so the sky cannot
+# be thrown off the edge and lost; at 1.4 the bowl's far rim still reaches the
+# frame, so there is always something to drag back.
+PAN_LIMIT = 1.4
 LIVE_DOME_MARGIN = 0.045        # room for the hour chips hung off the tracks
 
 # The ceiling is the part worth arguing about. Fitting the whole of both tracks
@@ -557,7 +571,7 @@ def dome_rect(fig):
     return [0.0, 0.0, 1.0, 1.0]
 
 
-def draw_background(ax, model, frame, detail="full"):
+def draw_background(ax, model, frame, detail="full", view=None, center=(0.0, 0.0)):
     """The slow half: dome, twilight annuli, star field, diurnal tracks, legend.
 
     Everything here changes on the scale of minutes (the gradient and the stars,
@@ -626,11 +640,11 @@ def draw_background(ax, model, frame, detail="full"):
     # The panel sets the poster's own view box; take it in to the live crop so
     # the sky runs to the frame. Done last, after everything that could touch
     # the limits, and through the same helper the overlay uses.
-    _match_dome_axes(ax, frame['view'])
+    _match_dome_axes(ax, frame['view'] if view is None else view, center)
     ax.patch.set_visible(True)          # this layer paints the backdrop
 
 
-def draw_foreground(ax, frame):
+def draw_foreground(ax, frame, view=None, center=(0.0, 0.0)):
     """The fast half, straight onto a transparent overlay: the Sun and Moon,
     the hour and culmination chips, the planets, the satellites, the cone.
 
@@ -639,7 +653,7 @@ def draw_foreground(ax, frame):
     from it.
     """
     ax.clear()
-    _match_dome_axes(ax, frame['view'])
+    _match_dome_axes(ax, frame['view'] if view is None else view, center)
     astro.draw_sky_bodies(
         ax,
         sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
@@ -652,6 +666,56 @@ def draw_foreground(ax, frame):
         satellites=frame['satellites'],
         starlink_zone=None,             # laid down in the background -- see there
         moon_alpha=frame['moon_alpha'])
+
+
+class ViewState:
+    """Where the panel is looking: how much sky, and centered on what.
+
+    Held by the window and read by the render thread, the same arrangement the
+    clock uses -- plain attribute reads, and a torn one costs a single frame
+    drawn at the previous zoom.
+    """
+
+    def __init__(self):
+        self.view = LIVE_DOME_VIEW_MAX
+        self.cx = 0.0
+        self.cy = 0.0
+
+    def fit(self, frame):
+        """Back to the automatic framing for this day (see day_view)."""
+        self.view = float(frame['view'])
+        self.cx = self.cy = 0.0
+
+    def zoom(self, factor, at=None):
+        """Scale the view by `factor`, keeping the dome point `at` under the
+        cursor -- which is what makes wheel-zoom feel like zooming rather than
+        like the picture jumping to the middle."""
+        new = float(np.clip(self.view * factor, ZOOM_IN_LIMIT, ZOOM_OUT_LIMIT))
+        if at is not None and self.view > 0:
+            k = new / self.view
+            self.cx = at[0] + (self.cx - at[0]) * k
+            self.cy = at[1] + (self.cy - at[1]) * k
+            self._clamp()
+        self.view = new
+
+    def pan(self, dx, dy):
+        self.cx += float(dx)
+        self.cy += float(dy)
+        self._clamp()
+
+    def _clamp(self):
+        r = float(np.hypot(self.cx, self.cy))
+        if r > PAN_LIMIT:
+            self.cx *= PAN_LIMIT / r
+            self.cy *= PAN_LIMIT / r
+
+    def center(self):
+        return (self.cx, self.cy)
+
+    def key(self):
+        """What a cached background depends on. Quantized fine -- a nudge of the
+        view really does change every pixel, so there is nothing to tolerate."""
+        return (round(self.view, 5), round(self.cx, 5), round(self.cy, 5))
 
 
 def day_view(sun_segments, moon_segments):
@@ -688,13 +752,10 @@ def dome_view(fig, view=LIVE_DOME_VIEW):
     the night bands to its left and right, which is what fills the frame.
     """
     fw, fh = fig.get_size_inches()
-    v = float(view)
-    if astro.DOME_TILT * (fw / fh) >= 1.0:      # wide: crop in y, open out x
-        return v * astro.DOME_TILT * (fw / fh), v
-    return v, v / (astro.DOME_TILT * (fw / fh))  # tall: crop in x, open out y
+    return _dome_view_ratio(view, fw / fh)
 
 
-def _match_dome_axes(ax, view=LIVE_DOME_VIEW):
+def _match_dome_axes(ax, view=LIVE_DOME_VIEW, center=(0.0, 0.0)):
     """Put an axes in the live panel's dome frame.
 
     Used for BOTH layers, and it has to be: an overlay half a percent out of
@@ -703,8 +764,9 @@ def _match_dome_axes(ax, view=LIVE_DOME_VIEW):
     ephemeris bug. One function, called on each, so they cannot disagree.
     """
     vx, vy = dome_view(ax.get_figure(), view)
-    ax.set_xlim(-vx, vx)
-    ax.set_ylim(-vy, vy)
+    cx, cy = center
+    ax.set_xlim(cx - vx, cx + vx)
+    ax.set_ylim(cy - vy, cy + vy)
     ax.set_aspect(astro.DOME_TILT)
     ax.axis("off")
     ax.patch.set_visible(False)
@@ -780,6 +842,7 @@ LEGEND_ANCHOR = (0.02, 0.02)
 try:
     from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal
     from PyQt6.QtGui import QImage, QPixmap
+    from PyQt6.QtGui import QColor, QCursor, QPainter
     from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                  QPushButton, QSizePolicy, QSlider, QVBoxLayout)
 except Exception:                      # headless use (tests, benchmarks)
@@ -790,7 +853,7 @@ except Exception:                      # headless use (tests, benchmarks)
 # least miss for the frames it buys. 10 min/s and slower keep the full look.
 FAST_DETAIL_ABOVE = 600.0
 
-def background_key(frame, tolerance_deg):
+def background_key(frame, tolerance_deg, view_key=None):
     """What the cached background depends on, quantized to `tolerance_deg`.
 
     Sun altitude and azimuth drive the gradient, sidereal time the star field,
@@ -808,7 +871,7 @@ def background_key(frame, tolerance_deg):
     return (round(frame['sun_alt'] / q), round(frame['sun_az'] / q),
             round(frame['sidereal'] / q), frame['when_local'].date(),
             round(frame['eclipse_frac'], 2), frame['eclipse_total'],
-            round(frame['view'], 4))
+            view_key if view_key is not None else round(frame['view'], 4))
 
 
 class _Renderer(QThread):
@@ -819,19 +882,21 @@ class _Renderer(QThread):
     purpose (a torn read costs one frame drawn at the old size).
     """
 
-    sig_frame = pyqtSignal(QImage, dict)
+    sig_frame = pyqtSignal(QImage, dict, float, float, float)   # img, readout, view, cx, cy
     sig_error = pyqtSignal(str)
 
-    def __init__(self, model, clock, parent=None):
+    def __init__(self, model, clock, viewstate, parent=None):
         super().__init__(parent)
         self.model = model
         self.clock = clock
+        self.viewstate = viewstate
         self._size = (760, 620)
         self.target_fps = RATES[0][2]
         self.bg_tolerance = RATES[0][3]
         self._frames = 0            # counters, read by the tests
         self._bg_builds = 0
         self._suspended = False
+        self._fitted = False        # the day fit is applied on the first frame
         self._stop = threading.Event()
         self._wake = threading.Event()
 
@@ -844,6 +909,11 @@ class _Renderer(QThread):
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
+
+    def wake(self):
+        """Cut the pacing wait short — something the viewer did needs redrawing
+        now rather than at the next scheduled frame."""
         self._wake.set()
 
     def set_suspended(self, suspended):
@@ -882,14 +952,24 @@ class _Renderer(QThread):
                     rect = dome_rect(fig)
                     ax_bg = fig.add_axes(rect)
                     ax_fg = fig.add_axes(rect)      # transparent overlay
-                    _match_dome_axes(ax_fg)
+                    _match_dome_axes(ax_fg, self.viewstate.view,
+                                     self.viewstate.center())
                     built_for = avail
                     bg_cache = bg_key = None
 
                 when = self.clock.now()
                 detail = "fast" if self.clock.rate > FAST_DETAIL_ABOVE else "full"
                 frame = self.model.frame(when)
-                key = (background_key(frame, self.bg_tolerance), detail)
+                vs = self.viewstate
+                if not self._fitted:
+                    # The automatic framing needs a frame to read the day's
+                    # tracks off, so it lands here rather than at construction.
+                    # One write, before the window has anything to show, let
+                    # alone anything for the viewer to have zoomed.
+                    vs.fit(frame)
+                    self._fitted = True
+                view, center = vs.view, vs.center()
+                key = (background_key(frame, self.bg_tolerance, vs.key()), detail)
 
                 if bg_cache is None or key != bg_key:
                     # The sky has turned far enough (or the panel was resized):
@@ -897,21 +977,22 @@ class _Renderer(QThread):
                     fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
                     ax_fg.clear()
                     _match_dome_axes(ax_fg)         # nothing on top while we copy
-                    draw_background(ax_bg, self.model, frame, detail)
+                    draw_background(ax_bg, self.model, frame, detail, view, center)
                     canvas.draw()
                     bg_cache, bg_key = canvas.copy_from_bbox(fig.bbox), key
                     self._bg_builds += 1
                 else:
                     canvas.restore_region(bg_cache)
 
-                draw_foreground(ax_fg, frame)
+                draw_foreground(ax_fg, frame, view, center)
                 fig.draw_artist(ax_fg)
                 self._frames += 1
 
                 w_px, h_px = canvas.get_width_height()
                 img = QImage(bytes(canvas.buffer_rgba()), w_px, h_px,
                              QImage.Format.Format_RGBA8888)
-                self.sig_frame.emit(img.copy(), _readout(self.model, frame))
+                self.sig_frame.emit(img.copy(), _readout(self.model, frame),
+                                    view, center[0], center[1])
             except Exception as e:                    # a bad frame is not fatal
                 self.sig_error.emit(repr(e))
 
@@ -949,6 +1030,136 @@ def _readout(model, frame):
     )
 
 
+class _SkyView(QLabel):
+    """The panel itself: shows the rendered frame, and takes the mouse.
+
+    Wheel zooms about the cursor, drag pans. Both work in DOME coordinates
+    rather than pixels, which is what keeps them honest when the window is
+    resized or the zoom changes mid-drag: a drag of n pixels moves the sky by
+    the same n pixels whatever scale it is being drawn at.
+    """
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._win = window
+        self._px = (0, 0)               # size of the frame currently shown
+        self._drag = None
+        self._pixmap = None
+        self._frame_center = (0.0, 0.0)   # the view CENTER that frame was drawn at
+        self.setMouseTracking(False)
+
+    def show_frame(self, pixmap, center):
+        """A freshly rendered frame: it defines the offset zero."""
+        self._pixmap = pixmap
+        self._px = (pixmap.width(), pixmap.height())
+        self._frame_center = center
+        self._repaint()
+
+    def _repaint(self):
+        """Draw the current frame, slid by however far the view has been panned
+        since it was rendered.
+
+        A background rebuild is ~300 ms and a pan changes every pixel of it, so
+        re-rendering on each mouse-move would drag at three frames a second. The
+        picture under the cursor is the RIGHT picture though — just at the wrong
+        offset — so it is blitted at the new offset immediately and the renderer
+        catches up behind. When its frame lands the offset returns to zero on
+        its own, because the frame carries the center it was drawn at.
+        """
+        if self._pixmap is None:
+            return
+        dx, dy = self._offset_px()
+        if abs(dx) < 0.5 and abs(dy) < 0.5:
+            super().setPixmap(self._pixmap)
+            return
+        slid = QPixmap(self._pixmap.size())
+        slid.fill(QColor("#2B2B2B"))
+        painter = QPainter(slid)
+        painter.drawPixmap(int(round(dx)), int(round(dy)), self._pixmap)
+        painter.end()
+        super().setPixmap(slid)
+
+    def _offset_px(self):
+        ux, uy = self._dome_per_pixel()
+        if ux <= 0 or uy <= 0:
+            return 0.0, 0.0
+        vs = self._win.viewstate
+        return ((self._frame_center[0] - vs.cx) / ux,
+                -(self._frame_center[1] - vs.cy) / uy)
+
+    # -- pixels <-> dome ------------------------------------------------
+    def _to_dome(self, pos):
+        """The dome point under a widget position, or None if off the frame."""
+        pw, ph = self._px
+        if pw <= 0 or ph <= 0:
+            return None
+        # The pixmap is centered in the label; work relative to its corner.
+        ox, oy = (self.width() - pw) / 2.0, (self.height() - ph) / 2.0
+        x, y = pos.x() - ox, pos.y() - oy
+        vs = self._win.viewstate
+        fig_ratio = pw / max(ph, 1)
+        vx, vy = _dome_view_ratio(vs.view, fig_ratio)
+        return (vs.cx + (x / pw * 2.0 - 1.0) * vx,
+                vs.cy - (y / ph * 2.0 - 1.0) * vy)
+
+    def _dome_per_pixel(self):
+        pw, ph = self._px
+        if pw <= 0 or ph <= 0:
+            return 0.0, 0.0
+        vs = self._win.viewstate
+        vx, vy = _dome_view_ratio(vs.view, pw / max(ph, 1))
+        return 2.0 * vx / pw, 2.0 * vy / ph
+
+    # -- events ---------------------------------------------------------
+    def wheelEvent(self, ev):
+        notches = ev.angleDelta().y() / 120.0
+        if not notches:
+            return
+        factor = ZOOM_STEP ** (-notches)          # wheel up -> zoom in
+        self._win.viewstate.zoom(factor, self._to_dome(ev.position()))
+        self._win.view_changed()
+        ev.accept()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._drag = ev.position()
+            self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            ev.accept()
+
+    def mouseMoveEvent(self, ev):
+        if self._drag is None:
+            return
+        dx_px = ev.position().x() - self._drag.x()
+        dy_px = ev.position().y() - self._drag.y()
+        self._drag = ev.position()
+        ux, uy = self._dome_per_pixel()
+        # Drag right -> the sky comes right, so the CENTER goes left.
+        self._win.viewstate.pan(-dx_px * ux, dy_px * uy)
+        self._repaint()                 # instant, off the frame already in hand
+        self._win.view_changed()        # and ask for a real one behind it
+        ev.accept()
+
+    def mouseReleaseEvent(self, ev):
+        if self._drag is not None:
+            self._drag = None
+            self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+            ev.accept()
+
+    def mouseDoubleClickEvent(self, ev):
+        self._win.on_reset_view()
+        ev.accept()
+
+
+def _dome_view_ratio(view, fig_ratio):
+    """dome_view() without a figure — the same arithmetic against a w/h ratio,
+    so the widget can map pixels without reaching into the render thread's
+    figure. One formula, stated once, used from both sides."""
+    v = float(view)
+    if astro.DOME_TILT * fig_ratio >= 1.0:
+        return v * astro.DOME_TILT * fig_ratio, v
+    return v, v / (astro.DOME_TILT * fig_ratio)
+
+
 class LiveSkyWindow(QDialog):
     """The sky over one spot, running.
 
@@ -974,6 +1185,7 @@ class LiveSkyWindow(QDialog):
 
         self.model = None
         self.clock = SkyClock()
+        self.viewstate = ViewState()
         self._renderer = None
         self._scrubbing = False
 
@@ -985,11 +1197,13 @@ class LiveSkyWindow(QDialog):
         self._where.setStyleSheet("color:#00BFFF; font-weight:bold; font-size:14px;")
         root.addWidget(self._where)
 
-        self._view = QLabel()
+        self._view = _SkyView(self)
         self._view.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._view.setMinimumSize(360, 360)
         self._view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._view.setStyleSheet("background:#2B2B2B; border-radius:6px;")
+        self._view.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        self._view.setToolTip("Scroll to zoom · drag to pan · double-click to reset")
         root.addWidget(self._view, 1)
 
         self._clocklab = QLabel("—")
@@ -1020,6 +1234,18 @@ class LiveSkyWindow(QDialog):
         now_b.setFixedWidth(84)
         now_b.clicked.connect(self._on_now)
         row.addWidget(now_b)
+
+        row.addSpacing(18)
+        fit_b = QPushButton("⤢ Fit")
+        fit_b.setFixedWidth(76)
+        fit_b.setToolTip("Back to the automatic framing for this day. "
+                         "Scroll to zoom, drag to pan, double-click to reset.")
+        fit_b.clicked.connect(self.on_reset_view)
+        row.addWidget(fit_b)
+        self._zoomlab = QLabel("")
+        self._zoomlab.setStyleSheet("color:#CFE8FF; font-size:12px;")
+        row.addWidget(self._zoomlab)
+
         row.addStretch(1)
         root.addLayout(row)
 
@@ -1057,7 +1283,8 @@ class LiveSkyWindow(QDialog):
         self._scrub.setValue(0)
         self._scrub.blockSignals(False)
         self._where.setText(f"{self.model.label}   ·   {self.model.tzname}")
-        self._renderer = _Renderer(self.model, self.clock, self)
+        self.viewstate = ViewState()
+        self._renderer = _Renderer(self.model, self.clock, self.viewstate, self)
         self._renderer.target_fps = RATES[0][2]
         self._renderer.bg_tolerance = RATES[0][3]
         self._renderer.sig_frame.connect(self._on_frame)
@@ -1095,12 +1322,29 @@ class LiveSkyWindow(QDialog):
             self._renderer.resize(self._view.width(), self._view.height())
 
     # -- slots -------------------------------------------------------------
-    def _on_frame(self, img, readout):
-        self._view.setPixmap(QPixmap.fromImage(img))
+    def _on_frame(self, img, readout, view, cx, cy):
+        self._view.show_frame(QPixmap.fromImage(img), (cx, cy))
         self._stage = readout['stage']
+        self._zoomlab.setText(f"zoom ×{ZOOM_OUT_LIMIT / max(view, 1e-6):.1f}")
         self._readlab.setText(
             f"{readout['sun']}    {readout['moon']}  ({readout['phase']})"
             f"    Planets up: {readout['up']}")
+
+    def view_changed(self):
+        """A zoom or a pan happened: wake the renderer so it repaints now.
+
+        The background cache keys on the view, so this rebuilds rather than
+        restoring — which is correct, since a different view is a different
+        picture and not a stale one.
+        """
+        if self._renderer is not None:
+            self._renderer.wake()
+
+    def on_reset_view(self):
+        """Back to the automatic framing for the day being shown."""
+        if self.model is not None:
+            self.viewstate.fit(self.model.frame(self.clock.now()))
+            self.view_changed()
 
     def _toggle_play(self):
         self.clock.set_paused(not self.clock.paused)
