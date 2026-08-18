@@ -6020,6 +6020,34 @@ _SUNMAP_NIGHT_TIERS = [
 ]
 
 
+# --- The sun map's daylit ramp ---------------------------------------------
+# Solar altitude, 0 deg at the terminator to 90 at the sub-solar point, and it
+# has to be READ at a glance. The first version was not: it held red at 1.0 the
+# whole way and moved only green and blue, so a third of the colour space did no
+# work, and under the map layer the daylit hemisphere came out a flat wash --
+# measured, 0.14 of luminance from horizon to zenith with red dead flat at
+# 0.569, against a colourbar advertising the full span. You could not see where
+# the Sun was high.
+#
+# A low Sun is genuinely dim and reddened, so the bottom end runs down to a deep
+# ember rather than starting at full-brightness amber. That buys back the range
+# in every channel at once: 0.54 of luminance now, with red carrying 0.38 of it.
+SUNMAP_DAY_CMAP = LinearSegmentedColormap.from_list('fb_sun_day', [
+    (0.62, 0.22, 0.05),   #  0deg  low-Sun ember at the terminator
+    (0.86, 0.40, 0.10),   # ~12deg sunrise orange
+    (0.98, 0.62, 0.22),   # ~30deg amber
+    (1.00, 0.80, 0.44),   # ~55deg gold
+    (1.00, 0.92, 0.70),   # ~75deg pale gold
+    (1.00, 0.99, 0.93),   # ~90deg high-Sun warm white
+])
+
+# The other half of the washout. At 0.52 the basemap ate most of what range was
+# left; the coastlines and borders are drawn ABOVE this layer (z=3), so opening
+# it up costs the land tint under the daylit half and nothing that is actually
+# read off the map.
+SUNMAP_DAY_ALPHA = 0.88
+
+
 def _subsolar_point(dt_utc):
     """Sub-solar (lon_east, lat) for a UTC datetime, via ephem -- the point on
     Earth where the Sun is exactly overhead (local solar noon, altitude 90°).
@@ -6141,19 +6169,14 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
                     transform=ccrs.PlateCarree(), zorder=1.5)
 
         # ---- Day side: warm solar-altitude gradient (where the Sun is up) -
-        day_cmap = LinearSegmentedColormap.from_list('fb_sun_day', [
-            (1.00, 0.68, 0.26),   #  0deg  amber sunrise glow at the terminator
-            (1.00, 0.80, 0.42),   # ~15deg gold
-            (1.00, 0.89, 0.60),   # ~40deg pale gold
-            (1.00, 0.95, 0.78),   # ~65deg warm cream
-            (1.00, 0.99, 0.92),   # ~90deg high-Sun warm white
-        ])
+        day_cmap = SUNMAP_DAY_CMAP
         # Smooth continuous glow (pcolormesh, night side masked out) so the
         # daylit hemisphere reads as sunlight rather than a stack of hard
         # contour "bullseye" rings. The mappable still feeds the colorbar.
         day_field = np.ma.masked_less(alt, 0.0)
         day_cf = ax.pcolormesh(gx, gy, day_field, cmap=day_cmap,
-                              vmin=0.0, vmax=90.0, shading='auto', alpha=0.52,
+                              vmin=0.0, vmax=90.0, shading='auto',
+                              alpha=SUNMAP_DAY_ALPHA,
                               transform=ccrs.PlateCarree(), zorder=1.45)
 
         # ---- Twilight tier lines + the terminator ------------------------
