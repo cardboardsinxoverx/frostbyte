@@ -248,6 +248,175 @@ def test_the_rect_stays_inside_the_figure():
 
 
 # ---------------------------------------------------------------------------
+# The two-layer render
+# ---------------------------------------------------------------------------
+def _figure(px_w, px_h, dpi, overlay=True):
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+    rect = L.dome_rect(fig)
+    ax_bg = fig.add_axes(rect)
+    ax_fg = None
+    if overlay:
+        ax_fg = fig.add_axes(rect)
+        L._match_dome_axes(ax_fg)
+    return fig, canvas, ax_bg, ax_fg
+
+
+def test_a_blitted_frame_is_the_same_picture(model):
+    """THE test for the whole two-layer scheme, and the one that earned its
+    keep: it caught the Starlink cone, which draw_sky_bodies puts at zorder 1.2
+    -- BELOW the wireframe grid and the diurnal tracks. Everything else it draws
+    sits at 5 and above, so layering the whole of it as an overlay lifted the
+    cone over the grid. 549 pixels, and invisible unless you difference them.
+
+    Evening on purpose: the Moon up, the twilight bands open, the stars out.
+    """
+    import numpy as np
+    when = L.SkyClock().now().replace(hour=1, minute=30)      # ~21:30 local
+    frame = model.frame(when)
+    px_w, px_h, dpi = L.render_size(900, 640)
+
+    fig, canvas, ax_bg, ax_fg = _figure(px_w, px_h, dpi)
+    fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
+    L.draw_background(ax_bg, model, frame, "full")
+    canvas.draw()
+    cached = canvas.copy_from_bbox(fig.bbox)
+    canvas.restore_region(cached)
+    L.draw_foreground(ax_fg, frame)
+    fig.draw_artist(ax_fg)
+    two_layer = np.asarray(canvas.buffer_rgba()).copy()
+
+    # The same sky drawn the way the poster draws it: one axes, one pass.
+    fig2, canvas2, ax2, _ = _figure(px_w, px_h, dpi, overlay=False)
+    fig2.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
+
+    def _stars(a):
+        astro.draw_constellations(a, model.obs, model.plot_az, enable_glow=True,
+                                  project=astro._dome_xy, night_factor=frame['night'])
+        astro.draw_ecliptic(a, model.obs, model.plot_az, project=astro._dome_xy)
+        astro.draw_deep_sky(a, model.obs, model.plot_az, project=astro._dome_xy,
+                            night_factor=frame['night'], enable_glow=True)
+
+    astro.make_polar_sky_panel(
+        ax2, sun_segments=frame['sun_segments'], moon_segments=frame['moon_segments'],
+        sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
+        moon_alt=frame['moon_alt'], moon_az=frame['moon_az'],
+        sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
+        sun_img=frame['sun_img'], moon_img=frame['moon_img'],
+        sun_ghost_img=frame['sun_ghost_img'], moon_ghost_img=frame['moon_ghost_img'],
+        draw_stars=_stars, satellites=frame['satellites'], planets=frame['planets'],
+        starlink_zone=frame['starlink'], labels=frame['labels'],
+        moon_labels=frame['moon_labels'], highs=frame['highs'],
+        moon_alpha=frame['moon_alpha'],
+        legend_loc="lower left", legend_bbox=L._legend_anchor(ax2),
+        legend_fontsize=6.0, legend_ncol=3, legend_labelspacing=0.5,
+        sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=L.DOME_PX,
+                        eclipse_frac=frame['eclipse_frac'],
+                        eclipse_total=frame['eclipse_total']))
+    canvas2.draw()
+    one_pass = np.asarray(canvas2.buffer_rgba()).copy()
+
+    delta = np.abs(two_layer.astype(int) - one_pass.astype(int)).max()
+    assert delta == 0, f"two-layer render differs by up to {delta} levels"
+
+
+def test_the_overlay_sits_in_the_domes_own_frame(model):
+    """Half a percent out of register would put every body slightly off the
+    track drawn underneath it -- which reads as an ephemeris bug, not a layout
+    one. Both axes take their limits from the same constant."""
+    px_w, px_h, dpi = L.render_size(760, 620)
+    fig, canvas, ax_bg, ax_fg = _figure(px_w, px_h, dpi)
+    L.draw_background(ax_bg, model, model.frame(L.SkyClock().now()), "fast")
+    assert ax_fg.get_xlim() == ax_bg.get_xlim()
+    assert ax_fg.get_ylim() == ax_bg.get_ylim()
+    assert ax_fg.get_aspect() == ax_bg.get_aspect() == astro.DOME_TILT
+    assert ax_fg.get_position().bounds == ax_bg.get_position().bounds
+    assert not ax_fg.patch.get_visible()          # or it would hide the sky
+
+
+def _fake_frame(**over):
+    """A frame with just the fields background_key reads.
+
+    Synthetic on purpose. The key quantizes, so asserting "this step did not
+    turn it over" against real ephemeris is a coin flip on where the bucket
+    edges happen to fall today — the contract is about the function, so the
+    function is what gets tested. Values sit mid-bucket at a tolerance of 1.0.
+    """
+    import datetime as _dt
+    base = dict(sun_alt=30.2, sun_az=120.2, sidereal=45.2,
+                when_local=_dt.datetime(2026, 8, 18, 9, 0),
+                eclipse_frac=0.0, eclipse_total=False)
+    base.update(over)
+    return base
+
+
+def test_the_background_key_ignores_movement_under_the_tolerance():
+    a = L.background_key(_fake_frame(), 1.0)
+    assert L.background_key(_fake_frame(), 1.0) == a
+    assert L.background_key(_fake_frame(sun_alt=30.4), 1.0) == a
+    assert L.background_key(_fake_frame(sidereal=45.4), 1.0) == a
+
+
+def test_the_background_key_turns_over_past_the_tolerance():
+    a = L.background_key(_fake_frame(), 1.0)
+    assert L.background_key(_fake_frame(sun_alt=32.2), 1.0) != a
+    assert L.background_key(_fake_frame(sun_az=122.2), 1.0) != a
+    assert L.background_key(_fake_frame(sidereal=47.2), 1.0) != a
+
+
+def test_an_eclipse_always_turns_the_background_over():
+    """The sky tint is driven by it, and during one the bite is the picture."""
+    a = L.background_key(_fake_frame(), 1.0)
+    assert L.background_key(_fake_frame(eclipse_frac=0.15), 1.0) != a
+    assert L.background_key(_fake_frame(eclipse_total=True), 1.0) != a
+
+
+def test_the_background_key_turns_over_as_the_real_sky_turns(model):
+    """The safe direction against live ephemeris: ten minutes is 2.5 deg of
+    sidereal rotation, past any 0.75 deg bucket wherever its edges lie."""
+    when = L.SkyClock().now()
+    a = L.background_key(model.frame(when), 0.75)
+    assert L.background_key(model.frame(when + timedelta(minutes=10)), 0.75) != a
+
+
+def test_a_looser_tolerance_holds_the_background_longer(model):
+    """What the compressed rates trade for their frames.
+
+    Counted over a walk rather than checked at one step: the key quantizes, so
+    any single step can happen to straddle a bucket edge whatever the tolerance.
+    What is actually true, and what the rates rely on, is that four times the
+    tolerance turns the background over far fewer times across the same hour.
+    """
+    when = L.SkyClock().now()
+    frames = [model.frame(when + timedelta(minutes=i)) for i in range(60)]
+    tight = len({L.background_key(f, 0.75) for f in frames})
+    loose = len({L.background_key(f, 3.0) for f in frames})
+    assert loose < tight
+    assert tight >= 8, "0.75 deg should turn over every few minutes"
+
+
+def test_crossing_local_midnight_rebuilds_the_background(model):
+    """The diurnal tracks are day-scale and live in the background."""
+    when = L.SkyClock().now()
+    local = when.astimezone(model.tz)
+    before = when + timedelta(hours=-local.hour, minutes=-local.minute + 1)
+    a = L.background_key(model.frame(before - timedelta(minutes=5)), 3.0)
+    b = L.background_key(model.frame(before + timedelta(minutes=5)), 3.0)
+    assert a != b
+
+
+def test_every_rate_carries_a_budget_and_a_tolerance():
+    for label, rate, fps, tol in L.RATES:
+        assert rate > 0 and fps > 0 and tol > 0
+        assert isinstance(label, str)
+    # Faster playback may hold a background longer, never shorter.
+    tols = [t for _l, _r, _f, t in L.RATES]
+    assert tols == sorted(tols)
+
+
+# ---------------------------------------------------------------------------
 # The window and the button
 # ---------------------------------------------------------------------------
 from PyQt6.QtCore import QTimer, QEventLoop                    # noqa: E402
@@ -298,9 +467,11 @@ def test_the_speed_control_sets_both_rate_and_frame_budget(live):
     _settle(150)
     assert live.clock.rate == L.RATES[4][1]
     assert live._renderer.target_fps == L.RATES[4][2]
+    assert live._renderer.bg_tolerance == L.RATES[4][3]
     live._rate.setCurrentIndex(0)
     _settle(150)
     assert live._renderer.target_fps == L.RATES[0][2]
+    assert live._renderer.bg_tolerance == L.RATES[0][3]
 
 
 def test_pause_and_now_drive_the_clock(live):

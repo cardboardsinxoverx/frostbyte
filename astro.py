@@ -2080,6 +2080,11 @@ def _dome_xy(az, alt):
 # axes aspect, so backdrop, grid, stars, glyphs and paths all foreshorten
 # together. Glyphs, markers, labels and line widths keep their true size.
 DOME_TILT = 0.64
+# Half-width of the dome panel's view box. The bowl runs to r=1, so this leaves
+# a margin for the cardinal labels hung just outside it. Named because the live
+# view puts an overlay axes in this same frame, and an overlay half a percent
+# out of register would sit every body slightly off the track drawn under it.
+DOME_VIEW = 1.13
 
 # Cyan dotted wireframe of the *true* dome curving up over the flat map: meridian
 # ribs that grow out of the horizon ellipse and arc up to a lifted zenith apex,
@@ -2341,122 +2346,28 @@ def _mask_digits(txt):
     return txt.translate(_MASK_DIGITS_TABLE)
 
 
-def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
-                         sun_alt, sun_az, moon_alt, moon_az,
-                         sun_zoom, moon_zoom, sun_img, moon_img,
-                         sun_ghost_img=None, moon_ghost_img=None,
-                         labels=None, highs=None, extra_markers=None,
-                         sky_kwargs=None, draw_stars=None, moon_labels=None,
-                         satellites=None, planets=None, starlink_zone=None,
-                         eclipse_callout=None,
-                         moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
-                         legend_fontsize=7.0, legend_ncol=1,
-                         legend_labelspacing=0.38):
-    """Draw the whole top panel as a polar dome. Every piece is guarded so a
-    failure in one element can't blank the panel."""
-    from matplotlib.patches import Circle, Wedge
-    ax.set_facecolor(AXES_BG_COLOR)
-    try:
-        dome = make_sky_dome(sun_alt, sun_az, **(sky_kwargs or {}))
-        ax.imshow(dome, extent=[-1, 1, -1, 1], origin="upper", zorder=0.5)
-    except Exception:
-        pass
-    # Twilight bands, same stages/colours as the rectangle panel. Altitude maps
-    # to dome radius as r = (90 - alt)/180, so the horizon (alt 0) is r=0.5 and
-    # the -6/-12/-18 deg twilight edges fall at r = 0.533/0.567/0.600. Fill the
-    # annuli between them (Civil 0..-6, Nautical -6..-12, Astronomical -12..-18)
-    # plus Night beyond -18, exactly mirroring ax1's axhspan colours/alphas.
-    for _r_out, _r_in, _col, _al in [(0.533, 0.500, '#234973', 0.5),
-                                     (0.567, 0.533, '#142b47', 0.5),
-                                     (0.600, 0.567, '#0a0a2a', 0.5),
-                                     (1.000, 0.600, '#000000', 0.55)]:
-        try:
-            ax.add_patch(Wedge((0, 0), _r_out, 0, 360, width=_r_out - _r_in,
-                               facecolor=_col, edgecolor='none', alpha=_al,
-                               zorder=0.9))
-        except Exception:
-            pass
-    # constellations / stars (reprojected onto the dome via the callback)
-    if draw_stars is not None:
-        try:
-            draw_stars(ax)
-        except Exception:
-            pass
-    # Built-in alt/az wireframe grid: almucantars (rings of constant altitude)
-    # every 15 deg, and meridians (constant-azimuth lines from the zenith down to
-    # the horizon) every 30 deg. Once the panel is tilted (DOME_TILT) these become
-    # nested ellipses and radial spokes -- the scaffolding that makes the dome
-    # read as a 3-D bowl. Kept faint and low so stars/paths sit on top.
-    for _alt_ring in (15, 30, 45, 60, 75):           # altitude rings -> green
-        ax.add_patch(Circle((0, 0), (90 - _alt_ring) / 180.0, fill=False,
-                            ec=_RING_COL, lw=0.7, ls=(0, (2, 3)),
-                            alpha=0.42, zorder=1.5))
-    for _az_m in range(0, 360, 30):                  # azimuth spokes -> orange
-        _gx, _gy = _dome_xy([_az_m, _az_m], [90.0, 0.0])
-        ax.plot(_gx, _gy, color=_SPOKE_COL, lw=0.7, alpha=0.38, zorder=1.45)
-    # altitude rings, horizon, twilight ring edges, nadir rim, cardinal spokes
-    for a0 in (60, 30):                              # heavier altitude rings -> green
-        ax.add_patch(Circle((0, 0), (90 - a0) / 180.0, fill=False, ec=_RING_COL,
-                            lw=0.8, ls=":", alpha=0.5, zorder=2))
-    ax.add_patch(Circle((0, 0), 0.5, fill=False, ec="white", lw=2.0,
-                        ls=(0, (6, 4)), zorder=3))
-    for r0 in (0.533, 0.567, 0.600):
-        ax.add_patch(Circle((0, 0), r0, fill=False, ec="#5a6f93",
-                            lw=0.7, alpha=0.5, zorder=2))
-    ax.add_patch(Circle((0, 0), 1.0, fill=False, ec="#33405e", lw=1.2, zorder=3))
-    # Cardinal + intercardinal labels with spokes.
-    for az_c, lab, fs in [(0, "N", 12), (45, "NE", 9), (90, "E", 12),
-                          (135, "SE", 9), (180, "S", 12), (225, "SW", 9),
-                          (270, "W", 12), (315, "NW", 9)]:
-        x2, y2 = _dome_xy(az_c, -90)
-        _main = (fs == 12)
-        ax.plot([0, x2], [0, y2], color="#33405e",
-                lw=0.7 if _main else 0.5, alpha=0.4 if _main else 0.22, zorder=1)
-        xl, yl = _dome_xy(az_c, -3)
-        _lab_col = (_AXIS_N_COL if lab == "N" else
-                    _AXIS_E_COL if lab == "E" else
-                    GLASS_ACCENT if _main else "#C6D3EC")
-        ax.text(xl * 1.05, yl * 1.05, f"{lab}\n{az_c}\u00b0",
-                color=_lab_col, fontsize=fs,
-                fontweight="bold", ha="center", va="center", zorder=5,
-                alpha=0.9, linespacing=0.95, path_effects=TEXT_OUTLINE)
-    # Faint compass rose at the zenith: long cardinal spikes, short diagonals,
-    # a centre hub, and a small gold pip marking North.
-    _rl, _rs = 0.060, 0.026
-    for _k, _ac in enumerate(range(0, 360, 45)):
-        _rr = _rl if _k % 2 == 0 else _rs
-        _px, _py = _dome_xy(_ac, 90 - 180 * _rr)
-        ax.plot([0, _px], [0, _py], color="#9FB2D6",
-                lw=1.1 if _k % 2 == 0 else 0.7,
-                alpha=0.55 if _k % 2 == 0 else 0.32, zorder=3.5)
-    ax.add_patch(Circle((0, 0), 0.012, facecolor="#9FB2D6", edgecolor="white",
-                        lw=0.5, alpha=0.85, zorder=3.6))
-    _nx, _ny = _dome_xy(0, 90 - 180 * (_rl + 0.018))
-    ax.scatter([_nx], [_ny], marker="^", s=22, color="#E7C66B",
-               edgecolors="white", linewidths=0.4, zorder=3.7)
-    # diurnal paths (each split segment projected; no seam to bridge)
-    # Sun/Moon day-paths with a 3D "lift" shadow: each point casts a soft shadow
-    # on the dome whose offset from the line GROWS WITH ALTITUDE, so the arc reads
-    # as rising off the dome toward its high point and lying flat near the horizon.
-    # The path itself stays at its true dome position (so it still meets the
-    # Sun/Moon glyphs and hour stamps); only the shadow is displaced. Below the
-    # horizon the lift is zero, so the dashed underground arcs stay flat.
-    _LIFT = 0.055                                    # max shadow drop (dome units)
-    _shd = np.array([0.30, -1.0]); _shd = _shd / np.hypot(*_shd)
-    for segs, color in [(sun_segments, "#FFD700"), (moon_segments, "white")]:
-        for segment, ls in (segs or []):
-            if len(segment) < 2:
-                continue
-            azs, alts = zip(*segment)
-            azs = np.array(azs); alts = np.array(alts)
-            xs, ys = _dome_xy(azs, alts)
-            lift = _LIFT * np.clip(np.sin(np.radians(alts)), 0.0, 1.0)
-            ax.plot(xs + _shd[0] * lift, ys + _shd[1] * lift, color="#070A11",
-                    lw=4.6, linestyle=ls, zorder=1.8, alpha=0.33,
-                    solid_capstyle='round')
-            ax.plot(xs, ys, color=color, lw=2.6, linestyle=ls, zorder=2,
-                    path_effects=TEXT_OUTLINE)
+def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
+                    sun_zoom, moon_zoom, sun_img, moon_img,
+                    sun_ghost_img=None, moon_ghost_img=None,
+                    labels=None, moon_labels=None, highs=None,
+                    extra_markers=None, eclipse_callout=None,
+                    planets=None, satellites=None, starlink_zone=None,
+                    moon_alpha=1.0):
+    """Everything on the dome that MOVES: the Sun and Moon glyphs, the hour and
+    culmination chips, the planets, the satellites, the Starlink cone.
 
+    Split out of make_polar_sky_panel (which calls it, so the poster keeps one
+    code path) because the live view needs these separable from the dome behind
+    them. The dome, its twilight annuli, the wireframe, the star field and the
+    diurnal tracks all change on the scale of minutes or of a whole day; these
+    change every frame. Drawing them into their own axes lets the live panel
+    cache the slow half as a bitmap and repaint only this on top -- 63 ms
+    against 400 for the whole panel, measured at 1080p.
+
+    Coordinates are dome coordinates, so this only makes sense on an axes that
+    make_polar_sky_panel has set up (or one sharing its limits and aspect).
+    """
+    from matplotlib.patches import Circle
     def _place(img, ghost, az, alt, zoom, alpha=1.0):
         if img is None:
             return
@@ -2598,6 +2509,141 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                     zorder=1.3, path_effects=TEXT_OUTLINE)
         except Exception:
             pass
+
+
+def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
+                         sun_alt, sun_az, moon_alt, moon_az,
+                         sun_zoom, moon_zoom, sun_img, moon_img,
+                         sun_ghost_img=None, moon_ghost_img=None,
+                         labels=None, highs=None, extra_markers=None,
+                         sky_kwargs=None, draw_stars=None, moon_labels=None,
+                         satellites=None, planets=None, starlink_zone=None,
+                         eclipse_callout=None, draw_bodies=True,
+                         moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
+                         legend_fontsize=7.0, legend_ncol=1,
+                         legend_labelspacing=0.38):
+    """Draw the whole top panel as a polar dome. Every piece is guarded so a
+    failure in one element can't blank the panel.
+
+    `draw_bodies=False` draws everything EXCEPT the moving half (see
+    draw_sky_bodies) while still taking the body lists, so the legend keeps its
+    planet / satellite / Starlink entries. That is the live view's background
+    pass, which caches this as a bitmap and paints the bodies on top itself.
+    """
+    from matplotlib.patches import Circle, Wedge
+    ax.set_facecolor(AXES_BG_COLOR)
+    try:
+        dome = make_sky_dome(sun_alt, sun_az, **(sky_kwargs or {}))
+        ax.imshow(dome, extent=[-1, 1, -1, 1], origin="upper", zorder=0.5)
+    except Exception:
+        pass
+    # Twilight bands, same stages/colours as the rectangle panel. Altitude maps
+    # to dome radius as r = (90 - alt)/180, so the horizon (alt 0) is r=0.5 and
+    # the -6/-12/-18 deg twilight edges fall at r = 0.533/0.567/0.600. Fill the
+    # annuli between them (Civil 0..-6, Nautical -6..-12, Astronomical -12..-18)
+    # plus Night beyond -18, exactly mirroring ax1's axhspan colours/alphas.
+    for _r_out, _r_in, _col, _al in [(0.533, 0.500, '#234973', 0.5),
+                                     (0.567, 0.533, '#142b47', 0.5),
+                                     (0.600, 0.567, '#0a0a2a', 0.5),
+                                     (1.000, 0.600, '#000000', 0.55)]:
+        try:
+            ax.add_patch(Wedge((0, 0), _r_out, 0, 360, width=_r_out - _r_in,
+                               facecolor=_col, edgecolor='none', alpha=_al,
+                               zorder=0.9))
+        except Exception:
+            pass
+    # constellations / stars (reprojected onto the dome via the callback)
+    if draw_stars is not None:
+        try:
+            draw_stars(ax)
+        except Exception:
+            pass
+    # Built-in alt/az wireframe grid: almucantars (rings of constant altitude)
+    # every 15 deg, and meridians (constant-azimuth lines from the zenith down to
+    # the horizon) every 30 deg. Once the panel is tilted (DOME_TILT) these become
+    # nested ellipses and radial spokes -- the scaffolding that makes the dome
+    # read as a 3-D bowl. Kept faint and low so stars/paths sit on top.
+    for _alt_ring in (15, 30, 45, 60, 75):           # altitude rings -> green
+        ax.add_patch(Circle((0, 0), (90 - _alt_ring) / 180.0, fill=False,
+                            ec=_RING_COL, lw=0.7, ls=(0, (2, 3)),
+                            alpha=0.42, zorder=1.5))
+    for _az_m in range(0, 360, 30):                  # azimuth spokes -> orange
+        _gx, _gy = _dome_xy([_az_m, _az_m], [90.0, 0.0])
+        ax.plot(_gx, _gy, color=_SPOKE_COL, lw=0.7, alpha=0.38, zorder=1.45)
+    # altitude rings, horizon, twilight ring edges, nadir rim, cardinal spokes
+    for a0 in (60, 30):                              # heavier altitude rings -> green
+        ax.add_patch(Circle((0, 0), (90 - a0) / 180.0, fill=False, ec=_RING_COL,
+                            lw=0.8, ls=":", alpha=0.5, zorder=2))
+    ax.add_patch(Circle((0, 0), 0.5, fill=False, ec="white", lw=2.0,
+                        ls=(0, (6, 4)), zorder=3))
+    for r0 in (0.533, 0.567, 0.600):
+        ax.add_patch(Circle((0, 0), r0, fill=False, ec="#5a6f93",
+                            lw=0.7, alpha=0.5, zorder=2))
+    ax.add_patch(Circle((0, 0), 1.0, fill=False, ec="#33405e", lw=1.2, zorder=3))
+    # Cardinal + intercardinal labels with spokes.
+    for az_c, lab, fs in [(0, "N", 12), (45, "NE", 9), (90, "E", 12),
+                          (135, "SE", 9), (180, "S", 12), (225, "SW", 9),
+                          (270, "W", 12), (315, "NW", 9)]:
+        x2, y2 = _dome_xy(az_c, -90)
+        _main = (fs == 12)
+        ax.plot([0, x2], [0, y2], color="#33405e",
+                lw=0.7 if _main else 0.5, alpha=0.4 if _main else 0.22, zorder=1)
+        xl, yl = _dome_xy(az_c, -3)
+        _lab_col = (_AXIS_N_COL if lab == "N" else
+                    _AXIS_E_COL if lab == "E" else
+                    GLASS_ACCENT if _main else "#C6D3EC")
+        ax.text(xl * 1.05, yl * 1.05, f"{lab}\n{az_c}\u00b0",
+                color=_lab_col, fontsize=fs,
+                fontweight="bold", ha="center", va="center", zorder=5,
+                alpha=0.9, linespacing=0.95, path_effects=TEXT_OUTLINE)
+    # Faint compass rose at the zenith: long cardinal spikes, short diagonals,
+    # a centre hub, and a small gold pip marking North.
+    _rl, _rs = 0.060, 0.026
+    for _k, _ac in enumerate(range(0, 360, 45)):
+        _rr = _rl if _k % 2 == 0 else _rs
+        _px, _py = _dome_xy(_ac, 90 - 180 * _rr)
+        ax.plot([0, _px], [0, _py], color="#9FB2D6",
+                lw=1.1 if _k % 2 == 0 else 0.7,
+                alpha=0.55 if _k % 2 == 0 else 0.32, zorder=3.5)
+    ax.add_patch(Circle((0, 0), 0.012, facecolor="#9FB2D6", edgecolor="white",
+                        lw=0.5, alpha=0.85, zorder=3.6))
+    _nx, _ny = _dome_xy(0, 90 - 180 * (_rl + 0.018))
+    ax.scatter([_nx], [_ny], marker="^", s=22, color="#E7C66B",
+               edgecolors="white", linewidths=0.4, zorder=3.7)
+    # diurnal paths (each split segment projected; no seam to bridge)
+    # Sun/Moon day-paths with a 3D "lift" shadow: each point casts a soft shadow
+    # on the dome whose offset from the line GROWS WITH ALTITUDE, so the arc reads
+    # as rising off the dome toward its high point and lying flat near the horizon.
+    # The path itself stays at its true dome position (so it still meets the
+    # Sun/Moon glyphs and hour stamps); only the shadow is displaced. Below the
+    # horizon the lift is zero, so the dashed underground arcs stay flat.
+    _LIFT = 0.055                                    # max shadow drop (dome units)
+    _shd = np.array([0.30, -1.0]); _shd = _shd / np.hypot(*_shd)
+    for segs, color in [(sun_segments, "#FFD700"), (moon_segments, "white")]:
+        for segment, ls in (segs or []):
+            if len(segment) < 2:
+                continue
+            azs, alts = zip(*segment)
+            azs = np.array(azs); alts = np.array(alts)
+            xs, ys = _dome_xy(azs, alts)
+            lift = _LIFT * np.clip(np.sin(np.radians(alts)), 0.0, 1.0)
+            ax.plot(xs + _shd[0] * lift, ys + _shd[1] * lift, color="#070A11",
+                    lw=4.6, linestyle=ls, zorder=1.8, alpha=0.33,
+                    solid_capstyle='round')
+            ax.plot(xs, ys, color=color, lw=2.6, linestyle=ls, zorder=2,
+                    path_effects=TEXT_OUTLINE)
+
+    if draw_bodies:
+        draw_sky_bodies(
+            ax, sun_alt=sun_alt, sun_az=sun_az,
+            moon_alt=moon_alt, moon_az=moon_az,
+            sun_zoom=sun_zoom, moon_zoom=moon_zoom,
+            sun_img=sun_img, moon_img=moon_img,
+            sun_ghost_img=sun_ghost_img, moon_ghost_img=moon_ghost_img,
+            labels=labels, moon_labels=moon_labels, highs=highs,
+            extra_markers=extra_markers, eclipse_callout=eclipse_callout,
+            planets=planets, satellites=satellites, starlink_zone=starlink_zone,
+            moon_alpha=moon_alpha)
     # Legend: the same entries (and order) as the rectangle panel.
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
@@ -2640,8 +2686,8 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
             _draw_dome_axes(ax)
         except Exception:
             pass
-    ax.set_xlim(-1.13, 1.13)
-    ax.set_ylim(-1.13, 1.13)
+    ax.set_xlim(-DOME_VIEW, DOME_VIEW)
+    ax.set_ylim(-DOME_VIEW, DOME_VIEW)
     ax.set_aspect(DOME_TILT)
     ax.axis("off")
     # borderaxespad=0 when an explicit bbox_to_anchor is given: the default

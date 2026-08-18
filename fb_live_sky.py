@@ -25,8 +25,18 @@ here, and the Sun and Moon glyphs 54 and 62 ms — which is why those two are
 memoized on the quantities that actually change them (phase, limb angle,
 altitude band, eclipse) rather than rebuilt every tick. The diurnal tracks and
 the culmination stamps move on the scale of a day, so they are cached per
-simulated day. What is left is a matplotlib redraw of one axes, and that is what
-sets the frame rate.
+simulated day. What is left is the matplotlib redraw, and that is what sets the
+frame rate.
+
+So the panel is drawn in two layers. The slow half — dome, twilight annuli, star
+field, diurnal tracks, legend — goes into one axes, is rendered once, and is
+kept as a bitmap. The fast half, which is exactly astro.draw_sky_bodies, goes
+into a transparent overlay redrawn every frame over a restored copy of that
+bitmap. The background is rebuilt only when the sky has actually turned far
+enough to matter (see BG tolerance in RATES), so a still sky costs a fifth of
+what it used to. The split is verified pixel-for-pixel against a single-pass
+render — which is how the one z-order inversion it can produce (the Starlink
+cone, drawn below the grid) was found and fixed.
 
 THE CLOCK. Real time is the default and the honest one: at 1x the Sun moves a
 quarter degree a minute, so the panel is nearly still and the point is that it
@@ -48,7 +58,7 @@ import pytz
 import astro
 
 
-# --- Playback rates: (label, simulated seconds per real second, target fps) --
+# --- Playback rates: (label, sim seconds per real second, target fps, bg tol) --
 # The rates are chosen so that something specific finishes in a comfortable
 # watch: a minute a second walks an hour of sky in a minute, an hour a second
 # closes the diurnal circle in half a minute, and the last one puts a whole day
@@ -62,11 +72,20 @@ import astro
 # frames and the fast ones for as many as the machine will give. The clock
 # readout does NOT come from these -- it ticks off the UI timer, so the seconds
 # keep counting even when the sky is only redrawn every other second.
-RATES = [("Real time", 1.0, 0.5),
-         ("1 min/s", 60.0, 2.0),
-         ("10 min/s", 600.0, 4.0),
-         ("1 hour/s", 3600.0, 10.0),
-         ("1 day/10s", 8640.0, 10.0)]
+# The fourth number is how far the sky may turn before the cached background is
+# rebuilt (see background_key). It rises with the rate for a reason that is
+# self-defeating otherwise: a rebuild costs ~320 ms, and at ten simulated
+# minutes a second the sky turns 0.8 deg while one is running -- so a tolerance
+# under that is stale the instant it lands and every frame pays full price. What
+# lags is only the star field and the sky wash; the bodies are exact every
+# frame, and the diurnal tracks do not move at all (they are day-scale, frozen
+# at local noon), so nothing ever drifts off its own path. 3 deg is about ten
+# pixels at 1080p, on a picture that is visibly sweeping.
+RATES = [("Real time", 1.0, 1.0, 0.75),
+         ("1 min/s", 60.0, 6.0, 0.75),
+         ("10 min/s", 600.0, 8.0, 3.0),
+         ("1 hour/s", 3600.0, 10.0, 3.0),
+         ("1 day/10s", 8640.0, 10.0, 3.0)]
 
 # How far the scrub slider reaches either side of now, and its step.
 SCRUB_HOURS = 24.0
@@ -409,6 +428,7 @@ class SkyModel:
         day = self._day(when_utc)
         return dict(
             when_utc=when_utc, when_local=when_utc.astimezone(self.tz),
+            sidereal=np.degrees(float(obs.sidereal_time())),
             sun_alt=sun_alt, sun_az=sun_az, moon_alt=moon_alt, moon_az=moon_az,
             sun_zoom=sun_zoom, moon_zoom=moon_zoom,
             sun_img=sun_img, moon_img=moon_img,
@@ -491,15 +511,20 @@ def dome_rect(fig):
     return [(1.0 - w) / 2.0, 0.98 - h, w, h]
 
 
-def draw_frame(ax, model, frame, detail="full"):
-    """Paint one frame into `ax`, using the poster's own dome painter.
+def draw_background(ax, model, frame, detail="full"):
+    """The slow half: dome, twilight annuli, star field, diurnal tracks, legend.
+
+    Everything here changes on the scale of minutes (the gradient and the stars,
+    as the sky turns) or of a whole day (the tracks). The live panel renders it
+    once and keeps the pixels, repainting only draw_sky_bodies on top until the
+    sky has actually turned far enough to matter -- see BG_TOLERANCE_DEG.
 
     `detail` trades ornament for frame rate. The glow behind every star and
     deep-sky object is a separate raster sprite per body -- three dozen image
-    draws a frame, the single largest line in the profile -- and it is the
-    ornament you least miss on a sky that is sweeping past. "full" is the
-    still-life; "fast" drops the glow and the deep-sky catalog, and is what the
-    compressed playback rates run at.
+    draws, the single largest line in the profile -- and it is the ornament you
+    least miss on a sky that is sweeping past. "full" is the still-life; "fast"
+    drops the glow and the deep-sky catalog, and is what the compressed
+    playback rates run at.
     """
     ax.clear()
     glow = (detail == "full")
@@ -514,6 +539,10 @@ def draw_frame(ax, model, frame, detail="full"):
 
     astro.make_polar_sky_panel(
         ax,
+        # draw_bodies=False is the seam: the panel lays down everything except
+        # the moving half, but still SEES the body lists, so the legend keeps
+        # its planet / satellite / Starlink rows.
+        draw_bodies=False,
         sun_segments=frame['sun_segments'], moon_segments=frame['moon_segments'],
         sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
         moon_alt=frame['moon_alt'], moon_az=frame['moon_az'],
@@ -533,6 +562,60 @@ def draw_frame(ax, model, frame, detail="full"):
         sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=DOME_PX,
                         eclipse_frac=frame['eclipse_frac'],
                         eclipse_total=frame['eclipse_total']))
+
+    # The Starlink cone is the one thing draw_sky_bodies puts BELOW the sky's
+    # own furniture -- zorder 1.2, under the wireframe grid and the diurnal
+    # tracks. Everything else it draws sits at 5 and above. Layering the whole
+    # of it as an overlay would therefore lift the cone over the grid and the
+    # tracks, which is the only visible difference a split render produces (549
+    # pixels of it, measured). So the cone is laid down here, in the background,
+    # through the same function -- and left out of the overlay.
+    if frame['starlink'] is not None:
+        astro.draw_sky_bodies(
+            ax, sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
+            moon_alt=frame['moon_alt'], moon_az=frame['moon_az'],
+            sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
+            sun_img=None, moon_img=None,
+            starlink_zone=frame['starlink'])
+
+
+def draw_foreground(ax, frame):
+    """The fast half, straight onto a transparent overlay: the Sun and Moon,
+    the hour and culmination chips, the planets, the satellites, the cone.
+
+    Calls the same `draw_sky_bodies` the poster's panel calls, so what rides on
+    the cached background is drawn by the poster's own code and cannot drift
+    from it.
+    """
+    ax.clear()
+    _match_dome_axes(ax)
+    astro.draw_sky_bodies(
+        ax,
+        sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
+        moon_alt=frame['moon_alt'], moon_az=frame['moon_az'],
+        sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
+        sun_img=frame['sun_img'], moon_img=frame['moon_img'],
+        sun_ghost_img=frame['sun_ghost_img'], moon_ghost_img=frame['moon_ghost_img'],
+        labels=frame['labels'], moon_labels=frame['moon_labels'],
+        highs=frame['highs'], planets=frame['planets'],
+        satellites=frame['satellites'],
+        starlink_zone=None,             # laid down in the background -- see there
+        moon_alpha=frame['moon_alpha'])
+
+
+def _match_dome_axes(ax):
+    """Put an overlay axes in the dome's coordinate frame.
+
+    The limits are read off the panel's own constants rather than copied as
+    numbers: an overlay half a percent out of register would put every body
+    slightly off the track drawn underneath it, which is exactly the kind of
+    error that looks like an ephemeris bug.
+    """
+    ax.set_xlim(-astro.DOME_VIEW, astro.DOME_VIEW)
+    ax.set_ylim(-astro.DOME_VIEW, astro.DOME_VIEW)
+    ax.set_aspect(astro.DOME_TILT)
+    ax.axis("off")
+    ax.patch.set_visible(False)
 
 
 def _legend_anchor(ax):
@@ -556,30 +639,39 @@ def _legend_anchor(ax):
 # to get wrong. The dome is a fixed square view, so nothing is lost by giving up
 # the pan/zoom canvas -- there is nowhere to pan to.
 #
-# MEASURED, per frame, on the reference box:
+# MEASURED, per frame at 1920x1080 on the reference box:
 #     frame()            0.7 ms   (was 73 ms until the glyph memo was fixed)
-#     constellations    85 ms
-#     ecliptic          27 ms
-#     dome gradient      7 ms
-#     rest of the panel ~57 ms
-#     rasterization    120-190 ms depending on size
-#                    ---------------
-#      760x620   353 ms   2.8 fps
-#     1280x860   409 ms   2.4 fps
-#     1920x1080  441 ms   2.3 fps
+#     background        319 ms    dome, stars, tracks, legend
+#     foreground         79 ms    Sun, Moon, planets, sats, chips
 #
-# Resolution is nearly free, which is the useful surprise here: two and a half
-# times the pixels costs a quarter more time, because the bill is artist
-# construction and not rasterization. 1080p is therefore the default ceiling
-# rather than a compromise.
+# The 4x between those two is what the background cache buys, and what it buys
+# it for depends entirely on how fast the sky is being run:
 #
-# On the frame rate itself, it is worth being clear about what it does and does
-# not mean. Simulated time is read off the WALL CLOCK every frame, never
-# advanced by a fixed step per frame, so a slow frame rate never slows the sky
-# down or lets it drift: every frame shows the correct sky for the instant it
-# was drawn. What a low frame rate costs is smoothness, and only at the
-# compressed rates -- at real time the Sun moves a quarter degree a minute, and
-# even one frame every two seconds is far more often than the picture changes.
+#     rate          before   after
+#     Real time      2.3      9.7 fps   (capped to 1 -- see RATES)
+#     1 min/s        2.3      8.3 fps
+#     10 min/s       2.3      4.7 fps
+#     1 hour/s       2.3      2.7 fps
+#     1 day/10s      2.3      2.7 fps
+#
+# The top two rates gain nothing, and that is not a defect to be tuned away. A
+# rebuild takes 320 ms, and at an hour a simulated second the sky turns 5 deg
+# while one is running -- so the cache is stale before it lands and every frame
+# legitimately pays full price. Raising the tolerance until it stopped being
+# stale would mean showing a star field visibly behind the bodies drawn on it,
+# and a choppy sky that is right beats a smooth one that is not.
+#
+# Resolution is nearly free besides: two and a half times the pixels costs a
+# quarter more time, because the bill is artist construction, not rasterization.
+# 1080p is a ceiling rather than a compromise.
+#
+# On the frame rate itself, one more thing is worth being clear about. Simulated
+# time is read off the WALL CLOCK every frame, never advanced by a fixed step
+# per frame, so a low frame rate never slows the sky down or lets it drift:
+# every frame shows the correct sky for the instant it was drawn. What it costs
+# is smoothness, and only at the compressed rates -- at real time the Sun moves
+# a quarter degree a minute, and one frame a second is already far more often
+# than the picture changes.
 
 try:
     from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
@@ -593,6 +685,25 @@ except Exception:                      # headless use (tests, benchmarks)
 # Above this rate the sky is sweeping and the per-star glow is the ornament you
 # least miss for the frames it buys. 10 min/s and slower keep the full look.
 FAST_DETAIL_ABOVE = 600.0
+
+def background_key(frame, tolerance_deg):
+    """What the cached background depends on, quantized to `tolerance_deg`.
+
+    Sun altitude and azimuth drive the gradient, sidereal time the star field,
+    the local date the diurnal tracks, and the eclipse fraction the sky tint.
+    Both the Sun and the stars turn at about 15 deg an hour, so a tolerance in
+    degrees is also a tolerance in minutes of sky: 0.75 deg is three minutes.
+
+    It is a HARD bound, not a refresh rate. The background may lag the bodies by
+    this much and never more -- which is why the fastest rates get no benefit
+    from the cache at all and rebuild every frame. That is the right answer:
+    past a certain speed a choppy sky that is right beats a smooth one that is
+    not.
+    """
+    q = max(float(tolerance_deg), 1e-6)
+    return (round(frame['sun_alt'] / q), round(frame['sun_az'] / q),
+            round(frame['sidereal'] / q), frame['when_local'].date(),
+            round(frame['eclipse_frac'], 2), frame['eclipse_total'])
 
 
 class _Renderer(QThread):
@@ -612,6 +723,9 @@ class _Renderer(QThread):
         self.clock = clock
         self._size = (760, 620)
         self.target_fps = RATES[0][2]
+        self.bg_tolerance = RATES[0][3]
+        self._frames = 0            # counters, read by the tests
+        self._bg_builds = 0
         self._stop = threading.Event()
         self._wake = threading.Event()
 
@@ -631,8 +745,9 @@ class _Renderer(QThread):
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
 
-        fig = canvas = ax = None
+        fig = canvas = ax_bg = ax_fg = None
         built_for = None
+        bg_cache = bg_key = None
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
@@ -640,19 +755,38 @@ class _Renderer(QThread):
                 if built_for != avail:
                     # One figure per size, not per frame: rebuilding it is the
                     # only thing here that touches the font cache. Fixed inches,
-                    # variable dpi -- see NOMINAL_W_IN.
+                    # variable dpi -- see render_size.
                     px_w, px_h, dpi = render_size(*avail)
                     fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
                     canvas = FigureCanvasAgg(fig)
-                    ax = fig.add_axes(dome_rect(fig))
+                    rect = dome_rect(fig)
+                    ax_bg = fig.add_axes(rect)
+                    ax_fg = fig.add_axes(rect)      # transparent overlay
+                    _match_dome_axes(ax_fg)
                     built_for = avail
+                    bg_cache = bg_key = None
 
                 when = self.clock.now()
                 detail = "fast" if self.clock.rate > FAST_DETAIL_ABOVE else "full"
                 frame = self.model.frame(when)
-                fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
-                draw_frame(ax, self.model, frame, detail)
-                canvas.draw()
+                key = (background_key(frame, self.bg_tolerance), detail)
+
+                if bg_cache is None or key != bg_key:
+                    # The sky has turned far enough (or the panel was resized):
+                    # lay the slow half down again and keep the pixels.
+                    fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
+                    ax_fg.clear()
+                    _match_dome_axes(ax_fg)         # nothing on top while we copy
+                    draw_background(ax_bg, self.model, frame, detail)
+                    canvas.draw()
+                    bg_cache, bg_key = canvas.copy_from_bbox(fig.bbox), key
+                    self._bg_builds += 1
+                else:
+                    canvas.restore_region(bg_cache)
+
+                draw_foreground(ax_fg, frame)
+                fig.draw_artist(ax_fg)
+                self._frames += 1
 
                 w_px, h_px = canvas.get_width_height()
                 img = QImage(bytes(canvas.buffer_rgba()), w_px, h_px,
@@ -747,7 +881,7 @@ class LiveSkyWindow(QDialog):
 
         row.addWidget(QLabel("Speed"))
         self._rate = QComboBox()
-        for label, _rate, _fps in RATES:
+        for label, _rate, _fps, _tol in RATES:
             self._rate.addItem(label)
         self._rate.setFixedWidth(120)
         self._rate.currentIndexChanged.connect(self._on_rate)
@@ -796,6 +930,7 @@ class LiveSkyWindow(QDialog):
         self._where.setText(f"{self.model.label}   ·   {self.model.tzname}")
         self._renderer = _Renderer(self.model, self.clock, self)
         self._renderer.target_fps = RATES[0][2]
+        self._renderer.bg_tolerance = RATES[0][3]
         self._renderer.sig_frame.connect(self._on_frame)
         self._renderer.sig_error.connect(
             lambda m: self._readlab.setText(f"frame error: {m}"))
@@ -833,6 +968,7 @@ class LiveSkyWindow(QDialog):
         self.clock.set_rate(RATES[idx][1])
         if self._renderer is not None:
             self._renderer.target_fps = RATES[idx][2]
+            self._renderer.bg_tolerance = RATES[idx][3]
         if self.clock.paused:
             self._toggle_play()
 
