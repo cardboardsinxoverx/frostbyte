@@ -917,6 +917,38 @@ def test_a_drag_slides_the_frame_instead_of_re_rendering(live):
     assert abs(view._offset_px()[0]) < 1.5          # renderer caught up, offset gone
 
 
+def test_the_wheel_reaches_the_panel(live):
+    """Dispatched through Qt rather than by calling the handler, because the
+    thing that would break this is the event never arriving — a parent widget
+    swallowing it, or the label declining it — and calling wheelEvent() by hand
+    tests everything except that.
+    """
+    from PyQt6.QtCore import Qt, QPoint, QPointF
+    from PyQt6.QtGui import QWheelEvent
+
+    def _notch(up, x=300, y=250):
+        ev = QWheelEvent(QPointF(x, y), live.mapToGlobal(QPointF(x, y)),
+                         QPoint(0, 0), QPoint(0, 120 if up else -120),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        return QApplication.sendEvent(live._view, ev), ev.isAccepted()
+
+    live.on_reset_view()
+    _settle(700)
+    before = live.viewstate.view
+
+    delivered, accepted = _notch(up=True)
+    assert delivered and accepted, "the wheel never reached the panel"
+    assert live.viewstate.view < before, "wheel up should zoom in"
+    assert live.viewstate.view == pytest.approx(before / L.ZOOM_STEP)
+
+    for _ in range(30):                       # and out to the stop
+        _notch(up=False)
+    assert live.viewstate.view == pytest.approx(L.ZOOM_OUT_LIMIT)
+    live.on_reset_view()
+    _settle(300)
+
+
 def test_closing_stops_the_thread():
     """A render thread outliving its window is a core burnt for nothing."""
     win = L.LiveSkyWindow()
