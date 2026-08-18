@@ -569,6 +569,39 @@ def test_the_legend_is_whole_and_on_screen(model):
     assert box.x1 <= px_w and box.y1 <= px_h
 
 
+def test_the_legend_rows_clear_the_house_markers(model):
+    """A legend row is sized off the FONT, not off what is drawn in it.
+
+    At matplotlib's default handleheight of 0.7 this legend's 6 pt type gave
+    every row 4.2 pt to hold markers the suite draws at 9 to 12 — so the Moon,
+    Apophis, planet and satellite icons stacked into each other down the middle
+    column. The pitch has to clear the largest marker.
+    """
+    import math
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    biggest_marker_pt = 12.0            # Apophis; see make_polar_sky_panel
+    px_w, px_h, dpi = L.render_size(1900, 950)
+    fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_axes(L.dome_rect(fig))
+    L.draw_background(ax, model, model.frame(L.SkyClock().now()), "full")
+    canvas.draw()
+
+    leg = ax.get_legend()
+    rows = math.ceil(len(leg.get_texts()) / L.LEGEND_KW["legend_ncol"])
+    pitch_pt = (leg.get_window_extent(canvas.get_renderer()).height / dpi * 72) / rows
+    assert pitch_pt >= biggest_marker_pt, f"{pitch_pt:.1f} pt per row"
+
+
+def test_the_legend_asks_for_rows_tall_enough_to_hold_them():
+    """The same claim as arithmetic, where the fix actually lives — handleheight
+    is in units of the font size, so it has to be at least marker/font."""
+    kw = L.LEGEND_KW
+    assert kw["legend_handleheight"] * kw["legend_fontsize"] >= 12.0
+
+
 def test_the_crop_holds_the_days_tracks_when_it_can(model):
     """Fitted to what is actually drawn: r = (90 - alt) / 180, so the deepest
     point of a track sets the crop."""

@@ -2546,7 +2546,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
                          legend_fontsize=7.0, legend_ncol=1,
                          legend_labelspacing=0.38, legend_columnspacing=1.1,
-                         legend_bbox_transform=None):
+                         legend_bbox_transform=None, legend_handleheight=None):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
     failure in one element can't blank the panel.
 
@@ -2727,6 +2727,12 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     # corner arcs begin right at the content bbox -- with the default 0.4em
     # padding the corner-row labels sat ON the cyan border. 0.9em keeps every
     # label clear of the curve.
+    # Row height comes from the FONT, not from the handles: at the default 0.7
+    # a 6 pt legend gives every row 4.2 pt to hold markers drawn at 9 to 12,
+    # so the icons overflow into each other. Callers running small type with
+    # house-sized markers set this to at least markersize/fontsize.
+    if legend_handleheight is not None:
+        _leg_kw['handleheight'] = legend_handleheight
     if legend_bbox is not None:
         _leg_kw['bbox_to_anchor'] = legend_bbox
         # An anchor is resolved through a transform, and the default one is the

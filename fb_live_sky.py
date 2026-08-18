@@ -181,8 +181,15 @@ LIVE_DOME_MARGIN = 0.045        # room for the hour chips hung off the tracks
 # column spacing is well above the poster's 1.1 because the middle column is the
 # wordy one -- "Current Moon Position", "Geostationary sats" -- and at the
 # poster's setting its labels run right into the third column's swatches.
+# handleheight is the one that matters here and it is not obvious why. Legend
+# rows are sized off the FONT, and the house markers are drawn at 9 to 12 points
+# against this 6 pt type -- so at matplotlib's default 0.7 every row is 4.2 pt
+# tall and the Moon, Apophis, planet and satellite icons in the middle column
+# spill into each other. 2.2 gives a row 13.2 pt, which clears the largest of
+# them. labelspacing then only has to add the gap BETWEEN rows.
 LEGEND_KW = dict(legend_loc="lower left", legend_fontsize=6.0, legend_ncol=3,
-                 legend_labelspacing=0.5, legend_columnspacing=2.4)
+                 legend_labelspacing=0.85, legend_columnspacing=2.4,
+                 legend_handleheight=2.2)
 
 
 class SkyClock:
