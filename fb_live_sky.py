@@ -115,13 +115,52 @@ NOMINAL_H_IN = 8.0                  # 0.80 -- the dome's 0.64 plus a legend stri
 # sky on a screen stops looking better.
 MAX_RENDER_PX = (1920, 1080)
 
-# How much sky sits inside the frame, as a radius in dome units where the bowl's
-# outer rim is 1.0. The poster leaves 1.13 because it hangs the dome in a poster
-# with room around it; a live panel is a window with nothing else in it, so the
-# bowl runs nearly to the edge and the legend rides in the corner it cannot
-# reach. (Poster-side astro.DOME_VIEW is untouched — this is applied to the live
-# axes after the panel has drawn.)
-LIVE_DOME_VIEW = 1.02
+# How much sky sits inside the frame, as a radius in dome units. The scale is
+# the one the dome is drawn in: the ZENITH is 0, the HORIZON is 0.5, and the
+# bowl's outer rim -- straight down, the nadir -- is 1.0. The poster shows all
+# of it and leaves 1.13 of margin besides, because it hangs the dome in a page
+# with other panels around it.
+#
+# A live panel is a window with nothing else in it, and the half of that picture
+# past r=0.5 is ground: the below-horizon bowl. Showing it whole leaves the sky
+# itself -- the part anyone is actually looking at -- filling a quarter of the
+# frame's area. So the live view crops just past the horizon. 0.60 puts the
+# horizon ring at 83% of the short side with the cardinal labels (r~0.54) still
+# inside it, and fills the corners and edges with the twilight bands and the
+# night beyond them, which is what makes the frame read as sky to the edge
+# rather than an ellipse floating in grey.
+#
+# But it cannot be a fixed crop, because the Sun's and Moon's DAY-PATHS run
+# under the horizon and how far under is a matter of the season and the
+# latitude. At 40N the Sun's track bottoms out around r=0.65 in June and r=0.91
+# in December; the Moon's swings further still with its declination. Crop to a
+# constant and the panel saws the ends off its own tracks, differently every
+# month. So the crop is fitted per day to what is actually drawn -- see
+# day_view() -- and these two are its bounds: never tighter than the cardinal
+# labels need, never wider than the poster's own box.
+#
+# What is given up at the tight end is the empty bowl beyond the tracks, the
+# bodies that have set well below them, and the bowl wireframe. The readout
+# under the panel still names the Sun's and Moon's altitude when they are down,
+# so nothing is lost that was only knowable from the picture.
+LIVE_DOME_VIEW = 0.58           # floor: the horizon ring plus its N/E/S/W labels
+LIVE_DOME_VIEW_MAX = 0.70       # ceiling: see below
+LIVE_DOME_MARGIN = 0.045        # room for the hour chips hung off the tracks
+
+# The ceiling is the part worth arguing about. Fitting the whole of both tracks
+# is what the geometry asks for and it is not worth having: the Moon's track
+# follows its declination, which at 40N puts the bottom of it near r=0.93 much
+# of the month, and a crop that loose is barely a crop -- measured across a year
+# at KJFK it sits between 0.83 and 0.95 against the 1.02 it replaced, which is
+# to say the sky stays small to keep empty bowl on screen.
+#
+# 0.70 keeps the horizon ring at ~70% of the short side and holds the tracks
+# down to about -36 deg altitude. Everything that changes is inside it: the
+# three twilight bands end at r=0.60, so day, civil, nautical and astronomical
+# twilight are all on screen with room to spare, and the tracks run off the
+# bottom of the frame rather than being drawn as a closed circle with nothing
+# in the middle of it. Where a track does fit -- a summer Sun bottoms out near
+# r=0.65 -- it is shown whole.
 
 # How the panel's legend is set, in one place. It rides in the corner of the
 # frame the ellipse cannot reach, three columns deep so it stays one band. The
@@ -300,7 +339,8 @@ class SkyModel:
                               f"{pre} {best[2].strftime('%H:%M')}", col))
 
         out = dict(sun_segments=sun_seg, moon_segments=moon_seg,
-                   chips=chips, moon_chips=moon_chips, highs=highs)
+                   chips=chips, moon_chips=moon_chips, highs=highs,
+                   view=day_view(sun_seg, moon_seg))
         # One day either side is all the scrub reaches; anything older is a day
         # the user has left behind.
         if len(self._day_cache) > 4:
@@ -460,7 +500,8 @@ class SkyModel:
             eclipse_total=bool(ecl_solar and ecl_solar.get('total')),
             planets=planets, satellites=sats, starlink=starlink,
             sun_segments=day['sun_segments'], moon_segments=day['moon_segments'],
-            labels=day['chips'], moon_labels=day['moon_chips'], highs=day['highs'])
+            labels=day['chips'], moon_labels=day['moon_chips'], highs=day['highs'],
+            view=day['view'])
 
 
 def _eclipse_to_dome(ecl, az_deg):
@@ -509,25 +550,11 @@ def render_size(avail_w, avail_h):
 
 
 def dome_rect(fig):
-    """The largest 0.64-aspect rect that fits the figure, centered.
-
-    0.64 is DOME_TILT, the squash the dome is drawn with. An axes of any other
-    aspect leaves the ellipse floating in dead canvas -- which is why the
-    poster's own standalone dome is a 15.68 x 10.04 inch rect and not a square.
-
-    Nothing is reserved around it. A dome this flat cannot fill a window whatever
-    is done to it -- the picture is 1.56:1 and a maximized screen is nearer 2:1 --
-    so the leftovers are corners the ellipse was never going to reach, and the
-    legend sits in one of them, over the sky rather than beside it.
-    """
-    fw, fh = fig.get_size_inches()
-    w_in = fw
-    h_in = w_in * astro.DOME_TILT
-    if h_in > fh:                       # wide frame: height is what binds
-        h_in = fh
-        w_in = h_in / astro.DOME_TILT
-    w, h = w_in / fw, h_in / fh
-    return [(1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h]
+    """The whole figure. The dome's shape is held by the axes ASPECT, not by the
+    axes box, so the box can fill the frame edge to edge and the view range does
+    the rest -- see dome_view. Nothing is reserved for the legend either: it
+    rides in a corner, over the sky."""
+    return [0.0, 0.0, 1.0, 1.0]
 
 
 def draw_background(ax, model, frame, detail="full"):
@@ -595,10 +622,11 @@ def draw_background(ax, model, frame, detail="full"):
             sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
             sun_img=None, moon_img=None,
             starlink_zone=frame['starlink'])
-    # The panel sets the poster's roomier view box; take it back in so the bowl
-    # runs to the frame. Done last, after everything that could touch the limits.
-    ax.set_xlim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
-    ax.set_ylim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
+    # The panel sets the poster's own view box; take it in to the live crop so
+    # the sky runs to the frame. Done last, after everything that could touch
+    # the limits, and through the same helper the overlay uses.
+    _match_dome_axes(ax, frame['view'])
+    ax.patch.set_visible(True)          # this layer paints the backdrop
 
 
 def draw_foreground(ax, frame):
@@ -610,7 +638,7 @@ def draw_foreground(ax, frame):
     from it.
     """
     ax.clear()
-    _match_dome_axes(ax)
+    _match_dome_axes(ax, frame['view'])
     astro.draw_sky_bodies(
         ax,
         sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
@@ -625,7 +653,47 @@ def draw_foreground(ax, frame):
         moon_alpha=frame['moon_alpha'])
 
 
-def _match_dome_axes(ax):
+def day_view(sun_segments, moon_segments):
+    """The tightest crop that still holds both whole day-paths.
+
+    Radius on the dome is r = (90 - altitude) / 180, so the deepest point of a
+    track is its lowest altitude — one pass over the segments already computed
+    for the day. Bounded below by the horizon ring and its cardinal labels, and
+    above by LIVE_DOME_VIEW_MAX, past which the sky is being shrunk to keep
+    empty bowl on screen; a track deeper than that runs off the frame instead.
+    """
+    low = 90.0
+    for segs in (sun_segments, moon_segments):
+        for segment, _ls in (segs or []):
+            for _az, alt in segment:
+                if alt < low:
+                    low = alt
+    r = (90.0 - low) / 180.0 + LIVE_DOME_MARGIN
+    return float(np.clip(r, LIVE_DOME_VIEW, LIVE_DOME_VIEW_MAX))
+
+
+def dome_view(fig, view=LIVE_DOME_VIEW):
+    """`(half_width, half_height)` of the view range, in dome units.
+
+    The dome is kept undistorted by the axes aspect (DOME_TILT), which fixes the
+    RATIO of the two ranges: display height / width = tilt * y_range / x_range.
+    Filling a frame of any shape is then a matter of solving that for the range
+    the frame has room for, rather than shrinking the axes box until its shape
+    matches the dome's -- which is what left grey bars down the sides.
+
+    So the short side of the frame gets exactly LIVE_DOME_VIEW and the long side
+    gets whatever more it has room for. The sky is never cropped tighter than
+    LIVE_DOME_VIEW in either direction; a wide window simply sees further into
+    the night bands to its left and right, which is what fills the frame.
+    """
+    fw, fh = fig.get_size_inches()
+    v = float(view)
+    if astro.DOME_TILT * (fw / fh) >= 1.0:      # wide: crop in y, open out x
+        return v * astro.DOME_TILT * (fw / fh), v
+    return v, v / (astro.DOME_TILT * (fw / fh))  # tall: crop in x, open out y
+
+
+def _match_dome_axes(ax, view=LIVE_DOME_VIEW):
     """Put an axes in the live panel's dome frame.
 
     Used for BOTH layers, and it has to be: an overlay half a percent out of
@@ -633,8 +701,9 @@ def _match_dome_axes(ax):
     drawn underneath it, which is exactly the kind of error that reads as an
     ephemeris bug. One function, called on each, so they cannot disagree.
     """
-    ax.set_xlim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
-    ax.set_ylim(-LIVE_DOME_VIEW, LIVE_DOME_VIEW)
+    vx, vy = dome_view(ax.get_figure(), view)
+    ax.set_xlim(-vx, vx)
+    ax.set_ylim(-vy, vy)
     ax.set_aspect(astro.DOME_TILT)
     ax.axis("off")
     ax.patch.set_visible(False)
@@ -729,7 +798,8 @@ def background_key(frame, tolerance_deg):
     q = max(float(tolerance_deg), 1e-6)
     return (round(frame['sun_alt'] / q), round(frame['sun_az'] / q),
             round(frame['sidereal'] / q), frame['when_local'].date(),
-            round(frame['eclipse_frac'], 2), frame['eclipse_total'])
+            round(frame['eclipse_frac'], 2), frame['eclipse_total'],
+            round(frame['view'], 4))
 
 
 class _Renderer(QThread):

@@ -216,55 +216,53 @@ def test_type_scales_with_the_panel_not_against_it():
     assert dpi_big > dpi_small * 1.5
 
 
-def _rect_aspect(px_w, px_h):
+def _fig(px_w, px_h):
     from matplotlib.figure import Figure
     _w, _h, dpi = L.render_size(px_w, px_h)
-    fig = Figure(figsize=(_w / dpi, _h / dpi), dpi=dpi)
-    x, y, w, h = L.dome_rect(fig)
-    fw, fh = fig.get_size_inches()
-    return (h * fh) / (w * fw), (x, y, w, h)
+    return Figure(figsize=(_w / dpi, _h / dpi), dpi=dpi)
 
 
-def test_the_dome_axes_carries_the_domes_own_aspect():
-    """Bug 2: DOME_TILT, or the ellipse floats in dead canvas."""
+def test_the_axes_fills_the_frame():
+    """The dome's shape is held by the axes ASPECT, so the box no longer has to
+    be shaped like the dome — which is what used to leave grey bars down the
+    sides of a wide window."""
     for box in ((760, 620), (900, 1000), (1900, 1010), (3840, 2160)):
-        aspect, _rect = _rect_aspect(*box)
-        assert aspect == pytest.approx(astro.DOME_TILT, abs=0.005), box
+        assert L.dome_rect(_fig(*box)) == [0.0, 0.0, 1.0, 1.0], box
 
 
-def test_a_wide_frame_gives_the_dome_the_whole_height():
-    """Nothing is reserved around the dome. A 1.56:1 ellipse cannot fill a 2:1
-    window whatever is done to it, so what is left over are corners it was never
-    going to reach — and the legend sits in one, over the sky."""
-    _aspect, (_x, _y, _w, h) = _rect_aspect(1900, 1010)
-    assert h == pytest.approx(1.0, abs=0.01)
+def test_the_view_range_carries_the_domes_shape_instead():
+    """display h/w = tilt * y_range / x_range, so a range solving that for the
+    frame's shape fills it without distorting the dome."""
+    for box in ((760, 620), (900, 1000), (1900, 1010)):
+        fig = _fig(*box)
+        vx, vy = L.dome_view(fig, 0.7)
+        fw, fh = fig.get_size_inches()
+        assert (astro.DOME_TILT * vy / vx) == pytest.approx(fh / fw, rel=1e-6), box
 
 
-def test_a_tall_frame_gives_the_dome_the_whole_width():
-    _aspect, (x, _y, w, _h) = _rect_aspect(900, 1000)
-    assert w == pytest.approx(1.0, abs=0.01)
-    assert x == pytest.approx(0.0, abs=0.01)
+def test_the_short_side_gets_the_crop_and_the_long_side_gets_more():
+    """Whichever way the window is shaped, the sky is never cropped tighter than
+    asked for — the roomier direction just sees further into the night."""
+    for box in ((1900, 1010), (900, 1100)):
+        vx, vy = L.dome_view(_fig(*box), 0.7)
+        assert min(vx, vy) == pytest.approx(0.7, rel=1e-6), box
+        assert max(vx, vy) >= 0.7
 
 
-def test_the_dome_is_centered_in_whatever_is_left():
-    for box in ((1900, 1010), (900, 1000)):
-        _a, (x, y, w, h) = _rect_aspect(*box)
-        assert x == pytest.approx((1.0 - w) / 2.0, abs=1e-6)
-        assert y == pytest.approx((1.0 - h) / 2.0, abs=1e-6)
+def test_the_live_view_runs_far_tighter_than_the_posters():
+    """The poster shows the whole bowl to r=1.13. Half of that is ground: the
+    live panel crops past the horizon so the sky is the picture."""
+    assert L.LIVE_DOME_VIEW < L.LIVE_DOME_VIEW_MAX < astro.DOME_VIEW
+    assert L.LIVE_DOME_VIEW > 0.5              # the horizon ring itself is 0.5
 
 
-def test_the_live_view_runs_tighter_than_the_posters():
-    """The poster hangs its dome in a page with room around it; a live panel is
-    a window with nothing else in it, so the bowl runs to the edge."""
-    assert L.LIVE_DOME_VIEW < astro.DOME_VIEW
-    assert L.LIVE_DOME_VIEW > 1.0                      # the rim itself is 1.0
-
-
-def test_the_rect_stays_inside_the_figure():
-    for box in ((760, 620), (900, 1000), (1900, 1010), (400, 900)):
-        _a, (x, y, w, h) = _rect_aspect(*box)
-        assert x >= -1e-9 and y >= -1e-9
-        assert x + w <= 1.0 + 1e-9 and y + h <= 1.0 + 1e-9, box
+def test_the_view_never_collapses_on_an_extreme_frame():
+    """A very tall or very wide panel must still get a usable range on both
+    axes rather than a degenerate one."""
+    for box in ((400, 900), (1900, 300), (240, 240)):
+        vx, vy = L.dome_view(_fig(*box), 0.7)
+        assert vx > 0 and vy > 0, box
+        assert min(vx, vy) == pytest.approx(0.7, rel=1e-6), box
 
 
 # ---------------------------------------------------------------------------
@@ -419,8 +417,8 @@ def test_a_blitted_frame_is_the_same_picture(model):
     # The panel leaves the poster's roomier view box; the live path takes it
     # back in afterwards. Match it here — what is being compared is the
     # LAYERING, not how far the sky is zoomed.
-    ax2.set_xlim(-L.LIVE_DOME_VIEW, L.LIVE_DOME_VIEW)
-    ax2.set_ylim(-L.LIVE_DOME_VIEW, L.LIVE_DOME_VIEW)
+    L._match_dome_axes(ax2, frame['view'])
+    ax2.patch.set_visible(True)
     canvas2.draw()
     one_pass = np.asarray(canvas2.buffer_rgba()).copy()
 
@@ -434,7 +432,9 @@ def test_the_overlay_sits_in_the_domes_own_frame(model):
     one. Both axes take their limits from the same constant."""
     px_w, px_h, dpi = L.render_size(760, 620)
     fig, canvas, ax_bg, ax_fg = _figure(px_w, px_h, dpi)
-    L.draw_background(ax_bg, model, model.frame(L.SkyClock().now()), "fast")
+    frame = model.frame(L.SkyClock().now())
+    L._match_dome_axes(ax_fg, frame['view'])
+    L.draw_background(ax_bg, model, frame, "fast")
     assert ax_fg.get_xlim() == ax_bg.get_xlim()
     assert ax_fg.get_ylim() == ax_bg.get_ylim()
     assert ax_fg.get_aspect() == ax_bg.get_aspect() == astro.DOME_TILT
@@ -453,9 +453,40 @@ def _fake_frame(**over):
     import datetime as _dt
     base = dict(sun_alt=30.2, sun_az=120.2, sidereal=45.2,
                 when_local=_dt.datetime(2026, 8, 18, 9, 0),
-                eclipse_frac=0.0, eclipse_total=False)
+                eclipse_frac=0.0, eclipse_total=False, view=0.7)
     base.update(over)
     return base
+
+
+def test_the_crop_holds_the_days_tracks_when_it_can(model):
+    """Fitted to what is actually drawn: r = (90 - alt) / 180, so the deepest
+    point of a track sets the crop."""
+    f = model.frame(L.SkyClock().now())
+    low = min(alt for segs in (f['sun_segments'], f['moon_segments'])
+              for seg, _ls in segs for _az, alt in seg)
+    want = (90.0 - low) / 180.0 + L.LIVE_DOME_MARGIN
+    assert f['view'] == pytest.approx(
+        min(max(want, L.LIVE_DOME_VIEW), L.LIVE_DOME_VIEW_MAX))
+
+
+def test_the_crop_never_shrinks_the_sky_to_keep_empty_bowl():
+    """A Moon near its declination limit bottoms out around r=0.93, and fitting
+    that would leave the sky smaller than it was worth cropping for."""
+    deep = [([(0.0, 5.0), (180.0, -85.0)], '-')]
+    assert L.day_view(deep, deep) == L.LIVE_DOME_VIEW_MAX
+
+
+def test_the_crop_never_cuts_the_horizon_or_its_labels():
+    shallow = [([(0.0, 80.0), (180.0, 60.0)], '-')]     # never sets
+    assert L.day_view(shallow, shallow) == L.LIVE_DOME_VIEW
+    assert L.LIVE_DOME_VIEW > 0.54                      # cardinal labels sit here
+
+
+def test_the_crop_turns_the_background_over():
+    """It changes what is drawn, so a cached background from the old crop is
+    wrong, not merely stale."""
+    a = L.background_key(_fake_frame(view=0.62), 1.0)
+    assert L.background_key(_fake_frame(view=0.70), 1.0) != a
 
 
 def test_the_background_key_ignores_movement_under_the_tolerance():
