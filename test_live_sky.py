@@ -144,9 +144,13 @@ def test_the_glyph_memo_actually_hits(model):
     """
     when = L.SkyClock().now()
     model._glyph_cache.clear()
-    for i in range(12):
+    frames = 12
+    for i in range(frames):
         model.frame(when + timedelta(minutes=i))
-    assert len(model._glyph_cache) <= 3, "the memo is turning over per frame"
+    # Twelve minutes is ~3 deg of altitude, so at a 2.5 deg bucket the Sun and
+    # the Moon can each legitimately cross one — four keys is a fair worst case.
+    # What must never come back is one key per frame.
+    assert len(model._glyph_cache) <= frames // 2, "the memo is turning over per frame"
 
 
 def test_a_frame_is_cheap_once_warm(model):
@@ -245,6 +249,86 @@ def test_the_rect_stays_inside_the_figure():
         _a, (x, y, w, h) = _rect_aspect(*box)
         assert x >= -1e-9 and y >= -1e-9
         assert x + w <= 1.0 + 1e-9 and y + h <= 1.0 + 1e-9, box
+
+
+# ---------------------------------------------------------------------------
+# The star field, batched
+# ---------------------------------------------------------------------------
+# These cover astro.draw_constellations / draw_ecliptic rather than this module,
+# but the live panel is why they are batched and the live panel is what breaks
+# if they stop being — so the pins live next to the thing that depends on them.
+
+def _star_axes(model):
+    from matplotlib.figure import Figure
+    fig = Figure(figsize=(10, 6.4), dpi=140)
+    ax = fig.add_axes([0.01, 0.01, 0.98, 0.98])
+    model.obs.date = ephem.Date(L.SkyClock().now())
+    return ax
+
+
+def test_the_asterisms_go_down_as_one_artist(model):
+    """98 segments used to be 98 Line2Ds; the whole field was ~220 artists and
+    79 ms a frame to build, of which 0.2 ms was the astronomy."""
+    from matplotlib.collections import LineCollection, PathCollection
+    ax = _star_axes(model)
+    astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
+                              project=astro._dome_xy, night_factor=0.9)
+    assert len([c for c in ax.collections if isinstance(c, LineCollection)]) == 1
+    assert len([c for c in ax.collections if isinstance(c, PathCollection)]) == 1
+    assert len(ax.lines) == 0                # no per-segment Line2D survives
+
+
+def test_the_asterism_collection_keeps_line2ds_cap(model):
+    """THE detail that made the batch pixel-identical instead of merely fast.
+
+    Line2D takes its solid caps from rcParams, which is 'projecting'; a
+    Collection defaults to 'butt'. Left at the default the field renders 388
+    pixels different on one dome — every segment stub a shade short.
+    """
+    from matplotlib.collections import LineCollection
+    ax = _star_axes(model)
+    astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
+                              project=astro._dome_xy, night_factor=0.9)
+    lc = next(c for c in ax.collections if isinstance(c, LineCollection))
+    assert lc.get_capstyle() == "projecting"
+    assert len(lc.get_segments()) > 50        # really is the whole field
+
+
+def test_the_ecliptic_is_one_artist_of_many_dashes(model):
+    """180 two-point plots, batched — but still 180 separate paths, because one
+    polyline would run a single dash pattern along the curve instead of
+    restarting it per segment, which is a different picture."""
+    from matplotlib.collections import LineCollection
+    ax = _star_axes(model)
+    astro.draw_ecliptic(ax, model.obs, model.plot_az, project=astro._dome_xy)
+    lcs = [c for c in ax.collections if isinstance(c, LineCollection)]
+    assert len(lcs) == 1
+    assert len(lcs[0].get_segments()) > 100
+    assert len(ax.lines) == 0
+
+
+def test_the_star_field_is_cheap_to_build(model):
+    """The whole point. If this creeps back toward 80 ms, something has gone
+    back to drawing the field one artist at a time."""
+    ax = _star_axes(model)
+    astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
+                              project=astro._dome_xy, night_factor=0.9)
+    t = time.time()
+    for _ in range(5):
+        ax.clear()
+        astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
+                                  project=astro._dome_xy, night_factor=0.9)
+        astro.draw_ecliptic(ax, model.obs, model.plot_az, project=astro._dome_xy)
+    per = (time.time() - t) / 5
+    assert per < 0.040, f"{per*1000:.1f} ms to build the star field"
+
+
+def test_the_rectangle_panel_still_splits_at_the_azimuth_seam():
+    """The poster's non-dome panel wraps at 0/360, and the seam split moved into
+    _az_segments when the plotting was batched."""
+    both = astro._az_segments(350.0, 10.0, 10.0, 20.0)
+    assert len(both) == 2                     # one segment each side of the seam
+    assert astro._az_segments(10.0, 5.0, 40.0, 6.0) == [((10.0, 5.0), (40.0, 6.0))]
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,12 @@ what it used to. The split is verified pixel-for-pixel against a single-pass
 render — which is how the one z-order inversion it can produce (the Starlink
 cone, drawn below the grid) was found and fixed.
 
+The other half of the speed came from the star field itself, in astro rather
+than here: the asterisms and the ecliptic are LineCollections and the stars are
+one scatter, where they used to be some two hundred separate artists costing
+103 ms a frame to build. That one is worth having at every playback rate,
+including the fast ones the background cache cannot help.
+
 THE CLOCK. Real time is the default and the honest one: at 1x the Sun moves a
 quarter degree a minute, so the panel is nearly still and the point is that it
 is LIVE. The compressed rates are for watching structure — an hour a second
@@ -82,7 +88,7 @@ import astro
 # at local noon), so nothing ever drifts off its own path. 3 deg is about ten
 # pixels at 1080p, on a picture that is visibly sweeping.
 RATES = [("Real time", 1.0, 1.0, 0.75),
-         ("1 min/s", 60.0, 6.0, 0.75),
+         ("1 min/s", 60.0, 8.0, 0.75),
          ("10 min/s", 600.0, 8.0, 3.0),
          ("1 hour/s", 3600.0, 10.0, 3.0),
          ("1 day/10s", 8640.0, 10.0, 3.0)]
@@ -641,25 +647,29 @@ def _legend_anchor(ax):
 #
 # MEASURED, per frame at 1920x1080 on the reference box:
 #     frame()            0.7 ms   (was 73 ms until the glyph memo was fixed)
-#     background        319 ms    dome, stars, tracks, legend
+#     background        224 ms    dome, stars, tracks, legend
 #     foreground         79 ms    Sun, Moon, planets, sats, chips
 #
-# The 4x between those two is what the background cache buys, and what it buys
-# it for depends entirely on how fast the sky is being run:
+# Two things got it there, and they help in different places.
 #
-#     rate          before   after
-#     Real time      2.3      9.7 fps   (capped to 1 -- see RATES)
-#     1 min/s        2.3      8.3 fps
-#     10 min/s       2.3      4.7 fps
-#     1 hour/s       2.3      2.7 fps
-#     1 day/10s      2.3      2.7 fps
+# The background cache is worth 4x on any frame that can reuse it, which is
+# every frame at the slow rates and none at the fast ones. The star field going
+# down as two artists instead of two hundred (see astro.draw_constellations) is
+# worth ~95 ms on every frame including the ones that rebuild, so it is the only
+# one of the two that reaches the top of the table:
 #
-# The top two rates gain nothing, and that is not a defect to be tuned away. A
-# rebuild takes 320 ms, and at an hour a simulated second the sky turns 5 deg
-# while one is running -- so the cache is stale before it lands and every frame
-# legitimately pays full price. Raising the tolerance until it stopped being
-# stale would mean showing a star field visibly behind the bodies drawn on it,
-# and a choppy sky that is right beats a smooth one that is not.
+#     rate         plain   +cache   +batched
+#     Real time     2.3      9.7      11.0 fps   (capped to 1 -- see RATES)
+#     1 min/s       2.3      8.3      10.7 fps
+#     10 min/s      2.3      4.7       5.7 fps
+#     1 hour/s      2.3      2.7       3.7 fps
+#     1 day/10s     2.3      2.7       3.7 fps
+#
+# The fast rates rebuild the background every frame and always will: a rebuild
+# is 224 ms, and at an hour a simulated second the sky turns 3 deg while one is
+# running, so the cache is stale before it lands. Raising the tolerance until it
+# stopped being stale would mean showing a star field visibly behind the bodies
+# drawn on it, and a choppy sky that is right beats a smooth one that is not.
 #
 # Resolution is nearly free besides: two and a half times the pixels costs a
 # quarter more time, because the bill is artist construction, not rasterization.

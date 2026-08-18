@@ -54,6 +54,7 @@ import matplotlib.colors as mcolors
 from matplotlib.patches import FancyBboxPatch, Rectangle, Circle
 import colorsys
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+from matplotlib.collections import LineCollection
 from matplotlib.font_manager import FontProperties
 
 # --- Setup Logging ---
@@ -3487,6 +3488,12 @@ def draw_deep_sky(ax, observer, get_plot_az, project=None, night_factor=1.0,
     above-horizon objects are bright, below-horizon ones ghosted. Rectangle by
     default; pass project=(az,alt)->(x,y) for the dome."""
     nf = float(np.clip(night_factor, 0.0, 1.0))
+    # NOT batched, deliberately. Grouping these into a ring scatter and a disc
+    # scatter reorders them: they are drawn in catalog order today, and the two
+    # groups interleave. Where an open cluster overlaps a galaxy the compositing
+    # changes, which is 976 pixels of difference for 12 ms on a 319 ms
+    # background -- and the deep-sky pass is already dropped at the compressed
+    # rates, where the frames would actually be worth something.
     for name, (ra_h, dec_d, typ, mag, dist, short) in DEEP_SKY.items():
         try:
             obj = ephem.readdb("%s,f,%s,%s,%.2f,2000" %
@@ -3536,15 +3543,15 @@ def _dms(deg):
 def _star_marker_size(mag):
     return float(np.clip((2.7 - mag) * 7.0 + 7.0, 3.0, 54.0))
 
-def _plot_az_seg(ax, a1, y1, a2, y2, **kw):
-    """Plot a segment in plot-azimuth space, splitting cleanly across the 0/360 seam."""
+def _az_segments(a1, y1, a2, y2):
+    """The segment(s) for a line in plot-azimuth space, split across the 0/360
+    seam. Returns [((x,y), (x,y)), ...] for a LineCollection rather than drawing:
+    the star field is a hundred of these and they go down in one artist."""
     if abs(a1 - a2) > 180.0:
         if a1 < a2:
-            ax.plot([a1 + 360, a2], [y1, y2], **kw); ax.plot([a1, a2 - 360], [y1, y2], **kw)
-        else:
-            ax.plot([a1, a2 + 360], [y1, y2], **kw); ax.plot([a1 - 360, a2], [y1, y2], **kw)
-    else:
-        ax.plot([a1, a2], [y1, y2], **kw)
+            return [((a1 + 360, y1), (a2, y2)), ((a1, y1), (a2 - 360, y2))]
+        return [((a1, y1), (a2 + 360, y2)), ((a1 - 360, y1), (a2, y2))]
+    return [((a1, y1), (a2, y2))]
 
 def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
                         project=None, night_factor=1.0):
@@ -3568,7 +3575,13 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             pos[name] = (az, alt, mag)
         except Exception:
             continue
-    # Asterism lines first (under the dots).
+    # Asterism lines first (under the dots). One LineCollection, not a hundred
+    # Line2Ds: the segments are independent paths inside it, so they render
+    # exactly as the separate plots did -- same order, same per-segment colour --
+    # for a twentieth of the artist-building cost. capstyle is set explicitly
+    # because Line2D takes its solid caps from rcParams ('projecting') while a
+    # Collection defaults to 'butt', and that difference shows on every stub.
+    _segs, _cols = [], []
     for cname, (label_star, segs) in CONSTELLATIONS.items():
         for s1, s2 in segs:
             if s1 not in pos or s2 not in pos:
@@ -3578,15 +3591,25 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             lcol = above_c if up else below_c
             if project is not None:
                 x1, yy1 = XY(a1, y1); x2, yy2 = XY(a2, y2)
-                ax.plot([x1, x2], [yy1, yy2], color=lcol, lw=1.0,
-                        alpha=(0.55 if up else 0.18) * (0.4 + 0.6 * nf),
-                        zorder=1.5)
+                _segs.append(((x1, yy1), (x2, yy2)))
+                _cols.append(mcolors.to_rgba(
+                    lcol, (0.55 if up else 0.18) * (0.4 + 0.6 * nf)))
             else:
-                _plot_az_seg(ax, a1, y1, a2, y2, color=lcol, lw=1.0,
-                             alpha=0.55 if up else 0.18, zorder=1.5)
+                _a = mcolors.to_rgba(lcol, 0.55 if up else 0.18)
+                for _s in _az_segments(a1, y1, a2, y2):
+                    _segs.append(_s)
+                    _cols.append(_a)
+    if _segs:
+        ax.add_collection(LineCollection(
+            _segs, colors=_cols, linewidths=1.0, zorder=1.5,
+            capstyle='projecting'), autolim=False)
     # Star dots (+ bloom). Brighter stars are bigger, more opaque, and bloom in
     # their own spectral colour; the whole field strengthens at night.
+    # Same again for the dots: one scatter carrying per-star size and colour
+    # instead of a PathCollection each. The glow sprites stay individual -- they
+    # are images, and only the few stars brighter than glow_cut get one.
     glow_cut = 2.0 + 0.8 * nf
+    _sx, _sy, _ss, _sc = [], [], [], []
     for name, (az, alt, mag) in pos.items():
         up = alt > 0
         px, py = XY(az, alt)
@@ -3596,9 +3619,11 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             add_glow_sprite(ax, px, py, scol,
                             dia_pts=4.6 * np.sqrt(gs) + 6.0,
                             alpha=0.20 + 0.50 * nf, zorder=1.6)
-        ax.scatter([px], [py], s=_star_marker_size(mag), color=scol,
-                   alpha=(star_alpha(mag, nf) if up else 0.05 + 0.20 * nf),
-                   edgecolors='none', zorder=1.7)
+        _sx.append(px); _sy.append(py); _ss.append(_star_marker_size(mag))
+        _sc.append(mcolors.to_rgba(
+            scol, star_alpha(mag, nf) if up else 0.05 + 0.20 * nf))
+    if _sx:
+        ax.scatter(_sx, _sy, s=_ss, facecolors=_sc, edgecolors='none', zorder=1.7)
     # Constellation labels at the brightest star, only if it's well up.
     for cname, (label_star, segs) in CONSTELLATIONS.items():
         if label_star in pos and pos[label_star][1] > 3:
@@ -3626,6 +3651,11 @@ def draw_ecliptic(ax, observer, get_plot_az, project=None, color='#E7C66B'):
                         np.degrees(float(b.alt))))
         except Exception:
             pts.append(None)
+    # 180 two-point dashes, in one artist. They stay SEPARATE paths inside the
+    # collection, so each restarts the dash pattern exactly as its own plot call
+    # did -- batching them into a single polyline instead would run one
+    # continuous pattern along the curve and look different.
+    _segs = []
     last = None
     for p in pts + [None]:
         if p is None:
@@ -3637,12 +3667,15 @@ def draw_ecliptic(ax, observer, get_plot_az, project=None, color='#E7C66B'):
             if project is not None:
                 x1, yy1 = project(a1, y1)
                 x2, yy2 = project(a2, y2)
-                ax.plot([x1, x2], [yy1, yy2], color=color, lw=1.1,
-                        ls=(0, (5, 4)), alpha=0.42, zorder=1.45)
+                _segs.append(((x1, yy1), (x2, yy2)))
             elif abs(a1 - a2) <= 180.0:      # skip the 0/360 seam segment
-                ax.plot([a1, a2], [y1, y2], color=color, lw=1.1,
-                        ls=(0, (5, 4)), alpha=0.42, zorder=1.45)
+                _segs.append(((a1, y1), (a2, y2)))
         last = p
+    if _segs:
+        ax.add_collection(LineCollection(
+            _segs, colors=[mcolors.to_rgba(color, 0.42)], linewidths=1.1,
+            linestyles=[(0, (5, 4))], zorder=1.45, capstyle='butt'),
+            autolim=False)
     # Label at the ecliptic's highest visible point.
     up = [(a, al) for q in pts if q is not None for (a, al) in [q] if al > 8]
     if up:
