@@ -785,6 +785,7 @@ PLAIN_ENGLISH = {
     "Single River Gauge": "Water level and flow history at one specific river gauge.",
     "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
     "Astronomy (Sun & Moon)": "Sunrise, sunset, moon phase, twilight and night-sky info for a location.",
+    "Live Sky (animated dome)": "The sky over a location, moving as time passes — real time or sped up.",
     "Sun / Day-Night World Map": "A world map showing where it's day and night right now.",
     "Space Weather / Aurora": "Aurora (northern lights) forecast and solar/geomagnetic conditions.",
     "Space Weather Dashboard": "Solar wind, Kp index and other space-weather gauges at a glance.",
@@ -868,6 +869,8 @@ PRODUCT_SYNONYMS = {
     "Hydrology / Rivers": ["river", "flood", "streamflow", "drought", "water level"],
     "Snow (Depth & Water)": ["snow", "snowpack", "snowfall", "winter", "swe"],
     "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
+    "Live Sky (animated dome)": ["live", "animated", "animation", "real time", "moving",
+                                 "planetarium", "sky dome", "time lapse"],
     "Sun / Day-Night World Map": ["daylight", "day night", "terminator", "sunrise", "sunset"],
     "Space Weather / Aurora": ["aurora", "northern lights", "solar storm", "kp", "geomagnetic"],
     "HF Radio Propagation": ["ham radio", "shortwave", "propagation", "muf", "bands"],
@@ -6008,6 +6011,7 @@ class WeatherLauncherApp(QMainWindow):
             ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
             ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
+            ("Live Sky (animated dome)", "Specialty Plots", "astro_loc", "on_run_live_sky"),
             ("Sun / Day-Night World Map", "Specialty Plots", "astro_loc", "on_run_sun_map"),
             ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
             ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
@@ -6071,6 +6075,7 @@ class WeatherLauncherApp(QMainWindow):
         "Ensemble Plume (GEFS)": "gefs_plume_loc",
         "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
+        "Live Sky (animated dome)": "astro_loc",
         "Sun / Day-Night World Map": "astro_loc",
         "Single River Gauge": "hydro_gauge_loc",
         "Bathymetry (Seabed Depth)": "bathy_loc",
@@ -6173,6 +6178,7 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_hydro_gauge":   "Single River Gauge",
         "on_run_snow":          "Snow (Depth & Water)",
         "on_run_astro":         "Astronomy (Sun & Moon)",
+        "on_run_live_sky":      "Live Sky (animated dome)",
         "on_run_sun_map":       "Sun / Day-Night World Map",
         "on_run_space_wx":      "Space Weather / Aurora",
         "on_run_space_wx_chart": "Space Weather Dashboard",
@@ -14739,6 +14745,16 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.astro_interactive)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_astro, width=60))
+        # The same sky, running: one dome panel on a clock instead of a poster
+        # of one instant. Ignores the Date/Time boxes — it opens on now, and the
+        # window's own transport is what moves it.
+        live_b = _btn("🌌 Live Sky", self.on_run_live_sky, width=104,
+                      kind="outline")
+        live_b.setToolTip(
+            "Open the sky over this location as a live panel: the Sun, Moon, "
+            "planets and stars moving as time passes. Real time, or compressed "
+            "up to a day every ten seconds; scrub ±24 h and come back to now.")
+        r.addWidget(live_b)
         # Global daylight/twilight world map — ignores the location field; the
         # Date/Time boxes above are reused as UTC when set.
         r.addWidget(_btn("🌍 Sun Map", self.on_run_sun_map, width=96,
@@ -16562,6 +16578,36 @@ class WeatherLauncherApp(QMainWindow):
         # viewer — pan, zoom and the same hover readouts, no second toolkit.
         self._spawn_job(cmd, "DYNAMIC_CONUS",
                         interactive=True if self.astro_interactive.isChecked() else None)
+
+    def on_run_live_sky(self):
+        """Open the Live Sky window on the Astro row's location.
+
+        Not a job: nothing is rendered to a file and there is nothing to queue,
+        so this opens a window directly rather than going through a job card.
+        The window is a singleton the app keeps and re-points, the same way the
+        interactive viewer is — asking for a second location moves the one
+        window instead of stacking another render thread behind it.
+        """
+        loc = self.astro_loc.text().strip()
+        if not loc:
+            self._error("Location required.")
+            return
+        parts = re.split(r'[,\s]+', loc)
+        if len(parts) >= 2:
+            try:
+                loc = f"{float(parts[0])}/{float(parts[1])}"
+            except ValueError:
+                pass
+        try:
+            import fb_live_sky
+        except Exception as e:
+            self._error(f"Live Sky unavailable: {e}")
+            return
+        try:
+            self._live_sky = fb_live_sky.show_live_sky(
+                loc, parent=self, window=getattr(self, "_live_sky", None))
+        except Exception as e:
+            self._error(f"Live Sky failed to open: {e}")
 
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):

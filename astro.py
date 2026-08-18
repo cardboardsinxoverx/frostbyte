@@ -3818,6 +3818,27 @@ def get_diurnal_az_alt(body, target_time, base_obs, freeze_time, is_southern):
         az_deg = az_deg % 360
     return az_deg, np.degrees(body.alt)
 
+def resolve_location(location):
+    """`(lat, lon, label, file_slug)` for an ICAO code or a "lat/lon" pair.
+
+    Module level because the live sky view resolves the same box the poster
+    does: one place decides what "KATL" and "34.1/-84.8" mean, so the two can
+    never disagree about where the user is standing.
+    """
+    if '/' in location:
+        lat, lon = map(float, location.split('/'))
+        lat, lon = round(lat, 4), round(lon, 4)
+        return lat, lon, f"Lat: {lat}, Lon: {lon}", \
+            f"{lat}_{lon}".replace('-', 'M').replace('.', 'p')
+    airports = airportsdata.load('icao')
+    airport = airports.get(location.upper())
+    if not airport:
+        raise ValueError(f"Airport ICAO code '{location.upper()}' not found.")
+    lat, lon = round(airport['lat'], 4), round(airport['lon'], 4)
+    return lat, lon, f"{location.upper()} ({airport.get('name', 'N/A')})", \
+        location.upper()
+
+
 def generate_astro_plot(location: str, time_str: str = None, date_str: str = None,
                         also_polar: bool = None, interactive: bool = False,
                         light: bool = False):
@@ -3828,20 +3849,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             also_polar = POLAR_IMAGE
         logging.info(f"🛰️ Generating astronomical data for {location}...")
         
-        if '/' in location:
-            lat, lon = map(float, location.split('/'))
-            lat, lon = round(lat, 4), round(lon, 4)
-            location_str = f"Lat: {lat}, Lon: {lon}"
-            loc_file_slug = f"{lat}_{lon}".replace('-', 'M').replace('.', 'p')
-        else:
-            airports = airportsdata.load('icao')
-            airport = airports.get(location.upper())
-            if not airport:
-                raise ValueError(f"Airport ICAO code '{location.upper()}' not found.")
-            lat, lon = round(airport['lat'], 4), round(airport['lon'], 4)
-            location_str = f"{location.upper()} ({airport.get('name', 'N/A')})"
-            loc_file_slug = location.upper()
-            
+        lat, lon, location_str, loc_file_slug = resolve_location(location)
+        
         tf = TimezoneFinder()
         timezone_str = tf.timezone_at(lng=lon, lat=lat)
         if not timezone_str:

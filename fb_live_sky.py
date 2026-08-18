@@ -1,0 +1,888 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""FrostByte — the sky, running.
+
+The astro poster is a photograph: one instant, rendered at 30x54 inches and
+150 dpi, and the better part of thirty seconds goes into the PNG encode and the
+rasterization rather than into the astronomy. This is the same sky as a clock.
+One panel, at screen size, redrawn on a timer — the Sun and Moon climbing their
+diurnal tracks, the twilight bands opening and closing behind them, the stars
+turning with the sidereal day, the planets sliding along the ecliptic.
+
+WHY A SEPARATE RENDERER. The poster's dome is drawn by a closure inside
+`generate_astro_plot` that reads two dozen locals off a two-thousand-line
+function — the eclipse callouts, the poster-sized legends, the Horizons query
+for Apophis. None of that survives being asked for a different time. What DOES
+travel is astro's module-level vocabulary, which is already time-agnostic:
+`make_polar_sky_panel` draws the dome, `generate_path_segments` the tracks,
+`make_sun_image` / `make_moon_image` the glyphs, `detect_eclipses` the geometry.
+This module recomputes the state for an arbitrary instant and hands it to those.
+The look is the poster's because the drawing IS the poster's.
+
+WHAT COSTS WHAT. Measured on the reference box, per frame: the ephemeris for
+every body is under a millisecond, the dome gradient 6 ms at the size drawn
+here, and the Sun and Moon glyphs 54 and 62 ms — which is why those two are
+memoized on the quantities that actually change them (phase, limb angle,
+altitude band, eclipse) rather than rebuilt every tick. The diurnal tracks and
+the culmination stamps move on the scale of a day, so they are cached per
+simulated day. What is left is a matplotlib redraw of one axes, and that is what
+sets the frame rate.
+
+THE CLOCK. Real time is the default and the honest one: at 1x the Sun moves a
+quarter degree a minute, so the panel is nearly still and the point is that it
+is LIVE. The compressed rates are for watching structure — an hour a second
+walks the twilight wedge around the rim in half a minute, a day per ten seconds
+shows the whole diurnal circle close. Scrubbing detaches from the wall clock
+entirely and puts the sky under your finger.
+"""
+
+import os
+import threading
+import time
+from datetime import datetime, timedelta
+
+import ephem
+import numpy as np
+import pytz
+
+import astro
+
+
+# --- Playback rates: (label, simulated seconds per real second, target fps) --
+# The rates are chosen so that something specific finishes in a comfortable
+# watch: a minute a second walks an hour of sky in a minute, an hour a second
+# closes the diurnal circle in half a minute, and the last one puts a whole day
+# inside ten seconds for the shape of it.
+#
+# The third number is how often the SKY is redrawn, and it exists because a
+# frame costs most of half a second of one core. At real time the Sun moves a
+# quarter degree a minute: redrawing twice a second would be two hundred times
+# more often than the picture changes, and a window left open in the corner
+# would sit there burning a core to show a still. So the slow rates ask for few
+# frames and the fast ones for as many as the machine will give. The clock
+# readout does NOT come from these -- it ticks off the UI timer, so the seconds
+# keep counting even when the sky is only redrawn every other second.
+RATES = [("Real time", 1.0, 0.5),
+         ("1 min/s", 60.0, 2.0),
+         ("10 min/s", 600.0, 4.0),
+         ("1 hour/s", 3600.0, 10.0),
+         ("1 day/10s", 8640.0, 10.0)]
+
+# How far the scrub slider reaches either side of now, and its step.
+SCRUB_HOURS = 24.0
+
+# Dome gradient resolution. Resampled to the axes anyway, so this only has to
+# beat the panel's on-screen size -- 620 is the poster's, and it costs 32 ms
+# against 6 ms at 320. Smaller is the right trade for a moving picture; the
+# difference is invisible under the twilight annuli drawn over it.
+DOME_PX = 360
+
+# The panel's composition, in inches at a nominal scale. Resolution is changed
+# by moving the DPI, never the figure size: fonts and line widths are specified
+# in points, so a bigger figure at fixed dpi would shrink the type relative to
+# the sky and the panel would not be the same picture at two sizes. Scaling the
+# dpi instead makes a 1080p frame the 760px frame, sharper.
+NOMINAL_W_IN = 10.0
+NOMINAL_H_IN = 8.0                  # 0.80 -- the dome's 0.64 plus a legend strip
+
+# Ceiling on what gets rasterized. Frame cost is very nearly linear in pixels,
+# so this is the knob that sets the frame rate; 1080p is the point past which a
+# sky on a screen stops looking better.
+MAX_RENDER_PX = (1920, 1080)
+
+
+class SkyClock:
+    """Simulated time: where the panel's "now" is, and how fast it moves.
+
+    Three states, and the window's controls only ever set these:
+      * running at `rate` -- sim time advances `rate` seconds per real second,
+      * paused -- sim time holds,
+      * scrubbed -- sim time is a fixed offset from the real now, so the sky
+        tracks the slider and the wall clock is out of the loop.
+
+    `anchor` is the sim time at the moment `t0` was taken off the wall clock, so
+    changing the rate re-anchors instead of jumping: the picture stays put and
+    only its speed changes.
+    """
+
+    def __init__(self, rate=1.0):
+        self.rate = float(rate)
+        self.paused = False
+        self.offset = None          # not None -> scrubbed, seconds from real now
+        self._anchor = datetime.now(pytz.utc)
+        self._t0 = time.monotonic()
+
+    def now(self):
+        """The instant the panel should be drawn for, as an aware UTC datetime."""
+        if self.offset is not None:
+            return datetime.now(pytz.utc) + timedelta(seconds=self.offset)
+        if self.paused:
+            return self._anchor
+        return self._anchor + timedelta(seconds=(time.monotonic() - self._t0) * self.rate)
+
+    def set_rate(self, rate):
+        """Change speed without moving the sky: re-anchor on the current instant."""
+        self._anchor, self._t0 = self.now(), time.monotonic()
+        self.rate = float(rate)
+        self.offset = None
+
+    def set_paused(self, paused):
+        self._anchor, self._t0 = self.now(), time.monotonic()
+        self.paused = bool(paused)
+
+    def scrub(self, seconds_from_now):
+        """Pin sim time to a fixed offset from the real now (slider dragging)."""
+        self.offset = float(seconds_from_now)
+
+    def release(self):
+        """Let go of the slider: resume from wherever it was left."""
+        if self.offset is not None:
+            self._anchor, self._t0 = self.now(), time.monotonic()
+            self.offset = None
+
+    def reset_to_now(self):
+        self._anchor, self._t0 = datetime.now(pytz.utc), time.monotonic()
+        self.offset = None
+        self.paused = False
+
+    def seconds_from_now(self):
+        """How far the panel is from the real now, in seconds (signed)."""
+        return (self.now() - datetime.now(pytz.utc)).total_seconds()
+
+
+class SkyModel:
+    """The sky over one spot, evaluable at any instant.
+
+    Holds the things that are fixed for a session (the observer, the timezone,
+    the ISS elements) and the caches for the things that are merely slow. One
+    instance per window; `frame(when_utc)` is the only method the window calls.
+    """
+
+    def __init__(self, location):
+        self.lat, self.lon, self.label, self.slug = astro.resolve_location(location)
+        self.is_southern = self.lat < 0
+
+        from timezonefinder import TimezoneFinder
+        tz = TimezoneFinder().timezone_at(lng=self.lon, lat=self.lat)
+        self.tz = pytz.timezone(tz) if tz else pytz.utc
+        self.tzname = tz or "UTC"
+
+        self.obs = ephem.Observer()
+        self.obs.lat, self.obs.lon = str(self.lat), str(self.lon)
+        self.obs.elevation = 0
+        # Geometric positions, matching the poster's glyph placement: the
+        # almanac rise/set times use refraction, the drawn sky does not.
+        self.obs.pressure = 0
+        self.obs.horizon = '0'
+
+        self.sun, self.moon = ephem.Sun(), ephem.Moon()
+        self._planets = [('Mercury', ephem.Mercury(), '#B0B0B0'),
+                         ('Venus', ephem.Venus(), '#EEDD82'),
+                         ('Mars', ephem.Mars(), '#FF6B6B'),
+                         ('Jupiter', ephem.Jupiter(), '#FFA500'),
+                         ('Saturn', ephem.Saturn(), '#FFD700'),
+                         ('Uranus', ephem.Uranus(), '#00FFFF'),
+                         ('Neptune', ephem.Neptune(), '#4D96FF')]
+
+        # The ISS elements are a network fetch behind an 18-hour cache; pull
+        # them once here so no frame ever waits on one.
+        self.iss = None
+        try:
+            tle = astro.get_iss_tle()
+            if tle:
+                self.iss = ephem.readtle(*tle)
+        except Exception:
+            self.iss = None
+
+        self._day_cache = {}        # local calendar day -> tracks, chips, highs
+        self._glyph_cache = {}      # quantized glyph key -> image array
+
+    # -- projection -------------------------------------------------------
+    def plot_az(self, az_deg):
+        """Chart azimuth: the southern sky reads mirrored, as on the poster."""
+        if self.is_southern:
+            return (-az_deg + 180) % 360
+        return az_deg % 360
+
+    # -- the slow parts, cached ------------------------------------------
+    def _day(self, when_utc):
+        """Diurnal tracks, hour chips and culmination stamps for `when_utc`'s
+        local day. All three are day-scale: they are recomputed when the panel
+        crosses local midnight, not every frame.
+
+        The tracks come from the poster's own generator, which freezes orbital
+        motion at a reference instant and applies Earth's rotation as a sidereal
+        longitude shift -- that is what makes a diurnal circle CLOSE instead of
+        spiralling, and it is why the reference has to be the day being drawn.
+        """
+        local = when_utc.astimezone(self.tz)
+        key = local.date()
+        hit = self._day_cache.get(key)
+        if hit is not None:
+            return hit
+
+        start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_utc = start_local.astimezone(pytz.utc)
+        noon_utc = start_utc + timedelta(hours=12)      # freeze mid-day, as the poster does
+        times = [start_utc + timedelta(minutes=5 * i) for i in range(289)]
+
+        obs = self.obs
+        sun_seg = astro.generate_path_segments(self.sun, times, obs,
+                                               self.is_southern, freeze_time=noon_utc)
+        moon_seg = astro.generate_path_segments(self.moon, times, obs,
+                                                self.is_southern, freeze_time=noon_utc)
+
+        chips, moon_chips = [], []
+        for i in range(8):
+            tl = start_local + timedelta(hours=i * 3)
+            tu = tl.astimezone(pytz.utc)
+            az, alt = astro.get_diurnal_az_alt(self.sun, tu, obs, noon_utc, self.is_southern)
+            chips.append((az, alt, tl.strftime('%H:%M')))
+            maz, malt = astro.get_diurnal_az_alt(self.moon, tu, obs, noon_utc, self.is_southern)
+            moon_chips.append((maz, malt, tl.strftime('%H:%M')))
+
+        # Culmination: the minute each body is highest, walked at 4-minute steps
+        # (the poster walks every minute for a still; a quarter of that is well
+        # inside the label's own size and costs a quarter as much).
+        highs = []
+        for body, col, pre in ((self.sun, '#FFD700', 'Sun high'),
+                               (self.moon, '#FFFFFF', 'Moon high')):
+            best = (-1e9, 0.0, None)
+            for m in range(0, 24 * 60, 4):
+                tl = start_local + timedelta(minutes=m)
+                az, alt = astro.get_diurnal_az_alt(body, tl.astimezone(pytz.utc),
+                                                   obs, noon_utc, self.is_southern)
+                if alt > best[0]:
+                    best = (alt, az, tl)
+            if best[2] is not None:
+                highs.append((best[1], best[0],
+                              f"{pre} {best[2].strftime('%H:%M')}", col))
+
+        out = dict(sun_segments=sun_seg, moon_segments=moon_seg,
+                   chips=chips, moon_chips=moon_chips, highs=highs)
+        # One day either side is all the scrub reaches; anything older is a day
+        # the user has left behind.
+        if len(self._day_cache) > 4:
+            self._day_cache.clear()
+        self._day_cache[key] = out
+        return out
+
+    def _glyphs(self, sun_alt, moon_alt, phase, waning, limb, ecl_solar, ecl_lunar):
+        """The Sun and Moon discs, memoized.
+
+        These are the expensive part of a frame -- 54 ms and 62 ms to build --
+        and they are also the slowest-changing: the Moon's phase moves half a
+        percent an hour and its limb angle a degree or two. Quantizing the
+        inputs to the coarsest step that is still invisible turns them from a
+        per-frame cost into a per-few-minutes one. An eclipse is never
+        quantized: during one the bite IS the picture.
+        """
+        # Quantized to the coarsest step that is still invisible, which is what
+        # makes this a cache at all: at a degree of altitude the key turned over
+        # on EVERY frame of a 7-minute step and the memo never hit once.
+        # Altitude only feeds the airlight tint and the horizon clip, phase the
+        # terminator, and the limb the disc's roll -- 2.5 deg, 1% and 3 deg are
+        # each well under what a moving picture resolves.
+        key = (round(sun_alt / 2.5), round(moon_alt / 2.5), round(phase),
+               bool(waning), round(limb / 3.0),
+               repr(ecl_solar), repr(ecl_lunar))
+        hit = self._glyph_cache.get(key)
+        if hit is not None:
+            return hit
+
+        sun_img = astro.make_sun_image(with_glow=True, eclipse=ecl_solar, alt_deg=sun_alt)
+        sun_ghost = astro.make_sun_image(with_glow=False, eclipse=ecl_solar, alt_deg=sun_alt)
+        moon_img = astro.make_moon_image(phase / 100.0, waning, with_glow=True,
+                                         eclipse=ecl_lunar, alt_deg=moon_alt,
+                                         limb_angle=limb)
+        moon_ghost = astro.make_moon_image(phase / 100.0, waning, with_glow=False,
+                                           eclipse=ecl_lunar, alt_deg=moon_alt,
+                                           limb_angle=limb)
+        out = (sun_img, sun_ghost, moon_img, moon_ghost)
+        if len(self._glyph_cache) > 48:
+            self._glyph_cache.clear()
+        self._glyph_cache[key] = out
+        return out
+
+    # -- one frame --------------------------------------------------------
+    def frame(self, when_utc):
+        """Everything `draw_frame` needs to paint the sky at `when_utc`."""
+        obs = self.obs
+        obs.date = ephem.Date(when_utc)
+        sun, moon = self.sun, self.moon
+        sun.compute(obs)
+        moon.compute(obs)
+
+        sun_az_deg = np.degrees(float(sun.az))
+        moon_az_deg = np.degrees(float(moon.az))
+        sun_az, sun_alt = self.plot_az(sun_az_deg), np.degrees(float(sun.alt))
+        moon_az, moon_alt = self.plot_az(moon_az_deg), np.degrees(float(moon.alt))
+
+        try:
+            ecl_solar, ecl_frac, ecl_lunar = astro.detect_eclipses(
+                sun, moon, sun_az, sun_alt, moon_az, moon_alt)
+        except Exception:
+            ecl_solar, ecl_frac, ecl_lunar = None, 0.0, None
+
+        phase = float(moon.phase)
+        m_next = ephem.next_new_moon(obs.date)
+        m_prev = ephem.previous_new_moon(obs.date)
+        waning = (obs.date - m_prev) > ((m_next - m_prev) / 2)
+        # The drawn Moon is mirrored below the equator, same as the chart.
+        waning_view = bool(waning) ^ bool(self.is_southern)
+
+        # A near-new Moon beside the Sun is lost in the glare; without this it
+        # paints a dark disc over the Sun and reads as an eclipse that isn't.
+        try:
+            sa, ma = np.radians(sun_alt), np.radians(moon_alt)
+            daz = np.radians(moon_az_deg - sun_az_deg)
+            cos = np.sin(sa) * np.sin(ma) + np.cos(sa) * np.cos(ma) * np.cos(daz)
+            elong = float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+        except Exception:
+            elong = 180.0
+        glare_vis = astro._smoothstep(7.0, 15.0, elong)
+        sun_glare = astro._smoothstep(-6.0, 1.0, sun_alt)
+        moon_alpha = min(1.0 - sun_glare * (1.0 - glare_vis),
+                         0.16 + 0.84 * astro._smoothstep(3.0, 14.0, elong))
+
+        # True angular sizes, with the horizon "Moon illusion" swell -- except
+        # during an eclipse, where it would balloon the bitten disc.
+        try:
+            sun_hf = 1.0 if ecl_solar else astro._horizon_size_factor(sun_alt)
+            moon_hf = 1.0 if (ecl_solar or ecl_lunar) else astro._horizon_size_factor(moon_alt)
+            sun_zoom = astro._angular_zoom(sun.size) * sun_hf
+            moon_zoom = astro._angular_zoom(moon.size) * moon_hf
+        except Exception:
+            sun_zoom = moon_zoom = astro.MOON_ZOOM
+
+        ecl_gate = astro._smoothstep(-10.0, -1.0, sun_alt)
+        if ecl_solar is not None and ecl_solar.get('total'):
+            nf_ecl = 0.78 * ecl_gate
+        else:
+            nf_ecl = 0.45 * astro._smoothstep(0.85, 1.0, float(ecl_frac)) * ecl_gate
+        night = max(astro._smoothstep(6.0, -12.0, sun_alt), nf_ecl)
+
+        limb = astro._limb_angle_dome(moon_az, moon_alt, sun_az, sun_alt)
+        ecl_solar_d = _eclipse_to_dome(ecl_solar, sun_az)
+        ecl_lunar_d = _eclipse_to_dome(ecl_lunar, moon_az)
+        sun_img, sun_ghost, moon_img, moon_ghost = self._glyphs(
+            sun_alt, moon_alt, phase, waning_view, limb, ecl_solar_d, ecl_lunar_d)
+        if ecl_solar is not None or moon_alpha <= 0.02:
+            moon_img = moon_ghost = None       # nothing to draw through the glare
+
+        planets = []
+        for name, body, col in self._planets:
+            try:
+                body.compute(obs)
+                planets.append((name, self.plot_az(np.degrees(float(body.az))),
+                                np.degrees(float(body.alt)), col,
+                                astro.planet_marker_size(body),
+                                astro._smoothstep(3.0, -2.5, float(body.mag))))
+            except Exception:
+                pass
+
+        sats = []
+        for name, slon, col in astro.GEOSTATIONARY_SATS:
+            try:
+                saz, sel = astro.geostationary_look(self.lat, self.lon, slon)
+                if sel > 2.0:
+                    sats.append((name, self.plot_az(saz), sel, col, 'geo'))
+            except Exception:
+                pass
+        if self.iss is not None:
+            try:
+                self.iss.compute(obs)
+                ialt = np.degrees(float(self.iss.alt))
+                if ialt > 0:
+                    sats.append(('ISS', self.plot_az(np.degrees(float(self.iss.az))),
+                                 ialt, '#FF5DAE', 'leo'))
+            except Exception:
+                pass
+
+        stk_deep = float(ecl_frac) * astro._smoothstep(-10.0, -1.0, sun_alt)
+        stk_vis = 1.0 - astro._smoothstep(0.55, 0.90, stk_deep)
+        starlink = ((self.plot_az(180.0 if self.lat >= 0 else 0.0),
+                     90.0 - min(abs(self.lat) * 0.6, 55.0), 0.16,
+                     astro._smoothstep(-8.0, 4.0, sun_alt) * stk_vis)
+                    if stk_vis > 0.05 else None)
+
+        day = self._day(when_utc)
+        return dict(
+            when_utc=when_utc, when_local=when_utc.astimezone(self.tz),
+            sun_alt=sun_alt, sun_az=sun_az, moon_alt=moon_alt, moon_az=moon_az,
+            sun_zoom=sun_zoom, moon_zoom=moon_zoom,
+            sun_img=sun_img, moon_img=moon_img,
+            sun_ghost_img=sun_ghost, moon_ghost_img=moon_ghost,
+            moon_alpha=moon_alpha, night=night, phase=phase, waning=waning,
+            eclipse_frac=float(ecl_frac),
+            eclipse_total=bool(ecl_solar and ecl_solar.get('total')),
+            planets=planets, satellites=sats, starlink=starlink,
+            sun_segments=day['sun_segments'], moon_segments=day['moon_segments'],
+            labels=day['chips'], moon_labels=day['moon_chips'], highs=day['highs'])
+
+
+def _eclipse_to_dome(ecl, az_deg):
+    """Rotate an eclipse bite from chart axes into the dome's.
+
+    The bite is baked into the glyph along +azimuth(right)/+altitude(up), which
+    IS the rectangle panel's frame. On the dome those axes rotate with the
+    body's bearing, and the dome is squashed on screen besides, so an untouched
+    offset puts the bite on the wrong side of the disc.
+    """
+    if not ecl:
+        return ecl
+    a = np.radians(az_deg)
+    ca, sa = np.cos(a), np.sin(a)
+    ox, oy = float(ecl.get('ox', 0.0)), float(ecl.get('oy', 0.0))
+    rx, ry = ox * ca - oy * sa, -ox * sa - oy * ca
+    m = float(np.hypot(rx, ry))
+    fy = ry * astro.DOME_TILT
+    fm = float(np.hypot(rx, fy))
+    if fm > 1e-9:
+        rx, fy = rx * m / fm, fy * m / fm
+    return dict(ecl, ox=rx, oy=fy)
+
+
+def render_size(avail_w, avail_h):
+    """`(px_w, px_h, dpi)` for the panel: fill the box, up to the 1080p ceiling.
+
+    Two separate decisions, and keeping them separate is the whole trick.
+
+    HOW MANY PIXELS is the box the widget offers, clamped to MAX_RENDER_PX. The
+    panel fills its window rather than sitting in a letterboxed rectangle of its
+    own preferred shape.
+
+    HOW BIG IS A POINT is the dpi, taken from the nominal composition. Fonts and
+    line widths are specified in points, so leaving the dpi alone and growing
+    the figure would shrink the type against the sky -- the same panel at two
+    sizes would not be the same picture. Deriving the dpi from the nominal and
+    then letting the figure be however many inches the box is means the type
+    scales with the sky, and a wider window buys more sky rather than smaller
+    labels.
+    """
+    px_w = max(240, min(int(avail_w), MAX_RENDER_PX[0]))
+    px_h = max(200, min(int(avail_h), MAX_RENDER_PX[1]))
+    dpi = max(32.0, min(px_w / NOMINAL_W_IN, px_h / NOMINAL_H_IN))
+    return px_w, px_h, dpi
+
+
+def dome_rect(fig):
+    """The largest 0.64-aspect rect that fits the figure with a legend strip
+    left under it, centered horizontally.
+
+    0.64 is DOME_TILT, the squash the dome is drawn with. An axes of any other
+    aspect leaves the ellipse floating in dead canvas -- which is why the
+    poster's own standalone dome is a 15.68 x 10.04 inch rect and not a square.
+    """
+    fw, fh = fig.get_size_inches()
+    w_in = 0.98 * fw
+    if w_in * astro.DOME_TILT <= 0.80 * fh:
+        # Tall frame: the dome spans the full width and a strip is left clear
+        # beneath it for the legend.
+        h_in = w_in * astro.DOME_TILT
+    else:
+        # Wide frame (a maximized 16:9 window): reserving that strip would cost
+        # the dome more than it is worth, and it is not needed -- an ellipse
+        # this flat leaves its own corners empty, so the legend goes in one of
+        # them and the dome takes the whole height.
+        h_in = 0.96 * fh
+        w_in = h_in / astro.DOME_TILT
+    w, h = w_in / fw, h_in / fh
+    return [(1.0 - w) / 2.0, 0.98 - h, w, h]
+
+
+def draw_frame(ax, model, frame, detail="full"):
+    """Paint one frame into `ax`, using the poster's own dome painter.
+
+    `detail` trades ornament for frame rate. The glow behind every star and
+    deep-sky object is a separate raster sprite per body -- three dozen image
+    draws a frame, the single largest line in the profile -- and it is the
+    ornament you least miss on a sky that is sweeping past. "full" is the
+    still-life; "fast" drops the glow and the deep-sky catalog, and is what the
+    compressed playback rates run at.
+    """
+    ax.clear()
+    glow = (detail == "full")
+
+    def _stars(a):
+        astro.draw_constellations(a, model.obs, model.plot_az, enable_glow=glow,
+                                  project=astro._dome_xy, night_factor=frame['night'])
+        astro.draw_ecliptic(a, model.obs, model.plot_az, project=astro._dome_xy)
+        if glow:
+            astro.draw_deep_sky(a, model.obs, model.plot_az, project=astro._dome_xy,
+                                night_factor=frame['night'], enable_glow=True)
+
+    astro.make_polar_sky_panel(
+        ax,
+        sun_segments=frame['sun_segments'], moon_segments=frame['moon_segments'],
+        sun_alt=frame['sun_alt'], sun_az=frame['sun_az'],
+        moon_alt=frame['moon_alt'], moon_az=frame['moon_az'],
+        sun_zoom=frame['sun_zoom'], moon_zoom=frame['moon_zoom'],
+        sun_img=frame['sun_img'], moon_img=frame['moon_img'],
+        sun_ghost_img=frame['sun_ghost_img'], moon_ghost_img=frame['moon_ghost_img'],
+        draw_stars=_stars, satellites=frame['satellites'],
+        planets=frame['planets'], starlink_zone=frame['starlink'],
+        labels=frame['labels'], moon_labels=frame['moon_labels'],
+        highs=frame['highs'], moon_alpha=frame['moon_alpha'],
+        # Under the dome, not over it. Anchored in axes coordinates to the strip
+        # the layout reserved, in three columns so it stays one band deep --
+        # inside the ellipse there is nowhere a box this size does not collide
+        # with the rim or with a body sitting low in the west.
+        legend_loc="lower left", legend_bbox=_legend_anchor(ax),
+        legend_fontsize=6.0, legend_ncol=3, legend_labelspacing=0.5,
+        sky_kwargs=dict(alpha=astro.SKY_TINT_ALPHA, size=DOME_PX,
+                        eclipse_frac=frame['eclipse_frac'],
+                        eclipse_total=frame['eclipse_total']))
+
+
+def _legend_anchor(ax):
+    """Bottom-left of the figure, expressed in the dome axes' coordinates."""
+    try:
+        pos = ax.get_position()
+        return ((0.02 - pos.x0) / pos.width, (0.02 - pos.y0) / pos.height)
+    except Exception:
+        return None
+
+
+# ===========================================================================
+# The window
+# ===========================================================================
+# Rendering happens on its own thread, and what crosses back to the GUI is a
+# finished QImage rather than a live Figure. Two reasons. A frame is ~300 ms of
+# artist construction and rasterization (see the measurements below), and 300 ms
+# of that on the UI thread is a window whose buttons do not answer. And a
+# matplotlib Figure is not thread-safe: owning it entirely inside the render
+# thread, and shipping out only pixels, means there is no shared mutable object
+# to get wrong. The dome is a fixed square view, so nothing is lost by giving up
+# the pan/zoom canvas -- there is nowhere to pan to.
+#
+# MEASURED, per frame, on the reference box:
+#     frame()            0.7 ms   (was 73 ms until the glyph memo was fixed)
+#     constellations    85 ms
+#     ecliptic          27 ms
+#     dome gradient      7 ms
+#     rest of the panel ~57 ms
+#     rasterization    120-190 ms depending on size
+#                    ---------------
+#      760x620   353 ms   2.8 fps
+#     1280x860   409 ms   2.4 fps
+#     1920x1080  441 ms   2.3 fps
+#
+# Resolution is nearly free, which is the useful surprise here: two and a half
+# times the pixels costs a quarter more time, because the bill is artist
+# construction and not rasterization. 1080p is therefore the default ceiling
+# rather than a compromise.
+#
+# On the frame rate itself, it is worth being clear about what it does and does
+# not mean. Simulated time is read off the WALL CLOCK every frame, never
+# advanced by a fixed step per frame, so a slow frame rate never slows the sky
+# down or lets it drift: every frame shows the correct sky for the instant it
+# was drawn. What a low frame rate costs is smoothness, and only at the
+# compressed rates -- at real time the Sun moves a quarter degree a minute, and
+# even one frame every two seconds is far more often than the picture changes.
+
+try:
+    from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+    from PyQt6.QtGui import QImage, QPixmap
+    from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
+                                 QPushButton, QSizePolicy, QSlider, QVBoxLayout)
+except Exception:                      # headless use (tests, benchmarks)
+    QDialog = object
+
+
+# Above this rate the sky is sweeping and the per-star glow is the ornament you
+# least miss for the frames it buys. 10 min/s and slower keep the full look.
+FAST_DETAIL_ABOVE = 600.0
+
+
+class _Renderer(QThread):
+    """Owns the figure, draws frames, emits pixels.
+
+    The GUI thread never touches the figure — it sets `clock` state and the
+    requested size, both plain attribute writes that are atomic enough for the
+    purpose (a torn read costs one frame drawn at the old size).
+    """
+
+    sig_frame = pyqtSignal(QImage, dict)
+    sig_error = pyqtSignal(str)
+
+    def __init__(self, model, clock, parent=None):
+        super().__init__(parent)
+        self.model = model
+        self.clock = clock
+        self._size = (760, 620)
+        self.target_fps = RATES[0][2]
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+
+    def resize(self, w, h):
+        """The box the panel has to fit. The renderer picks the pixel size."""
+        box = (max(240, int(w)), max(200, int(h)))
+        if box != self._size:
+            self._size = box
+            self._wake.set()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def run(self):
+        import matplotlib
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        fig = canvas = ax = None
+        built_for = None
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+            try:
+                avail = self._size
+                if built_for != avail:
+                    # One figure per size, not per frame: rebuilding it is the
+                    # only thing here that touches the font cache. Fixed inches,
+                    # variable dpi -- see NOMINAL_W_IN.
+                    px_w, px_h, dpi = render_size(*avail)
+                    fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+                    canvas = FigureCanvasAgg(fig)
+                    ax = fig.add_axes(dome_rect(fig))
+                    built_for = avail
+
+                when = self.clock.now()
+                detail = "fast" if self.clock.rate > FAST_DETAIL_ABOVE else "full"
+                frame = self.model.frame(when)
+                fig.set_facecolor(astro.twilight_figure_bg(frame['sun_alt']))
+                draw_frame(ax, self.model, frame, detail)
+                canvas.draw()
+
+                w_px, h_px = canvas.get_width_height()
+                img = QImage(bytes(canvas.buffer_rgba()), w_px, h_px,
+                             QImage.Format.Format_RGBA8888)
+                self.sig_frame.emit(img.copy(), _readout(self.model, frame))
+            except Exception as e:                    # a bad frame is not fatal
+                self.sig_error.emit(repr(e))
+
+            # Self-pacing: wait out the rest of the frame budget, and no longer.
+            # Ticks can never queue up behind a slow frame because the next one
+            # is only scheduled once this one is on the wire.
+            spent = time.monotonic() - t0
+            self._wake.wait(max(0.0, (1.0 / max(self.target_fps, 0.05)) - spent))
+            self._wake.clear()
+
+
+def _readout(model, frame):
+    """The numbers under the dome. Plain dict so it crosses threads cleanly."""
+    alt = frame['sun_alt']
+    if alt > 0:
+        stage = "Day"
+    elif alt > -6:
+        stage = "Civil twilight"
+    elif alt > -12:
+        stage = "Nautical twilight"
+    elif alt > -18:
+        stage = "Astronomical twilight"
+    else:
+        stage = "Night"
+    illum = frame['phase']
+    return dict(
+        local=frame['when_local'].strftime('%Y-%m-%d %H:%M:%S'),
+        tzname=model.tzname,
+        utc=frame['when_utc'].strftime('%H:%M:%SZ'),
+        stage=stage,
+        sun=f"Sun {frame['sun_az']:.0f}° / {alt:+.1f}°",
+        moon=f"Moon {frame['moon_az']:.0f}° / {frame['moon_alt']:+.1f}°",
+        phase=f"{illum:.0f}% {'waning' if frame['waning'] else 'waxing'}",
+        up=", ".join(n for n, _a, al, *_r in frame['planets'] if al > 0) or "none",
+    )
+
+
+class LiveSkyWindow(QDialog):
+    """The sky over one spot, running.
+
+    Kept as a singleton by the GUI and reused: opening it for a new location
+    swaps the model rather than stacking another window.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — Live Sky")
+        self.setMinimumSize(640, 720)
+        self.resize(900, 1000)
+        self.setStyleSheet("QDialog { background: #333333; } QLabel { color: white; }")
+
+        self.model = None
+        self.clock = SkyClock()
+        self._renderer = None
+        self._scrubbing = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        self._where = QLabel("—")
+        self._where.setStyleSheet("color:#00BFFF; font-weight:bold; font-size:14px;")
+        root.addWidget(self._where)
+
+        self._view = QLabel()
+        self._view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._view.setMinimumSize(360, 360)
+        self._view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._view.setStyleSheet("background:#2B2B2B; border-radius:6px;")
+        root.addWidget(self._view, 1)
+
+        self._clocklab = QLabel("—")
+        self._clocklab.setStyleSheet("color:white; font-size:15px; font-weight:bold;")
+        root.addWidget(self._clocklab)
+        self._readlab = QLabel("—")
+        self._readlab.setStyleSheet("color:#CFE8FF; font-size:12px;")
+        self._readlab.setWordWrap(True)
+        root.addWidget(self._readlab)
+
+        # -- transport -----------------------------------------------------
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._play = QPushButton("⏸ Pause")
+        self._play.setFixedWidth(96)
+        self._play.clicked.connect(self._toggle_play)
+        row.addWidget(self._play)
+
+        row.addWidget(QLabel("Speed"))
+        self._rate = QComboBox()
+        for label, _rate, _fps in RATES:
+            self._rate.addItem(label)
+        self._rate.setFixedWidth(120)
+        self._rate.currentIndexChanged.connect(self._on_rate)
+        row.addWidget(self._rate)
+
+        now_b = QPushButton("⏺ Now")
+        now_b.setFixedWidth(84)
+        now_b.clicked.connect(self._on_now)
+        row.addWidget(now_b)
+        row.addStretch(1)
+        root.addLayout(row)
+
+        # -- scrub ---------------------------------------------------------
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        srow.addWidget(QLabel(f"−{SCRUB_HOURS:.0f}h"))
+        self._scrub = QSlider(Qt.Orientation.Horizontal)
+        self._scrub.setRange(-int(SCRUB_HOURS * 60), int(SCRUB_HOURS * 60))   # minutes
+        self._scrub.setValue(0)
+        self._scrub.sliderPressed.connect(self._scrub_start)
+        self._scrub.sliderReleased.connect(self._scrub_end)
+        self._scrub.valueChanged.connect(self._on_scrub)
+        srow.addWidget(self._scrub, 1)
+        srow.addWidget(QLabel(f"+{SCRUB_HOURS:.0f}h"))
+        root.addLayout(srow)
+
+        # The slider's own position has to follow the clock while it runs, or it
+        # sits at zero telling a lie about where the sky is.
+        self._stage = "—"
+        self._tick = QTimer(self)
+        self._tick.setInterval(250)
+        self._tick.timeout.connect(self._tick_ui)
+        self._tick.start()
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self, location):
+        """Point the window at a location and (re)start the render thread."""
+        self._stop_renderer()
+        self.model = SkyModel(location)
+        self.clock.reset_to_now()
+        self._rate.setCurrentIndex(0)
+        self._play.setText("⏸ Pause")
+        self._scrub.blockSignals(True)
+        self._scrub.setValue(0)
+        self._scrub.blockSignals(False)
+        self._where.setText(f"{self.model.label}   ·   {self.model.tzname}")
+        self._renderer = _Renderer(self.model, self.clock, self)
+        self._renderer.target_fps = RATES[0][2]
+        self._renderer.sig_frame.connect(self._on_frame)
+        self._renderer.sig_error.connect(
+            lambda m: self._readlab.setText(f"frame error: {m}"))
+        self._renderer.resize(self._view.width(), self._view.height())
+        self._renderer.start()
+
+    def _stop_renderer(self):
+        if self._renderer is not None:
+            self._renderer.stop()
+            self._renderer.wait(3000)
+            self._renderer = None
+
+    def closeEvent(self, ev):
+        self._stop_renderer()
+        super().closeEvent(ev)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._renderer is not None:
+            self._renderer.resize(self._view.width(), self._view.height())
+
+    # -- slots -------------------------------------------------------------
+    def _on_frame(self, img, readout):
+        self._view.setPixmap(QPixmap.fromImage(img))
+        self._stage = readout['stage']
+        self._readlab.setText(
+            f"{readout['sun']}    {readout['moon']}  ({readout['phase']})"
+            f"    Planets up: {readout['up']}")
+
+    def _toggle_play(self):
+        self.clock.set_paused(not self.clock.paused)
+        self._play.setText("▶ Play" if self.clock.paused else "⏸ Pause")
+
+    def _on_rate(self, idx):
+        self.clock.set_rate(RATES[idx][1])
+        if self._renderer is not None:
+            self._renderer.target_fps = RATES[idx][2]
+        if self.clock.paused:
+            self._toggle_play()
+
+    def _on_now(self):
+        self.clock.reset_to_now()
+        self._rate.setCurrentIndex(0)
+        self._play.setText("⏸ Pause")
+        self._scrub.blockSignals(True)
+        self._scrub.setValue(0)
+        self._scrub.blockSignals(False)
+
+    def _scrub_start(self):
+        self._scrubbing = True
+
+    def _scrub_end(self):
+        self._scrubbing = False
+        self.clock.release()
+
+    def _on_scrub(self, minutes):
+        if self._scrubbing:
+            self.clock.scrub(minutes * 60.0)
+
+    def _tick_ui(self):
+        """Clock and slider, off the UI timer.
+
+        Deliberately not driven by finished frames: at real time the sky is
+        redrawn every two seconds, and a clock that only advanced when a frame
+        landed would stutter visibly while telling the truth badly.
+        """
+        if self.model is None:
+            return
+        now = self.clock.now()
+        self._clocklab.setText(
+            f"{now.astimezone(self.model.tz).strftime('%Y-%m-%d %H:%M:%S')}  "
+            f"{self.model.tzname}   ·   {now.strftime('%H:%M:%SZ')}"
+            f"   ·   {self._stage}")
+        if self._scrubbing:
+            return
+        mins = int(round(self.clock.seconds_from_now() / 60.0))
+        lo, hi = self._scrub.minimum(), self._scrub.maximum()
+        self._scrub.blockSignals(True)
+        self._scrub.setValue(max(lo, min(hi, mins)))
+        self._scrub.blockSignals(False)
+
+
+def show_live_sky(location, parent=None, window=None):
+    """Open (or reuse) the Live Sky window on `location`. Returns the window."""
+    win = window if window is not None else LiveSkyWindow(parent)
+    win.start(location)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    return win

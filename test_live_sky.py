@@ -1,0 +1,368 @@
+"""The Live Sky panel: the astro dome on a clock.
+
+THE BUGS THESE PIN.
+
+1. The glyph memo. The Sun and Moon discs cost ~120 ms a pair to build, and the
+   first cut quantized its cache key to one degree of altitude — which the sky
+   crosses in four minutes, so the key turned over on every single frame and the
+   memo never hit once. It cost 73 ms of every frame to look like a cache. The
+   key is quantized to what the eye actually resolves now, and `frame()` is
+   sub-millisecond because of it.
+
+2. The dome's aspect. `make_polar_sky_panel` draws an ellipse squashed to
+   DOME_TILT, so an axes of any other shape leaves it floating in dead canvas —
+   a square one wastes a third of the panel. The poster's own standalone dome is
+   a 0.64-aspect rect for exactly this reason.
+
+3. Resolution. The panel follows its window up to 1080p, and it does that by
+   moving the DPI rather than the figure size: points are points, so growing the
+   figure at fixed dpi would shrink the type against the sky and the panel would
+   not be the same picture at two sizes.
+
+4. Changing speed must not move the sky. The clock re-anchors on the current
+   instant when the rate changes; without that, switching from real time to a
+   day-per-ten-seconds jumps the sky by however long the window had been open
+   multiplied by the new rate.
+"""
+import os
+import time
+from datetime import timedelta
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import matplotlib                                              # noqa: E402
+matplotlib.use("Agg")
+
+import ephem                                                   # noqa: E402
+import numpy as np                                             # noqa: E402
+import pytest                                                  # noqa: E402
+
+import astro                                                   # noqa: E402
+import fb_live_sky as L                                        # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def model():
+    return L.SkyModel("KATL")
+
+
+# ---------------------------------------------------------------------------
+# The clock
+# ---------------------------------------------------------------------------
+def test_real_time_tracks_the_wall_clock():
+    c = L.SkyClock(1.0)
+    a = c.now()
+    time.sleep(0.30)
+    assert 0.2 < (c.now() - a).total_seconds() < 0.8
+
+
+def test_a_compressed_rate_runs_fast():
+    c = L.SkyClock(3600.0)
+    a = c.now()
+    time.sleep(0.30)
+    walked = (c.now() - a).total_seconds()
+    assert 700 < walked < 2200          # ~0.3 s * 3600, loose for a busy box
+
+
+def test_changing_speed_does_not_move_the_sky():
+    """Bug 4: re-anchor, don't recompute from the original anchor."""
+    c = L.SkyClock(1.0)
+    time.sleep(0.20)
+    before = c.now()
+    c.set_rate(8640.0)
+    assert abs((c.now() - before).total_seconds()) < 5.0
+
+
+def test_pause_holds_and_resumes_where_it_stopped():
+    c = L.SkyClock(3600.0)
+    c.set_paused(True)
+    a = c.now()
+    time.sleep(0.25)
+    assert c.now() == a
+    c.set_paused(False)
+    time.sleep(0.20)
+    assert c.now() > a
+
+
+def test_scrub_pins_to_an_offset_from_the_real_now():
+    c = L.SkyClock(1.0)
+    c.scrub(-12 * 3600)
+    assert -12.02 < c.seconds_from_now() / 3600.0 < -11.98
+    c.release()
+    assert c.offset is None
+
+
+def test_now_comes_back_to_now():
+    c = L.SkyClock(8640.0)
+    c.scrub(6 * 3600)
+    c.reset_to_now()
+    assert abs(c.seconds_from_now()) < 1.0
+    assert not c.paused
+
+
+# ---------------------------------------------------------------------------
+# The frame
+# ---------------------------------------------------------------------------
+def test_a_frame_agrees_with_ephem(model):
+    """The panel is only worth animating if it is right."""
+    when = L.SkyClock().now()
+    f = model.frame(when)
+
+    obs = ephem.Observer()
+    obs.lat, obs.lon = str(model.lat), str(model.lon)
+    obs.elevation, obs.pressure = 0, 0
+    obs.date = ephem.Date(when)
+    sun = ephem.Sun()
+    sun.compute(obs)
+
+    assert f['sun_alt'] == pytest.approx(np.degrees(float(sun.alt)), abs=1e-6)
+    assert f['sun_az'] == pytest.approx(np.degrees(float(sun.az)) % 360, abs=1e-6)
+
+
+def test_the_southern_sky_reads_mirrored():
+    south = L.SkyModel("-33.9/151.2")
+    assert south.is_southern
+    assert south.plot_az(90.0) == pytest.approx(90.0)      # E stays E
+    assert south.plot_az(0.0) == pytest.approx(180.0)      # N and S swap
+
+
+def test_identical_inputs_reuse_the_same_glyphs(model):
+    """Bug 1, at its root: the memo has to return the object, not rebuild it."""
+    args = (20.0, -30.0, 42.0, False, 15.0, None, None)
+    model._glyph_cache.clear()
+    first = model._glyphs(*args)
+    assert model._glyphs(*args) is first
+
+
+def test_the_glyph_memo_actually_hits(model):
+    """Bug 1: the regression that made a cache cost 73 ms a frame.
+
+    Counted as buckets-per-frame rather than an exact total on purpose. The key
+    quantizes altitude, so a walk that happens to straddle a bucket edge
+    legitimately builds a second entry — what must never come back is the old
+    behavior of a fresh entry for EVERY frame, whatever the clock says.
+    """
+    when = L.SkyClock().now()
+    model._glyph_cache.clear()
+    for i in range(12):
+        model.frame(when + timedelta(minutes=i))
+    assert len(model._glyph_cache) <= 3, "the memo is turning over per frame"
+
+
+def test_a_frame_is_cheap_once_warm(model):
+    """The whole design rests on this: the astronomy is free, the drawing is
+    what costs. If frame() creeps back into the tens of milliseconds, the memo
+    has broken again."""
+    when = L.SkyClock().now()
+    model.frame(when)                                  # warm the day + glyphs
+    t = time.time()
+    for i in range(20):
+        model.frame(when + timedelta(seconds=3 * i))
+    per_frame = (time.time() - t) / 20
+    assert per_frame < 0.020, f"{per_frame*1000:.1f} ms per frame"
+
+
+def test_the_day_cache_is_per_day_not_per_frame(model):
+    when = L.SkyClock().now()
+    model._day_cache.clear()
+    model.frame(when)
+    model.frame(when + timedelta(minutes=30))
+    assert len(model._day_cache) == 1                  # same local day, one entry
+    model.frame(when + timedelta(days=1))
+    assert len(model._day_cache) == 2
+
+
+def test_tracks_and_chips_come_through(model):
+    f = model.frame(L.SkyClock().now())
+    assert f['sun_segments'] and f['moon_segments']
+    assert len(f['labels']) == 8 and len(f['moon_labels']) == 8
+    assert len(f['highs']) == 2                        # Sun high, Moon high
+    assert all(len(h) == 4 for h in f['highs'])
+
+
+def test_the_readout_names_the_twilight_stage(model):
+    f = model.frame(L.SkyClock().now())
+    r = L._readout(model, f)
+    assert r['stage'] in ("Day", "Civil twilight", "Nautical twilight",
+                          "Astronomical twilight", "Night")
+    assert r['tzname'] == model.tzname
+
+
+# ---------------------------------------------------------------------------
+# Layout and resolution
+# ---------------------------------------------------------------------------
+def test_the_panel_fills_its_box():
+    w, h, dpi = L.render_size(1280, 860)
+    assert (w, h) == (1280, 860)
+    assert dpi == pytest.approx(min(1280 / L.NOMINAL_W_IN, 860 / L.NOMINAL_H_IN))
+
+
+def test_resolution_is_capped_at_1080p():
+    """Bug 3: a 4K window must not ask for a 4K frame."""
+    w, h, _dpi = L.render_size(3840, 2160)
+    assert (w, h) == L.MAX_RENDER_PX == (1920, 1080)
+
+
+def test_type_scales_with_the_panel_not_against_it():
+    """Bug 3: dpi rises with the box, so a point stays the same fraction of the
+    sky and the big panel is the small one, sharper — not the same sky with
+    smaller labels."""
+    _w1, _h1, dpi_small = L.render_size(760, 620)
+    _w2, _h2, dpi_big = L.render_size(1900, 1010)
+    assert dpi_big > dpi_small * 1.5
+
+
+def _rect_aspect(px_w, px_h):
+    from matplotlib.figure import Figure
+    _w, _h, dpi = L.render_size(px_w, px_h)
+    fig = Figure(figsize=(_w / dpi, _h / dpi), dpi=dpi)
+    x, y, w, h = L.dome_rect(fig)
+    fw, fh = fig.get_size_inches()
+    return (h * fh) / (w * fw), (x, y, w, h)
+
+
+def test_the_dome_axes_carries_the_domes_own_aspect():
+    """Bug 2: DOME_TILT, or the ellipse floats in dead canvas."""
+    for box in ((760, 620), (900, 1000), (1900, 1010), (3840, 2160)):
+        aspect, _rect = _rect_aspect(*box)
+        assert aspect == pytest.approx(astro.DOME_TILT, abs=0.005), box
+
+
+def test_a_wide_frame_gives_the_dome_the_whole_height():
+    """A maximized 16:9 window should not reserve a legend strip it can spend on
+    sky — the flat ellipse leaves its own corners free for the legend."""
+    _aspect, (_x, _y, _w, h) = _rect_aspect(1900, 1010)
+    assert h > 0.9
+
+
+def test_a_tall_frame_leaves_the_legend_its_strip():
+    _aspect, (_x, y, _w, _h) = _rect_aspect(900, 1000)
+    assert y > 0.1                                     # clear space underneath
+
+
+def test_the_rect_stays_inside_the_figure():
+    for box in ((760, 620), (900, 1000), (1900, 1010), (400, 900)):
+        _a, (x, y, w, h) = _rect_aspect(*box)
+        assert x >= -1e-9 and y >= -1e-9
+        assert x + w <= 1.0 + 1e-9 and y + h <= 1.0 + 1e-9, box
+
+
+# ---------------------------------------------------------------------------
+# The window and the button
+# ---------------------------------------------------------------------------
+from PyQt6.QtCore import QTimer, QEventLoop                    # noqa: E402
+from PyQt6.QtWidgets import QApplication                       # noqa: E402
+
+_app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+
+def _settle(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+@pytest.fixture(scope="module")
+def live():
+    """One window, opened once — it starts a render thread."""
+    win = L.LiveSkyWindow()
+    win.start("KATL")
+    _settle(3000)
+    yield win
+    win.close()
+    _settle(400)
+
+
+def test_the_thread_produces_frames(live):
+    assert live._renderer.isRunning()
+    pm = live._view.pixmap()
+    assert pm is not None and pm.width() > 200
+
+
+def test_the_clock_ticks_off_the_ui_timer_not_off_frames(live):
+    """At real time the sky is redrawn every two seconds; the seconds display
+    must not stutter along with it."""
+    first = live._clocklab.text()
+    _settle(1200)
+    assert live._clocklab.text() != first
+    assert live.model.tzname in live._clocklab.text()
+
+
+def test_the_readout_names_the_bodies(live):
+    txt = live._readlab.text()
+    assert "Sun" in txt and "Moon" in txt and "Planets up:" in txt
+
+
+def test_the_speed_control_sets_both_rate_and_frame_budget(live):
+    live._rate.setCurrentIndex(4)                      # 1 day / 10 s
+    _settle(150)
+    assert live.clock.rate == L.RATES[4][1]
+    assert live._renderer.target_fps == L.RATES[4][2]
+    live._rate.setCurrentIndex(0)
+    _settle(150)
+    assert live._renderer.target_fps == L.RATES[0][2]
+
+
+def test_pause_and_now_drive_the_clock(live):
+    live._toggle_play()
+    assert live.clock.paused and "Play" in live._play.text()
+    live._toggle_play()
+    assert not live.clock.paused
+    live._scrub_start(); live._on_scrub(-600); live._scrub_end()
+    assert live.clock.seconds_from_now() < -3000
+    live._on_now()
+    assert abs(live.clock.seconds_from_now()) < 5
+
+
+def test_closing_stops_the_thread():
+    """A render thread outliving its window is a core burnt for nothing."""
+    win = L.LiveSkyWindow()
+    win.start("KATL")
+    _settle(1200)
+    renderer = win._renderer
+    win.close()
+    _settle(600)
+    assert win._renderer is None
+    assert not renderer.isRunning()
+
+
+def test_the_gui_button_opens_and_reuses_one_window():
+    import frostbyte_gui
+    app_win = frostbyte_gui.WeatherLauncherApp()
+    _settle(1500)
+    try:
+        app_win.astro_loc.setText("KATL")
+        app_win.on_run_live_sky()
+        _settle(1500)
+        first = app_win._live_sky
+        assert first.isVisible()
+        assert first.model.slug == "KATL"
+
+        # A second location re-points the SAME window: another would mean
+        # another render thread behind it.
+        app_win.astro_loc.setText("PHNL")
+        app_win.on_run_live_sky()
+        _settle(1500)
+        assert app_win._live_sky is first
+        assert app_win._live_sky.model.slug == "PHNL"
+    finally:
+        if getattr(app_win, "_live_sky", None) is not None:
+            app_win._live_sky.close()
+        _settle(400)
+
+
+def test_a_comma_separated_lat_lon_is_accepted():
+    """The Astro box takes "34.1, -84.8" as well as "34.1/-84.8"."""
+    import frostbyte_gui
+    app_win = frostbyte_gui.WeatherLauncherApp()
+    _settle(1200)
+    try:
+        app_win.astro_loc.setText("-33.9, 151.2")
+        app_win.on_run_live_sky()
+        _settle(1500)
+        assert app_win._live_sky.model.is_southern
+        assert app_win._live_sky.model.lat == pytest.approx(-33.9)
+    finally:
+        if getattr(app_win, "_live_sky", None) is not None:
+            app_win._live_sky.close()
+        _settle(400)
