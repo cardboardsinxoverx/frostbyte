@@ -298,6 +298,206 @@ def test_sector_pick_walks_the_map_to_the_level_that_draws_it():
     assert "no fixed box" in panel._sel_note("goes_east_fd", "Full Disk")
 
 
+def test_the_drilled_in_frame_is_sharper_than_the_level_above_it():
+    """The framing arithmetic behind the drill-in, on its own.
+
+    The point of reframing on one box is RESOLUTION, not magnification: the
+    region views run at 24 px/deg while SLIDER's deepest CONUS tiles are the
+    2 km ABI grid (~55 px/deg) and RainViewer's are about 1 km, so a sector-sized
+    frame has to come out well above 24 or the drill-in bought nothing."""
+    box = [-88.0, -79.5, 24.0, 31.5]                # Florida, 8.5 x 7.5 deg
+    frame = sector_map.zoom_frame(box)
+    assert frame[0] < box[0] and frame[1] > box[1]   # padded on every side
+    assert frame[2] < box[2] and frame[3] > box[3]
+    assert sector_map._box_frac_inside(box, frame) == 1.0
+    ppd = sector_map.zoom_ppd(frame)
+    assert ppd > 24.0                                # sharper than the region
+    assert ppd <= sector_map._ZOOM_PPD_CEIL          # and capped
+
+    # Clamped off the poles and the dateline, like the region frames.
+    polar = sector_map.zoom_frame([170.0, 179.5, 78.0, 84.8])
+    assert polar[1] <= 179.9 and polar[3] <= 85.0
+
+    # A box that IS the frame is declined -- drilling in would spend a loop's
+    # worth of requests to hand back the picture already on screen.
+    assert not sector_map.zoom_is_worth_it([-100.0, -80.0, 30.0, 40.0],
+                                          [-101.0, -79.0, 29.5, 40.5])
+    assert sector_map.zoom_is_worth_it(box, [-126.0, -62.0, 21.0, 53.0])
+
+
+def test_an_unarmed_pick_drills_into_the_zone():
+    """Generate-on-pick OFF means the click was a look, not a render order, so
+    the map drills into the zone that was clicked: reframed on that sector's own
+    box, with the loop refetched there. Lighting a Florida-sized box inside a
+    CONUS-wide frame left the sector you asked about a couple hundred pixels
+    wide on a map that never moved. Armed, nothing moves -- that pick is on its
+    way out to a render.
+
+    Offline here: the rebuild and its framing are what this pins, and the fetch
+    it kicks off is deferred (the panel has never been shown)."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    # Stand in for the GUI: a pick goes out to the card's combos, which sync
+    # straight back into the panel. Wired here because the walk that sync does
+    # (and skips mid-pick) is part of what this pins.
+    panel._on_picked_cb = lambda info: panel.show_sector(info["key"],
+                                                         info["label"])
+    panel.show_sector("composite_conus", "CONUS")   # the page that draws them
+    region_ppd = panel._geo_panel.ppd
+    assert panel._zoom is None
+
+    panel.generate_chk.setChecked(True)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom is None                      # armed: the map holds still
+    assert panel._geo_panel.ppd == region_ppd
+
+    panel.generate_chk.setChecked(False)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom[0] == "composite_se"
+    box = panel.extents["composite_se"]
+    assert panel._geo_panel.extent == sector_map.zoom_frame(box)
+    assert panel._geo_panel.ppd > region_ppd        # the whole point
+    # Only the box drilled into rides on the frame: a neighbour hanging over the
+    # edge would drag the fit back out past it.
+    assert panel._drawn_keys == {"composite_se"}
+    assert panel._region == "CONUS"                 # the level above is intact
+    assert "drilled in" in panel.crumb.text()
+    assert panel.back_btn.text() == "← CONUS"
+    assert "drilled in" in panel.preview_cap.text()
+
+    # The combo moving to a sector this frame doesn't draw steps back out to the
+    # page that does, rather than lighting a box off screen.
+    panel.show_sector("composite_ne", "SPC: Northeast")
+    assert panel._zoom is None and panel._region == "CONUS"
+
+    # Back walks the levels: drilled-in frame -> region -> index.
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom is not None
+    panel.go_back()
+    assert panel._zoom is None and panel._region == "CONUS"
+    panel.go_back()
+    assert panel._region is None
+
+    # No box to drill into (a full disk, a floater that isn't scanning): the
+    # map says so instead of reframing on a guess.
+    panel.show_sector("composite_conus", "CONUS")
+    panel.on_pick("goes_east_fd", "Full Disk")
+    assert panel._zoom is None
+    assert "no fixed box" in panel.preview_cap.text()
+
+
+def test_a_pick_with_no_frame_to_drill_into_magnifies_what_is_drawn():
+    """The fallback under the drill-in. A box that is most of the map already is
+    declined by enter_zoom -- refetching it would spend a whole loop to hand
+    back the same picture -- so the pick magnifies the frames already draped
+    instead: a view transform, no fetch, animation still stepping, Fit the way
+    back out."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.generate_chk.setChecked(False)
+    panel.show_sector("composite_se", "SPC: Southeast")
+    panel.on_pick("composite_se", "SPC: Southeast")   # drill in
+    assert panel._zoom is not None
+    assert panel.view._fitted                         # the frame IS the sector
+
+    # Picking it AGAIN from inside its own frame: nothing to drill, and the box
+    # fills the frame, so this is the magnify path declining to do anything
+    # silly rather than refetching.
+    before = panel._geo_panel.extent
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._geo_panel.extent == before
+
+    # And on a page where the pick has a box that is only part of the map, but
+    # no frame of its own to fetch (a live floater), the view magnifies.
+    panel.go_back()
+    rect = panel._box_item("composite_se").sceneBoundingRect()
+    assert panel.view.zoom_to_rect(rect)
+    assert not panel.view._fitted
+    seen = panel.view.mapToScene(panel.view.viewport().rect()).boundingRect()
+    assert seen.contains(rect.center())
+    assert seen.width() < panel.scene.itemsBoundingRect().width()
+
+
+def test_the_frame_on_screen_bridges_the_refetch():
+    """Reframing the map used to blank it for as long as the fetch took, which
+    for a click that means "show me that zone" reads as the click having broken
+    something. So the frame that was up is cropped into the new one and draped
+    immediately, and the caption owns up to being a stand-in.
+
+    Its identity is checked, not just its geometry: a bird or product switch
+    reframes too, and the old sky must not stand in for the new one."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.show_sector("composite_conus", "CONUS")
+    src = panel._geo_panel
+    img = QImage(600, 300, QImage.Format.Format_RGBA8888)
+    img.fill(QColor(10, 200, 250))
+    panel._anim_frames = [([(src, img)], "GOES · GeoColor · 05:00 UTC",
+                           ("GOES · GeoColor", "05:00 UTC"))]
+    panel._anim_idx = 0
+
+    panel.generate_chk.setChecked(False)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    drilled = panel._geo_panel
+    assert drilled is not src
+    assert drilled._img_qimg is not None            # weather, not a blank map
+    # Cropped to the ground the new frame covers, not stretched from the whole
+    # old one: the crop is as much narrower than 600 px as the frame is than the
+    # region it came out of.
+    want = round(600 * (drilled.extent[1] - drilled.extent[0])
+                 / (src.extent[1] - src.extent[0]))
+    assert abs(drilled._img_qimg.width() - want) <= 2
+    assert "refetching" in panel.preview_cap.text()
+
+    # A product switch between the capture and the drape retires the stand-in.
+    panel.go_back()
+    panel._anim_frames = [([(panel._geo_panel, img)], "cap", None)]
+    panel._anim_idx = 0
+    panel._capture_bridge()
+    panel.set_product("14", refresh=False)
+    assert not panel._drape_bridge(panel._geo_panel)
+
+
+def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
+    """Same rule on the radar side, where the smaller zone is usually a
+    sub-sector cell. Those route through the custom-extent path (picked_key is
+    '__custom__', the box rides picked_extent), so the drill-in has to work off
+    the extent rather than off a key with a box in the catalog."""
+    panel = sector_map.RadarMapPanel(None)
+    _nav_panels.append(panel)
+    panel.generate_chk.setChecked(False)
+    panel.grid_combo.setCurrentIndex(2)             # 3x3 cells on the SPC boxes
+    cells = len(panel._quads)
+    assert cells
+    key = next(iter(panel._quads))
+    quad = panel._quads[key]
+    index_ppd = panel._main.ppd
+
+    panel.on_pick(key, panel._quad_labels[key])
+    assert panel._zoom[0] == "__custom__"
+    assert panel._zoom[2] == [round(v, 2) for v in quad]
+    assert panel._main.extent == sector_map.zoom_frame(panel._zoom[2])
+    assert panel._main.ppd > index_ppd
+    assert "drilled in" in panel.crumb.text()
+    assert "drilled in" in panel.preview_cap.text()
+    # A 3x3 of a 3x3 cell is not a view anyone asked for.
+    assert not panel.grid_combo.isEnabled()
+
+    # Back out to the level it came from, cells and all -- changing level used
+    # to drop every one of them while the combo still read "3x3 grid".
+    panel.go_back()
+    assert panel._zoom is None and panel._scope == "us"
+    assert len(panel._quads) == cells
+    assert panel.grid_combo.isEnabled()
+
+    # A whole mosaic is most of the map already: declined, and the pick falls
+    # back to framing the mosaic itself, whole.
+    panel.on_pick("conus", "CONUS")
+    assert panel._zoom is None
+    seen = panel.view.mapToScene(panel.view.viewport().rect()).boundingRect()
+    assert seen.contains(panel._main.rect_for(panel._mrms_extents["conus"]))
+
+
 def test_a_box_that_runs_past_the_limb_still_gets_the_part_it_can_see():
     """Partly off the disk is not off the disk. _geos_frac_box returning None
     is the caller's "no imagery" signal, and the continental views all run past

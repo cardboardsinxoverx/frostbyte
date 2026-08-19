@@ -11,14 +11,16 @@ stack heavily), wheel zooms, middle-drag pans.
 The satellite + radar pickers also exist as always-on embedded panels
 (SatSectorMapPanel / RadarMapPanel) for the GUI's Satellite & Radar tab:
 same scene, but picks fire a callback instead of closing, live fetches wait
-for first show, and there is no separate preview pane — the live imagery IS
-the map. SLIDER tiles are warped out of the geostationary plane, EUMETView WMS
-frames come back already on it (the Meteosat birds — CIRA's Meteosat feeds are
-frozen, see fetch_eumetview_map), and RainViewer mosaics are resampled off Web
-Mercator, all onto each MapPanel's own extent — so every sector box is drawn
-over the weather it would actually capture. The geography goes back on top as a
-transparent coastline layer, and the caption line under the map carries the
-source, the timestamp and any attribution.
+for first show, there is no separate preview pane — the live imagery IS the
+map — and, with Generate-on-pick off, a pick drills the map into the zone it
+named (reframed on that box, loop refetched at its own extent) instead of only
+lighting its box. SLIDER tiles are warped out of the geostationary plane, EUMETView WMS frames come back already on it (the Meteosat
+birds — CIRA's Meteosat feeds are frozen, see fetch_eumetview_map), and
+RainViewer mosaics are resampled off Web Mercator, all onto each MapPanel's own
+extent — so every sector box is drawn over the weather it would actually
+capture. The geography goes back on top as a transparent coastline layer, and
+the caption line under the map carries the source, the timestamp and any
+attribution.
 
 Sector geometry is NOT duplicated here: the lat/lon boxes are AST-extracted
 straight out of sat.py (CUSTOM_REGIONS / HEMISPHERE_REGIONS / WEST_HEMI_REGIONS
@@ -50,9 +52,10 @@ import time
 from collections import OrderedDict
 from io import BytesIO
 
-from PyQt6.QtCore import Qt, QRectF, QPointF, QObject, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QPen, QPixmap, QFont, QFontMetricsF,
-                        QCursor, QPainterPath, QPolygonF)
+from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
+                          pyqtSignal)
+from PyQt6.QtGui import (QBrush, QColor, QPainter, QPen, QPixmap, QFont,
+                        QFontMetricsF, QCursor, QPainterPath, QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
@@ -401,6 +404,53 @@ def _box_frac_inside(box, region):
     ox = max(0.0, min(box[1], region[1]) - max(box[0], region[0]))
     oy = max(0.0, min(box[3], region[3]) - max(box[2], region[2]))
     return (ox * oy) / max(1e-9, (box[1] - box[0]) * (box[3] - box[2]))
+
+
+# ---------------------------------------------------------------------------
+# The drilled-in level: one box's own frame.
+#
+# A pick with Generate-on-pick off reframes the map on that box and refetches
+# the loop there, and SIZING it is the whole trick. The region views run at
+# 24 px/deg -- COARSER than the imagery draped on them: SLIDER's deepest CONUS
+# tiles are the 2 km ABI grid (~55 px/deg at mid-latitudes) and RainViewer's are
+# about 1 km, so a sector drawn 8 deg wide inside a 60-deg region frame throws
+# away more than half the detail the feeds already published. Reframing on the
+# box recovers it -- and costs FEWER tiles, not more: the block covering a small
+# extent at the deepest zoom is smaller than the one that covered the region
+# (the zoom clamps in _slider_block / _rv_zoom_for do the rest).
+_ZOOM_TARGET_PX = 1200.0     # panel width a drilled-in frame aims for
+# px/deg ceiling. Past roughly 4x the native pixel the extra output is pure
+# upsampling, and the basemap PNG (and its coastline overlay) are rendered at
+# this same density, so it is what a tight box pays for.
+_ZOOM_PPD_CEIL = 240.0
+_ZOOM_PAD_FRAC = 0.08        # air around the box, so what you drilled into is
+                             # not flush against the edge of the frame
+
+
+def zoom_frame(box, pad_frac=_ZOOM_PAD_FRAC):
+    """Map extent for a drilled-in view of `box`: padded, and clamped off the
+    poles and the dateline the same way the region frames are."""
+    lon0, lon1, lat0, lat1 = (float(v) for v in box[:4])
+    px = max(0.2, (lon1 - lon0) * pad_frac)
+    py = max(0.2, (lat1 - lat0) * pad_frac)
+    return [max(-179.9, lon0 - px), min(179.9, lon1 + px),
+            max(-85.0, lat0 - py), min(85.0, lat1 + py)]
+
+
+def zoom_ppd(extent):
+    """px/deg for a drilled-in frame -- about _ZOOM_TARGET_PX wide, capped."""
+    span = max(0.25, float(extent[1]) - float(extent[0]))
+    return min(_ZOOM_PPD_CEIL, max(6.0, _ZOOM_TARGET_PX / span))
+
+
+def zoom_is_worth_it(box, frame, thresh=0.85):
+    """False when `box` is most of `frame` already: drilling in would hand back
+    the same picture with a Back button over it, and spend a whole loop's worth
+    of requests doing it."""
+    if not frame:
+        return True
+    return not ((box[1] - box[0]) >= thresh * (frame[1] - frame[0])
+                and (box[3] - box[2]) >= thresh * (frame[3] - frame[2]))
 
 
 def group_sectors_by_region(geo, regions=None):
@@ -1319,7 +1369,12 @@ class SectorMapView(QGraphicsView):
         self._fitted = False
         self._rubber = None          # shift-drag box (custom extents)
         self._rubber_a = QPointF()
-        self.setRenderHints(self.renderHints())
+        # Interpolate the drape when the view is magnified past the raster it
+        # was fetched at. The imagery IS the map here and zooming deliberately
+        # upscales rather than re-fetching (see _MapImageryMixin), so without
+        # this a zoomed loop reads as blocks of flat color instead of cloud.
+        self.setRenderHints(self.renderHints()
+                            | QPainter.RenderHint.SmoothPixmapTransform)
         self.setBackgroundBrush(QBrush(QColor(PAL["inset"])))
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setMouseTracking(True)
@@ -1331,6 +1386,28 @@ class SectorMapView(QGraphicsView):
         self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
         self._set_fitted(True)
         self._notify_zoom()
+
+    def zoom_to_rect(self, rect, pad_frac=0.06):
+        """Frame `rect` (scene coords) instead of the whole scene. Returns
+        whether it actually zoomed.
+
+        A box that is most of the map already gets the fitted view instead: the
+        two framings are the same picture, and the one that leaves ⤢ Fit lit
+        makes the button look broken (it undoes nothing).
+        """
+        if rect is None or rect.isEmpty():
+            return False
+        full = self.scene().itemsBoundingRect()
+        if (not full.isEmpty() and rect.width() >= 0.85 * full.width()
+                and rect.height() >= 0.85 * full.height()):
+            self.fit_all()
+            return False
+        px, py = rect.width() * pad_frac, rect.height() * pad_frac
+        self.fitInView(rect.adjusted(-px, -py, px, py),
+                       Qt.AspectRatioMode.KeepAspectRatio)
+        self._set_fitted(False)
+        self._notify_zoom()
+        return True
 
     def _set_fitted(self, val):
         """Assign _fitted, announcing real transitions to whoever is watching
@@ -1647,6 +1724,9 @@ class _BaseMapDialog(QDialog):
         self.picked_label = None
         self.picked_extent = None     # set only by custom picks (quadrants/drawn)
         self.allow_custom_drag = False
+        # (key, label, box) of the box the map is drilled into, or None. Only
+        # the satellite and radar pickers have this level; see enter_zoom.
+        self._zoom = None
         self._hint = _HINT
         self.resize(1180, 820)
         # Own background always (the GUI stylesheet doesn't cover QDialog);
@@ -1679,7 +1759,9 @@ class _BaseMapDialog(QDialog):
         self.crumb_row.setSpacing(6)
         self.back_btn = QPushButton("← Regions")
         self.back_btn.setToolTip("Back to the region index for this bird")
-        self.back_btn.clicked.connect(lambda: self.enter_region(None))
+        # ONE handler for every level, because there are three now: a drilled-in
+        # sector steps out to the region it came from, a region to its index.
+        self.back_btn.clicked.connect(self.go_back)
         self.back_btn.hide()
         self.crumb = QLabel("")
         self.crumb.setStyleSheet(f"color:{PAL['muted']}; font-size:12px;")
@@ -1806,6 +1888,23 @@ class _BaseMapDialog(QDialog):
     def enter_region(self, name):
         """Open a region's own view (None returns to the index). Only the
         satellite picker has regions; everything else ignores it."""
+
+    def enter_zoom(self, key, label=None, extent=None):
+        """Drill into ONE box: reframe the map on it and refetch the imagery at
+        its own extent. Returns whether it drilled in. Only the satellite and
+        radar pickers have a level under their regions; everything else
+        declines and the caller falls back to magnifying what is drawn."""
+        return False
+
+    def exit_zoom(self):
+        """Back out of a drilled-in frame to the level it was opened from."""
+
+    def go_back(self):
+        """One level out: the drilled-in frame first, then the region."""
+        if self._zoom is not None:
+            self.exit_zoom()
+            return
+        self.enter_region(None)
 
     def _mark_side_selected(self, key, keep=False):
         """Mark `key`'s row. `keep` marks it without clearing the others — the
@@ -3656,6 +3755,77 @@ class _MapImageryMixin:
                                    self._img_token)
         self._gate("imagery", _go)
 
+    # -- bridge drape: weather on the map while the new frame is fetched ----
+    # Reframing the map (into a region, into a drilled-in sector) used to blank
+    # it for as long as the fetch took -- a few seconds warm, half a minute cold
+    # on a 24-frame loop -- and for a click that means "show me that zone" a
+    # blank map reads as the click having broken something. So the frame that
+    # was on screen bridges the gap: one QImage crop of the ground the new frame
+    # covers, at the old frame's resolution, replaced the moment the sharp loop
+    # lands. It is a stand-in, and the caption says so.
+    def _capture_bridge(self):
+        """Remember the frame on screen. Called from the rebuild, BEFORE
+        scene.clear() takes the panels (and their drapes) away."""
+        self._bridge = None
+        frames = getattr(self, "_anim_frames", None)
+        idx = getattr(self, "_anim_idx", 0)
+        if not frames or not (0 <= idx < len(frames)):
+            return
+        frame = frames[idx]
+        if not isinstance(frame, tuple) or not frame:
+            return
+        cap = frame[1] if len(frame) > 1 else ""
+        bar = frame[2] if len(frame) > 2 else None
+        host = getattr(self, "_geo_panel", None) or getattr(self, "_main", None)
+        for panel, qimg in (frame[0] or []):
+            if panel is host and qimg is not None:
+                self._bridge = (self._bridge_identity(), list(panel.extent),
+                                qimg, cap, bar)
+                return
+
+    def _bridge_identity(self):
+        """What the remembered frame IS (bird, product…) — a rebuild that
+        changed it must not drape the old imagery under the new one's name."""
+        return ()
+
+    def _drape_bridge(self, panel):
+        """Put the remembered frame's crop of `panel`'s extent up now, and say
+        in the caption that the real one is still coming. Returns whether it
+        draped anything."""
+        b, self._bridge = getattr(self, "_bridge", None), None
+        if not b or panel is None or getattr(panel, "_cancelled", False):
+            return False
+        # A cache hit beat us to it (backing into a frame visited minutes ago):
+        # that drape is the real thing at full resolution, not a stand-in.
+        if getattr(panel, "_img_qimg", None) is not None:
+            return False
+        ident, src, qimg, cap, bar = b
+        if ident != self._bridge_identity():
+            return False
+        e = list(panel.extent)
+        if _box_frac_inside(e, src) < 0.999:
+            return False              # the new frame reaches past what we hold
+        sw, sh = qimg.width(), qimg.height()
+        if sw < 8 or sh < 8:
+            return False
+        fx = sw / max(1e-9, src[1] - src[0])
+        fy = sh / max(1e-9, src[3] - src[2])
+        crop = qimg.copy(QRect(int(round((e[0] - src[0]) * fx)),
+                               int(round((src[3] - e[3]) * fy)),
+                               max(1, int(round((e[1] - e[0]) * fx))),
+                               max(1, int(round((e[3] - e[2]) * fy)))))
+        if crop.isNull():
+            return False
+        # set_imagery scales it to the panel's own grid (smoothly), so a crop
+        # that is now a third of the pixels the frame wants is soft rather than
+        # blocky -- which is the right way for a stand-in to look.
+        panel.set_imagery(crop)
+        if bar:
+            panel.set_databar(*bar)
+        if cap:
+            self._set_caption(base=f"{cap}  ·  refetching at this zoom…")
+        return True
+
     def _cancel_pending(self):
         """Drop a settling fetch that a newer request has overtaken. Without
         this its closure would land minutes later holding a superseded product
@@ -3954,6 +4124,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._meso_inflight = None    # bird whose floaters are being located
         self._geo_panel = None
         self._region = None           # None = the region index, else its name
+        self._drawn_keys = set()      # sector boxes actually on the map now
         self._regions, self._loose = OrderedDict(), {}
         self._meso_data, self._meso_at, self._meso_bird = None, 0.0, None
         self._install_caption()
@@ -4007,6 +4178,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         for p in getattr(self, "_live_map_panels", []):
             p._cancelled = True
         self._live_map_panels = []
+        self._capture_bridge()       # before the drape goes with the scene
         self.scene.clear()
         self._clear_side()
         self._side_buttons = {}
@@ -4028,8 +4200,21 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # composite's three sectors are all Atlantic) — open it outright.
         if self._region is None and len(self._regions) == 1 and not self._loose:
             self._region = next(iter(self._regions))
+        # A sector the new bird doesn't carry can't be the drilled-in frame.
+        if self._zoom is not None and self._zoom[0] not in geo:
+            self._zoom = None
 
-        if self._region:
+        boxes = {}
+        if self._zoom is not None:
+            extent = zoom_frame(self._zoom[2])
+            # Only what fits ENTIRELY in this frame rides on it. A neighbor
+            # hanging over the edge would drag the scene bounds — and the fit
+            # with them — back out past the sector you drilled into; the side
+            # list still carries the whole level, so the one next door is one
+            # click away either way.
+            boxes = {k: v for k, v in geo.items()
+                     if _box_frac_inside(v[1], extent) >= 0.999}
+        elif self._region:
             members = self._regions[self._region]
             extent = region_extent(members)
             boxes = dict(members)
@@ -4037,9 +4222,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             extent = self._index_extent(bird, geo)
             boxes = dict(self._loose)     # region tiles are added after the map
         if geo:
-            ppd = max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
+            ppd = (zoom_ppd(extent) if self._zoom is not None else
+                   max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0]))))
             self._geo_panel = MapPanel(self.scene, self, extent, boxes, ppd)
-            if not self._region:
+            self._drawn_keys = set(boxes)
+            if not self._region and self._zoom is None:
                 for name, members in self._regions.items():
                     rext = region_extent(members, pad=0.0)
                     self.scene.addItem(
@@ -4087,29 +4274,76 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         # have not moved in those few seconds, so re-locate only what's stale.
         meso_fresh = (time.monotonic() - getattr(self, "_meso_at", 0.0)
                       <= self._STALE_S and self._meso_bird == bird)
-        if self._meso_labels and self._geo_panel is not None and not self._region:
+        if self._meso_labels and self._geo_panel is not None \
+                and not self._region and self._zoom is None:
             if meso_fresh:
                 self._draw_meso_boxes(bird)
             else:
                 self._start_meso_fetch(bird)
 
         self._start_bird_preview(bird)
+        # Last, so the fetch it stands in for has already named itself in the
+        # caption: whatever was on screen, cropped to the new frame.
+        self._drape_bridge(self._geo_panel)
 
     # -- region drill-down -------------------------------------------------
     def enter_region(self, name):
         """Open `name`'s own view, or return to the index when None. The rebuild
         reframes the map, refetches imagery at the region's extent and refills
-        the side list; the bird's own combos are untouched."""
+        the side list; the bird's own combos are untouched.
+
+        A drilled-in frame is a level BELOW this one, so it always goes: asking
+        for the region you are already drilled inside means the region view."""
         if name is not None and name not in getattr(self, "_regions", {}):
             return
-        if name == self._region:
+        if name == self._region and self._zoom is None:
             return
+        self._zoom = None
         self._region = name
         self._rebuild()
 
+    # -- the level under the regions: one sector's own frame ----------------
+    def enter_zoom(self, key, label=None, extent=None):
+        """Drill into ONE sector: reframe on its own box and refetch the loop
+        there, at a resolution the feeds can actually feel (see zoom_ppd).
+
+        Declines — returns False, and the caller magnifies what is drawn instead
+        — for a sector with no fixed box (the full disks, the hemispheres, the
+        live floaters, whose footprint moves and would fight the frame) and for
+        one that is most of the current frame already. `extent` is ignored here:
+        a satellite sector's box is the catalog's, never a drawn one."""
+        geo = getattr(self, "_all_geo", {})
+        if key not in geo:
+            return False
+        if self._zoom is not None and self._zoom[0] == key:
+            return True                    # already drilled into this one
+        box = list(geo[key][1])
+        panel = self._geo_panel
+        if panel is not None and not zoom_is_worth_it(box, list(panel.extent)):
+            return False
+        self._zoom = (key, label or geo[key][0], box)
+        self._rebuild()
+        return True
+
+    def exit_zoom(self):
+        """Back out to the level the drilled-in frame was opened from."""
+        if self._zoom is None:
+            return
+        self._zoom = None
+        self._rebuild()
+
     def _update_crumb(self, bird):
-        self.back_btn.setVisible(bool(self._region))
-        if self._region:
+        self.back_btn.setVisible(bool(self._region) or self._zoom is not None)
+        if self._zoom is not None:
+            # Back goes to the level this frame was opened from, and says so.
+            self.back_btn.setText(f"← {self._region}" if self._region
+                                  else "← Regions")
+            trail = f"{self._region}  ▸  " if self._region else ""
+            self.crumb.setText(
+                f"{bird}  ▸  {trail}{self._zoom[1]}   (drilled in — the loop is "
+                f"fetched at this sector's own extent)")
+        elif self._region:
+            self.back_btn.setText("← Regions")
             n = len(self._regions[self._region])
             self.crumb.setText(f"{bird}  ▸  {self._region}   ({n} sectors)")
         elif getattr(self, "_regions", None):
@@ -4171,6 +4405,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     # channel in the card shows that channel here instead of GeoColor under
     # every choice.
     _product_code = None
+
+    def _bridge_identity(self):
+        """Which sky the remembered frame is of: this bird's disks and the
+        product draped on them. A bird or product switch rebuilds too, and the
+        old frame must not stand in for the new one."""
+        bird = self.bird_combo.currentText()
+        return tuple(self._imagery_ids_for_bird(bird)), self._product_code
 
     def set_product(self, code, refresh=True):
         """Drape the map in `code` (a satellite-card product code). Returns
@@ -4460,12 +4701,14 @@ def _city_gazetteer():
 class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     """Pick a radar region on a map that reaches past the US.
 
-    Three levels, coarsest first: the WORLD index (the RainViewer regions as
+    Four levels, coarsest first: the WORLD index (the RainViewer regions as
     boxes, their continents as tiles, and the United States as one tile), the
     US index (today's CONUS map with the SPC sector boxes + chase alley and the
-    OCONUS domains — Alaska/Hawaii/PR/Guam — as COD-style insets below), and a
-    single region's own view. It opens on the US index, because that is what
-    the GUI's own combo opens on; Back steps out to the world.
+    OCONUS domains — Alaska/Hawaii/PR/Guam — as COD-style insets below), a
+    single region's own view, and (embedded panel, Generate-on-pick off) one
+    box's own drilled-in frame with the echoes fetched at ITS extent — a
+    sub-sector cell included. It opens on the US index, because that is what
+    the GUI's own combo opens on; Back steps out one level at a time.
 
     picked_key is the radar_mrms.py / radar_world.py region key (== the GUI
     combo's itemData) — OR, for the quadrant sub-sectors and shift-drawn boxes,
@@ -4566,6 +4809,15 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 parents.append((key, label, box))
         self._conus_boxes = conus_boxes
         self._inset_parents, self._inset_children = parents, children
+        # Every catalog box by key, for the drill-in (a pick can come off the
+        # map, an inset, or a side row at any level). The quadrant cells are
+        # not in here -- they only exist while the grid is switched on, and
+        # enter_zoom reads them off _quads.
+        self._all_boxes = {k: list(b) for k, (_l, b) in conus_boxes.items()}
+        for key, _label, box in insets:
+            self._all_boxes[key] = list(box)
+        for key, (_label, box) in self._world_boxes.items():
+            self._all_boxes.setdefault(key, list(box))
 
         # Same drill-down as the satellite pickers, with the twist that all the
         # radar clutter lives INSIDE CONUS: the regions split the lower 48 (see
@@ -4610,15 +4862,28 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         United States) as tiles; the US index keeps the COD layout — the CONUS
         map with the OCONUS domains as insets under it — and shows region tiles
         instead of the sectors themselves; a region view is one map framed on
-        that region, its sectors only, with no insets."""
+        that region, its sectors only, with no insets; a drilled-in frame is one
+        box's own extent, alone, with no insets and no sub-sector grid."""
         for p in getattr(self, "_live_map_panels", []):
             p._cancelled = True
         self._live_map_panels = []
+        self._capture_bridge()       # before the drape goes with the scene
         self.scene.clear()
         self._quad_items, self._quads, self._quad_labels = [], {}, {}
         self._inset_panels = []
 
-        if self._region:
+        if self._zoom is not None:
+            extent = zoom_frame(self._zoom[2])
+            # Same rule as the satellite side: only boxes that fit ENTIRELY in
+            # the frame ride on it, so the fit stays on the box drilled into. A
+            # drawn or quadrant box is not in the catalog at all and simply
+            # isn't redrawn — the frame IS that box, and the crumb names it.
+            boxes = {k: (self._labels.get(k, k), list(b))
+                     for k, b in self._all_boxes.items()
+                     if _box_frac_inside(b, extent) >= 0.999}
+            self._main = MapPanel(self.scene, self, extent, boxes,
+                                  zoom_ppd(extent))
+        elif self._region:
             members = self._regions[self._region]
             extent = self._region_frame(members)
             ppd = max(3.0, min(24.0, 1500.0 / (extent[1] - extent[0])))
@@ -4678,7 +4943,11 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         # SPC parents feed the quadrant toggle (not chase/conus, and only what
         # this view actually draws -- the world index draws none of them, and
         # 48 quadrant cells over a 250-px CONUS would be unaimable anyway).
-        if self._region:
+        # A drilled-in frame draws none either: a 3x3 of a 3x3 cell is not a
+        # view anybody asked for, and the cells it came from are one Back away.
+        if self._zoom is not None:
+            drawn = {}
+        elif self._region:
             drawn = dict(self._regions[self._region])
         elif self._scope == "us":
             drawn = dict(self._conus_boxes)
@@ -4687,7 +4956,16 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._spc_boxes = {k: v for k, v in drawn.items()
                            if k not in ("conus", "chase") and k in self._conus_boxes}
         self.grid_combo.setEnabled(bool(self._spc_boxes))
-        self._rebuild_side_list()
+        # Re-lay the grid the combo still says is on. Without this, changing
+        # level silently dropped every cell -- drill into one and back out and
+        # the cells you were working through were gone while the combo still
+        # read "3x3 grid". _set_subgrid refills the side list itself.
+        dims = self._GRID_LEVELS[self.grid_combo.currentIndex()][1] \
+            if self._spc_boxes else None
+        if dims:
+            self._set_subgrid(dims)
+        else:
+            self._rebuild_side_list()
         self._update_crumb()
         self.view.fit_all()
 
@@ -4703,15 +4981,73 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             self._goto("world" if name in self._world_regions else "us", name)
 
     def _goto(self, scope, region):
-        if (scope, region) == (self._scope, self._region):
+        if (scope, region) == (self._scope, self._region) \
+                and self._zoom is None:
             return
         self._scope, self._region = scope, region
+        self._zoom = None                 # a level above the drilled-in frame
+        self._relevel()
+
+    def _relevel(self):
+        """Redraw for the current (scope, region, drill-in) and refetch there,
+        with whatever was on screen bridging the fetch."""
         self._build_scene()
         self._refresh_imagery(force=True)
+        self._drape_bridge(self._main)
+
+    # -- the level under the regions: one box's own frame -------------------
+    def enter_zoom(self, key, label=None, extent=None):
+        """Drill into ONE box — a catalog region, an OCONUS domain, or a drawn /
+        quadrant box carried in `extent` — and refetch the echoes at its own
+        extent, which is where the finer RainViewer tiles come in (see
+        _refresh_imagery). Returns whether it drilled in; a box that is most of
+        the current frame already is declined."""
+        box = list(extent[:4]) if extent else None
+        if box is None:
+            box = (self._all_boxes.get(key)
+                   or getattr(self, "_quads", {}).get(key))
+            box = list(box) if box else None
+        if box is None:
+            return False
+        # The key is '__custom__' for every drawn and quadrant box, so the box
+        # itself has to settle whether this is the frame we are already in.
+        if self._zoom is not None and self._zoom[0] == key \
+                and self._zoom[2] == box:
+            return True
+        main = getattr(self, "_main", None)
+        if main is not None and not zoom_is_worth_it(box, list(main.extent)):
+            return False
+        label = label or self._labels.get(key, key)
+        self._zoom = (key, label, box)
+        self._relevel()
+        self._set_caption(
+            note=f"{label} — drilled in: echoes are fetched at this box's own "
+                 f"extent. ← steps back out.")
+        return True
+
+    def exit_zoom(self):
+        """Back out to the level the drilled-in frame was opened from."""
+        if self._zoom is None:
+            return
+        self._zoom = None
+        self._relevel()
+        self._set_caption(note="")
 
     def _update_crumb(self):
-        self.back_btn.setVisible(bool(self._region) or self._scope == "us")
-        if self._region:
+        self.back_btn.setVisible(bool(self._region) or self._scope == "us"
+                                 or self._zoom is not None)
+        if self._zoom is not None:
+            world = (self._region in self._world_regions if self._region
+                     else self._scope == "world")
+            self.back_btn.setText(f"← {self._region}" if self._region else
+                                  "← United States" if self._scope == "us"
+                                  else "← World")
+            trail = f"{self._region}  ▸  " if self._region else ""
+            self.crumb.setText(
+                f"{'RainViewer' if world else 'NOAA MRMS'}  ▸  {trail}"
+                f"{self._zoom[1]}   (drilled in — echoes fetched at this box's "
+                f"own extent)")
+        elif self._region:
             world = self._region in self._world_regions
             n = len(self._regions[self._region])
             self.back_btn.setText("← World" if world else "← United States")
@@ -4768,11 +5104,20 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         # a handful of tiles and is the point of drilling in. The world index
         # goes the other way: zoom 3 is 40 tiles for the whole globe, which is
         # exactly the budget radar_world.py renders its own global frame on.
-        if region:
+        if self._zoom is not None:
+            # The whole point of drilling in. One more level than a region view
+            # takes -- about 1 km a pixel, which is RainViewer's own resolution
+            # -- and it costs FEWER tiles than the region did, because the frame
+            # it replaced was several times wider.
+            zoom = min(6, self._rv_zoom_for(ext, out_w))
+        elif region:
             zoom = min(5, self._rv_zoom_for(ext, out_w))
         else:
             zoom = 4 if self._scope == "us" else 3
-        tail = ("\nPicking a region renders the full NOAA MRMS mosaic."
+        # Nothing about picking regions while drilled into one box: the note
+        # under a frame that IS a pick would be talking about the level above.
+        tail = ("" if self._zoom is not None else
+                "\nPicking a region renders the full NOAA MRMS mosaic."
                 if not region and self._scope == "us" else
                 "\nPicking a region renders it in full \u2014 NOAA MRMS over the "
                 "US, RainViewer elsewhere." if not region else "")
@@ -5145,10 +5490,19 @@ class _EmbeddedMixin:
         self.__dict__.setdefault("_sel", None)
         self.__dict__.setdefault("_last_preview_at", 0.0)
         self.cancel_btn.hide()
+        self.generate_chk.setToolTip(
+            "On: a pick renders the product straight away.\n"
+            "Off: a pick only aims the controls above — and the map drills\n"
+            "into the zone you clicked: reframed on that box, with the loop\n"
+            "refetched at its own extent. The ← button steps back out.")
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.view.setMinimumHeight(self._MIN_MAP_H)
+        # The zoom note below is only true while the view is zoomed in, so
+        # ⤢ Fit (or anything else that refits) retires it.
+        self._zoom_note = ""
+        self.view.fitChanged.connect(self._on_fit_changed)
 
     # -- full-pane map -----------------------------------------------------
     # Every pixel above the map is a pixel of weather you can't see, and on a
@@ -5206,12 +5560,100 @@ class _EmbeddedMixin:
             self.picked_bird = None
         if hasattr(self, "picked_world"):
             self.picked_world = False
+        if not info["key"]:
+            return
         cb = getattr(self, "_on_picked_cb", None)
-        if cb is not None and info["key"]:
-            cb(info)
+        # The cascade below drives the card's combos, which sync straight back
+        # into this panel (show_sector / show_region) and walk it to whichever
+        # page draws the pick. While a pick is in flight that walk is skipped:
+        # this pick is about to reframe the map itself, and stepping out of a
+        # drilled-in frame first would fetch a whole loop nobody would see.
+        self._picking = not info["generate"]
+        try:
+            if cb is not None:
+                cb(info)
+        finally:
+            self._picking = False
+        if not info["generate"]:
+            self._zoom_to_pick(info["key"], info["extent"], info["label"])
 
     def reject(self):
         pass
+
+    # -- an unarmed pick zooms the live loop into the zone ------------------
+    def _zoom_to_pick(self, key, extent=None, label=None):
+        """Frame the picked box in the running loop.
+
+        With Generate-on-pick armed, a click is a render order and the map's
+        job is done once the combos have followed it. Unarmed it is the
+        opposite: the click says "show me that", and lighting a Florida-sized
+        box inside a CONUS-wide frame left the zone you asked about a couple
+        hundred pixels wide on a map that never moved.
+
+        Two ways in, sharpest first:
+
+        * DRILL IN (enter_zoom): reframe the map on the box and refetch the loop
+          at its own extent. Real detail rather than magnification -- the region
+          frames are coarser than the imagery draped on them (see zoom_ppd) --
+          and it costs fewer tiles than the frame it replaces. The frame that
+          was on screen bridges the fetch (_drape_bridge), so the map never goes
+          blank, and the ← button steps back out.
+        * MAGNIFY, when there is no frame to drill into: a sector with no box of
+          its own, a live floater, a box that is most of the map already. A view
+          transform over the frames already draped, so it is instant, asks the
+          shared feeds for nothing, and keeps the animation stepping. ⤢ Fit
+          zooms back out.
+        """
+        if self.enter_zoom(key, label, extent):
+            return
+        rect = self._pick_rect(key, extent)
+        if rect is None or not self.view.zoom_to_rect(rect):
+            self.view.fit_all()
+            return
+        self._zoom_note = (f"{label or key} — zoomed in on the map; "
+                           f"⤢ Fit zooms back out.")
+        self._set_caption(note=self._zoom_note)
+
+    def _on_fit_changed(self, fitted):
+        """Retire the zoom note once the view is back on the whole map — but
+        only if it is still the note on screen. A boxless pick refits, and the
+        selection has already written its own line by then ("no fixed box on
+        this map"); clearing that would take away the one thing telling the
+        user why the map didn't move."""
+        if not fitted or not getattr(self, "_zoom_note", ""):
+            return
+        was, self._zoom_note = self._zoom_note, ""
+        if getattr(self, "_cap_note", "") == was:
+            self._set_caption(note="")
+
+    def _pick_rect(self, key, extent=None):
+        """Scene rect of the picked box on the page the map is currently on, or
+        None when this page doesn't draw it (a full-disk pick, a floater that
+        isn't scanning, a domain that lives on another level).
+
+        The drawn item wins over the nominal box: a live meso footprint is a
+        tilted quadrilateral, and what the user clicked is the shape on screen.
+        """
+        want = key if key and not key.startswith("__") else None
+        if want:
+            for item in self.scene.items():
+                if (isinstance(item, (SectorBoxItem, MesoFootprintItem))
+                        and getattr(item, "key", None) == want):
+                    return item.sceneBoundingRect()
+        box = list(extent[:4]) if extent else self._pick_box(key)
+        panel = (getattr(self, "_geo_panel", None)
+                 or getattr(self, "_main", None))
+        if not box or panel is None:
+            return None
+        # A box that isn't on this map has no rect worth showing — rect_for
+        # would happily hand back one out in the margins.
+        if _box_frac_inside(list(box), list(panel.extent)) < 0.6:
+            return None
+        return panel.rect_for(box)
+
+    def _pick_box(self, key):
+        """lat/lon box for a pick the map draws no item for; panels override."""
+        return None
 
     # -- deferred live fetches --------------------------------------------
     def _gate(self, name, thunk):
@@ -5315,23 +5757,39 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         used to change nothing at all: pick CONUS, then North America, and the
         map sat there still showing CONUS with no box lit, because the NA box
         does not exist on that page. Stepping back out is the same move the
-        radar panel already makes for its whole-domain picks."""
+        radar panel already makes for its whole-domain picks.
+
+        THREE levels now, so it also walks out of a drilled-in sector frame
+        (enter_zoom) when the combo moves to something that frame doesn't draw
+        -- otherwise selecting Texas while drilled into Florida lit a box the
+        map wasn't showing."""
         self._sel = (key, label)
         region = self.region_of(key)
         # region None + a box on the index = a top-level sector: go back out to
         # it. region None + NO box anywhere (full disk, floaters, meso) = stay
         # put; _sel_note says why, and yanking the user out of a region view
         # would cost them the page they were working on for nothing.
-        if region != self._region and (region is not None
-                                       or key in getattr(self, "_loose", {})):
+        if getattr(self, "_picking", False):
+            pass                          # mid-pick: the pick reframes the map
+        elif region != self._region and (region is not None
+                                         or key in getattr(self, "_loose", {})):
             self.enter_region(region)     # rebuild re-highlights on the way out
+        elif self._zoom is not None \
+                and key not in getattr(self, "_drawn_keys", ()):
+            self.exit_zoom()              # the drilled-in frame can't show it
         self._highlight(key)
         self._set_caption(note=self._sel_note(key, label))
 
     def _sel_note(self, key, label):
         """Caption line for a selection the map itself can't show: the full-disk
         / hemisphere / floater sectors have no fixed box (they're the side-list
-        rows), so without this the panel would look like nothing happened."""
+        rows), so without this the panel would look like nothing happened.
+
+        Recomputed on every rebuild (via _start_bird_preview), which is what
+        keeps the drilled-in line below in step with the frame."""
+        if self._zoom is not None and self._zoom[0] == key:
+            return (f"{label} — drilled in: the loop is fetched at this "
+                    f"sector's own extent. ← steps back out.")
         if not key or self.extents.get(key) is not None:
             return ""
         mb = getattr(self, "_meso_live_boxes", {}).get(key)
@@ -5342,6 +5800,31 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
     def _show_selected(self):
         self._refresh_imagery(force=True)
         self._rehighlight()
+
+    def enter_zoom(self, key, label=None, extent=None):
+        """Drilling in also marks that sector as the panel's selection.
+
+        The GUI's own cascade sets the same thing a moment earlier (the pick
+        goes out to the Sector combo and syncs straight back), but the panel
+        must not depend on it: the caption note is recomputed from the selection
+        on every rebuild (see _sel_note), so a product change while drilled in
+        would otherwise stop saying which frame you are in."""
+        if not SatSectorMapDialog.enter_zoom(self, key, label, extent):
+            return False
+        lbl = label or (self._all_geo.get(key) or (key,))[0]
+        self._sel = (key, lbl)
+        self._set_caption(note=self._sel_note(key, lbl))
+        return True
+
+    def _pick_box(self, key):
+        """Box for a sector whose item isn't in the scene: the fixed catalog
+        first, then a floater's live footprint (which has no fixed box at all —
+        it's wherever the meso is scanning right now)."""
+        box = self.extents.get(key)
+        if box is None:
+            live = getattr(self, "_meso_live_boxes", {}).get(key)
+            box = live[0] if live else None
+        return list(box) if box else None
 
     def _start_bird_preview(self, bird):
         SatSectorMapDialog._start_bird_preview(self, bird)
@@ -5387,7 +5870,9 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
         self._sel = (key, extent, label)
         label = label or self._labels.get(key, key or "")
         region = self.region_of(key)
-        if region is not None:
+        if getattr(self, "_picking", False):
+            pass                          # mid-pick: the pick reframes the map
+        elif region is not None:
             self.enter_region(region)     # follow the combo into its region
         elif key and key != "__custom__":
             # A whole-domain pick (CONUS, Guam, Canada, the globe): step to the
@@ -5408,6 +5893,12 @@ class RadarMapPanel(_EmbeddedMixin, RadarMapDialog):
     def _show_selected(self):
         self._refresh_imagery(force=True)
         self._rehighlight()
+
+    def _pick_box(self, key):
+        """Box for a region whose own item isn't in the scene — either
+        catalog, since a pick can come off the side list at any level."""
+        box = self._mrms_extents.get(key) or self._world_extents.get(key)
+        return list(box) if box else None
 
 
 # ---------------------------------------------------------------------------
