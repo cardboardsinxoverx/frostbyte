@@ -453,6 +453,34 @@ def zoom_is_worth_it(box, frame, thresh=0.85):
                 and (box[3] - box[2]) >= thresh * (frame[3] - frame[2]))
 
 
+def add_frame_outline(scene, panel, box, label=None):
+    """Draw `box` as a plain edge on a drilled-in frame.
+
+    The sector you drilled INTO must not be a box on its own page. As a
+    SectorBoxItem it was a hover-and-click target for the view you were already
+    standing in -- clicking it lit the box under your feet and nothing else --
+    and on a frame that is 86% one sector it swallowed the cursor everywhere.
+
+    The edge stays, because it is not decoration: the frame is padded around the
+    box (zoom_frame), so this dotted line is where Generate actually crops. It
+    takes no hover, no click and no selection fill, and it sits under the boxes
+    that ARE targets (a smaller sector fully inside this one).
+    """
+    item = QGraphicsRectItem(panel.rect_for(box))
+    c = QColor(PAL["cyan"]); c.setAlpha(120)
+    pen = QPen(c); pen.setWidthF(1.0); pen.setCosmetic(True)
+    pen.setStyle(Qt.PenStyle.DotLine)
+    item.setPen(pen)
+    item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+    item.setZValue(3.9e6)
+    if label:
+        item.setToolTip(f"{label}\n{fmt_extent(list(box))}\n"
+                        f"the frame this view is built around — Generate "
+                        f"renders exactly this box")
+    scene.addItem(item)
+    return item
+
+
 def group_sectors_by_region(geo, regions=None):
     """Split {key: (label, box)} into (regions, loose).
 
@@ -4183,6 +4211,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._clear_side()
         self._side_buttons = {}
         self._geo_panel = None
+        self._frame_outline = None    # the drilled-into sector's own edge
 
         geo, side = {}, []
         for label, key in info.get("sectors", {}).items():
@@ -4207,13 +4236,15 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         boxes = {}
         if self._zoom is not None:
             extent = zoom_frame(self._zoom[2])
-            # Only what fits ENTIRELY in this frame rides on it. A neighbor
-            # hanging over the edge would drag the scene bounds — and the fit
-            # with them — back out past the sector you drilled into; the side
-            # list still carries the whole level, so the one next door is one
-            # click away either way.
+            # Only what fits ENTIRELY in this frame rides on it, and never the
+            # sector the frame IS (add_frame_outline draws its edge instead). A
+            # neighbor hanging over the edge would drag the scene bounds — and
+            # the fit with them — back out past the sector you drilled into; the
+            # side list still carries the whole level, so the one next door is
+            # one click away either way.
             boxes = {k: v for k, v in geo.items()
-                     if _box_frac_inside(v[1], extent) >= 0.999}
+                     if k != self._zoom[0]
+                     and _box_frac_inside(v[1], extent) >= 0.999}
         elif self._region:
             members = self._regions[self._region]
             extent = region_extent(members)
@@ -4225,7 +4256,15 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             ppd = (zoom_ppd(extent) if self._zoom is not None else
                    max(4.0, min(24.0, 1500.0 / (extent[1] - extent[0]))))
             self._geo_panel = MapPanel(self.scene, self, extent, boxes, ppd)
-            self._drawn_keys = set(boxes)
+            # The drilled-into sector counts as drawn even with no box of its
+            # own: this page is the one that shows it, which is what the panel
+            # asks _drawn_keys (see SatSectorMapPanel.show_sector).
+            self._drawn_keys = set(boxes) | (
+                {self._zoom[0]} if self._zoom is not None else set())
+            self._frame_outline = (
+                add_frame_outline(self.scene, self._geo_panel, self._zoom[2],
+                                  self._zoom[1])
+                if self._zoom is not None else None)
             if not self._region and self._zoom is None:
                 for name, members in self._regions.items():
                     rext = region_extent(members, pad=0.0)
@@ -4871,18 +4910,23 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self.scene.clear()
         self._quad_items, self._quads, self._quad_labels = [], {}, {}
         self._inset_panels = []
+        self._frame_outline = None
 
         if self._zoom is not None:
             extent = zoom_frame(self._zoom[2])
             # Same rule as the satellite side: only boxes that fit ENTIRELY in
-            # the frame ride on it, so the fit stays on the box drilled into. A
-            # drawn or quadrant box is not in the catalog at all and simply
-            # isn't redrawn — the frame IS that box, and the crumb names it.
+            # the frame ride on it, so the fit stays on the box drilled into,
+            # and never the box the frame IS — target or not, a drawn box and a
+            # quadrant cell are not in the catalog anyway, so the outline below
+            # is the only place their exact bounds are shown.
             boxes = {k: (self._labels.get(k, k), list(b))
                      for k, b in self._all_boxes.items()
-                     if _box_frac_inside(b, extent) >= 0.999}
+                     if k != self._zoom[0]
+                     and _box_frac_inside(b, extent) >= 0.999}
             self._main = MapPanel(self.scene, self, extent, boxes,
                                   zoom_ppd(extent))
+            self._frame_outline = add_frame_outline(
+                self.scene, self._main, self._zoom[2], self._zoom[1])
         elif self._region:
             members = self._regions[self._region]
             extent = self._region_frame(members)
