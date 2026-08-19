@@ -50,6 +50,7 @@ import shlex
 import atexit
 import inspect
 import shutil
+import filecmp
 import pathlib
 import webbrowser
 import signal
@@ -1508,6 +1509,17 @@ PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
 # and still find yesterday's chart, short enough that the scratch never becomes
 # a second output tree.
 PREVIEW_KEEP_DAYS = 3
+
+# The run stamp a product puts in a filename: the `_2026-08-19_061545` that
+# save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
+# city_discussion stamps a whole run's files with. Anchored on both sides so a
+# plain date in a name (astro's `_20260810_0045`) is not mistaken for one.
+PREVIEW_RUN_STAMP = re.compile(r"_(\d{4}-\d{2}-\d{2}_\d{6}|\d{8}_\d{6})(?=\.|_|$)")
+# How far apart a stable copy and its dated twin may be written and still be
+# read as the same run. They go down back-to-back inside one save call, so this
+# only has to be wider than a slow disk -- wide enough to be sure, narrow enough
+# that yesterday's leftover twin is never carried in place of today's.
+PREVIEW_TWIN_WINDOW = 900
 
 # How many dated folders "📁 Find my map" will step back through looking for one
 # that actually holds a file, when there is no result on screen to answer with.
@@ -6902,7 +6914,9 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _keep_preview(path):
         """Copy one previewed file (or an animation's whole frames folder) into
-        the output tree at the matching path. Returns the kept path.
+        the output tree at the matching path, along with the rest of what that
+        run wrote. Returns the kept path — the file that was asked for, not the
+        companions (see _run_companions for what else rides along).
 
         The relative path is what carries <product>/<YYYYMMDD>/<name> across, so
         a kept file is indistinguishable from one a pre-preview build wrote —
@@ -6937,7 +6951,149 @@ class WeatherLauncherApp(QMainWindow):
                 shutil.copy2(side, os.path.splitext(dst)[0] + ".html")
             except OSError as e:
                 print(f"[GUI] could not keep the interactive copy {side}: {e}")
+        # The rest of what this run wrote. Same best-effort rule as the viewer
+        # above: a companion that will not copy must not turn a good save into
+        # an error, because the file the caller asked to keep is already kept.
+        for c_src, c_rel in WeatherLauncherApp._run_companions(src):
+            c_dst = os.path.join(fb_paths.OUTPUT_DIR, c_rel)
+            try:
+                if os.path.exists(c_dst):
+                    a, b = os.stat(c_src), os.stat(c_dst)
+                    if a.st_size == b.st_size and \
+                            int(a.st_mtime) == int(b.st_mtime):
+                        continue          # already carried by a sibling slide
+                os.makedirs(os.path.dirname(c_dst), exist_ok=True)
+                shutil.copy2(c_src, c_dst)
+            except OSError as e:
+                print(f"[GUI] could not keep {c_src}: {e}")
         return dst
+
+    @staticmethod
+    def _run_companions(src):
+        """The other files THIS run wrote beside `src` in the scratch, as
+        [(source, path relative to the output root)].
+
+        Two shapes, both of them older than the preview scratch:
+
+        * THE DATED TWIN. A product saves its picture twice -- a stable
+          `<product>/<stem>.png` that every run overwrites, and a timestamped
+          `<product>/<YYYYMMDD>/<stem>_<ts>.png` that is the copy you go back to
+          weeks later. The stable path is the one the run prints, so it is the
+          only one the deck ever knew about, and keeping a preview carried the
+          overwritable half while the archive copy stayed in the scratch for the
+          sweep to delete three days on. Every state map saves this way (the WWA
+          slices, the SPC outlooks, the flagship and forecast maps), so the
+          whole family quietly stopped keeping history.
+        * THE STAMPED SET. city_discussion writes one run under a single stamp:
+          the two cards, the editable text, the draft JSON, the post pack. Only
+          the cards are slides, so the text half was being lost the same way --
+          and the draft JSON is what re-renders a card without paying for
+          another model run.
+        * THE GEOREF SIDECAR. A georeferenced map carries `<png>.geo.json` --
+          appended to the whole filename, not the stem, so the .html rule above
+          walked straight past it. Losing it is not cosmetic: click-to-inspect
+          and GIS export both gate on the sidecar being there (see
+          _latlon_from_sidecar and _run_gis_export), so a kept map went dead to
+          both. _run_gis_export already kept it by hand on its way out; every
+          other save did not.
+
+        Best-effort throughout: anything that cannot be worked out is simply not
+        carried, and the file the caller asked for is unaffected."""
+        out = []
+        try:
+            rel = os.path.relpath(src, PREVIEW_ROOT)
+            src_mtime = os.path.getmtime(src)
+        except (ValueError, OSError):
+            return out
+        parts = rel.split(os.sep)
+        name = parts[-1]
+        stem, ext = os.path.splitext(name)
+
+        # -- the dated twin of a stable copy ---------------------------------
+        # Only a file sitting at the product's top level has one; the dated copy
+        # is already where it belongs.
+        #
+        # By name where the names agree, by content where they do not. Most
+        # products stamp the same stem (ga_wwa_alerts -> ga_wwa_alerts_<ts>),
+        # but the flagship state maps do not: the dated copy is
+        # <st>_hrrr_weather_<ts>.png and the stable one <st>_detailed_weather
+        # .png. Both halves come out of one buffer, so identical bytes written
+        # in the same moment identify the twin even when the stem changed --
+        # and that spelling is the archive's, going back years, so it is the
+        # matching that gives and not the filenames.
+        if len(parts) == 2:
+            product = parts[0]
+            prod_dir = os.path.join(PREVIEW_ROOT, product)
+            try:
+                src_size = os.path.getsize(src)
+            except OSError:
+                src_size = -1
+            by_name, by_content = [], []
+            try:
+                days = sorted(d for d in os.listdir(prod_dir)
+                              if len(d) == 8 and d.isdigit())
+            except OSError:
+                days = []
+            for day in days:
+                day_dir = os.path.join(prod_dir, day)
+                try:
+                    entries = os.listdir(day_dir)
+                except OSError:
+                    continue
+                for fn in entries:
+                    f_stem, f_ext = os.path.splitext(fn)
+                    if f_ext != ext or not PREVIEW_RUN_STAMP.search(f_stem):
+                        continue
+                    p = os.path.join(day_dir, fn)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    if abs(st.st_mtime - src_mtime) > PREVIEW_TWIN_WINDOW:
+                        continue
+                    hit = (st.st_mtime, os.path.join(product, day, fn), p)
+                    if f_stem.startswith(stem + "_") and \
+                            PREVIEW_RUN_STAMP.fullmatch(f_stem[len(stem):]):
+                        by_name.append(hit)
+                    elif st.st_size == src_size:
+                        by_content.append(hit)
+            twin = max(by_name) if by_name else None
+            while twin is None and by_content:
+                cand = max(by_content)
+                by_content.remove(cand)
+                try:
+                    if filecmp.cmp(src, cand[2], shallow=False):
+                        twin = cand
+                except OSError:
+                    pass
+            if twin is not None:
+                out.append((twin[2], twin[1]))
+                if os.path.isfile(twin[2] + ".geo.json"):
+                    out.append((twin[2] + ".geo.json", twin[1] + ".geo.json"))
+
+        # -- the georef sidecar ----------------------------------------------
+        if os.path.isfile(src + ".geo.json"):
+            out.append((src + ".geo.json", rel + ".geo.json"))
+
+        # -- the rest of a stamped set ---------------------------------------
+        m = PREVIEW_RUN_STAMP.search(stem)
+        if m:
+            stamp = m.group(1)
+            src_dir = os.path.dirname(src)
+            rel_dir = os.path.dirname(rel)
+            try:
+                entries = sorted(os.listdir(src_dir))
+            except OSError:
+                entries = []
+            for fn in entries:
+                if fn == name or stamp not in fn:
+                    continue
+                p = os.path.join(src_dir, fn)
+                if os.path.isfile(p):
+                    out.append((p, os.path.join(rel_dir, fn)))
+        # A georef sidecar carrying its image's run stamp answers to both of
+        # the last two rules; the caller should hear about it once.
+        return list(dict.fromkeys(out))
 
     def _sweep_preview_scratch(self):
         """Drop unsaved renders older than PREVIEW_KEEP_DAYS. Runs in a daemon
