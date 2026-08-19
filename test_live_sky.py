@@ -36,6 +36,7 @@ matplotlib.use("Agg")
 import ephem                                                   # noqa: E402
 import numpy as np                                             # noqa: E402
 import pytest                                                  # noqa: E402
+import pytz                                                    # noqa: E402
 
 import astro                                                   # noqa: E402
 import fb_live_sky as L                                        # noqa: E402
@@ -167,7 +168,13 @@ def test_a_frame_is_cheap_once_warm(model):
 
 
 def test_the_day_cache_is_per_day_not_per_frame(model):
-    when = L.SkyClock().now()
+    """Anchored at local midday, not at "now": the cache is keyed on the local
+    DATE, so a run that happens to start near midnight would step over into the
+    next one and see two entries where it asked for one."""
+    now_local = L.SkyClock().now().astimezone(model.tz)
+    midday = now_local.replace(hour=12, minute=0, second=0, microsecond=0)
+    when = midday.astimezone(pytz.utc)
+
     model._day_cache.clear()
     model.frame(when)
     model.frame(when + timedelta(minutes=30))
@@ -948,12 +955,17 @@ def test_minimized_stops_drawing_but_keeps_the_thread():
     win.start("KATL")
     _settle(1500)
     try:
-        win._renderer._frames = 0
         win.showMinimized()
-        _settle(1000)
+        _settle(1200)          # let the frame that was already in flight land
         assert win.isMinimized()
         assert win._renderer._suspended
-        assert win._renderer._frames == 0, "still drawing while minimized"
+        # The claim is that no NEW frames appear, not that zero do: the renderer
+        # finishes the frame it is mid-way through and idles at the top of the
+        # next loop, which is the right behaviour — abandoning a half-drawn
+        # frame would only waste the work already done on it.
+        settled = win._renderer._frames
+        _settle(1200)
+        assert win._renderer._frames == settled, "still drawing while minimized"
         assert win._renderer.isRunning(), "suspended, not torn down"
 
         # Restoring resumes, and does not pay for a cold rebuild: the figure,
@@ -1142,6 +1154,96 @@ def test_the_target_is_a_target_at_any_zoom(live):
         assert hit is not None and hit["title"] == "Moon", f"missed at zoom {zoom}"
     live.on_reset_view()
     _settle(400)
+
+
+def test_the_card_says_more_than_the_dot_does(live):
+    """The point of clicking: coordinates, bearing, air mass, and when it rises
+    and sets — not just a repeat of what the marker already shows."""
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    live.on_reset_view()
+    _settle(800)
+    moon = next(b for b in live.bodies_now() if b["title"] == "Moon")
+    at = live._view._to_px((moon["x"], moon["y"]))
+    for kind, buttons in ((QMouseEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                          (QMouseEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        ev = QMouseEvent(kind, QPointF(*at), Qt.MouseButton.LeftButton, buttons,
+                         Qt.KeyboardModifier.NoModifier)
+        (live._view.mousePressEvent if kind == QMouseEvent.Type.MouseButtonPress
+         else live._view.mouseReleaseEvent)(ev)
+    _settle(300)
+
+    text = live._card.text()
+    assert "RA " in text and "Dec " in text          # where it is on the sphere
+    assert "Bearing" in text                          # where to look
+    assert "Sets" in text or "Rises" in text          # when it is worth looking
+
+
+def test_the_almanac_names_the_rising_that_already_happened(model):
+    """ephem's NEXT rising for a body already up is tomorrow's — true, and a
+    strange thing to read about something you are looking at."""
+    when = L.SkyClock().now()
+    frame = model.frame(when)
+    up = [b for b in model.readouts(when, frame)
+          if b.get("obj") is not None and " Alt " in b["lines"][0]
+          and float(b["lines"][0].split("Alt")[1].split("\u00b0")[0]) > 20]
+    assert up, "nothing well up to check"
+    alm = astro.body_almanac(model.obs, when, up[0]["obj"])
+    labels = [k for k, _v in alm["events"]]
+    assert "Rose" in labels and "Rises" not in labels, labels
+    assert "Sets" in labels
+
+
+def test_the_almanac_leaves_the_callers_observer_alone(model):
+    """ephem's rise/set search walks the observer's date forward. On the shared
+    observer that would leave every later body computed for some other time."""
+    when = L.SkyClock().now()
+    model.obs.date = ephem.Date(when)
+    before = float(model.obs.date)
+    astro.body_almanac(model.obs, when, ephem.Moon())
+    assert float(model.obs.date) == before
+
+
+def test_the_selection_marker_is_a_fixed_size_on_screen(model):
+    """It is a piece of cursor, not a piece of sky. Drawn in dome units it would
+    swell to swallow the frame by the time you had zoomed in on what it points
+    at."""
+    from matplotlib.figure import Figure
+    px_w, px_h, dpi = L.render_size(1400, 800)
+    sizes = []
+    for view in (L.LIVE_DOME_VIEW_MAX, 0.35, 0.12, 0.04):
+        fig = Figure(figsize=(px_w / dpi, px_h / dpi), dpi=dpi)
+        ax = fig.add_axes(L.dome_rect(fig))
+        L._match_dome_axes(ax, view, (0.1, 0.1))
+        L.draw_selection(ax, (0.1, 0.1), view)
+        r = ax.patches[0].get_radius()
+        vx, _vy = L.dome_view(fig, view)
+        sizes.append(r / vx * (px_w / 2))
+    assert max(sizes) - min(sizes) < 0.5, sizes
+
+
+def test_the_marker_follows_the_body_not_the_click(live):
+    """Tracked by name, so it stays on what it is pointing at as the sky turns
+    — a marker pinned to the clicked pixel would slide off."""
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    live.on_reset_view()
+    _settle(700)
+    moon = next(b for b in live.bodies_now() if b["title"] == "Moon")
+    at = live._view._to_px((moon["x"], moon["y"]))
+    for kind, buttons in ((QMouseEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                          (QMouseEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        ev = QMouseEvent(kind, QPointF(*at), Qt.MouseButton.LeftButton, buttons,
+                         Qt.KeyboardModifier.NoModifier)
+        (live._view.mousePressEvent if kind == QMouseEvent.Type.MouseButtonPress
+         else live._view.mouseReleaseEvent)(ev)
+    assert live._renderer.selected_title == "Moon"
+    _settle(1200)
+    assert live._renderer.selected_title == "Moon"
+    live.show_body(None)
+    assert live._renderer.selected_title is None
 
 
 def test_closing_stops_the_thread():

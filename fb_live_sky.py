@@ -589,6 +589,62 @@ def dome_rect(fig):
     return [0.0, 0.0, 1.0, 1.0]
 
 
+def body_detail(model, when_utc, body):
+    """The deeper half of the identify card: where it is in the real sky, when
+    it rises and sets, and how much air you are looking through.
+
+    Kept out of astro.sky_body_readouts on purpose. That runs for every body in
+    the sky on every call and has to stay cheap; this walks ephem's rising and
+    setting search, which is an iterative solve, and is only ever wanted for the
+    ONE body somebody clicked.
+    """
+    rows = []
+    obj = body.get("obj")
+    alt = None
+    try:
+        alt = float(body["lines"][0].split("Alt")[1].split("\u00b0")[0])
+    except Exception:
+        pass
+
+    # Compass point off the TRUE azimuth: the chart mirrors the southern sky,
+    # so the plotted one would name the wrong quarter below the equator.
+    try:
+        plotted = float(body["lines"][0].split("Az")[1].split("\u00b0")[0])
+        true_az = (-plotted + 180.0) % 360.0 if model.is_southern else plotted % 360.0
+        rows.append(f"Bearing {astro.compass_point(true_az)}")
+    except Exception:
+        pass
+
+    if alt is not None and alt > 0:
+        x = astro.airmass(alt)
+        if x is not None:
+            rows.append(f"Air mass {x:.2f}" + ("  (near the horizon)" if x > 3 else ""))
+
+    if obj is None:
+        return rows                       # a geostationary aim point, not a body
+
+    alm = astro.body_almanac(model.obs, when_utc, obj)
+    if alm.get("ra"):
+        rows.append(f"RA {alm['ra']}   Dec {alm['dec']}")
+    if alm.get("circumpolar"):
+        rows.append("Circumpolar — never sets from here")
+    elif alm.get("never_up"):
+        rows.append("Never rises from here")
+
+    def _local(dt):
+        return dt.astimezone(model.tz).strftime("%H:%M") if dt else None
+
+    def _delta(dt):
+        secs = (dt - when_utc).total_seconds()
+        h, m = divmod(int(abs(secs)) // 60, 60)
+        span = f"{h}h {m:02d}m" if h else f"{m}m"
+        return f"  ({'in ' if secs >= 0 else ''}{span}{'' if secs >= 0 else ' ago'})"
+
+    for label, when in alm.get("events", []):
+        rows.append(f"{label} {_local(when)}{_delta(when)}")
+    return rows
+
+
 def draw_background(ax, model, frame, detail="full", view=None, center=(0.0, 0.0)):
     """The slow half: dome, twilight annuli, star field, diurnal tracks, legend.
 
@@ -662,7 +718,32 @@ def draw_background(ax, model, frame, detail="full", view=None, center=(0.0, 0.0
     ax.patch.set_visible(True)          # this layer paints the backdrop
 
 
-def draw_foreground(ax, frame, view=None, center=(0.0, 0.0)):
+def draw_selection(ax, at, view, color="#00BFFF"):
+    """Ring the body the card is describing, so the words have something to
+    point at.
+
+    Sized in units of the VIEW rather than of the dome, so it stays the same
+    size on screen at any zoom — a marker is a piece of cursor, not a piece of
+    sky, and one drawn in dome units would swell to swallow half the frame by
+    the time you had zoomed in on what it was pointing at.
+
+    Drawn in the overlay with the bodies, so it tracks the sky rather than
+    sitting at the pixel that happened to be clicked.
+    """
+    from matplotlib.patches import Circle
+    x, y = at
+    k = float(view) / LIVE_DOME_VIEW_MAX          # 1.0 at the default framing
+    for r, lw, a in ((0.028 * k, 2.0, 0.95), (0.040 * k, 1.0, 0.45)):
+        ax.add_patch(Circle((x, y), r, fill=False, ec=color, lw=lw, alpha=a,
+                            zorder=8.0))
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        ax.plot([x + dx * 0.046 * k, x + dx * 0.070 * k],
+                [y + dy * 0.046 * k, y + dy * 0.070 * k],
+                color=color, lw=1.6, alpha=0.9, zorder=8.0,
+                solid_capstyle="round")
+
+
+def draw_foreground(ax, frame, view=None, center=(0.0, 0.0), selected_at=None):
     """The fast half, straight onto a transparent overlay: the Sun and Moon,
     the hour and culmination chips, the planets, the satellites, the cone.
 
@@ -684,6 +765,9 @@ def draw_foreground(ax, frame, view=None, center=(0.0, 0.0)):
         satellites=frame['satellites'],
         starlink_zone=None,             # laid down in the background -- see there
         moon_alpha=frame['moon_alpha'])
+    if selected_at is not None:
+        draw_selection(ax, selected_at,
+                       frame['view'] if view is None else view)
 
 
 class ViewState:
@@ -901,6 +985,7 @@ class _Renderer(QThread):
     """
 
     sig_frame = pyqtSignal(QImage, dict, float, float, float)   # img, readout, view, cx, cy
+    sig_selected = pyqtSignal(dict)     # the tracked body, re-found each frame
     sig_error = pyqtSignal(str)
 
     def __init__(self, model, clock, viewstate, parent=None):
@@ -915,6 +1000,7 @@ class _Renderer(QThread):
         self._bg_builds = 0
         self._suspended = False
         self._fitted = False        # the day fit is applied on the first frame
+        self.selected_title = None  # body the identify card is describing
         self._stop = threading.Event()
         self._wake = threading.Event()
 
@@ -1002,7 +1088,20 @@ class _Renderer(QThread):
                 else:
                     canvas.restore_region(bg_cache)
 
-                draw_foreground(ax_fg, frame, view, center)
+                # Track the selection by NAME, not by the position it was
+                # clicked at: the sky turns, and a marker pinned to a pixel
+                # would slide off whatever it was meant to be pointing at.
+                sel_at = sel_body = None
+                if self.selected_title:
+                    try:
+                        for b in self.model.readouts(when, frame):
+                            if b["title"] == self.selected_title:
+                                sel_at, sel_body = (b["x"], b["y"]), b
+                                break
+                    except Exception:
+                        pass
+
+                draw_foreground(ax_fg, frame, view, center, selected_at=sel_at)
                 fig.draw_artist(ax_fg)
                 self._frames += 1
 
@@ -1011,6 +1110,8 @@ class _Renderer(QThread):
                              QImage.Format.Format_RGBA8888)
                 self.sig_frame.emit(img.copy(), _readout(self.model, frame),
                                     view, center[0], center[1])
+                if sel_body is not None:
+                    self.sig_selected.emit(sel_body)
             except Exception as e:                    # a bad frame is not fatal
                 self.sig_error.emit(repr(e))
 
@@ -1336,6 +1437,8 @@ class LiveSkyWindow(QDialog):
         # The slider's own position has to follow the clock while it runs, or it
         # sits at zero telling a lie about where the sky is.
         self._stage = "—"
+        self._selected = None
+        self._card_at = 0.0
         self._tick = QTimer(self)
         self._tick.setInterval(250)
         self._tick.timeout.connect(self._tick_ui)
@@ -1354,11 +1457,13 @@ class LiveSkyWindow(QDialog):
         self._scrub.blockSignals(False)
         self._where.setText(f"{self.model.label}   ·   {self.model.tzname}")
         self._card.hide()
+        self._selected = None
         self.viewstate = ViewState()
         self._renderer = _Renderer(self.model, self.clock, self.viewstate, self)
         self._renderer.target_fps = RATES[0][2]
         self._renderer.bg_tolerance = RATES[0][3]
         self._renderer.sig_frame.connect(self._on_frame)
+        self._renderer.sig_selected.connect(self._on_selected)
         self._renderer.sig_error.connect(
             lambda m: self._readlab.setText(f"frame error: {m}"))
         self._renderer.resize(self._view.width(), self._view.height())
@@ -1422,16 +1527,45 @@ class LiveSkyWindow(QDialog):
         """Put a body's numbers on the card, or take the card away."""
         if not body:
             self._card.hide()
+            self._selected = None
+            if self._renderer is not None:
+                self._renderer.selected_title = None
             return
-        rows = "<br>".join(str(l) for l in body.get("lines", []))
+        self._selected = body["title"]
+        if self._renderer is not None:
+            self._renderer.selected_title = body["title"]
+        self._render_card(body, force=True)
+        self._card.show()
+        self._card.raise_()
+
+    def _render_card(self, body, force=False):
+        """Draw the card for `body`. Called on the click and then again as the
+        renderer re-finds the body each frame, so the numbers stay live while
+        the sky turns — throttled, because the deep half walks ephem's
+        rising/setting solve and none of that changes second to second."""
+        now = time.monotonic()
+        if not force and (now - self._card_at) < 1.0:
+            return
+        self._card_at = now
+        base = "<br>".join(str(l) for l in body.get("lines", []))
+        try:
+            extra = body_detail(self.model, self.clock.now(), body)
+        except Exception:
+            extra = []
+        rule = ("<div style='border-top:1px solid #3a4a63; margin:5px 0'></div>"
+                if extra else "")
         self._card.setText(
             f"<b style='color:{body.get('color', '#00BFFF')}; font-size:14px'>"
             f"{body['title']}</b><br>"
-            f"<span style='color:#CFE8FF'>{rows}</span>")
+            f"<span style='color:#CFE8FF'>{base}</span>{rule}"
+            f"<span style='color:#9FB2D6'>{'<br>'.join(extra)}</span>")
         self._card.adjustSize()
         self._place_card()
-        self._card.show()
-        self._card.raise_()
+
+    def _on_selected(self, body):
+        if self._selected and body.get("title") == self._selected \
+                and not self._card.isHidden():
+            self._render_card(body)
 
     def _place_card(self):
         """Top-right of the panel, clear of the legend in the bottom-left."""

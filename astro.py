@@ -2753,6 +2753,88 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
 
 
+_COMPASS_16 = ('N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+               'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW')
+
+
+def compass_point(az_deg):
+    """16-point compass name for a TRUE azimuth. Chart azimuth is mirrored in
+    the southern sky, so pass the real one, not the plotted one."""
+    return _COMPASS_16[int((float(az_deg) % 360.0) / 22.5 + 0.5) % 16]
+
+
+def airmass(alt_deg):
+    """Air mass at an apparent altitude, or None below the horizon.
+
+    Kasten & Young (1989) rather than a plain secant: at 10 degrees up the two
+    differ by a couple of percent, and near the horizon secant runs away
+    entirely (it goes to infinity at 0, where the real value is about 38).
+    """
+    h = float(alt_deg)
+    if h <= 0.0:
+        return None
+    return 1.0 / (np.sin(np.radians(h))
+                  + 0.50572 * (h + 6.07995) ** -1.6364)
+
+
+def body_almanac(obs, when_utc, obj, tz=None):
+    """Rise / transit / set around `when_utc`, plus apparent coordinates.
+
+    Computed on a COPY of the observer, because ephem's rising/setting search
+    walks the observer's date forward and would otherwise leave the caller's
+    looking at some other time. Geometric, matching the observer it is handed --
+    the chart draws geometric altitudes, so a card that disagreed with the dot
+    it is describing would be worse than no card.
+
+    Returns a dict of datetimes (aware, UTC) and strings; any of the three may
+    be None for a body that is circumpolar or never up from here.
+    """
+    out = {'events': [], 'ra': None, 'dec': None,
+           'circumpolar': False, 'never_up': False, 'up': None}
+    try:
+        o = obs.copy()
+        o.date = ephem.Date(when_utc)
+        body = obj.copy() if hasattr(obj, 'copy') else obj
+        body.compute(o)
+        out['ra'], out['dec'] = str(body.ra), str(body.dec)
+        up = float(body.alt) > 0.0
+        out['up'] = up
+
+        def _ev(fn):
+            try:
+                o.date = ephem.Date(when_utc)
+                return ephem_to_utc_datetime(fn(body))
+            except ephem.AlwaysUpError:
+                out['circumpolar'] = True
+            except ephem.NeverUpError:
+                out['never_up'] = True
+            except Exception:
+                pass
+            return None
+
+        # Which rising is worth naming depends on whether it has happened yet.
+        # For a body already up, ephem's NEXT rising is tomorrow's -- true, and
+        # a strange thing to read about something you are looking at. Report the
+        # one it actually came up on.
+        nxt_set = _ev(o.next_setting)
+        nxt_tr, prv_tr = _ev(o.next_transit), _ev(o.previous_transit)
+        if up:
+            out['events'].append(('Rose', _ev(o.previous_rising)))
+            if nxt_tr and nxt_set and nxt_tr < nxt_set:
+                out['events'].append(('Transits', nxt_tr))
+            else:
+                out['events'].append(('Transited', prv_tr))
+            out['events'].append(('Sets', nxt_set))
+        else:
+            out['events'].append(('Rises', _ev(o.next_rising)))
+            out['events'].append(('Transits', nxt_tr))
+            out['events'].append(('Sets', nxt_set))
+        out['events'] = [(k, v) for k, v in out['events'] if v is not None]
+    except Exception:
+        pass
+    return out
+
+
 def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
                       moon_phase=0.0, moon_waning=False, apophis_hz=None):
     """Every body worth naming, with where it is and what to say about it.
@@ -2785,13 +2867,20 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
     def _ud(alt):
         return 'up' if alt > 0 else 'below horizon'
 
+    southern = float(lat) < 0
+
+    def _true_az(plotted):
+        """Undo the southern mirror, so a compass point names the real quarter
+        of the sky rather than the chart's."""
+        return (-plotted + 180.0) % 360.0 if southern else plotted % 360.0
+
     sky = []
     obs.date = ephem.Date(when_utc)
     sun.compute(obs); moon.compute(obs)
     s_az = plot_az(np.degrees(float(sun.az)))
     s_alt = np.degrees(float(sun.alt))
     sx, sy = project(s_az, s_alt)
-    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', lines=[
+    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', obj=sun, lines=[
         f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
         f"App. size {float(sun.size)/60.0:.1f}\u2032   "
         f"Dist {float(sun.earth_distance):.3f} AU"]))
@@ -2800,7 +2889,7 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
     mx, my = project(m_az, m_alt)
     _ph = moon_phase / 100.0
     _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
-    sky.append(dict(x=mx, y=my, title='Moon', color='white', lines=[
+    sky.append(dict(x=mx, y=my, title='Moon', color='white', obj=moon, lines=[
         f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
         f"Phase {moon_phase:.1f}% "
         f"{'waning' if moon_waning else 'waxing'} ({_pname})",
@@ -2837,7 +2926,7 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
                 except Exception:
                     pass
             sky.append(dict(x=_px, y=_py, title=_pn, color=_pc,
-                            lines=_lines))
+                            obj=_pl, lines=_lines))
         except Exception:
             pass
     try:
@@ -2857,7 +2946,7 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
             _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
                    f"[two-body est.]")
         sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
-                        color=APOPHIS_COLOR, lines=[
+                        color=APOPHIS_COLOR, obj=_ap, lines=[
             f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
             _dl, f"Mag {float(_ap.mag):.1f}"]))
     except Exception:
@@ -2895,7 +2984,7 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
                 _slines.append(f"in {_scon}")
             sky.append(dict(x=_stx, y=_sty, title=_starnm,
                             color=mcolors.to_hex(star_color(_starnm, _mag)),
-                            lines=_slines))
+                            obj=_st, lines=_slines))
         except Exception:
             pass
     # Deep-sky objects: type, magnitude, distance, az/alt.
@@ -2910,7 +2999,7 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
             _dx, _dy = project(_daz, _dalt)
             sky.append(dict(x=_dx, y=_dy, title=_dn,
                             color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
-                            lines=[
+                            obj=_do, lines=[
                 f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
                 f"{DSO_STYLE.get(_dtyp, ('', _dtyp))[1]} \u00b7 mag {_dmag:.1f}",
                 f"Dist {_ddist}"]))
