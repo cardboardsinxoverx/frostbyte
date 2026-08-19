@@ -2501,7 +2501,7 @@ def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
             # Bloom like the Sun/Moon glyphs: smooth image-based halo in
             # the planet's OWN colour, scaled by its brightness (pshine
             # 0..1) and the night factor -- same sprite as the star glow.
-            _nf_pl = _smoothstep(6.0, -12.0, sun_alt)
+            _nf_pl = night_factor(sun_alt)
             add_glow_sprite(ax, x, y, pcol,
                             dia_pts=3.6 * np.sqrt(psize) + 10.0,
                             alpha=(0.16 + 0.42 * _nf_pl)
@@ -2751,6 +2751,172 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         if legend_bbox_transform is not None:
             _leg_kw['bbox_transform'] = legend_bbox_transform
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
+
+
+def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
+                      moon_phase=0.0, moon_waning=False, apophis_hz=None):
+    """Every body worth naming, with where it is and what to say about it.
+
+    Returns [{x, y, title, color, lines}] in whatever coordinates `project`
+    maps into -- the dome for the polar panel, plain (az, alt) for the
+    rectangle. The Sun, the Moon, the seven planets, Apophis, the geostationary
+    birds, the named stars and the deep-sky showpieces, each with its azimuth
+    and altitude and whatever else is worth knowing: phase and distance for the
+    Moon, magnitude and constellation for a planet, type and distance for a
+    galaxy.
+
+    Split out of generate_astro_plot's hover-tooltip builder (which calls it, so
+    the poster keeps one code path) because the live sky panel wants the same
+    answers when you click something. Nothing here draws -- it is only the
+    readout -- so it can be called for a pointer position without touching a
+    figure.
+    """
+    if project is None:
+        def project(az, alt):
+            return (az, alt)
+
+    sun, moon = ephem.Sun(), ephem.Moon()
+    _AU_KM = AU_KM
+    _phase_names = [(0.04, 'New'), (0.18, 'Waxing crescent'),
+                    (0.32, 'First quarter'), (0.68, 'Waxing gibbous'),
+                    (0.82, 'Full'), (0.96, 'Waning gibbous'),
+                    (1.0, 'Last quarter')]
+
+    def _ud(alt):
+        return 'up' if alt > 0 else 'below horizon'
+
+    sky = []
+    obs.date = ephem.Date(when_utc)
+    sun.compute(obs); moon.compute(obs)
+    s_az = plot_az(np.degrees(float(sun.az)))
+    s_alt = np.degrees(float(sun.alt))
+    sx, sy = project(s_az, s_alt)
+    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', lines=[
+        f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
+        f"App. size {float(sun.size)/60.0:.1f}\u2032   "
+        f"Dist {float(sun.earth_distance):.3f} AU"]))
+    m_az = plot_az(np.degrees(float(moon.az)))
+    m_alt = np.degrees(float(moon.alt))
+    mx, my = project(m_az, m_alt)
+    _ph = moon_phase / 100.0
+    _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
+    sky.append(dict(x=mx, y=my, title='Moon', color='white', lines=[
+        f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
+        f"Phase {moon_phase:.1f}% "
+        f"{'waning' if moon_waning else 'waxing'} ({_pname})",
+        f"App. size {float(moon.size)/60.0:.1f}\u2032   "
+        f"Dist {float(moon.earth_distance)*_AU_KM:,.0f} km"]))
+    for _pn, _pcls, _pc in [
+            ('Mercury', ephem.Mercury, '#B0B0B0'),
+            ('Venus', ephem.Venus, '#EEDD82'),
+            ('Mars', ephem.Mars, '#FF6B6B'),
+            ('Jupiter', ephem.Jupiter, '#FFA500'),
+            ('Saturn', ephem.Saturn, '#FFD700'),
+            ('Uranus', ephem.Uranus, '#00FFFF'),
+            ('Neptune', ephem.Neptune, '#4D96FF')]:
+        try:
+            _pl = _pcls(); _pl.compute(obs)
+            _paz = plot_az(np.degrees(float(_pl.az)))
+            _palt = np.degrees(float(_pl.alt))
+            _px, _py = project(_paz, _palt)
+            _lines = [f"Az {_paz:.1f}\u00b0  Alt {_palt:.1f}\u00b0  "
+                      f"({_ud(_palt)})",
+                      f"Mag {float(_pl.mag):+.1f}   "
+                      f"App. size {float(_pl.size):.1f}\u2033"]
+            try:
+                _cons = ephem.constellation(_pl)[1]
+            except Exception:
+                _cons = None
+            _dl = f"Dist {float(_pl.earth_distance):.3f} AU"
+            if _cons:
+                _dl += f"   in {_cons}"
+            _lines.append(_dl)
+            if _pn in ('Mercury', 'Venus'):
+                try:
+                    _lines.append(f"Illuminated {float(_pl.phase):.0f}%")
+                except Exception:
+                    pass
+            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc,
+                            lines=_lines))
+        except Exception:
+            pass
+    try:
+        _ap = make_apophis(); _ap.compute(obs)
+        if apophis_hz and ('az' in apophis_hz):
+            _aaz = plot_az(np.degrees(apophis_hz['az']))
+            _aalt = np.degrees(apophis_hz['alt'])
+        else:
+            _aaz = plot_az(np.degrees(float(_ap.az)))
+            _aalt = np.degrees(float(_ap.alt))
+        _ax_, _ay_ = project(_aaz, _aalt)
+        if apophis_hz and ('gx' in apophis_hz):
+            _d = (apophis_hz['gx']**2 + apophis_hz['gy']**2 +
+                  apophis_hz['gz']**2) ** 0.5 * _AU_KM
+            _dl = f"Dist {_d:,.0f} km  [Horizons]"
+        else:
+            _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
+                   f"[two-body est.]")
+        sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
+                        color=APOPHIS_COLOR, lines=[
+            f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
+            _dl, f"Mag {float(_ap.mag):.1f}"]))
+    except Exception:
+        pass
+    for _sn, _slon, _sc in GEOSTATIONARY_SATS:
+        try:
+            _saz, _sel = geostationary_look(lat, lon, _slon)
+            if _sel <= 2.0:
+                continue
+            _sp = plot_az(_saz)
+            _gx, _gy = project(_sp, _sel)
+            _hemi = f"{abs(_slon):.1f}\u00b0{'E' if _slon >= 0 else 'W'}"
+            sky.append(dict(x=_gx, y=_gy, title=f"{_sn} ({_hemi})",
+                            color=_sc, lines=[
+                f"Az {_sp:.0f}\u00b0  Alt {_sel:.0f}\u00b0",
+                "Geostationary \u2014 fixed aim point"]))
+        except Exception:
+            pass
+    # Bright named stars: name, magnitude, constellation, az/alt.
+    for _starnm, (_ra_h, _dec_d, _mag) in STAR_DATA.items():
+        try:
+            _st = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
+                _starnm, _hms(_ra_h), _dms(_dec_d), _mag))
+            _st.compute(obs)
+            _saz2 = plot_az(np.degrees(float(_st.az)))
+            _salt2 = np.degrees(float(_st.alt))
+            _stx, _sty = project(_saz2, _salt2)
+            try:
+                _scon = ephem.constellation(_st)[1]
+            except Exception:
+                _scon = None
+            _slines = [f"Az {_saz2:.1f}\u00b0  Alt {_salt2:.1f}\u00b0  "
+                       f"({_ud(_salt2)})", f"Star \u00b7 mag {_mag:+.2f}"]
+            if _scon:
+                _slines.append(f"in {_scon}")
+            sky.append(dict(x=_stx, y=_sty, title=_starnm,
+                            color=mcolors.to_hex(star_color(_starnm, _mag)),
+                            lines=_slines))
+        except Exception:
+            pass
+    # Deep-sky objects: type, magnitude, distance, az/alt.
+    for _dn, (_dra, _ddec, _dtyp, _dmag, _ddist, _dshort) in DEEP_SKY.items():
+        try:
+            _do = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
+                _dshort.encode('ascii', 'replace').decode(),
+                _hms(_dra), _dms(_ddec), _dmag))
+            _do.compute(obs)
+            _daz = plot_az(np.degrees(float(_do.az)))
+            _dalt = np.degrees(float(_do.alt))
+            _dx, _dy = project(_daz, _dalt)
+            sky.append(dict(x=_dx, y=_dy, title=_dn,
+                            color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
+                            lines=[
+                f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
+                f"{DSO_STYLE.get(_dtyp, ('', _dtyp))[1]} \u00b7 mag {_dmag:.1f}",
+                f"Dist {_ddist}"]))
+        except Exception:
+            pass
+    return sky
 
 
 def detect_eclipses(sun, moon, sun_az_plot, sun_alt_deg, moon_az_plot, moon_alt_deg):
@@ -4418,7 +4584,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         else:
             _nf_ecl = (0.45 * _smoothstep(0.85, 1.0, float(eclipse_solar_frac))
                        * _ecl_gate)
-        night_factor_now = max(_smoothstep(6.0, -12.0, current_sun_alt), _nf_ecl)
+        night_factor_now = max(night_factor(current_sun_alt), _nf_ecl)
 
         # Star map snapshot for this location & time (above-horizon bright, below ghosted).
         try:
@@ -5807,136 +5973,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 def _build_hover_panels():
                     panels = []
                     sky = []
-                    obs.date = ephem.Date(now_utc)
-                    sun.compute(obs); moon.compute(obs)
-                    s_az = get_plot_az(np.degrees(float(sun.az)))
-                    s_alt = np.degrees(float(sun.alt))
-                    sx, sy = _xy(s_az, s_alt)
-                    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', lines=[
-                        f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
-                        f"App. size {float(sun.size)/60.0:.1f}\u2032   "
-                        f"Dist {float(sun.earth_distance):.3f} AU"]))
-                    m_az = get_plot_az(np.degrees(float(moon.az)))
-                    m_alt = np.degrees(float(moon.alt))
-                    mx, my = _xy(m_az, m_alt)
-                    _ph = moon_phase / 100.0
-                    _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
-                    sky.append(dict(x=mx, y=my, title='Moon', color='white', lines=[
-                        f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
-                        f"Phase {moon_phase:.1f}% "
-                        f"{'waning' if moon_is_waning else 'waxing'} ({_pname})",
-                        f"App. size {float(moon.size)/60.0:.1f}\u2032   "
-                        f"Dist {float(moon.earth_distance)*_AU_KM:,.0f} km"]))
-                    for _pn, _pcls, _pc in [
-                            ('Mercury', ephem.Mercury, '#B0B0B0'),
-                            ('Venus', ephem.Venus, '#EEDD82'),
-                            ('Mars', ephem.Mars, '#FF6B6B'),
-                            ('Jupiter', ephem.Jupiter, '#FFA500'),
-                            ('Saturn', ephem.Saturn, '#FFD700'),
-                            ('Uranus', ephem.Uranus, '#00FFFF'),
-                            ('Neptune', ephem.Neptune, '#4D96FF')]:
-                        try:
-                            _pl = _pcls(); _pl.compute(obs)
-                            _paz = get_plot_az(np.degrees(float(_pl.az)))
-                            _palt = np.degrees(float(_pl.alt))
-                            _px, _py = _xy(_paz, _palt)
-                            _lines = [f"Az {_paz:.1f}\u00b0  Alt {_palt:.1f}\u00b0  "
-                                      f"({_ud(_palt)})",
-                                      f"Mag {float(_pl.mag):+.1f}   "
-                                      f"App. size {float(_pl.size):.1f}\u2033"]
-                            try:
-                                _cons = ephem.constellation(_pl)[1]
-                            except Exception:
-                                _cons = None
-                            _dl = f"Dist {float(_pl.earth_distance):.3f} AU"
-                            if _cons:
-                                _dl += f"   in {_cons}"
-                            _lines.append(_dl)
-                            if _pn in ('Mercury', 'Venus'):
-                                try:
-                                    _lines.append(f"Illuminated {float(_pl.phase):.0f}%")
-                                except Exception:
-                                    pass
-                            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc,
-                                            lines=_lines))
-                        except Exception:
-                            pass
-                    try:
-                        _ap = make_apophis(); _ap.compute(obs)
-                        if apophis_hz and ('az' in apophis_hz):
-                            _aaz = get_plot_az(np.degrees(apophis_hz['az']))
-                            _aalt = np.degrees(apophis_hz['alt'])
-                        else:
-                            _aaz = get_plot_az(np.degrees(float(_ap.az)))
-                            _aalt = np.degrees(float(_ap.alt))
-                        _ax_, _ay_ = _xy(_aaz, _aalt)
-                        if apophis_hz and ('gx' in apophis_hz):
-                            _d = (apophis_hz['gx']**2 + apophis_hz['gy']**2 +
-                                  apophis_hz['gz']**2) ** 0.5 * _AU_KM
-                            _dl = f"Dist {_d:,.0f} km  [Horizons]"
-                        else:
-                            _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
-                                   f"[two-body est.]")
-                        sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
-                                        color=APOPHIS_COLOR, lines=[
-                            f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
-                            _dl, f"Mag {float(_ap.mag):.1f}"]))
-                    except Exception:
-                        pass
-                    for _sn, _slon, _sc in GEOSTATIONARY_SATS:
-                        try:
-                            _saz, _sel = geostationary_look(lat, lon, _slon)
-                            if _sel <= 2.0:
-                                continue
-                            _sp = get_plot_az(_saz)
-                            _gx, _gy = _xy(_sp, _sel)
-                            _hemi = f"{abs(_slon):.1f}\u00b0{'E' if _slon >= 0 else 'W'}"
-                            sky.append(dict(x=_gx, y=_gy, title=f"{_sn} ({_hemi})",
-                                            color=_sc, lines=[
-                                f"Az {_sp:.0f}\u00b0  Alt {_sel:.0f}\u00b0",
-                                "Geostationary \u2014 fixed aim point"]))
-                        except Exception:
-                            pass
-                    # Bright named stars: name, magnitude, constellation, az/alt.
-                    for _starnm, (_ra_h, _dec_d, _mag) in STAR_DATA.items():
-                        try:
-                            _st = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
-                                _starnm, _hms(_ra_h), _dms(_dec_d), _mag))
-                            _st.compute(obs)
-                            _saz2 = get_plot_az(np.degrees(float(_st.az)))
-                            _salt2 = np.degrees(float(_st.alt))
-                            _stx, _sty = _xy(_saz2, _salt2)
-                            try:
-                                _scon = ephem.constellation(_st)[1]
-                            except Exception:
-                                _scon = None
-                            _slines = [f"Az {_saz2:.1f}\u00b0  Alt {_salt2:.1f}\u00b0  "
-                                       f"({_ud(_salt2)})", f"Star \u00b7 mag {_mag:+.2f}"]
-                            if _scon:
-                                _slines.append(f"in {_scon}")
-                            sky.append(dict(x=_stx, y=_sty, title=_starnm,
-                                            color=mcolors.to_hex(star_color(_starnm, _mag)),
-                                            lines=_slines))
-                        except Exception:
-                            pass
-                    # Deep-sky objects: type, magnitude, distance, az/alt.
-                    for _dn, (_dra, _ddec, _dtyp, _dmag, _ddist, _dshort) in DEEP_SKY.items():
-                        try:
-                            _do = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
-                                _dshort.encode('ascii', 'replace').decode(),
-                                _hms(_dra), _dms(_ddec), _dmag))
-                            _do.compute(obs)
-                            _daz = get_plot_az(np.degrees(float(_do.az)))
-                            _dalt = np.degrees(float(_do.alt))
-                            _dx, _dy = _xy(_daz, _dalt)
-                            sky.append(dict(x=_dx, y=_dy, title=_dn,
-                                            color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
-                                            lines=[
-                                f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
-                                f"{DSO_STYLE.get(_dtyp, ('', _dtyp))[1]} \u00b7 mag {_dmag:.1f}",
-                                f"Dist {_ddist}"]))
-                        except Exception:
-                            pass
+                    sky = sky_body_readouts(
+                        obs, now_utc, lat, lon, get_plot_az, project=_xy,
+                        moon_phase=moon_phase, moon_waning=moon_is_waning,
+                        apophis_hz=apophis_hz)
                     if POLAR_SKY:
                         def _cursor(x, y):
                             r = (x * x + y * y) ** 0.5
@@ -6056,6 +6096,24 @@ SUNMAP_DAY_CMAP = LinearSegmentedColormap.from_list('fb_sun_day', [
 # it up costs the land tint under the daylit half and nothing that is actually
 # read off the map.
 SUNMAP_DAY_ALPHA = 0.88
+
+
+def night_factor(sun_alt_deg):
+    """How dark the sky is for drawing purposes: 0 with the Sun on the horizon,
+    1 once astronomical twilight is over.
+
+    Anchored on -18 for the same reason the sky tint is (see make_sky_image):
+    that is where the sky stops changing, so it is where the star field should
+    have finished coming out. It used to run +6 to -12, which had the stars at
+    full strength in the middle of NAUTICAL twilight -- against a sky that is
+    still blue there, so the chart drew a full night's worth of stars over a
+    daylit-looking dome.
+
+    Note this floors at 0 rather than vanishing: the star field is chart
+    furniture as well as a picture, and draw_constellations keeps it faintly
+    drawn at 0 so a daytime chart still shows which constellations are up.
+    """
+    return _smoothstep(0.0, -18.0, float(sun_alt_deg))
 
 
 def _subsolar_point(dt_utc):

@@ -306,6 +306,25 @@ def test_the_sky_only_ever_darkens_as_the_sun_sets():
     assert lum == sorted(lum, reverse=True), lum
 
 
+def test_the_stars_come_out_on_the_same_schedule_the_sky_darkens_on():
+    """night_factor used to run +6 to -12, so the star field was at full
+    strength in the middle of NAUTICAL twilight — a whole night's worth of stars
+    over a sky that is still blue. It shares the -18 anchor now."""
+    assert astro.night_factor(0.0) == pytest.approx(0.0, abs=1e-9)
+    assert astro.night_factor(-18.0) == pytest.approx(1.0, abs=1e-9)
+    assert astro.night_factor(-25.0) == pytest.approx(1.0, abs=1e-9)
+    mid_nautical = astro.night_factor(-10.3)
+    assert 0.4 < mid_nautical < 0.8, mid_nautical      # was 0.975
+
+
+def test_the_star_field_and_the_sky_agree_about_when_night_is():
+    """Both anchored on -18. If one moves without the other the chart draws a
+    full star field on a blue sky, or a black sky with no stars in it."""
+    for alt in (-25.0, -18.0):
+        assert astro.night_factor(alt) == pytest.approx(1.0, abs=1e-9)
+        assert np.allclose(_zenith(alt), _zenith(-25.0), atol=0.005)
+
+
 def test_full_daylight_is_untouched():
     """The ramp was only ever wrong below the horizon. With the Sun well up the
     sky is pinned to the day palette, which is why a noon poster renders
@@ -1027,6 +1046,102 @@ def test_the_wheel_reaches_the_panel(live):
     assert live.viewstate.view == pytest.approx(L.ZOOM_OUT_LIMIT)
     live.on_reset_view()
     _settle(300)
+
+
+def test_clicking_a_body_says_what_it_is(live):
+    """The readouts come from astro.sky_body_readouts — the same function the
+    poster's hover tooltips use, so a click here says what a hover there does.
+    """
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    view = live._view
+    live.on_reset_view()
+    _settle(900)
+
+    def _click(x, y):
+        for kind, buttons in ((QMouseEvent.Type.MouseButtonPress,
+                               Qt.MouseButton.LeftButton),
+                              (QMouseEvent.Type.MouseButtonRelease,
+                               Qt.MouseButton.NoButton)):
+            ev = QMouseEvent(kind, QPointF(x, y), Qt.MouseButton.LeftButton,
+                             buttons, Qt.KeyboardModifier.NoModifier)
+            (view.mousePressEvent if kind == QMouseEvent.Type.MouseButtonPress
+             else view.mouseReleaseEvent)(ev)
+
+    bodies = live.bodies_now()
+    assert len(bodies) > 100, "no sky to click on"
+    moon = next(b for b in bodies if b["title"] == "Moon")
+    at = view._to_px((moon["x"], moon["y"]))
+    _click(*at)
+
+    assert not live._card.isHidden()
+    assert "Moon" in live._card.text()
+    assert "Phase" in live._card.text()
+
+
+def test_clicking_empty_sky_puts_the_card_away(live):
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    view = live._view
+    for kind, buttons in ((QMouseEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                          (QMouseEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        ev = QMouseEvent(kind, QPointF(6, 6), Qt.MouseButton.LeftButton, buttons,
+                         Qt.KeyboardModifier.NoModifier)
+        (view.mousePressEvent if kind == QMouseEvent.Type.MouseButtonPress
+         else view.mouseReleaseEvent)(ev)
+    assert live._card.isHidden()
+
+
+def test_a_drag_is_not_a_click(live):
+    """Panning must not fire the identify card every time you let go."""
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    view = live._view
+    live.on_reset_view()
+    _settle(700)
+    bodies = live.bodies_now()
+    moon = next(b for b in bodies if b["title"] == "Moon")
+    x, y = view._to_px((moon["x"], moon["y"]))
+
+    view.mousePressEvent(QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress, QPointF(x - 90, y),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier))
+    for i in range(1, 10):
+        view.mouseMoveEvent(QMouseEvent(
+            QMouseEvent.Type.MouseMove, QPointF(x - 90 + i * 10, y),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+    # Released right on the Moon, but it travelled to get there.
+    view.mouseReleaseEvent(QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease, QPointF(x, y),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier))
+    assert live._card.isHidden(), "a pan opened the identify card"
+    live.on_reset_view()
+    _settle(400)
+
+
+def test_the_target_is_a_target_at_any_zoom(live):
+    """Hit-testing is in pixels, not dome units. The dome is squashed and then
+    zoomed, so a fixed radius in its own coordinates would be a different-sized
+    target depending on where you were and how far in you had scrolled."""
+    live.on_reset_view()
+    _settle(700)
+    moon = next(b for b in live.bodies_now() if b["title"] == "Moon")
+    for zoom in (1.0, 0.45, 0.15):
+        live.viewstate.view = L.LIVE_DOME_VIEW_MAX * zoom
+        live.viewstate.cx, live.viewstate.cy = moon["x"], moon["y"]
+        _settle(120)
+        at = live._view._to_px((moon["x"], moon["y"]))
+        from PyQt6.QtCore import QPointF
+        hit = live._view._hit(QPointF(at[0] + 8, at[1] + 8))
+        assert hit is not None and hit["title"] == "Moon", f"missed at zoom {zoom}"
+    live.on_reset_view()
+    _settle(400)
 
 
 def test_closing_stops_the_thread():

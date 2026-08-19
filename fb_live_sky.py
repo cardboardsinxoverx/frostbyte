@@ -406,6 +406,17 @@ class SkyModel:
         self._glyph_cache[key] = out
         return out
 
+    def readouts(self, when_utc, frame):
+        """Every named body with its position and its facts, in dome
+        coordinates — the same list the poster's hover tooltips use, from the
+        same function, so a click here says exactly what a hover there does.
+        """
+        self.obs.date = ephem.Date(when_utc)
+        return astro.sky_body_readouts(
+            self.obs, when_utc, self.lat, self.lon, self.plot_az,
+            project=astro._dome_xy, moon_phase=frame['phase'],
+            moon_waning=frame['waning'])
+
     # -- one frame --------------------------------------------------------
     def frame(self, when_utc):
         """Everything `draw_frame` needs to paint the sky at `when_utc`."""
@@ -462,7 +473,7 @@ class SkyModel:
             nf_ecl = 0.78 * ecl_gate
         else:
             nf_ecl = 0.45 * astro._smoothstep(0.85, 1.0, float(ecl_frac)) * ecl_gate
-        night = max(astro._smoothstep(6.0, -12.0, sun_alt), nf_ecl)
+        night = max(astro.night_factor(sun_alt), nf_ecl)
 
         limb = astro._limb_angle_dome(moon_az, moon_alt, sun_az, sun_alt)
         ecl_solar_d = _eclipse_to_dome(ecl_solar, sun_az)
@@ -1052,6 +1063,7 @@ class _SkyView(QLabel):
         self._px = (0, 0)               # size of the frame currently shown
         self._drag = None
         self._pixmap = None
+        self._press_at = None
         self._frame_center = (0.0, 0.0)   # the view CENTER that frame was drawn at
         self.setMouseTracking(False)
 
@@ -1109,6 +1121,35 @@ class _SkyView(QLabel):
         return (vs.cx + (x / pw * 2.0 - 1.0) * vx,
                 vs.cy - (y / ph * 2.0 - 1.0) * vy)
 
+    def _to_px(self, dome_pt):
+        """Widget position of a dome point — the inverse of _to_dome."""
+        pw, ph = self._px
+        if pw <= 0 or ph <= 0:
+            return None
+        ox, oy = (self.width() - pw) / 2.0, (self.height() - ph) / 2.0
+        vs = self._win.viewstate
+        vx, vy = _dome_view_ratio(vs.view, pw / max(ph, 1))
+        return (ox + ((dome_pt[0] - vs.cx) / vx + 1.0) * 0.5 * pw,
+                oy + (1.0 - (dome_pt[1] - vs.cy) / vy) * 0.5 * ph)
+
+    def _hit(self, pos, radius_px=24.0):
+        """The nearest body within `radius_px` of a click, or None.
+
+        Hit-tested in PIXELS rather than dome units on purpose: the dome is
+        squashed and then zoomed, so a fixed distance in its coordinates is a
+        different-sized target depending on where you are and how far in you
+        have scrolled. On screen a target should be a target.
+        """
+        best, best_d = None, radius_px
+        for body in self._win.bodies_now():
+            px = self._to_px((body['x'], body['y']))
+            if px is None:
+                continue
+            d = float(np.hypot(px[0] - pos.x(), px[1] - pos.y()))
+            if d <= best_d:
+                best, best_d = body, d
+        return best
+
     def _dome_per_pixel(self):
         pw, ph = self._px
         if pw <= 0 or ph <= 0:
@@ -1130,6 +1171,7 @@ class _SkyView(QLabel):
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton:
             self._drag = ev.position()
+            self._press_at = ev.position()
             self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
             ev.accept()
 
@@ -1147,10 +1189,19 @@ class _SkyView(QLabel):
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
-        if self._drag is not None:
-            self._drag = None
-            self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
-            ev.accept()
+        if self._drag is None:
+            return
+        moved = 0.0
+        if self._press_at is not None:
+            moved = float(np.hypot(ev.position().x() - self._press_at.x(),
+                                   ev.position().y() - self._press_at.y()))
+        self._drag = None
+        self._press_at = None
+        self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        # A press that did not travel is a click, not a short drag.
+        if moved <= 4.0:
+            self._win.show_body(self._hit(ev.position()))
+        ev.accept()
 
     def mouseDoubleClickEvent(self, ev):
         self._win.on_reset_view()
@@ -1210,8 +1261,20 @@ class LiveSkyWindow(QDialog):
         self._view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._view.setStyleSheet("background:#2B2B2B; border-radius:6px;")
         self._view.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
-        self._view.setToolTip("Scroll to zoom · drag to pan · double-click to reset")
+        self._view.setToolTip("Click a body for its numbers · scroll to zoom · "
+                              "drag to pan · double-click to reset")
         root.addWidget(self._view, 1)
+
+        # The identify card. A child of the panel so it floats over the sky in
+        # the corner, rather than a dialog that would cover it or a docked strip
+        # that would cost the sky its height.
+        self._card = QLabel(self._view)
+        self._card.setTextFormat(Qt.TextFormat.RichText)
+        self._card.setStyleSheet(
+            "QLabel { background: rgba(34,42,53,232); color: white;"
+            " border: 1px solid #00BFFF; border-radius: 7px; padding: 9px 12px;"
+            " font-size: 12px; }")
+        self._card.hide()
 
         self._clocklab = QLabel("—")
         self._clocklab.setStyleSheet("color:white; font-size:15px; font-weight:bold;")
@@ -1290,6 +1353,7 @@ class LiveSkyWindow(QDialog):
         self._scrub.setValue(0)
         self._scrub.blockSignals(False)
         self._where.setText(f"{self.model.label}   ·   {self.model.tzname}")
+        self._card.hide()
         self.viewstate = ViewState()
         self._renderer = _Renderer(self.model, self.clock, self.viewstate, self)
         self._renderer.target_fps = RATES[0][2]
@@ -1325,6 +1389,8 @@ class LiveSkyWindow(QDialog):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        if self._card.isVisible():
+            self._place_card()
         if self._renderer is not None:
             self._renderer.resize(self._view.width(), self._view.height())
 
@@ -1336,6 +1402,41 @@ class LiveSkyWindow(QDialog):
         self._readlab.setText(
             f"{readout['sun']}    {readout['moon']}  ({readout['phase']})"
             f"    Planets up: {readout['up']}")
+
+    def bodies_now(self):
+        """Everything nameable in the sky at the instant on screen.
+
+        Recomputed per click rather than cached with the frame: it costs about a
+        millisecond, and a cache would have to be invalidated on every tick of a
+        clock that is always running.
+        """
+        if self.model is None:
+            return []
+        when = self.clock.now()
+        try:
+            return self.model.readouts(when, self.model.frame(when))
+        except Exception:
+            return []
+
+    def show_body(self, body):
+        """Put a body's numbers on the card, or take the card away."""
+        if not body:
+            self._card.hide()
+            return
+        rows = "<br>".join(str(l) for l in body.get("lines", []))
+        self._card.setText(
+            f"<b style='color:{body.get('color', '#00BFFF')}; font-size:14px'>"
+            f"{body['title']}</b><br>"
+            f"<span style='color:#CFE8FF'>{rows}</span>")
+        self._card.adjustSize()
+        self._place_card()
+        self._card.show()
+        self._card.raise_()
+
+    def _place_card(self):
+        """Top-right of the panel, clear of the legend in the bottom-left."""
+        m = 14
+        self._card.move(max(m, self._view.width() - self._card.width() - m), m)
 
     def view_changed(self):
         """A zoom or a pan happened: wake the renderer so it repaints now.
@@ -1349,6 +1450,7 @@ class LiveSkyWindow(QDialog):
 
     def on_reset_view(self):
         """Back to the automatic framing for the day being shown."""
+        self._card.hide()
         if self.model is not None:
             self.viewstate.fit(self.model.frame(self.clock.now()))
             self.view_changed()
