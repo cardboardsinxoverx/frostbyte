@@ -266,6 +266,53 @@ def test_the_view_never_collapses_on_an_extreme_frame():
 
 
 # ---------------------------------------------------------------------------
+# The twilight sky
+# ---------------------------------------------------------------------------
+# astro.make_sky_image, checked here because the live panel is where a sky that
+# is the wrong colour gets noticed — you can look out of the window and compare.
+#
+# THE BUG THESE PIN. The twilight ramp ran from -15 to +2, which put the sky at
+# its night floor by -15 — three degrees before astronomical twilight ends — and
+# left the zenith in the middle of NAUTICAL twilight at 0.023/0.029/0.086:
+# black with a hint of blue, when the real sky overhead at -10 is plainly blue.
+
+def _zenith(sun_alt):
+    """Zenith colour with the Sun 90 deg away in azimuth, so neither the solar
+    glow nor the sunset band is in the sample."""
+    img = astro.make_sky_image(sun_alt, 270.0, width=181, height=91)
+    return img[-1, 0, :3]
+
+
+def test_the_zenith_is_still_blue_through_nautical_twilight():
+    """The thing you can check by looking up. At -10 the sky overhead has not
+    gone out yet."""
+    for sun_alt in (-6.0, -9.0, -10.3, -12.0):
+        r, _g, b = _zenith(sun_alt)
+        assert b - r > 0.12, f"{sun_alt}°: blueness only {b - r:.3f}"
+        assert b > 0.15, f"{sun_alt}°: blue channel only {b:.3f}"
+
+
+def test_the_sky_goes_dark_at_eighteen_and_not_before():
+    """Astronomical twilight ends at -18 because that is where the sky stops
+    changing — so that is where this should reach night, not -15."""
+    night = _zenith(-25.0)
+    assert np.allclose(_zenith(-18.0), night, atol=0.005)
+    # -15 is inside astronomical twilight: still distinguishable from night.
+    assert _zenith(-15.0).mean() > night.mean() * 1.3
+
+
+def test_the_sky_only_ever_darkens_as_the_sun_sets():
+    lum = [_zenith(a).mean() for a in (10, 5, 0, -3, -6, -9, -12, -15, -18)]
+    assert lum == sorted(lum, reverse=True), lum
+
+
+def test_full_daylight_is_untouched():
+    """The ramp was only ever wrong below the horizon. With the Sun well up the
+    sky is pinned to the day palette, which is why a noon poster renders
+    byte-identical across this change."""
+    high = _zenith(60.0)
+    assert np.allclose(high, np.array([0.16, 0.40, 0.76]), atol=0.01)
+# ---------------------------------------------------------------------------
 # Earthshine
 # ---------------------------------------------------------------------------
 # astro.make_moon_image again rather than this module, but the live panel is

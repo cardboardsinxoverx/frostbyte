@@ -14757,8 +14757,14 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(live_b)
         # Global daylight/twilight world map — ignores the location field; the
         # Date/Time boxes above are reused as UTC when set.
-        r.addWidget(_btn("🌍 Sun Map", self.on_run_sun_map, width=96,
-                         kind="outline"))
+        sunmap_b = _btn("🌍 Sun Map", self.on_run_sun_map, width=96,
+                        kind="outline")
+        sunmap_b.setToolTip(
+            "Whole-globe daylight and twilight: where the Sun is up, with the "
+            "civil / nautical / astronomical tiers on the night side. It covers "
+            "the world, so it IGNORES the Location box — and the Date/Time "
+            "boxes are read as UTC, not local.")
+        r.addWidget(sunmap_b)
         self._specialty_named_rows["astro"] = r.parentWidget()
 
         spacewx.addWidget(_section_header(

@@ -1983,11 +1983,21 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
 
     # Time-of-day palette stops (horizon colour, zenith colour).
     hor_night = np.array([0.03, 0.04, 0.10]); zen_night = np.array([0.015, 0.02, 0.06])
-    hor_dusk  = np.array([0.34, 0.22, 0.36]); zen_dusk  = np.array([0.06, 0.07, 0.20])
+    hor_dusk  = np.array([0.38, 0.26, 0.42]); zen_dusk  = np.array([0.09, 0.17, 0.42])
     hor_day   = np.array([0.62, 0.78, 0.93]); zen_day   = np.array([0.16, 0.40, 0.76])
 
-    duskness = _smoothstep(-15.0, 2.0, SA)         # night -> dusk
-    dayness  = _smoothstep(-6.0, 10.0, SA)         # dusk  -> full day
+    # The twilight ramp is anchored on the tiers it is drawing, because the sky
+    # itself is: the definitions ARE the appearance. Astronomical twilight ends
+    # at -18 because that is where the sky stops changing, so that is where this
+    # reaches night -- and it holds a real blue up to about -3, because a sky
+    # with the Sun three degrees down is still plainly blue overhead.
+    #
+    # It used to run -15 to +2, which put the sky at the night floor by -15,
+    # three degrees early, and left the zenith at -10 (mid nautical twilight)
+    # sitting at 0.023/0.029/0.086 -- black with a hint of blue, when the real
+    # thing overhead is still unmistakably blue. Measured against the sky.
+    duskness = _smoothstep(-18.0, -3.0, SA)        # night -> twilight
+    dayness  = _smoothstep(-6.0, 10.0, SA)         # twilight -> full day
     hor = hor_night + (hor_dusk - hor_night) * duskness
     zen = zen_night + (zen_dusk - zen_night) * duskness
     hor = hor + (hor_day - hor) * dayness
