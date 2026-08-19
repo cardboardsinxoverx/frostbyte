@@ -420,20 +420,25 @@ def render_aurora(hemi, lat_edge, top_lon, data, kp=None):
              ha='left', va='bottom', fontsize=8.5, color='#9fd8ff',
              path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
 
-    # Ghost emblem stamped directly (header runs with ax=None here, so its
-    # watermark chokepoint doesn't fire); pad_frac=1.5 keeps the anchor
-    # inside the inscribed circle (rim point is at 0.146, 0.146).
-    if draw_map_watermark is not None:
-        try:
-            draw_map_watermark(ax, pad_frac=1.5)
-        except Exception as _e:
-            logging.warning(f"watermark skipped: {_e}")
-
     side = 'Northern' if hemi == 'north' else 'Southern'
     wm.draw_glass_map_header(fig, f"SWPC Aurora Forecast — {side} Hemisphere",
                              data['fcst_dt'].strftime('%d %B %Y %H:%MZ'),
                              x0=0.045, width=0.91, tray=None,
                              badge_text="FROSTBYTE", ax=None)
+
+    # Ghost emblem stamped directly (header runs with ax=None here, so its
+    # watermark chokepoint doesn't fire); pad_frac=1.5 keeps the anchor
+    # inside the inscribed circle (rim point is at 0.146, 0.146).
+    #
+    # AFTER the header, not before: watermarking also lays down the full-canvas
+    # anti-tamper background axes, and a banner asked to clear the topmost axes
+    # would read that [0,0,1,1] chrome as content reaching the ceiling and grow
+    # the figure ~1.24in to make room — a dead band of background above the disc.
+    if draw_map_watermark is not None:
+        try:
+            draw_map_watermark(ax, pad_frac=1.5)
+        except Exception as _e:
+            logging.warning(f"watermark skipped: {_e}")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = os.path.join(OUTPUT_DIR,
@@ -928,17 +933,21 @@ def render_dashboard():
     axD.set_xlabel('Time (UTC)', fontweight='bold', color='#00BFFF', path_effects=_PE)
     _stroke_lines(axD)
 
-    # Ghost emblem on the bottom panel; header runs with ax=None (no double stamp).
+    wm.draw_glass_map_header(fig, "FrostByte Space Weather Dashboard",
+                             now.strftime('%d %B %Y %H:%MZ'),
+                             x0=0.07, width=0.86, tray=None,
+                             badge_text="FROSTBYTE", ax=None)
+
+    # Ghost emblem on the bottom panel; header runs with ax=None (no double
+    # stamp), and it goes AFTER the header — watermarking also lays down the
+    # full-canvas anti-tamper background axes, which a banner measuring the
+    # topmost axes reads as content reaching the ceiling, growing the figure to
+    # make room it already had.
     if draw_map_watermark is not None:
         try:
             draw_map_watermark(axD)
         except Exception as e:
             logging.warning(f"watermark skipped: {e}")
-
-    wm.draw_glass_map_header(fig, "FrostByte Space Weather Dashboard",
-                             now.strftime('%d %B %Y %H:%MZ'),
-                             x0=0.07, width=0.86, tray=None,
-                             badge_text="FROSTBYTE", ax=None)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = os.path.join(OUTPUT_DIR, f"spacewx_dashboard_{now:%Y%m%d_%H%MZ}.png")
@@ -1077,16 +1086,19 @@ def render_bands():
              ha='center', va='center', color=BYLINE_GRAY, fontsize=9,
              fontweight='bold')
 
+    updated = n0.get('updated') or now.strftime('%d %b %Y %H%MZ')
+    wm.draw_glass_map_header(fig, "HF Band Conditions",
+                             f"updated {updated}", x0=0.03, width=0.94,
+                             tray=None, badge_text="FROSTBYTE", ax=None)
+
+    # After the header: watermarking also lays down the full-canvas anti-tamper
+    # background axes, which a banner measuring the topmost axes reads as
+    # content reaching the ceiling, growing the figure to make room it had.
     if draw_map_watermark is not None:
         try:
             draw_map_watermark(ax, corner='br')
         except Exception as e:
             logging.warning(f"watermark skipped: {e}")
-
-    updated = n0.get('updated') or now.strftime('%d %b %Y %H%MZ')
-    wm.draw_glass_map_header(fig, "HF Band Conditions",
-                             f"updated {updated}", x0=0.03, width=0.94,
-                             tray=None, badge_text="FROSTBYTE", ax=None)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = os.path.join(OUTPUT_DIR, f"band_conditions_{now:%Y%m%d_%H%MZ}.png")
