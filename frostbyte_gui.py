@@ -6635,6 +6635,20 @@ class WeatherLauncherApp(QMainWindow):
                 return
         self._save_ui_state()
         self._kill_all_jobs()
+        # Capture the pop-out state while the windows are still open -- the
+        # put-back below would otherwise save every map as parked on its tab.
+        self._save_map_popouts()
+        self._map_popout_freeze = True   # ...and the put-back must not undo it
+        # A popped-out sector map is a VISIBLE TOP-LEVEL WINDOW of its own, so
+        # quitOnLastWindowClosed does not fire while one is up: quitting the app
+        # left the map on screen with nothing behind it. Put it back on its tab
+        # first -- it is a child of this window and goes down with it from
+        # there. Same reasoning as the bathymetry server below: a child window
+        # is not guaranteed a closeEvent when the main window goes down.
+        for attr in ("sat_map_panel", "radar_map_panel"):
+            panel = getattr(self, attr, None)
+            if panel is not None and getattr(panel, "popped_out", False):
+                panel.set_popped_out(False)
         # The bathymetry map server is not a job, so _kill_all_jobs never sees
         # it. Its window would normally stop it, but a child dialog is not
         # guaranteed a closeEvent when the main window goes down — and a
@@ -9219,53 +9233,62 @@ class WeatherLauncherApp(QMainWindow):
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
 
-        # ⛶ Full pane: the map takes the whole tab, controls and Jobs dock
-        # folded away, without the preview becoming a window of its own. Both
-        # panels start where the last session left them.
-        self.sat_map_panel.enable_expand([self.sat_card],
-                                         self._set_preview_full_pane)
-        self.radar_map_panel.enable_expand([self.radar_card],
-                                           self._set_preview_full_pane)
-        if getattr(self, "_map_full_pane", False):
-            self.sat_map_panel.expand_btn.setChecked(True)
-            self.radar_map_panel.expand_btn.setChecked(True)
+        # ⧉ Pop out: the same panel as its own window — the map is wider than
+        # any tab, and this is the only thing that gives it both axes and a
+        # second screen. Independent per instrument: you pop out the one you
+        # are working, and the other sub-tab is untouched.
+        self.sat_map_panel.enable_popout("Satellite sector map",
+                                         self._on_map_popout)
+        self.radar_map_panel.enable_popout("Radar sector map",
+                                           self._on_map_popout)
+        # Reopen the window the last session left open, at the size and place
+        # it was left. Deferred one pass: this runs inside __init__, before the
+        # main window is on screen, and a child window that opens before its
+        # parent lands wherever the window manager feels like.
+        QTimer.singleShot(0, self._restore_map_popouts)
+
+    _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
+
+    def _restore_map_popouts(self):
+        saved = getattr(self, "_map_popout", None) or {}
+        for attr, key in self._MAP_POPOUT_KEYS.items():
+            panel = getattr(self, attr, None)
+            if panel is not None:
+                panel.restore_popout(saved.get(key))
+
+    def _save_map_popouts(self):
+        """Whether each map is in a window, and where that window is. Kept
+        because it is how someone works, not a per-session look: having to
+        re-pop the map every relaunch is the same annoyance the Jobs dock had
+        before its state was saved."""
+        state = {}
+        for attr, key in self._MAP_POPOUT_KEYS.items():
+            panel = getattr(self, attr, None)
+            got = panel.popout_state() if panel is not None else None
+            if got is not None:
+                state[key] = got
+        self._map_popout = state
+        try:
+            self._update_config(map_popout=state)
+        except Exception:
+            pass                        # persistence is best-effort
+
+    def _on_map_popout(self, on):
+        """A map entered or left its window — save straight away, so a crash or
+        a kill still leaves the setting where the user last put it.
+
+        Except on the way out. Quitting puts every popped-out map back on its
+        tab (see closeEvent), and that put-back comes through here: without the
+        freeze it overwrote the state closeEvent had just saved, and every
+        session ended by recording the maps as parked whatever the user did."""
+        if getattr(self, "_map_popout_freeze", False):
+            return
+        self._save_map_popouts()
 
         # Seed the panels with the cards' current selections so the live
         # preview shows the right sector from the very first tab open.
         self._sync_sat_panel()
         self._sync_radar_panel()
-
-    def _set_preview_full_pane(self, on):
-        """Fold the Jobs dock away while a map panel is expanded, and put it
-        back the way it was after — a dock the user had already collapsed
-        stays collapsed, and its OWN saved setting is never overwritten by
-        this: full pane borrows the space, it doesn't take it.
-
-        Both panels move together. The two sub-tabs are one preview as far as
-        the forecaster is concerned, and a Radar tab that had to be expanded
-        separately just means finding the same button twice."""
-        on = bool(on)
-        if getattr(self, "_full_pane_sync", False):
-            return                      # the other panel, following this one
-        self._full_pane_sync = True
-        try:
-            for attr in ("sat_map_panel", "radar_map_panel"):
-                btn = getattr(getattr(self, attr, None), "expand_btn", None)
-                if btn is not None and btn.isChecked() != on:
-                    btn.setChecked(on)
-            if on:
-                self._jobs_was_collapsed = self._jobs_collapsed
-                self._set_jobs_collapsed(True, save=False)
-            else:
-                self._set_jobs_collapsed(
-                    getattr(self, "_jobs_was_collapsed", False), save=False)
-            self._map_full_pane = on
-            try:
-                self._update_config(map_full_pane=on)
-            except Exception:
-                pass                    # persistence is best-effort
-        finally:
-            self._full_pane_sync = False
 
     _DEFAULT_SAT_BIRD = "GOES-East (GOES-19)"
 
@@ -9431,7 +9454,6 @@ class WeatherLauncherApp(QMainWindow):
 
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
-        # Kept so the map panel below can fold it away — see enable_expand.
         self.sat_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
@@ -9979,7 +10001,6 @@ class WeatherLauncherApp(QMainWindow):
         warnings), everything else radar_mrms.py; a map-drawn custom box goes
         to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
-        # Kept so the map panel below can fold it away — see enable_expand.
         self.radar_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
@@ -12244,11 +12265,12 @@ class WeatherLauncherApp(QMainWindow):
         # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
         self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
-        # Whether the Satellite & Radar map panels open filling their tab. Kept
-        # because it is how someone works, not a per-session look: having to
-        # reclaim the pane on every relaunch is the same annoyance the jobs
-        # dock had before its state was saved.
-        self._map_full_pane = bool(data.get("map_full_pane", False))
+        # Which Satellite & Radar maps were left in a window of their own, and
+        # where those windows were. See _save_map_popouts. (This replaced a
+        # map_full_pane flag; an old config still carrying that key is simply
+        # ignored.)
+        raw = data.get("map_popout")
+        self._map_popout = raw if isinstance(raw, dict) else {}
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and

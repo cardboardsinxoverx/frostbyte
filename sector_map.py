@@ -1395,6 +1395,8 @@ class SectorMapView(QGraphicsView):
         self._panning = False
         self._pan_last = QPointF()
         self._fitted = False
+        # False until the view has been shown once; see showEvent.
+        self._shown_once = False
         self._rubber = None          # shift-drag box (custom extents)
         self._rubber_a = QPointF()
         # Interpolate the drape when the view is magnified past the raster it
@@ -1408,6 +1410,11 @@ class SectorMapView(QGraphicsView):
         self.setMouseTracking(True)
         self.setTransformationAnchor(
             QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        # Grow around the middle of the view rather than its top-left corner.
+        # Only bites while the view is zoomed (a fitted one refits on resize),
+        # and that is exactly when it matters: giving the map the whole tab
+        # used to push the zone you were watching off toward one edge.
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
 
     def fit_all(self):
         r = self.scene().itemsBoundingRect().adjusted(-8, -8, 8, 8)
@@ -1453,7 +1460,14 @@ class SectorMapView(QGraphicsView):
 
     def showEvent(self, ev):
         super().showEvent(ev)
-        self.fit_all()
+        # Fit on the FIRST show -- nothing has framed the scene yet. On any
+        # later re-show (a tab switch, the panel popping out into its own
+        # window) fit only if the view is still sitting at the fitted default:
+        # being shown again is not a request to throw away a zoom. Same rule
+        # resizeEvent and the drape refit already follow.
+        if self._fitted or not self._shown_once:
+            self.fit_all()
+        self._shown_once = True
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -5517,8 +5531,8 @@ class _EmbeddedMixin:
       early is the boot splash — see warm().
     - When the panel is shown again later and its imagery has gone stale
       (>_STALE_S), _show_selected refetches it.
-    - The map can take the whole tab without becoming a window: see
-      enable_expand.
+    - The map is bigger than a tab: it can take a window of its own without
+      being rebuilt as one. See enable_popout.
     """
 
     _STALE_S = 300.0
@@ -5548,48 +5562,209 @@ class _EmbeddedMixin:
         self._zoom_note = ""
         self.view.fitChanged.connect(self._on_fit_changed)
 
-    # -- full-pane map -----------------------------------------------------
+    # -- pop out into a window --------------------------------------------
     # Every pixel above the map is a pixel of weather you can't see, and on a
     # 1080p window the card, the breadcrumb and the Jobs dock between them
-    # leave the map about a third of the tab. This gives it the whole tab
-    # instead -- still the same inline panel, not a window that has to be
-    # dragged around and closed: the button hides the card over it and folds
-    # the Jobs dock away, and pressing it again puts both back exactly as they
-    # were (a Jobs dock the user had already collapsed stays collapsed).
-    def enable_expand(self, hide_widgets=(), on_expand=None):
-        """Add the expand toggle. `hide_widgets` are the ones above the map on
-        this tab; `on_expand(bool)` handles chrome the panel doesn't own."""
-        self._expand_hides = list(hide_widgets)
-        self._expand_cb = on_expand
-        self._expanded = False
-        self.expand_btn = QPushButton("⛶ Full pane")
-        self.expand_btn.setCheckable(True)
-        self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.expand_btn.setToolTip(
-            "Give the map the whole tab — hides the controls above it and "
-            "folds the Jobs dock away.\nPress again to bring them back.")
-        self.expand_btn.toggled.connect(self._set_expanded)
-        self.crumb_row.addWidget(self.expand_btn)
+    # leave the map about a third of the tab. There used to be a ⛶ Full pane
+    # toggle for that, which hid the card and folded the Jobs dock away; it is
+    # gone, because it could only ever hand back the height the tab already
+    # had. The map is the widest thing in the app and a tab is not -- a full
+    # disk in a maximized window still stops at the tab's width -- and hiding
+    # the card took the Bird, Sector and Generate controls with it.
+    #
+    # A window has both axes, a second monitor if there is one, and leaves the
+    # card sitting on the tab where you can still reach it.
+    #
+    # No new widget is built for this. The panels are QDialog subclasses that
+    # _embed_init nails into a tab layout with Qt.WindowType.Widget; popping
+    # out is that flag put back, and putting away is it taken off again. The
+    # panel keeps its identity either way, so the card's combos, the live
+    # imagery and the pick callback carry across untouched.
+    _POPOUT_SIZE = (1360, 900)
 
-    def _set_expanded(self, on):
-        self._expanded = bool(on)
-        for w in getattr(self, "_expand_hides", ()):
-            try:
-                w.setVisible(not on)
-            except Exception:
-                pass
-        btn = getattr(self, "expand_btn", None)
-        if btn is not None:
-            btn.setText("⛶ Exit full pane" if on else "⛶ Full pane")
-        cb = getattr(self, "_expand_cb", None)
-        if cb is not None:
-            try:
-                cb(bool(on))
-            except Exception:
-                pass
-        # The scene was fitted to the old, shorter pane; refit so the new room
-        # actually goes to the imagery instead of to the margins around it.
-        QTimer.singleShot(0, self.view.fit_all)
+    def enable_popout(self, title="Sector map", on_popout=None):
+        """Add the pop-out toggle. `title` names the window; `on_popout(bool)`
+        lets the owner react (the tab it left behind, mostly)."""
+        self._popout_title = title
+        self._popout_cb = on_popout
+        self._popped = False
+        self._popout_home = None        # (layout, index, stretch) to return to
+        self._popout_stub = None
+        self.popout_btn = QPushButton("⧉ Pop out")
+        self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.popout_btn.setToolTip(
+            "Open the map as its own window — full width as well as full "
+            "height, and it can go on another screen.\nClosing the window "
+            "puts the map back on this tab.")
+        self.popout_btn.clicked.connect(
+            lambda: self.set_popped_out(not self._popped))
+        self.crumb_row.addWidget(self.popout_btn)
+
+    @property
+    def popped_out(self):
+        return bool(getattr(self, "_popped", False))
+
+    def popout_state(self):
+        """{"open": bool, "geo": [x, y, w, h]} for the GUI's config, or None if
+        this panel has no pop-out wired.
+
+        The geometry is reported whether the window is open right now or not --
+        it is where the map WOULD open -- so a session that popped it out, sized
+        it and put it back still restores that size next launch."""
+        if not hasattr(self, "popout_btn"):
+            return None
+        geo = self.geometry() if self.popped_out else getattr(
+            self, "_popout_geo", None)
+        return {"open": self.popped_out,
+                "geo": [geo.x(), geo.y(), geo.width(), geo.height()]
+                       if geo is not None else None}
+
+    def restore_popout(self, state):
+        """Put back what popout_state() saved. Geometry is restored even when
+        the window is not being reopened, so the first pop-out of the session
+        lands where the last one was left."""
+        if not isinstance(state, dict) or not hasattr(self, "popout_btn"):
+            return
+        geo = state.get("geo")
+        if (isinstance(geo, (list, tuple)) and len(geo) == 4
+                and all(isinstance(v, int) for v in geo)
+                and geo[2] > 0 and geo[3] > 0):
+            self._popout_geo = QRect(*geo)
+        if state.get("open"):
+            self.set_popped_out(True)
+
+    def set_popped_out(self, on):
+        if not hasattr(self, "popout_btn") or bool(on) == self.popped_out:
+            return
+        self._pop_out() if on else self._pop_in()
+
+    def _pop_out(self):
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if idx < 0:
+            return                      # not in a layout we can put it back in
+        owner = self.window()           # the main window, while still embedded
+        was_fitted = bool(getattr(self.view, "_fitted", False))
+        self._popout_home = (lay, idx, lay.stretch(idx))
+        self._popout_stub = self._make_popout_stub()
+        lay.removeWidget(self)
+        lay.insertWidget(idx, self._popout_stub, self._popout_home[2])
+        # Parented, so it dies with the main window -- but a real top-level
+        # window with the full button set and its own taskbar entry, the same
+        # reasoning the GUI's HtmlWindow/ServedPageWindow panes spell out. A
+        # bare parented QDialog gets no minimize button and sits pinned above
+        # the app, which is the opposite of what a second-monitor map wants.
+        self.setParent(owner, Qt.WindowType.Window
+                       | Qt.WindowType.WindowMinimizeButtonHint
+                       | Qt.WindowType.WindowMaximizeButtonHint
+                       | Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowTitle(self._popout_title)
+        # Where the user last left it wins over the default. Popping out is
+        # something you do repeatedly through a shift, and dragging the map
+        # back onto the second monitor every time is the kind of small tax
+        # that stops people using a control at all.
+        geo = getattr(self, "_popout_geo", None)
+        if geo is not None:
+            self.setGeometry(geo)
+        else:
+            self.resize(*self._POPOUT_SIZE)
+        self.popout_btn.setText("⧉ Put back")
+        self.popout_btn.setToolTip(
+            "Put the map back on its tab.\nClosing this window does the same.")
+        self._popped = True
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if was_fitted:
+            QTimer.singleShot(0, self.view.fit_all)
+        self._notify_popout(True)
+
+    def _pop_in(self):
+        home = getattr(self, "_popout_home", None)
+        if home is None:
+            return
+        lay, idx, stretch = home
+        self._popout_geo = self.geometry()   # for the next pop-out
+        was_fitted = bool(getattr(self.view, "_fitted", False))
+        stub, self._popout_stub = self._popout_stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            # Hide + unparent before the deferred delete, or it keeps painting
+            # under the returning map until the event loop catches up -- the
+            # same trap _clear_side documents.
+            stub.hide()
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._popout_home = None
+        self._popped = False
+        self.popout_btn.setText("⧉ Pop out")
+        self.popout_btn.setToolTip(
+            "Open the map as its own window — full width as well as full "
+            "height, and it can go on another screen.\nClosing the window "
+            "puts the map back on this tab.")
+        self.show()
+        if was_fitted:
+            QTimer.singleShot(0, self.view.fit_all)
+        self._notify_popout(False)
+
+    def _notify_popout(self, on):
+        cb = getattr(self, "_popout_cb", None)
+        if cb is None:
+            return
+        try:
+            cb(bool(on))
+        except Exception:
+            pass                        # the owner's chrome is best-effort
+
+    def _make_popout_stub(self):
+        """What the tab shows while the map is away. A blank gap reads as the
+        panel having crashed, and the window can be buried behind the app —
+        so say where it went and give it a way back that does not need it
+        found first."""
+        stub = QFrame()
+        stub.setFrameShape(QFrame.Shape.StyledPanel)
+        stub.setStyleSheet(f"QFrame {{ background:{PAL['inset']}; "
+                           f"border:1px solid {PAL['border']}; "
+                           f"border-radius:8px; }}")
+        stub.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Expanding)
+        v = QVBoxLayout(stub)
+        v.addStretch(1)
+        lab = QLabel(f"{self._popout_title} is open in its own window.")
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lab.setStyleSheet(f"color:{PAL['muted']}; font-size:13px; border:none;")
+        v.addWidget(lab)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        back = QPushButton("⧉ Put the map back here")
+        back.setCursor(Qt.CursorShape.PointingHandCursor)
+        back.clicked.connect(lambda: self.set_popped_out(False))
+        row.addWidget(back)
+        raise_btn = QPushButton("Bring the window forward")
+        raise_btn.setObjectName("Outline")   # secondary; see the GUI stylesheet
+        raise_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        raise_btn.clicked.connect(self._raise_popout)
+        row.addWidget(raise_btn)
+        row.addStretch(1)
+        v.addLayout(row)
+        v.addStretch(1)
+        return stub
+
+    def _raise_popout(self):
+        if not self.popped_out:
+            return
+        # show() on a minimized window leaves it minimized, so the button would
+        # look broken; clear only that bit, which restores a maximized window
+        # as maximized.
+        if self.isMinimized():
+            self.setWindowState(self.windowState()
+                                & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     # -- dialog-close semantics removed ----------------------------------
     def accept(self):
         info = {"key": self.picked_key, "label": self.picked_label,
@@ -5622,7 +5797,32 @@ class _EmbeddedMixin:
             self._zoom_to_pick(info["key"], info["extent"], info["label"])
 
     def reject(self):
-        pass
+        # Esc. On the tab there is nothing to dismiss; popped out it means
+        # "put it back", which is the only close this panel has.
+        if self.popped_out:
+            self._pop_in()
+
+    def closeEvent(self, ev):
+        """The X on the popped-out window puts the map back on its tab.
+
+        Deliberately NOT the inherited close: the dialogs treat a close as the
+        end of the picker's life (it drops _alive and invalidates in-flight
+        imagery), and this panel is the one the Satellite & Radar tab is built
+        around -- killing it would leave the tab with a dead map until the app
+        was restarted.
+
+        The close is IGNORED, which looks wrong and is not. QWidget::close()
+        sends this event and then, if it was accepted and the widget is not
+        already hidden, hides the widget. _pop_in has just put the map back on
+        the tab and shown it -- accepting here hid it again, so the X button
+        emptied the tab instead of refilling it. There is no window left to
+        keep open either way: reparenting into the tab layout destroyed it.
+        (Esc never had the bug; QDialog::reject is not on this path.)"""
+        if self.popped_out:
+            self._pop_in()
+            ev.ignore()
+            return
+        super().closeEvent(ev)
 
     # -- an unarmed pick zooms the live loop into the zone ------------------
     def _zoom_to_pick(self, key, extent=None, label=None):
