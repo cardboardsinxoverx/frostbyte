@@ -600,20 +600,14 @@ def body_detail(model, when_utc, body):
     """
     rows = []
     obj = body.get("obj")
-    alt = None
-    try:
-        alt = float(body["lines"][0].split("Alt")[1].split("\u00b0")[0])
-    except Exception:
-        pass
+    alt = body.get("alt")
 
     # Compass point off the TRUE azimuth: the chart mirrors the southern sky,
     # so the plotted one would name the wrong quarter below the equator.
-    try:
-        plotted = float(body["lines"][0].split("Az")[1].split("\u00b0")[0])
+    plotted = body.get("az")
+    if plotted is not None:
         true_az = (-plotted + 180.0) % 360.0 if model.is_southern else plotted % 360.0
         rows.append(f"Bearing {astro.compass_point(true_az)}")
-    except Exception:
-        pass
 
     if alt is not None and alt > 0:
         x = astro.airmass(alt)

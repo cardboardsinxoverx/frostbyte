@@ -1180,6 +1180,50 @@ def test_the_card_says_more_than_the_dot_does(live):
     assert "Sets" in text or "Rises" in text          # when it is worth looking
 
 
+def test_the_card_says_what_kind_of_thing_it_is(model):
+    """"What is that" is the first question, and a magnitude does not answer it.
+    Every category names itself: a star by spectral type, a galaxy by whether it
+    is a spiral, a planet by whether it is rock or gas."""
+    when = L.SkyClock().now()
+    bodies = {b["title"]: b for b in model.readouts(when, model.frame(when))}
+    for title, want in (("Sun", "main-sequence"), ("Moon", "satellite"),
+                        ("Jupiter", "gas giant"), ("Mars", "terrestrial"),
+                        ("Neptune", "ice giant"),
+                        ("Ring Nebula (M57)", "planetary nebula"),
+                        ("Hercules Cluster (M13)", "globular"),
+                        ("Andromeda Galaxy (M31)", "spiral")):
+        body = bodies.get(title)
+        assert body is not None, f"{title} missing from the sky"
+        assert want in body["kind"].lower(), f"{title}: {body['kind']}"
+        assert any(want in l.lower() for l in body["lines"]), title
+
+
+def test_a_catalogued_star_gives_its_spectral_type():
+    assert astro.star_kind("Sirius", -1.46).startswith("A1V")
+    assert "supergiant" in astro.star_kind("Betelgeuse", 0.5)
+    assert "giant" in astro.star_kind("Arcturus", -0.05)
+
+
+def test_an_uncatalogued_star_still_says_what_colour_it_is():
+    """Falls back to the colour the chart is DRAWING it with, so the words and
+    the dot can never disagree — and every star says something."""
+    for name, (_ra, _dec, mag) in astro.STAR_DATA.items():
+        kind = astro.star_kind(name, mag)
+        assert kind and kind[0].isalnum(), name
+        if name not in astro.STAR_SPECTRAL:
+            assert "star" in kind, f"{name}: {kind}"
+
+
+def test_the_readouts_carry_numbers_not_just_sentences(model):
+    """az/alt come across as floats. The card used to dig them back out of its
+    own formatted text, which broke the moment a line was inserted above."""
+    when = L.SkyClock().now()
+    for body in model.readouts(when, model.frame(when)):
+        assert isinstance(body["az"], float) and isinstance(body["alt"], float)
+        assert -90.0 <= body["alt"] <= 90.0
+        assert 0.0 <= body["az"] < 360.0
+
+
 def test_the_almanac_names_the_rising_that_already_happened(model):
     """ephem's NEXT rising for a body already up is tomorrow's — true, and a
     strange thing to read about something you are looking at."""

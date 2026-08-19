@@ -2753,6 +2753,95 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
 
 
+# --- What kind of thing is it -----------------------------------------------
+# Spectral types for the stars the chart names, from the standard catalogues.
+# Curated rather than complete: a star that is not in here falls back to the
+# colour class below, which is derived from the colour the chart is already
+# drawing it with, so it can never disagree with the picture.
+STAR_SPECTRAL = {
+    'Sirius': 'A1V', 'Canopus': 'A9II', 'Arcturus': 'K1.5III',
+    'Vega': 'A0V', 'Capella': 'G8III + G0III', 'Rigel': 'B8Ia',
+    'Procyon': 'F5IV-V', 'Achernar': 'B6Vep', 'Betelgeuse': 'M1-2Ia-Iab',
+    'Altair': 'A7Vn', 'Aldebaran': 'K5III', 'Antares': 'M1.5Iab',
+    'Spica': 'B1III-IV', 'Pollux': 'K0III', 'Fomalhaut': 'A3V',
+    'Deneb': 'A2Ia', 'Regulus': 'B8IVn', 'Castor': 'A1V',
+    'Bellatrix': 'B2III', 'Elnath': 'B7III', 'Alnilam': 'B0Ia',
+    'Alnitak': 'O9.7Ib', 'Mintaka': 'O9.5II', 'Saiph': 'B0.5Ia',
+    'Adhara': 'B2II', 'Mirzam': 'B1II-III', 'Wezen': 'F8Ia',
+    'Alphard': 'K3II-III', 'Hamal': 'K2III', 'Dubhe': 'K0III',
+    'Alkaid': 'B3V', 'Shaula': 'B2IV', 'Polaris': 'F7Ib',
+    'Denebola': 'A3V', 'Alhena': 'A1IV', 'Kochab': 'K4III',
+    'Schedar': 'K0IIIa', 'Algieba': 'K1III', 'Diphda': 'K0III',
+    'Menkar': 'M1.5IIIa', 'Merak': 'A1V',
+}
+
+# Luminosity class -> what to call it, so "K1.5III" reads as something.
+_LUM_WORD = (('Ia', 'bright supergiant'), ('Iab', 'supergiant'),
+             ('Ib', 'supergiant'), ('II', 'bright giant'), ('III', 'giant'),
+             ('IV', 'subgiant'), ('V', 'main-sequence star'))
+_SPEC_WORD = {'O': 'blue', 'B': 'blue-white', 'A': 'white', 'F': 'yellow-white',
+              'G': 'yellow', 'K': 'orange', 'M': 'red'}
+
+
+def star_kind(name, mag):
+    """A phrase for what sort of star this is.
+
+    From the catalogued spectral type where the chart has one, and otherwise
+    from the colour it is being DRAWN with — which keeps the words and the dot
+    agreeing even for the stars there is no type on file for.
+    """
+    spec = STAR_SPECTRAL.get(name)
+    if spec:
+        letter = _SPEC_WORD.get(spec[0], '')
+        lum = ''
+        for suffix, word in sorted(_LUM_WORD, key=lambda t: -len(t[0])):
+            if suffix in spec.replace('-', ''):
+                lum = word
+                break
+        return f"{spec} — {letter} {lum}".strip() if lum else f"{spec} — {letter} star"
+    # No catalogued type: name the colour the chart gave it.
+    r, g, b = star_color(name, mag)
+    if b > r + 0.04:
+        return 'blue-white star'
+    if r > b + 0.16:
+        return 'red or orange star'
+    if r > b + 0.05:
+        return 'yellow star'
+    return 'white star'
+
+
+# Sub-types for the deep-sky showpieces. DEEP_SKY only knows galaxy / open /
+# globular / nebula, which does not distinguish a planetary nebula from the
+# Orion Nebula, or a spiral from an elliptical.
+DSO_DETAIL = {
+    'Andromeda Galaxy (M31)':  'barred spiral galaxy',
+    'Triangulum Galaxy (M33)': 'spiral galaxy',
+    'Whirlpool Galaxy (M51)':  'interacting spiral galaxy',
+    "Bode's Galaxy (M81)":     'spiral galaxy',
+    'Sombrero Galaxy (M104)':  'lenticular / spiral galaxy',
+    'Pleiades (M45)':          'open cluster with reflection nebulosity',
+    'Beehive Cluster (M44)':   'open cluster',
+    'Double Cluster':          'pair of open clusters',
+    'Ptolemy Cluster (M7)':    'open cluster',
+    'Hercules Cluster (M13)':  'globular cluster',
+    'Sagittarius Cluster (M22)': 'globular cluster',
+    'Great Cluster (M3)':      'globular cluster',
+    'M5':                      'globular cluster',
+    'Omega Centauri':          'globular cluster — the largest in the Galaxy',
+    'Orion Nebula (M42)':      'emission nebula — a star-forming region',
+    'Lagoon Nebula (M8)':      'emission nebula',
+    'Ring Nebula (M57)':       'planetary nebula',
+    'Dumbbell Nebula (M27)':   'planetary nebula',
+}
+
+# What sort of world each planet is.
+PLANET_KIND = {
+    'Mercury': 'terrestrial planet', 'Venus': 'terrestrial planet',
+    'Mars': 'terrestrial planet', 'Jupiter': 'gas giant',
+    'Saturn': 'gas giant', 'Uranus': 'ice giant', 'Neptune': 'ice giant',
+}
+
+
 _COMPASS_16 = ('N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
                'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW')
 
@@ -2880,8 +2969,10 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
     s_az = plot_az(np.degrees(float(sun.az)))
     s_alt = np.degrees(float(sun.alt))
     sx, sy = project(s_az, s_alt)
-    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', obj=sun, lines=[
+    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', obj=sun,
+                    az=s_az, alt=s_alt, kind='G2V main-sequence star', lines=[
         f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
+        "G2V main-sequence star",
         f"App. size {float(sun.size)/60.0:.1f}\u2032   "
         f"Dist {float(sun.earth_distance):.3f} AU"]))
     m_az = plot_az(np.degrees(float(moon.az)))
@@ -2889,8 +2980,10 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
     mx, my = project(m_az, m_alt)
     _ph = moon_phase / 100.0
     _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
-    sky.append(dict(x=mx, y=my, title='Moon', color='white', obj=moon, lines=[
+    sky.append(dict(x=mx, y=my, title='Moon', color='white', obj=moon,
+                    az=m_az, alt=m_alt, kind='natural satellite', lines=[
         f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
+        "Natural satellite \u2014 Earth's",
         f"Phase {moon_phase:.1f}% "
         f"{'waning' if moon_waning else 'waxing'} ({_pname})",
         f"App. size {float(moon.size)/60.0:.1f}\u2032   "
@@ -2925,8 +3018,10 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
                     _lines.append(f"Illuminated {float(_pl.phase):.0f}%")
                 except Exception:
                     pass
-            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc,
-                            obj=_pl, lines=_lines))
+            _pkind = PLANET_KIND.get(_pn, 'planet')
+            _lines.insert(1, _pkind[0].upper() + _pkind[1:])   # under az/alt, as the rest do
+            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc, obj=_pl,
+                            az=_paz, alt=_palt, kind=_pkind, lines=_lines))
         except Exception:
             pass
     try:
@@ -2946,8 +3041,10 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
             _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
                    f"[two-body est.]")
         sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
-                        color=APOPHIS_COLOR, obj=_ap, lines=[
+                        color=APOPHIS_COLOR, obj=_ap, az=_aaz, alt=_aalt,
+                        kind='near-Earth asteroid (Aten group)', lines=[
             f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
+            'Near-Earth asteroid \u2014 Aten group',
             _dl, f"Mag {float(_ap.mag):.1f}"]))
     except Exception:
         pass
@@ -2960,7 +3057,8 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
             _gx, _gy = project(_sp, _sel)
             _hemi = f"{abs(_slon):.1f}\u00b0{'E' if _slon >= 0 else 'W'}"
             sky.append(dict(x=_gx, y=_gy, title=f"{_sn} ({_hemi})",
-                            color=_sc, lines=[
+                            color=_sc, az=_sp, alt=_sel,
+                            kind='geostationary satellite', lines=[
                 f"Az {_sp:.0f}\u00b0  Alt {_sel:.0f}\u00b0",
                 "Geostationary \u2014 fixed aim point"]))
         except Exception:
@@ -2978,13 +3076,17 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
                 _scon = ephem.constellation(_st)[1]
             except Exception:
                 _scon = None
+            _skind = star_kind(_starnm, _mag)
             _slines = [f"Az {_saz2:.1f}\u00b0  Alt {_salt2:.1f}\u00b0  "
-                       f"({_ud(_salt2)})", f"Star \u00b7 mag {_mag:+.2f}"]
+                       f"({_ud(_salt2)})",
+                       _skind[0].upper() + _skind[1:],
+                       f"Star \u00b7 mag {_mag:+.2f}"]
             if _scon:
                 _slines.append(f"in {_scon}")
             sky.append(dict(x=_stx, y=_sty, title=_starnm,
                             color=mcolors.to_hex(star_color(_starnm, _mag)),
-                            obj=_st, lines=_slines))
+                            obj=_st, az=_saz2, alt=_salt2, kind=_skind,
+                            lines=_slines))
         except Exception:
             pass
     # Deep-sky objects: type, magnitude, distance, az/alt.
@@ -2997,11 +3099,13 @@ def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
             _daz = plot_az(np.degrees(float(_do.az)))
             _dalt = np.degrees(float(_do.alt))
             _dx, _dy = project(_daz, _dalt)
+            _dkind = DSO_DETAIL.get(_dn, DSO_STYLE.get(_dtyp, ('', _dtyp))[1])
             sky.append(dict(x=_dx, y=_dy, title=_dn,
                             color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
-                            obj=_do, lines=[
+                            obj=_do, az=_daz, alt=_dalt, kind=_dkind, lines=[
                 f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
-                f"{DSO_STYLE.get(_dtyp, ('', _dtyp))[1]} \u00b7 mag {_dmag:.1f}",
+                _dkind[0].upper() + _dkind[1:],
+                f"mag {_dmag:.1f}",
                 f"Dist {_ddist}"]))
         except Exception:
             pass
