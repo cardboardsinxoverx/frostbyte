@@ -317,7 +317,7 @@ from PIL import Image
 # are an honest ordering of the work, not a timer — see fb_splash.
 if _BOOT:
     _BOOT.step("Loading the interactive viewer…", 0.10,
-               "matplotlib · Qt figure canvas")
+               "interactive_viewer · matplotlib · numpy · Qt figure canvas")
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
@@ -325,7 +325,8 @@ from interactive_viewer import InteractiveViewer
 
 if _BOOT:
     _BOOT.step("Loading the sector maps…", 0.30,
-               "coastlines · sector boxes · station catalogs")
+               "sector_map · cartopy coastlines · CONUS sector boxes · "
+               "METAR/buoy/gauge catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
@@ -9146,7 +9147,9 @@ class WeatherLauncherApp(QMainWindow):
         launcher by at most the seconds below and never blocks it. Whatever
         hasn't landed by then finishes behind the open window exactly as before.
         """
-        # (status line, panel attribute, own cap, bar milestone). What each
+        # (status line, panel attribute, own cap, bar milestone, detail
+        # line — the last names the upstream and the exact selection being
+        # fetched, built at wait time off the live combos). What each
         # wait is waiting for is the FIRST FRAME, not the finished loop: the
         # satellite panel paints the newest still and then fills the animation
         # in behind it (sector_map's _refresh_imagery), so a launch spends
@@ -9159,27 +9162,49 @@ class WeatherLauncherApp(QMainWindow):
         # longer OPENS on one (_reset_slow_startup_bird), but it can still be
         # the live selection on a relaunch, and a bad day upstream must not be
         # able to hold the launcher shut.
-        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0, 0.80),
-                  ("Fetching live radar echoes…", "radar_map_panel", 6.0, 0.97)]
-        live = [(text, getattr(self, attr, None), cap, upto)
-                for text, attr, cap, upto in stages]
+        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0,
+                   0.80, self._sat_boot_detail),
+                  ("Fetching live radar echoes…", "radar_map_panel", 6.0,
+                   0.97, self._radar_boot_detail)]
+        live = [(text, getattr(self, attr, None), cap, upto, detail)
+                for text, attr, cap, upto, detail in stages]
         # Warm both first so the two fetches overlap; the waits below are just
         # collecting results that are already in flight.
-        for _text, panel, _cap, _upto in live:
+        for _text, panel, _cap, _upto, _detail in live:
             if panel is not None:
                 try:
                     panel.warm()
                 except Exception:
                     pass                    # a dead panel is not a dead launch
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
-        for text, panel, cap, upto in live:
+        for text, panel, cap, upto, detail in live:
             if panel is None:
                 continue
             left = min(cap, deadline - time.monotonic())
+            try:
+                line = detail()
+            except Exception:
+                line = ""       # a detail line is never worth failing a launch
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
-                      upto=upto,
-                      detail="Loading it here means the map is ready when the "
-                             "window opens.")
+                      upto=upto, detail=line)
+
+    def _sat_boot_detail(self):
+        """The satellite fetch, named: who is being asked, for which bird,
+        product and sector. Read off the live combos, so the boot line describes
+        the request actually in flight rather than a generic one."""
+        # The Product combo's own text ("13 - Clean IR"), not the bare code:
+        # the label is the half that means something at a glance.
+        return " · ".join(("NOAA SLIDER", self.sat_bird.currentText(),
+                           self.sat_product.currentText(),
+                           self.sat_sector.currentText()))
+
+    def _radar_boot_detail(self):
+        """Same for radar, including which of the two renderers the selected
+        region routes to — MRMS inside the US mosaics, RainViewer outside."""
+        key = self._radar_region_key()
+        src = ("RainViewer worldwide composite" if self._radar_is_world(key)
+               else "NOAA MRMS mosaic")
+        return f"{src} · {self.radar_region.currentText()} · tiles + legend"
 
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
@@ -17891,7 +17916,8 @@ if __name__ == "__main__":
     app.setWindowIcon(_app_icon())
     if _BOOT:
         _BOOT.step("Building the workspace…", 0.38,
-                   "tabs · product catalog · your last session")
+                   "WeatherLauncherApp · tab widgets · product catalog · "
+                   "saved settings + last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
     if _BOOT:
