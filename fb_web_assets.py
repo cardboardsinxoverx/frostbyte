@@ -19,11 +19,14 @@ viewable on their own — the template is not the product, the emitted file is.
 
 Coastline geometry
 ------------------
-`coastline_js()` lifts the `var COAST = [...]` array straight out of
-gui_web/region_picker.html rather than keeping a second copy. Same reasoning
-sector_map.py gives for AST-extracting its sector boxes out of sat.py: one
-edit to the geometry moves everything that draws it, and two copies of a 57 KB
-polyline set drift silently.
+`coastline_js()` serializes fb_pickmap_geo.COAST rather than keeping a second
+copy. Same reasoning sector_map.py gives for AST-extracting its sector boxes
+out of sat.py: one edit to the geometry moves everything that draws it, and two
+copies of a 57 KB polyline set drift silently. It used to be lifted out of
+gui_web/region_picker.html with a regex; that page is a QWidget now
+(fb_pickmap.py) and its outlines live in fb_pickmap_geo, so the one copy simply
+moved -- from a JS literal inside a page to a Python module both drawers
+import.
 
 Contract
 --------
@@ -69,24 +72,27 @@ def core_js():
     return _read("fb_core.js")
 
 
-_COAST_RE = re.compile(r"^var COAST\s*=\s*(\[.*?\]);\s*$", re.M | re.S)
-
-
 def coastline_js():
     """The world coastline polylines as a JS `var COAST = [...];` statement,
-    lifted from gui_web/region_picker.html.
+    serialized from fb_pickmap_geo — the same outlines the Qt picker maps draw.
 
     Shape is [[[lons...], [lats...]], ...] in plain degrees — an equirectangular
     draw is a straight lon->x, lat->y, which is all the track viewer's frame
-    needs. Raises if the picker's array cannot be found rather than emitting a
-    viewer with no geography, because a track map with no coastline is not
-    obviously broken on screen — it just looks like a bad projection."""
-    html = _read("region_picker.html")
-    m = _COAST_RE.search(html)
-    if not m:
-        raise ValueError("gui_web/region_picker.html no longer defines `var COAST = [...];` "
-                         "— fb_web_assets.coastline_js() reads it from there")
-    return "var COAST = " + m.group(1) + ";"
+    needs. Raises if the geometry is missing rather than emitting a viewer with
+    no geography, because a track map with no coastline is not obviously broken
+    on screen — it just looks like a bad projection."""
+    try:
+        import fb_pickmap_geo
+    except Exception as e:                                     # noqa: BLE001
+        raise ValueError("fb_pickmap_geo is not importable, so there is no "
+                         "coastline to bake into the viewer: %s" % e)
+    coast = getattr(fb_pickmap_geo, "COAST", None)
+    if not coast:
+        raise ValueError("fb_pickmap_geo.COAST is empty — "
+                         "fb_web_assets.coastline_js() reads the geometry from there")
+    return "var COAST = " + json.dumps(
+        [[list(lons), list(lats)] for lons, lats in coast],
+        separators=(",", ":")) + ";"
 
 
 # ---------------------------------------------------------------------------

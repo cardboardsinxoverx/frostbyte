@@ -119,6 +119,15 @@ try:
     import fb_school_export
 except Exception:
     fb_school_export = None
+# The three picker maps (Regional / State / Specialty). Guarded like the rest:
+# every panel builder returns early when this is None, and the tab is fully
+# usable without it — the maps aim the rows, they never launch anything.
+try:
+    import fb_pickmap
+    import fb_pickmap_data
+    import fb_pickmap_geo
+except Exception:
+    fb_pickmap = fb_pickmap_data = fb_pickmap_geo = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -2981,19 +2990,18 @@ class ServedPageWindow(QDialog):
         super().closeEvent(ev)
 
 
-class RegionPickerBridge(QObject):
-    """QWebChannel endpoint the embedded picker pages call into. Registered
-    as `frostbyte` on each panel's channel; the pages invoke regionPicked(key)
-    (Regional Maps world map) or action(json) (Specialty hub — richer payloads
-    like {"kind":"basin","basin":"Atlantic"}) and we re-emit them as Qt
-    signals so the main window can connect without the page holding a window
-    reference."""
-    picked = pyqtSignal(str)
-    acted = pyqtSignal(str)
+class WebPageBridge(QObject):
+    """QWebChannel endpoint for the one page FrostByte still hosts that has to
+    talk back: the interactive bathymetry map (bathy_web), which is a real
+    Leaflet app on a local server rather than a picture of one. It calls
+    `frostbyte.action(json)` and we re-emit it as a Qt signal, so the page
+    never holds a window reference.
 
-    @pyqtSlot(str)
-    def regionPicked(self, key):
-        self.picked.emit(key)
+    The three picker maps used to come through here too. They are QWidgets
+    now (fb_pickmap.py) and hand their catalog entry straight to a slot —
+    no channel, no JSON, and no page-ready race to lose a click to.
+    """
+    acted = pyqtSignal(str)
 
     @pyqtSlot(str)
     def action(self, payload):
@@ -7754,15 +7762,17 @@ class WeatherLauncherApp(QMainWindow):
     # State Maps tab
     # ----------------------------------------------------------------------
     def _build_state_picker_panel(self, lay):
-        """Clickable state map (gui_web/state_picker.html) atop the State Maps
-        tab. Bright states are the ported full-suite nine; clicking one aims
-        the States + NDFD combos (and the nationwide climate-report state).
-        Any other state is dimmed but still clickable — it aims only the
-        Daily Climate Report card. Amber dots are the City 7-Day poster
-        sites. Skipped cleanly when WebEngine is missing."""
-        path = os.path.join(GUI_WEB_DIR, "state_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Clickable state map atop the State Maps tab. Bright states are the
+        ported full-suite ones; clicking one aims the States + NDFD combos
+        (and the nationwide climate-report state). Any other state is dimmed
+        but still clickable — it aims only the Daily Climate Report card.
+        Amber dots are the City 7-Day poster sites.
+
+        Which states are bright comes from _SPECIALTY_STATES, the same set
+        _on_state_action decides from. The old canvas page kept its own copy
+        and had to be told the real one on load; a state could go bright there
+        while the click did nothing here."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -7778,40 +7788,48 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        self._state_bridge = RegionPickerBridge(self)
-        self._state_bridge.acted.connect(self._on_state_action)
-        self._state_channel = QWebChannel(view.page())
-        self._state_channel.registerObject("frostbyte", self._state_bridge)
-        view.page().setWebChannel(self._state_channel)
-        # Held so state can be pushed back INTO the page. Same loadFinished
-        # gate the specialty hub uses: calling into a page whose inline script
-        # has not run yet is a ReferenceError on the console, and a console
-        # full of harmless errors is how a real one goes unnoticed.
-        self._state_view = view
-        self._state_ready = False
-        view.loadFinished.connect(self._on_state_page_ready)
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.CONUS_EXTENT, idle_text=D.STATE_IDLE, coast=False)
+        panel.setFixedHeight(330)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
+
+        active = {c.upper() for c in self._SPECIALTY_STATES}
+        states = []
+        for code in sorted(fb_pickmap_geo.STATES):
+            st = fb_pickmap_geo.STATES[code]
+            on = code in active
+            states.append(fb_pickmap.Poly(
+                f"st:{code}", f"{st['name']} ({code})", st["rings"],
+                D.STATE_TIP_ACTIVE if on else D.STATE_TIP_DIM,
+                payload={"kind": "state", "code": code, "active": on},
+                active=on))
+        # Dim first, bright over them, dots last: a small bright state has to
+        # stay reachable where a large dim one overlaps it.
+        states.sort(key=lambda f: f.active)
+        states += [fb_pickmap.Dot(f"ct:{city}", city, lon, lat, D.CITY_TIP,
+                                  payload={"kind": "city", "city": city})
+                   for city, lon, lat in D.POSTER_CITIES]
+        panel.map.set_features(states)
+        panel.map.picked.connect(lambda f: self._on_state_action(f.payload))
+        self._state_map = panel.map
+        armed = getattr(self, "_armed_state", None)
+        if armed:
+            panel.map.set_armed(armed)
+        v.addWidget(panel)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            show = not panel.isVisible()
+            panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
 
-    def _on_state_action(self, payload):
+    def _on_state_action(self, d):
         """State-picker click: {"kind":"state","code":..} | {"kind":"city",..}.
         Which cards a state aims is decided HERE from _SPECIALTY_STATES, not
-        from the page's active flag."""
-        try:
-            d = json.loads(payload)
-        except Exception:
-            return
+        from the feature's own `active` flag."""
         cards = getattr(self, "_state_cards", {})
         kind = d.get("kind")
         if kind == "state":
@@ -8348,15 +8366,12 @@ class WeatherLauncherApp(QMainWindow):
     # Regional Maps tab (analysis/forecast cards + satellite catalog)
     # ----------------------------------------------------------------------
     def _build_region_picker_panel(self, lay):
-        """Clickable world-map region picker (gui_web/region_picker.html) in an
-        embedded QWebEngineView at the top of the Regional Maps tab. Hover a
-        region box for a one-line readout of what it carries; click to scroll
-        its product row into view, flash it, and focus its picker. Pure
-        navigation aid — launch state still lives in the Qt rows, so when
-        WebEngine (or the page) is missing we simply skip the panel."""
-        path = os.path.join(GUI_WEB_DIR, "region_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Clickable world-map region picker at the top of the Regional Maps
+        tab. Hover a region box for a one-line readout of what it carries;
+        click to scroll its product row into view, flash it, and focus its
+        picker. Pure navigation aid — launch state lives in the Qt rows, so a
+        missing fb_pickmap costs the shortcut and nothing else."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -8367,95 +8382,53 @@ class WeatherLauncherApp(QMainWindow):
             "Hover a box to see what that region carries — click it to jump "
             "to the matching product row below. Scroll to zoom, drag to pan, "
             "double-click to reset."), 1)
-        # _toggle is defined below the view; the lambda late-binds it.
+        # _toggle is defined below the panel; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        # Bridge + channel BEFORE the page loads, so the page's QWebChannel
-        # handshake finds the `frostbyte` object on first paint. Keep refs on
-        # self — the channel dies (and clicks go nowhere) if it's collected.
-        self._region_bridge = RegionPickerBridge(self)
-        self._region_bridge.picked.connect(self._on_region_picked)
-        self._region_channel = QWebChannel(view.page())
-        self._region_channel.registerObject("frostbyte", self._region_bridge)
-        view.page().setWebChannel(self._region_channel)
-        self._region_view = view
-        self._region_ready = False
-        view.loadFinished.connect(self._on_region_page_ready)
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.WORLD_EXTENT, idle_text=D.REGION_IDLE)
+        panel.setFixedHeight(330)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
+        features = [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
+                    for key, label, b, tip in D.REGIONS]
+        features += [fb_pickmap.Disc(key, label, lat, tip)
+                     for key, label, lat, tip in D.REGION_DISCS]
+        panel.map.set_features(features)
+        panel.map.picked.connect(lambda f: self._on_region_picked(f.key))
+        self._region_map = panel.map
+        v.addWidget(panel)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            show = not panel.isVisible()
+            panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
 
     # ---------------------------------------------------------------- #
-    # Launcher -> picker pages.
+    # Launcher -> picker maps.
     #
-    # The pickers have always talked one way: a click crosses the bridge and
-    # the tab below reacts. Nothing came back, so the map went quiet the
+    # The pickers used to talk one way: a click crossed the QWebChannel and
+    # the tab below reacted, but nothing came back, so the map went quiet the
     # moment its 550 ms click flash decayed — you could not tell by looking
     # which region the rows underneath were actually aimed at.
     #
-    # These push the launcher's own state in: the standing aim, and (for the
-    # state map) which states the launcher will really act on, so the page
-    # stops keeping a second hardcoded copy of that list.
+    # These push the launcher's standing aim back in. As widgets that is a
+    # method call on an object that exists; the web panels needed a
+    # loadFinished gate first, and a push that arrived early hit a page whose
+    # script had not run and died on the console.
     # ---------------------------------------------------------------- #
-    def _push_js(self, view_attr, ready_attr, call):
-        """Run `call` in a picker page, if that page exists and has loaded.
-        Silently does nothing otherwise — every caller is a UI reaction, and a
-        picker that failed to build must not take the click with it."""
-        view = getattr(self, view_attr, None)
-        if view is None or not getattr(self, ready_attr, False):
-            return
-        try:
-            view.page().runJavaScript(call)
-        except RuntimeError:
-            # The view was destroyed between the ready flag and this call
-            # (window closing); nothing to update.
-            pass
-
-    def _on_state_page_ready(self, ok):
-        """State map loaded: hand it the authoritative active-state list.
-
-        _SPECIALTY_STATES is what actually decides whether a click does
-        anything (see _on_state_action), and the page carries its own copy
-        only as a fallback for opening the file outside the app. Pushing it
-        means the bright/dim rendering cannot drift from the behavior."""
-        self._state_ready = bool(ok)
-        if not ok:
-            return
-        codes = sorted(c.upper() for c in self._SPECIALTY_STATES)
-        self._push_js("_state_view", "_state_ready",
-                      f"setActive({json.dumps(codes)})")
-        armed = getattr(self, "_armed_state", None)
-        if armed:
-            self._push_js("_state_view", "_state_ready",
-                          f"setArmed({json.dumps(armed)})")
-
     def _arm_state(self, key):
         """Mark the state map as aimed at `key` ("st:GA" / "ct:Rome, GA")."""
         self._armed_state = key
-        self._push_js("_state_view", "_state_ready",
-                      f"setArmed({json.dumps(key)})")
-
-    def _on_region_page_ready(self, ok):
-        """World map loaded: restore the standing aim, so switching tabs away
-        and back does not silently forget it."""
-        self._region_ready = bool(ok)
-        armed = getattr(self, "_armed_region", None)
-        if ok and armed:
-            self._push_js("_region_view", "_region_ready",
-                          f"setArmed({json.dumps(armed)})")
+        m = getattr(self, "_state_map", None)
+        if m is not None:
+            m.set_armed(key)
 
     def _on_region_picked(self, key):
         """Region-picker click: scroll the row into view, flash it, focus its
@@ -8474,8 +8447,9 @@ class WeatherLauncherApp(QMainWindow):
         # Armed only once the row was found — a key with no row jumps nowhere,
         # and marking the map as aimed at it would be a lie.
         self._armed_region = key
-        self._push_js("_region_view", "_region_ready",
-                      f"setArmed({json.dumps(key)})")
+        m = getattr(self, "_region_map", None)
+        if m is not None:
+            m.set_armed(key)
 
     def setup_regional_maps_tab(self):
         page = self._tab_pages["Regional Maps"]
@@ -14252,16 +14226,17 @@ class WeatherLauncherApp(QMainWindow):
     # Specialty Plots tab (sub-tabs)
     # ----------------------------------------------------------------------
     def _build_specialty_picker_panel(self, lay):
-        """Specialty hub panel (gui_web/specialty_picker.html) atop the
-        Specialty Plots tab: tropical basin boxes that switch to the Tropical
-        sub-tab AND set the basin combos (Outlook / Shear / SST / Waves),
-        amber aurora discs that set the hemisphere on Space & Astro, and a
-        console chip per sub-tab with a hover readout of what lives inside.
-        Skipped cleanly when WebEngine is missing — the sub-tabs are
-        untouched either way."""
-        path = os.path.join(GUI_WEB_DIR, "specialty_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Specialty hub atop the Specialty Plots tab: tropical basin boxes
+        that switch to the Tropical sub-tab AND set the basin combos (Outlook
+        / Shear / SST / Waves), amber aurora discs that set the hemisphere on
+        Space & Astro, and a chip per sub-tab with a hover readout of what
+        lives inside.
+
+        The map follows the active sub-tab — each one gets its own target set
+        (see fb_pickmap_data.SPECIALTY_MODES) — and each keeps its own aim, so
+        a basin picked on Tropical is still ringed when you come back to it
+        rather than bleeding onto Aviation."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -14277,31 +14252,92 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        self._specialty_bridge = RegionPickerBridge(self)
-        self._specialty_bridge.acted.connect(self._on_specialty_action)
-        self._specialty_channel = QWebChannel(view.page())
-        self._specialty_channel.registerObject("frostbyte",
-                                               self._specialty_bridge)
-        view.page().setWebChannel(self._specialty_channel)
-        # The hub follows the active sub-tab (mode-aware map): push the tab
-        # name into the page on load and on every sub-tab change (the
-        # currentChanged hookup lives in setup_specialty_plots_tab, right
-        # after the sub-tab widget is created).
-        self._specialty_view = view
-        view.loadFinished.connect(self._on_specialty_loaded)
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.SPECIALTY_EXTENT, chips=list(D.SPECIALTY_MODES),
+            zoomable=False, grat=30)
+        panel.setFixedHeight(330)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
+        panel.set_chip_tips(D.CHIP_TIPS)
+        # A chip click round-trips through the sub-tab strip (chip -> setCurrent
+        # -> currentChanged -> _apply_specialty_mode), so the chips and the
+        # real tab state cannot disagree.
+        panel.chipClicked.connect(self._specialty_goto)
+        panel.map.picked.connect(self._on_specialty_picked)
+        panel.map.pointPicked.connect(self._on_specialty_point)
+        self._specialty_panel = panel
+        self._specialty_armed = {}
+        self._specialty_mode = None
+        v.addWidget(panel)
+        # The panel is built before the sub-tab strip it follows, so the first
+        # aim has to wait for the strip to exist. Adding the first tab fires
+        # currentChanged (-1 -> 0) into _apply_specialty_mode already; this is
+        # the belt to that suspenders, and costs one no-op if the signal did
+        # its job.
+        QTimer.singleShot(0, self._apply_specialty_mode)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            show = not panel.isVisible()
+            panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
+
+    def _apply_specialty_mode(self, _index=None):
+        """Point the hub at the sub-tab that is current now. Safe before the
+        panel exists (session restore selects a sub-tab while the launcher is
+        still being built) and safe for a sub-tab with no entry in the mode
+        table — that map is simply empty."""
+        panel = getattr(self, "_specialty_panel", None)
+        sub = getattr(self, "specialty_subtabs", None)
+        if panel is None or sub is None:
+            return
+        name = self._sub_tab_name(sub)
+        mode = fb_pickmap_data.SPECIALTY_MODES.get(name)
+        self._specialty_mode = name if mode else None
+        panel.set_active_chip(name)
+        if not mode:
+            panel.map.set_features([])
+            panel.map.set_point_mode(None)
+            panel.map.set_idle_text("")
+            return
+        panel.map.set_extent(mode["view"], mode["grat"])
+        features = [fb_pickmap.Box(b["label"], b["label"], *b["box"],
+                                   tip=b["tip"], payload=b["payload"],
+                                   glyph=b.get("glyph"))
+                    for b in mode["boxes"]]
+        features += [fb_pickmap.Disc(d["label"], d["label"], d["lat"],
+                                     tip=d["tip"], payload=d["payload"],
+                                     spokes=False)
+                     for d in mode["discs"]]
+        features += [fb_pickmap.Badge(b["label"], b["label"], tip=b["tip"],
+                                      payload=b["payload"])
+                     for b in mode["badges"]]
+        panel.map.set_features(features)
+        panel.map.set_idle_text(mode["idle"])
+        panel.map.set_point_mode(mode["point"]["tip"] if mode["point"] else None)
+        panel.map.set_armed(self._specialty_armed.get(name))
+
+    def _on_specialty_picked(self, feature):
+        """A hub target was clicked. The ring is armed here rather than pushed
+        back from the action handler: the payloads carry a combo name and a
+        value, not the label the ring is keyed on, and deriving one from the
+        other would be a mapping to keep in step forever."""
+        if self._specialty_mode:
+            self._specialty_armed[self._specialty_mode] = feature.key
+            self._specialty_panel.map.set_armed(feature.key)
+        self._on_specialty_action(feature.payload)
+
+    def _on_specialty_point(self, lat, lon):
+        """A click on bare map in a mode that takes one."""
+        mode = fb_pickmap_data.SPECIALTY_MODES.get(self._specialty_mode or "")
+        point = (mode or {}).get("point")
+        if not point:
+            return
+        self._on_specialty_action({"kind": "point", "lat": lat, "lon": lon,
+                                   "targets": point["targets"],
+                                   "rows": point["rows"]})
 
     def _flash_row(self, w):
         """Brief cyan flash on a row/container widget (shared by the picker
@@ -14322,33 +14358,6 @@ class WeatherLauncherApp(QMainWindow):
                 sub.setCurrentIndex(i)
                 return
 
-    def _on_specialty_loaded(self, ok):
-        """The hub page is parsed and setMode exists: start pushing, and push
-        the tab that is current now."""
-        self._specialty_ready = bool(ok)
-        if ok:
-            self._push_specialty_mode()
-
-    def _push_specialty_mode(self, _index=None):
-        """Tell the hub page which sub-tab is active so the map swaps its
-        click targets (basins for Tropical, AIR/SIGMET regions for Aviation,
-        snow regions for Snow, ...). Safe no-op before the panel exists.
-
-        And before the page has finished loading. Session restore selects a
-        sub-tab while the launcher is still building, and that fires
-        currentChanged into a page whose inline script hasn't run yet — the
-        "Uncaught ReferenceError: setMode is not defined" on the console at
-        every launch. Nothing was lost by it (loadFinished pushes the current
-        tab anyway), but a console full of a harmless error is how a real one
-        goes unnoticed."""
-        view = getattr(self, "_specialty_view", None)
-        sub = getattr(self, "specialty_subtabs", None)
-        if view is None or sub is None \
-                or not getattr(self, "_specialty_ready", False):
-            return
-        name = self._sub_tab_name(sub)
-        view.page().runJavaScript(f"setMode({json.dumps(name)})")
-
     # Combos the hub's "set" payloads may aim, and line-edits its "point"
     # payloads may fill — explicit whitelists, never a raw getattr on
     # page-supplied names.
@@ -14358,17 +14367,11 @@ class WeatherLauncherApp(QMainWindow):
                                 "astro_loc", "hydro_gauge_loc",
                                 "wave_pt", "bathy_loc", "cfs_meteo_loc")
 
-    def _on_specialty_action(self, payload):
+    def _on_specialty_action(self, d):
         """Specialty-hub click:
-        {"kind":"tab"|"basin"|"aurora"|"set"|"point", ...}."""
-        try:
-            d = json.loads(payload)
-        except Exception:
-            return
+        {"kind":"basin"|"aurora"|"set"|"point", ...}."""
         kind = d.get("kind")
-        if kind == "tab":
-            self._specialty_goto(d.get("tab", ""))
-        elif kind == "set":
+        if kind == "set":
             name = d.get("combo", "")
             if name not in self._SPECIALTY_SET_COMBOS:
                 return
@@ -14443,7 +14446,7 @@ class WeatherLauncherApp(QMainWindow):
         # Rows the hub's "set"/"point" payloads flash, by name (filled in as
         # the rows are built below); keep the hub map in step with the tabs.
         self._specialty_named_rows = {}
-        sub.currentChanged.connect(self._push_specialty_mode)
+        sub.currentChanged.connect(self._apply_specialty_mode)
         sub_pages = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
@@ -16583,7 +16586,7 @@ class WeatherLauncherApp(QMainWindow):
         # product — see _on_bathy_map_action.
         bridge = None
         if QWebChannel is not None:
-            bridge = RegionPickerBridge()
+            bridge = WebPageBridge()
             bridge.acted.connect(self._on_bathy_map_action)
             self._bathy_map_bridge = bridge          # keep it alive with us
         self._bathy_map_win = ServedPageWindow(

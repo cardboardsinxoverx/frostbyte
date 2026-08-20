@@ -19,7 +19,7 @@ tau / position / intensity at every point, and pan and zoom.
 
 Geography
 ---------
-The coastline comes from gui_web/region_picker.html via fb_web_assets — one
+The coastline comes from fb_pickmap_geo via fb_web_assets — one
 copy of the polylines serves the picker and every track map. The frame is plain
 equirectangular, which is what the picker uses and what a basin-scale track map
 wants; no projection library reaches the browser.

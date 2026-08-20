@@ -120,13 +120,17 @@ def test_write_viewer_bakes_a_self_contained_page(tmp_path):
     assert "http://" not in html and "https://" not in html.replace("http://www.w3.org", "")
 
 
-def test_the_coastline_is_single_sourced_from_the_region_picker():
+def test_the_coastline_is_single_sourced_from_the_picker_geometry():
     """Two copies of a 57 KB polyline set drift silently; this is the same
-    reasoning sector_map.py gives for AST-extracting its boxes out of sat.py."""
+    reasoning sector_map.py gives for AST-extracting its boxes out of sat.py.
+    The one copy is fb_pickmap_geo, which the Qt picker maps draw straight and
+    this viewer gets a JS transcription of."""
+    import fb_pickmap_geo
     js = fb_web_assets.coastline_js()
     arr = json.loads(js[len("var COAST = "):-1])
-    assert len(arr) > 50
+    assert len(arr) == len(fb_pickmap_geo.COAST) > 50
     assert all(len(seg) == 2 and len(seg[0]) == len(seg[1]) for seg in arr)
+    assert arr[0][0] == list(fb_pickmap_geo.COAST[0][0])
 
 
 # ---------------------------------------------------------------------------
