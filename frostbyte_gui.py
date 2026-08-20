@@ -115,6 +115,10 @@ try:
     import fb_diag
 except Exception:
     fb_diag = None
+try:
+    import fb_school_export
+except Exception:
+    fb_school_export = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -2823,7 +2827,72 @@ class HtmlWindow(QDialog):
             self._page = QWebEnginePage(_prof, self._view)
             self._view.setPage(self._page)
         lay.addWidget(self._view, 1)
+        # A page that calls window.print() in QtWebEngine does NOT print: the
+        # engine emits printRequested and expects the app to do the rendering.
+        # Unhandled, the Weather School's Print / PDF button would look broken
+        # in the very window most people read it in.
+        try:
+            self._view.page().printRequested.connect(self._print_requested)
+        except Exception:                             # noqa: BLE001
+            pass                                      # older Qt: browser path only
         self.reload_page()
+
+    def _print_requested(self):
+        """Render the page to a PDF the reader picks the location of.
+
+        The page has to prepare itself first — reveal every lesson, open the
+        collapsed math, redraw the canvas labs at paper width — and be put back
+        afterwards. That handshake is driven from here rather than left to the
+        page's own beforeprint/afterprint, because afterprint fires the moment
+        window.print() returns, long before printToPdf has rendered anything.
+
+        FBWS_PRINT.wantAll says which the reader asked for: the topbar button
+        sets it (the whole course), a bare Ctrl-P leaves it false (the lesson
+        on screen). A page with no FBWS_PRINT at all still prints as-is."""
+        self._view.page().runJavaScript(
+            "window.FBWS_PRINT ? (window.FBWS_PRINT.wantAll ? 1 : 0) : -1",
+            self._print_to_pdf)
+
+    def _print_to_pdf(self, want_all):
+        if want_all is None:              # page went away mid-question
+            want_all = -1
+        page = self._view.page()
+
+        def restore():
+            page.runJavaScript("window.FBWS_PRINT && window.FBWS_PRINT.restore()")
+
+        name = "FrostByte-Weather-School.pdf" if want_all == 1 else \
+            os.path.splitext(os.path.basename(self._path))[0] + ".pdf"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save as PDF", os.path.join(os.path.expanduser("~"), name),
+            "PDF (*.pdf)")
+        if not path:
+            restore()
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+
+        def done(written, ok):
+            restore()
+            try:
+                page.pdfPrintingFinished.disconnect(done)
+            except Exception:                         # noqa: BLE001
+                pass
+            if not ok:
+                QMessageBox.warning(self, "Could not save the PDF",
+                                    f"Nothing was written to:\n{written}")
+
+        try:
+            page.pdfPrintingFinished.connect(done)
+        except Exception:                             # noqa: BLE001
+            pass
+        if want_all >= 0:
+            page.runJavaScript("window.FBWS_PRINT.prepare(%s)"
+                               % ("true" if want_all == 1 else "false"))
+        # Ninety-odd labs redrawing at paper width: let the layout settle
+        # before the renderer walks it.
+        QTimer.singleShot(600 if want_all == 1 else 250,
+                          lambda: page.printToPdf(path))
 
     def set_path(self, path):
         """Point the pane at a DIFFERENT document. Callers that keep one window
@@ -4908,8 +4977,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _open_weather_school(self):
         """Weather School course page — in-app when QtWebEngine is present,
-        default browser otherwise. Single self-contained HTML file, works
-        offline from the installed app tree."""
+        default browser otherwise. Works offline from the installed app tree:
+        one HTML file plus the JPEGs in GUIDES/school-img/ beside it. (The
+        Save-a-copy button folds those in, for a copy that travels alone.)"""
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
 
@@ -12738,6 +12808,20 @@ class WeatherLauncherApp(QMainWindow):
                       "opens in your default web browser.")
         wb.setMinimumHeight(38)
         wv.addWidget(wb)
+
+        # The course reads its satellite imagery out of GUIDES/school-img/, so
+        # the .html alone is not portable. This folds the JPEGs in as data URIs
+        # and hands back one file that opens on a machine with no FrostByte on
+        # it — a tablet, a phone, a thumb drive.
+        sb = _btn("📦  Save a copy to read anywhere",
+                  lambda _=False: self._export_weather_school(),
+                  kind="outline")
+        sb.setToolTip("Write a single self-contained HTML file — every image "
+                      "inlined, no folder needed. Opens in any browser, labs "
+                      "and all. Print / PDF works from inside it too.")
+        sb.setMinimumHeight(38)
+        sb.setEnabled(fb_school_export is not None)
+        wv.addWidget(sb)
         lay.addWidget(wcard)
 
         card = QFrame(); card.setObjectName("Card")
@@ -13971,6 +14055,31 @@ class WeatherLauncherApp(QMainWindow):
             f"your settings with every API key redacted, and {len(logs)} job "
             f"log(s). Nothing was sent anywhere — open it and look before you "
             f"pass it on.")
+
+    def _export_weather_school(self):
+        """Write the one-file copy of the course wherever the user wants it."""
+        if fb_school_export is None:
+            return
+        default = os.path.join(os.path.expanduser("~"),
+                               fb_school_export.default_filename())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the Weather School", default, "Web page (*.html)")
+        if not path:
+            return
+        if not path.lower().endswith((".html", ".htm")):
+            path += ".html"
+        try:
+            written = fb_school_export.write_portable(path)
+        except Exception as e:                        # noqa: BLE001
+            self._error(f"Could not write the course file:\n{e}")
+            return
+        mb = os.path.getsize(written) / 1e6
+        self._info(
+            "Weather School saved",
+            f"Saved to:\n{written}\n\n{mb:.1f} MB, and that is the whole "
+            f"course — every lesson, every lab, every image inside the one "
+            f"file. Copy it anywhere and open it in a browser; nothing else "
+            f"needs to come with it, and it never touches the network.")
 
     def _refresh_prefetch_status(self):
         lbl = getattr(self, "prefetch_status", None)
