@@ -1337,46 +1337,135 @@ BANNER_MIN_IN = 0.80    # floor before the MAP gives up height instead
 BANNER_GAP_IN = 0.14    # clear air between the banner and the map's top edge
 
 
-def hatch_jet_streaks(ax, gx, gy, field, levels, color, zorder=4.15):
-    """Hatch the inside of each jet-streak ring.
+def streak_line_grays(levels):
+    """Grayscale ramp for the jet-streak contour lines: mid-gray at the bottom
+    of the ladder, darkening as the speed climbs.
 
-    The streak ladder draws nested closed contours around a wind maximum, and
-    on a busy 300 mb chart -- jet cores, height contours, shortwave axes and a
-    wind fill all in the same space -- nested cyan loops read as "some rings"
-    rather than as a core with structure. Hatching the interior gives the ovals
-    a filled sense at a glance, the way a hatched risk area does on an outlook,
-    and the density says which ring you are inside without reading its label.
+    The rings used to be one flat class colour, so a 60 kt loop and a 140 kt
+    loop looked identical and the only way to tell them apart was to find and
+    read a label. Shade carries that instead: the darker the ring, the faster
+    the air inside it, which is legible at a glance and at a glance is when you
+    read a jet chart.
 
-    Drawn as contourf with colors='none', so ONLY the hatch marks land: the
-    wind fill, the terrain shading and everything else underneath stay visible.
-    zorder sits just under the streak lines (4.2) so the rings still draw on
-    top of their own hatching.
+    Starts just under the middle of a plain grayscale bar, because the rings
+    sit on a bright cyan-to-magenta wind fill and anything lighter disappears
+    into it. Floors at 0.05 rather than 0.0 so the innermost ring stays
+    distinguishable from the casing drawn under it.
+    """
+    lv = list(levels or [])
+    n = len(lv)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(0.5, 0.5, 0.5)]
+    out = []
+    for i in range(n):
+        g = 0.45 - (0.45 - 0.05) * (i / (n - 1))
+        out.append((g, g, g))
+    return out
 
-    Density climbs with the ladder ('/' -> '//' -> '///'), capped so the
-    innermost ring of a 160 kt PFJ does not turn into a solid block.
 
-    matplotlib >= 3.10 removed ContourSet.collections and made the set itself a
-    Collection, so the edge colour is set on the set. Guarded for both, and
-    never fatal: a chart with no hatching is a chart, a chart that raised here
-    is nothing.
+def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
+    """Hatch the jet MAX -- the small area at the heart of a streak, not the
+    whole nest of rings.
+
+    The hatched area is what lies inside the closest ring of the streak ladder
+    to this core -- that ring IS the jet max line, and this fills it in. The
+    number reported beside the star is that ring plus 10 kt, the next increment
+    up, which is how a max is called: hatch what closed, label the step above
+    it. Bounding the hatch at ring+10 instead would routinely hatch nothing
+    while still printing a number, which is worse than either.
+
+    Unfilled (colors='none'), so only the hatch marks land and the wind fill,
+    terrain and height contours underneath stay visible. Never fatal: on most
+    fields this legitimately draws nothing at all.
     """
     lv = [float(x) for x in (levels or [])]
-    if len(lv) < 1 or not np.isfinite(field).any():
+    if not lv or not np.isfinite(field).any():
         return None
     try:
-        hatches = [('/' * min(3, i + 1)) for i in range(len(lv))]
-        cs = ax.contourf(gx, gy, field, levels=lv + [1e4],
-                         colors='none', hatches=hatches, zorder=zorder)
-        try:                            # matplotlib >= 3.8: the set IS the artist
+        bound = min(lv, key=lambda v: abs(v - float(core_kt)))
+        if float(np.nanmax(field)) < bound:
+            return None                    # that ring does not close here
+        cs = ax.contourf(gx, gy, field, levels=[bound, 1e4],
+                         colors='none', hatches=['///'], zorder=zorder)
+        # A SOLID outline on the oval. Every other ring on the chart is dashed,
+        # so solid means "this is the max" without needing a legend entry.
+        _edge = ax.contour(gx, gy, field, levels=[bound], colors=[color],
+                           linewidths=2.6, linestyles='-', zorder=zorder + 0.06)
+        _edge.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'),
+                                pe.Normal()])
+        try:                               # matplotlib >= 3.8: the set IS the artist
             cs.set_edgecolor(color)
             cs.set_linewidth(0.0)
-        except AttributeError:          # older: per-collection
+        except AttributeError:             # older: per-collection
             for coll in cs.collections:
                 coll.set_edgecolor(color)
                 coll.set_linewidth(0.0)
         return cs
     except Exception as e:
-        logging.warning(f"Jet streak hatching skipped: {e}")
+        logging.warning(f"Jet max hatching skipped: {e}")
+        return None
+
+
+def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7):
+    """Put one arrowhead at the DOWNSTREAM end of a traced jet axis.
+
+    streamplot draws its own direction arrows, but it parks them at the MIDDLE
+    of each streamline -- and clip_jet_axis then removes any that ended up on a
+    tail it trimmed off. The result is axes that lose their arrow entirely, so
+    a line runs across the chart with nothing saying which way the air is
+    going. That is the one thing the axis is for.
+
+    So the arrow is placed here instead, after clipping, at the end of what
+    actually survived. Which end is downstream is decided by the WIND, not by
+    the order streamplot happened to emit segments in: the tangent at each
+    terminus is dotted with the flow there, and the end whose tangent points
+    along the flow is the one the air is heading toward.
+    """
+    try:
+        if not segs:
+            return None
+        pts = np.vstack(segs)
+        if len(pts) < 3:
+            return None
+
+        def _wind_at(lon, lat):
+            j = int(np.clip(np.searchsorted(x_1d, lon), 0, len(x_1d) - 1))
+            i = int(np.clip(np.searchsorted(y_1d, lat), 0, len(y_1d) - 1))
+            return float(u[i, j]), float(v[i, j])
+
+        best = None
+        for tip, prev in ((pts[-1], pts[-2]), (pts[0], pts[1])):
+            tan = np.asarray(tip, float) - np.asarray(prev, float)
+            n = float(np.hypot(*tan))
+            if n < 1e-9:
+                continue
+            tan = tan / n
+            wu, wv = _wind_at(tip[0], tip[1])
+            score = tan[0] * wu + tan[1] * wv
+            if best is None or score > best[0]:
+                best = (score, np.asarray(tip, float), tan)
+        if best is None:
+            return None
+        _score, tip, tan = best
+        # Start the arrow a short way back along the line so the head sits ON
+        # the terminus instead of floating past it. Scaled to the domain so a
+        # global adapter's arrow is not a speck and a city zoom's is not a slab.
+        back = max(0.35, 0.010 * (EXTENT[1] - EXTENT[0]))
+        tail = tip - tan * back
+        return ax.annotate(
+            '', xy=(tip[0], tip[1]), xytext=(tail[0], tail[1]),
+            xycoords=ccrs.PlateCarree()._as_mpl_transform(ax),
+            textcoords=ccrs.PlateCarree()._as_mpl_transform(ax),
+            arrowprops=dict(arrowstyle='-|>', mutation_scale=22,
+                            color=color, lw=0.0,
+                            path_effects=[pe.Stroke(linewidth=2.6,
+                                                    foreground='black'),
+                                          pe.Normal()]),
+            zorder=zorder, annotation_clip=True)
+    except Exception as e:
+        logging.warning(f"Jet axis arrow skipped: {e}")
         return None
 
 
@@ -14879,13 +14968,24 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                            if np.isfinite(_fld).any() else [])
                     if not _lv:
                         continue
-                    hatch_jet_streaks(ax, grid_x, grid_y, _fld, _lv,
-                                      JET_CLASS_COLORS[_cid])
+                    # Shade, not colour: mid-gray at the bottom of the ladder
+                    # darkening to near-black at the top, so how fast a ring is
+                    # reads without finding its label. See streak_line_grays.
+                    _grays = streak_line_grays(_lv)
+                    # DASHED, so the ladder leading up to the core reads as
+                    # a run-up rather than as a stack of equal rings -- and so
+                    # the one SOLID oval on the chart is unambiguously the
+                    # hatched jet max (drawn by hatch_jet_max).
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
-                                           colors=[JET_CLASS_COLORS[_cid]] * len(_lv),
+                                           colors=_grays, linestyles='--',
                                            linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
                                            zorder=4.2)
-                    cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                    # NO casing. A stroke wider than the line fills the gaps
+                    # between dashes and the ring comes out reading as a solid
+                    # WHITE line -- which is the opposite of dark and dashed.
+                    # Dark gray on the bright cyan-to-magenta wind fill has
+                    # plenty of contrast unaided; the casing was only ever
+                    # there to separate bright class colours from a bright map.
                     # inline=False: an inline label DELETES the contour under
                     # itself, and on a compact jet core that is a third of the
                     # loop gone -- measured 108 of 1131 path vertices removed
@@ -14896,18 +14996,25 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # sitting ON the line, and the line stays whole.
                     clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
                                                inline=False, fontsize=11)
+                    # Label in the SHADE of the ring it belongs to, so the
+                    # number and the line read as one object. White-on-every-
+                    # ring made the labels the loudest thing on the chart and
+                    # broke the tie between a ring and its speed.
+                    _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
                     for lbl in clabels_streak:
-                        lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                        lbl.set_path_effects([pe.withStroke(linewidth=2.4, foreground='white'), pe.Normal()])
                         lbl.set_fontweight('bold')
-                        lbl.set_color('white')
+                        _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
+                        lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.25, 0.25, 0.25))
+                                      if _m else (0.25, 0.25, 0.25))
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
                 streak_field = np.where(vortex_cell_300, np.nan, wind_kts)
-                hatch_jet_streaks(ax, grid_x, grid_y, streak_field,
-                                  [90, 110, 130, 150], '#00FFFF')
-                cs_streak = ax.contour(grid_x, grid_y, streak_field, levels=[90, 110, 130, 150],
-                                       colors=['#FF1493', '#00FFFF', '#39FF14', 'white'], linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
-                cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                _legacy_lv = [90, 110, 130, 150]
+                cs_streak = ax.contour(grid_x, grid_y, streak_field, levels=_legacy_lv,
+                                       colors=streak_line_grays(_legacy_lv),
+                                       linestyles='--',
+                                       linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
 
                 clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=False, fontsize=12)
                 for lbl in clabels_streak:
@@ -15080,6 +15187,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
                 strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
                 _segs = strm.lines.get_segments()
+                # One arrow at the surviving downstream end. streamplot's own
+                # mid-line arrows are unreliable here -- clip_jet_axis removes
+                # any that sat on a trimmed tail, leaving axes with no
+                # direction at all. See arrow_jet_axis_end.
+                arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
+                                   color=JET_SUP_COLOR if c['superposed']
+                                   else JET_CLASS_COLORS[c['cls']])
                 if _segs:
                     drawn_paths[c['cls']] = np.vstack([prev] + _segs)
             if cores:
@@ -15098,13 +15212,43 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # Register every star position first so a tag can't sit on a
             # neighbouring core's star (same rule as the city dots).
             register_label_anchors((c['lon'], c['lat']) for c in cores)
+            # Hatch the MAX itself. Only here, because only here are the cores
+            # known -- the streak block above draws rings without any idea
+            # which of them contains a maximum. The bound is the ring nearest
+            # this core plus 10 kt, so a peak that merely grazes its isotach
+            # draws nothing and only a genuine max gets texture. See
+            # hatch_jet_max.
+            _core_ring = {}
+            try:
+                for c in cores:
+                    _cfld = np.where(cls_grid_300 == c['cls'], streak_base, np.nan)
+                    _clv = (jet_streak_levels(level, c['cls'], np.nanmax(_cfld))
+                            if np.isfinite(_cfld).any() else [])
+                    if _clv:
+                        _core_ring[id(c)] = min(
+                            (float(v) for v in _clv),
+                            key=lambda v: abs(v - float(c['kt'])))
+                    hatch_jet_max(ax, grid_x, grid_y, _cfld, _clv, c['kt'],
+                                  JET_SUP_COLOR if c['superposed']
+                                  else JET_CLASS_COLORS[c['cls']])
+            except Exception as _he:
+                logging.warning(f"Jet max hatching skipped: {_he}")
             for c in cores:
                 _col = JET_SUP_COLOR if c['superposed'] else JET_CLASS_COLORS[c['cls']]
                 _tag = 'SUP' if c['superposed'] else JET_CLASS_NAMES[c['cls']]
                 ax.plot(c['lon'], c['lat'], marker='*', markersize=17,
                         color=_col, markeredgecolor='black', markeredgewidth=1.5,
                         zorder=5.2, transform=ccrs.PlateCarree(), clip_on=True)
-                place_map_label(ax, c['lon'], c['lat'], f"{_tag} {c['kt']:.0f} kt",
+                # "Jet Max: 90 kt", not "PFJ 82 kt". The star marks the
+                # analysed peak; the number reported beside it is the next
+                # 10 kt step above the nearest drawn isotach, which is the
+                # increment a jet max is called at rather than the raw grid
+                # value -- a smoothed field under-reads the true core, and
+                # "82 kt" implies a precision the analysis does not have.
+                _near = _core_ring.get(id(c))
+                _shown = (_near + 10.0) if _near is not None else c['kt']
+                place_map_label(ax, c['lon'], c['lat'],
+                                f"{_tag} Jet Max: {_shown:.0f} kt",
                                 color=_col, fontsize=10, reach=_stamp_reach,
                                 zorder=5.3)
 

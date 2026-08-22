@@ -386,71 +386,79 @@ def test_reclaim_never_raises():
 
 
 # ---------------------------------------------------------------------------
-# Jet streak hatching
+# Jet streak line shading, and the hatched jet max
 # ---------------------------------------------------------------------------
-# Nested cyan loops on a busy 300 mb chart read as "some rings" rather than as
-# a core with structure. Hatching the interiors gives them a filled sense at a
-# glance, and the density says which ring you are inside without reading a
-# label. What must NOT happen is the hatch turning into a fill: the wind
-# shading, terrain and contours underneath all have to stay visible.
-def _streak_field():
+def _streak_field(peak_kt=160.0):
     y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
-    return x, y, 40 + 120 * np.exp(-(((x + 95) / 9.0) ** 2 + ((y - 42) / 3.0) ** 2))
+    amp = peak_kt - 40.0
+    return x, y, 40 + amp * np.exp(-(((x + 95) / 9.0) ** 2 + ((y - 42) / 3.0) ** 2))
 
 
-def test_the_streak_interiors_are_hatched_not_filled():
+def test_the_streak_lines_start_mid_gray_and_darken():
+    """Shade carries speed, so how fast a ring is reads without finding its
+    label. Starts at 0.5 because anything lighter disappears into the bright
+    wind fill the rings sit on."""
     import weather_maps as wm
-    x, y, field = _streak_field()
+    grays = [c[0] for c in wm.streak_line_grays([80, 100, 120, 140, 160])]
+    # Starts just under mid-gray: lighter than that and the ring disappears
+    # into the bright wind fill it sits on.
+    assert 0.40 <= grays[0] <= 0.50
+    assert all(grays[i] > grays[i + 1] for i in range(len(grays) - 1)), \
+        "the ramp does not darken with speed"
+    assert grays[-1] >= 0.04, "the innermost ring went black and lost its casing"
+
+
+@pytest.mark.parametrize("levels", [[], [80], [80, 100], [60, 80, 100, 120, 140]])
+def test_the_gray_ramp_survives_any_ladder_length(levels):
+    """The ladder is trimmed per class and per regime, so its length varies
+    run to run -- a ramp that assumed 4 rings would divide by zero on 1."""
+    import weather_maps as wm
+    grays = wm.streak_line_grays(levels)
+    assert len(grays) == len(levels)
+    assert all(0.0 <= c[0] <= 0.5 for c in grays)
+
+
+def test_the_jet_max_is_hatched_when_it_stands_above_its_isotach():
+    import weather_maps as wm
+    x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], 160.0, "#00BFFF")
     assert cs is not None
-    # Unfilled: only the hatch marks land, so everything under the oval shows.
     fc = cs.get_facecolor()
     assert fc.size == 0 or float(np.atleast_2d(fc)[0][3]) == 0.0, \
         "the hatch became a fill and hid the chart underneath"
-    # ...and no outline either, or it would double the streak contour on top.
     assert float(np.atleast_1d(cs.get_linewidth())[0]) == 0.0
     plt.close(fig)
 
 
-def test_the_hatch_takes_the_jet_class_colour():
-    import matplotlib.colors as mcolors
+def test_a_ring_that_does_not_close_here_draws_nothing():
     import weather_maps as wm
-    x, y, field = _streak_field()
+    x, y, field = _streak_field(peak_kt=82.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    colour = wm.JET_CLASS_COLORS[wm.JET_PFJ]
-    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100], colour)
-    got = np.atleast_2d(cs.get_edgecolor())[0][:3]
-    assert tuple(round(float(v), 3) for v in got) == \
-        tuple(round(v, 3) for v in mcolors.to_rgb(colour))
+    assert wm.hatch_jet_max(ax, x, y, field, [120], 82.0, "#00BFFF") is None
     plt.close(fig)
 
 
-def test_the_hatch_gets_denser_toward_the_core():
-    """The density is the point -- it says which ring you are inside without
-    making you read the label."""
+def test_the_hatch_fills_the_nearest_ring():
+    """Hatch what closed; the label reports the step above it. Pinned as a
+    number because the two rules have to stay in step -- bounding the hatch at
+    ring+10 hatched nothing while still printing a number."""
     import weather_maps as wm
-    x, y, field = _streak_field()
+    x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
-    hatches = list(cs.hatches)
-    assert hatches[0] == "/" and hatches[1] == "//"
-    assert all(len(h) <= 3 for h in hatches), \
-        "an inner ring would render as a solid block"
+    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], 138.0, "#00BFFF")
+    assert cs is not None
+    assert float(min(cs.levels)) == pytest.approx(140.0)   # the nearest ring
     plt.close(fig)
 
 
-@pytest.mark.parametrize("levels,field_is_nan,why", [
-    ([], False, "no ladder"),
-    ([80, 100], True, "an all-NaN field"),
-])
-def test_hatching_declines_rather_than_raising(levels, field_is_nan, why):
-    """A chart with no hatching is a chart; a chart that raised here is
-    nothing. The streak ladder is empty on plenty of summer fields."""
+@pytest.mark.parametrize("levels,nan_field", [([], False), ([80, 100], True)])
+def test_jet_max_hatching_declines_rather_than_raising(levels, nan_field):
+    """On most fields this legitimately draws nothing at all."""
     import weather_maps as wm
     x, y, field = _streak_field()
-    if field_is_nan:
+    if nan_field:
         field = np.full_like(field, np.nan)
     fig, ax = plt.subplots(figsize=(9, 5))
-    assert wm.hatch_jet_streaks(ax, x, y, field, levels, "#00BFFF") is None, why
+    assert wm.hatch_jet_max(ax, x, y, field, levels, 120.0, "#00BFFF") is None
     plt.close(fig)
