@@ -37,6 +37,17 @@ _CACHE = {}
 _ALIGN = {'bl': (0, 0), 'br': (1, 0), 'tl': (0, 1), 'tr': (1, 1)}
 
 
+# See fb_banner.LITE. The tamper-evident background and the ghost watermark
+# are there to protect a FILE that leaves the app; a chart being read inside
+# the app is not going anywhere, and the texture only costs contrast against
+# the data. fb_figcapture flips this for interactive renders.
+LITE = False
+
+
+def lite():
+    return bool(LITE)
+
+
 def _load_rgba(path):
     import numpy as np
     from PIL import Image
@@ -140,6 +151,8 @@ def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
                     the data).
     Guarded: any failure is swallowed so a product never dies on chrome.
     """
+    if lite():
+        return None
     try:
         import numpy as np  # noqa: F401
         if getattr(fig, '_fb_dynbg_done', False):
@@ -206,6 +219,8 @@ def draw_map_watermark(ax, frac=0.10, pad_frac=0.25, corner='bl', alpha=None,
     zoom = frac * height_in * 72 / data_px holds at any dpi.
     Never raises; returns the AnnotationBbox, or None if skipped.
     """
+    if lite():
+        return None
     try:
         if ax is None:
             return None
@@ -258,6 +273,8 @@ def draw_fig_watermark(fig, **kw):
     """Watermark a figure's dominant content axes (largest drawn area) — for
     save hooks that only receive the figure. On single-map products that is
     the map itself; skip axes that are pure chrome (invisible/zero-area)."""
+    if lite():
+        return None
     try:
         best, best_area = None, 0.0
         for a in fig.axes:

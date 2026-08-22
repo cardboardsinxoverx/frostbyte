@@ -89,6 +89,23 @@ def load_emblem():
     return arr
 
 
+# Lite mode: draw NO header furniture at all. Distinct from FB_BANNER_THEME=0,
+# which selects the older flat gel bar -- this draws nothing.
+#
+# It exists for the in-app interactive charts. A saved PNG is a deliverable and
+# wants its plate, emblem, stamp and byline; the same chart inside the
+# Mesoanalysis tab is something you are reading on screen for ten seconds, and
+# the title is already on the status line right above it. There the furniture is
+# an inch of the window spent restating what the app has already told you.
+# fb_figcapture turns this on for the duration of an interactive render, so the
+# CLI path -- every saved product -- is untouched.
+LITE = False
+
+
+def lite():
+    return bool(LITE)
+
+
 def banner_enabled():
     """True unless FB_BANNER_THEME=0 turns the broadcast banner off. The banner
     is now the house header for the whole map family, so it has to be the
@@ -202,6 +219,8 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     Two clamps keep the port honest on figures the state maps never see: the
     bezel shrinks the banner rather than running off the figure's left edge,
     and the banner shrinks rather than overrunning `map_top`."""
+    if lite():
+        return None
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)
@@ -422,6 +441,8 @@ def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
     `sub` defaults to the tail of a separator-style title (see
     split_legacy_title), then to the generation time — the same thing the map
     family's sub-bar carries."""
+    if lite():
+        return None
     from datetime import datetime, timezone
     if split and not sub:
         title, sub = split_legacy_title(title)
@@ -454,6 +475,8 @@ def mark(fig):
     code uses (badge_left, credit_cy, ...). Letting that code run untouched and
     then removing only what it DREW keeps every downstream calculation valid and
     keeps FB_BANNER_THEME=0 rendering exactly as before."""
+    if lite():
+        return None
     if not banner_enabled():
         return None
     return (len(fig.texts), len(fig.artists), len(fig.patches),
@@ -468,6 +491,8 @@ def replace_legacy_header(fig, title, sub=None, marker=None, stamp=None,
     Pass byline=None for the families that stamp their credit at the BOTTOM of
     the chart (the tropical tracks, shear and outlook products): the banner
     would otherwise put a second one in the sub-bar."""
+    if lite():
+        return None
     if not banner_enabled():
         return
     if marker:
