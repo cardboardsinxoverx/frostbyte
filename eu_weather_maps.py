@@ -1319,6 +1319,9 @@ def main(argv=None):
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the major-highway overlay (OFF by '
+                             'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
     common.add_argument('--metar-plots', action='store_true',
@@ -1391,11 +1394,14 @@ def main(argv=None):
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
 
     # Point the engine at Europe before any pipeline runs.
     _apply_region_patches()
+    # AFTER the region patch, not before: its first act is
+    # wm.reset_engine(), which restores SHOW_ROADS to the module
+    # default and silently undid this when it was set above.
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
     if any(h > 0 for h in hours):

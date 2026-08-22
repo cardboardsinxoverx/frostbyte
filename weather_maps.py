@@ -788,12 +788,17 @@ DRAW_US_ROADS   = False
 # ROAD_ACCENT) -- it stays as the hook a future per-chart exception would use.
 ROAD_STYLE = None   # {'casing_color','casing_lw','core_color','core_lw'} or None
 # Master on/off for the road overlay, honoured by BOTH road drawers so one
-# switch covers the US Interstates and the international net together. On by
-# default (the historical behaviour); --no-roads / the GUI's Roads checkbox
-# clears it. Gated inside the drawers rather than at the ~10 call sites so a
-# new chart cannot forget to respect it. NOTE this is the regional/CONUS engine
-# only -- the state maps draw their own roads and are deliberately unaffected.
-SHOW_ROADS = True
+# switch covers the US Interstates and the international net together. Gated
+# inside the drawers rather than at the ~10 call sites so a new chart cannot
+# forget to respect it. NOTE this is the regional/CONUS engine only -- the
+# state maps draw their own roads and are deliberately unaffected.
+#
+# OFF by default, on every map and every region. At synoptic scale a road net
+# is a bright mesh over the field the chart exists to show, and defaulting it
+# on meant every product had to remember to turn it off. --roads (or the GUI's
+# Roads switch) asks for it; --no-roads is kept as an explicit no-op so old
+# command lines and saved presets do not break.
+SHOW_ROADS = False
 # Default road core. Chartreuse measures as the ONLY hue that never sinks into
 # any fill this suite uses: 5th-pct dE76 against the worst ramp is 65 (mean 85),
 # where the old WHITE core scored 4 (mean 15) -- white was invisible somewhere on
@@ -17203,6 +17208,9 @@ def main(argv=None):
     sector_parent.add_argument('--no-topo', action='store_true',
                                help='skip the ETOPO terrain hillshading '
                                     'drawn under every map fill')
+    sector_parent.add_argument('--roads', action='store_true',
+                               help='draw the road overlay (OFF by default on '
+                                    'every map and region)')
     sector_parent.add_argument('--no-roads', action='store_true',
                                help='skip the road overlay (US Interstates and '
                                     'the international major-highway net). '
@@ -17381,9 +17389,11 @@ def main(argv=None):
         global DRAW_TERRAIN
         DRAW_TERRAIN = False
 
-    if getattr(args, 'no_roads', False):
-        global SHOW_ROADS
-        SHOW_ROADS = False
+    # --roads turns them on; --no-roads is the explicit form of the default and
+    # wins if both are somehow given.
+    global SHOW_ROADS
+    SHOW_ROADS = bool(getattr(args, 'roads', False)) and not getattr(
+        args, 'no_roads', False)
 
     if getattr(args, 'no_buoys', False):
         global _BUOY_OBS

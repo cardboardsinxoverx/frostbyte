@@ -798,11 +798,24 @@ def test_it_opens_in_a_known_state_every_time():
     assert "--sector" not in cmd and "--fhr" not in cmd
 
 
-def test_roads_is_off_by_default(win):
+@pytest.mark.parametrize("region", list(fb_mapwin.REGIONS))
+def test_roads_is_off_by_default_everywhere(region, win):
+    """Off on every map and every region, and the switch ASKS for them rather
+    than suppressing them -- weather_maps.SHOW_ROADS is False now, so an argv
+    that says nothing draws no roads."""
+    win.region.setCurrentText(region)
     assert win.roads.isChecked() is False
-    assert "--no-roads" in win.build_command("wind300")[0]
+    cmd = win.build_command("wind300")[0]
+    assert "--roads" not in cmd
     win.roads.setChecked(True)
-    assert "--no-roads" not in win.build_command("wind300")[0]
+    assert "--roads" in win.build_command("wind300")[0]
+
+
+def test_the_engine_default_is_no_roads():
+    """The panel is not the only caller. A bare run of any engine, with no
+    flag at all, must draw no roads."""
+    import weather_maps as wm
+    assert wm.SHOW_ROADS is False
 
 
 def test_roads_is_part_of_the_cache_key(win):

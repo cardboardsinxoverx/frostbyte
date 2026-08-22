@@ -820,8 +820,13 @@ class MesoPanel(QWidget):
                 args += [flag, self.sector.currentText()]
         if fhr > 0:
             args += ["--fhr", str(fhr)]
-        if not self.roads.isChecked():
-            args.append("--no-roads")
+        # Roads are OFF everywhere by default now (weather_maps.SHOW_ROADS),
+        # so the switch ASKS for them rather than suppressing them. Sending
+        # --no-roads for the off state would still be correct, but it would
+        # hide a regression: if the default ever flips back, this argv is what
+        # would keep the panel honest.
+        if self.roads.isChecked():
+            args.append("--roads")
         script = self.script_for(script_key)
         if not script:
             return None, f"Script not found for '{script_key}'."
@@ -976,7 +981,7 @@ class MesoPanel(QWidget):
         for flag in ("--model", "--sector", "--domain", "--fhr"):
             if flag in args:
                 bits.append(f"{flag.lstrip('-')} {args[args.index(flag) + 1]}")
-        if "--no-roads" not in args:
+        if "--roads" in args:
             bits.append("roads")
         return "  \u00b7  ".join(bits)
 

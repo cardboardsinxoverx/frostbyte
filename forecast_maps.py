@@ -4933,6 +4933,9 @@ def main(argv=None):
                              "monsoon edge) can read as fronts in theta-e.")
     common.add_argument('--no-fronts', action='store_true',
                         help=argparse.SUPPRESS)   # legacy no-op (off is default)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the road overlay (OFF by default on every '
+                             'map and region)')
     common.add_argument('--no-roads', action='store_true',
                         help='skip the road overlay (US Interstates and the '
                              'international major-highway net)')
@@ -5017,8 +5020,8 @@ def main(argv=None):
     DRAW_FRONTS = (bool(getattr(args, 'fronts', False))
                    and not getattr(args, 'no_fronts', False))
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
 
     MODEL = str(args.model).lower().strip()
     if MODEL not in MODELS:
@@ -5144,8 +5147,8 @@ def main(argv=None):
                 cmd += ['--sector', args.sector]
             if DRAW_FRONTS:
                 cmd += ['--fronts']
-            if getattr(args, 'no_roads', False):
-                cmd += ['--no-roads']
+            if wm.SHOW_ROADS:
+                cmd += ['--roads']
             return cmd
 
         names = [n for n in COMMANDS if n not in skip]

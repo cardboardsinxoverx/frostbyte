@@ -1327,6 +1327,9 @@ def main(argv=None):
     #   antarctica_weather_maps.py <subcommand> --domain <code>
     # (flag after the subcommand), which a main-parser argument can't see.
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the major-highway overlay (OFF by '
+                             'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
     common.add_argument('--metar-plots', action='store_true',
@@ -1407,8 +1410,6 @@ def main(argv=None):
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
 
     code = str(getattr(args, "domain", "GR")).upper()
     if code not in DOMAINS:
@@ -1418,6 +1419,11 @@ def main(argv=None):
 
     # Point the engine at the chosen domain before any pipeline runs.
     _apply_region_patches(code)
+    # AFTER the region patch, not before: its first act is
+    # wm.reset_engine(), which restores SHOW_ROADS to the module
+    # default and silently undid this when it was set above.
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
     logging.info(f"Domain: {code} \u2014 {DOMAIN_NAME}  extent={ARC_EXTENT}")
 
     global FHR, VALID_DT, DRAW_ITCZ
