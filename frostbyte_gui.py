@@ -2415,6 +2415,29 @@ RGB_GUIDES = [
      "severe-storm cues."),
 ]
 
+# The 16 single-ABI-band reading guides (make_band_guides.py), in channel
+# order. Same four-PNG page contract as RGB_GUIDES; base is band<NN> so
+# _guide_pages / _guide_pdf resolve without special-casing. The short label is
+# what the Guides tab grid shows -- sixteen full titles would not fit.
+BAND_GUIDES = [
+    (1,  "Blue",           "0.47 µm — aerosol, haze and the blue leg of true color."),
+    (2,  "Red Visible",    "0.64 µm — the 0.5 km workhorse: cloud texture and structure."),
+    (3,  "Veggie",         "0.86 µm — vegetation, flood extent and burn scars."),
+    (4,  "Cirrus",         "1.37 µm — high cloud only; everything below is absorbed out."),
+    (5,  "Snow/Ice",       "1.61 µm — liquid reflects, ice absorbs: the phase band."),
+    (6,  "Particle Size",  "2.24 µm — droplet size, and daytime fire hot spots."),
+    (7,  "Shortwave Win",  "3.9 µm — nighttime fog detection and hot spots."),
+    (8,  "Upper WV",       "6.2 µm — upper-tropospheric moisture and jet dynamics."),
+    (9,  "Mid WV",         "6.9 µm — the default water-vapor channel, mid-level flow."),
+    (10, "Lower WV",       "7.3 µm — low-level moisture; feeds the Airmass difference."),
+    (11, "Cloud-Top Phase","8.4 µm — nighttime phase discrimination and dust."),
+    (12, "Ozone",          "9.6 µm — tropopause folds and stratospheric intrusion."),
+    (13, "Clean Window",   "10.3 µm — the reference band for cloud-top temperature."),
+    (14, "Longwave Window","11.2 µm — the heritage IR window behind Dvorak BD."),
+    (15, "Dirty Window",   "12.3 µm — split-window moisture, dust and ash."),
+    (16, "CO\u2082",           "13.3 µm — cloud-top height and pressure retrieval."),
+]
+
 
 class GuideDialog(QDialog):
     """Illustrated reading-guide popup, shared by every RGB product. Non-modal so
@@ -4978,6 +5001,7 @@ class WeatherLauncherApp(QMainWindow):
             # user-guide style; make_styled_guides.py rebuilds both and
             # installs the PDF + page PNGs into GUIDES/ itself.
             builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
+                       else "make_band_guides.py" if base.startswith("band")
                        else "make_rgb_guides.py")
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
@@ -12996,6 +13020,40 @@ class WeatherLauncherApp(QMainWindow):
         grid.setColumnStretch(1, 1)
 
         lay.addWidget(card)
+
+        # --- Single-band reading guides (make_band_guides.py) ---------------
+        # Sixteen guides is too many for the two-column RGB layout, so these
+        # get a compact four-column grid keyed by channel number -- it reads
+        # as a band picker, which is how you actually reach for one.
+        bcard = QFrame(); bcard.setObjectName("Card")
+        bv = QVBoxLayout(bcard)
+        bv.setContentsMargins(10, 8, 10, 8)
+        bv.addWidget(_section_header(
+            "Single-Band Reading Guides (ABI 1-16)",
+            "One guide per raw ABI channel — what the band measures, the ramp "
+            "FrostByte paints it with, and where it feeds the RGB composites. "
+            "Every guide renders the same synthetic scene in its own units, so "
+            "flipping between two of them compares the BANDS, not the scenes."))
+
+        bgrid_w = QWidget()
+        bgrid = QGridLayout(bgrid_w)
+        bgrid.setContentsMargins(0, 6, 0, 0)
+        bgrid.setHorizontalSpacing(8)
+        bgrid.setVerticalSpacing(6)
+        bv.addWidget(bgrid_w)
+
+        for i, (num, short, tip) in enumerate(BAND_GUIDES):
+            base = f"band{num:02d}"
+            title = f"ABI Band {num} — {short}"
+            bb = _btn(f"{num:02d}  {short}",
+                      lambda _=False, base=base, title=title: self._show_guide(base, title),
+                      kind="outline")
+            bb.setToolTip(tip)
+            bb.setMinimumHeight(34)
+            bgrid.addWidget(bb, i // 4, i % 4)
+        for c in range(4):
+            bgrid.setColumnStretch(c, 1)
+        lay.addWidget(bcard)
 
         # --- Skew-T field guide (standalone PDF, opens in the OS viewer) ---
         scard = QFrame(); scard.setObjectName("Card")
