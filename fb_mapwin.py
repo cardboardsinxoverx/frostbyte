@@ -63,10 +63,10 @@ from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-                             QLabel, QPushButton, QComboBox, QSlider,
-                             QTabWidget, QStackedWidget, QSizePolicy,
+                             QLabel, QPushButton, QComboBox, QLineEdit,
+                             QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
                              QCheckBox, QFrame, QProgressBar)
 
 from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
@@ -219,120 +219,82 @@ REGIONS = OrderedDict([
                          ["AP", "WD", "DML", "EA", "WL", "RS", "MB"])),
 ])
 
-# The time bar reaches this far either side of now, in hours. Both halves are
-# real engine features, not interpolation: BACKWARD is weather_maps' --past
-# (archived analysis hours off UCAR's Best time series, good for ~72 h -- see
-# _PAST_MAX there), FORWARD is --fhr. 24 each way is the span that answers "what
-# just happened / what happens next" without turning the bar into a calendar.
-SCRUB_HOURS = 24
+# The panel's two modes, and the one difference between them: ANALYSIS asks no
+# question about time, FORECAST asks the two it has to (which hour, which
+# model). They are tabs rather than a mode switch because they are two ways of
+# working, not two settings -- you are either reading what is happening now or
+# reading what a run says happens later, and the analysis tab is the one that
+# has to stay uncluttered because it is the one you leave open.
+#
+# ONE panel drives both. Two panels would mean two render queues, and the
+# adapters re-point weather_maps by mutating its module globals -- two renders
+# in flight stomp each other's EXTENT and fetchers and draw two wrong charts,
+# silently. Same reason the queue inside one panel is strictly serial.
+MODE_ANALYSIS, MODE_FORECAST = 0, 1
 
-# Only the RAP engine has an archive to scroll. Every regional adapter takes
-# --fhr but none takes --past, so OFF those sectors the bar's negative half is
-# not a feature that is switched off -- it is a chart that cannot be drawn, and
-# the range clamps to 0..+24 rather than offering an hour that would fail.
-# FORWARD HOURS: which model the blend is based on.
+# CONUS forecast models and the horizon each actually runs to. Asking HRRR for
+# F+120 fails a minute later, so the F-hr box refuses before launching.
 #
-# This is a BASE, not a replacement for the blend. forecast_maps patches
-# wm.fetch_upper_air_model to the model named here and then calls the SAME
-# wm.blend_upper_air_models the analysis uses, so the high-res tier still rides
-# on top -- the picker never chose "which model", it chose which model the
-# mixture is built on.
+# HRRR's 48 is the SYNOPTIC cycles only: the off-hour runs stop at F18, which
+# forecast_maps enforces per-cycle in _cycle_max_fhr. This table is the
+# coarse "is that hour conceivable" gate in front of it, not a second copy of
+# that rule.
+FCST_BLEND = "FrostByte Blend"
+
+FCST_MODELS = OrderedDict([(FCST_BLEND, 384), ("GFS", 384), ("NAM", 84),
+                           ("NAM 3km", 60), ("HRRR", 48), ("ECMWF", 360)])
+FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
+                  "HRRR": "hrrr", "ECMWF": "ecmwf"}
+
+# The blend's own rule, and the reason it is an ENTRY IN THE LIST rather than
+# something build_command decides quietly: picking a model for you is a
+# forecasting decision, and a forecasting decision belongs on the picker where
+# you can see it and overrule it.
 #
-# High-res near, global far, with the boundary set by what HRRR actually posts:
-# every HRRR cycle runs to F18, and ONLY the synoptic 00/06/12/18Z cycles
-# extend to F48 (forecast_maps._cycle_max_fhr is the authority on this -- the
-# rule is restated here, not re-derived, because the panel has to choose before
-# the engine is loaded). Off-synoptic, a lead past 18 falls to the global
-# rather than asking HRRR for an hour it never posted.
-FCST_BASE_NEAR = "hrrr"
-FCST_BASE_FAR = "gfs"
-HRRR_HOURLY_MAX = 18      # every cycle posts at least this far
+# What it does is the analysis blend's shape carried forward. The analysis is a
+# base plus a higher-res tier (RAP + the NAM 3 km nest natively, GFS + ICON
+# through the adapters), and forecast_maps builds the same mixture -- it
+# patches wm.fetch_upper_air_model and then calls the same
+# wm.blend_upper_air_models -- so --model names the BASE the mixture rides on.
+# This entry chooses that base by LEAD instead of making you choose one base
+# for every hour:
+#
+#   * high-res near, global far;
+#   * the boundary is what HRRR actually posts. EVERY cycle runs to F18; only
+#     the synoptic 00/06/12/18Z cycles extend to F48 (forecast_maps states this
+#     per-cycle in _cycle_max_fhr). Off-synoptic, a lead past 18 takes the
+#     global rather than asking HRRR for an hour it never wrote.
+FCST_BLEND_NEAR = "hrrr"
+FCST_BLEND_FAR = "gfs"
+HRRR_HOURLY_MAX = 18      # every HRRR cycle posts at least this far
 HRRR_SYNOPTIC_MAX = 48    # 00/06/12/18Z go this far
-HRRR_LATENCY_H = 2        # assume the newest posted cycle is this old; erring
-                          # late only ever falls back to the global, which
-                          # draws, where erring early asks for a missing hour
+HRRR_LATENCY_H = 2        # assume the newest posted cycle is this old. Erring
+                          # LATE only ever falls back to the global, which
+                          # draws; erring early asks for an hour that is not
+                          # there.
 
 
-class ChartClock:
-    """Which hour the panel is drawing, as an offset from the CURRENT hour.
+def blend_base_for(lead, now=None):
+    """Which model the blend is based on at `lead` hours out. See FCST_BLEND.
 
-    Lifted from fb_live_sky.SkyClock, minus everything that only makes sense
-    for a continuous sky: no rate, no pause. Charts exist on whole hours, so
-    this holds an integer offset and derives the valid time from the wall clock
-    every time it is asked -- which is what makes the bar self-updating. Nothing
-    caches "now": at 13:59 offset -3 means 11Z, and one minute later the SAME
-    offset means 12Z, because the anchor is read fresh (see MesoPanel._on_hour).
-
-    `span` is the reach either side; `floor` clamps the past end to 0 on the
-    regions whose engine has no archive.
+    The active cycle is estimated off the clock rather than asked for: this
+    runs once per chart request and a network round trip per argv would be
+    absurd. HRRR posts hourly, so the newest cycle is synoptic one hour in six;
+    outside that window a lead past F18 uses the global.
     """
-
-    def __init__(self, span=SCRUB_HOURS):
-        self.span = int(span)
-        self.floor = -int(span)
-        self.offset = 0
-
-    @staticmethod
-    def anchor():
-        """The wall-clock hour the bar is centred on, as aware UTC."""
-        return datetime.now(timezone.utc).replace(minute=0, second=0,
-                                                  microsecond=0)
-
-    def valid(self):
-        """The instant the chart on screen is valid for."""
-        return self.anchor() + timedelta(hours=self.offset)
-
-    def stamp(self, offset=None):
-        """The valid hour as a cache-safe string. In the key, so a chart drawn
-        an hour ago cannot be served for the same slider position now -- the
-        offset is the same, the valid time is not. `offset` names an hour other
-        than the one on screen, which is how the hour prefetch builds keys for
-        charts the slider is not sitting on."""
-        off = self.offset if offset is None else int(offset)
-        return (self.anchor() + timedelta(hours=off)).strftime("%Y%m%d%H")
-
-    @classmethod
-    def offset_of(cls, stamp):
-        """Inverse of stamp(): how far the hour a stamp names is from the
-        CURRENT hour. Queued work is re-read through this rather than
-        remembering the offset it was queued at, so a job that sat in the queue
-        across an hour boundary renders the hour it is now -- the whole point
-        of keying on valid time."""
-        v = datetime.strptime(stamp, "%Y%m%d%H").replace(tzinfo=timezone.utc)
-        return int(round((v - cls.anchor()).total_seconds() / 3600.0))
-
-    def in_range(self, offset):
-        return self.floor <= int(offset) <= self.span
-
-    def set_offset(self, hours):
-        self.offset = max(self.floor, min(self.span, int(hours)))
-        return self.offset
-
-    def set_floor(self, floor):
-        """Set how far back the bar may reach (0 where there is no archive),
-        pulling the current offset along if it is now out of range."""
-        self.floor = max(-self.span, min(0, int(floor)))
-        self.offset = max(self.floor, self.offset)
-
-    def reset(self):
-        self.offset = 0
-
-    def label(self):
-        """What the bar says: the valid hour, and how far that is from now."""
-        v = self.valid().strftime("%d/%HZ")
-        if self.offset == 0:
-            return f"{v}  \u00b7  analysis"
-        sign = "+" if self.offset > 0 else "\u2212"
-        word = "forecast" if self.offset > 0 else "archived"
-        return f"{v}  \u00b7  {sign}{abs(self.offset)} h {word}"
+    if lead <= HRRR_HOURLY_MAX:
+        return FCST_BLEND_NEAR
+    now = now or datetime.now(timezone.utc)
+    cycle = (now - timedelta(hours=HRRR_LATENCY_H)).hour
+    if cycle % 6 == 0 and lead <= HRRR_SYNOPTIC_MAX:
+        return FCST_BLEND_NEAR
+    return FCST_BLEND_FAR
 
 # How many drawn figures to hold. Each is a live matplotlib canvas of roughly
-# 8 MB, so this is a memory budget, not a guess: ~500 MB at the cap. Sized to
-# hold ONE product across the whole time bar (49 hours) with room to spare,
-# because that is what the hour prefetch fills it with -- at the old cap of 16
-# the fan-out evicted its own early hours before the slider ever reached them,
-# and dragging back through them re-rendered every one.
-CACHE_MAX = 64
+# 8 MB, so this is a memory budget, not a guess: ~130 MB at the cap. Big enough
+# to hold a whole category (the largest is Upper Air at 23) minus the ones you
+# will not have visited.
+CACHE_MAX = 16
 
 PARAM_COLUMNS = 6          # buttons per row in a category tab
 
@@ -402,18 +364,12 @@ class MesoPanel(QWidget):
         self._warm_key = None
         self._warm_done = False
 
-        # Time. `_scrubbing` is the drag latch: dragging the handle across
-        # forty-eight hours would otherwise queue forty-eight renders, so the
-        # label follows the handle live and only the RELEASE draws.
-        self.clock = ChartClock()
-        self._scrubbing = False
-
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(5)
 
+        root.addWidget(self._build_modes())
         root.addLayout(self._build_strip())
-        root.addWidget(self._build_timebar())
         root.addWidget(self._build_categories())
         root.addWidget(self._build_status())
         root.addWidget(self._build_map(), 1)
@@ -423,33 +379,40 @@ class MesoPanel(QWidget):
         # fires currentIndexChanged as each combo is filled -- both land in
         # slots that read the status bar, which is built after them. Wiring
         # here means no slot can run against a half-built window.
+        self.modes.currentChanged.connect(self._on_mode)
         self.region.currentIndexChanged.connect(self._on_region)
         self.sector.currentIndexChanged.connect(self._on_sector)
+        self.fhr.editingFinished.connect(self._on_when)
+        self.model.currentIndexChanged.connect(self._on_when)
         self.prefetch.toggled.connect(self._on_prefetch_toggled)
         self.tabs.currentChanged.connect(self._on_category)
-        self.scrub.sliderPressed.connect(self._scrub_start)
-        self.scrub.sliderReleased.connect(self._scrub_end)
-        self.scrub.valueChanged.connect(self._on_scrub)
-        self.now_btn.clicked.connect(self._on_now)
 
+        self.fcst_box.setVisible(False)
         self._sync_region()
         self._select_default()
 
-        # The hour hand. Checked once a minute rather than scheduled for the
-        # top of the hour: a laptop that suspends through 03Z wakes with a
-        # timer that never fired, and a poll notices the jump the first time it
-        # runs. One comparison a minute costs nothing.
-        self._hour = self.clock.anchor()
-        self._hour_timer = QTimer(self)
-        self._hour_timer.setInterval(60_000)
-        self._hour_timer.timeout.connect(self._on_hour)
-        self._hour_timer.start()
-
     # -- construction ----------------------------------------------------
+    def _build_modes(self):
+        """Analysis | Forecast, as a tab bar over the sector strip."""
+        self.modes = QTabBar()
+        self.modes.addTab("Analysis")
+        self.modes.addTab("Forecast")
+        self.modes.setTabToolTip(
+            MODE_ANALYSIS,
+            "What is happening now. The blended analysis -- RAP with the NAM "
+            "3 km nest on top natively, GFS+ICON through the regional "
+            "adapters -- with no hour and no model to choose.")
+        self.modes.setTabToolTip(
+            MODE_FORECAST,
+            "What a run says happens later. Same parameters, same sectors; "
+            "pick the hour and the model that BASES the blend.")
+        self.modes.setExpanding(False)
+        self.modes.setDrawBase(False)
+        return self.modes
+
     def _build_strip(self):
-        """Sector strip: region and sector. Everything that says WHERE, in one
-        row, so the tabs below are purely WHAT. There is no WHEN any more --
-        the panel draws the analysis, full stop."""
+        """Sector strip: region, sector, forecast hour, model. Everything that
+        says WHERE and WHEN, in one row, so the tabs below are purely WHAT."""
         row = QHBoxLayout()
         row.setSpacing(6)
 
@@ -463,6 +426,43 @@ class MesoPanel(QWidget):
         self.sector = QComboBox()
         self.sector.setMinimumWidth(190)
         row.addWidget(self.sector)
+
+        # F-hr and Model belong to the FORECAST tab only, so they live in one
+        # widget the mode shows or hides rather than being greyed out: a
+        # disabled control still asks its question, and the analysis tab's
+        # whole point is that there is no question to ask.
+        self.fcst_box = QWidget()
+        frow = QHBoxLayout(self.fcst_box)
+        frow.setContentsMargins(0, 0, 0, 0)
+        frow.setSpacing(6)
+
+        frow.addWidget(QLabel("F-hr"))
+        self.fhr = QLineEdit()
+        self.fhr.setPlaceholderText("0 = analysis")
+        self.fhr.setFixedWidth(92)
+        self.fhr.setToolTip("Blank or 0 draws the analysis. Any other whole "
+                            "number draws that forecast hour.")
+        frow.addWidget(self.fhr)
+
+        frow.addWidget(QLabel("Model"))
+        self.model = QComboBox()
+        self.model.addItems(list(FCST_MODELS))
+        # Wide enough for the longest entry. At the old 92 px the blend read
+        # "FrostByte" with the word that says what it IS cut off.
+        self.model.setFixedWidth(132)
+        self.model.setToolTip(
+            f"Which model BASES the forecast blend — forecast_maps builds the "
+            f"same mixture the analysis does (base + high-res tier), so this "
+            f"picks the base, not a replacement for it.\n\n"
+            f"{FCST_BLEND} chooses that base by lead: {FCST_BLEND_NEAR.upper()} "
+            f"out to F{HRRR_HOURLY_MAX:03d} (F{HRRR_SYNOPTIC_MAX:03d} off the "
+            f"00/06/12/18Z cycles, the only ones that run that far), "
+            f"{FCST_BLEND_FAR.upper()} beyond. Pick a single model to override "
+            f"it.\n\n"
+            f"Ignored at F-hr 0, where the chart is an analysis. Offshore US "
+            f"sectors and every OCONUS region are GFS only.")
+        frow.addWidget(self.model)
+        row.addWidget(self.fcst_box)
 
         row.addStretch(1)
 
@@ -515,7 +515,7 @@ class MesoPanel(QWidget):
             "Draw the road network under the chart. OFF by default now: at "
             "synoptic scale it is a bright mesh over the field you opened the "
             "chart to read.")
-        self.roads.toggled.connect(self._on_overlay)
+        self.roads.toggled.connect(self._on_when)
         row.addWidget(self.roads)
         return row
 
@@ -551,56 +551,6 @@ class MesoPanel(QWidget):
         sfc.addWidget(self._mideast_btn, n // PARAM_COLUMNS, n % PARAM_COLUMNS)
         self.buttons["Surface"].append(self._mideast_btn)
         return self.tabs
-
-    def _build_timebar(self):
-        """The time bar: 24 h back, 24 h forward, an hour a step.
-
-        Its own row under the sector strip rather than a box in the strip,
-        because it is the one control you touch while READING a chart -- and,
-        like the strip, it survives ⧉ Hide controls. Modelled on the live-sky
-        panel's scrubber (fb_live_sky: SCRUB_HOURS, the drag latch, the ⏺ Now
-        button); the difference is that a chart exists on whole hours, so this
-        steps in hours and each stop is a real render rather than a redraw of
-        something already in memory."""
-        bar = QFrame()
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(4, 0, 4, 0)
-        row.setSpacing(8)
-
-        self.past_lab = QLabel(f"\u2212{SCRUB_HOURS}h")
-        self.past_lab.setObjectName("Muted")
-        row.addWidget(self.past_lab)
-
-        self.scrub = QSlider(Qt.Orientation.Horizontal)
-        self.scrub.setRange(-SCRUB_HOURS, SCRUB_HOURS)
-        self.scrub.setValue(0)
-        self.scrub.setSingleStep(1)
-        self.scrub.setPageStep(6)
-        self.scrub.setTickInterval(6)
-        self.scrub.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.scrub.setToolTip(
-            "Scroll the chart through time, an hour a step. Left of centre is "
-            "ARCHIVED analysis (the RAP time series, CONUS sectors only); "
-            "right of centre is FORECAST. Centre is the current analysis, and "
-            "it follows the clock -- when the hour rolls over, so does this.")
-        row.addWidget(self.scrub, 1)
-
-        self.fcst_lab = QLabel(f"+{SCRUB_HOURS}h")
-        self.fcst_lab.setObjectName("Muted")
-        row.addWidget(self.fcst_lab)
-
-        self.when = QLabel("")
-        self.when.setMinimumWidth(190)
-        self.when.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(self.when)
-
-        self.now_btn = QPushButton("\u23fa Now")
-        self.now_btn.setFixedWidth(84)
-        self.now_btn.setToolTip("Back to the current analysis.")
-        row.addWidget(self.now_btn)
-
-        self._sync_when()
-        return bar
 
     def _build_status(self):
         bar = QFrame()
@@ -704,7 +654,38 @@ class MesoPanel(QWidget):
         if cur is not None and not cur.isEnabled():
             self._select_default()
 
-        self._sync_scrub_range()
+        # Model only means something for a CONUS forecast: everything else is
+        # GFS, so offering NAM there would be offering a run that never happens.
+        # Two different reasons the picker goes quiet, and they are not the
+        # same reason. A domain that is GFS-ONLY (offshore US, every OCONUS
+        # region) is forced to GFS, because there is no other run to ask for.
+        # The ANALYSIS tab merely has no use for the control -- the domain's
+        # choice is still whatever you left it on, so it must not be trampled,
+        # or every trip through the analysis tab would quietly reset you to
+        # GFS and the blend would never be the default it is supposed to be.
+        can_choose = self._is_us() and self._sector_engine() == "rap"
+        self.model.setEnabled(can_choose and self._is_forecast())
+        if not can_choose:
+            self.model.blockSignals(True)
+            self.model.setCurrentText("GFS")
+            self.model.blockSignals(False)
+
+    def _is_forecast(self):
+        return self.modes.currentIndex() == MODE_FORECAST
+
+    def _on_mode(self):
+        """Analysis <-> Forecast. Same parameter, same sector, different
+        question about time -- so it is the same chart request with a different
+        hour, and it goes through _show_checked like every other change."""
+        fcst = self._is_forecast()
+        self.fcst_box.setVisible(fcst)
+        if fcst and not (self.fhr.text() or "").strip():
+            # A Forecast tab showing the analysis is a tab that does not do
+            # what it says. F+12 is a lead every model in the list posts.
+            self.fhr.setText("12")
+        self._sync_buttons()
+        self._drop_prefetch()
+        self._show_checked()
 
     def _on_region(self):
         self._sync_region()
@@ -716,110 +697,8 @@ class MesoPanel(QWidget):
         self._drop_prefetch()
         self._show_checked()
 
-    def _scrub_start(self):
-        self._scrubbing = True
-
-    def _scrub_end(self):
-        """Handle let go: NOW draw the hour it landed on."""
-        self._scrubbing = False
-        self.clock.set_offset(self.scrub.value())
-        self._sync_when()
-        self._drop_prefetch()
-        self._show_checked()
-
-    def _on_scrub(self, hours):
-        """Slider moved. While the handle is held this only moves the readout;
-        a keyboard step or a click on the groove is not a drag, so it draws."""
-        self.clock.set_offset(hours)
-        self._sync_when()
-        if self._scrubbing:
-            return
-        self._drop_prefetch()
-        self._show_checked()
-
-    def _on_now(self):
-        """Back to centre -- the current analysis."""
-        if self.clock.offset == 0:
-            return
-        self.clock.reset()
-        self.scrub.blockSignals(True)
-        self.scrub.setValue(0)
-        self.scrub.blockSignals(False)
-        self._sync_when()
-        self._drop_prefetch()
-        self._show_checked()
-
-    def _on_hour(self):
-        """The wall clock rolled into a new hour.
-
-        Every cached chart is keyed by its VALID hour (see key_for), so nothing
-        stale can be served -- the entries simply stop matching and age out of
-        the LRU. What has to happen here is the part the user sees: the readout
-        re-reads the clock, and the chart on screen is redrawn, because at
-        offset 0 'the analysis' now means a run that did not exist a minute
-        ago. Only redraws if the panel has been used: an untouched window must
-        stay silent (rule 2)."""
-        now_h = self.clock.anchor()
-        if now_h == self._hour:
-            return
-        self._hour = now_h
-        self._sync_when()
-        if self._user_clicked and not self._scrubbing:
-            self._drop_prefetch()
-            self._show_checked()
-
-    def _sync_when(self):
-        """Readout + the ⏺ Now button's reason to exist."""
-        self.when.setText(self.clock.label())
-        self.now_btn.setEnabled(self.clock.offset != 0)
-
-    def _sync_scrub_range(self):
-        """Clamp the past half away where the engine has no archive.
-
-        --past is weather_maps' alone: the offshore US sectors run through
-        us_weather_maps and every OCONUS region through its own adapter, and
-        none of them can fetch an archived hour. Offering the hour anyway would
-        buy a failed render and a red status line, so the bar just stops at
-        centre and says so."""
-        ok = self._past_ok()
-        self.clock.set_floor(-SCRUB_HOURS if ok else 0)
-        self.scrub.blockSignals(True)
-        self.scrub.setMinimum(self.clock.floor)
-        self.scrub.setValue(self.clock.offset)
-        self.scrub.blockSignals(False)
-        self.past_lab.setText(f"\u2212{SCRUB_HOURS}h" if ok else "now")
-        self.past_lab.setToolTip(
-            "" if ok else "Archived hours are the RAP time series -- CONUS "
-                          "sectors only. This region draws the analysis and "
-                          "forward from it.")
-        self._sync_when()
-
-    @staticmethod
-    def _fcst_base(lead):
-        """Base model for a forward lead -- see FCST_BASE_NEAR / _FAR.
-
-        The active cycle is estimated off the wall clock rather than asked for,
-        because this runs once per queued chart and a network round trip per
-        argv would be absurd. HRRR posts hourly, so the newest cycle is
-        synoptic one hour in six; outside that window a lead past F18 uses the
-        global. To keep HRRR out to F24 at every hour of the day instead, pin
-        the request to the last synoptic cycle with forecast_maps' --run.
-        """
-        if lead <= HRRR_HOURLY_MAX:
-            return FCST_BASE_NEAR
-        cycle = (datetime.now(timezone.utc)
-                 - timedelta(hours=HRRR_LATENCY_H)).hour
-        if cycle % 6 == 0 and lead <= HRRR_SYNOPTIC_MAX:
-            return FCST_BASE_NEAR
-        return FCST_BASE_FAR
-
-    def _past_ok(self):
-        """Only the RAP engine keeps an archive to scroll back through."""
-        return self._is_us() and self._sector_engine() == "rap"
-
-    def _on_overlay(self):
-        """Roads toggled -- same parameter, different chart. (It changes the
-        argv, so it changes the cache key: see key_for.)"""
+    def _on_when(self):
+        """F-hr or model changed -- same parameter, different chart."""
         self._drop_prefetch()
         self._show_checked()
 
@@ -885,50 +764,50 @@ class MesoPanel(QWidget):
     # globals to re-point the shared engine, so two renders in flight would
     # stomp each other's EXTENT and fetchers and produce two wrong charts --
     # silently. See weather_maps.reset_engine.
-    def key_for(self, subcommand, offset=None):
+    def key_for(self, subcommand):
         """Everything that defines a chart, as a hashable. The cache is only
         honest if this carries every input: the same parameter at a different
-        sector -- or with the roads layer flipped -- is a DIFFERENT chart, and
-        a key that forgot one of those would serve a stale image under the
-        right label.
-
-        Time is carried as the VALID HOUR, not as the slider position. Those
-        are the same thing for exactly one hour: hold the slider at -3 across
-        an hour boundary and the position still reads -3 while the chart it
-        names has moved on, so a key built on the position would serve the old
-        image forever. The stamp also retires the whole cache once an hour
-        without anyone having to remember to clear it."""
+        sector, hour or model is a DIFFERENT chart, and a key that forgot one
+        of those would serve a stale image under the right label."""
+        fhr = self._read_fhr()
         return (self._region(), self.sector.currentText(), subcommand,
-                self.clock.stamp(offset), bool(self.roads.isChecked()))
+                fhr, self.model.currentText() if self.model.isEnabled() else "",
+                bool(self.roads.isChecked()))
 
-    def build_command(self, subcommand, offset=None):
-        """(argv, why-not). Mirrors the launcher's dispatch exactly.
+    def _read_fhr(self):
+        """Hours out. ANALYSIS is always 0 -- the box keeps whatever it held so
+        switching back to Forecast returns you to the hour you were reading,
+        but it cannot speak for the analysis tab."""
+        if not self._is_forecast():
+            return 0
+        raw = (self.fhr.text() or "").strip()
+        if not raw:
+            return 0
+        return int(raw) if raw.isdigit() else None
 
-        The time bar decides which engine gets asked:
-
-          * offset 0    -- the analysis, no time flag at all.
-          * offset < 0  -- --past N, archived analysis. weather_maps only, and
-                           _sync_scrub_range makes sure the slider cannot reach
-                           here on a region that has no archive.
-          * offset > 0  -- --fhr N. On CONUS that is a different engine (the
-                           forecast adapter) and it needs a BASE model for the
-                           blend: _fcst_base picks it by lead. Every other
-                           region forecasts through its own analysis adapter at
-                           --fhr, which keeps its GFS+ICON blend as it is.
-        """
+    def build_command(self, subcommand):
+        """(argv, why-not). Mirrors the launcher's dispatch exactly."""
+        fhr = self._read_fhr()
+        if fhr is None:
+            return None, "F-hr must be a whole number of hours (0 or blank = analysis)."
         analysis_key, fcst_key, flag, domains = REGIONS[self._region()]
-        off = self.clock.offset if offset is None else int(offset)
         args = []
         if self._is_us():
             _label, eng, key = US_SECTORS[self.sector.currentIndex()]
             if eng == "gfs":
-                # us_weather_maps.py is the GFS adapter; at no --fhr it draws
-                # the analysis, exactly like every OCONUS adapter.
+                # us_weather_maps.py is GFS at --fhr N for analysis and
+                # forecast alike, exactly like every OCONUS adapter.
                 script_key = "us_maps"
                 args += ["--sector", key]
-            elif off > 0:
+            elif fhr > 0:
                 script_key = fcst_key          # a model run, not an analysis
-                args += ["--model", self._fcst_base(off)]
+                model = self.model.currentText()
+                cap = FCST_MODELS.get(model, 384)
+                if fhr > cap:
+                    return None, (f"{model} only runs to F{cap:03d}; "
+                                  f"F{fhr:03d} is past its horizon.")
+                args += ["--model", (blend_base_for(fhr) if model == FCST_BLEND
+                                     else FCST_MODEL_ARG.get(model, "gfs"))]
                 if key:
                     args += ["--sector", key]
             else:
@@ -939,10 +818,8 @@ class MesoPanel(QWidget):
             script_key = analysis_key
             if domains:
                 args += [flag, self.sector.currentText()]
-        if off > 0:
-            args += ["--fhr", str(off)]
-        elif off < 0:
-            args += ["--past", str(-off)]
+        if fhr > 0:
+            args += ["--fhr", str(fhr)]
         if not self.roads.isChecked():
             args.append("--no-roads")
         script = self.script_for(script_key)
@@ -953,6 +830,10 @@ class MesoPanel(QWidget):
     def _show(self, btn):
         """Show a parameter: instantly from cache, or queue it at the front."""
         key = self.key_for(btn.subcommand)
+        if key[3] is None:
+            self.status.setText("⚠ F-hr must be a whole number of hours "
+                                "(0 or blank = analysis).")
+            return
         self._want = key
         page = self._cache.get(key)
         if page is not None:
@@ -973,45 +854,19 @@ class MesoPanel(QWidget):
         bits = [self._region()]
         if self.sector.isEnabled():
             bits.append(self.sector.currentText())
-        bits.append(self.clock.label().split("\u00b7")[-1].strip())
+        fhr = self._read_fhr()
+        bits.append(f"F{fhr:03d}" if fhr else "analysis")
         return " · ".join(bits)
 
     def _queue_prefetch(self):
-        """Queue the work that makes the next click instant, in the order it is
-        most likely to be wanted.
+        """Queue the rest of the current category behind whatever is running.
 
-        TWO fans, and the order between them is the whole design:
-
-          1. THE CLICKED PRODUCT AT EVERY OTHER HOUR, nearest hour first. The
-             time bar is only worth dragging if the hours are already drawn --
-             a scrubber that renders on release is a spinner with a handle. So
-             the chart you just asked for is fanned out across the bar the
-             moment it lands, ±1 h before ±2 h, out to the ends.
-          2. Then the rest of the category at the hour on screen, which is the
-             older behaviour: the category on screen is the one you are about
-             to click in.
-
-        Both are dropped wholesale by _drop_prefetch the moment you change
-        anything, and both wait behind the chart you actually clicked. Only
-        after the user has clicked something -- opening the window should not
-        start pulling twenty model fields on its own."""
-        if not (self.prefetch.isChecked() and self._user_clicked):
+        Per-category, because the category on screen is the one you are about
+        to click in. Only after the user has clicked something -- opening the
+        window should not start pulling twenty model fields on its own."""
+        if not (self.prefetch.isChecked() and self._user_clicked
+                and self._checked() is not None):
             return
-        cur = self._checked()
-        if cur is None:
-            return
-
-        def _add(key):
-            if key in self._cache or key in self._queue or key == self._active:
-                return
-            self._queue.append(key)
-
-        # 1. the same product, every other hour the bar can reach
-        for off in sorted((h for h in range(self.clock.floor, self.clock.span + 1)
-                           if h != self.clock.offset), key=lambda h: abs(h)):
-            _add(self.key_for(cur.subcommand, offset=off))
-
-        # 2. the rest of the category, at the hour on screen
         cat = self._category()
         for b in self.buttons.get(cat, []):
             # isHidden(), not isVisible(): a widget on a tab page reports
@@ -1020,13 +875,17 @@ class MesoPanel(QWidget):
             # switch prefetch off exactly when it is doing its job.
             if not b.isEnabled() or b.isHidden():
                 continue
-            _add(self.key_for(b.subcommand))
+            key = self.key_for(b.subcommand)
+            if key[3] is None or key in self._cache or key in self._queue \
+                    or key == self._active:
+                continue
+            self._queue.append(key)
         self._pump()
 
     def _drop_prefetch(self):
-        """Forget everything queued. Called whenever the sector, the hour or
-        the category changes -- those jobs are for a chart nobody is looking at
-        any more. The one already RUNNING is left alone: it cannot be cancelled
+        """Forget everything queued. Called whenever the sector, hour, model or
+        category changes -- those jobs are for a chart nobody is looking at any
+        more. The one already RUNNING is left alone: it cannot be cancelled
         mid-flight, and its result is still worth caching."""
         self._queue.clear()
         self._failures.clear()
@@ -1038,13 +897,11 @@ class MesoPanel(QWidget):
         if self._failures:
             bits.append(f"⚠ {len(self._failures)} failed")
         self.queue_lab.setText("  ·  ".join(bits))
-        if self._failures:
-            self.queue_lab.setToolTip(
-                "Charts the background fan could not draw:\n" +
-                "\n".join(f"{self._label_for_key(k)} — {why}"
-                          for k, why in list(self._failures)[-12:]))
-        else:
-            self.queue_lab.setToolTip("")
+        self.queue_lab.setToolTip(
+            ("Charts the background prefetch could not draw:\n" +
+             "\n".join(f"{self._label_for_key(k)} — {why}"
+                       for k, why in list(self._failures)[-12:]))
+            if self._failures else "")
 
     def _pump(self):
         """Start the next job if nothing is running."""
@@ -1056,15 +913,7 @@ class MesoPanel(QWidget):
             self._pump()
             return
         subcommand = key[2]
-        # The hour comes off the key. A prefetched hour is not the hour the
-        # slider is on, and a job that waited in the queue across an hour
-        # boundary has slid one step closer to now -- both are handled by
-        # re-deriving the offset here instead of trusting the clock.
-        off = ChartClock.offset_of(key[3])
-        if not self.clock.in_range(off):
-            self._pump()               # rolled off the end of the bar
-            return
-        cmd, why = self.build_command(subcommand, offset=off)
+        cmd, why = self.build_command(subcommand)
         if cmd is None:
             self.status.setText(f"⚠ {why}")
             return
@@ -1124,7 +973,7 @@ class MesoPanel(QWidget):
         args = list(cmd[1:])
         if args:
             bits.append(args[0])                      # the subcommand
-        for flag in ("--model", "--sector", "--domain", "--fhr", "--past"):
+        for flag in ("--model", "--sector", "--domain", "--fhr"):
             if flag in args:
                 bits.append(f"{flag.lstrip('-')} {args[args.index(flag) + 1]}")
         if "--no-roads" not in args:
@@ -1167,11 +1016,10 @@ class MesoPanel(QWidget):
         """A render gave up.
 
         A failure on the chart you are LOOKING at says so in the status line,
-        as it always did. A failure on a PREFETCHED one used to say nothing at
-        all -- no status, no log, nothing -- which is invisible when it happens
-        once and indistinguishable from "prefetch is broken" when it happens
-        forty-eight times in a row. The hour fan made that a real prospect, so
-        they are counted, logged, and shown next to the queue depth.
+        as it always did. A failure on a PREFETCHED one used to say nothing
+        anywhere -- no status, no log -- which is invisible once and
+        indistinguishable from "prefetch is broken" when a whole category goes
+        down together. They are counted, logged and shown by the queue depth.
         """
         self._active = None
         self._mark_warm(key)
@@ -1190,8 +1038,7 @@ class MesoPanel(QWidget):
     @staticmethod
     def _label_for_key(key):
         """A queued chart, named the way a person would name it."""
-        off = ChartClock.offset_of(key[3])
-        when = "analysis" if off == 0 else f"{off:+d} h"
+        when = "analysis" if not key[3] else f"F{key[3]:03d}"
         return f"{key[2]} {when} ({key[1]})"
 
     # -- cache ------------------------------------------------------------

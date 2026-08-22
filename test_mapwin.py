@@ -21,10 +21,8 @@ THE RULES THESE PIN.
    you actually clicked, it has made things worse than no prefetch at all.
 
 5. The cache key carries EVERY input. Same parameter at a different sector,
-   or with the roads layer flipped, is a different chart. A key that forgot one
-   would serve a stale image under the right label -- the failure mode with no
-   symptom. (Hour and model were inputs once; the panel is analysis-only now
-   and the controls that set them are gone.)
+   hour or model is a different chart. A key that forgot one would serve a
+   stale image under the right label -- the failure mode with no symptom.
 
 6. The US sector list spans two engines, and the RAP-only parameters GREY OUT
    on a GFS sector rather than vanishing. A button that disappears reads as a
@@ -36,7 +34,7 @@ THE RULES THESE PIN.
    screen all have to survive the round trip intact.
 """
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 # Qt first, at module scope: the platform plugin is chosen before frostbyte_gui
 # imports, and the QApplication exists before the first widget.
@@ -48,7 +46,7 @@ import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
 from PyQt6.QtCore import Qt                              # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
-                             QLineEdit, QPushButton)
+                             QPushButton)
 
 import fb_mapwin                                         # noqa: E402
 import frostbyte_gui                                     # noqa: E402
@@ -65,6 +63,18 @@ def owner():
     if _owner is None:
         _owner = frostbyte_gui.WeatherLauncherApp()
     return _owner
+
+
+def forecast(w, hours=None, model=None):
+    """Put the panel on the FORECAST tab, the way a user does before an hour
+    or a model means anything. Analysis is tab 0 and answers F000 whatever the
+    box remembers, so every forecast test has to come through here."""
+    w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST)
+    if hours is not None:
+        w.fhr.setText(str(hours))
+    if model is not None:
+        w.model.setCurrentText(model)
+    return w
 
 
 @pytest.fixture
@@ -110,9 +120,9 @@ def test_the_tabs_are_parameter_categories(win):
 
 
 def test_there_is_no_generate_button_and_no_product_dropdown(win):
-    """Rule 1. The strip may hold region/sector combos — those say WHERE.
-    Nothing may hold a list of PRODUCTS, and nothing may say Generate: a
-    parameter is one click, always."""
+    """Rule 1. The strip may hold region/sector/model combos — those say WHERE
+    and WHEN. Nothing may hold a list of PRODUCTS, and nothing may say
+    Generate: a parameter is one click, always."""
     labels = {b.text() for b in win.findChildren(QPushButton)}
     assert not [t for t in labels if "generate" in t.lower()]
     params = {lab for _c, items in fb_mapwin.CATEGORIES for lab, _s, _e in items}
@@ -206,19 +216,17 @@ def test_a_click_jumps_the_prefetch_queue(win):
 
 
 def test_the_queue_drains_in_order(win):
-    """Whole KEYS, not subcommands: the head of the queue is now the same
-    product at the next hour, so comparing subcommands would compare two
-    'vort500's and prove nothing."""
     click(win, "500 mb Vorticity")
-    first = win._active
-    nxt = win._queue[0]
+    first = win._active[2]
+    nxt = win._queue[0][2]
     finish(win)
-    assert first != nxt and win._active == nxt
+    assert first != nxt and win._active[2] == nxt
 
 
 @pytest.mark.parametrize("change", [
     lambda w: w.sector.setCurrentText("SPC: Southeast"),
-    lambda w: w.roads.setChecked(True),
+    lambda w: (w.fhr.setText("24"), w._on_when()),
+    lambda w: w.tabs.setCurrentIndex(0),
     lambda w: w.region.setCurrentText("Europe"),
 ])
 def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
@@ -240,20 +248,6 @@ def test_changing_what_you_are_looking_at_drops_the_prefetch(change, win):
     assert win._active is running
 
 
-def test_opening_another_category_keeps_the_hour_fan(win):
-    """The exception to the rule above. Opening a tab does not change the chart
-    on screen -- the same parameter stays checked -- so the fan of ITS other
-    hours is still exactly the work worth doing. What must go is the old
-    category's other PRODUCTS, which is work aimed at a tab you left."""
-    click(win, "500 mb Vorticity")
-    others = {k for k in win._queue if k[2] != "vort500"}
-    hours = {k for k in win._queue if k[2] == "vort500"}
-    assert others and hours
-    win.tabs.setCurrentIndex(0)
-    assert not (set(win._queue) & others), "another tab's products survived"
-    assert set(win._queue) & hours, "the hour fan was thrown away"
-
-
 # ---------------------------------------------------------------------------
 # Rule 5 -- the cache
 # ---------------------------------------------------------------------------
@@ -268,7 +262,11 @@ def test_a_drawn_chart_comes_back_instantly(win):
 
 @pytest.mark.parametrize("change,field", [
     (lambda w: w.sector.setCurrentText("SPC: Southeast"), "sector"),
+    (lambda w: forecast(w, 24), "forecast hour"),
+    (lambda w: (w.sector.setCurrentText("CONUS"),
+                forecast(w, 24, "HRRR")), "model"),
     (lambda w: w.region.setCurrentText("Europe"), "region"),
+    (lambda w: w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST), "tab"),
 ])
 def test_the_cache_key_carries_every_input(change, field, win):
     """Rule 5. Two charts that differ in ANY of these are different charts."""
@@ -342,212 +340,115 @@ def test_a_disabled_parameter_cannot_stay_selected(win):
     assert win._checked().isEnabled()
 
 
-def test_time_is_a_bar_and_not_a_form(win):
-    """The F-hr box and the model picker are gone for good: time is the bar
-    now. Nothing may ask for an hour by typing it, and nothing may ask which
-    model draws it -- a chart is one drag, the same way a parameter is one
-    click."""
-    assert not hasattr(win, "fhr") and not hasattr(win, "model")
-    for combo in win.findChildren(QComboBox):
-        entries = {combo.itemText(i) for i in range(combo.count())}
-        assert not (entries & {"GFS", "NAM", "HRRR", "ECMWF", "NAM 3km"}), \
-            f"a model picker came back: {entries}"
-    assert not win.findChildren(QLineEdit), "a free-text box came back"
-
-
-# ---------------------------------------------------------------------------
-# The time bar -- 24 h back, 24 h forward, self-updating
-# ---------------------------------------------------------------------------
-def at_hour(monkeypatch, when):
-    """Pin the clock's anchor, so a test can cross an hour boundary."""
-    monkeypatch.setattr(fb_mapwin.ChartClock, "anchor", staticmethod(lambda: when))
-
-
-def test_the_bar_reaches_a_day_either_side_of_now(win):
-    assert (win.scrub.minimum(), win.scrub.maximum()) == (-24, 24)
-    assert win.scrub.value() == 0 and win.clock.offset == 0
-
-
-def test_the_bar_stops_at_now_where_there_is_no_archive(win):
-    """--past is the RAP engine's alone. Offshore US and every OCONUS region
-    can forecast but cannot look back, so the handle must not reach an hour
-    whose render would fail."""
-    win.scrub.setValue(-6)
-    assert win.clock.offset == -6
-    win.sector.setCurrentText("Alaska")             # us_weather_maps, GFS
-    assert win.scrub.minimum() == 0 and win.clock.offset == 0
+def test_the_model_picker_is_dead_where_there_is_no_choice(win):
+    """Offshore US and every OCONUS region are GFS only."""
+    forecast(win)
+    win.sector.setCurrentText("SPC: Midwest")
+    assert win.model.isEnabled()
+    win.sector.setCurrentText("Alaska")
+    assert not win.model.isEnabled() and win.model.currentText() == "GFS"
     win.region.setCurrentText("Europe")
-    assert win.scrub.minimum() == 0
-    win.region.setCurrentText("United States")
-    win.sector.setCurrentText("CONUS")
-    assert win.scrub.minimum() == -24
+    assert not win.model.isEnabled()
 
 
-def test_scrubbing_back_asks_for_an_archived_hour(win):
-    win.sector.setCurrentText("SPC: Southeast")
-    win.scrub.setValue(-6)
+# ---------------------------------------------------------------------------
+# The two tabs
+# ---------------------------------------------------------------------------
+def test_the_analysis_tab_asks_no_question_about_time(win):
+    """It opens on Analysis, and Analysis has no hour and no model on it. The
+    controls are HIDDEN, not greyed: a disabled box still asks its question."""
+    assert win.modes.currentIndex() == fb_mapwin.MODE_ANALYSIS
+    assert win.modes.tabText(0) == "Analysis"
+    assert win.modes.tabText(1) == "Forecast"
+    assert win.fcst_box.isHidden()
+    cmd, _ = win.build_command("wind300")
+    assert os.path.basename(cmd[0]) == "weather_maps.py"
+    assert "--fhr" not in cmd and "--model" not in cmd
+
+
+def test_the_forecast_tab_brings_its_two_controls_with_it(win):
+    forecast(win)
+    assert not win.fcst_box.isHidden()
+    assert win.fhr.text() == "12", "a Forecast tab must not open on the analysis"
+    assert {win.model.itemText(i) for i in range(win.model.count())} == \
+        set(fb_mapwin.FCST_MODELS)
     cmd, why = win.build_command("wind300")
     assert cmd is not None, why
-    assert os.path.basename(cmd[0]) == "weather_maps.py"
-    assert cmd[cmd.index("--past") + 1] == "6"
-    assert "--fhr" not in cmd
-
-
-def test_scrubbing_forward_asks_for_a_forecast_hour(win):
-    win.sector.setCurrentText("SPC: Southeast")
-    win.scrub.setValue(9)
-    cmd, _ = win.build_command("wind300")
     assert os.path.basename(cmd[0]) == "forecast_maps.py"
-    assert cmd[cmd.index("--fhr") + 1] == "9"
-    assert "--past" not in cmd
-
-
-def test_the_forward_base_is_high_res_near_and_global_far(monkeypatch):
-    """--model names the BASE the blend is built on, not a replacement for it,
-    and the boundary is what HRRR actually posts: every cycle runs to F18, only
-    00/06/12/18Z reach F48. Off-synoptic, a lead past 18 must fall to the
-    global rather than ask HRRR for an hour it never wrote."""
-    base = fb_mapwin.MesoPanel._fcst_base
-    for lead in (1, 6, 12, 18):
-        assert base(lead) == "hrrr", lead
-
-    class _Clock:
-        now = staticmethod(lambda tz=None: _Clock.t)
-    import fb_mapwin as m
-
-    def _at(hour):
-        _Clock.t = datetime(2026, 8, 22, hour, 30, tzinfo=timezone.utc)
-        monkeypatch.setattr(m, "datetime", _Clock)
-
-    _at(14)                      # active cycle ~12Z -> synoptic, F48
-    assert base(24) == "hrrr"
-    _at(15)                      # active cycle ~13Z -> hourly, F18
-    assert base(24) == "gfs"
-    assert base(18) == "hrrr", "F18 is posted by every cycle"
-
-
-@pytest.mark.parametrize("region", [r for r in fb_mapwin.REGIONS
-                                    if r != "United States"])
-def test_oconus_forecasts_are_the_analysis_adapter_at_fhr(region, win):
-    win.region.setCurrentText(region)
-    analysis = win.build_command("wind300")[0][0]
-    win.scrub.setValue(12)
-    cmd, _ = win.build_command("wind300")
-    assert cmd[0] == analysis
     assert cmd[cmd.index("--fhr") + 1] == "12"
 
 
-def test_the_centre_of_the_bar_is_the_plain_analysis(win):
+def test_the_analysis_tab_ignores_an_hour_the_forecast_tab_remembers(win):
+    """Switching back and forth must not leak F+24 into the analysis, and must
+    not forget it either -- the box holds your place."""
+    forecast(win, 24)
+    assert "--fhr" in win.build_command("wind300")[0]
+    win.modes.setCurrentIndex(fb_mapwin.MODE_ANALYSIS)
     cmd, _ = win.build_command("wind300")
-    assert "--fhr" not in cmd and "--past" not in cmd and "--model" not in cmd
+    assert "--fhr" not in cmd and os.path.basename(cmd[0]) == "weather_maps.py"
+    assert win.fhr.text() == "24", "the hour was thrown away"
+    forecast(win)
+    assert win.build_command("wind300")[0][-2:] == ["--fhr", "24"] or \
+        "--fhr" in win.build_command("wind300")[0]
 
 
-def test_now_comes_back_to_the_analysis(win):
-    win.scrub.setValue(-8)
-    assert win.now_btn.isEnabled()
-    win.now_btn.click()
-    assert win.clock.offset == 0 and win.scrub.value() == 0
-    assert not win.now_btn.isEnabled()
+def test_the_model_picker_is_dead_on_the_analysis_tab(win):
+    """It is a forecast question. On Analysis there is no run to choose."""
+    win.sector.setCurrentText("CONUS")
+    assert not win.model.isEnabled()
+    forecast(win)
+    assert win.model.isEnabled()
 
 
-def test_the_cache_key_carries_the_valid_hour_not_the_slider(monkeypatch, win):
-    """The same handle position an hour later is a DIFFERENT chart. A key built
-    on the slider would serve 12Z under a label that reads 13Z -- forever."""
-    t = datetime(2026, 8, 22, 12, tzinfo=timezone.utc)
-    at_hour(monkeypatch, t)
-    win.scrub.setValue(-3)
-    before = win.key_for("wind300")
-    at_hour(monkeypatch, t + timedelta(hours=1))
-    assert win.scrub.value() == -3, "the handle has not moved"
-    assert win.key_for("wind300") != before
-
-
-def test_the_hour_rolling_over_redraws_what_is_on_screen(monkeypatch, win):
-    """Self-updating is the point: at centre, 'the analysis' an hour later is a
-    run that did not exist when the chart was drawn."""
-    t = datetime(2026, 8, 22, 12, tzinfo=timezone.utc)
-    at_hour(monkeypatch, t)
-    win._hour = t
-    click(win, "500 mb Vorticity")
-    finish(win, "500 mb Vorticity")
-    # _want is the chart the panel is trying to show. Asserting on it rather
-    # than on win.calls because the click armed prefetch: a background job is
-    # already in the worker, so the redraw lands in the QUEUE, not in calls.
-    before = win._want
-    win._on_hour()
-    assert win._want == before, "the same hour must not redraw"
-    at_hour(monkeypatch, t + timedelta(hours=1))
-    win._on_hour()
-    assert win._want != before, "the new hour was not drawn"
-    assert win._want[3] == "2026082213"
-    assert "22/13Z" in win.when.text()
-
-
-def test_an_untouched_window_does_not_draw_when_the_hour_rolls(monkeypatch, win):
-    """Rule 2 outranks the clock. A window nobody has clicked must stay silent
-    however long it is left open."""
-    t = datetime(2026, 8, 22, 12, tzinfo=timezone.utc)
-    at_hour(monkeypatch, t)
-    win._hour = t
-    at_hour(monkeypatch, t + timedelta(hours=1))
-    win._on_hour()
-    assert not win.calls
-
-
-def test_clicking_a_product_fans_it_across_the_bar_nearest_first(win):
-    """The chart you clicked is drawn first; every OTHER hour of that same
-    product is queued right behind it, closest hour first, before the rest of
-    the category. A bar whose hours are not already drawn is a spinner with a
-    handle on it."""
-    click(win, "500 mb Vorticity")
-    assert win._active[2] == "vort500", "the clicked chart is not first"
-    fan = [k for k in win._queue if k[2] == "vort500"]
-    assert len(fan) == 2 * fb_mapwin.SCRUB_HOURS, "the bar is not fully fanned"
-    offs = [fb_mapwin.ChartClock.offset_of(k[3]) for k in fan]
-    assert 0 not in offs, "the hour on screen was queued twice"
-    assert [abs(o) for o in offs] == sorted(abs(o) for o in offs), \
-        "the far hours are being drawn before the near ones"
-    # ...and the category still follows, behind the whole fan.
-    tail = [k for k in win._queue if k[2] != "vort500"]
-    assert tail and win._queue.index(tail[0]) > win._queue.index(fan[-1])
-
-
-def test_a_prefetched_hour_renders_its_own_hour(win):
-    """The worker takes the hour off the KEY. Trusting the clock instead would
-    have every prefetched chart drawn at the hour the slider happens to be on
-    -- forty-eight identical images under forty-eight labels."""
-    click(win, "500 mb Vorticity")
-    finish(win)                                   # the clicked chart lands
-    cmd = win.calls[-1][0]                        # the first prefetched hour
-    off = fb_mapwin.ChartClock.offset_of(win._active[3])
-    assert off != 0
-    flag, val = ("--fhr", off) if off > 0 else ("--past", -off)
-    assert cmd[cmd.index(flag) + 1] == str(val)
-
-
-def test_the_hour_fan_stops_where_the_archive_does(win):
-    """On a region with no --past there is nothing behind now to fan into, so
-    the fan is forward-only rather than half a queue of failing renders."""
-    win.region.setCurrentText("Europe")
-    click(win, "500 mb Vorticity")
-    offs = [fb_mapwin.ChartClock.offset_of(k[3])
-            for k in win._queue if k[2] == "vort500"]
-    assert offs and min(offs) > 0
-    assert max(offs) == fb_mapwin.SCRUB_HOURS
-
-
-def test_dragging_the_handle_draws_once_at_the_end(win):
-    """Forty-eight hours of drag is one chart, not forty-eight."""
+def test_switching_tabs_redraws(win):
     click(win, "500 mb Vorticity")
     finish(win, "500 mb Vorticity")
     before = win._want
-    win.scrub.sliderPressed.emit()
-    for h in range(-1, -13, -1):
-        win.scrub.setValue(h)
-        assert win._want == before, f"a render fired mid-drag at {h}"
-        assert f"{abs(h)} h archived" in win.when.text(), "the readout froze"
-    win.scrub.sliderReleased.emit()
-    assert win._want != before and win.clock.offset == -12
+    forecast(win)
+    assert win._want != before, "the forecast tab showed the analysis chart"
+
+
+def test_the_blend_is_the_default_and_is_a_real_choice(win):
+    """It sits in the picker like any other model, and it is what you get
+    unless you say otherwise -- the point being that the panel is no longer
+    choosing a model behind your back."""
+    forecast(win)
+    assert win.model.itemText(0) == fb_mapwin.FCST_BLEND
+    assert win.model.currentText() == fb_mapwin.FCST_BLEND
+
+
+@pytest.mark.parametrize("lead,cycle_h,base", [
+    (1,  15, "hrrr"),          # near: every cycle posts F18
+    (18, 15, "hrrr"),          # ...including the last hour of it
+    (24, 14, "hrrr"),          # active cycle ~12Z: synoptic, runs to F48
+    (24, 15, "gfs"),           # active cycle ~13Z: hourly, stops at F18
+    (48, 14, "hrrr"),          # the synoptic cycle's last hour
+    (49, 14, "gfs"),           # past every HRRR cycle
+    (120, 14, "gfs"),
+])
+def test_the_blend_picks_its_base_by_lead(lead, cycle_h, base):
+    """High-res near, global far, with the boundary set by what HRRR actually
+    posts rather than by its registry maximum."""
+    now = datetime(2026, 8, 22, cycle_h, 30, tzinfo=timezone.utc)
+    assert fb_mapwin.blend_base_for(lead, now=now) == base
+
+
+def test_the_blend_reaches_the_engine_as_a_real_model(win):
+    """--model has to name something forecast_maps can patch: the blend is
+    resolved here, not passed through as a label the engine never heard of."""
+    win.sector.setCurrentText("SPC: Southeast")
+    forecast(win, 6)
+    cmd, why = win.build_command("wind300")
+    assert cmd is not None, why
+    assert cmd[cmd.index("--model") + 1] in set(fb_mapwin.FCST_MODEL_ARG.values())
+    assert fb_mapwin.FCST_BLEND not in cmd
+
+
+def test_a_single_model_still_overrules_the_blend(win):
+    win.sector.setCurrentText("SPC: Southeast")
+    forecast(win, 6, "ECMWF")
+    cmd, _ = win.build_command("wind300")
+    assert cmd[cmd.index("--model") + 1] == "ecmwf"
 
 
 def test_the_mideast_extra_shows_only_on_the_mideast(win):
@@ -576,21 +477,51 @@ def test_conus_sectors_stay_on_rap(sector, win):
     assert os.path.basename(cmd[0]) == "weather_maps.py"
 
 
-def test_conus_analysis_stays_on_the_analysis_engine(win):
-    """There is no forecast branch left to fall into: CONUS is weather_maps.py
-    at every sector the RAP engine owns."""
+def test_conus_analysis_and_forecast_are_different_engines(win):
     win.sector.setCurrentText("SPC: Southeast")
+    assert os.path.basename(win.build_command("wind300")[0][0]) == "weather_maps.py"
+    forecast(win, 24)
     cmd, _ = win.build_command("wind300")
-    assert os.path.basename(cmd[0]) == "weather_maps.py"
-    assert "--fhr" not in cmd
+    assert os.path.basename(cmd[0]) == "forecast_maps.py"
+    assert "--model" in cmd and cmd[cmd.index("--fhr") + 1] == "24"
+
+
+@pytest.mark.parametrize("region", [r for r in fb_mapwin.REGIONS
+                                    if r != "United States"])
+def test_oconus_forecasts_are_the_analysis_adapter_at_fhr(region, win):
+    win.region.setCurrentText(region)
+    analysis = win.build_command("wind300")[0][0]
+    forecast(win, 48)
+    cmd, _ = win.build_command("wind300")
+    assert cmd[0] == analysis
+    assert cmd[cmd.index("--fhr") + 1] == "48"
+
+
+def test_a_model_is_not_asked_past_its_horizon(win):
+    win.sector.setCurrentText("CONUS")
+    forecast(win, 120, "HRRR")
+    cmd, why = win.build_command("wind300")
+    assert cmd is None and "F048" in why
+    win.fhr.setText("36")
+    assert win.build_command("wind300")[0] is not None
+
+
+def test_a_non_numeric_fhr_is_refused_before_anything_runs(win):
+    forecast(win, "tomorrow")
+    click(win, "500 mb Vorticity")
+    assert win._active is None and not win.calls
+    assert "whole number" in win.status.text()
 
 
 @pytest.mark.parametrize("region", list(fb_mapwin.REGIONS))
 def test_every_region_resolves_to_a_script_that_exists(region, win):
     win.region.setCurrentText(region)
-    cmd, why = win.build_command("wind300")
-    assert cmd is not None, f"{region}: {why}"
-    assert os.path.exists(cmd[0]), f"{region}: missing {cmd[0]}"
+    forecast(win)
+    for fhr in ("", "24"):
+        win.fhr.setText(fhr)
+        cmd, why = win.build_command("wind300")
+        assert cmd is not None, f"{region} @ {fhr!r}: {why}"
+        assert os.path.exists(cmd[0]), f"{region} @ {fhr!r}: missing {cmd[0]}"
 
 
 def test_a_parameter_with_no_live_figure_says_so(win):
@@ -954,12 +885,14 @@ def test_the_status_line_survives_the_engine_talking(win):
 
 
 def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
-    """A long wait should say WHICH engine and which box it is waiting on, not
+    """A long wait should say WHICH model and which box it is waiting on, not
     just spin -- the boot window's detail line, for one chart."""
     win.sector.setCurrentText("SPC: Southeast")
+    forecast(win, 24, "HRRR")
     click(win, "300 mb RH")
     d = win.detail.text()
-    assert "weather_maps.py" in d and "rh300" in d
+    assert "forecast_maps.py" in d and "rh300" in d
+    assert "model hrrr" in d and "fhr 24" in d
     assert "sector se" in d
 
 
