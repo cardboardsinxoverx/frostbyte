@@ -8065,6 +8065,8 @@ class WeatherLauncherApp(QMainWindow):
                              "window opens.")
         self._prewarm_conus_mesoanalysis(boot)
 
+    _CONUS_PREWARM_GRACE = 8.0   # seconds the splash stays up echoing its log
+
     def _prewarm_conus_mesoanalysis(self, boot):
         """Kick off the default CONUS mesoanalysis chart (weather_maps.py mslp,
         full CONUS sector) the moment the boot window is up, instead of
@@ -8073,12 +8075,16 @@ class WeatherLauncherApp(QMainWindow):
         Unlike the satellite/radar panels above, this isn't a live map that
         can land in a few seconds — the run pulls the full-resolution model
         grids behind an SPC-style mesoanalysis (upwards of 300 MB once every
-        field it plots is fetched) and can take minutes. There is nothing to
-        boot.wait() on: blocking the launcher for that long would defeat the
-        point of a splash screen. So this only ever STARTS the run here, as
-        an ordinary job card, and lets it keep downloading in the background
-        after the window opens — exactly like any run kicked off by hand,
-        just already in flight by the time the CONUS tab is opened.
+        field it plots is fetched) and can take minutes. Blocking the splash
+        for that whole run would defeat the point of a splash screen, so this
+        starts the run as an ordinary job card and only holds the boot window
+        open for a short, capped grace window — just long enough to mirror
+        the run's own log ("Fetching RAP isobaric data...", "Successfully
+        fetched...", etc.) into the detail line under the bar, the same way
+        it scrolls past in a terminal. Once the grace window elapses (or the
+        run finishes first, whichever is sooner) the splash closes as usual
+        and the job keeps downloading in the background behind the now-open
+        launcher, exactly like any run kicked off by hand.
         """
         try:
             if getattr(self, "_prewarmed_conus", False):
@@ -8101,7 +8107,35 @@ class WeatherLauncherApp(QMainWindow):
             boot.step("Starting mesoanalysis CONUS chart…", 0.98,
                       "Large fetch — continues loading in the background "
                       "after the window opens.")
-            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            card = self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            runner = getattr(card, "runner", None)
+            if runner is None:
+                return
+            state = {"done": False}
+
+            def _on_log(text):
+                lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+                if not lines:
+                    return
+                try:
+                    boot.win.set_stage(None, lines[-1])
+                except Exception:
+                    pass
+
+            def _on_done(_ok):
+                state["done"] = True
+
+            runner.sig_log.connect(_on_log)
+            runner.sig_done.connect(_on_done)
+            try:
+                boot.wait(lambda: state["done"],
+                          timeout=self._CONUS_PREWARM_GRACE, upto=0.99)
+            finally:
+                try:
+                    runner.sig_log.disconnect(_on_log)
+                    runner.sig_done.disconnect(_on_done)
+                except Exception:
+                    pass
         except Exception:
             pass                            # a failed prewarm is not a dead launch
 
