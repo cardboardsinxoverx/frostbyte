@@ -2747,6 +2747,24 @@ AJ_LAT_MIN_DEG = 50.0
 # The PFJ meanders both ways — no gate. Quasi-straight flow keeps its
 # thermal class in every case: straight segments are the best-balanced,
 # most reliably classified parts of any jet.
+# A PFJ SEED has to be polar-front air, not merely "failed the other two
+# gates". classify_jet_airmass fills the grid with PFJ and stamps STJ/AJ over
+# it, so PFJ is the residual class -- which is right for COLOURING (mid-
+# latitude air is polar-front air by default) and wrong for SEEDING: a
+# subtropical cell demoted out of STJ by the curvature or height gate stayed
+# labelled PFJ, and then seeded a polar-front axis in subtropical air,
+# equatorward of the STJ it was demoted from. A seed now has to be on the
+# polar side of the subtropical thermal boundary to claim the class.
+PFJ_SEED_T500_MAX_C = -16.0          # == STJ_T500_MAX_C, named for its own use
+
+# ...and it has to sit POLEWARD of any subtropical jet sharing its longitudes.
+# The two jets are ordered by the thermal structure that creates them; a PFJ
+# core equatorward of an STJ core in the same band is a misclassification, not
+# a split-flow regime. 15 deg is about the longitudinal coherence of one jet
+# couplet -- wider and unrelated jets half a continent apart start vetoing each
+# other.
+JET_ORDER_LON_BAND_DEG = 15.0
+
 STJ_CYC_DEMOTE_RADIUS_M = 2750e3
 AJ_ANT_DEMOTE_RADIUS_M = 3000e3
 
@@ -3137,8 +3155,49 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
             print(f"  ✋ Core REJECTED [TC outflow channel]: "
                   f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
             continue
+        _cls_v = int(cls_grid[y, x])
+        # PFJ is the residual class, so "PFJ" here can mean "demoted out of
+        # STJ" rather than "polar-front air". Only seed one where the air
+        # agrees: T500 on the polar side of the subtropical boundary. A cell
+        # that fails this is not reassigned -- it simply seeds nothing, which
+        # is the honest outcome for flow the classifier cannot place.
+        if _cls_v == JET_PFJ and t500_c is not None:
+            _t = float(np.asarray(t500_c)[y, x])
+            if np.isfinite(_t) and _t > PFJ_SEED_T500_MAX_C:
+                print(f"  ✋ Core REJECTED [PFJ seed in subtropical air: "
+                      f"T500 {_t:.0f}C > {PFJ_SEED_T500_MAX_C:.0f}C]: "
+                      f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
+                continue
         raw.append({'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
-                    'cls': int(cls_grid[y, x]), 'y': y, 'x': x})
+                    'cls': _cls_v, 'y': y, 'x': x})
+
+    # A PFJ core cannot sit EQUATORWARD of an STJ core sharing its longitudes:
+    # the two jets are ordered by the thermal structure that makes them. Done
+    # here, across the whole candidate set, because it is a statement about a
+    # PAIR -- no single cell can be tested for it. Hemisphere-safe (|lat|), and
+    # longitude differences are wrapped so a band straddling the dateline is
+    # one band rather than 350 deg of separation.
+    _stj = [c for c in raw if c['cls'] == JET_STJ]
+    if _stj:
+        _kept = []
+        for c in raw:
+            if c['cls'] != JET_PFJ:
+                _kept.append(c)
+                continue
+            _bad = None
+            for s_ in _stj:
+                _dlon = abs((c['lon'] - s_['lon'] + 180.0) % 360.0 - 180.0)
+                if _dlon <= JET_ORDER_LON_BAND_DEG and \
+                        abs(s_['lat']) > abs(c['lat']):
+                    _bad = s_
+                    break
+            if _bad is None:
+                _kept.append(c)
+            else:
+                print(f"  ✋ Core REJECTED [PFJ equatorward of the STJ at "
+                      f"({_bad['lat']:.1f}, {_bad['lon']:.1f})]: "
+                      f"{c['kt']:.0f} kt at ({c['lat']:.1f}, {c['lon']:.1f})")
+        raw = _kept
 
     for c in raw:
         print(f"  --> Core Found [{JET_CLASS_NAMES[c['cls']]}]: {c['kt']:.1f} kt "
