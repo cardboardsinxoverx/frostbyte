@@ -432,7 +432,7 @@ class MesoPanel(QWidget):
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Policy.Expanding,
                                  QSizePolicy.Policy.Expanding)
-        hint = QLabel("Pick a parameter above.")
+        hint = QLabel("Drawing the CONUS 300 mb jet…")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setObjectName("Muted")
         self.stack.addWidget(hint)
@@ -803,6 +803,27 @@ class MesoPanel(QWidget):
             old.setParent(None)
             old.deleteLater()
 
+
+    def warm_start(self):
+        """Draw the default chart once, without arming prefetch.
+
+        The tab used to open on "Pick a parameter above." -- a correct
+        instruction and a useless first screen, since the answer is always the
+        same: the CONUS 300 mb jet, which is where a synoptic look starts. So
+        it draws itself.
+
+        Deliberately NOT the same thing as a click. It bypasses the
+        _user_clicked gate to render this ONE chart, and leaves the gate shut,
+        so opening the app does not also start pulling the other twenty-two
+        Upper Air fields off THREDDS. The first real click arms prefetch.
+
+        Safe to call twice: the second call finds the chart in the cache and
+        paints it without touching the network.
+        """
+        btn = self._checked()
+        if btn is None or self._active is not None:
+            return
+        self._show(btn)
 
     # -- pop out / put back -----------------------------------------------
     # The panel is reparented, not rebuilt. Its cache, its queue and the chart

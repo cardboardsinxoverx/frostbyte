@@ -9529,6 +9529,26 @@ class WeatherLauncherApp(QMainWindow):
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
                       upto=upto, detail=line)
 
+        # Start the Mesoanalysis tab's opening chart. Kicked off here, behind
+        # the boot window, so the tab has the CONUS 300 mb jet on it instead of
+        # an instruction to go and pick something.
+        #
+        # NOT waited on. A chart is a live RAP/NAM fetch plus a full contour
+        # render -- a minute and a half of work -- and holding the launcher
+        # shut for that would trade a slow first tab for a slow everything.
+        # The render runs on its own thread and lands whenever it lands; the
+        # tab shows "Drawing the CONUS 300 mb jet…" until it does. The step
+        # line below is honest about that: it says the work has STARTED.
+        meso = getattr(self, "_meso", None)
+        if meso is not None:
+            try:
+                boot.step("Drawing the opening mesoanalysis chart…", 0.36,
+                          "weather_maps · RAP/NAM 300 mb · CONUS · "
+                          "jet streaks + axes (finishes behind the window)")
+                meso.warm_start()
+            except Exception as e:
+                logging.warning(f"Mesoanalysis warm start skipped: {e}")
+
     def _sat_boot_detail(self):
         """The satellite fetch, named: who is being asked, for which bird,
         product and sector. Read off the live combos, so the boot line describes

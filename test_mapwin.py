@@ -518,3 +518,47 @@ def test_changing_the_sector_before_any_click_draws_nothing():
     p.sector.setCurrentText("SPC: Southeast")
     p.region.setCurrentText("Europe")
     assert not calls and p._active is None
+
+
+# ---------------------------------------------------------------------------
+# The opening chart
+# ---------------------------------------------------------------------------
+# The tab used to open on "Pick a parameter above." -- a correct instruction and
+# a useless first screen, since the answer is always the same. It draws itself
+# now, kicked off behind the boot window.
+def test_warm_start_draws_the_conus_300mb_chart(win):
+    win.warm_start()
+    assert len(win.calls) == 1
+    cmd = win.calls[0][0]
+    assert os.path.basename(cmd[0]) == "weather_maps.py"
+    assert cmd[1] == "wind300"
+    assert "--sector" not in cmd, "the opening chart is full CONUS"
+    assert "--fhr" not in cmd, "the opening chart is the analysis"
+
+
+def test_warm_start_does_not_arm_prefetch(win):
+    """It is not a click. Opening the app must not also start pulling the
+    other twenty-two Upper Air fields off THREDDS."""
+    win.warm_start()
+    assert not win._queue, "warm start armed prefetch"
+    assert win._user_clicked is False
+    # ...and the first real click still does arm it.
+    win._active = None
+    click(win, "500 mb Vorticity")
+    assert win._user_clicked is True and len(win._queue) > 5
+
+
+def test_warm_start_is_idempotent(win):
+    """Called twice, the second finds the chart cached and touches nothing."""
+    win.warm_start()
+    finish(win, "300 mb Jet")
+    n = len(win.calls)
+    win.warm_start()
+    assert len(win.calls) == n, "a cached opening chart was re-rendered"
+
+
+def test_warm_start_never_interrupts_a_render_in_flight(win):
+    click(win, "500 mb Vorticity")
+    n = len(win.calls)
+    win.warm_start()
+    assert len(win.calls) == n
