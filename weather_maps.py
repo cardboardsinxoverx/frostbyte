@@ -1402,11 +1402,11 @@ def hatch_jet_max(ax, gx, gy, field, levels, color, zorder=4.15):
         # A SOLID outline on the oval. Every other ring on the chart is dashed,
         # so solid means "this is the max" without needing a legend entry.
         _edge = ax.contour(gx, gy, field, levels=[bound], colors=[color],
-                           linewidths=2.6, linestyles='-', zorder=zorder + 0.06)
-        # A light casing so the oval stands off the deep purple/magenta the
-        # fastest wind fill paints under it -- the hatch colour and the fill's
-        # top end are close enough to blend without one.
-        _edge.set_path_effects([pe.Stroke(linewidth=5.0, foreground='white'),
+                           linewidths=2.2, linestyles='-', zorder=zorder + 0.06)
+        # A THIN BLACK outline. Enough to lift the green off the deep
+        # purple/magenta the fastest wind fill paints under it, without the
+        # casing becoming the thing you notice.
+        _edge.set_path_effects([pe.Stroke(linewidth=3.4, foreground='black'),
                                 pe.Normal()])
         try:                               # matplotlib >= 3.8: the set IS the artist
             cs.set_edgecolor(color)
@@ -15014,11 +15014,23 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                        np.nan, wind_kts)
                 for _cid in (JET_AJ, JET_PFJ, JET_STJ):
                     _fld = np.where(cls_grid_300 == _cid, streak_base, np.nan)
-                    # Ladder trimmed to what this class actually reaches. The
-                    # old fixed ladder started at the CORE floor, so a summer
-                    # field topping out below it drew nothing at all.
-                    _lv = (jet_streak_levels(level, _cid, np.nanmax(_fld))
-                           if np.isfinite(_fld).any() else [])
+                    # EVERY interval the colorbar carries, not a sparse jet
+                    # ladder. `levels` is the same array the fill and the
+                    # colorbar are built from, so an isotach is drawn wherever
+                    # the bar has a step -- which is what an isotach analysis
+                    # is. jet_streak_levels picked three or four rungs off the
+                    # CORE floor, so a jet with 60 and 70 and 80 kt in it drew
+                    # one line and looked like it had one isotach.
+                    #
+                    # Trimmed to what this class's field actually spans, or
+                    # contour spends its time on levels that cannot close.
+                    if np.isfinite(_fld).any():
+                        _lo, _hi = float(np.nanmin(_fld)), float(np.nanmax(_fld))
+                        _lv = [float(v) for v in (levels if levels is not None
+                                                  else jet_streak_levels(level, _cid, _hi))
+                               if _lo < float(v) <= _hi]
+                    else:
+                        _lv = []
                     if not _lv:
                         continue
                     # GRAY, dashed. These are ISOTACHS -- the speed field --
@@ -15027,6 +15039,9 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # meaning; grayscale says "this is speed" and leaves the
                     # red-outlined axis to say "this is the jet".
                     _grays = streak_line_grays(_lv)
+                    # The green jet max oval, back where it was.
+                    hatch_jet_max(ax, grid_x, grid_y, _fld, _lv,
+                                  JET_MAX_HATCH_COLOR)
                     # DASHED, so the ladder leading up to the core reads as
                     # a run-up rather than as a stack of equal rings -- and so
                     # the one SOLID oval on the chart is unambiguously the
@@ -15055,9 +15070,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # already puts there. The reason to avoid inline is gone,
                     # and inline is what an isotach is supposed to look like:
                     # the number in the line, not floating on top of it.
-                    clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
-                                               inline=True, inline_spacing=4,
-                                               fontsize=11)
+                    # "60 kt" -- small, gray, no class prefix. The prefix
+                    # belonged to a sparse jet ladder where each ring was a
+                    # named feature; on a full isotach analysis it is three
+                    # extra characters on every line, repeated dozens of times.
+                    clabels_streak = ax.clabel(cs_streak, fmt='%d kt',
+                                               inline=True, inline_spacing=3,
+                                               fontsize=7)
                     # Each number wears its own ring's colour, so the label
                     # and the line read as one object -- EXCEPT the innermost
                     # ring, which is the one that closes around the jet max and
@@ -15069,13 +15088,12 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                         _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
                         lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.3,) * 3)
                                       if _m else (0.3,) * 3)
-                        lbl.set_fontweight('bold')
-                        # A THIN WHITE halo. A heavy coloured halo at label size
-                        # swallows the glyphs and the number reads as the HALO's
-                        # colour -- which is exactly why a gray "PFJ 60 kt" came
-                        # out looking like a red stamp.
+                        lbl.set_fontweight('normal')
+                        # A THIN BLACK outline. Thin is the operative word: a
+                        # heavy halo at 7 pt swallows the glyphs and the number
+                        # reads as the halo's colour instead of its own.
                         lbl.set_path_effects([
-                            pe.withStroke(linewidth=2.0, foreground='white'),
+                            pe.withStroke(linewidth=1.2, foreground='black'),
                             pe.Normal()])
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
