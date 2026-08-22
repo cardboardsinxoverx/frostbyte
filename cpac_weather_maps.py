@@ -466,9 +466,7 @@ def draw_cpac_cities(ax):
             continue
         ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
-        wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=CPAC_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], CPAC_EXTENT)
 
 
 def _no_op(*args, **kwargs):

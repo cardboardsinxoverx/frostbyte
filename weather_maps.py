@@ -173,9 +173,41 @@ TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 # terrain. `barb_style` gives every barb a CONTRASTING rim (dark barbs get a
 # white one, light barbs black), the same trick the skew-T's hodograph barbs
 # use, so a barb reads over bright fills, dark land and open water alike.
-BARB_LEN = 6.5               # matplotlib barb length
-BARB_LW = 1.15               # shaft/feather weight
-BARB_RIM = 2.6               # contrast rim width
+CITY_LABEL_FS = 10   # point size of a city NAME (place_city_label) -- the
+                     # largest type on a map, and the yardstick below. Defined
+                     # here rather than beside CITY_LABEL_COLOR because the
+                     # barb sizes are computed from it at import time.
+
+# ONE treatment for every inline contour number on a map -- isotherms, heights,
+# isobars, dew points, isohumes, isotachs, thickness. They are all the same
+# thing (a value written into the line that carries it), they were all drawn
+# differently (10 pt bold behind a 3 px halo here, 12 pt bold white there, 6 pt
+# there), and the chart read as several charts stacked up. Bold-in-a-heavy-halo
+# is the treatment for a headline field; a contour label is an annotation ON a
+# field, so: SMALLER than the city names (10 pt) that anchor the map, normal
+# weight, and just enough outline to survive a saturated fill.
+#
+# The LINE weights stay per-family -- a height line should out-weigh an
+# isotherm -- but every family's line is a thin core inside a casing about
+# twice its width, and no family's number is bold.
+CONTOUR_LABEL_FS = 8
+CONTOUR_LABEL_STROKE = 1.2
+CONTOUR_LABEL_WEIGHT = 'normal'
+
+# SIZED OFF THE CITY TEXT, which is the largest type on the map and the thing
+# a reader's eye already uses for scale (see place_city_label / the
+# CITY_LABEL_COLOR block). A barb is an observation at a point, not a label, so
+# it should read SMALLER than the name of a city -- at 6.5 pt against 10 pt
+# type the barbs were within two thirds of the biggest text on the chart and a
+# dense grid of them turned into a texture. Half the city size is a shaft that
+# still resolves its feathers at 200 dpi and stops competing.
+#
+# Everything scales together: shrinking the shaft alone leaves a stubby barb
+# drawn in the old heavy line, which reads thicker, not smaller.
+BARB_CITY_RATIO = 0.5        # barb shaft / city label point size
+BARB_LEN = round(CITY_LABEL_FS * BARB_CITY_RATIO, 2)   # 5.0 pt
+BARB_LW = 0.9                # shaft/feather weight
+BARB_RIM = 2.0               # contrast rim width
 
 
 def barb_rim_color(color):
@@ -715,6 +747,13 @@ from matplotlib.patches import FancyBboxPatch
 
 GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
 GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
+# City NAMES, suite-wide (see place_city_label). A dull warm off-white that
+# reads as a quieter relative of the gold city DOT (sat.CITY_DOT_COLOR
+# #FFD966) instead of competing with it: pure white sat at the same value as
+# the height lines and the road casings, so the names were the brightest thing
+# on a chart whose subject is the fill underneath them.
+CITY_LABEL_COLOR = '#EFE3BE'   # (CITY_LABEL_FS is defined up with the barbs,
+                               # which are measured against it)
 
 # --- Base geographic-feature styling ---------------------------------------
 # Coastline / border / state line colors, overridable per-adapter (the WPac
@@ -9044,7 +9083,8 @@ def register_label_anchors(points):
 
 
 def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
-                    reach=0.5, zorder=6, avoid=True, path_effects=None):
+                    reach=0.5, zorder=6, avoid=True, path_effects=None,
+                    fontweight='bold', stroke_lw=None):
     """Stamp a point label that (a) stays INSIDE the map — near an edge the
     label flips onto its inside flank, with clip_on as a backstop, so names
     never run off the sides onto the figure background (ported from sat.py's
@@ -9095,12 +9135,38 @@ def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
             dx, dy, ha, va = max(viable, key=_clearance)
     else:
         dx, dy, ha, va = viable[0]
+    if path_effects is None and stroke_lw is not None:
+        path_effects = [pe.withStroke(linewidth=stroke_lw, foreground='black'),
+                        pe.Normal()]
     ax.text(lon + dx, lat + dy, text, color=color, fontsize=fontsize,
-            fontweight='bold', ha=ha, va=va, clip_on=True,
+            fontweight=fontweight, ha=ha, va=va, clip_on=True,
             path_effects=path_effects or TEXT_OUTLINE,
             transform=ccrs.PlateCarree(), zorder=zorder)
     _LABEL_ANCHORS.append((lon + dx, lat + dy))
     return (lon + dx, lat + dy)
+
+
+def place_city_label(ax, lon, lat, name, extent, zorder=None,
+                     color=None, fontsize=CITY_LABEL_FS, stroke_lw=1.4):
+    """The suite-wide city NAME style, in one place.
+
+    Every regional module keeps its own gazetteer (AUNZ_LOCATIONS, EU_CITIES,
+    ...) but they all drew the name through place_map_label with the same three
+    arguments copy-pasted, so restyling meant touching ten files and missing
+    one. They call this instead; the knobs stay for a chart that needs an
+    exception.
+
+    The style: 10 pt at NORMAL weight behind a 1.4 px outline, in the dull warm
+    off-white CITY_LABEL_COLOR. City names stay the LARGEST text on the map --
+    they are the reader's geographic anchor, and everything else (heights,
+    isotherms, isotach rungs) is an annotation on the field -- but bold white
+    behind a 2.5 px halo made them the loudest as well as the largest, which
+    put reference geography on top of the analysis."""
+    return place_map_label(ax, lon, lat, name,
+                           color=color or CITY_LABEL_COLOR, extent=extent,
+                           fontsize=fontsize, fontweight='normal',
+                           stroke_lw=stroke_lw,
+                           zorder=Z_CITY_LABEL if zorder is None else zorder)
 
 
 def draw_major_cities(ax):
@@ -9141,13 +9207,29 @@ def draw_major_cities(ax):
 
 def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
                  line_color='black', casing_color='white',
-                 linewidth=2.4, casing_lw=4.5):
-    """Black-on-white (NCEP style) at 2.4/4.5 weight is the suite-wide default
-    for every isobar/height family: white lines vanished on pale fill ends
-    (dry-white BuGn, seismic's center) and read as one more road among the
-    white interstates, and one consistent rule -- the solid black-on-white
-    line is always pressure/height -- beats per-chart conventions. The old
+                 linewidth=1.4, casing_lw=2.6,
+                 fontsize=CONTOUR_LABEL_FS,
+                 label_stroke_lw=CONTOUR_LABEL_STROKE,
+                 label_weight=CONTOUR_LABEL_WEIGHT):
+    """Black-on-white (NCEP style) is the suite-wide default for every
+    isobar/height family: white lines vanished on pale fill ends (dry-white
+    BuGn, seismic's center) and read as one more road among the white
+    interstates, and one consistent rule -- the solid black-on-white line is
+    always pressure/height -- beats per-chart conventions. The old
     white-on-black look remains available via the color knobs.
+
+    THIN, matching the isotherm family (see draw_isotherms): 1.4 px of core
+    inside a 2.6 px casing, down from 2.4/4.5, and 7 pt NORMAL labels behind a
+    1.2 px outline rather than 10 pt bold behind 3 px. The old weight was sized
+    for a chart where the height/pressure line was the only analysis on it; on
+    a mesoanalysis panel it sits over frontogenesis, vorticity or moisture
+    fill, and a 4.5 px cased line with bold plates every few degrees hid the
+    field it was supposed to frame. It stays the HEAVIEST line family on the
+    chart -- 1.4 over the isotherms' 0.8 -- so the reading order is unchanged.
+
+    Colors are untouched, and all five weights are keyword args: a product that
+    wants the old presentation back passes linewidth=2.4, casing_lw=4.5,
+    fontsize=10, label_stroke_lw=3, label_weight='bold'.
 
     The caller's ``levels`` set the interval and phase only; the span is
     extended here to cover the smoothed field. Every product passes a fixed
@@ -9183,16 +9265,19 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
                     colors=line_color, linewidths=linewidth, zorder=2.0, transform=ccrs.PlateCarree())
     cs.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
 
-    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=12, fontsize=10, colors=line_color)
+    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=4,
+                        fontsize=fontsize, colors=line_color)
     for label in clabels:
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
-        label.set_fontweight('bold')
+        label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
+                                              foreground=casing_color), pe.Normal()])
+        label.set_fontweight(label_weight)
     return cs
 
 def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
                    cold_color='#00BFFF', warm_color='#FF4500',
                    casing_color='black', linewidth=0.8, casing_lw=1.8,
-                   fontsize=6, label_stroke_lw=0.8):
+                   fontsize=CONTOUR_LABEL_FS,
+                   label_stroke_lw=CONTOUR_LABEL_STROKE):
     """alpha fades the LINES only (labels stay full-strength); the RH charts
     use it (with a 4 °C interval) to demote their isotherms to a background
     layer under the isohumes. Colors and the casing are per-chart overridable
@@ -9211,8 +9296,10 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     hairline a secondary field should be.
 
     The inline numbers are styled off the 300-hPa isotach labels (see the jet
-    streak block in generate_upper_air_map): 6 pt, NORMAL weight, and a 0.8 px
-    outline instead of 10 pt bold behind a 3 px halo. Bold-in-a-halo is the
+    streak block in generate_upper_air_map): 8 pt, NORMAL weight, and a 1.2 px
+    outline instead of 10 pt bold behind a 3 px halo. It is the WEIGHT that was
+    shouting, not the size -- 6 pt tested too small to read at a glance, and a
+    number you have to lean in for is worse than no number. Bold-in-a-halo is the
     treatment for a chart's headline field, and at a 2 °C interval a dozen
     '12°C' plates shouted louder than the frontogenesis or vorticity fill they
     were annotating. Only the WEIGHT changes -- each number still wears its own
@@ -9232,7 +9319,7 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
         label.set_alpha(1.0)
         label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
                                               foreground=casing_color), pe.Normal()])
-        label.set_fontweight('normal')
+        label.set_fontweight(CONTOUR_LABEL_WEIGHT)
 
     cs_warm = ax.contour(grid_x, grid_y, temp_c, levels=levels_warm,
                          colors=warm_color, linestyles='--', linewidths=linewidth,
@@ -9245,16 +9332,22 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
         label.set_alpha(1.0)
         label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
                                               foreground=casing_color), pe.Normal()])
-        label.set_fontweight('normal')
+        label.set_fontweight(CONTOUR_LABEL_WEIGHT)
 
-def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
-                        casing_lw=3.0, fontsize=10, alpha=1.0, sigma=2.0,
-                        label_interval=None, label_zorder=None):
+def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=0.8,
+                        casing_lw=1.8, fontsize=CONTOUR_LABEL_FS, alpha=1.0,
+                        sigma=2.0, label_interval=None, label_zorder=None,
+                        label_stroke_lw=CONTOUR_LABEL_STROKE):
     """Draws tiered, dashed dew point contours (isodrosotherms): blue < 65 °F,
     green 65–74 °F, orange ≥ 75 °F. The surface-dewpoint product is now the
     only caller, using a thin, 2 °F, SST-isotherm-style overlay to contour its
-    own dewpoint fill; the bold defaults below are the old MSLP/temperature
-    surface-analysis look, kept for anyone who wants that style back.
+    own dewpoint fill.
+
+    Same treatment as the isotherms it shares a map with (draw_isotherms): a
+    0.8 px core in a 1.8 px casing, and CONTOUR_LABEL_* numbers. The defaults
+    used to be the old 1.5/3.0 surface-analysis look with 10 pt bold labels,
+    which the one caller then overrode line-by-line -- the override is the
+    house style now, so it lives in the signature.
 
     Levels come off one even-anchored grid (…62, 64, 66…) rather than each
     tier's own np.arange(65,…)/np.arange(75,…). At the 2 °F interval the old
@@ -9292,10 +9385,11 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
         if len(lab_levels) == 0:
             return
         clabels = ax.clabel(cs, levels=lab_levels, fmt='%d°F', inline=True,
-                            inline_spacing=8, fontsize=fontsize, colors=color)
+                            inline_spacing=2, fontsize=fontsize, colors=color)
         for label in clabels:
-            label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-            label.set_fontweight('bold')
+            label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
+                                                  foreground='black'), pe.Normal()])
+            label.set_fontweight(CONTOUR_LABEL_WEIGHT)
             if label_zorder is not None:
                 label.set_zorder(label_zorder)
 
@@ -9305,9 +9399,10 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
     plot_tier(lv[lv >= 75], '#FFA500')                   # Orange      (≥ 75 °F)
 
 
-def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.7,
-                  casing_lw=1.8, fontsize=9, sigma=1.0,
-                  label_interval=20, label_zorder=None, alpha=1.0):
+def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.8,
+                  casing_lw=1.8, fontsize=CONTOUR_LABEL_FS, sigma=1.0,
+                  label_interval=20, label_zorder=None, alpha=1.0,
+                  label_stroke_lw=CONTOUR_LABEL_STROKE):
     """Tiered, dashed relative-humidity contours (isohumes) with inline '%'
     labels — the RH counterpart to draw_isodrosotherms, and the surface-RH
     product is its caller (tracing its own BuGn fill the way surfdew traces
@@ -9344,10 +9439,11 @@ def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.7,
         if len(lab_levels) == 0:
             return
         clabels = ax.clabel(cs, levels=lab_levels, fmt='%d%%', inline=True,
-                            inline_spacing=8, fontsize=fontsize, colors=color)
+                            inline_spacing=2, fontsize=fontsize, colors=color)
         for label in clabels:
-            label.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-            label.set_fontweight('bold')
+            label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
+                                                  foreground='black'), pe.Normal()])
+            label.set_fontweight(CONTOUR_LABEL_WEIGHT)
             if label_zorder is not None:
                 label.set_zorder(label_zorder)
 
@@ -9358,16 +9454,21 @@ def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.7,
 
 
 def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
-                           linewidth=1.1, halo_lw=2.2):
+                           linewidth=0.8, halo_lw=1.8,
+                           fontsize=CONTOUR_LABEL_FS,
+                           label_stroke_lw=CONTOUR_LABEL_STROKE):
     """Surface isotherms with inline numeric labels — the temperature counterpart
     to the dew-point contours, but INVERSE: the line and the number both take
     their colour from the temperature colormap (so each isotherm matches its
     value on the colorbar), and they're outlined in WHITE instead of black.
 
-    Run lighter than they once were (1.1/2.2, was 1.4/3.0): the white halo means
-    every isotherm lays down a ~3 px white stroke, and at a 5 °F interval over a
-    summer continent that white mesh was drowning the political boundaries
-    underneath it. The boundaries won the zorder (3.0 vs 2.25) but not the ink."""
+    Run lighter than they once were (0.8/1.8, via 1.1/2.2, was 1.4/3.0): the
+    white halo means every isotherm lays down a stroke of its own, and at a
+    5 °F interval over a summer continent that white mesh was drowning the
+    political boundaries underneath it. The boundaries won the zorder (3.0 vs
+    2.25) but not the ink. Now on the same weights as the upper-air isotherms,
+    and on CONTOUR_LABEL_* for the numbers -- the halo stays WHITE, which is
+    this family's whole point."""
     smoothed = gaussian_filter(temp_f, sigma=1.5)
     levels = np.arange(-40, 121, interval)
 
@@ -9377,8 +9478,10 @@ def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
     # lines read against the same-hued temperature fill.
     cs.set_path_effects([pe.Stroke(linewidth=halo_lw, foreground='white'), pe.Normal()])
 
-    white_outline = [pe.withStroke(linewidth=3, foreground='white'), pe.Normal()]
-    clabels = ax.clabel(cs, fmt='%d°F', inline=True, inline_spacing=8, fontsize=10)
+    white_outline = [pe.withStroke(linewidth=label_stroke_lw, foreground='white'),
+                     pe.Normal()]
+    clabels = ax.clabel(cs, fmt='%d°F', inline=True, inline_spacing=2,
+                        fontsize=fontsize)
     for label in clabels:
         try:
             val = float(label.get_text().replace('°F', '').replace('\u2212', '-'))
@@ -9386,7 +9489,7 @@ def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
         except Exception:
             pass
         label.set_path_effects(white_outline)
-        label.set_fontweight('bold')
+        label.set_fontweight(CONTOUR_LABEL_WEIGHT)
         label.set_zorder(4.0)                    # keep the numbers readable on top
     return cs
 
@@ -9830,14 +9933,12 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
         # lifted above the Interstate shields so they aren't clipped.
         if dewpoint_contours:
             draw_isodrosotherms(ax, grid_x, grid_y, field, interval=2,
-                                linewidth=0.7, casing_lw=1.8, fontsize=9,
                                 sigma=1.0, label_interval=4, label_zorder=11.7)
 
         # RH product: same treatment — hairline dashed isohumes tracing the
         # RH fill, every 10 %, tier-colored, '%'-labeled every 20 %.
         if rh_contours:
             draw_isohumes(ax, grid_x, grid_y, field, interval=10,
-                          linewidth=0.7, casing_lw=1.8, fontsize=9,
                           sigma=1.0, label_interval=20, label_zorder=11.7)
 
         reset_label_anchors()
@@ -11132,13 +11233,15 @@ def generate_pwat_map():
                         transform=ccrs.PlateCarree(), extend='max', alpha=0.85, zorder=1.5)
 
     c_lines = ax.contour(grid_x, grid_y, pwat_in, levels=np.arange(0.25, 3.01, 0.25),
-                         colors='white', linewidths=1.1, alpha=0.9,
+                         colors='white', linewidths=0.8, alpha=0.9,
                          transform=ccrs.PlateCarree(), zorder=2.2)
-    c_lines.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
-    labels = ax.clabel(c_lines, inline=True, fontsize=8, fmt='%.2f"')
+    c_lines.set(path_effects=[pe.Stroke(linewidth=1.8, foreground='black'), pe.Normal()])
+    labels = ax.clabel(c_lines, inline=True, fontsize=CONTOUR_LABEL_FS, fmt='%.2f"')
     for lb in labels:
         lb.set_color('white')
-        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+        lb.set_fontweight(CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.Stroke(linewidth=CONTOUR_LABEL_STROKE,
+                                       foreground='black'), pe.Normal()])
 
     draw_major_cities(ax)
 
@@ -11227,13 +11330,15 @@ def render_pwat_chart(grid_x, grid_y, pwat_mm, title, valid_date, file_tag,
                         transform=ccrs.PlateCarree(), extend='max', alpha=0.85, zorder=1.5)
 
     c_lines = ax.contour(grid_x, grid_y, pwat_in, levels=np.arange(0.25, 3.01, 0.25),
-                         colors='white', linewidths=1.1, alpha=0.9,
+                         colors='white', linewidths=0.8, alpha=0.9,
                          transform=ccrs.PlateCarree(), zorder=2.2)
-    c_lines.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
-    labels = ax.clabel(c_lines, inline=True, fontsize=8, fmt='%.2f"')
+    c_lines.set(path_effects=[pe.Stroke(linewidth=1.8, foreground='black'), pe.Normal()])
+    labels = ax.clabel(c_lines, inline=True, fontsize=CONTOUR_LABEL_FS, fmt='%.2f"')
     for lb in labels:
         lb.set_color('white')
-        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+        lb.set_fontweight(CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.Stroke(linewidth=CONTOUR_LABEL_STROKE,
+                                       foreground='black'), pe.Normal()])
 
     reset_label_anchors()
     draw_major_cities(ax)
@@ -14946,7 +15051,6 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         # stay distinct from the cyan/red dashed isotherms sharing the map.
         if variable == 'relative_humidity':
             draw_isohumes(ax, grid_x, grid_y, data, interval=10,
-                          linewidth=0.7, casing_lw=1.8, fontsize=9,
                           sigma=1.0, label_interval=20, label_zorder=11.7,
                           alpha=0.55)
 
@@ -14957,14 +15061,24 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         # 1. Low Level Jet (850mb)
         if level == 85000 and variable == 'wind_speed':
             wind_kts = compute_wind_speed(u, v)
-            cs_llj = ax.contour(grid_x, grid_y, wind_kts, levels=[45, 55, 65], 
-                                colors=['#FFD700', '#FF8C00', '#FF0000'], linewidths=[2.5, 3.0, 4.0], zorder=4.2)
-            cs_llj.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
-            
-            clabels_llj = ax.clabel(cs_llj, fmt='LLJ %d kt', inline=True, inline_spacing=8, fontsize=12)
+            # The LLJ is a NAMED FEATURE, not a background analysis, so it
+            # stays the heaviest wind family on the chart -- but heaviest now
+            # means 1.4-2.0 px against the isotach ladder's 0.6-1.2, not 2.5-4.0
+            # px under a 5 px casing with a 12 pt bold plate on it. That was
+            # larger than a city name for a line that annotates the fill.
+            cs_llj = ax.contour(grid_x, grid_y, wind_kts, levels=[45, 55, 65],
+                                colors=['#FFD700', '#FF8C00', '#FF0000'],
+                                linewidths=[1.4, 1.7, 2.0], zorder=4.2)
+            cs_llj.set_path_effects([pe.Stroke(linewidth=2.8, foreground='black'), pe.Normal()])
+
+            clabels_llj = ax.clabel(cs_llj, fmt='LLJ %d kt', inline=True,
+                                    inline_spacing=2, fontsize=CONTOUR_LABEL_FS)
             for lbl in clabels_llj:
-                lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-                lbl.set_fontweight('bold')
+                # A shade more outline than the house 1.2: this one is white on
+                # a bright cyan-magenta wind fill, where 1.2 px of black is not
+                # enough to hold the glyphs apart from it.
+                lbl.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()])
+                lbl.set_fontweight(CONTOUR_LABEL_WEIGHT)
                 lbl.set_color('white')
 
         # 2. Jet Streaks (300/200 hPa) — per-class isotach ladders
@@ -15090,7 +15204,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # extra characters on every line, repeated dozens of times.
                     clabels_streak = ax.clabel(cs_streak, fmt='%d kt',
                                                inline=True, inline_spacing=2,
-                                               fontsize=6)
+                                               fontsize=CONTOUR_LABEL_FS)
                     # Each number wears its own ring's colour, so the label
                     # and the line read as one object -- EXCEPT the innermost
                     # ring, which is the one that closes around the jet max and
@@ -15102,28 +15216,42 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                         _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
                         lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.3,) * 3)
                                       if _m else (0.3,) * 3)
-                        lbl.set_fontweight('normal')
+                        lbl.set_fontweight(CONTOUR_LABEL_WEIGHT)
                         # A THIN BLACK outline. Thin is the operative word: a
                         # heavy halo at 7 pt swallows the glyphs and the number
                         # reads as the halo's colour instead of its own.
                         lbl.set_path_effects([
-                            pe.withStroke(linewidth=0.8, foreground='black'),
+                            pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
+                                          foreground='black'),
                             pe.Normal()])
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
                 streak_field = np.where(vortex_cell_300, np.nan, wind_kts)
                 _legacy_lv = [90, 110, 130, 150]
+                # Styled like the per-class ladder above, which is the same
+                # analysis drawn from a classified field: the legacy branch was
+                # still on 2.0-4.0 px rings with 12 pt bold WHITE numbers, so
+                # losing the 500 hPa temperature fetch changed how the chart
+                # LOOKED, not just how much it knew.
+                _legacy_grays = streak_line_grays(_legacy_lv)
                 cs_streak = ax.contour(grid_x, grid_y, streak_field, levels=_legacy_lv,
-                                       colors=streak_line_grays(_legacy_lv),
+                                       colors=_legacy_grays,
                                        linestyles='--',
-                                       linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
+                                       linewidths=np.linspace(0.6, 1.2,
+                                                              len(_legacy_lv)).tolist(),
+                                       zorder=4.2)
 
                 clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=True,
-                                           inline_spacing=4, fontsize=12)
+                                           inline_spacing=2,
+                                           fontsize=CONTOUR_LABEL_FS)
+                _legacy_gray = dict(zip([float(v) for v in _legacy_lv], _legacy_grays))
                 for lbl in clabels_streak:
-                    lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-                    lbl.set_fontweight('bold')
-                    lbl.set_color('white')
+                    lbl.set_path_effects([pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
+                                                        foreground='black'), pe.Normal()])
+                    lbl.set_fontweight(CONTOUR_LABEL_WEIGHT)
+                    _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
+                    lbl.set_color(_legacy_gray.get(float(_m.group(1)), (0.3,) * 3)
+                                  if _m else (0.3,) * 3)
 
         # 3. Jet Axes Tracing (Core Seeding Algorithm)
         # Classification, per-class thresholds, curvature gates and the
@@ -15744,25 +15872,31 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # eyeballs first: 528 (deep-cold core; snow accumulates at low
         # elevation / sea level), 540 (the classic rain/snow line), and 570
         # (warm-side airmass boundary; ~poleward edge of the warm sector).
+        # Thinned onto the house scale (was 1.6 background / 3.0-3.4 accent).
+        # The HIERARCHY is the point of this family and survives intact: the
+        # three reference lines still run at roughly twice the background
+        # weight, they are just no longer twice the weight of a height contour.
         _accent = {528, 540, 570}
         blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
         red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
         line_specs = [
-            (blue_bg, '#2E7DFF', 1.6),   # ordinary cold-side lines
-            (red_bg,  '#FF4536', 1.6),   # ordinary warm-side lines
-            ([528],   '#B84DFF', 3.0),   # purple: deep-cold / reliable-snow line
-            ([540],   '#2E7DFF', 3.4),   # blue (bold): classic rain/snow line
-            ([570],   '#FF8C1A', 3.0),   # orange: warm-side airmass boundary
+            (blue_bg, '#2E7DFF', 0.9),   # ordinary cold-side lines
+            (red_bg,  '#FF4536', 0.9),   # ordinary warm-side lines
+            ([528],   '#B84DFF', 1.8),   # purple: deep-cold / reliable-snow line
+            ([540],   '#2E7DFF', 2.0),   # blue (bold): classic rain/snow line
+            ([570],   '#FF8C1A', 1.8),   # orange: warm-side airmass boundary
         ]
         for lv, color, lw in line_specs:
             cs = ax.contour(grid_x, grid_y, thk, levels=lv, colors=color,
                             linewidths=lw, linestyles='dashed', zorder=2.2,
                             transform=ccrs.PlateCarree())
-            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.6, foreground='black'), pe.Normal()])
-            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=10, fontsize=10)
+            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.0, foreground='black'), pe.Normal()])
+            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=2,
+                               fontsize=CONTOUR_LABEL_FS)
             for lb in labels:
-                lb.set_fontweight('bold')
-                lb.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                lb.set_fontweight(CONTOUR_LABEL_WEIGHT)
+                lb.set_path_effects([pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
+                                                   foreground='black'), pe.Normal()])
 
         # Compact key for the three accented reference lines (self-documents
         # the color code without the reader needing to know the convention).

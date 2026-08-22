@@ -2909,19 +2909,22 @@ def _overlay_thickness_lines(ax):
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
-        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 1.4),
-                              (np.arange(546, 649, 6), '#FF4536', 1.4),
-                              ([540], '#2E7DFF', 3.0)]:
+        # Same weights as the analysis thickness block in weather_maps: this
+        # is the same chart drawn from a forecast field, and the two sat at
+        # different line weights.
+        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 0.9),
+                              (np.arange(546, 649, 6), '#FF4536', 0.9),
+                              ([540], '#2E7DFF', 2.0)]:
             cs = ax.contour(gx, gy, thk, levels=lv, colors=color,
                             linewidths=lw, linestyles='dashed', zorder=2.2,
                             transform=ccrs.PlateCarree())
-            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.5,
+            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.0,
                                            foreground='black'), pe.Normal()])
-            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=10,
-                               fontsize=9)
+            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=2,
+                               fontsize=wm.CONTOUR_LABEL_FS)
             for lb in labels:
-                lb.set_fontweight('bold')
-                lb.set_path_effects([pe.withStroke(linewidth=3,
+                lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+                lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
                                                    foreground='black'),
                                      pe.Normal()])
         return True

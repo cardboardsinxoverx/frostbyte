@@ -482,9 +482,7 @@ def draw_aunz_cities(ax):
             continue
         ax.plot(lon, lat, marker='o', color='white', markeredgecolor='black',
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
-        wm.place_map_label(ax, lon, lat, c['name'], color='white',
-                           extent=AUNZ_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], AUNZ_EXTENT)
 
 
 def _no_op(*args, **kwargs):

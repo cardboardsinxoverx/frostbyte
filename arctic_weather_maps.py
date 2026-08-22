@@ -560,9 +560,7 @@ def draw_arctic_stations(ax):
             continue
         ax.plot(lon, lat, marker='o', color='white', markeredgecolor='black',
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
-        wm.place_map_label(ax, lon, lat, c['name'], color='white',
-                           extent=ARC_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], ARC_EXTENT)
 
 
 def _no_op(*args, **kwargs):
@@ -953,12 +951,14 @@ def run_mslp():
                 logging.warning(f"sfc-P obs nudge skipped: {e}")
         sp_plateau = np.where(g_elev > 1500.0, sp_field, np.nan)
         csp = ax.contour(grid_x, grid_y, sp_plateau, levels=np.arange(552, 841, 12),
-                         colors='#8fb8e8', linewidths=1.2, zorder=2.4,
+                         colors='#8fb8e8', linewidths=0.9, zorder=2.4,
                          transform=ccrs.PlateCarree())
-        csp.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()])
-        for lb in ax.clabel(csp, fmt='%d', inline=True, inline_spacing=10, fontsize=8):
-            lb.set_color('#8fb8e8'); lb.set_fontweight('bold')
-            lb.set_path_effects([pe.withStroke(linewidth=2.4, foreground='black'), pe.Normal()])
+        csp.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'), pe.Normal()])
+        for lb in ax.clabel(csp, fmt='%d', inline=True, inline_spacing=4,
+                            fontsize=wm.CONTOUR_LABEL_FS):
+            lb.set_color('#8fb8e8'); lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+            lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                               foreground='black'), pe.Normal()])
         drew_sp = True
 
     if g_temp is not None:

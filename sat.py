@@ -98,6 +98,10 @@ GLASS_ACCENT = '#00BFFF'
 GLASS_FILL = '#222A35'
 COAST_HALO = '#0A141D'   # near-black under-stroke that crisps up the cyan coastline
 CITY_DOT_COLOR = '#FFD966'   # gold city dots (matches tropical_wpac's gazetteer)
+CITY_LABEL_COLOR = '#EFE3BE'  # city NAMES: a dull warm off-white, the quiet
+                              # relative of the gold dot above. Mirrors
+                              # weather_maps.CITY_LABEL_COLOR -- the analysis
+                              # maps and the imagery carry ONE city style.
 TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 
 # Force Matplotlib global parameters for the dark theme
@@ -1178,7 +1182,8 @@ cities = [
     {'name': 'Mendoza',       'lat': -32.8895, 'lon': -68.8458, 'pop': 1_200_000},
 ]
 
-def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0):
+def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0,
+                     color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4):
     """City name labels that stay INSIDE the map. The old fixed offset
     (lon+0.5, lat-0.5, ha=left/va=top) let names near an edge spill onto the
     figure margin -- e.g. Havana, 0.1 deg above the CONUS composite's south
@@ -1206,10 +1211,16 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         # the shields already try to dodge the labels via draw_us_overlays.
         # `z_lift` raises the whole reference layer as one block (see
         # draw_us_overlays) for callers that paint hazard polygons above 12.
+        # `text_outline` (2.5 px, the suite default) is deliberately NOT used
+        # here: at normal weight a halo that heavy floods the counters of the
+        # glyphs and the name reads as its outline. The city style owns its own
+        # thinner stroke -- see weather_maps.place_city_label, which applies the
+        # identical treatment to the regional gazetteers.
         ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
-                transform=ccrs.PlateCarree(), color='white', fontsize=fontsize,
-                weight='bold', ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
-                path_effects=text_outline)
+                transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
+                weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
+                path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
+                              pe.Normal()])
 
 
 # --- Population-aware city selection ----------------------------------------

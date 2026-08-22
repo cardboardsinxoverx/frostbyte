@@ -632,9 +632,7 @@ def draw_atl_cities(ax):
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
         # place_map_label auto-dodges dense clusters (e.g. the Caribbean) and
         # edge-flips near the frame, superseding the old per-city dx/dy hints.
-        wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=ATL_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], ATL_EXTENT)
 
 
 def _no_op(*args, **kwargs):

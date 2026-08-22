@@ -361,23 +361,30 @@ def _elev_on(ds, lon_t, lat_t, ref_shape):
 
 
 def _house_contours(ax, proj, lon, lat, field, levels, fmt='%i dam', sigma=3.0):
-    """House cased-white contour lines (draw_isobars styling: white 1.8 lw over
-    a 3.5 black stroke, bold haloed labels) — but contoured in PROJECTED
-    coordinates. wm.draw_isobars contours in lat/lon data space, and near the
-    pole a contour ring samples few longitudes, so its segments render as
-    straight CHORDS across the disc (the 'heptagon around Amundsen-Scott').
-    Contouring on the projected grid gives smooth curves and upright labels."""
+    """House cased-white contour lines (draw_isobars styling) — but contoured
+    in PROJECTED coordinates. wm.draw_isobars contours in lat/lon data space,
+    and near the pole a contour ring samples few longitudes, so its segments
+    render as straight CHORDS across the disc (the 'heptagon around
+    Amundsen-Scott'). Contouring on the projected grid gives smooth curves and
+    upright labels.
+
+    Weights track draw_isobars (1.4 core / 2.6 casing) and the numbers track
+    wm.CONTOUR_LABEL_* — imported rather than restated, because this helper
+    exists to be the same line as the rest of the suite drawn on a different
+    projection, and it had drifted to 1.8/3.5 with 10 pt bold labels while the
+    main engine moved on."""
     f = np.asarray(field, dtype='float64')
     if sigma:
         f = gaussian_filter(f, sigma=sigma, mode=_SMODE)
     cs = _pcontour(ax, proj, lon, lat, f, levels=levels, colors='white',
-                   linewidths=1.8, zorder=2.0)
-    cs.set_path_effects([pe.Stroke(linewidth=3.5, foreground='black'), pe.Normal()])
-    labels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=12, fontsize=10,
-                       colors='white')
+                   linewidths=1.4, zorder=2.0)
+    cs.set_path_effects([pe.Stroke(linewidth=2.6, foreground='black'), pe.Normal()])
+    labels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=4,
+                       fontsize=wm.CONTOUR_LABEL_FS, colors='white')
     for lb in labels:
-        lb.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-        lb.set_fontweight('bold')
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
     return cs
 
 
@@ -452,11 +459,13 @@ def _pressure_layers(ax, proj, ds, obs):
         # Antarctic plateau runs 720-830. 12-hPa step keeps the steep
         # katabatic slopes readable.
         csp = _pcontour(ax, proj, lonp2, latp2, sp_c, levels=np.arange(552, 841, 12),
-                        colors='#8fb8e8', linewidths=1.2, zorder=2.4)
-        csp.set_path_effects([pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()])
-        for lb in ax.clabel(csp, fmt='%d', inline=True, inline_spacing=10, fontsize=8):
-            lb.set_color('#8fb8e8'); lb.set_fontweight('bold')
-            lb.set_path_effects([pe.withStroke(linewidth=2.4, foreground='black'), pe.Normal()])
+                        colors='#8fb8e8', linewidths=0.9, zorder=2.4)
+        csp.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'), pe.Normal()])
+        for lb in ax.clabel(csp, fmt='%d', inline=True, inline_spacing=4,
+                            fontsize=wm.CONTOUR_LABEL_FS):
+            lb.set_color('#8fb8e8'); lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+            lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                               foreground='black'), pe.Normal()])
         out['drew_sp'] = True
     return out
 
@@ -479,12 +488,14 @@ def _isotherms(ax, proj, lon, lat, field, levels, cmap, norm, fmt='%d°'):
     structure inside their band, with a thin black casing + bold haloed labels."""
     colors = [cmap(norm(lv)) for lv in levels]
     cs = _pcontour(ax, proj, lon, lat, field, levels=levels, colors=colors,
-                   linewidths=1.1, zorder=2.1)
-    cs.set_path_effects([pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
-    labels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=10, fontsize=8.5)
+                   linewidths=0.9, zorder=2.1)
+    cs.set_path_effects([pe.Stroke(linewidth=1.8, foreground='black'), pe.Normal()])
+    labels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=4,
+                       fontsize=wm.CONTOUR_LABEL_FS)
     for lb in labels:
-        lb.set_fontweight('bold')
-        lb.set_path_effects([pe.withStroke(linewidth=2.6, foreground='black'), pe.Normal()])
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
     return cs
 
 
@@ -774,15 +785,17 @@ def render_mslp(lat_max, lon0, valid_dt):
                                      ([570], '#FF8C1A', 3.0, 'all')]:
             ct = _pcontour(ax, proj, lon5, lat5, thc, levels=lv, colors=color,
                            linewidths=lw, linestyles='dashed', zorder=2.2)
-            ct.set_path_effects([pe.Stroke(linewidth=lw + 1.6, foreground='black'), pe.Normal()])
+            ct.set_path_effects([pe.Stroke(linewidth=lw + 1.0, foreground='black'), pe.Normal()])
             # Background dashes: label only every OTHER level (12-dam) — a full
             # 6-dam label set collides with the isobar labels at the busy rim.
             lab_levels = lv if label == 'all' else [v for v in lv if v % 12 == 0]
             if lab_levels:
                 for lb in ax.clabel(ct, levels=[v for v in lab_levels if v in np.asarray(ct.levels)],
-                                    fmt='%d', inline=True, inline_spacing=10, fontsize=10):
-                    lb.set_fontweight('bold')
-                    lb.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
+                                    fmt='%d', inline=True, inline_spacing=4,
+                                    fontsize=wm.CONTOUR_LABEL_FS):
+                    lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+                    lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                                       foreground='black'), pe.Normal()])
     # Dual-layer pressure lines + obs nudging (shared with t2m): white MSLP
     # where honest, blue station-level pressure over the plateau.
     obs = _fetch_obs_safe()
@@ -910,13 +923,18 @@ def render_jet300(lat_max, lon0, valid_dt):
                 lsc, ltc2, fldc = _cyclic(lon, lat, fld)
                 cs_st = _pcontour(ax, proj, lsc, ltc2, fldc, levels=lv,
                                   colors=[wm.JET_CLASS_COLORS[cid]] * len(lv),
-                                  linewidths=np.linspace(2.0, 4.0, len(lv)).tolist(),
+                                  linewidths=np.linspace(0.6, 1.2, len(lv)).tolist(),
                                   zorder=4.2)
-                cs_st.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                # No 5 px casing. A stroke wider than the line fills the gaps
+                # between the rings and the ladder reads as one solid blob --
+                # the same call the main engine made (see weather_maps' streak
+                # block). Class colours stay; only the weights come across.
                 for lb in ax.clabel(cs_st, fmt=f'{wm.JET_CLASS_NAMES[cid]} %d kt',
-                                    inline=True, inline_spacing=8, fontsize=11):
-                    lb.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
-                    lb.set_fontweight('bold'); lb.set_color('white')
+                                    inline=True, inline_spacing=2,
+                                    fontsize=wm.CONTOUR_LABEL_FS):
+                    lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                                       foreground='black'), pe.Normal()])
+                    lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT); lb.set_color('white')
             # Thresholds (gradient-wind scaled) + cores.
             _sel = [cls == wm.JET_AJ, cls == wm.JET_PFJ, cls == wm.JET_STJ]
             mask_thr = np.select(_sel, [float(jp['mask'][wm.JET_AJ]),
@@ -1246,11 +1264,14 @@ def render_wind850(lat_max, lon0, valid_dt):
     # Engine's LLJ overlay ([45,55,65] kt, labelled) — Antarctic katabatic
     # jets ring the coast at exactly this level.
     llj = _pcontour(ax, proj, lon, lat, spd_c, levels=[45, 55, 65],
-                    colors='#FF4500', linewidths=[1.8, 2.2, 2.6], zorder=4.1)
-    llj.set_path_effects([pe.Stroke(linewidth=4.0, foreground='black'), pe.Normal()])
-    for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=8, fontsize=9):
-        lb.set_fontweight('bold'); lb.set_color('white')
-        lb.set_path_effects([pe.withStroke(linewidth=2.6, foreground='black'), pe.Normal()])
+                    colors='#FF4500', linewidths=[1.4, 1.7, 2.0], zorder=4.1)
+    llj.set_path_effects([pe.Stroke(linewidth=2.8, foreground='black'), pe.Normal()])
+    # Matches the engine's LLJ (weather_maps): still the heaviest wind family
+    # on the chart, no longer heavier than the height contours framing it.
+    for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=2,
+                        fontsize=wm.CONTOUR_LABEL_FS):
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT); lb.set_color('white')
+        lb.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()])
     _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     fig.text(0.045, 0.884, "Interior >1400 m masked — the 850 hPa surface is below the ice there",
              ha='left', va='bottom', fontsize=8.5, color='#ffd27f',
