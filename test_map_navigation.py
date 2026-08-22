@@ -422,7 +422,7 @@ def test_the_jet_max_is_hatched_when_it_stands_above_its_isotach():
     import weather_maps as wm
     x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], 160.0, "#00BFFF")
+    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
     assert cs is not None
     fc = cs.get_facecolor()
     assert fc.size == 0 or float(np.atleast_2d(fc)[0][3]) == 0.0, \
@@ -435,20 +435,40 @@ def test_a_ring_that_does_not_close_here_draws_nothing():
     import weather_maps as wm
     x, y, field = _streak_field(peak_kt=82.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    assert wm.hatch_jet_max(ax, x, y, field, [120], 82.0, "#00BFFF") is None
+    assert wm.hatch_jet_max(ax, x, y, field, [120], "#00BFFF") is None
     plt.close(fig)
 
 
-def test_the_hatch_fills_the_nearest_ring():
-    """Hatch what closed; the label reports the step above it. Pinned as a
-    number because the two rules have to stay in step -- bounding the hatch at
-    ring+10 hatched nothing while still printing a number."""
+def test_the_hatch_fills_the_innermost_ring():
+    """The innermost ring IS the jet max line. Pinned as a number because it is
+    the whole selection rule."""
     import weather_maps as wm
     x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], 138.0, "#00BFFF")
+    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
     assert cs is not None
-    assert float(min(cs.levels)) == pytest.approx(140.0)   # the nearest ring
+    assert float(min(cs.levels)) == pytest.approx(140.0)   # the top of the ladder
+    plt.close(fig)
+
+
+def test_every_closed_maximum_gets_its_own_oval():
+    """A jet carries several maxima along its length, and where they sit
+    relative to each other says whether the flow is going zonal or meridional.
+    Hatching only where a core was seeded threw that away."""
+    import weather_maps as wm
+    import numpy as _np
+    y, x = _np.mgrid[20:55:0.25, -125:-66:0.25]
+    # THREE separate maxima along one notional jet.
+    field = 40.0
+    for cx in (-110.0, -95.0, -80.0):
+        field = field + 110 * _np.exp(-(((x - cx) / 5.0) ** 2 + ((y - 42) / 2.5) ** 2))
+    fig, ax = plt.subplots(figsize=(9, 5))
+    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    assert cs is not None
+    # One closed path per maximum -- not one for the whole jet, and not none.
+    paths = cs.get_paths()
+    n = sum(len(p.to_polygons()) for p in paths)
+    assert n >= 3, f"expected an oval per maximum, got {n}"
     plt.close(fig)
 
 
@@ -460,5 +480,5 @@ def test_jet_max_hatching_declines_rather_than_raising(levels, nan_field):
     if nan_field:
         field = np.full_like(field, np.nan)
     fig, ax = plt.subplots(figsize=(9, 5))
-    assert wm.hatch_jet_max(ax, x, y, field, levels, 120.0, "#00BFFF") is None
+    assert wm.hatch_jet_max(ax, x, y, field, levels, "#00BFFF") is None
     plt.close(fig)

@@ -1365,16 +1365,22 @@ def streak_line_grays(levels):
     return out
 
 
-def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
+def hatch_jet_max(ax, gx, gy, field, levels, color, zorder=4.15):
     """Hatch the jet MAX -- the small area at the heart of a streak, not the
     whole nest of rings.
 
-    The hatched area is what lies inside the closest ring of the streak ladder
-    to this core -- that ring IS the jet max line, and this fills it in. The
-    number reported beside the star is that ring plus 10 kt, the next increment
-    up, which is how a max is called: hatch what closed, label the step above
-    it. Bounding the hatch at ring+10 instead would routinely hatch nothing
-    while still printing a number, which is worse than either.
+    Bounded at the TOP of the streak ladder -- the innermost ring -- which is
+    the jet max line. Because contourf closes a region around every area that
+    exceeds that level, this draws one oval per DISTINCT maximum in the field,
+    not one per seeded core.
+
+    That difference is the point. A jet routinely carries several maxima along
+    its length, and where they sit relative to each other is what tells you
+    whether the flow is going zonal or meridional -- they track the tight
+    surface temperature gradient underneath. Hatching only where the core
+    seeder happened to plant a star threw most of that away: a closed 60 kt max
+    with no star drew nothing at all, and the pattern the maxima form was the
+    information.
 
     `color` is the doctrine colour (JET_MAX_HATCH_COLOR), not a step on the
     speed ramp. The rings carry speed in grayscale; the max is a NAMED feature
@@ -1388,9 +1394,9 @@ def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
     if not lv or not np.isfinite(field).any():
         return None
     try:
-        bound = min(lv, key=lambda v: abs(v - float(core_kt)))
+        bound = max(lv)
         if float(np.nanmax(field)) < bound:
-            return None                    # that ring does not close here
+            return None                    # the innermost ring never closes
         cs = ax.contourf(gx, gy, field, levels=[bound, 1e4],
                          colors='none', hatches=['///'], zorder=zorder)
         # A SOLID outline on the oval. Every other ring on the chart is dashed,
@@ -2634,11 +2640,6 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#101010', JET_STJ: '#FFC400'}
 JET_CLASS_HALOS = {JET_AJ: 'black', JET_PFJ: 'white', JET_STJ: 'black'}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
-# The traced axis and its direction arrow. One flat colour on purpose: the
-# streak rings and the hatched max carry SPEED in grayscale, and the axis
-# answers a different question entirely -- where the jet is and which way it
-# runs -- so it must not read as a value on that ramp.
-JET_AXIS_COLOR = '#FF2020'
 
 # Jet max hatching, and the label of the ring that bounds it. Doctrine calls
 # for purple or green and the two services taught different ones; green is the
@@ -15017,6 +15018,11 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # off the ladder itself -- the linewidth ramp below, and
                     # the inline number in the line.
                     _ring_c = JET_CLASS_COLORS[_cid]
+                    # One hatched oval per maximum this class actually closes
+                    # around -- drawn here, with the whole class field in hand,
+                    # rather than per seeded core. See hatch_jet_max.
+                    hatch_jet_max(ax, grid_x, grid_y, _fld, _lv,
+                                  JET_MAX_HATCH_COLOR)
                     # DASHED, so the ladder leading up to the core reads as
                     # a run-up rather than as a stack of equal rings -- and so
                     # the one SOLID oval on the chart is unambiguously the
@@ -15238,13 +15244,15 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                     EXTENT[1] - _d_deg))
                 _sy = float(np.clip(c['lat'], EXTENT[2] + _d_deg,
                                     EXTENT[3] - _d_deg))
-                # Solid red, not a colormapped ramp. The rings and the max
-                # already carry speed in grayscale; the axis answers a
-                # different question -- where the jet IS and which way it runs
-                # -- so it gets one colour that belongs to no scale and cannot
-                # be misread as a value.
+                # The axis wears its CLASS colour, same as that class's
+                # rings -- so an axis and the streaks it threads through read
+                # as one jet rather than as two unrelated features. A
+                # superposed STJ/PFJ keeps the superposition colour, which is
+                # the one case where the axis genuinely is not one class.
+                _axis_c = (JET_SUP_COLOR if c['superposed']
+                           else JET_CLASS_COLORS[c['cls']])
                 strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
-                                     color=JET_AXIS_COLOR,
+                                     color=_axis_c,
                                      linewidth=lw_dynamic, arrowsize=3.0,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
@@ -15261,7 +15269,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # any that sat on a trimmed tail, leaving axes with no
                 # direction at all. See arrow_jet_axis_end.
                 arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
-                                   color=JET_AXIS_COLOR)
+                                   color=_axis_c)
                 if _segs:
                     drawn_paths[c['cls']] = np.vstack([prev] + _segs)
             if cores:
@@ -15286,20 +15294,6 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # this core plus 10 kt, so a peak that merely grazes its isotach
             # draws nothing and only a genuine max gets texture. See
             # hatch_jet_max.
-            try:
-                for c in cores:
-                    _cfld = np.where(cls_grid_300 == c['cls'], streak_base, np.nan)
-                    _clv = (jet_streak_levels(level, c['cls'], np.nanmax(_cfld))
-                            if np.isfinite(_cfld).any() else [])
-                    # Doctrine colour, not a step on the speed ramp: the jet
-                    # max is a NAMED feature on an analysed chart, and it is
-                    # called out in the colour the manuals call for rather than
-                    # in whatever shade its speed happens to land on. See
-                    # JET_MAX_HATCH_COLOR.
-                    hatch_jet_max(ax, grid_x, grid_y, _cfld, _clv, c['kt'],
-                                  JET_MAX_HATCH_COLOR)
-            except Exception as _he:
-                logging.warning(f"Jet max hatching skipped: {_he}")
             for c in cores:
                 _col = JET_SUP_COLOR if c['superposed'] else JET_CLASS_COLORS[c['cls']]
                 _tag = 'SUP' if c['superposed'] else JET_CLASS_NAMES[c['cls']]
