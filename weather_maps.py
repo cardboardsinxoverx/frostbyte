@@ -1337,6 +1337,49 @@ BANNER_MIN_IN = 0.80    # floor before the MAP gives up height instead
 BANNER_GAP_IN = 0.14    # clear air between the banner and the map's top edge
 
 
+def hatch_jet_streaks(ax, gx, gy, field, levels, color, zorder=4.15):
+    """Hatch the inside of each jet-streak ring.
+
+    The streak ladder draws nested closed contours around a wind maximum, and
+    on a busy 300 mb chart -- jet cores, height contours, shortwave axes and a
+    wind fill all in the same space -- nested cyan loops read as "some rings"
+    rather than as a core with structure. Hatching the interior gives the ovals
+    a filled sense at a glance, the way a hatched risk area does on an outlook,
+    and the density says which ring you are inside without reading its label.
+
+    Drawn as contourf with colors='none', so ONLY the hatch marks land: the
+    wind fill, the terrain shading and everything else underneath stay visible.
+    zorder sits just under the streak lines (4.2) so the rings still draw on
+    top of their own hatching.
+
+    Density climbs with the ladder ('/' -> '//' -> '///'), capped so the
+    innermost ring of a 160 kt PFJ does not turn into a solid block.
+
+    matplotlib >= 3.10 removed ContourSet.collections and made the set itself a
+    Collection, so the edge colour is set on the set. Guarded for both, and
+    never fatal: a chart with no hatching is a chart, a chart that raised here
+    is nothing.
+    """
+    lv = [float(x) for x in (levels or [])]
+    if len(lv) < 1 or not np.isfinite(field).any():
+        return None
+    try:
+        hatches = [('/' * min(3, i + 1)) for i in range(len(lv))]
+        cs = ax.contourf(gx, gy, field, levels=lv + [1e4],
+                         colors='none', hatches=hatches, zorder=zorder)
+        try:                            # matplotlib >= 3.8: the set IS the artist
+            cs.set_edgecolor(color)
+            cs.set_linewidth(0.0)
+        except AttributeError:          # older: per-collection
+            for coll in cs.collections:
+                coll.set_edgecolor(color)
+                coll.set_linewidth(0.0)
+        return cs
+    except Exception as e:
+        logging.warning(f"Jet streak hatching skipped: {e}")
+        return None
+
+
 def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text="FROSTBYTE", accent=GLASS_ACCENT, ax=None):
     title = sector_title(title)   # --sector localizes every map's title in one place
     # Relabel an OCONUS surface chart's trailing "(GFS)" when the ICON surface
@@ -14836,6 +14879,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                            if np.isfinite(_fld).any() else [])
                     if not _lv:
                         continue
+                    hatch_jet_streaks(ax, grid_x, grid_y, _fld, _lv,
+                                      JET_CLASS_COLORS[_cid])
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
                                            colors=[JET_CLASS_COLORS[_cid]] * len(_lv),
                                            linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
@@ -14858,6 +14903,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
                 streak_field = np.where(vortex_cell_300, np.nan, wind_kts)
+                hatch_jet_streaks(ax, grid_x, grid_y, streak_field,
+                                  [90, 110, 130, 150], '#00FFFF')
                 cs_streak = ax.contour(grid_x, grid_y, streak_field, levels=[90, 110, 130, 150],
                                        colors=['#FF1493', '#00FFFF', '#39FF14', 'white'], linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
                 cs_streak.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])

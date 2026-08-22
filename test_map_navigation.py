@@ -383,3 +383,74 @@ def test_reclaim_never_raises():
     """A bald strip is cosmetic; a crash in the capture path is not."""
     fb_figcapture._reclaim_header_space(plt.figure())
     fb_figcapture._reclaim_header_space(None)
+
+
+# ---------------------------------------------------------------------------
+# Jet streak hatching
+# ---------------------------------------------------------------------------
+# Nested cyan loops on a busy 300 mb chart read as "some rings" rather than as
+# a core with structure. Hatching the interiors gives them a filled sense at a
+# glance, and the density says which ring you are inside without reading a
+# label. What must NOT happen is the hatch turning into a fill: the wind
+# shading, terrain and contours underneath all have to stay visible.
+def _streak_field():
+    y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
+    return x, y, 40 + 120 * np.exp(-(((x + 95) / 9.0) ** 2 + ((y - 42) / 3.0) ** 2))
+
+
+def test_the_streak_interiors_are_hatched_not_filled():
+    import weather_maps as wm
+    x, y, field = _streak_field()
+    fig, ax = plt.subplots(figsize=(9, 5))
+    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    assert cs is not None
+    # Unfilled: only the hatch marks land, so everything under the oval shows.
+    fc = cs.get_facecolor()
+    assert fc.size == 0 or float(np.atleast_2d(fc)[0][3]) == 0.0, \
+        "the hatch became a fill and hid the chart underneath"
+    # ...and no outline either, or it would double the streak contour on top.
+    assert float(np.atleast_1d(cs.get_linewidth())[0]) == 0.0
+    plt.close(fig)
+
+
+def test_the_hatch_takes_the_jet_class_colour():
+    import matplotlib.colors as mcolors
+    import weather_maps as wm
+    x, y, field = _streak_field()
+    fig, ax = plt.subplots(figsize=(9, 5))
+    colour = wm.JET_CLASS_COLORS[wm.JET_PFJ]
+    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100], colour)
+    got = np.atleast_2d(cs.get_edgecolor())[0][:3]
+    assert tuple(round(float(v), 3) for v in got) == \
+        tuple(round(v, 3) for v in mcolors.to_rgb(colour))
+    plt.close(fig)
+
+
+def test_the_hatch_gets_denser_toward_the_core():
+    """The density is the point -- it says which ring you are inside without
+    making you read the label."""
+    import weather_maps as wm
+    x, y, field = _streak_field()
+    fig, ax = plt.subplots(figsize=(9, 5))
+    cs = wm.hatch_jet_streaks(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    hatches = list(cs.hatches)
+    assert hatches[0] == "/" and hatches[1] == "//"
+    assert all(len(h) <= 3 for h in hatches), \
+        "an inner ring would render as a solid block"
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("levels,field_is_nan,why", [
+    ([], False, "no ladder"),
+    ([80, 100], True, "an all-NaN field"),
+])
+def test_hatching_declines_rather_than_raising(levels, field_is_nan, why):
+    """A chart with no hatching is a chart; a chart that raised here is
+    nothing. The streak ladder is empty on plenty of summer fields."""
+    import weather_maps as wm
+    x, y, field = _streak_field()
+    if field_is_nan:
+        field = np.full_like(field, np.nan)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    assert wm.hatch_jet_streaks(ax, x, y, field, levels, "#00BFFF") is None, why
+    plt.close(fig)
