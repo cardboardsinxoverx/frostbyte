@@ -86,14 +86,44 @@ SPC_SECTORS = {
 SECTOR_KEY = None      # set by --sector; None = full CONUS
 SECTOR_LABEL = None
 
+# Full-CONUS EXTENT as it stood at import, captured before any --sector or any
+# regional adapter re-points this module. reset_extent() puts it back.
+_DEFAULT_EXTENT = list(EXTENT)
+
+
+def reset_extent():
+    """Put the engine back on full CONUS.
+
+    This matters because EXTENT is process state, and more than one region can
+    now run inside ONE process: the map window renders every tab in-process,
+    and the OCONUS adapters re-point this module at their own box by mutating
+    EXTENT. Without a reset, drawing Hawaii and then drawing CONUS gave a chart
+    titled CONUS over the Hawaii box -- not an error, not a blank map, just a
+    quietly wrong chart. main() calls this whenever a run does NOT ask for a
+    sector, which is exactly the case that used to inherit whatever ran last.
+
+    Mutated in place, not rebound, for the same reason apply_sector is: an
+    adapter that did `wm.EXTENT[:] = ...` and this module rebinding the name
+    would end up looking at two different lists.
+
+    POST_SAVE_HOOK is deliberately NOT touched here. It looks like sector
+    state -- apply_sector sets it -- but the shipped default is already
+    _crop_sides, so clearing it to None would turn the side-crop OFF on every
+    plain CONUS run. reset_engine() restores it from the import-time capture,
+    which is the only thing that knows what it shipped as."""
+    global SECTOR_KEY, SECTOR_LABEL
+    EXTENT[:] = _DEFAULT_EXTENT
+    SECTOR_KEY = SECTOR_LABEL = None
+
+
 def apply_sector(key):
     """Re-target the whole engine at an SPC mesoscale sector. Every fetcher,
     blender and plot reads the module-global EXTENT at call time, so mutating
     it here re-scopes them all; titles and filenames pick up the sector via
     sector_title()/sector_filename()."""
-    global EXTENT, SECTOR_KEY, SECTOR_LABEL, POST_SAVE_HOOK
+    global SECTOR_KEY, SECTOR_LABEL, POST_SAVE_HOOK
     label, extent = SPC_SECTORS[key]
-    EXTENT = list(extent)
+    EXTENT[:] = extent
     SECTOR_KEY, SECTOR_LABEL = key, label
     # Sector aspects rarely match the 18x11 figure; trim the resulting dark
     # side-margins from every saved PNG (same mechanism as the Mideast adapter).
@@ -16680,6 +16710,54 @@ _CURRENT_ONLY = {'spc1', 'spc2', 'spc3', 'ero1', 'ero2', 'ero3', 'fire1',
                  'wwanc', 'wwaadv', 'md'}
 
 
+# ---------------------------------------------------------------------------
+# Engine reset -- putting this module back the way it shipped
+# ---------------------------------------------------------------------------
+# Every regional adapter (atl_/epac_/cpac_/eu_/mideast_/wpac/au_/arctic_/
+# antarctica_/us_weather_maps.py) works by REACHING IN and replacing this
+# module's fetchers and overlay hooks: RAP becomes GFS, the interstate layer
+# becomes a no-op, the city list becomes theirs, the coastlines go cyan. That
+# is the whole adapter pattern and it is fine -- as long as one process only
+# ever draws one region.
+#
+# It no longer does. The map window renders every tab IN-PROCESS, so a session
+# routinely goes Atlantic -> CONUS -> Hawaii -> CONUS through this one module.
+# Without a reset, the second CONUS chart came out fetching GFS instead of RAP,
+# labeled with Atlantic cities, drawn in cyan, with no interstates -- and
+# titled CONUS. Nothing raised; it was just wrong.
+#
+# Captured HERE, at the bottom of the module, because every name below has to
+# already exist -- and before main(), which is the one entry point that means
+# "this is a plain CONUS run".
+_ENGINE_HOOKS = (
+    'fetch_upper_air_model', 'fetch_precip_rate', 'fetch_goes_ch9',
+    'fetch_composite_wv', 'fetch_goes_wv_single', 'fetch_cape_layers',
+    'fetch_profile_stack', 'compute_vorticity', 'draw_shortwave_axes',
+    'draw_major_cities', 'draw_interstates_from_shapefile',
+    'COAST_COLOR', 'BORDER_COLOR', 'STATE_COLOR', 'GEO_HALO',
+    'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS',
+    'POST_SAVE_HOOK', 'FORECAST_HOUR', '_ICON_BLEND', '_ICON_VALID_DT',
+    '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
+)
+_ENGINE_DEFAULTS = {k: globals()[k] for k in _ENGINE_HOOKS if k in globals()}
+# Names in _ENGINE_HOOKS that this module does NOT define -- an adapter or the
+# forecast suite CREATES them on us. _UA_BASE_TAG is the live example: nothing
+# here defines it, and the one reader falls back to 'GFS' when it is absent
+# (see base_tag, above), so leaving forecast_maps' 'HRRR' behind would label
+# the next region's GFS chart HRRR. Restoring these means deleting them.
+_ENGINE_ABSENT = tuple(k for k in _ENGINE_HOOKS if k not in _ENGINE_DEFAULTS)
+
+
+def reset_engine():
+    """Restore every hook an adapter may have swapped, and the CONUS extent.
+
+    Idempotent, and cheap enough to run unconditionally at the top of main()."""
+    globals().update(_ENGINE_DEFAULTS)
+    for k in _ENGINE_ABSENT:
+        globals().pop(k, None)
+    reset_extent()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Frostbyte CONUS Map Generator")
     subparsers = parser.add_subparsers(dest='command', required=True, help='Map type target')
@@ -16861,6 +16939,11 @@ def main(argv=None):
     # interactive hook, so both paths dispatch through this one parser.
     raw = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(raw or ['mslp'])
+
+    # Undo whatever a regional adapter did to this module in an earlier
+    # in-process run. reset_engine covers the extent too, so a --sector below
+    # re-narrows from full CONUS rather than from someone else's box.
+    reset_engine()
 
     if getattr(args, 'sector', None):
         apply_sector(args.sector)

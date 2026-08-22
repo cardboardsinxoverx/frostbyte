@@ -586,6 +586,14 @@ def _apply_region_patches(domain_code):
     places read the module global, and ``add_map_glass_tray`` captured the
     original list object as a default argument at import time. Mutating the
     same list updates both (exactly as the WPac adapter does)."""
+    # Start from the engine as it shipped, not from whatever region ran last
+    # in this process. The map window renders every tab in-process, so a
+    # session goes Atlantic -> CONUS -> Hawaii through this one weather_maps
+    # module, and each adapter only ever set the hooks IT cares about -- so an
+    # overlay or a color the previous region changed and this one does not
+    # mention used to survive into this chart. See weather_maps.reset_engine.
+    wm.reset_engine()
+
     global DOMAIN_CODE, DOMAIN_NAME
     DOMAIN_CODE = domain_code
     DOMAIN_NAME = DOMAINS[domain_code]["name"]

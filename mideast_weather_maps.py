@@ -979,6 +979,14 @@ def _apply_region_patches():
     also captured the original list object as a default argument at import time.
     Mutating the same list updates both the global reads and that captured
     default, so the glass tray/header stay aligned to the Mideast aspect ratio."""
+    # Start from the engine as it shipped, not from whatever region ran last
+    # in this process. The map window renders every tab in-process, so a
+    # session goes Atlantic -> CONUS -> Hawaii through this one weather_maps
+    # module, and each adapter only ever set the hooks IT cares about -- so an
+    # overlay or a color the previous region changed and this one does not
+    # mention used to survive into this chart. See weather_maps.reset_engine.
+    wm.reset_engine()
+
     wm.EXTENT[:] = ME_EXTENT
 
     # Major-highway overlay (the international equivalent of US Interstates),

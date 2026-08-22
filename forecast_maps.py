@@ -4873,6 +4873,12 @@ def _explain_no_hours(command):
 
 def main(argv=None):
     global MODEL, FHR, VALID_DT
+    # Undo any regional adapter that re-pointed the shared engine earlier in
+    # this process -- the map window runs CONUS forecasts in the same process
+    # as the OCONUS tabs, and this suite sets only the hooks it needs, so an
+    # Atlantic run's cyan coastlines and GFS-for-RAP swap used to survive into
+    # a CONUS forecast chart. See weather_maps.reset_engine.
+    wm.reset_engine()
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
     # forecast_maps is run as a subprocess) rather than at module scope, so it
