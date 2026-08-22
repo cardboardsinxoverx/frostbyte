@@ -2614,7 +2614,25 @@ def detect_closed_low_zone(grid_x, grid_y, hgt, u, v,
 # STJ in sub-jet fluff AND made a real 60-75 kt arctic jet untraceable.
 JET_AJ, JET_PFJ, JET_STJ = 0, 1, 2
 JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
-JET_CLASS_COLORS = {JET_AJ: '#E6E6FA', JET_PFJ: '#00BFFF', JET_STJ: '#FF4500'}
+# Class colours, chosen against the WIND FILL rather than against each other.
+# That fill runs cyan -> blue -> purple -> magenta, so every cool hue is taken:
+# the old cyan PFJ sat on top of 60 kt cyan and the lavender AJ vanished into
+# the purple. These three are the ones that ramp has no claim on, and they are
+# also distinct from the two colours that now mean something specific -- red
+# for the traced axis, green for the max.
+#   AJ   white
+#   PFJ  black
+#   STJ  amber
+#
+# Measured against the 'cool' ramp, no single hue wins everywhere: that fill is
+# BRIGHT end to end (cyan #00ffff through magenta #ff00ff), so black manages
+# 4.9:1 at worst while white falls to 1.3:1 on the cyan end and amber to 1.1:1.
+# Hue alone cannot carry it. So each class also gets a HALO in the opposite
+# tone -- JET_CLASS_HALOS -- and the contrast comes from that black/white pair
+# rather than from the line colour fighting the map. The hue is then free to do
+# the only job it needs to do, which is say WHICH jet this is.
+JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#101010', JET_STJ: '#FFC400'}
+JET_CLASS_HALOS = {JET_AJ: 'black', JET_PFJ: 'white', JET_STJ: 'black'}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 # The traced axis and its direction arrow. One flat colour on purpose: the
 # streak rings and the hatched max carry SPEED in grayscale, and the axis
@@ -2622,14 +2640,13 @@ JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 # runs -- so it must not read as a value on that ramp.
 JET_AXIS_COLOR = '#FF2020'
 
-# Jet max hatching. Doctrine calls for purple or green, and the two services
-# taught different ones -- the Air Force one, the Marine Corps the other. The
-# MOAF publications the Weather School cites by number (MOAF-1008 / 1016 /
-# 1034 / 1045) are NOT in this repo, and a sweep of all 230 PDFs here turns up
-# no jet-max colour convention, so which of the two is the Marine answer is
-# unverified in-tree. Defaulted to purple and named so switching is one word,
-# rather than buried three call sites deep as a hex literal.
-JET_MAX_HATCH_COLOR = '#8A2BE2'        # purple; the green alternative is '#00A550'
+# Jet max hatching, and the label of the ring that bounds it. Doctrine calls
+# for purple or green and the two services taught different ones; green is the
+# Marine Corps answer. (The MOAF publications the Weather School cites by
+# number -- 1008 / 1016 / 1034 / 1045 -- are not in this repo, so this is on
+# Evan's word rather than verified in-tree.) Named and defined once because
+# TWO things wear it: the hatch and the number sitting in it.
+JET_MAX_HATCH_COLOR = '#00C853'
 
 # Per-level (Pa) / per-class thresholds, all in KNOTS:
 #   mask   = minimum speed to BE that jet (membership; axis tracing floor)
@@ -14995,24 +15012,30 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                            if np.isfinite(_fld).any() else [])
                     if not _lv:
                         continue
-                    # Shade, not colour: mid-gray at the bottom of the ladder
-                    # darkening to near-black at the top, so how fast a ring is
-                    # reads without finding its label. See streak_line_grays.
-                    _grays = streak_line_grays(_lv)
+                    # Class colour, one per jet. Which JET a ring belongs to
+                    # is the thing you need at a glance; how fast it is comes
+                    # off the ladder itself -- the linewidth ramp below, and
+                    # the inline number in the line.
+                    _ring_c = JET_CLASS_COLORS[_cid]
                     # DASHED, so the ladder leading up to the core reads as
                     # a run-up rather than as a stack of equal rings -- and so
                     # the one SOLID oval on the chart is unambiguously the
                     # hatched jet max (drawn by hatch_jet_max).
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
-                                           colors=_grays, linestyles='--',
+                                           colors=[_ring_c] * len(_lv),
+                                           linestyles='--',
                                            linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
                                            zorder=4.2)
-                    # NO casing. A stroke wider than the line fills the gaps
-                    # between dashes and the ring comes out reading as a solid
-                    # WHITE line -- which is the opposite of dark and dashed.
-                    # Dark gray on the bright cyan-to-magenta wind fill has
-                    # plenty of contrast unaided; the casing was only ever
-                    # there to separate bright class colours from a bright map.
+                    # A THIN halo in the opposite tone. This is what actually
+                    # buys the contrast (see JET_CLASS_COLORS): the fill is
+                    # bright everywhere, so a white AJ ring on cyan is 1.3:1 on
+                    # its own. 1.6 px is deliberately narrower than the 2.0 px
+                    # thinnest ring -- a halo WIDER than the line fills the gaps
+                    # between dashes and the ring comes back reading solid,
+                    # which is what the 5 px casing did before.
+                    cs_streak.set_path_effects([
+                        pe.Stroke(linewidth=1.6, foreground=JET_CLASS_HALOS[_cid]),
+                        pe.Normal()])
                     # INLINE now, which reverses an old decision on purpose.
                     # It was inline=False because an inline label DELETES the
                     # contour under itself -- measured 108 of 1131 path
@@ -15027,17 +15050,26 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
                                                inline=True, inline_spacing=4,
                                                fontsize=11)
-                    # Label in the SHADE of the ring it belongs to, so the
-                    # number and the line read as one object. White-on-every-
-                    # ring made the labels the loudest thing on the chart and
-                    # broke the tie between a ring and its speed.
-                    _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
+                    # Each number wears its own ring's colour, so the label
+                    # and the line read as one object -- EXCEPT the innermost
+                    # ring, which is the one that closes around the jet max and
+                    # gets hatched. That number is the max's speed, so it wears
+                    # the max's green: the hatch and the figure inside it are
+                    # the same colour and read as one statement.
+                    _top_lv = max(float(v) for v in _lv)
                     for lbl in clabels_streak:
-                        lbl.set_path_effects([pe.withStroke(linewidth=2.4, foreground='white'), pe.Normal()])
-                        lbl.set_fontweight('bold')
                         _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
-                        lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.25, 0.25, 0.25))
-                                      if _m else (0.25, 0.25, 0.25))
+                        _is_max = bool(_m) and float(_m.group(1)) == _top_lv
+                        lbl.set_color(JET_MAX_HATCH_COLOR if _is_max else _ring_c)
+                        lbl.set_fontweight('bold')
+                        # Same opposite-tone rule as the rings; the green max
+                        # number takes black, which is what separates it from
+                        # the amber STJ (only 1.4:1 apart unaided).
+                        lbl.set_path_effects([
+                            pe.withStroke(linewidth=2.6,
+                                          foreground='black' if _is_max
+                                          else JET_CLASS_HALOS[_cid]),
+                            pe.Normal()])
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
                 streak_field = np.where(vortex_cell_300, np.nan, wind_kts)
