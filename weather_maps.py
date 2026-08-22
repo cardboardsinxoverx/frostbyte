@@ -9191,38 +9191,61 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
 
 def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
                    cold_color='#00BFFF', warm_color='#FF4500',
-                   casing_color='black'):
+                   casing_color='black', linewidth=0.8, casing_lw=1.8,
+                   fontsize=6, label_stroke_lw=0.8):
     """alpha fades the LINES only (labels stay full-strength); the RH charts
     use it (with a 4 °C interval) to demote their isotherms to a background
     layer under the isohumes. Colors and the casing are per-chart overridable
     for fills that swallow the defaults (see generate_upper_air_map): the
     temperature charts keep cyan/red but flip the casing to DARK GREY (the halo
     carries the contrast where line hue == fill hue, same trick as the surface
-    draw_labeled_isotherms), and the vorticity chart runs both tiers gold."""
+    draw_labeled_isotherms), and the vorticity chart runs both tiers gold.
+
+    THIN. At a 2 °C interval an upper-air chart carries dozens of these, and
+    the old 1.5 px core inside a 3.0 px casing drew a 3 px band per line --
+    wide enough that the isotherm family competed with the primary field
+    (frontogenesis, vorticity, the height lines) instead of sitting behind it.
+    The COLOURED CORE takes the bigger cut of the two: 0.8 px of hue inside a
+    1.8 px casing keeps the same 0.5 px of halo on each side that makes the
+    line legible over a saturated fill, while the line itself reads as the
+    hairline a secondary field should be.
+
+    The inline numbers are styled off the 300-hPa isotach labels (see the jet
+    streak block in generate_upper_air_map): 6 pt, NORMAL weight, and a 0.8 px
+    outline instead of 10 pt bold behind a 3 px halo. Bold-in-a-halo is the
+    treatment for a chart's headline field, and at a 2 °C interval a dozen
+    '12°C' plates shouted louder than the frontogenesis or vorticity fill they
+    were annotating. Only the WEIGHT changes -- each number still wears its own
+    tier's colour, so the cold (cyan) / warm (orange-red) split across freezing
+    reads exactly as before."""
     levels_cold = np.arange(-90, 1, levels_interval)
     levels_warm = np.arange(levels_interval, 60, levels_interval)
 
     cs_cold = ax.contour(grid_x, grid_y, temp_c, levels=levels_cold,
-                         colors=cold_color, linestyles='--', linewidths=1.5,
+                         colors=cold_color, linestyles='--', linewidths=linewidth,
                          alpha=alpha, zorder=2.2, transform=ccrs.PlateCarree())
-    cs_cold.set_path_effects([pe.Stroke(linewidth=3.0, foreground=casing_color), pe.Normal()])
+    cs_cold.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
 
-    clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors=cold_color)
+    clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=2,
+                             fontsize=fontsize, colors=cold_color)
     for label in clabels_cold:
         label.set_alpha(1.0)
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
-        label.set_fontweight('bold')
+        label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
+                                              foreground=casing_color), pe.Normal()])
+        label.set_fontweight('normal')
 
     cs_warm = ax.contour(grid_x, grid_y, temp_c, levels=levels_warm,
-                         colors=warm_color, linestyles='--', linewidths=1.5,
+                         colors=warm_color, linestyles='--', linewidths=linewidth,
                          alpha=alpha, zorder=2.2, transform=ccrs.PlateCarree())
-    cs_warm.set_path_effects([pe.Stroke(linewidth=3.0, foreground=casing_color), pe.Normal()])
+    cs_warm.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
 
-    clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=8, fontsize=10, colors=warm_color)
+    clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=2,
+                             fontsize=fontsize, colors=warm_color)
     for label in clabels_warm:
         label.set_alpha(1.0)
-        label.set_path_effects([pe.withStroke(linewidth=3, foreground=casing_color), pe.Normal()])
-        label.set_fontweight('bold')
+        label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
+                                              foreground=casing_color), pe.Normal()])
+        label.set_fontweight('normal')
 
 def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=1.5,
                         casing_lw=3.0, fontsize=10, alpha=1.0, sigma=2.0,
