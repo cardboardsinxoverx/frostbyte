@@ -72,6 +72,9 @@ def forecast(w, hours=None, model=None):
     w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST)
     if hours is not None:
         w.fhr.setText(str(hours))
+        # setText is silent; a person typing an hour finishes editing, which is
+        # the signal the panel listens to (and what moves the time bar).
+        w.fhr.editingFinished.emit()
     if model is not None:
         w.model.setCurrentText(model)
     return w
@@ -225,7 +228,7 @@ def test_the_queue_drains_in_order(win):
 
 @pytest.mark.parametrize("change", [
     lambda w: w.sector.setCurrentText("SPC: Southeast"),
-    lambda w: (w.fhr.setText("24"), w._on_when()),
+    lambda w: forecast(w, 24),
     lambda w: w.tabs.setCurrentIndex(0),
     lambda w: w.region.setCurrentText("Europe"),
 ])
@@ -449,6 +452,94 @@ def test_a_single_model_still_overrules_the_blend(win):
     forecast(win, 6, "ECMWF")
     cmd, _ = win.build_command("wind300")
     assert cmd[cmd.index("--model") + 1] == "ecmwf"
+
+
+# ---------------------------------------------------------------------------
+# The forecast tab's time bar
+# ---------------------------------------------------------------------------
+def test_the_bar_belongs_to_the_forecast_tab(win):
+    assert win.time_row.isHidden(), "the analysis tab has no hour to scroll"
+    forecast(win)
+    assert not win.time_row.isHidden()
+    assert (win.scrub.minimum(), win.scrub.maximum()) == (0, fb_mapwin.SCRUB_HOURS)
+
+
+def test_the_bar_and_the_box_are_one_number(win):
+    """Two views, not two copies."""
+    forecast(win, 6)
+    assert win.scrub.value() == 6, "typing in the box did not move the handle"
+    win.scrub.setValue(19)
+    assert win.fhr.text() == "19", "dragging the handle did not write the box"
+    cmd, _ = win.build_command("wind300")
+    assert cmd[cmd.index("--fhr") + 1] == "19"
+
+
+def test_a_lead_past_the_bar_parks_the_handle_without_editing_the_box(win):
+    """The box is the value. Clamping a typed 72 down to 24 would be the
+    control quietly rewriting the request."""
+    forecast(win, 72)
+    assert win.scrub.value() == fb_mapwin.SCRUB_HOURS
+    assert win.fhr.text() == "72"
+    assert win.build_command("wind300")[0][-1] != "--roads"
+    assert "72" in win.build_command("wind300")[0]
+
+
+def test_the_readout_names_the_base_the_lead_resolves_to(win):
+    """The answer to 'what drew this' is on screen, not in the argv."""
+    win.sector.setCurrentText("SPC: Southeast")
+    forecast(win, 6)
+    assert "F006" in win.when.text() and "hrrr" in win.when.text()
+    win.model.setCurrentText("ECMWF")
+    assert "F006" in win.when.text() and "hrrr" not in win.when.text()
+
+
+def test_dragging_the_bar_draws_once_at_the_end(win):
+    """A day of drag is one chart, not twenty-four."""
+    forecast(win, 0)
+    click(win, "500 mb Vorticity")
+    finish(win, "500 mb Vorticity")
+    before = win._want
+    win.scrub.sliderPressed.emit()
+    for h in range(1, 13):
+        win.scrub.setValue(h)
+        assert win._want == before, f"a render fired mid-drag at F{h:03d}"
+        assert f"F{h:03d}" in win.when.text(), "the readout froze"
+    win.scrub.sliderReleased.emit()
+    assert win._want != before and win.fhr.text() == "12"
+
+
+def test_the_forecast_tab_fans_the_product_across_the_bar(win):
+    """Nearest lead first, and ahead of the category -- the hour beside the one
+    you are on is the one you are most likely to scroll onto."""
+    forecast(win, 12)
+    click(win, "500 mb Vorticity")
+    fan = [k for k in win._queue if k[2] == "vort500"]
+    assert len(fan) == fb_mapwin.SCRUB_HOURS, "the bar is not fully fanned"
+    leads = [k[3] for k in fan]
+    assert 12 not in leads, "the lead on screen was queued twice"
+    assert [abs(l - 12) for l in leads] == sorted(abs(l - 12) for l in leads)
+    tail = [k for k in win._queue if k[2] != "vort500"]
+    assert tail and win._queue.index(tail[0]) > win._queue.index(fan[-1])
+
+
+def test_the_analysis_tab_does_not_fan(win):
+    """There is one analysis. Fanning it across leads it does not have would
+    queue two dozen copies of the same chart."""
+    click(win, "500 mb Vorticity")
+    assert [k for k in win._queue if k[2] == "vort500"] == []
+    assert all(k[3] == 0 for k in win._queue)
+
+
+def test_a_fanned_lead_renders_its_own_hour(win):
+    """The worker takes the hour off the KEY. Trusting the widget would draw
+    the same chart two dozen times under two dozen labels."""
+    forecast(win, 0)
+    click(win, "500 mb Vorticity")
+    finish(win)
+    cmd = win.calls[-1][0]
+    lead = win._active[3]
+    assert lead != 0
+    assert cmd[cmd.index("--fhr") + 1] == str(lead)
 
 
 def test_the_mideast_extra_shows_only_on_the_mideast(win):
