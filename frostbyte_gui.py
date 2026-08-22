@@ -9529,23 +9529,29 @@ class WeatherLauncherApp(QMainWindow):
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
                       upto=upto, detail=line)
 
-        # Start the Mesoanalysis tab's opening chart. Kicked off here, behind
-        # the boot window, so the tab has the CONUS 300 mb jet on it instead of
-        # an instruction to go and pick something.
+        # The Mesoanalysis tab's opening chart, drawn HERE and WAITED ON, so
+        # the tab is finished when the window opens rather than showing
+        # "Drawing…" at a user who has just arrived.
         #
-        # NOT waited on. A chart is a live RAP/NAM fetch plus a full contour
-        # render -- a minute and a half of work -- and holding the launcher
-        # shut for that would trade a slow first tab for a slow everything.
-        # The render runs on its own thread and lands whenever it lands; the
-        # tab shows "Drawing the CONUS 300 mb jet…" until it does. The step
-        # line below is honest about that: it says the work has STARTED.
+        # This is a real wait, not a started-it-and-moved-on: boot.wait runs a
+        # QEventLoop, which is what lets the render thread's completion signal
+        # actually arrive. The cap is generous because the work is genuinely
+        # long -- a live RAP/NAM fetch plus a full contour render, measured
+        # around 90-120 s -- and cutting it short would put us back to a tab
+        # that says "Drawing…". The boot window's own cancel still works
+        # throughout, so this can never be a launcher that cannot be escaped.
+        #
+        # warm_landed() goes true on FAILURE too, so a dead upstream releases
+        # the launcher when the render gives up instead of burning the cap.
         meso = getattr(self, "_meso", None)
         if meso is not None:
             try:
-                boot.step("Drawing the opening mesoanalysis chart…", 0.36,
-                          "weather_maps · RAP/NAM 300 mb · CONUS · "
-                          "jet streaks + axes (finishes behind the window)")
                 meso.warm_start()
+                boot.wait(meso.warm_landed, timeout=240.0,
+                          text="Drawing the opening mesoanalysis chart…",
+                          upto=0.995,
+                          detail="weather_maps · RAP/NAM 300 mb · CONUS · "
+                                 "jet streaks, axes and the hatched max")
             except Exception as e:
                 logging.warning(f"Mesoanalysis warm start skipped: {e}")
 

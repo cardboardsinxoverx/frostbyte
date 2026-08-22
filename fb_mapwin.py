@@ -291,6 +291,9 @@ class MesoPanel(QWidget):
         # opening the window started pulling twenty model fields off THREDDS
         # before the user had asked for anything at all.
         self._user_clicked = False
+        # The opening chart the boot window waits on. See warm_start.
+        self._warm_key = None
+        self._warm_done = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -728,8 +731,13 @@ class MesoPanel(QWidget):
                 if len(bits) == 3 and self._active == self._want:
                     self.status.setText(bits[2])
 
+    def _mark_warm(self, key):
+        if self._warm_key is not None and key == self._warm_key:
+            self._warm_done = True
+
     def _done(self, key, pages):
         self._active = None
+        self._mark_warm(key)
         if pages:
             self._store(key, pages[0])
             if key == self._want:
@@ -743,6 +751,7 @@ class MesoPanel(QWidget):
 
     def _failed(self, key, msg):
         self._active = None
+        self._mark_warm(key)
         if key == self._want:
             tail = str(msg).strip().splitlines()
             self.status.setText(f"⚠ {tail[-1][:300] if tail else 'render failed'}")
@@ -823,7 +832,20 @@ class MesoPanel(QWidget):
         btn = self._checked()
         if btn is None or self._active is not None:
             return
+        self._warm_key = self.key_for(btn.subcommand)
+        self._warm_done = False
         self._show(btn)
+        if self._active is None and self._warm_key in self._cache:
+            self._warm_done = True         # already drawn; nothing to wait on
+
+    def warm_landed(self):
+        """True once the opening chart has been drawn, or has failed trying.
+
+        The boot window waits on this, so it has to go true on FAILURE as well
+        as success -- a dead THREDDS must release the launcher as soon as the
+        render gives up, not hold it for the whole timeout.
+        """
+        return bool(getattr(self, '_warm_done', False))
 
     # -- pop out / put back -----------------------------------------------
     # The panel is reparented, not rebuilt. Its cache, its queue and the chart

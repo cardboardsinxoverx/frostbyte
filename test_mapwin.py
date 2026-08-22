@@ -562,3 +562,42 @@ def test_warm_start_never_interrupts_a_render_in_flight(win):
     n = len(win.calls)
     win.warm_start()
     assert len(win.calls) == n
+
+
+# ---------------------------------------------------------------------------
+# The boot window WAITS on the opening chart
+# ---------------------------------------------------------------------------
+# prewarm_imagery blocks on warm_landed(), so the tab is finished when the
+# window opens rather than showing "Drawing…" at a user who has just arrived.
+# Every one of these is a way the launcher could hang forever if the predicate
+# only went true on success.
+def test_the_opening_chart_is_not_landed_until_it_lands(win):
+    assert win.warm_landed() is False
+    win.warm_start()
+    assert win.warm_landed() is False, "released the boot window before drawing"
+    finish(win, "300 mb Jet")
+    assert win.warm_landed() is True
+
+
+def test_a_failed_opening_render_still_releases_the_boot_window(win):
+    """A dead THREDDS must release the launcher when the render gives up, not
+    hold it for the whole 240 s cap."""
+    win.warm_start()
+    win.calls[-1][3]("THREDDS unreachable")      # the error callback
+    assert win.warm_landed() is True
+
+
+def test_a_product_that_draws_nothing_releases_the_boot_window(win):
+    win.warm_start()
+    win.calls[-1][1]([])                          # no pages
+    assert win.warm_landed() is True
+
+
+def test_an_already_cached_opening_chart_does_not_hang_the_boot(win):
+    """Nothing is dispatched, so no completion callback ever fires -- the
+    predicate has to notice that for itself or the boot window waits on a
+    render that was never started."""
+    win._cache[win.key_for("wind300")] = Page(plt.figure(), title="cached")
+    win.warm_start()
+    assert not win.calls, "a cached chart was re-rendered at boot"
+    assert win.warm_landed() is True
