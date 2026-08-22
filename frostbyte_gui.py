@@ -8063,6 +8063,47 @@ class WeatherLauncherApp(QMainWindow):
                       upto=upto,
                       detail="Loading it here means the map is ready when the "
                              "window opens.")
+        self._prewarm_conus_mesoanalysis(boot)
+
+    def _prewarm_conus_mesoanalysis(self, boot):
+        """Kick off the default CONUS mesoanalysis chart (weather_maps.py mslp,
+        full CONUS sector) the moment the boot window is up, instead of
+        waiting for the user to open the tab and click Generate.
+
+        Unlike the satellite/radar panels above, this isn't a live map that
+        can land in a few seconds — the run pulls the full-resolution model
+        grids behind an SPC-style mesoanalysis (upwards of 300 MB once every
+        field it plots is fetched) and can take minutes. There is nothing to
+        boot.wait() on: blocking the launcher for that long would defeat the
+        point of a splash screen. So this only ever STARTS the run here, as
+        an ordinary job card, and lets it keep downloading in the background
+        after the window opens — exactly like any run kicked off by hand,
+        just already in flight by the time the CONUS tab is opened.
+        """
+        try:
+            if getattr(self, "_prewarmed_conus", False):
+                return
+            map_type = getattr(self, "conus_map_type", None)
+            sector_combo = getattr(self, "conus_sector", None)
+            script_name = SCRIPT_FILES.get("conus_maps")
+            if map_type is None or sector_combo is None:
+                return
+            if not (script_name and os.path.exists(script_name)):
+                return
+            cmd_map = dict(self._ANALYSIS_CMD)
+            cmd_map["Surface Analysis (MSLP)"] = "mslp"
+            subcommand = cmd_map.get(map_type.currentText(), "mslp")
+            cmd = [sys.executable, script_name, subcommand]
+            sector = self._CONUS_SECTORS.get(sector_combo.currentText())
+            if sector:
+                cmd += ["--sector", sector]
+            self._prewarmed_conus = True
+            boot.step("Starting mesoanalysis CONUS chart…", 0.98,
+                      "Large fetch — continues loading in the background "
+                      "after the window opens.")
+            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        except Exception:
+            pass                            # a failed prewarm is not a dead launch
 
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
