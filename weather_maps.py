@@ -2637,16 +2637,7 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 # contrast comes from that pair rather than from the line colour fighting the
 # map. The hue is then free to do the only job it needs to do, which is say
 # WHICH jet this is.
-#
-# The halo is RED on all three, which makes it a signature rather than just an
-# outline: red means "this is a jet", the fill colour says which one, and a
-# streak ring stops being confusable with the black height contours it crosses.
-# Measured against the lines it carries -- AJ white on red 3.8:1, PFJ black on
-# red 5.5:1, STJ amber on red 2.4:1. Amber is the weak one; if the STJ ever
-# reads muddy, black is the fallback for that class alone (13:1).
 JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#101010', JET_STJ: '#FFC400'}
-JET_HALO = '#FF2020'
-JET_CLASS_HALOS = {JET_AJ: JET_HALO, JET_PFJ: JET_HALO, JET_STJ: JET_HALO}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 
 # Jet max hatching, and the label of the ring that bounds it. Doctrine calls
@@ -15048,7 +15039,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # hatched jet max (drawn by hatch_jet_max).
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
                                            colors=_grays, linestyles='--',
-                                           linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
+                                           linewidths=np.linspace(0.6, 1.2, len(_lv)).tolist(),
                                            zorder=4.2)
                     # A THIN halo in the opposite tone. This is what actually
                     # buys the contrast (see JET_CLASS_COLORS): the fill is
@@ -15075,8 +15066,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # named feature; on a full isotach analysis it is three
                     # extra characters on every line, repeated dozens of times.
                     clabels_streak = ax.clabel(cs_streak, fmt='%d kt',
-                                               inline=True, inline_spacing=3,
-                                               fontsize=7)
+                                               inline=True, inline_spacing=2,
+                                               fontsize=6)
                     # Each number wears its own ring's colour, so the label
                     # and the line read as one object -- EXCEPT the innermost
                     # ring, which is the one that closes around the jet max and
@@ -15093,7 +15084,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                         # heavy halo at 7 pt swallows the glyphs and the number
                         # reads as the halo's colour instead of its own.
                         lbl.set_path_effects([
-                            pe.withStroke(linewidth=1.2, foreground='black'),
+                            pe.withStroke(linewidth=0.8, foreground='black'),
                             pe.Normal()])
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
@@ -15276,23 +15267,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
                                      zorder=4.5, transform=ccrs.PlateCarree())
-                # RED OUTLINE on the jet stream line itself. This is the
-                # feature red marks -- not the isotachs around it. The axis is
-                # class-coloured (black for a PFJ) and the red casing is what
-                # tells it apart from every other black line on the chart.
-                #
-                # 5.2 against a line that scales to 4.5 at the core: a thin
-                # red edge rather than a red band with a dark core. It widens
-                # on the slower stretches, where lw_dynamic thins the line
-                # down -- one stroke width has to serve a line whose own width
-                # varies along its length, and the core is the part worth
-                # sizing for.
-                strm.lines.set_path_effects([pe.Stroke(linewidth=5.2, foreground=JET_HALO), pe.Normal()])
+                # No casing on the axis. One stroke width has to serve a
+                # line whose own width varies along its length (lw_dynamic
+                # scales it with speed), so any casing reads thin at the core
+                # and heavy on the flanks -- there is no width that is right
+                # everywhere. The line carries itself: class-coloured, and
+                # thicker than anything else on the chart.
                 # Trim the traced line back to jet-grade flow (see
                 # clip_jet_axis: the speed floor is a POST filter, never a
                 # NaN in the integration field).
                 clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
-                strm.lines.set_path_effects([pe.Stroke(linewidth=5.2, foreground=JET_HALO), pe.Normal()])
                 _segs = strm.lines.get_segments()
                 # One arrow at the surviving downstream end. streamplot's own
                 # mid-line arrows are unreliable here -- clip_jet_axis removes
