@@ -127,7 +127,8 @@ from scipy.interpolate import NearestNDInterpolator
 # card sizes -- so every run puts every card in the same place.
 from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
 from fb_legend import attach_legend   # single-draw legend attach
-from fb_pressure_centers import mark_pressure_centers
+from fb_pressure_centers import (mark_pressure_centers,
+                                 artist_snapshot, added_in_frame)
 import fb_statekey                    # the key band under the map
 
 # LOCAL
@@ -4474,16 +4475,18 @@ def generate_minnesota_weather_map():
     # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
     # --- WPC PRESSURE CENTERS ---
-    _hl_before = len(ax.texts) + len(ax.artists)
+    _hl_before = artist_snapshot(ax)
     try: 
         rap_pack = (rap_lat, rap_lon, rap_p)
         fetch_and_plot_wpc_pressure_centers(ax, rap_data=rap_pack)
     except: fetch_and_plot_wpc_pressure_centers(ax)
-    # WPC is a NATIONAL product. On a state-scale frame it usually has no
-    # centre inside the box at all, so most of these charts drew no H or L
-    # whatever the weather was doing. If it drew nothing, take the centres out
-    # of the pressure field this chart already fetched.
-    if len(ax.texts) + len(ax.artists) == _hl_before:
+    # WPC is a NATIONAL product, queried over a 15-degree buffer and CLAMPED to
+    # the frame edge -- so on a state-scale frame it nearly always stamps
+    # SOMETHING, and that something is usually a system hundreds of miles away
+    # pinned to the border. "It drew nothing" was therefore the wrong test: it
+    # made this fallback dead code on the charts that needed it most. The
+    # question is whether WPC put a centre ON THIS MAP.
+    if not added_in_frame(ax, _hl_before, MAP_EXTENT):
         mark_pressure_centers(ax, rap_lon, rap_lat, rap_p, extent=MAP_EXTENT)
     
     try: fetch_and_plot_wpc_fronts(ax)

@@ -9926,11 +9926,18 @@ def generate_mslp_temp_map():
         pressure_pack = (grid_y, grid_x, g_p)
         # WPC's hand-analysed centres where they exist -- North America, at
         # analysis time. Everywhere and everywhen else (every OCONUS region,
-        # every forecast hour, every archived hour) that call returns 0 and the
-        # centres come out of the pressure field the isobars were just drawn
-        # from, so no chart is left with isobars and no H or L on them.
-        if not fetch_and_plot_wpc_pressure_centers(ax, EXTENT,
-                                                   pressure_data=pressure_pack):
+        # every forecast hour, every archived hour) that call draws nothing and
+        # the centres come out of the pressure field the isobars were just
+        # drawn from, so no chart is left with isobars and no H or L on them.
+        #
+        # The test is whether WPC put a centre ON THIS MAP, not whether it drew
+        # at all: it queries a 15-degree buffer and CLAMPS what it finds to the
+        # frame edge, so a sector zoom can come back "covered" by a system four
+        # states away pinned to its border. See fb_pressure_centers.
+        _hl_before = _fb_hl.artist_snapshot(ax)
+        fetch_and_plot_wpc_pressure_centers(ax, EXTENT,
+                                            pressure_data=pressure_pack)
+        if not _fb_hl.added_in_frame(ax, _hl_before, EXTENT):
             mark_pressure_centers(ax, grid_x, grid_y, g_p)
     except Exception as e:
         logging.error(f"Failed to plot WPC Pressure Centers on Surface Map: {e}")

@@ -197,6 +197,68 @@ def test_the_dataarray_wrapper_survives_junk(axes):
 
 
 # ---------------------------------------------------------------------------
+# "Did the WPC fetch put a centre ON this map?"
+# ---------------------------------------------------------------------------
+GA = [-86.8, -80.7, 30.2, 35.8]           # a state-scale frame, from ga_wx.py
+
+
+def edge_stamp(ax, lon, lat, extent=GA):
+    """What the WPC stampers do with an off-map centre: clamp it to the frame.
+
+        plot_lon = max(xmin, min(lon_sys, xmax))
+    """
+    ax.text(max(extent[0], min(lon, extent[1])),
+            max(extent[2], min(lat, extent[3])), "L\n1004",
+            transform=ccrs.PlateCarree())
+
+
+def test_an_edge_clamped_centre_does_not_count_as_coverage(axes):
+    """The bug this replaced: WPC nearly always has SOMETHING within 15 deg of
+    a state, so a plain did-it-draw test made the derived fallback dead code on
+    exactly the charts that needed it."""
+    axes.set_extent(GA, ccrs.PlateCarree())
+    before = hl.artist_snapshot(axes)
+    edge_stamp(axes, -83.0, 41.0)          # a low in Ohio, pinned to the border
+    edge_stamp(axes, -95.0, 33.0)          # one in Texas, pinned to the side
+    assert len(axes.texts) == 2, "the fetch did draw something"
+    assert hl.added_in_frame(axes, before, GA) == 0, "clamped stamps counted"
+
+
+def test_a_real_in_frame_centre_does_count(axes):
+    axes.set_extent(GA, ccrs.PlateCarree())
+    before = hl.artist_snapshot(axes)
+    edge_stamp(axes, -83.0, 41.0)
+    edge_stamp(axes, -83.5, 32.8)          # inside Georgia: not clamped
+    assert hl.added_in_frame(axes, before, GA) == 1
+
+
+def test_the_icon_shape_is_measured_too(axes):
+    """WPC's preferred path is an AnnotationBbox (icon over label), not a Text,
+    and its position is on .xy rather than get_position()."""
+    from matplotlib.offsetbox import AnnotationBbox, TextArea
+    axes.set_extent(GA, ccrs.PlateCarree())
+    before = hl.artist_snapshot(axes)
+    axes.add_artist(AnnotationBbox(TextArea("L"), (-83.5, 32.8), frameon=False))
+    assert hl.added_in_frame(axes, before, GA) == 1
+
+
+def test_what_was_already_on_the_axes_is_not_counted(axes):
+    """City names and road shields are Texts too. Only what the FETCH added
+    can answer the question."""
+    axes.set_extent(GA, ccrs.PlateCarree())
+    axes.text(-83.5, 32.8, "Atlanta", transform=ccrs.PlateCarree())
+    before = hl.artist_snapshot(axes)
+    assert hl.added_in_frame(axes, before, GA) == 0
+
+
+def test_the_frame_test_never_raises(axes):
+    axes.set_extent(GA, ccrs.PlateCarree())
+    assert hl.added_in_frame(axes, hl.artist_snapshot(axes), GA) == 0
+    assert hl.added_in_frame(None, set(), GA) == 0
+    assert hl.artist_snapshot(None) == set()
+
+
+# ---------------------------------------------------------------------------
 # The header row
 # ---------------------------------------------------------------------------
 LONG_TITLE = ("United States Overview Surface Analysis — MSLP, Temperature "

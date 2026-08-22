@@ -214,3 +214,71 @@ def mark_pressure_centers_from_da(ax, da, extent=None, **kw):
     except Exception as e:
         logging.warning(f"Pressure-centre stamps skipped ({e})")
         return 0
+
+
+# --- "did the WPC fetch actually put a centre ON this map?" -----------------
+#
+# Every copy of the WPC stamper queries a 15-degree buffer around the frame and
+# then CLAMPS each centre it finds to the frame edge:
+#
+#     plot_lon = max(xmin, min(lon_sys, xmax))
+#
+# That is deliberate -- an off-map low still steers your weather, and the edge
+# stamp says which way to look. But it means "the fetch drew something" is not
+# the same question as "this chart has a centre analysis", and on a state-scale
+# frame it is almost never the same answer: WPC nearly always has SOMETHING
+# within 15 degrees of a state, so a plain did-it-draw test made the derived
+# fallback dead code exactly where it was needed most.
+#
+# These two let a caller ask the real question. Snapshot before the fetch, then
+# count what it added that landed INSIDE the frame rather than pinned to its
+# rim.
+FRAME_MARGIN_FRAC = 0.02      # inside the frame by this much of the span
+
+
+def artist_snapshot(ax):
+    """Identity of everything on the axes now, so a later call can tell what a
+    fetch added. Ids, not the artists themselves -- nothing here should keep a
+    figure alive."""
+    try:
+        return {id(a) for a in list(ax.texts) + list(ax.artists)}
+    except Exception:
+        return set()
+
+
+def added_in_frame(ax, before, extent, margin_frac=FRAME_MARGIN_FRAC):
+    """How many artists added since `before` sit INSIDE `extent`.
+
+    A centre clamped to the edge lands exactly on xmin/xmax/ymin/ymax, so the
+    margin is what separates "on this map" from "pinned to its rim". Handles
+    both shapes the WPC stampers emit: a plain Text, and an AnnotationBbox
+    (icon + label), whose position is on .xy.
+    """
+    try:
+        mx = (float(extent[1]) - float(extent[0])) * margin_frac
+        my = (float(extent[3]) - float(extent[2])) * margin_frac
+        n = 0
+        for a in list(ax.texts) + list(ax.artists):
+            if id(a) in before:
+                continue
+            pos = None
+            for attr in ('get_position', 'xy', 'xybox'):
+                try:
+                    v = getattr(a, attr)
+                    pos = v() if callable(v) else v
+                    if pos is not None and len(pos) == 2:
+                        break
+                except Exception:
+                    pos = None
+            if pos is None:
+                continue
+            try:
+                x, y = float(pos[0]), float(pos[1])
+            except (TypeError, ValueError):
+                continue
+            if (extent[0] + mx < x < extent[1] - mx
+                    and extent[2] + my < y < extent[3] - my):
+                n += 1
+        return n
+    except Exception:
+        return 0
