@@ -139,6 +139,7 @@ from cartopy.mpl.path import shapely_to_path
 import pickle
 import time
 from xarray.backends import NetCDF4DataStore
+from fb_pressure_centers import mark_pressure_centers_from_da
 import fb_statekey                    # the key band under the map
 
 # --- SCRIPT CONFIGURATION ---
@@ -2244,7 +2245,14 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     draw_interstate_shields(ax)
     
     wpc_day_offset = determine_wpc_day_offset(target_dt)
+    _hl_before = len(ax.texts) + len(ax.artists)
     fetch_and_plot_forecast_pressure(ax, model_data=nam_overlays, day_offset=wpc_day_offset)
+    # Same national-product problem as the analysis charts, and worse here:
+    # WPC's forecast centres are day-resolution, so a state frame on day 2 or 3
+    # very often has none. Fall back to the model MSLP this chart already has.
+    if len(ax.texts) + len(ax.artists) == _hl_before and nam_overlays:
+        mark_pressure_centers_from_da(ax, nam_overlays.get('mslp'),
+                                      extent=MAP_EXTENT)
     fetch_and_plot_forecast_fronts(ax, day_offset=wpc_day_offset)
 
     pos = ax.get_position()

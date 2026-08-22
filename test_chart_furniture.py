@@ -30,6 +30,7 @@ import numpy as np                                            # noqa: E402
 import pytest                                                 # noqa: E402
 
 import fb_banner                                              # noqa: E402
+import fb_pressure_centers as hl                              # noqa: E402
 import weather_maps as wm                                     # noqa: E402
 
 
@@ -79,17 +80,21 @@ def test_a_broad_low_is_not_rejected_by_its_own_width(axes):
     ends. The prominence radius has to be wider than the detection radius."""
     gx, gy, p = pressure_field([(-95.0, 40.0, -14.0)])
     assert wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT) == 1
-    assert wm.HL_PROM_DEG > wm.HL_NEIGH_DEG
+    span = EXTENT[1] - EXTENT[0]
+    assert hl._scaled(span, hl.PROM_FRAC, hl.PROM_MIN, hl.PROM_MAX) > \
+        hl._scaled(span, hl.NEIGH_FRAC, hl.NEIGH_MIN, hl.NEIGH_MAX)
 
 
 def test_nothing_is_stamped_on_the_frame(axes):
     """maximum_filter pads the array, so the corners are free local extrema."""
     gx, gy, p = pressure_field([(-105.0, 45.0, -28.0)])
     wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT)
+    edge = hl._scaled(EXTENT[1] - EXTENT[0], hl.EDGE_FRAC,
+                      hl.EDGE_MIN, hl.EDGE_MAX)
     for t in axes.texts:
         lon, lat = t.get_position()
-        assert EXTENT[0] + wm.HL_EDGE_DEG <= lon <= EXTENT[1] - wm.HL_EDGE_DEG
-        assert EXTENT[2] + wm.HL_EDGE_DEG <= lat <= EXTENT[3] - wm.HL_EDGE_DEG
+        assert EXTENT[0] + edge <= lon <= EXTENT[1] - edge
+        assert EXTENT[2] + edge <= lat <= EXTENT[3] - edge
 
 
 def test_a_flat_field_stamps_nothing(axes):
@@ -121,6 +126,74 @@ def test_it_never_raises(axes):
     assert wm.mark_pressure_centers(axes, gx, gy, np.full(p.shape, np.nan),
                                     extent=EXTENT) == 0
     assert wm.mark_pressure_centers(axes, gx, gy, p[:3, :3], extent=EXTENT) == 0
+
+
+def test_the_knobs_scale_to_the_domain():
+    """A state is a few degrees across and 5 deg is bigger than Georgia. Every
+    threshold has to come off the span, or one set of numbers is wrong for one
+    of the two trees that call this."""
+    conus = hl._scaled(70.0, hl.NEIGH_FRAC, hl.NEIGH_MIN, hl.NEIGH_MAX)
+    state = hl._scaled(6.0, hl.NEIGH_FRAC, hl.NEIGH_MIN, hl.NEIGH_MAX)
+    assert conus == pytest.approx(5.0), "the CONUS behaviour moved"
+    assert state < 1.5, "a state-scale window is still synoptic-sized"
+    # ...and the caps hold at absurd spans, both ways.
+    assert hl._scaled(360.0, hl.SEP_FRAC, hl.SEP_MIN, hl.SEP_MAX) == hl.SEP_MAX
+    assert hl._scaled(0.5, hl.SEP_FRAC, hl.SEP_MIN, hl.SEP_MAX) == hl.SEP_MIN
+
+
+def test_a_state_scale_domain_gets_its_centre(axes):
+    """The case the state maps hit: a small frame holding one system. With the
+    synoptic knobs the edge keep-out alone (3 deg) eats most of the state."""
+    lon = np.arange(-86.0, -80.0, 0.05)
+    lat = np.arange(30.0, 35.5, 0.05)
+    gx, gy = np.meshgrid(lon, lat)
+    d2 = ((gx + 83.0) * np.cos(np.deg2rad(32.5))) ** 2 + (gy - 32.5) ** 2
+    p = 1013.0 - 9.0 * np.exp(-d2 / (2 * 1.6 ** 2))
+    ext = [-86.0, -80.0, 30.0, 35.5]
+    axes.set_extent(ext, ccrs.PlateCarree())
+    assert wm.mark_pressure_centers(axes, gx, gy, p, extent=ext) == 1
+    assert axes.texts[0].get_text().startswith("L")
+
+
+# ---------------------------------------------------------------------------
+# The DataArray shape the state maps and the forecast suite hold MSLP in
+# ---------------------------------------------------------------------------
+def _da(vals, gx, gy, pascals=False, lon360=False, one_d=False):
+    import xarray as xr
+    v = vals * 100.0 if pascals else vals
+    lons = gx % 360 if lon360 else gx
+    if one_d:
+        return xr.DataArray(v, dims=("latitude", "longitude"),
+                            coords={"latitude": gy[:, 0],
+                                    "longitude": lons[0, :]})
+    return xr.DataArray(v, dims=("y", "x"),
+                        coords={"latitude": (("y", "x"), gy),
+                                "longitude": (("y", "x"), lons)})
+
+
+@pytest.mark.parametrize("kw", [
+    {}, {"pascals": True}, {"lon360": True}, {"one_d": True},
+    {"pascals": True, "lon360": True, "one_d": True},
+])
+def test_the_dataarray_wrapper_finds_the_same_centre(axes, kw):
+    """Herbie grids arrive in pascals, on 0-360 longitudes, with 1-D or 2-D
+    coordinate axes depending on the model. All four combinations have to land
+    on the same low — a 101325 plotted as a millibar reading is a chart nobody
+    can use."""
+    gx, gy, p = pressure_field([(-100.0, 40.0, -30.0)], noise=0.0)
+    n = hl.mark_pressure_centers_from_da(axes, _da(p, gx, gy, **kw),
+                                         extent=EXTENT)
+    assert n == 1
+    kind, value = axes.texts[0].get_text().split("\n")
+    assert kind == "L" and abs(int(value) - 983) <= 2
+
+
+def test_the_dataarray_wrapper_survives_junk(axes):
+    """It runs in the draw path of forty-nine state maps."""
+    import xarray as xr
+    assert hl.mark_pressure_centers_from_da(axes, None, extent=EXTENT) == 0
+    assert hl.mark_pressure_centers_from_da(axes, xr.DataArray([1, 2, 3]),
+                                            extent=EXTENT) == 0
 
 
 # ---------------------------------------------------------------------------
