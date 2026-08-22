@@ -15280,12 +15280,19 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # feature red marks -- not the isotachs around it. The axis is
                 # class-coloured (black for a PFJ) and the red casing is what
                 # tells it apart from every other black line on the chart.
-                strm.lines.set_path_effects([pe.Stroke(linewidth=6.0, foreground=JET_HALO), pe.Normal()])
+                #
+                # 5.2 against a line that scales to 4.5 at the core: a thin
+                # red edge rather than a red band with a dark core. It widens
+                # on the slower stretches, where lw_dynamic thins the line
+                # down -- one stroke width has to serve a line whose own width
+                # varies along its length, and the core is the part worth
+                # sizing for.
+                strm.lines.set_path_effects([pe.Stroke(linewidth=5.2, foreground=JET_HALO), pe.Normal()])
                 # Trim the traced line back to jet-grade flow (see
                 # clip_jet_axis: the speed floor is a POST filter, never a
                 # NaN in the integration field).
                 clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
-                strm.lines.set_path_effects([pe.Stroke(linewidth=6.0, foreground=JET_HALO), pe.Normal()])
+                strm.lines.set_path_effects([pe.Stroke(linewidth=5.2, foreground=JET_HALO), pe.Normal()])
                 _segs = strm.lines.get_segments()
                 # One arrow at the surviving downstream end. streamplot's own
                 # mid-line arrows are unreliable here -- clip_jet_axis removes
