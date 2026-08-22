@@ -1155,6 +1155,10 @@ def run_mslp():
         # city domains: 2 mb resolves the tighter synoptic detail.
         iso_step = 4 if lon_span > 40 else 2
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(920, 1052, iso_step), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=ANT_EXTENT)
 
     # Blue plateau layer (same treatment as the polar charts): station-level
     # pressure contours where MSLP is masked, nudged toward the PLATEAU

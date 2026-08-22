@@ -1071,6 +1071,10 @@ def run_mslp():
     if g_p is not None:
         # Tropical MSLP is a tight band; 2 mb isobars from ~996-1016 read well.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(980, 1040, 2), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=EPAC_EXTENT)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,

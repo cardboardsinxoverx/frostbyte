@@ -16111,7 +16111,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
 
         # House white isobars over the top (draw_isobars smooths internally).
         draw_isobars(ax, grid_x, grid_y, mslp, np.arange(940, 1081, 4), fmt='%d mb')
-        mark_pressure_centers(ax, grid_x, grid_y, mslp)
+        # NO mark_pressure_centers here: this pipeline has stamped its own H/L
+        # since long before that helper existed (just below, with a window
+        # sized in degrees rather than cells). Adding the shared one printed a
+        # second marker on top of every centre -- "L 1016" over "1015".
+        # forecast_maps carries a port of the block below for the same chart.
 
         # H/L pressure centers straight from the field: local extrema of the
         # SAME smoothed surface draw_isobars contours, so the symbols always sit

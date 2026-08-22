@@ -1267,6 +1267,10 @@ def run_mslp():
         # Siberian-high fringe, plus the summer Persian (Iraq/Gulf) thermal
         # low; 4 mb isobars keep all of those legible without crowding.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(952, 1056, 4), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=ME_EXTENT)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
@@ -1511,6 +1515,10 @@ def run_dust():
 
     if g_p is not None:
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(952, 1056, 4), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=ME_EXTENT)
 
     if g_u is not None and g_v is not None:
         skip = 12
