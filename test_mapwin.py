@@ -650,21 +650,37 @@ def test_folding_the_controls_keeps_the_sector_strip(win):
     assert "Hide" in win.collapse_btn.text()
 
 
-def test_prefetch_keeps_its_saved_state_slot():
-    """Saved UI state identifies a widget by its INDEX in the layout tree, so
-    inserting a control AHEAD of an existing one hands the newcomer the old
-    one's stored value. That is what made the Roads toggle come up checked --
-    it inherited Prefetch's saved True, and Prefetch, shifted to a slot with
-    nothing saved for it, fell back to its default and hid the swap.
+def test_the_mesoanalysis_tab_is_never_persisted():
+    """It is a BROWSER: it opens on the CONUS 300 mb jet every time rather than
+    resuming wherever the last session was left.
 
-    Pinned as ORDER: any new control on that strip goes after Prefetch.
+    This is also the only real cure for the sticky Roads toggle. Saved state
+    keys a widget by its layout INDEX, a shipped build wrote a state file with
+    Roads and Prefetch swapped, and every later launch restored that swap onto
+    whichever widget now holds the slot -- so fixing the ORDER could not fix a
+    file already written against the broken one.
     """
     w = owner()
-    slots = {key: widget for widget, key in w._ui_state_slots("Mesoanalysis")}
-    checks = [(k, v) for k, v in slots.items() if v.__class__.__name__ == "QCheckBox"]
-    checks.sort(key=lambda kv: kv[0])
-    assert [v.text() for _k, v in checks][0] == "Prefetch", \
-        "something was inserted ahead of Prefetch and stole its saved slot"
+    assert "Mesoanalysis" not in w._UI_STATE_TABS
+    assert "Mesoanalysis" not in w._capture_ui_state()
+
+
+def test_it_opens_in_a_known_state_every_time():
+    """CONUS, 300 mb winds, roads off -- every launch, no exceptions.
+
+    Built FRESH rather than read off owner()._meso: that panel is shared across
+    this module and earlier tests have clicked around in it, so asserting on it
+    would be asserting on their leftovers instead of on what a launch gives you.
+    """
+    p = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    assert p.region.currentText() == "United States"
+    assert p.sector.currentText() == "CONUS"
+    assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
+    assert p.roads.isChecked() is False
+    cmd, _why = p.build_command(p._checked().subcommand)
+    assert os.path.basename(cmd[0]) == "weather_maps.py"
+    assert cmd[1] == "wind300"
+    assert "--sector" not in cmd and "--fhr" not in cmd
 
 
 def test_roads_is_off_by_default(win):

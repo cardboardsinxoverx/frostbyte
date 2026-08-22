@@ -12524,7 +12524,19 @@ class WeatherLauncherApp(QMainWindow):
     # matter which sub-tab is showing. Order now decides only the SEQUENCE
     # values are applied in (cascaded combos still need creation order); the
     # key alone decides where each one lands.
-    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Mesoanalysis",
+    # Mesoanalysis is deliberately NOT in here. It is a browser, not a
+    # launcher: it opens on the CONUS 300 mb jet every time, which is where a
+    # synoptic look starts, rather than resuming wherever the last session was
+    # left. Persisting it also meant the boot-time warm start drew whatever was
+    # last selected instead of the chart the tab promises.
+    #
+    # It is also what made the Roads toggle sticky. Saved state keys a widget
+    # by its layout INDEX, the buggy build wrote a file with Roads and Prefetch
+    # swapped, and every later launch restored that swap back onto whichever
+    # widget now held the slot -- so fixing the ordering could not fix a state
+    # file already written against the broken one. Not restoring the tab ends
+    # that for good.
+    _UI_STATE_TABS = ("State Maps", "Regional Maps",
                       "Satellite & Radar", "Specialty Plots", "Utilities")
 
     def _ui_state_widgets(self, tab):
