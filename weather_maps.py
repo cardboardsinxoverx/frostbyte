@@ -2850,6 +2850,29 @@ def jet_fill_levels(wind_kts, design_max, floor=20.0, step=10.0,
     return np.arange(floor, ceiling + step, step)
 
 
+def _class_color_at(segs, grid_x, grid_y, cls_grid, fallback):
+    """Jet-class colour of the cell under the DOWNSTREAM end of a traced axis.
+
+    Used for the end arrow, which marks the end most likely to have left the
+    class its seed was in. Falls back to the caller's colour if the point is
+    off-grid or the segments are empty."""
+    if not len(segs) or cls_grid is None:
+        return fallback
+    try:
+        px, py = np.asarray(segs[-1])[-1]
+        lon0, lat0 = float(grid_x[0, 0]), float(grid_y[0, 0])
+        dlon = float(grid_x[0, 1] - grid_x[0, 0])
+        dlat = float(grid_y[1, 0] - grid_y[0, 0])
+        j = int(round((float(px) - lon0) / dlon))
+        i = int(round((float(py) - lat0) / dlat))
+        ny, nx = np.shape(cls_grid)
+        if not (0 <= i < ny and 0 <= j < nx):
+            return fallback
+        return JET_CLASS_COLORS[int(cls_grid[i, j])]
+    except Exception:
+        return fallback
+
+
 def clip_jet_axis(ax, strm, grid_x, grid_y, keep):
     """Trim a traced jet axis to the cells where the flow is jet-grade.
 
@@ -15410,15 +15433,53 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                     EXTENT[1] - _d_deg))
                 _sy = float(np.clip(c['lat'], EXTENT[2] + _d_deg,
                                     EXTENT[3] - _d_deg))
-                # The axis wears its CLASS colour, same as that class's
-                # rings -- so an axis and the streaks it threads through read
-                # as one jet rather than as two unrelated features. A
-                # superposed STJ/PFJ keeps the superposition colour, which is
-                # the one case where the axis genuinely is not one class.
+                # The axis is coloured PER VERTEX, from the class of the cell
+                # each step passes through -- not in one colour off the seed.
+                #
+                # The class is a property of a CELL. The trajectory is not: it
+                # is integrated on the flow with only the vortex firewall
+                # punched out of it (see the trace-mask note above), so nothing
+                # keeps a streamline inside the class it was seeded in, and
+                # nothing should -- a jet that runs out of subtropical air into
+                # polar air is a real thing that happens, and stopping the line
+                # at the boundary would sever an axis that is physically
+                # continuous. What was wrong was PAINTING the whole line the
+                # seed's colour: an STJ seed whose trajectory curved down into
+                # a trough drew a fully subtropical-coloured axis through
+                # polar-front air, and the chart asserted a class for ground
+                # the line only passed over.
+                #
+                # jet_color_field carries one sentinel per class (AJ -40,
+                # PFJ -20, STJ 0, a confirmed superposition +20) and
+                # norm_jets/cmap_jets map those onto the same colours the
+                # class rings and the core stars use, so the axis still reads
+                # as one jet with its streaks -- it just changes colour where
+                # the air it is in changes. Where a line runs one class end to
+                # end, which is the common case, nothing about it changes.
+                #
+                # streamplot with an ARRAY colour emits one two-point segment
+                # per vertex pair with the colour array aligned 1:1, which is
+                # the same property clip_jet_axis relies on to trim per-vertex
+                # (it was written for this case and has been taking the
+                # solid-colour fallback ever since).
+                #
+                # streamplot INTERPOLATES the field along the trajectory, so a
+                # segment straddling a class boundary carries an in-between
+                # value; norm_jets quantises it back into a class bin, so the
+                # drawn colour is always one of the four. The one way that
+                # could invent a class is a boundary whose two sides sit either
+                # side of a THIRD bin -- AJ (-40) directly against STJ (0)
+                # would interpolate through the PFJ bin and paint a PFJ segment
+                # on a boundary that has no PFJ air on it. The classifier's own
+                # latitude gates make that geometry impossible (AJ needs
+                # |lat| >= 50, STJ |lat| <= 40, so the two can never be
+                # adjacent), but it is the assumption to check first if a
+                # one-segment class ever shows up somewhere absurd.
                 _axis_c = (JET_SUP_COLOR if c['superposed']
                            else JET_CLASS_COLORS[c['cls']])
                 strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
-                                     color=_axis_c,
+                                     color=jet_color_field,
+                                     cmap=cmap_jets, norm=norm_jets,
                                      linewidth=lw_dynamic, arrowsize=3.0,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
@@ -15438,8 +15499,15 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # mid-line arrows are unreliable here -- clip_jet_axis removes
                 # any that sat on a trimmed tail, leaving axes with no
                 # direction at all. See arrow_jet_axis_end.
+                # The arrow takes the class of the ground it is STANDING on,
+                # not the seed's: it marks the downstream end, which is the end
+                # most likely to have left the class it started in, and an
+                # STJ-coloured arrowhead on a PFJ-coloured tail would put the
+                # contradiction at the one place the eye goes first.
                 arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
-                                   color=_axis_c)
+                                   color=_class_color_at(_segs, grid_x, grid_y,
+                                                         cls_grid_300, _axis_c)
+                                   if not c['superposed'] else _axis_c)
                 if _segs:
                     drawn_paths[c['cls']] = np.vstack([prev] + _segs)
             if cores:
