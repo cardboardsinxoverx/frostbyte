@@ -680,3 +680,61 @@ def test_roads_is_part_of_the_cache_key(win):
     before = win.key_for("wind300")
     win.roads.setChecked(True)
     assert win.key_for("wind300") != before
+
+
+# ---------------------------------------------------------------------------
+# The loading bar
+# ---------------------------------------------------------------------------
+# Every engine already prints "PROGRESS <frac> <what it is doing>" as it works;
+# the launcher's job cards have always read those. Here they were being thrown
+# at a text label, so a click looked like a frozen pane for ninety seconds.
+def test_the_bar_appears_on_dispatch_not_on_the_first_progress_line(win):
+    """The first PROGRESS line can be twenty seconds in -- a model fetch
+    happens before there is anything to report -- and an empty pane for those
+    twenty seconds is the frozen look the bar exists to remove."""
+    assert win.bar.isHidden()
+    click(win, "500 mb Vorticity")
+    assert not win.bar.isHidden()
+    assert win.bar.value() == 0
+    assert "Drawing" in win.status.text()
+
+
+def test_progress_lines_drive_the_bar(win):
+    click(win, "500 mb Vorticity")
+    log = win.calls[-1][2]
+    log("PROGRESS 0.250 Fetching RAP 300 mb\n")
+    assert win.bar.value() == 250
+    assert "Fetching RAP" in win.status.text()
+    log("PROGRESS 0.800 Contouring isotachs\n")
+    assert win.bar.value() == 800
+
+
+def test_the_bar_ignores_everything_that_is_not_progress(win):
+    click(win, "500 mb Vorticity")
+    log = win.calls[-1][2]
+    log("PROGRESS 0.500 halfway\n")
+    log("some ordinary line the engine printed\n")
+    log("PROGRESS notanumber oops\n")
+    assert win.bar.value() == 500, "a non-progress line moved the bar"
+
+
+@pytest.mark.parametrize("finish_it", [
+    lambda w: w.calls[-1][1]([Page(plt.figure(), title="x")]),   # success
+    lambda w: w.calls[-1][1]([]),                                # drew nothing
+    lambda w: w.calls[-1][3]("boom"),                            # failed
+])
+def test_every_ending_puts_the_bar_away(finish_it, win):
+    click(win, "500 mb Vorticity")
+    assert not win.bar.isHidden()
+    finish_it(win)
+    assert win.bar.isHidden(), "the bar outlived the render"
+
+
+def test_a_cached_chart_shows_no_bar_at_all(win):
+    """Instant is instant; a bar that flashes is worse than none."""
+    click(win, "500 mb Vorticity")
+    finish(win, "500 mb Vorticity")
+    win._active = None
+    click(win, "500 mb Vorticity")
+    assert win.bar.isHidden()
+    assert "cached" in win.status.text()

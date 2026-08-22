@@ -65,7 +65,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QStackedWidget, QSizePolicy,
-                             QCheckBox, QFrame)
+                             QCheckBox, QFrame, QProgressBar)
 
 from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
 
@@ -449,7 +449,20 @@ class MesoPanel(QWidget):
         lay.setContentsMargins(4, 0, 4, 0)
         self.status = QLabel("")
         self.status.setObjectName("Muted")
-        lay.addWidget(self.status, 1)
+        lay.addWidget(self.status)
+        # The bar the engines already know how to drive. Every product prints
+        # "PROGRESS <frac> <what it is doing>" as it works -- the job cards on
+        # the launcher have always read those. Here they were being thrown at
+        # a text label, so a click looked like a frozen pane for ninety
+        # seconds with an occasional line change. Same stream, shown as motion.
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        self.bar.setFixedWidth(220)
+        self.bar.setVisible(False)
+        lay.addWidget(self.bar)
+        lay.addStretch(1)
         self.readout = QLabel("")
         self.readout.setObjectName("Muted")
         self.readout.setToolTip(
@@ -683,6 +696,7 @@ class MesoPanel(QWidget):
         if page is not None:
             self._cache.move_to_end(key)          # freshly used
             self._paint(page)
+            self._bar_stop()
             self.status.setText(f"{btn.text()} — {self._where()} (cached)")
             return
         # A user click always jumps whatever prefetch is queued: it is the one
@@ -753,6 +767,8 @@ class MesoPanel(QWidget):
             return
         self._active = key
         self._update_queue_label()
+        if key == self._want:
+            self._bar_start(self._note_for(subcommand))
         self._render(cmd,
                      lambda pages, k=key: self._done(k, pages),
                      self._on_log,
@@ -762,18 +778,51 @@ class MesoPanel(QWidget):
         # Only the progress lines are worth surfacing; the rest is the engine
         # narrating itself to a log nobody has open.
         for line in (text or "").splitlines():
-            if line.startswith("PROGRESS "):
-                bits = line.split(None, 2)
-                if len(bits) == 3 and self._active == self._want:
-                    self.status.setText(bits[2])
+            if not line.startswith("PROGRESS "):
+                continue
+            bits = line.split(None, 2)
+            if len(bits) < 2 or self._active != self._want:
+                continue
+            try:
+                frac = max(0.0, min(1.0, float(bits[1])))
+            except ValueError:
+                continue
+            self.bar.setVisible(True)
+            self.bar.setValue(int(frac * 1000))
+            if len(bits) == 3:
+                self.status.setText(bits[2])
+
+    def _bar_start(self, note):
+        """Show the bar at zero for a render that has just been dispatched.
+
+        Deliberately shown BEFORE the engine says anything. The first PROGRESS
+        line can be twenty seconds in -- a model fetch happens before there is
+        anything to report -- and an empty pane for those twenty seconds is
+        exactly the frozen look the bar exists to remove."""
+        self.bar.setVisible(True)
+        self.bar.setValue(0)
+        self.status.setText(f"Drawing {note} \u2026")
+
+    def _bar_stop(self):
+        self.bar.setVisible(False)
+        self.bar.setValue(0)
 
     def _mark_warm(self, key):
         if self._warm_key is not None and key == self._warm_key:
             self._warm_done = True
 
+    def _note_for(self, subcommand):
+        for btns in self.buttons.values():
+            for b in btns:
+                if b.subcommand == subcommand:
+                    return f"{b.text()} \u2014 {self._where()}"
+        return self._where()
+
     def _done(self, key, pages):
         self._active = None
         self._mark_warm(key)
+        if key == self._want:
+            self._bar_stop()
         if pages:
             self._store(key, pages[0])
             if key == self._want:
@@ -788,6 +837,8 @@ class MesoPanel(QWidget):
     def _failed(self, key, msg):
         self._active = None
         self._mark_warm(key)
+        if key == self._want:
+            self._bar_stop()
         if key == self._want:
             tail = str(msg).strip().splitlines()
             self.status.setText(f"⚠ {tail[-1][:300] if tail else 'render failed'}")
