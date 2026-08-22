@@ -1376,10 +1376,9 @@ def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
     it. Bounding the hatch at ring+10 instead would routinely hatch nothing
     while still printing a number, which is worse than either.
 
-    `color` is the darkest step of the streak ramp, not a class colour: the
-    rings darken with speed and the max is the fastest thing on the chart, so
-    it is the dark end of that same ramp. The reading stays continuous instead
-    of gray rings handing over to an unrelated hue at the core.
+    `color` is the doctrine colour (JET_MAX_HATCH_COLOR), not a step on the
+    speed ramp. The rings carry speed in grayscale; the max is a NAMED feature
+    on an analysed chart and is called out the way the manuals call for it.
 
     Unfilled (colors='none'), so only the hatch marks land and the wind fill,
     terrain and height contours underneath stay visible. Never fatal: on most
@@ -1398,9 +1397,9 @@ def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
         # so solid means "this is the max" without needing a legend entry.
         _edge = ax.contour(gx, gy, field, levels=[bound], colors=[color],
                            linewidths=2.6, linestyles='-', zorder=zorder + 0.06)
-        # A light casing, because the oval is now near-black: a black stroke
-        # under a black line is just a thicker black line, and the oval has to
-        # stand off the deep purple the fastest wind fill paints under it.
+        # A light casing so the oval stands off the deep purple/magenta the
+        # fastest wind fill paints under it -- the hatch colour and the fill's
+        # top end are close enough to blend without one.
         _edge.set_path_effects([pe.Stroke(linewidth=5.0, foreground='white'),
                                 pe.Normal()])
         try:                               # matplotlib >= 3.8: the set IS the artist
@@ -2622,6 +2621,15 @@ JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 # answers a different question entirely -- where the jet is and which way it
 # runs -- so it must not read as a value on that ramp.
 JET_AXIS_COLOR = '#FF2020'
+
+# Jet max hatching. Doctrine calls for purple or green, and the two services
+# taught different ones -- the Air Force one, the Marine Corps the other. The
+# MOAF publications the Weather School cites by number (MOAF-1008 / 1016 /
+# 1034 / 1045) are NOT in this repo, and a sweep of all 230 PDFs here turns up
+# no jet-max colour convention, so which of the two is the Marine answer is
+# unverified in-tree. Defaulted to purple and named so switching is one word,
+# rather than buried three call sites deep as a hex literal.
+JET_MAX_HATCH_COLOR = '#8A2BE2'        # purple; the green alternative is '#00A550'
 
 # Per-level (Pa) / per-class thresholds, all in KNOTS:
 #   mask   = minimum speed to BE that jet (membership; axis tracing floor)
@@ -15251,16 +15259,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     _cfld = np.where(cls_grid_300 == c['cls'], streak_base, np.nan)
                     _clv = (jet_streak_levels(level, c['cls'], np.nanmax(_cfld))
                             if np.isfinite(_cfld).any() else [])
-                    # The max is the fast end of the SAME grayscale ramp the
-                    # dashed rings ride: mid-gray at the bottom of the ladder,
-                    # darkening with speed, and the jet max -- being the
-                    # fastest thing on the chart -- is its darkest step. One
-                    # ramp, read continuously, instead of gray rings that stop
-                    # and hand over to an unrelated class colour at the core.
-                    _mx_gray = (streak_line_grays(_clv)[-1] if _clv
-                                else (0.05, 0.05, 0.05))
+                    # Doctrine colour, not a step on the speed ramp: the jet
+                    # max is a NAMED feature on an analysed chart, and it is
+                    # called out in the colour the manuals call for rather than
+                    # in whatever shade its speed happens to land on. See
+                    # JET_MAX_HATCH_COLOR.
                     hatch_jet_max(ax, grid_x, grid_y, _cfld, _clv, c['kt'],
-                                  _mx_gray)
+                                  JET_MAX_HATCH_COLOR)
             except Exception as _he:
                 logging.warning(f"Jet max hatching skipped: {_he}")
             for c in cores:
