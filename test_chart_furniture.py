@@ -1,0 +1,170 @@
+"""Two pieces of furniture every chart carries: the H/L stamps and the header.
+
+THE BUGS THESE PIN.
+
+1. H/L came from WPC's national ArcGIS feed, so they existed on North America,
+   at analysis time, and nowhere else. Every OCONUS region, every forecast hour
+   and every archived hour drew isobars with no centre marked on them at all.
+   mark_pressure_centers derives them from the pressure field the isobars were
+   drawn from, so they are available on every map the suite draws.
+
+   Two ways that goes wrong if written naively, both pinned below:
+     * prominence measured over the DETECTION window rejects the biggest
+       systems, because the deeper the low the wider it is and the less it
+       rises before the window ends;
+     * maximum_filter pads at the array boundary, so every corner cell is
+       trivially a local extremum and stamps an H on the map frame.
+
+2. The header put the title at the left edge and the run stamp at the right
+   with nothing measuring either, so a long title ran straight underneath the
+   stamp — and the charts with the longest names and the most sources were
+   exactly the ones that came out unreadable.
+"""
+import matplotlib
+
+matplotlib.use("Agg")
+
+import cartopy.crs as ccrs                                    # noqa: E402
+import matplotlib.pyplot as plt                               # noqa: E402
+import numpy as np                                            # noqa: E402
+import pytest                                                 # noqa: E402
+
+import fb_banner                                              # noqa: E402
+import weather_maps as wm                                     # noqa: E402
+
+
+EXTENT = [-130.0, -60.0, 25.0, 55.0]
+
+
+def pressure_field(systems, noise=0.3):
+    """A pressure grid with Gaussian systems: (lon, lat, amplitude_hPa)."""
+    lon = np.arange(EXTENT[0], EXTENT[1], 0.25)
+    lat = np.arange(EXTENT[2], EXTENT[3], 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    p = np.full(gx.shape, 1013.0)
+    for lon_c, lat_c, amp in systems:
+        d2 = ((gx - lon_c) * np.cos(np.deg2rad(lat_c))) ** 2 + (gy - lat_c) ** 2
+        p += amp * np.exp(-d2 / (2 * 6.0 ** 2))
+    if noise:
+        p += noise * np.random.default_rng(0).standard_normal(p.shape)
+    return gx, gy, p
+
+
+@pytest.fixture
+def axes():
+    fig = plt.figure()
+    ax = plt.axes(projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, ccrs.PlateCarree())
+    yield ax
+    plt.close(fig)
+
+
+def stamps(ax):
+    """The H/L texts that ended up on the axes."""
+    return [t.get_text() for t in ax.texts]
+
+
+def test_every_system_gets_its_stamp(axes):
+    gx, gy, p = pressure_field([(-105.0, 45.0, -28.0),    # deep low
+                                (-75.0, 35.0, -14.0),     # weaker low
+                                (-118.0, 32.0, +16.0)])   # high
+    assert wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT) == 3
+    kinds = sorted(t[0] for t in stamps(axes))
+    assert kinds == ["H", "L", "L"]
+
+
+def test_a_broad_low_is_not_rejected_by_its_own_width(axes):
+    """Prominence measured over the DETECTION window threw away exactly the
+    systems that matter: a wide low rises barely 1 hPa before a 5-deg window
+    ends. The prominence radius has to be wider than the detection radius."""
+    gx, gy, p = pressure_field([(-95.0, 40.0, -14.0)])
+    assert wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT) == 1
+    assert wm.HL_PROM_DEG > wm.HL_NEIGH_DEG
+
+
+def test_nothing_is_stamped_on_the_frame(axes):
+    """maximum_filter pads the array, so the corners are free local extrema."""
+    gx, gy, p = pressure_field([(-105.0, 45.0, -28.0)])
+    wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT)
+    for t in axes.texts:
+        lon, lat = t.get_position()
+        assert EXTENT[0] + wm.HL_EDGE_DEG <= lon <= EXTENT[1] - wm.HL_EDGE_DEG
+        assert EXTENT[2] + wm.HL_EDGE_DEG <= lat <= EXTENT[3] - wm.HL_EDGE_DEG
+
+
+def test_a_flat_field_stamps_nothing(axes):
+    """Without a prominence bar, whichever cell holds the rounding error wins
+    an H — a chart asserting a centre where there is no system."""
+    gx, gy, p = pressure_field([], noise=0.05)
+    assert wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT) == 0
+
+
+def test_one_system_gets_one_stamp(axes):
+    """A single low is one centre however lumpy its grid is."""
+    gx, gy, p = pressure_field([(-100.0, 40.0, -30.0)], noise=1.0)
+    assert wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT) == 1
+
+
+def test_the_stamp_carries_the_central_value(axes):
+    gx, gy, p = pressure_field([(-100.0, 40.0, -30.0)], noise=0.0)
+    wm.mark_pressure_centers(axes, gx, gy, p, extent=EXTENT)
+    kind, value = stamps(axes)[0].split("\n")
+    assert kind == "L"
+    assert abs(int(value) - 983) <= 2, "the value is not the centre's pressure"
+
+
+def test_it_never_raises(axes):
+    """It runs inside the draw path of every surface product. A chart with no
+    H/L is a far better outcome than no chart."""
+    gx, gy, p = pressure_field([(-100.0, 40.0, -30.0)])
+    assert wm.mark_pressure_centers(axes, gx, gy, None, extent=EXTENT) == 0
+    assert wm.mark_pressure_centers(axes, gx, gy, np.full(p.shape, np.nan),
+                                    extent=EXTENT) == 0
+    assert wm.mark_pressure_centers(axes, gx, gy, p[:3, :3], extent=EXTENT) == 0
+
+
+# ---------------------------------------------------------------------------
+# The header row
+# ---------------------------------------------------------------------------
+LONG_TITLE = ("United States Overview Surface Analysis — MSLP, Temperature "
+              "& Winds (GFS/ICON Blend)")
+BUSY_STAMP = "RAP RUN 07Z · ICON RUN 06Z · NDBC BUOY · METAR"
+
+
+def header(figwidth, title=LONG_TITLE, stamp=BUSY_STAMP):
+    """Draw the header and return (title_box, stamp_box) in figure fractions."""
+    fig = plt.figure(figsize=(figwidth, 6))
+    ax = fig.add_axes([0.06, 0.16, 0.88, 0.75])
+    ax.set_visible(True)
+    fb_banner.draw_lite_banner(fig, title, "22 August 2026 10:45Z",
+                               0.06, 0.94, stamp=stamp)
+    r = fig.canvas.get_renderer()
+    inv = fig.transFigure.inverted()
+    out = []
+    for t in fig.texts:
+        bb = t.get_window_extent(renderer=r)
+        out.append((inv.transform((bb.x0, 0))[0],
+                    inv.transform((bb.x1, 0))[0], t))
+    plt.close(fig)
+    return out
+
+
+@pytest.mark.parametrize("figwidth", [18, 14, 12, 9])
+def test_the_title_never_runs_under_the_stamp(figwidth):
+    (t0, t1, _title), (s0, _s1, _stamp) = header(figwidth)
+    assert t1 <= s0, f"title overruns the run stamp at {figwidth} in"
+
+
+def test_a_short_title_is_left_alone(axes):
+    """The fit is a rescue, not a policy: a title that already fits keeps the
+    size every other chart uses."""
+    (_t0, _t1, title), _stamp = header(18, title="500 mb Wind")
+    assert title.get_fontsize() == pytest.approx(min(13.0, 0.72 * 18))
+    assert "…" not in title.get_text()
+
+
+def test_an_impossible_title_is_trimmed_not_overlapped():
+    """Past the font floor the honest move is to admit the row is full."""
+    (_t0, t1, title), (s0, _s1, _stamp) = header(9, title="Analysis " * 40)
+    assert t1 <= s0
+    assert title.get_text().endswith("…")

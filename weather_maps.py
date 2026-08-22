@@ -3490,7 +3490,7 @@ def fetch_and_plot_wpc_fronts(ax, extent):
     if ANALYSIS_DT is not None:
         logging.info("WPC fronts skipped: the drawn-front feed is "
                      "current-issuance only, no archive at past hours.")
-        return
+        return 0
     if FORECAST_HOUR > 0:
         # Same reason in the other direction: the feed is valid NOW, so
         # stamping it on an F096 frame draws today's fronts over next
@@ -3673,6 +3673,130 @@ def _add_black_outline_to_icon(img_arr, thickness=3):
     return out
 
 
+# Pressure-centre stamps, DERIVED from the pressure field the chart already
+# drew its isobars from. The WPC feed below is a national product, current
+# issuance only -- so it is North America, at analysis time, and nowhere else:
+# every OCONUS region, every forecast hour and every archived hour had isobars
+# with no H or L on them at all. This finds them in the grid instead, so the
+# stamps are available on every map the suite draws.
+#
+# Knobs, all in the units they are argued in:
+#   NEIGH_DEG   size of the local-extremum window. 5 deg is about the smallest
+#               separation at which two synoptic centres are separate systems
+#               rather than one lumpy one.
+#   PROM_HPA    how far the centre has to stand out from the air around it.
+#               Without it, a flat high-pressure sheet stamps an H on whatever
+#               cell happens to hold the rounding error.
+#   PROM_DEG    the radius that "around it" is measured over, and it has to be
+#               WIDER than the detection window. Measured over the same 5 deg,
+#               a broad synoptic low rises only ~1 hPa before the window ends
+#               and the centre fails its own prominence test -- the deeper the
+#               system, the wider it is, so the small window rejects exactly
+#               the centres that matter most.
+#   SEP_DEG     minimum spacing between kept stamps, strongest first.
+#   EDGE_DEG    how far inside the frame a centre has to be. maximum_filter
+#               pads the array at the boundary, so EVERY corner cell is
+#               trivially a local extremum and stamps an H or an L on the map
+#               frame. A centre nearer the edge than this also cannot be shown
+#               to be closed, which is the same reason a hand analyst does not
+#               label one there.
+HL_NEIGH_DEG = 5.0
+HL_PROM_DEG = 12.0
+HL_PROM_HPA = 2.0
+HL_SEP_DEG = 6.0
+HL_EDGE_DEG = 3.0
+HL_COLORS = {'L': '#FF3B30', 'H': '#2E7DFF'}   # the classic red L / blue H
+
+
+def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None,
+                          neigh_deg=HL_NEIGH_DEG, prom_hpa=HL_PROM_HPA,
+                          prom_deg=HL_PROM_DEG, sep_deg=HL_SEP_DEG,
+                          edge_deg=HL_EDGE_DEG, fontsize=15, zorder=16.0,
+                          value=True):
+    """Stamp H/L at the highs and lows of a pressure field. Returns the count.
+
+    Local extrema of the smoothed field, filtered by PROMINENCE against a
+    WIDER window than the one they were detected in (a centre has to stand out
+    from the air around it, or a flat ridge stamps an H on a rounding error --
+    but measured over the detection window a broad low never rises far enough
+    to clear the bar, so the test would throw away the biggest systems), then
+    thinned strongest-first so two stamps never crowd one system.
+
+    The value goes under the glyph in whole hPa, which is what a forecaster
+    reads off an analysis. Anchors are registered so the city labels dodge the
+    stamps, same as they dodge the jet-max stars.
+
+    Never raises: it runs inside the draw path of every surface product, and a
+    chart with no H/L on it is a far better outcome than no chart."""
+    try:
+        from scipy.ndimage import maximum_filter, minimum_filter
+        if mslp_hpa is None:
+            return 0
+        p = np.asarray(mslp_hpa, dtype=float)
+        if not np.isfinite(p).any():
+            return 0
+        if extent is None:
+            extent = EXTENT
+        lat1, lon1 = grid_y[:, 0], grid_x[0, :]
+        d_deg = 0.5 * (abs(float(np.nanmean(np.diff(lat1)))) +
+                       abs(float(np.nanmean(np.diff(lon1)))))
+        if not np.isfinite(d_deg) or d_deg <= 0:
+            return 0
+        # Smooth before hunting extrema: an unsmoothed analysis grid carries
+        # gridpoint-scale noise that produces a dozen "centres" inside one low.
+        ps = gaussian_filter(np.nan_to_num(p, nan=float(np.nanmean(p))),
+                             sigma=max(1.0, 1.0 / d_deg))
+        n = max(int(round(neigh_deg / d_deg)), 3)
+        m = max(int(round(prom_deg / d_deg)), n + 2)
+        hi = (maximum_filter(ps, size=n) == ps)
+        lo = (minimum_filter(ps, size=n) == ps)
+        rim_hi = maximum_filter(ps, size=m)
+        rim_lo = minimum_filter(ps, size=m)
+
+        cand = []
+        for kind, sel in (('H', hi), ('L', lo)):
+            for j, i in zip(*np.where(sel)):
+                lon_v, lat_v = float(grid_x[j, i]), float(grid_y[j, i])
+                if not (extent[0] + edge_deg <= lon_v <= extent[1] - edge_deg and
+                        extent[2] + edge_deg <= lat_v <= extent[3] - edge_deg):
+                    continue
+                v = float(ps[j, i])
+                prom = (v - float(rim_lo[j, i])) if kind == 'H' \
+                    else (float(rim_hi[j, i]) - v)
+                if not np.isfinite(prom) or prom < prom_hpa:
+                    continue
+                cand.append({'kind': kind, 'lon': lon_v, 'lat': lat_v,
+                             'val': v, 'prom': prom})
+
+        cand.sort(key=lambda c: -c['prom'])
+        kept = []
+        for c in cand:
+            if any(np.hypot((c['lon'] - k['lon']) *
+                            np.cos(np.deg2rad(0.5 * (c['lat'] + k['lat']))),
+                            c['lat'] - k['lat']) < sep_deg for k in kept):
+                continue
+            kept.append(c)
+
+        for c in kept:
+            txt = c['kind'] + (f"\n{int(round(c['val']))}" if value else '')
+            ax.text(c['lon'], c['lat'], txt, color=HL_COLORS[c['kind']],
+                    fontsize=fontsize, fontweight='bold', ha='center',
+                    va='center', linespacing=0.95, zorder=zorder,
+                    clip_on=True, transform=ccrs.PlateCarree(),
+                    path_effects=[pe.withStroke(linewidth=2.4,
+                                                foreground='black'),
+                                  pe.Normal()])
+        register_label_anchors((c['lon'], c['lat']) for c in kept)
+        if kept:
+            print(f"• Pressure centres from the field: "
+                  f"{sum(1 for c in kept if c['kind'] == 'H')} H, "
+                  f"{sum(1 for c in kept if c['kind'] == 'L')} L")
+        return len(kept)
+    except Exception as e:
+        logging.warning(f"Pressure-centre stamps skipped ({e})")
+        return 0
+
+
 def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     """
     Fetches NWS High/Low Pressure Centers via ArcGIS API and plots them.
@@ -3688,14 +3812,14 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     if ANALYSIS_DT is not None:
         logging.info("WPC pressure centers skipped: the drawn H/L feed is "
                      "current-issuance only, no archive at past hours.")
-        return
+        return 0
     if FORECAST_HOUR > 0:
         # The H/L are analysis-time centers; the model's own forecast lows
         # are already in the isobars on a forecast frame, and these would
         # sit wherever the systems WERE.
         logging.info(f"WPC pressure centers skipped at F{FORECAST_HOUR:03d}: "
                      f"the drawn H/L are valid at analysis time.")
-        return
+        return 0
     logging.info("Fetching WPC Pressure Centers (ArcGIS Source)...")
     print("\n--- FETCHING PRESSURE CENTERS (WPC) ---")
     
@@ -3738,7 +3862,7 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
 
     if not all_gdfs:
         print("❌ No pressure centers found.")
-        return
+        return 0
 
     full_gdf = pd.concat(all_gdfs, ignore_index=True)
     
@@ -3757,7 +3881,7 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
     
     if full_gdf.empty:
         print("• No systems inside map boundary.")
-        return
+        return 0
 
     pressure_tree = None
     p_vals = None
@@ -3870,6 +3994,10 @@ def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
         # Same NOAA vector service as the fronts (natl_fcst_wx_chart), so it is
         # the same WPC surface analysis on the chip — one entry, not two.
         fb_banner.note_source('WPC SFC ANALYSIS')
+    # The COUNT, so a caller can fall back to mark_pressure_centers when this
+    # drew nothing -- which is every OCONUS region (WPC is a national product),
+    # every forecast hour and every archived hour (the returns above).
+    return count
 
 
 # ====================================================================
@@ -9873,7 +10001,14 @@ def generate_mslp_temp_map():
 
     try:
         pressure_pack = (grid_y, grid_x, g_p)
-        fetch_and_plot_wpc_pressure_centers(ax, EXTENT, pressure_data=pressure_pack)
+        # WPC's hand-analysed centres where they exist -- North America, at
+        # analysis time. Everywhere and everywhen else (every OCONUS region,
+        # every forecast hour, every archived hour) that call returns 0 and the
+        # centres come out of the pressure field the isobars were just drawn
+        # from, so no chart is left with isobars and no H or L on them.
+        if not fetch_and_plot_wpc_pressure_centers(ax, EXTENT,
+                                                   pressure_data=pressure_pack):
+            mark_pressure_centers(ax, grid_x, grid_y, g_p)
     except Exception as e:
         logging.error(f"Failed to plot WPC Pressure Centers on Surface Map: {e}")
 
@@ -10011,6 +10146,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
             # highs, so the one shared range covers every basin this renderer
             # serves (CONUS analysis + all OCONUS GFS adapters).
             draw_isobars(ax, grid_x, grid_y, mslp, np.arange(920, 1064, 4), fmt='%d mb')
+            mark_pressure_centers(ax, grid_x, grid_y, mslp)
 
         # Dewpoint product: overlay hairline dashed contours of the dewpoint
         # fill itself (as the SST chart contours its SST), every 2 °F, tier-
@@ -10745,6 +10881,7 @@ def generate_vis_map():
         if g_p is not None:
             draw_isobars(ax, grid_x, grid_y, g_p, np.arange(920, 1064, 4),
                          fmt='%d mb')
+            mark_pressure_centers(ax, grid_x, grid_y, g_p)
         if g_u is not None and g_v is not None:
             skip = sector_barb_skip(24)
             ys = grid_y[::skip, ::skip]
@@ -11246,6 +11383,7 @@ def generate_ceil_map():
         if g_p is not None:
             draw_isobars(ax, grid_x, grid_y, g_p, np.arange(920, 1064, 4),
                          fmt='%d mb')
+            mark_pressure_centers(ax, grid_x, grid_y, g_p)
         if g_u is not None and g_v is not None:
             skip = sector_barb_skip(24)
             ys = grid_y[::skip, ::skip]
@@ -11708,6 +11846,7 @@ def render_dust_chart(f, kind, title, file_tag, run_date, src_note=None):
 
     if f.get('mslp') is not None:
         draw_isobars(ax, grid_x, grid_y, f['mslp'], np.arange(940, 1064, 4), fmt='%d mb')
+        mark_pressure_centers(ax, grid_x, grid_y, f['mslp'])
     if f.get('u') is not None and f.get('v') is not None:
         skip = sector_barb_skip(13)
         barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
@@ -16049,6 +16188,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
 
         # House white isobars over the top (draw_isobars smooths internally).
         draw_isobars(ax, grid_x, grid_y, mslp, np.arange(940, 1081, 4), fmt='%d mb')
+        mark_pressure_centers(ax, grid_x, grid_y, mslp)
 
         # H/L pressure centers straight from the field: local extrema of the
         # SAME smoothed surface draw_isobars contours, so the symbols always sit

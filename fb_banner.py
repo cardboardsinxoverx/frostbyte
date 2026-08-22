@@ -113,6 +113,60 @@ def lite():
 LITE_BAND = 0.055
 
 
+def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0):
+    """Keep the title clear of the run stamp on the same row.
+
+    The two were placed left-aligned at x0 and right-aligned at x1 with nothing
+    measuring either, so a long title simply ran underneath the stamp -- e.g.
+    "United States Overview Surface Analysis - MSLP, Temperature & Winds
+    (GFS/ICON Blend)" printed straight through "RAP RUN 07Z - ICON RUN 06Z -
+    NDBC BUOY - METAR". The longer the product name and the more sources the
+    chart earned, the worse it got: the charts doing the most work were the
+    ones that came out unreadable.
+
+    Shrinks the TITLE only -- the stamp is short, factual and already smaller,
+    and shrinking a run time is how you get a run time nobody can read. Below
+    the floor it ellipsizes instead, because past a point a smaller font stops
+    being legible and the honest move is to admit the row is full.
+
+    Silent no-op if the backend has no renderer to measure with (the header
+    then behaves exactly as it did before this existed)."""
+    try:
+        r = fig.canvas.get_renderer()
+    except Exception:
+        return
+    inv = fig.transFigure.inverted()
+
+    def _w(t):
+        bb = t.get_window_extent(renderer=r)
+        return abs(inv.transform((bb.x1, 0))[0] - inv.transform((bb.x0, 0))[0])
+
+    try:
+        span = float(x1) - float(x0)
+        avail = span - (_w(t_right) if t_right is not None else 0.0) \
+            - gap_frac * span
+        if avail <= 0:
+            return
+        w = _w(t_title)
+        for _ in range(8):
+            if w <= avail:
+                return
+            fs = t_title.get_fontsize() * max(0.55, avail / max(w, 1e-6))
+            if fs <= floor:
+                t_title.set_fontsize(floor)
+                break
+            t_title.set_fontsize(fs)
+            w = _w(t_title)
+        # Still over at the floor: trim, with an ellipsis so it reads as
+        # trimmed rather than as a title someone forgot to finish.
+        txt = t_title.get_text()
+        while len(txt) > 6 and _w(t_title) > avail:
+            txt = txt[:-2]
+            t_title.set_text(txt.rstrip() + "\u2026")
+    except Exception:
+        return
+
+
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
                      accent=BANNER_ACCENT, top=0.995):
     """The on-screen header: a title, a valid time, and a hairline.
@@ -147,12 +201,16 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
         pass
 
     y = top - LITE_BAND * 0.62
-    fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
-             fontweight='bold', ha='left', va='center', zorder=40)
+    t_title = fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
+                       fontweight='bold', ha='left', va='center', zorder=40)
     right_bits = [b for b in ((stamp or '').strip(), (sub_text or '').strip()) if b]
+    t_right = None
     if right_bits:
-        fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
-                 fontsize=fs * 0.86, ha='right', va='center', zorder=40)
+        t_right = fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
+                           fontsize=fs * 0.86, ha='right', va='center',
+                           zorder=40)
+    # Both are placed; now make sure they do not occupy the same inch.
+    _fit_header_row(fig, t_title, t_right, x0, x1)
     # Hairline. Low alpha on purpose: it is there to separate the title from
     # the map, not to draw attention to itself.
     line = fig.add_artist(_mlines.Line2D(
