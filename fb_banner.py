@@ -25,6 +25,7 @@ import re
 import numpy as np
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
+import matplotlib.lines as _mlines
 from matplotlib.patches import FancyBboxPatch
 
 # House accent: FrostByte's GLASS_ACCENT deep-sky blue, NOT the state maps'
@@ -104,6 +105,61 @@ LITE = False
 
 def lite():
     return bool(LITE)
+
+
+# Figure-fraction the slim header occupies. fb_figcapture._reclaim_header_space
+# leaves this much when it grows the map upward, so the two agree about where
+# the top of the map is instead of the title landing on the data.
+LITE_BAND = 0.055
+
+
+def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
+                     accent=BANNER_ACCENT, top=0.995):
+    """The on-screen header: a title, a valid time, and a hairline.
+
+    The broadcast plate is right for a file that leaves the app -- it is what
+    identifies the product as ours on someone else's screen. It is wrong for a
+    chart being read INSIDE the app, where it spends the better part of an inch
+    on gloss, an emblem and a byline that the window has already established.
+
+    But "no header" was wrong too: a chart with no title is a chart you cannot
+    screenshot, cannot describe, and cannot tell apart from the one you looked
+    at thirty seconds ago. So this is the middle: one row of text, flat, no
+    plate, no emblem, no byline -- title left, valid time right, a hairline
+    under it for structure.
+
+    Aligned to the MAP's edges rather than the figure's where it can be, so the
+    title starts where the data starts. A title flush to the figure edge while
+    the map is inset by 6% reads as a mistake even when nobody can say why.
+    """
+    fw = float(fig.get_figwidth()) or 1.0
+    # One size that holds across an 18-inch product and a 6-inch inset, capped
+    # so a wide figure does not turn the title back into a headline.
+    fs = max(8.0, min(13.0, 0.72 * fw))
+    x0, x1 = float(left), float(right)
+    try:
+        boxes = [a.get_position() for a in fig.axes if a.get_visible()]
+        if boxes:
+            main = max(boxes, key=lambda p: p.width * p.height)
+            if main.width > 0.4:            # a real map, not a colorbar
+                x0, x1 = main.x0, main.x1
+    except Exception:
+        pass
+
+    y = top - LITE_BAND * 0.62
+    fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
+             fontweight='bold', ha='left', va='center', zorder=40)
+    right_bits = [b for b in ((stamp or '').strip(), (sub_text or '').strip()) if b]
+    if right_bits:
+        fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
+                 fontsize=fs * 0.86, ha='right', va='center', zorder=40)
+    # Hairline. Low alpha on purpose: it is there to separate the title from
+    # the map, not to draw attention to itself.
+    line = fig.add_artist(_mlines.Line2D(
+        [x0, x1], [y - LITE_BAND * 0.42, y - LITE_BAND * 0.42],
+        transform=fig.transFigure, color=accent, alpha=0.45, lw=0.9,
+        zorder=40))
+    return line
 
 
 def banner_enabled():
@@ -220,7 +276,8 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     bezel shrinks the banner rather than running off the figure's left edge,
     and the banner shrinks rather than overrunning `map_top`."""
     if lite():
-        return None
+        return draw_lite_banner(fig, title, sub_text, left, right,
+                                stamp=stamp, accent=accent, top=top)
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)

@@ -249,6 +249,83 @@ def test_lite_does_not_leak_when_a_render_blows_up():
     assert fb_banner.LITE is False and fb_watermark.LITE is False
 
 
+def test_the_wheel_zooms_the_MAP_not_the_whole_picture():
+    """The gesture must change the geography under the frame, never the size of
+    the picture. If it scaled the figure instead, the colorbar and legend would
+    grow with it and the chart would just become a bigger version of itself --
+    which is what the scroll area used to do with a wheel notch."""
+    import cartopy.crs as _ccrs
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=_ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=_ccrs.PlateCarree())
+    cb = fig.add_axes([0.10, 0.06, 0.80, 0.03])
+    IV.enable_map_navigation(ax)
+    before = dict(size=tuple(fig.get_size_inches()), dpi=fig.get_dpi(),
+                  map_box=ax.get_position().bounds,
+                  cbar_box=cb.get_position().bounds,
+                  cbar_xlim=cb.get_xlim())
+    span0 = ax.get_xlim()[1] - ax.get_xlim()[0]
+    for _ in range(3):
+        fire(ax, fig.canvas, "scroll_event", -95, 38, scroll="up")
+    assert ax.get_xlim()[1] - ax.get_xlim()[0] < span0 / 1.5, "the map did not zoom"
+    assert tuple(fig.get_size_inches()) == before["size"], "the FIGURE resized"
+    assert fig.get_dpi() == before["dpi"], "the figure was rescaled"
+    # approx, not equality: cartopy re-runs apply_aspect on every draw, so the
+    # box comes back differing in the last bit. A last-bit wobble is not the
+    # figure being rescaled; a real rescale moves it by percent.
+    assert ax.get_position().bounds == pytest.approx(before["map_box"], abs=1e-9), \
+        "the map box moved"
+    assert cb.get_position().bounds == pytest.approx(before["cbar_box"], abs=1e-9), \
+        "the colorbar moved"
+    assert cb.get_xlim() == before["cbar_xlim"], "the colorbar rescaled"
+    plt.close(fig)
+
+
+def test_lite_mode_still_titles_the_chart():
+    """No plate, but a title. A chart with no title cannot be screenshotted,
+    described, or told apart from the one you looked at thirty seconds ago."""
+    fig = plt.figure(figsize=(18, 11))
+    fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    fb_banner.LITE = True
+    try:
+        fb_banner.draw_banner(fig, "500-hPa Vorticity", "22 Aug 2026 12Z",
+                              0.0, 1.0, stamp="RAP RUN 12Z")
+        texts = [t.get_text() for t in fig.texts]
+        assert any("500-hPa Vorticity" in t for t in texts)
+        assert any("RAP RUN 12Z" in t for t in texts)
+        # ...and none of the print furniture came with it.
+        assert not any("created by" in t for t in texts)
+        assert len(fig.texts) <= 2, f"lite header drew extra furniture: {texts}"
+    finally:
+        fb_banner.LITE = False
+        plt.close(fig)
+
+
+def test_the_lite_title_lines_up_with_the_map():
+    """Aligned to the map's edges, not the figure's. A title flush to the
+    figure edge while the map is inset reads as a mistake."""
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    fb_banner.LITE = True
+    try:
+        fb_banner.draw_banner(fig, "Title", "sub", 0.0, 1.0)
+        left = [t for t in fig.texts if t.get_text() == "Title"][0]
+        assert left.get_position()[0] == pytest.approx(ax.get_position().x0)
+    finally:
+        fb_banner.LITE = False
+        plt.close(fig)
+
+
+def test_the_reclaim_leaves_room_for_the_lite_title():
+    """The two numbers have to agree or the title lands on the data."""
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])
+    fig.add_axes([0.10, 0.06, 0.80, 0.03])
+    fb_figcapture._reclaim_header_space(fig)
+    assert ax.get_position().y1 <= 1.0 - fb_banner.LITE_BAND
+    plt.close(fig)
+
+
 def test_the_furniture_actually_stops_drawing_in_lite_mode():
     fig = plt.figure(figsize=(6, 4))
     fb_banner.LITE = fb_watermark.LITE = True
@@ -272,7 +349,9 @@ def test_the_map_grows_into_the_vacated_header_strip():
     ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])     # the products' own rect
     cb = fig.add_axes([0.10, 0.06, 0.80, 0.03])       # colorbar beneath it
     fb_figcapture._reclaim_header_space(fig)
-    assert ax.get_position().y1 > 0.95
+    # Grows, but stops short of the top: the slim title needs that band.
+    assert ax.get_position().y1 > 0.93
+    assert ax.get_position().y1 <= 1.0 - fb_banner.LITE_BAND
     assert cb.get_position().y1 == pytest.approx(0.09), "the colorbar moved"
     # Only UP: an equal-aspect map must keep its horizontal framing.
     assert ax.get_position().x0 == pytest.approx(0.085)

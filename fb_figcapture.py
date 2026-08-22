@@ -309,9 +309,18 @@ def _reclaim_header_space(fig):
                 continue
             if other.get_position().y1 > top_band:
                 return                     # something lives up there
-        # Leave a hairline margin so a title or tick label at the very top of
-        # the map is not flush against the figure edge.
-        main.set_position([pos.x0, pos.y0, pos.width, (1.0 - 0.012) - pos.y0])
+        # Leave room for the slim lite header (title + valid time + hairline).
+        # fb_banner owns that number, so the two cannot drift apart and put the
+        # title on top of the data.
+        try:
+            import fb_banner
+            band = float(fb_banner.LITE_BAND)
+        except Exception:
+            band = 0.055
+        top = 1.0 - band - 0.008
+        if top <= pos.y1:
+            return                         # nothing left to reclaim
+        main.set_position([pos.x0, pos.y0, pos.width, top - pos.y0])
     except Exception:
         pass
 
