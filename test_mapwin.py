@@ -930,7 +930,7 @@ def test_the_bar_appears_on_dispatch_not_on_the_first_progress_line(win):
     assert win.bar.isHidden()
     click(win, "500 mb Vorticity")
     assert not win.bar.isHidden()
-    assert win.bar.value() == 0
+    assert win.bar.maximum() == 0, "a determinate bar parked at 0 reads as hung"
     assert "Drawing" in win.status.text()
 
 
@@ -964,6 +964,39 @@ def test_every_ending_puts_the_bar_away(finish_it, win):
     assert not win.bar.isHidden()
     finish_it(win)
     assert win.bar.isHidden(), "the bar outlived the render"
+
+
+def test_the_bar_sweeps_until_the_engine_has_something_to_say(win):
+    """Busy, then real. Qt reads range (0, 0) as the indeterminate sweep."""
+    click(win, "500 mb Vorticity")
+    assert win.bar.maximum() == 0
+    win.calls[-1][2]("PROGRESS 0.400 Fetching RAP\n")
+    assert win.bar.maximum() == 1000 and win.bar.value() == 400
+
+
+def test_waiting_behind_another_render_keeps_the_bar_alive(win):
+    """You cannot cancel a render mid-flight, so a click while one is running
+    waits. The bar used to wait at a dead 0 -- progress lines belong to the
+    OTHER chart and are dropped -- for the length of a chart you are not even
+    looking at."""
+    click(win, "500 mb Vorticity")
+    finish(win, "500 mb Vorticity")          # a prefetch job is now running
+    running = win._active
+    click(win, "500 mb Wind")                # jumps the queue, but must wait
+    assert win._active is running, "the running render was not left alone"
+    assert not win.bar.isHidden(), "the bar went away while we were waiting"
+    assert win.bar.maximum() == 0, "a dead trough for the whole other render"
+    assert "Waiting" in win.status.text()
+    assert "500 mb Wind" in win.detail.text()
+
+
+def test_progress_for_a_chart_you_did_not_ask_for_does_not_move_the_bar(win):
+    """60% of a prefetch is not 60% of your wait."""
+    click(win, "500 mb Vorticity")
+    finish(win, "500 mb Vorticity")
+    click(win, "500 mb Wind")
+    win.calls[-1][2]("PROGRESS 0.600 Fetching something else\n")
+    assert win.bar.maximum() == 0, "someone else's progress took over the bar"
 
 
 def test_a_cached_chart_shows_no_bar_at_all(win):
@@ -1003,8 +1036,12 @@ def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
 def test_roads_shows_in_the_sources_line_only_when_on(win):
     click(win, "500 mb Vorticity")
     assert "roads" not in win.detail.text()
-    win._active = None
     win.roads.setChecked(True)
+    # Free the worker AFTER the toggle: flipping roads redraws what is on
+    # screen, so it takes the worker itself, and the next click would then be
+    # WAITING rather than dispatched -- and the detail line of a wait names
+    # what you are waiting for, not an argv.
+    win._active = None
     click(win, "500 mb Wind")
     assert "roads" in win.detail.text()
 

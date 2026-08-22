@@ -383,6 +383,7 @@ class MesoPanel(QWidget):
         root.addWidget(self._build_timebar())
         root.addWidget(self._build_categories())
         root.addWidget(self._build_status())
+        root.addWidget(self._build_progress())
         root.addWidget(self._build_map(), 1)
 
         # Signals last, and deliberately so. Building the tabs fires
@@ -615,6 +616,31 @@ class MesoPanel(QWidget):
         self.buttons["Surface"].append(self._mideast_btn)
         return self.tabs
 
+    def _build_progress(self):
+        """The render progress bar: full width, directly over the chart.
+
+        The engines already print "PROGRESS <frac> <what it is doing>" as they
+        work and the launcher's job cards have always read them; this shows the
+        same stream as motion, because a click used to look like a frozen pane
+        for ninety seconds with an occasional line change.
+
+        It was 220x6 px tucked in the status strip beside four other labels --
+        the size of a decoration, in the corner where you are not looking. It
+        spans the pane now and sits against the top of the chart, which is
+        where your eyes already are while you wait for one.
+
+        Starts INDETERMINATE. The first PROGRESS line can be twenty seconds in
+        -- a model fetch happens before there is anything to report -- and a
+        determinate bar parked at 0 for twenty seconds is exactly the hung look
+        this exists to remove. It sweeps until the engine has something to say,
+        then switches to real progress (see _bar_busy / _on_log)."""
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        self.bar.setVisible(False)
+        return self.bar
+
     def _build_status(self):
         bar = QFrame()
         lay = QHBoxLayout(bar)
@@ -622,18 +648,6 @@ class MesoPanel(QWidget):
         self.status = QLabel("")
         self.status.setObjectName("Muted")
         lay.addWidget(self.status)
-        # The bar the engines already know how to drive. Every product prints
-        # "PROGRESS <frac> <what it is doing>" as it works -- the job cards on
-        # the launcher have always read those. Here they were being thrown at
-        # a text label, so a click looked like a frozen pane for ninety
-        # seconds with an occasional line change. Same stream, shown as motion.
-        self.bar = QProgressBar()
-        self.bar.setRange(0, 1000)
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(6)
-        self.bar.setFixedWidth(220)
-        self.bar.setVisible(False)
-        lay.addWidget(self.bar)
         lay.addStretch(1)
         self.detail = QLabel("")
         self.detail.setObjectName("Muted")
@@ -980,6 +994,12 @@ class MesoPanel(QWidget):
         self._queue.appendleft(key)
         self.status.setText(f"Drawing {btn.text()} — {self._where()} …")
         self._pump()
+        # _pump starts it only if the worker was free. If it was not, this
+        # click is now QUEUED behind a render it cannot cancel, and saying
+        # "Drawing" over a hidden bar is the pane claiming to work on something
+        # it has not started.
+        if self._active != key:
+            self._bar_waiting(btn.text())
 
     def _where(self):
         bits = [self._region()]
@@ -1076,6 +1096,11 @@ class MesoPanel(QWidget):
         self._update_queue_label()
         if key == self._want:
             self._bar_start(self._note_for(subcommand), cmd)
+        elif self._want is not None and self._want not in self._cache:
+            # A job that is not the one you are waiting for just took the
+            # worker. Same story as a click landing mid-render: say what is in
+            # front of you rather than showing a stalled bar.
+            self._bar_waiting(self._note_for(self._want[2]))
         self._render(cmd,
                      lambda pages, k=key: self._done(k, pages),
                      self._on_log,
@@ -1088,16 +1113,53 @@ class MesoPanel(QWidget):
             if not line.startswith("PROGRESS "):
                 continue
             bits = line.split(None, 2)
-            if len(bits) < 2 or self._active != self._want:
+            if len(bits) < 2:
+                continue
+            if self._active != self._want:
+                # Progress for a chart nobody asked to see. Its VALUE is not
+                # ours to show -- 60% of a prefetch is not 60% of your wait --
+                # but the sweep stays up so the pane reads as working.
                 continue
             try:
                 frac = max(0.0, min(1.0, float(bits[1])))
             except ValueError:
                 continue
-            self.bar.setVisible(True)
-            self.bar.setValue(int(frac * 1000))
+            self._bar_progress(frac)
             if len(bits) == 3:
                 self.detail.setText(f"{int(frac * 100)}%  \u00b7  {bits[2]}")
+
+    def _bar_busy(self):
+        """Indeterminate sweep: something is happening, nobody can say how far.
+
+        Qt reads range (0, 0) as busy. Used before the engine's first PROGRESS
+        line, and for the whole time you are waiting behind a render that is
+        not yours -- both are stretches where the honest answer is "working",
+        and a determinate bar can only answer that with a 0 that looks broken.
+        """
+        self.bar.setRange(0, 0)
+        self.bar.setVisible(True)
+
+    def _bar_progress(self, frac):
+        """Real progress, from the engine's own PROGRESS stream."""
+        if self.bar.maximum() == 0:          # leaving the busy sweep
+            self.bar.setRange(0, 1000)
+        self.bar.setVisible(True)
+        self.bar.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+
+    def _bar_waiting(self, wanted_note):
+        """You asked for a chart while another render was already in flight.
+
+        A render cannot be cancelled mid-flight, so the chart you clicked
+        waits -- and the bar used to wait with it, parked at 0, taking no
+        progress lines (those belong to the OTHER job and _on_log drops them).
+        A dead trough for the length of a chart you are not even looking at,
+        which is indistinguishable from a hang. Sweep, and say what for."""
+        if self._active is None:
+            return
+        self._bar_busy()
+        self.status.setText(
+            f"Waiting for {self._note_for(self._active[2])} to finish \u2026")
+        self.detail.setText(f"then {wanted_note}")
 
     def _bar_start(self, note, cmd=None):
         """Show the bar at zero for a render that has just been dispatched.
@@ -1113,8 +1175,7 @@ class MesoPanel(QWidget):
         both on one label meant the first PROGRESS line erased the answer to
         "what am I even waiting for".
         """
-        self.bar.setVisible(True)
-        self.bar.setValue(0)
+        self._bar_busy()
         self.status.setText(f"Drawing {note} \u2026")
         self.detail.setText(self._sources_for(cmd))
 
@@ -1137,6 +1198,7 @@ class MesoPanel(QWidget):
 
     def _bar_stop(self):
         self.bar.setVisible(False)
+        self.bar.setRange(0, 1000)
         self.bar.setValue(0)
         self.detail.setText("")
 
@@ -1165,6 +1227,12 @@ class MesoPanel(QWidget):
             self.status.setText(
                 "⚠ That parameter doesn't draw its own figure — it fetches a "
                 "finished chart. Run it from the Regional Maps tab instead.")
+        if key == self._want:
+            # The wait is OVER, however it ended. Leaving _want set meant the
+            # next queued job saw an outstanding request it could never
+            # satisfy and put the bar back up as "waiting for ..." over a
+            # status line that had just explained what went wrong.
+            self._want = None
         self._pump()
 
     def _failed(self, key, msg):
@@ -1183,6 +1251,7 @@ class MesoPanel(QWidget):
         if key == self._want:
             self._bar_stop()
             self.status.setText(f"⚠ {said}")
+            self._want = None          # the wait ended, badly. See _done.
         else:
             self._failures.append((key, said))
             logging.warning("mesoanalysis prefetch failed for %s: %s",
