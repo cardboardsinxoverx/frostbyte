@@ -2633,12 +2633,20 @@ JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 # Measured against the 'cool' ramp, no single hue wins everywhere: that fill is
 # BRIGHT end to end (cyan #00ffff through magenta #ff00ff), so black manages
 # 4.9:1 at worst while white falls to 1.3:1 on the cyan end and amber to 1.1:1.
-# Hue alone cannot carry it. So each class also gets a HALO in the opposite
-# tone -- JET_CLASS_HALOS -- and the contrast comes from that black/white pair
-# rather than from the line colour fighting the map. The hue is then free to do
-# the only job it needs to do, which is say WHICH jet this is.
+# Hue alone cannot carry it. So every jet line also gets a HALO, and the
+# contrast comes from that pair rather than from the line colour fighting the
+# map. The hue is then free to do the only job it needs to do, which is say
+# WHICH jet this is.
+#
+# The halo is RED on all three, which makes it a signature rather than just an
+# outline: red means "this is a jet", the fill colour says which one, and a
+# streak ring stops being confusable with the black height contours it crosses.
+# Measured against the lines it carries -- AJ white on red 3.8:1, PFJ black on
+# red 5.5:1, STJ amber on red 2.4:1. Amber is the weak one; if the STJ ever
+# reads muddy, black is the fallback for that class alone (13:1).
 JET_CLASS_COLORS = {JET_AJ: '#FFFFFF', JET_PFJ: '#101010', JET_STJ: '#FFC400'}
-JET_CLASS_HALOS = {JET_AJ: 'black', JET_PFJ: 'white', JET_STJ: 'black'}
+JET_HALO = '#FF2020'
+JET_CLASS_HALOS = {JET_AJ: JET_HALO, JET_PFJ: JET_HALO, JET_STJ: JET_HALO}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
 
 # Jet max hatching, and the label of the ring that bounds it. Doctrine calls
@@ -15068,9 +15076,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                         _is_max = bool(_m) and float(_m.group(1)) == _top_lv
                         lbl.set_color(JET_MAX_HATCH_COLOR if _is_max else _ring_c)
                         lbl.set_fontweight('bold')
-                        # Same opposite-tone rule as the rings; the green max
-                        # number takes black, which is what separates it from
-                        # the amber STJ (only 1.4:1 apart unaided).
+                        # The number wears the same red halo as its ring, so
+                        # label and line read as one object. The green max
+                        # number keeps BLACK: green on red is 1.7:1, which is
+                        # the one pairing red cannot carry.
                         lbl.set_path_effects([
                             pe.withStroke(linewidth=2.6,
                                           foreground='black' if _is_max
