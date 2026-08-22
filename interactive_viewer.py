@@ -218,6 +218,19 @@ class _FitWidthScroll(QScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setStyleSheet("background:#000000;")
 
+    def wheelEvent(self, e):
+        """Let the wheel reach the canvas when it is over a navigable map.
+
+        The canvas sits inside this scroll area, so by default a wheel notch
+        scrolls the VIEWPORT and the map never sees the event -- the zoom
+        gesture would silently scroll instead. Swallow it here whenever the
+        page has a navigable map; otherwise fall through so a tall product
+        (the cone + advisory panel) still scrolls the way it always did."""
+        if getattr(self, "_fb_navigable", False):
+            e.accept()
+            return
+        super().wheelEvent(e)
+
     def resizeEvent(self, e):
         self._fit()
         super().resizeEvent(e)
@@ -448,7 +461,7 @@ def enable_zoom_detail(ax):
 class _PageWidget(QWidget):
     """One stack page: a live Figure canvas (aspect-locked) + nav toolbar + hover
     + zoom-reveals-detail on any map axes."""
-    def __init__(self, page, parent=None):
+    def __init__(self, page, parent=None, on_pick=None, on_readout=None):
         super().__init__(parent)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
@@ -467,12 +480,23 @@ class _PageWidget(QWidget):
         self._hover_cid = None
         if page.panels:
             self._hover_cid = attach_hover_tooltips(page.fig, page.panels)
-        # Zoom-reveals-more-detail for any cartopy map axes on the page.
+        # Zoom-reveals-more-detail, and the mouse gestures, for any cartopy
+        # map axes on the page. Both hang off axes-limit changes, so they
+        # cooperate: wheeling in moves the limits, which is what makes the
+        # borders and town labels fill in.
+        navigable = False
         for gax in _iter_geoaxes(page):
             try:
                 enable_zoom_detail(gax)
             except Exception:
                 pass
+            try:
+                enable_map_navigation(gax, on_pick=on_pick,
+                                      on_readout=on_readout)
+                navigable = True
+            except Exception:
+                pass
+        self._box._fb_navigable = navigable
         self.canvas.draw_idle()
 
 
@@ -611,3 +635,241 @@ class InteractiveViewer(QDialog):
         # Tear down canvases so a re-open starts clean; keep the object for reuse.
         self._clear()
         super().closeEvent(ev)
+
+
+# ---------------------------------------------------------------------------
+# Map navigation: wheel zoom, drag pan, click, readout, measure
+# ---------------------------------------------------------------------------
+# The matplotlib toolbar can already pan and zoom, but only in MODES -- press
+# the magnifier, rubber-band a box, press it again to get out. That is fine for
+# a figure you are dissecting and wrong for a map you are reading, where you
+# want to lean on the wheel and shove the map around without ever thinking
+# about which mode you are in. The Live Sky window settled this already; this
+# is the same feel, on a matplotlib canvas instead of a hand-painted one.
+#
+# The gestures, and why they can coexist:
+#
+#   wheel            zoom about the CURSOR, not the center -- so the feature
+#                    you are pointing at stays under the pointer
+#   drag             pan
+#   click            a press that travelled <= 4 px is a CLICK, not a tiny
+#                    drag. That one rule is what lets click-for-data share the
+#                    left button with drag-to-pan (borrowed from fb_live_sky)
+#   shift + drag     measure: great-circle distance and bearing along the leg
+#   move             live lat/lon + the field value under the cursor
+#
+# Zoom and pan work by moving the axes limits, which is exactly what
+# enable_zoom_detail listens for -- so geography and town labels fill in as you
+# work the map, with no extra wiring.
+CLICK_SLOP_PX = 4.0          # a press that travels no further than this is a click
+ZOOM_STEP = 1.25             # per wheel notch
+
+
+def _lonlat_at(ax, event):
+    """(lon, lat) under a mouse event on a cartopy GeoAxes, or None."""
+    import cartopy.crs as ccrs
+    if event.inaxes is not ax or event.xdata is None:
+        return None
+    try:
+        lon, lat = ccrs.PlateCarree().transform_point(
+            event.xdata, event.ydata, ax.projection)
+    except Exception:
+        return None
+    if lon != lon or lat != lat:          # NaN off the projection's disc
+        return None
+    return lon, lat
+
+
+def _value_at(ax, event):
+    """The plotted field's value under the cursor, or None.
+
+    Asks the artists themselves via get_cursor_data, topmost first. Images and
+    pcolormesh answer; FILLED CONTOURS DO NOT -- matplotlib has no way to
+    invert a contour set back to a value, and most of these products are
+    contourf. So this returns None a lot, and the readout is written to degrade
+    to lat/lon alone rather than to pretend."""
+    best = None
+    for art in ax.get_children():
+        if not getattr(art, "get_visible", lambda: False)():
+            continue
+        getter = getattr(art, "get_cursor_data", None)
+        if getter is None:
+            continue
+        try:
+            val = getter(event)
+        except Exception:
+            continue
+        if val is not None:
+            best = val                    # later children draw on top
+    try:
+        return float(best) if best is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _great_circle(lon1, lat1, lon2, lat2):
+    """(kilometres, initial bearing degrees) between two lon/lat points."""
+    import math
+    R = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    dp = p2 - p1
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    dist = 2 * R * math.asin(min(1.0, math.sqrt(a)))
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return dist, (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _set_cursor(canvas, shape):
+    """Set the mouse cursor if this canvas is a Qt one.
+
+    enable_map_navigation is wired from the Qt page widget in normal use, but
+    the same axes can be handed a plain Agg canvas -- a headless render, or a
+    test -- and Agg has no setCursor. An unstyled cursor is not worth an
+    exception on every mouse press."""
+    setter = getattr(canvas, "setCursor", None)
+    if setter is None:
+        return
+    try:
+        setter(shape)
+    except Exception:
+        pass
+
+
+def enable_map_navigation(ax, on_pick=None, on_readout=None):
+    """Wire the gestures above onto one cartopy GeoAxes.
+
+    `on_pick(lon, lat)` fires on a click that did not travel; `on_readout(text)`
+    gets a one-line status string as the cursor moves (and None when it leaves
+    the axes). Both optional. Returns a dict of connection ids, kept on the
+    axes so nothing is garbage-collected out from under the canvas.
+
+    Fully guarded: a page whose axes cannot report a lon/lat simply gets no
+    navigation rather than a traceback on every mouse move."""
+    canvas = ax.figure.canvas
+    state = {"drag": None, "press": None, "measure": None, "line": None,
+             "label": None}
+
+    def _limits():
+        return list(ax.get_xlim()), list(ax.get_ylim())
+
+    def _clear_measure():
+        for key in ("line", "label"):
+            art = state[key]
+            if art is not None:
+                try:
+                    art.remove()
+                except Exception:
+                    pass
+                state[key] = None
+
+    def on_scroll(event):
+        if event.inaxes is not ax or event.xdata is None:
+            return
+        # Anchor on the cursor: the point under the pointer must not move, so
+        # each limit is pulled toward it by the zoom factor. Zooming about the
+        # CENTER instead is the thing that makes a map feel like it is fighting
+        # you when you are chasing a feature into a corner.
+        factor = (1.0 / ZOOM_STEP) if event.button == "up" else ZOOM_STEP
+        (x0, x1), (y0, y1) = _limits()
+        cx, cy = event.xdata, event.ydata
+        ax.set_xlim(cx + (x0 - cx) * factor, cx + (x1 - cx) * factor)
+        ax.set_ylim(cy + (y0 - cy) * factor, cy + (y1 - cy) * factor)
+        canvas.draw_idle()
+
+    def on_press(event):
+        if event.inaxes is not ax or event.button != 1:
+            return
+        state["press"] = (event.x, event.y)
+        if event.key == "shift":
+            state["measure"] = _lonlat_at(ax, event)
+            state["drag"] = None
+        else:
+            state["measure"] = None
+            state["drag"] = (event.xdata, event.ydata)
+            _set_cursor(canvas, Qt.CursorShape.ClosedHandCursor)
+
+    def on_motion(event):
+        # --- measuring ---
+        if state["measure"] is not None:
+            here = _lonlat_at(ax, event)
+            if here is None:
+                return
+            lon0, lat0 = state["measure"]
+            km, brg = _great_circle(lon0, lat0, here[0], here[1])
+            _clear_measure()
+            import cartopy.crs as ccrs
+            state["line"] = ax.plot(
+                [lon0, here[0]], [lat0, here[1]], transform=ccrs.Geodetic(),
+                color=GLASS_ACCENT, lw=1.8, zorder=60,
+                path_effects=TEXT_OUTLINE)[0]
+            state["label"] = ax.annotate(
+                f"{km:,.0f} km · {km * 0.539957:,.0f} nm · {brg:03.0f}°",
+                xy=(event.xdata, event.ydata), xycoords="data",
+                xytext=(10, 10), textcoords="offset points",
+                color="white", fontsize=9, zorder=61,
+                bbox=dict(boxstyle="round,pad=0.3", fc=GLASS_FILL,
+                          ec=GLASS_ACCENT, alpha=0.92))
+            canvas.draw_idle()
+            return
+
+        # --- panning ---
+        if state["drag"] is not None and event.xdata is not None:
+            # Move the limits by how far the CURSOR moved in data space, so the
+            # ground stays glued to the pointer.
+            dx = state["drag"][0] - event.xdata
+            dy = state["drag"][1] - event.ydata
+            (x0, x1), (y0, y1) = _limits()
+            ax.set_xlim(x0 + dx, x1 + dx)
+            ax.set_ylim(y0 + dy, y1 + dy)
+            canvas.draw_idle()
+            return
+
+        # --- readout ---
+        if on_readout is None:
+            return
+        ll = _lonlat_at(ax, event)
+        if ll is None:
+            on_readout(None)
+            return
+        lon, lat = ll
+        text = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}  "
+                f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+        val = _value_at(ax, event)
+        if val is not None:
+            text += f"   ·   {val:,.1f}"
+        on_readout(text)
+
+    def on_release(event):
+        was_measuring = state["measure"] is not None
+        press = state["press"]
+        state["drag"] = state["press"] = state["measure"] = None
+        _set_cursor(canvas, Qt.CursorShape.CrossCursor)
+        if was_measuring:
+            return                     # leave the leg on screen to read
+        if press is None or event.button != 1:
+            return
+        moved = ((event.x - press[0]) ** 2 + (event.y - press[1]) ** 2) ** 0.5
+        # A press that did not travel is a CLICK, not a very short drag. This
+        # one rule is what lets click-for-data share the left button with
+        # drag-to-pan without a modal toolbar button.
+        if moved <= CLICK_SLOP_PX and on_pick is not None:
+            ll = _lonlat_at(ax, event)
+            if ll is not None:
+                on_pick(ll[0], ll[1])
+
+    def on_leave(_event):
+        if on_readout is not None:
+            on_readout(None)
+
+    cids = {
+        "scroll": canvas.mpl_connect("scroll_event", on_scroll),
+        "press": canvas.mpl_connect("button_press_event", on_press),
+        "motion": canvas.mpl_connect("motion_notify_event", on_motion),
+        "release": canvas.mpl_connect("button_release_event", on_release),
+        "leave": canvas.mpl_connect("axes_leave_event", on_leave),
+    }
+    ax._fb_nav = (cids, state)     # keep the closures alive with the axes
+    _set_cursor(canvas, Qt.CursorShape.CrossCursor)
+    return cids

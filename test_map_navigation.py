@@ -1,0 +1,306 @@
+"""Mouse gestures on a live chart, and the lighter theme it wears in the app.
+
+THE RULES THESE PIN.
+
+1. A CLICK AND A DRAG SHARE THE LEFT BUTTON. A press that travels no further
+   than CLICK_SLOP_PX is a click; anything further is a pan. Without that one
+   rule, click-for-data and drag-to-pan cannot coexist on the same button and
+   the map needs a modal toolbar toggle, which is exactly the thing that makes
+   the matplotlib toolbar wrong for reading a map.
+
+2. THE WHEEL ZOOMS ABOUT THE CURSOR. Zooming about the CENTRE is what makes a
+   map feel like it is fighting you when you chase a feature into a corner --
+   the thing you are pointing at has to stay under the pointer.
+
+3. SHIFT+DRAG MEASURES AND MUST NOT PAN. The two gestures are one button apart,
+   so a measuring drag that also dragged the map would be unusable.
+
+4. THE WHEEL HAS TO REACH THE CANVAS. It sits inside a QScrollArea, whose
+   default behaviour is to scroll the viewport and swallow the event -- the
+   zoom gesture would silently scroll instead.
+
+5. LITE MODE IS FOR THE SCREEN ONLY, AND MUST NOT LEAK. A saved PNG is a
+   deliverable and carries its banner, emblem, byline and watermark. If LITE
+   survived a capture, the next chart SAVED from that process would come out
+   stripped of its identity -- and nothing would report it.
+"""
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import matplotlib                                        # noqa: E402
+matplotlib.use("Agg")
+import cartopy.crs as ccrs                               # noqa: E402
+import matplotlib.pyplot as plt                          # noqa: E402
+import numpy as np                                       # noqa: E402
+import pytest                                            # noqa: E402
+from matplotlib.backend_bases import MouseEvent          # noqa: E402
+from PyQt6.QtWidgets import QApplication                 # noqa: E402
+
+import fb_banner                                         # noqa: E402
+import fb_figcapture                                     # noqa: E402
+import fb_watermark                                      # noqa: E402
+import interactive_viewer as IV                          # noqa: E402
+
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+EXTENT = [-125, -66, 23, 50]
+
+
+@pytest.fixture
+def page():
+    """A PageView over a real cartopy map carrying a sampleable field."""
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    lons = np.linspace(EXTENT[0], EXTENT[1], 60)
+    lats = np.linspace(EXTENT[2], EXTENT[3], 30)
+    # Field == latitude, so a readout can be checked against the position.
+    ax.pcolormesh(lons, lats, np.outer(lats, np.ones_like(lons)),
+                  transform=ccrs.PlateCarree())
+    picked, reads = [], []
+    pv = IV.PageView(IV.Page(fig, title="t"),
+                     on_pick=lambda lo, la: picked.append((lo, la)),
+                     on_readout=reads.append)
+    pv.resize(800, 500)
+    pv.show()
+    app.processEvents()
+    yield pv, ax, picked, reads
+    plt.close(fig)
+
+
+def fire(ax, canvas, name, xd, yd, key=None, scroll="up", button=1):
+    x, y = ax.transData.transform((xd, yd))
+    e = MouseEvent(name, canvas, x, y, button=button)
+    e.inaxes, e.xdata, e.ydata, e.key = ax, xd, yd, key
+    if name == "scroll_event":
+        e.button = scroll
+    canvas.callbacks.process(name, e)
+    return e
+
+
+# ---------------------------------------------------------------------------
+# Rule 2 -- the wheel
+# ---------------------------------------------------------------------------
+def test_the_wheel_zooms(page):
+    _pv, ax, _p, _r = page
+    w0 = ax.get_xlim()[1] - ax.get_xlim()[0]
+    fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="up")
+    w1 = ax.get_xlim()[1] - ax.get_xlim()[0]
+    assert w1 < w0
+    assert w1 == pytest.approx(w0 / IV.ZOOM_STEP, rel=1e-6)
+    fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="down")
+    assert ax.get_xlim()[1] - ax.get_xlim()[0] == pytest.approx(w0, rel=1e-6)
+
+
+def test_the_wheel_zooms_about_the_cursor_not_the_centre(page):
+    """Rule 2. The point under the pointer stays under the pointer."""
+    _pv, ax, _p, _r = page
+    cx, cy = -80.0, 30.0                    # deliberately off-centre
+    fire(ax, ax.figure.canvas, "scroll_event", cx, cy, scroll="up")
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert x0 < cx < x1 and y0 < cy < y1
+    # The cursor's FRACTIONAL position in the view is what must be preserved.
+    before_frac = (cx - EXTENT[0]) / (EXTENT[1] - EXTENT[0])
+    after_frac = (cx - x0) / (x1 - x0)
+    assert after_frac == pytest.approx(before_frac, abs=1e-6)
+
+
+def test_the_scroll_area_stops_eating_the_wheel(page):
+    """Rule 4."""
+    pv, _ax, _p, _r = page
+    assert pv._box._fb_navigable is True
+
+
+# ---------------------------------------------------------------------------
+# Rule 1 -- click and drag on one button
+# ---------------------------------------------------------------------------
+def test_a_drag_pans_and_is_not_a_click(page):
+    _pv, ax, picked, _r = page
+    canvas = ax.figure.canvas
+    x0 = ax.get_xlim()[0]
+    fire(ax, canvas, "button_press_event", -95, 38)
+    fire(ax, canvas, "motion_notify_event", -90, 40)
+    fire(ax, canvas, "button_release_event", -90, 40)
+    assert ax.get_xlim()[0] != x0, "the drag did not pan"
+    assert picked == [], "a pan fired a click"
+
+
+def test_a_press_that_does_not_travel_is_a_click(page):
+    """Rule 1."""
+    _pv, ax, picked, _r = page
+    canvas = ax.figure.canvas
+    x0 = ax.get_xlim()[0]
+    fire(ax, canvas, "button_press_event", -95, 38)
+    fire(ax, canvas, "button_release_event", -95, 38)
+    assert len(picked) == 1
+    lon, lat = picked[0]
+    assert lon == pytest.approx(-95, abs=0.01)
+    assert lat == pytest.approx(38, abs=0.01)
+    assert ax.get_xlim()[0] == x0, "a click moved the map"
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 -- measuring
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("a,b,km", [
+    ((-87.63, 41.88), (-74.01, 40.71), 1145),      # Chicago -> New York
+    ((-118.24, 34.05), (-73.94, 40.67), 3940),     # LA -> New York
+    ((-157.86, 21.31), (-149.90, 61.22), 4500),    # Honolulu -> Anchorage
+])
+def test_the_measurement_is_a_real_great_circle(a, b, km):
+    got, brg = IV._great_circle(a[0], a[1], b[0], b[1])
+    assert got == pytest.approx(km, rel=0.01)
+    assert 0.0 <= brg < 360.0
+
+
+def test_shift_drag_measures_without_panning(page):
+    """Rule 3."""
+    _pv, ax, _p, _r = page
+    canvas = ax.figure.canvas
+    x0 = ax.get_xlim()[0]
+    fire(ax, canvas, "button_press_event", -87.63, 41.88, key="shift")
+    fire(ax, canvas, "motion_notify_event", -74.01, 40.71, key="shift")
+    _cids, state = ax._fb_nav
+    assert state["line"] is not None, "no measuring leg was drawn"
+    label = state["label"].get_text()
+    assert "km" in label and "nm" in label and "°" in label
+    assert ax.get_xlim()[0] == x0, "measuring panned the map"
+
+
+def test_a_measuring_drag_is_not_a_click(page):
+    _pv, ax, picked, _r = page
+    canvas = ax.figure.canvas
+    fire(ax, canvas, "button_press_event", -95, 38, key="shift")
+    fire(ax, canvas, "button_release_event", -95, 38, key="shift")
+    assert picked == []
+
+
+# ---------------------------------------------------------------------------
+# The readout
+# ---------------------------------------------------------------------------
+def test_the_readout_gives_position_and_value(page):
+    _pv, ax, _p, reads = page
+    fire(ax, ax.figure.canvas, "motion_notify_event", -95, 38)
+    text = reads[-1]
+    assert "38.00°N" in text and "95.00°W" in text
+    # The field IS the latitude, so the sampled value has to agree with it.
+    assert "37." in text or "38." in text
+
+
+def test_the_readout_degrades_to_position_where_no_artist_can_answer():
+    """Filled contours cannot report a value -- matplotlib has no way to invert
+    a contour set. The readout must say position rather than invent a number."""
+    fig = plt.figure(figsize=(6, 4))
+    ax = fig.add_subplot(projection=ccrs.PlateCarree())
+    ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
+    lons = np.linspace(EXTENT[0], EXTENT[1], 40)
+    lats = np.linspace(EXTENT[2], EXTENT[3], 20)
+    ax.contourf(lons, lats, np.outer(lats, np.ones_like(lons)),
+                transform=ccrs.PlateCarree())
+    reads = []
+    IV.enable_map_navigation(ax, on_readout=reads.append)
+    fire(ax, fig.canvas, "motion_notify_event", -95, 38)
+    assert reads[-1] is not None and "38.00°N" in reads[-1]
+    assert "·" not in reads[-1], "a value was reported for a contour set"
+    plt.close(fig)
+
+
+def test_leaving_the_axes_clears_the_readout(page):
+    _pv, ax, _p, reads = page
+    fire(ax, ax.figure.canvas, "motion_notify_event", -95, 38)
+    assert reads[-1]
+    ax.figure.canvas.callbacks.process(
+        "axes_leave_event", MouseEvent("axes_leave_event", ax.figure.canvas, 0, 0))
+    assert reads[-1] is None
+
+
+# ---------------------------------------------------------------------------
+# Rule 5 -- the lighter in-app theme
+# ---------------------------------------------------------------------------
+def test_lite_is_off_by_default():
+    """The saved PNG is the default product and keeps all its furniture."""
+    assert fb_banner.LITE is False
+    assert fb_watermark.LITE is False
+
+
+def test_capture_turns_lite_on_and_puts_it_back():
+    seen = {}
+
+    def fake_main(_argv):
+        seen["banner"] = fb_banner.LITE
+        seen["watermark"] = fb_watermark.LITE
+
+    fb_figcapture.run(fake_main, [])
+    assert seen == {"banner": True, "watermark": True}
+    assert fb_banner.LITE is False and fb_watermark.LITE is False
+
+
+def test_lite_does_not_leak_when_a_render_blows_up():
+    """Rule 5. A failed interactive render must not strip the next SAVED chart
+    of its banner -- a deliverable quietly missing its identity, reported by
+    nothing."""
+    def boom(_argv):
+        raise RuntimeError("render exploded")
+
+    with pytest.raises(RuntimeError):
+        fb_figcapture.run(boom, [])
+    assert fb_banner.LITE is False and fb_watermark.LITE is False
+
+
+def test_the_furniture_actually_stops_drawing_in_lite_mode():
+    fig = plt.figure(figsize=(6, 4))
+    fb_banner.LITE = fb_watermark.LITE = True
+    try:
+        before = len(fig.axes) + len(fig.artists) + len(fig.texts)
+        assert fb_banner.draw_top_banner(fig, "title") is None
+        assert fb_watermark.draw_dynamic_background(fig) is None
+        assert fb_banner.mark(fig) is None
+        after = len(fig.axes) + len(fig.artists) + len(fig.texts)
+        assert after == before, "lite mode still drew something"
+    finally:
+        fb_banner.LITE = fb_watermark.LITE = False
+        plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Reclaiming the strip the banner used to occupy
+# ---------------------------------------------------------------------------
+def test_the_map_grows_into_the_vacated_header_strip():
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75])     # the products' own rect
+    cb = fig.add_axes([0.10, 0.06, 0.80, 0.03])       # colorbar beneath it
+    fb_figcapture._reclaim_header_space(fig)
+    assert ax.get_position().y1 > 0.95
+    assert cb.get_position().y1 == pytest.approx(0.09), "the colorbar moved"
+    # Only UP: an equal-aspect map must keep its horizontal framing.
+    assert ax.get_position().x0 == pytest.approx(0.085)
+    assert ax.get_position().width == pytest.approx(0.855)
+    plt.close(fig)
+
+
+def test_a_product_with_something_up_there_is_left_alone():
+    """The guard that protects a hand-tuned layout from this optimization."""
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.085, 0.16, 0.855, 0.70])
+    fig.add_axes([0.10, 0.90, 0.80, 0.06])            # a panel in the strip
+    before = ax.get_position().y1
+    fb_figcapture._reclaim_header_space(fig)
+    assert ax.get_position().y1 == pytest.approx(before)
+    plt.close(fig)
+
+
+def test_a_full_frame_product_is_left_alone():
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_axes([0.05, 0.05, 0.90, 0.94])
+    before = ax.get_position().y1
+    fb_figcapture._reclaim_header_space(fig)
+    assert ax.get_position().y1 == pytest.approx(before)
+    plt.close(fig)
+
+
+def test_reclaim_never_raises():
+    """A bald strip is cosmetic; a crash in the capture path is not."""
+    fb_figcapture._reclaim_header_space(plt.figure())
+    fb_figcapture._reclaim_header_space(None)

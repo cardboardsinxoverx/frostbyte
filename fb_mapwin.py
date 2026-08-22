@@ -414,6 +414,15 @@ class MesoPanel(QWidget):
         self.status = QLabel("")
         self.status.setObjectName("Muted")
         lay.addWidget(self.status, 1)
+        self.readout = QLabel("")
+        self.readout.setObjectName("Muted")
+        self.readout.setToolTip(
+            "Position under the cursor, and the field value where the chart "
+            "can report one. Filled contours cannot \u2014 matplotlib has no way "
+            "to invert a contour set back to a number \u2014 so most products "
+            "show position alone.")
+        lay.addWidget(self.readout)
+        lay.addSpacing(12)
         self.queue_lab = QLabel("")
         self.queue_lab.setObjectName("Muted")
         lay.addWidget(self.queue_lab)
@@ -759,6 +768,24 @@ class MesoPanel(QWidget):
             except Exception:
                 pass
 
+    # -- what the mouse does on the chart ---------------------------------
+    def _on_map_click(self, lon, lat):
+        """A click that did not travel: offer the point products there.
+
+        Reuses the launcher's own menu -- GEFS plume, forecast meteogram, river
+        gauge, briefing, watch, copy -- so a point picked here behaves exactly
+        like a point picked on the Preview tab, rather than being a second,
+        subtly different way to ask the same question."""
+        menu = getattr(self._owner, "_show_point_inspect_menu", None)
+        if callable(menu):
+            menu(lat, lon)
+
+    def _on_map_readout(self, text):
+        """Live lat/lon (and the field value where an artist can report one)
+        as the cursor moves. Parked on the right of the status bar so it never
+        fights with the render/queue messages on the left."""
+        self.readout.setText(text or "")
+
     def _paint(self, page):
         """Swap the figure on screen, deleting the widget it replaces.
 
@@ -766,7 +793,8 @@ class MesoPanel(QWidget):
         leaving it parked on the stack leaks one canvas plus its event
         connections for every click."""
         old = self._page_widget
-        self._page_widget = PageView(page)
+        self._page_widget = PageView(page, on_pick=self._on_map_click,
+                                     on_readout=self._on_map_readout)
         self._page_widget._fb_page = page      # so _store knows what is visible
         self.stack.addWidget(self._page_widget)
         self.stack.setCurrentWidget(self._page_widget)
