@@ -463,6 +463,10 @@ class MesoPanel(QWidget):
         self.bar.setVisible(False)
         lay.addWidget(self.bar)
         lay.addStretch(1)
+        self.detail = QLabel("")
+        self.detail.setObjectName("Muted")
+        lay.addWidget(self.detail)
+        lay.addSpacing(10)
         self.readout = QLabel("")
         self.readout.setObjectName("Muted")
         self.readout.setToolTip(
@@ -768,7 +772,7 @@ class MesoPanel(QWidget):
         self._active = key
         self._update_queue_label()
         if key == self._want:
-            self._bar_start(self._note_for(subcommand))
+            self._bar_start(self._note_for(subcommand), cmd)
         self._render(cmd,
                      lambda pages, k=key: self._done(k, pages),
                      self._on_log,
@@ -790,22 +794,48 @@ class MesoPanel(QWidget):
             self.bar.setVisible(True)
             self.bar.setValue(int(frac * 1000))
             if len(bits) == 3:
-                self.status.setText(bits[2])
+                self.detail.setText(f"{int(frac * 100)}%  \u00b7  {bits[2]}")
 
-    def _bar_start(self, note):
+    def _bar_start(self, note, cmd=None):
         """Show the bar at zero for a render that has just been dispatched.
 
         Deliberately shown BEFORE the engine says anything. The first PROGRESS
         line can be twenty seconds in -- a model fetch happens before there is
         anything to report -- and an empty pane for those twenty seconds is
-        exactly the frozen look the bar exists to remove."""
+        exactly the frozen look the bar exists to remove.
+
+        Two lines, the way the boot window does it. The STATUS line says what
+        is being drawn and stays put for the whole render; the DETAIL line
+        carries the engine's running commentary and changes constantly. Putting
+        both on one label meant the first PROGRESS line erased the answer to
+        "what am I even waiting for".
+        """
         self.bar.setVisible(True)
         self.bar.setValue(0)
         self.status.setText(f"Drawing {note} \u2026")
+        self.detail.setText(self._sources_for(cmd))
+
+    def _sources_for(self, cmd):
+        """The engine and the arguments actually in flight, named -- the same
+        idea as the boot window's detail line, so a long wait says which model
+        and which box it is waiting on rather than just spinning."""
+        if not cmd:
+            return ""
+        bits = [os.path.basename(cmd[0])]
+        args = list(cmd[1:])
+        if args:
+            bits.append(args[0])                      # the subcommand
+        for flag in ("--model", "--sector", "--domain", "--fhr"):
+            if flag in args:
+                bits.append(f"{flag.lstrip('-')} {args[args.index(flag) + 1]}")
+        if "--no-roads" not in args:
+            bits.append("roads")
+        return "  \u00b7  ".join(bits)
 
     def _bar_stop(self):
         self.bar.setVisible(False)
         self.bar.setValue(0)
+        self.detail.setText("")
 
     def _mark_warm(self, key):
         if self._warm_key is not None and key == self._warm_key:

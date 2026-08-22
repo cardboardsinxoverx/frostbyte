@@ -720,7 +720,8 @@ def test_progress_lines_drive_the_bar(win):
     log = win.calls[-1][2]
     log("PROGRESS 0.250 Fetching RAP 300 mb\n")
     assert win.bar.value() == 250
-    assert "Fetching RAP" in win.status.text()
+    # The commentary goes to the DETAIL line; the status line keeps the subject.
+    assert "Fetching RAP" in win.detail.text()
     log("PROGRESS 0.800 Contouring isotachs\n")
     assert win.bar.value() == 800
 
@@ -754,3 +755,57 @@ def test_a_cached_chart_shows_no_bar_at_all(win):
     click(win, "500 mb Vorticity")
     assert win.bar.isHidden()
     assert "cached" in win.status.text()
+
+
+def test_the_status_line_survives_the_engine_talking(win):
+    """Two lines, the way the boot window does it. Putting both on one label
+    meant the first PROGRESS line erased the answer to "what am I even waiting
+    for" -- ninety seconds of engine commentary with no subject."""
+    click(win, "500 mb Vorticity")
+    subject = win.status.text()
+    assert "500 mb Vorticity" in subject
+    win.calls[-1][2]("PROGRESS 0.250 Fetching RAP 300 mb\n")
+    assert win.status.text() == subject, "the engine overwrote the subject"
+    assert "25%" in win.detail.text() and "Fetching RAP" in win.detail.text()
+
+
+def test_the_detail_line_names_the_sources_before_the_engine_speaks(win):
+    """A long wait should say WHICH model and which box it is waiting on, not
+    just spin -- the boot window's detail line, for one chart."""
+    win.sector.setCurrentText("SPC: Southeast")
+    win.fhr.setText("24")
+    win.model.setCurrentText("HRRR")
+    click(win, "300 mb RH")
+    d = win.detail.text()
+    assert "forecast_maps.py" in d and "rh300" in d
+    assert "model hrrr" in d and "fhr 24" in d
+    assert "sector se" in d
+
+
+def test_roads_shows_in_the_sources_line_only_when_on(win):
+    click(win, "500 mb Vorticity")
+    assert "roads" not in win.detail.text()
+    win._active = None
+    win.roads.setChecked(True)
+    click(win, "500 mb Wind")
+    assert "roads" in win.detail.text()
+
+
+def test_the_detail_line_clears_with_the_bar(win):
+    click(win, "500 mb Vorticity")
+    assert win.detail.text()
+    finish(win, "x")
+    assert win.detail.text() == ""
+
+
+def test_the_loader_travels_with_the_panel_into_the_window():
+    """One panel, reparented -- so the bar and both lines are in the tab AND in
+    the popped-out window without a second copy of any of it."""
+    w = owner()
+    p = w._meso
+    try:
+        p.pop_out()
+        assert p.bar.window() is p and p.detail.window() is p
+    finally:
+        p.put_back()
+    assert p.bar.window() is w and p.detail.window() is w
