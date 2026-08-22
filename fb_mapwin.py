@@ -1,0 +1,853 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+FrostByte mesoanalysis window — browse the charts, don't launch them.
+
+WHAT THIS IS
+------------
+The SPC Mesoscale Analysis page, for FrostByte's engines. A sector strip across
+the top, parameter CATEGORY tabs under it (Surface / Upper Air / Thermodynamics
+/ Wind Shear / Composite Indices), the parameters in each tab as a wall of
+buttons, and the map filling everything below. Click a parameter, the map
+changes. That is the whole interaction.
+
+WHY IT IS NOT THE LAUNCHER
+--------------------------
+The Regional Maps tab is for MAKING a chart: set pickers, press Generate, get a
+PNG. That is the right shape when the output is a file you are going to hand to
+someone. It is the wrong shape for the thing a forecaster actually does most of
+the time, which is look -- 500 vorticity, then 300 jet, then surface, then back
+to 500, walking the levels to build a picture. Through a launcher that is four
+round trips and the chart you were comparing against is gone.
+
+So there is no Generate button in this window. There is no dropdown. Every
+parameter is one click away at all times, which is exactly what makes the SPC
+page usable at 3 AM.
+
+THE HARD PART: SPC IS INSTANT AND WE ARE NOT
+--------------------------------------------
+SPC pre-renders every parameter for every sector on their own machines, so a
+click is an image fetch. FrostByte draws on demand, and a chart is roughly a
+minute of GFS/RAP fetching, blending and contouring. Clicking a parameter and
+staring at a spinner for a minute is not browsing.
+
+Two things close most of that gap:
+
+  * CACHE. Every chart drawn stays in memory, keyed by everything that defines
+    it. Going back to 500 vorticity after looking at the jet is instant, which
+    is the comparison you actually make. Evicted figures are CLOSED, not just
+    dropped -- a matplotlib figure holds a canvas, and leaking twenty of them
+    is a few hundred megabytes.
+
+  * PREFETCH. Once you click anything, the window starts quietly drawing the
+    REST of that category behind you. By the time you have read the first
+    chart, its neighbors are usually already in the cache. This is why the
+    prefetch is per-category rather than everything: the category you are
+    looking at is the one you are about to click in.
+
+THE CONSTRAINT THAT SHAPES ALL OF IT: RENDERS ARE STRICTLY SERIAL
+-----------------------------------------------------------------
+The regional adapters work by mutating weather_maps' module globals -- EXTENT,
+the fetchers, the overlay hooks (see weather_maps.reset_engine). Two renders in
+flight at once would stomp each other's engine state and produce two wrong
+charts, and they would do it silently. So there is ONE worker at a time, always,
+and everything queues behind it. A user click jumps the queue; prefetch jobs
+wait at the back and are dropped wholesale the moment you change sector or
+category, because they are no longer what you are looking at.
+"""
+
+import os
+from collections import OrderedDict, deque
+
+os.environ.setdefault("QT_API", "pyqt6")
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+                             QLabel, QPushButton, QComboBox, QLineEdit,
+                             QTabWidget, QStackedWidget, QSizePolicy,
+                             QCheckBox, QFrame)
+
+from interactive_viewer import PageView
+
+
+# ---------------------------------------------------------------------------
+# Parameter categories -- the tabs
+# ---------------------------------------------------------------------------
+# SPC's own grouping, because it is the grouping a forecaster already has in
+# their head: what the surface is doing, what the flow aloft is doing, how
+# unstable it is, how sheared it is, and what the composites make of the
+# combination. Labels match the launcher's labels verbatim, and the subcommands
+# are the ones frostbyte_gui._ANALYSIS_CMD translates them to -- two surfaces
+# naming the same chart two different things is how a product menu rots.
+#
+# Within Upper Air the order is a height ladder, surface-up, NOT alphabetical:
+# 925 -> 850 -> 700 -> 500 -> 300 -> 200 is how you read a sounding and how you
+# click through this tab.
+CATEGORIES = [
+    ("Surface", [
+        ("Surface Analysis (MSLP)",        "mslp",      "any"),
+        ("2 m Relative Humidity",          "surfrh",    "any"),
+        ("2 m Dewpoint",                   "surfdew",   "any"),
+        ("Precipitable Water",             "pwat",      "any"),
+        ("1000-500 mb Thickness",          "thickness", "any"),
+    ]),
+    ("Upper Air", [
+        ("925 mb RH",                      "rh925",     "any"),
+        ("925 mb Wind",                    "wind925",   "rap"),
+        ("925 mb Dewpoint",                "dew925",    "rap"),
+        ("925 mb Temp Adv",                "tAdv925",   "rap"),
+        ("925 mb Moisture Adv",            "mAdv925",   "rap"),
+        ("850 mb Temperature",             "temp850",   "any"),
+        ("850 mb Dewpoint",                "dew850",    "any"),
+        ("850 mb Wind",                    "wind850",   "any"),
+        ("850 mb RH",                      "rh850",     "any"),
+        ("850 mb Moisture Adv",            "mAdv850",   "any"),
+        ("850 mb Temp Adv",                "tAdv850",   "any"),
+        ("700 mb Temperature",             "temp700",   "any"),
+        ("700 mb RH",                      "rh700",     "any"),
+        ("700 mb Frontogenesis",           "fronto700", "any"),
+        ("500 mb Temperature",             "temp500",   "any"),
+        ("500 mb Wind",                    "wind500",   "any"),
+        ("500 mb Vorticity",               "vort500",   "any"),
+        ("500 mb Vort / WV",               "500wv",     "any"),
+        ("500 mb RH",                      "rh500",     "any"),
+        ("300 mb Jet",                     "wind300",   "any"),
+        ("300 mb Divergence",              "divcon300", "any"),
+        ("300 mb RH",                      "rh300",     "any"),
+        ("200 mb Jet",                     "wind200",   "any"),
+    ]),
+    ("Thermodynamics", [
+        ("SB CAPE",                        "sbcape",    "any"),
+        ("ML CAPE",                        "mlcape",    "any"),
+        ("MU CAPE",                        "mucape",    "any"),
+        ("0-3 km CAPE",                    "cape3",     "any"),
+        ("Normalized CAPE",                "ncape",     "any"),
+        ("Downdraft CAPE",                 "dcape",     "any"),
+        ("MU Lifted Index",                "muli",      "any"),
+        ("Tropo Ducting",                  "tropo",     "any"),
+    ]),
+    ("Wind Shear", [
+        ("Effective Bulk Shear",           "eshear",    "rap"),
+        ("Sfc-1 km Shear",                 "shear1",    "rap"),
+        ("Sfc-3 km Shear",                 "shear3",    "rap"),
+        ("Sfc-6 km Shear",                 "shear6",    "rap"),
+        ("Sfc-8 km Shear",                 "shear8",    "rap"),
+    ]),
+    ("Composite Indices", [
+        ("Supercell Composite (RM)",       "scp",       "any"),
+        ("Supercell Composite (LM)",       "scplm",     "any"),
+        ("Sig Tornado (Eff)",              "sigtor",    "any"),
+        ("Sig Tornado (Fixed)",            "sigtorf",   "any"),
+        ("MU CAPE / Eff Shear",            "mueshear",  "any"),
+        ("ML CAPE / Eff Shear",            "mleshear",  "any"),
+        ("SB CAPE / 0-6 km Shear",         "sbshear",   "any"),
+    ]),
+]
+
+# The third field above is which engine can draw it: "any" runs everywhere,
+# "rap" is CONUS-only. weather_maps computes the shear ladder off RAP's native
+# levels and the 925 mb suite off a level GFS carries too coarsely to plot at
+# this scale, so on a GFS sector those buttons are disabled rather than hidden
+# -- a button that vanishes reads as a bug, one that greys out reads as a fact
+# about the data, and the tooltip says which.
+
+# Where the window opens. 300 mb is where a synoptic look starts: the jet tells
+# you where the weather is going to be before any surface field does.
+DEFAULT_CATEGORY = "Upper Air"
+DEFAULT_PARAM = "300 mb Jet"
+
+# The SPC/WPC/CPC outlooks and the WWA hazard charts are deliberately absent.
+# They are not drawn by these engines; they are fetched as finished PNGs and
+# re-framed, so there is no live figure to hand back. In a window whose whole
+# premise is a live figure they would be a button that silently does nothing.
+# They stay on the launcher tab, which is the right surface for "make a file".
+
+# Mideast carries one extra parameter nothing else has.
+MIDEAST_EXTRA = ("Dust / Shamal", "dust", "any")
+
+
+# ---------------------------------------------------------------------------
+# Regions and sectors -- the strip
+# ---------------------------------------------------------------------------
+# (label, engine, sector-key). `engine` is 'rap' for the CONUS interior via
+# weather_maps.py, 'gfs' for the offshore boxes via us_weather_maps.py -- RAP
+# has no grid over any of those, so it cannot analyze them at all. The sector
+# key is what that engine's --sector flag wants; None means its own default.
+#
+# The overview is framed on sat.py's composite_na: the GOES-18 + GOES-19 mosaic
+# from the satellite tab -- Hawaii at the southwest corner, Alaska across the
+# top, east past Maine -- with GFS fields instead of ABI brightness temps.
+US_SECTORS = [
+    ("CONUS",                    "rap", None),
+    ("SPC: Pacific Northwest",   "rap", "nw"),
+    ("SPC: Southwest",           "rap", "sw"),
+    ("SPC: Great Basin",         "rap", "gb"),
+    ("SPC: Northern Plains",     "rap", "nplains"),
+    ("SPC: Central Plains",      "rap", "cplains"),
+    ("SPC: Southern Plains",     "rap", "splains"),
+    ("SPC: Midwest",             "rap", "mw"),
+    ("SPC: Great Lakes",         "rap", "gl"),
+    ("SPC: Northeast",           "rap", "ne"),
+    ("SPC: East Central",        "rap", "ec"),
+    ("SPC: Southeast",           "rap", "se"),
+    ("Hawaii",                   "gfs", "hawaii"),
+    ("Alaska",                   "gfs", "alaska"),
+    ("Puerto Rico & Caribbean",  "gfs", "prcarib"),
+    ("United States Overview",   "gfs", "us"),
+]
+
+# label -> (analysis script key, forecast script key, domain flag, domains).
+# Analysis and forecast are the same subcommand at a different --fhr for every
+# region EXCEPT the US: there the analysis engine is RAP (weather_maps.py) and
+# the forecast engine is a model run (forecast_maps.py), so they are different
+# scripts. Every OCONUS adapter IS its own forecast engine.
+REGIONS = OrderedDict([
+    ("United States",   ("conus_maps",      "fcst_maps",       None, None)),
+    ("Atlantic",        ("atl_maps",        "atl_maps",        None, None)),
+    ("East Pacific",    ("epac_maps",       "epac_maps",       None, None)),
+    ("Central Pacific", ("cpac_maps",       "cpac_maps",       None, None)),
+    ("Europe",          ("eu_maps",         "eu_maps",         None, None)),
+    ("Middle East",     ("mideast_maps",    "mideast_maps",    None, None)),
+    ("West Pacific",    ("wpac_maps",       "wpac_maps",       None, None)),
+    ("Australia",       ("au_maps",         "au_maps",         "--domain",
+                         ["AU", "SY", "ME", "BN", "AD", "PH", "DN", "R"])),
+    ("Arctic",          ("arctic_maps",     "arctic_maps",     "--domain",
+                         ["GR", "GS", "BK", "LP", "CH", "BF", "CA"])),
+    ("Antarctica",      ("antarctica_maps", "antarctica_maps", "--domain",
+                         ["AP", "WD", "DML", "EA", "WL", "RS", "MB"])),
+])
+
+# CONUS forecast models and the horizon each actually runs to. Asking HRRR for
+# F+120 fails a minute later, so the F-hr box refuses before launching.
+FCST_MODELS = OrderedDict([("GFS", 384), ("NAM", 84), ("NAM 3km", 60),
+                           ("HRRR", 48), ("ECMWF", 360)])
+FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
+                  "HRRR": "hrrr", "ECMWF": "ecmwf"}
+
+# How many drawn figures to hold. Each is a live matplotlib canvas of roughly
+# 8 MB, so this is a memory budget, not a guess: ~130 MB at the cap. Big enough
+# to hold a whole category (the largest is Upper Air at 23) minus the ones you
+# will not have visited.
+CACHE_MAX = 16
+
+PARAM_COLUMNS = 6          # buttons per row in a category tab
+
+
+class _ParamButton(QPushButton):
+    """One parameter. Checkable so the active chart is visibly the active one --
+    SPC highlights the current parameter and that is most of how you keep your
+    place while clicking around."""
+
+    def __init__(self, label, subcommand, engine, parent=None):
+        super().__init__(label, parent)
+        self.subcommand = subcommand
+        self.engine = engine
+        self.setCheckable(True)
+        # Styled by the app QSS (QPushButton#Param): quiet at rest, accent-
+        # filled when checked. Without the object name these inherit the
+        # default accent fill and a tab of thirty parameters reads as thirty
+        # active buttons with no way to see which chart is on screen.
+        self.setObjectName("Param")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+
+
+class MesoPanel(QWidget):
+    """The browser itself, as a plain panel.
+
+    A PANEL and not a window, because it lives in the launcher's own tab bar --
+    that is the one place it cannot be missed, and it keeps the Regional Maps
+    tab exactly as it was so the save-a-PNG workflow is untouched. \u29c9 Pop out
+    detaches this same widget into a top-level window when you want the chart
+    to own a screen; Put back returns it to the tab.
+
+    There is exactly ONE of these in the app, and the pop-out reparents it
+    rather than building a second. That is not tidiness: renders are strictly
+    serial because the adapters mutate weather_maps' module globals, so a
+    second panel would mean a second cache and a second queue racing the first
+    through one shared engine."""
+
+    def __init__(self, owner, script_for, render):
+        super().__init__(owner)
+        self.script_for = script_for
+        self._render = render
+
+        # --- render state -------------------------------------------------
+        self._cache = OrderedDict()    # key -> Page, oldest first (LRU)
+        self._queue = deque()          # keys waiting; user clicks go on front
+        self._active = None            # key currently rendering, or None
+        self._want = None              # key the user is actually looking at
+        self._page_widget = None
+        # Pop-out state: where in the tab we came from, the placeholder left
+        # behind, and the window geometry to restore next time.
+        self._owner = owner
+        self._home = None
+        self._stub = None
+        self._geo = None
+        # Prefetch waits for a real click. The default parameter is CHECKED at
+        # construction so the window opens with something highlighted, so
+        # "something is checked" cannot be the gate -- using it meant merely
+        # opening the window started pulling twenty model fields off THREDDS
+        # before the user had asked for anything at all.
+        self._user_clicked = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(5)
+
+        root.addLayout(self._build_strip())
+        root.addWidget(self._build_categories())
+        root.addWidget(self._build_status())
+        root.addWidget(self._build_map(), 1)
+
+        # Signals last, and deliberately so. Building the tabs fires
+        # currentChanged as the first tab is added, and building the strip
+        # fires currentIndexChanged as each combo is filled -- both land in
+        # slots that read the status bar, which is built after them. Wiring
+        # here means no slot can run against a half-built window.
+        self.region.currentIndexChanged.connect(self._on_region)
+        self.sector.currentIndexChanged.connect(self._on_sector)
+        self.fhr.editingFinished.connect(self._on_when)
+        self.model.currentIndexChanged.connect(self._on_when)
+        self.prefetch.toggled.connect(self._on_prefetch_toggled)
+        self.tabs.currentChanged.connect(self._on_category)
+
+        self._sync_region()
+        self._select_default()
+
+    # -- construction ----------------------------------------------------
+    def _build_strip(self):
+        """Sector strip: region, sector, forecast hour, model. Everything that
+        says WHERE and WHEN, in one row, so the tabs below are purely WHAT."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+
+        row.addWidget(QLabel("Region"))
+        self.region = QComboBox()
+        self.region.addItems(list(REGIONS))
+        self.region.setMinimumWidth(150)
+        row.addWidget(self.region)
+
+        row.addWidget(QLabel("Sector"))
+        self.sector = QComboBox()
+        self.sector.setMinimumWidth(190)
+        row.addWidget(self.sector)
+
+        row.addWidget(QLabel("F-hr"))
+        self.fhr = QLineEdit()
+        self.fhr.setPlaceholderText("0 = analysis")
+        self.fhr.setFixedWidth(92)
+        self.fhr.setToolTip("Blank or 0 draws the analysis. Any other whole "
+                            "number draws that forecast hour.")
+        row.addWidget(self.fhr)
+
+        row.addWidget(QLabel("Model"))
+        self.model = QComboBox()
+        self.model.addItems(list(FCST_MODELS))
+        self.model.setFixedWidth(92)
+        self.model.setToolTip(
+            "Which model draws a FORECAST hour. Ignored at F-hr 0, where the "
+            "chart is an analysis and there is no model to pick. Offshore US "
+            "sectors and every OCONUS region are GFS only.")
+        row.addWidget(self.model)
+
+        row.addStretch(1)
+
+        # \u29c9 Pop out: the same widget, reparented into a window of its own.
+        # The tab is where you find it; the window is where you read a chart at
+        # full screen. Mirrors sector_map's pop-out on the satellite panel.
+        self.popout_btn = QPushButton("\u29c9 Pop out")
+        self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.popout_btn.setToolTip(
+            "Detach this panel into its own window \u2014 minimize, maximize and "
+            "park it on a second screen. Press again to put it back in the tab.")
+        self.popout_btn.clicked.connect(self.toggle_popout)
+        row.addWidget(self.popout_btn)
+
+        self.prefetch = QCheckBox("Prefetch")
+        self.prefetch.setChecked(True)
+        self.prefetch.setToolTip(
+            "Quietly draw the rest of this tab's parameters in the background "
+            "so clicking through them is instant. Turn it off on a slow or "
+            "metered connection — each chart is a fresh model fetch.")
+        row.addWidget(self.prefetch)
+        return row
+
+    def _build_categories(self):
+        """The tabs. Each is a wall of parameter buttons -- no dropdown, no
+        Generate, every parameter one click away."""
+        self.tabs = QTabWidget()
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Maximum)
+        self.buttons = OrderedDict()      # category -> [_ParamButton]
+
+        for name, params in CATEGORIES:
+            page = QWidget()
+            grid = QGridLayout(page)
+            grid.setContentsMargins(6, 6, 6, 6)
+            grid.setSpacing(4)
+            items = list(params)
+            self.buttons[name] = []
+            for i, (label, sub, eng) in enumerate(items):
+                b = _ParamButton(label, sub, eng)
+                b.clicked.connect(lambda _c=False, w=b: self._on_param(w))
+                grid.addWidget(b, i // PARAM_COLUMNS, i % PARAM_COLUMNS)
+                self.buttons[name].append(b)
+            for c in range(PARAM_COLUMNS):
+                grid.setColumnStretch(c, 1)
+            self.tabs.addTab(page, name)
+        # Mideast's extra parameter lives on Surface and is shown only there.
+        self._mideast_btn = _ParamButton(*MIDEAST_EXTRA)
+        self._mideast_btn.clicked.connect(
+            lambda _c=False: self._on_param(self._mideast_btn))
+        sfc = self.tabs.widget(0).layout()
+        n = len(self.buttons["Surface"])
+        sfc.addWidget(self._mideast_btn, n // PARAM_COLUMNS, n % PARAM_COLUMNS)
+        self.buttons["Surface"].append(self._mideast_btn)
+        return self.tabs
+
+    def _build_status(self):
+        bar = QFrame()
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(4, 0, 4, 0)
+        self.status = QLabel("")
+        self.status.setObjectName("Muted")
+        lay.addWidget(self.status, 1)
+        self.queue_lab = QLabel("")
+        self.queue_lab.setObjectName("Muted")
+        lay.addWidget(self.queue_lab)
+        return bar
+
+    def _build_map(self):
+        self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                 QSizePolicy.Policy.Expanding)
+        hint = QLabel("Pick a parameter above.")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setObjectName("Muted")
+        self.stack.addWidget(hint)
+        return self.stack
+
+    # -- the where/when strip --------------------------------------------
+    def _region(self):
+        return self.region.currentText()
+
+    def _is_us(self):
+        return self._region() == "United States"
+
+    def _sector_engine(self):
+        """'rap' or 'gfs' on the US tab; 'gfs' everywhere else, since every
+        OCONUS adapter is GFS. This is what decides whether the RAP-only
+        parameters are clickable."""
+        if not self._is_us():
+            return "gfs"
+        i = self.sector.currentIndex()
+        return US_SECTORS[i][1] if 0 <= i < len(US_SECTORS) else "rap"
+
+    def _sync_region(self):
+        """Repopulate the sector list and re-gate the buttons for the region."""
+        _a, _f, flag, domains = REGIONS[self._region()]
+        self.sector.blockSignals(True)
+        self.sector.clear()
+        if self._is_us():
+            self.sector.addItems([s[0] for s in US_SECTORS])
+            self.sector.setEnabled(True)
+        elif domains:
+            self.sector.addItems(domains)
+            self.sector.setEnabled(True)
+        else:
+            self.sector.addItem("(whole region)")
+            self.sector.setEnabled(False)
+        self.sector.blockSignals(False)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        """Grey out what this engine cannot draw, and show Mideast's extra."""
+        gfs = (self._sector_engine() == "gfs")
+        for btns in self.buttons.values():
+            for b in btns:
+                if b is self._mideast_btn:
+                    continue
+                ok = not (gfs and b.engine == "rap")
+                b.setEnabled(ok)
+                b.setToolTip("" if ok else
+                             "RAP only — this is computed from RAP's native "
+                             "levels, and this sector is drawn from GFS.")
+        me = (self._region() == "Middle East")
+        self._mideast_btn.setVisible(me)
+        # A disabled button can still be the CHECKED one after a sector change.
+        # Leaving it checked would show a highlighted parameter that no longer
+        # matches the chart on screen, so fall back to the default.
+        cur = self._checked()
+        if cur is not None and not cur.isEnabled():
+            self._select_default()
+
+        # Model only means something for a CONUS forecast: everything else is
+        # GFS, so offering NAM there would be offering a run that never happens.
+        model_ok = self._is_us() and self._sector_engine() == "rap"
+        self.model.setEnabled(model_ok)
+        if not model_ok:
+            self.model.blockSignals(True)
+            self.model.setCurrentText("GFS")
+            self.model.blockSignals(False)
+
+    def _on_region(self):
+        self._sync_region()
+        self._drop_prefetch()
+        self._show_checked()
+
+    def _on_sector(self):
+        self._sync_buttons()
+        self._drop_prefetch()
+        self._show_checked()
+
+    def _on_when(self):
+        """F-hr or model changed -- same parameter, different chart."""
+        self._drop_prefetch()
+        self._show_checked()
+
+    def _on_category(self):
+        self._drop_prefetch()
+        self._queue_prefetch()
+
+    def _on_prefetch_toggled(self, on):
+        if on:
+            self._queue_prefetch()
+        else:
+            self._drop_prefetch()
+
+    # -- parameter selection ---------------------------------------------
+    def _category(self):
+        i = self.tabs.currentIndex()
+        return list(self.buttons)[i] if 0 <= i < len(self.buttons) else None
+
+    def _checked(self):
+        for btns in self.buttons.values():
+            for b in btns:
+                if b.isChecked():
+                    return b
+        return None
+
+    def _select_default(self):
+        for name, btns in self.buttons.items():
+            for b in btns:
+                if b.text() == DEFAULT_PARAM and b.isEnabled():
+                    self._check_only(b)
+                    self.tabs.setCurrentIndex(list(self.buttons).index(name))
+                    return
+
+    def _check_only(self, btn):
+        for btns in self.buttons.values():
+            for b in btns:
+                b.setChecked(b is btn)
+
+    def _on_param(self, btn):
+        if not btn.isEnabled():
+            btn.setChecked(False)
+            return
+        self._user_clicked = True
+        self._check_only(btn)
+        self._show(btn)
+        self._queue_prefetch()
+
+    def _show_checked(self):
+        """Redraw the highlighted parameter under the new where/when.
+
+        Gated on _user_clicked for the same reason prefetch is: a parameter is
+        highlighted from construction, so without the gate merely restoring a
+        saved sector at startup -- or changing one before asking for any chart
+        at all -- would start a render nobody requested."""
+        if not self._user_clicked:
+            return
+        b = self._checked()
+        if b is not None:
+            self._show(b)
+
+    # -- the render queue -------------------------------------------------
+    # One worker at a time, always. The adapters mutate weather_maps' module
+    # globals to re-point the shared engine, so two renders in flight would
+    # stomp each other's EXTENT and fetchers and produce two wrong charts --
+    # silently. See weather_maps.reset_engine.
+    def key_for(self, subcommand):
+        """Everything that defines a chart, as a hashable. The cache is only
+        honest if this carries every input: the same parameter at a different
+        sector, hour or model is a DIFFERENT chart, and a key that forgot one
+        of those would serve a stale image under the right label."""
+        fhr = self._read_fhr()
+        return (self._region(), self.sector.currentText(), subcommand,
+                fhr, self.model.currentText() if self.model.isEnabled() else "")
+
+    def _read_fhr(self):
+        raw = (self.fhr.text() or "").strip()
+        if not raw:
+            return 0
+        return int(raw) if raw.isdigit() else None
+
+    def build_command(self, subcommand):
+        """(argv, why-not). Mirrors the launcher's dispatch exactly."""
+        fhr = self._read_fhr()
+        if fhr is None:
+            return None, "F-hr must be a whole number of hours (0 or blank = analysis)."
+        analysis_key, fcst_key, flag, domains = REGIONS[self._region()]
+        args = []
+        if self._is_us():
+            _label, eng, key = US_SECTORS[self.sector.currentIndex()]
+            if eng == "gfs":
+                # us_weather_maps.py is GFS at --fhr N for analysis and
+                # forecast alike, exactly like every OCONUS adapter.
+                script_key = "us_maps"
+                args += ["--sector", key]
+            elif fhr > 0:
+                script_key = fcst_key          # a model run, not an analysis
+                model = self.model.currentText()
+                cap = FCST_MODELS.get(model, 384)
+                if fhr > cap:
+                    return None, (f"{model} only runs to F{cap:03d}; "
+                                  f"F{fhr:03d} is past its horizon.")
+                args += ["--model", FCST_MODEL_ARG.get(model, "gfs")]
+                if key:
+                    args += ["--sector", key]
+            else:
+                script_key = analysis_key
+                if key:
+                    args += ["--sector", key]
+        else:
+            script_key = analysis_key
+            if domains:
+                args += [flag, self.sector.currentText()]
+        if fhr > 0:
+            args += ["--fhr", str(fhr)]
+        script = self.script_for(script_key)
+        if not script:
+            return None, f"Script not found for '{script_key}'."
+        return [script, subcommand] + args, None
+
+    def _show(self, btn):
+        """Show a parameter: instantly from cache, or queue it at the front."""
+        key = self.key_for(btn.subcommand)
+        if key[3] is None:
+            self.status.setText("⚠ F-hr must be a whole number of hours "
+                                "(0 or blank = analysis).")
+            return
+        self._want = key
+        page = self._cache.get(key)
+        if page is not None:
+            self._cache.move_to_end(key)          # freshly used
+            self._paint(page)
+            self.status.setText(f"{btn.text()} — {self._where()} (cached)")
+            return
+        # A user click always jumps whatever prefetch is queued: it is the one
+        # chart they are actually waiting on.
+        if key in self._queue:
+            self._queue.remove(key)
+        self._queue.appendleft(key)
+        self.status.setText(f"Drawing {btn.text()} — {self._where()} …")
+        self._pump()
+
+    def _where(self):
+        bits = [self._region()]
+        if self.sector.isEnabled():
+            bits.append(self.sector.currentText())
+        fhr = self._read_fhr()
+        bits.append(f"F{fhr:03d}" if fhr else "analysis")
+        return " · ".join(bits)
+
+    def _queue_prefetch(self):
+        """Queue the rest of the current category behind whatever is running.
+
+        Per-category, because the category on screen is the one you are about
+        to click in. Only after the user has clicked something -- opening the
+        window should not start pulling twenty model fields on its own."""
+        if not (self.prefetch.isChecked() and self._user_clicked
+                and self._checked() is not None):
+            return
+        cat = self._category()
+        for b in self.buttons.get(cat, []):
+            # isHidden(), not isVisible(): a widget on a tab page reports
+            # isVisible() False whenever ANOTHER tab is on top, and the whole
+            # window reports False while it is minimized. Either would quietly
+            # switch prefetch off exactly when it is doing its job.
+            if not b.isEnabled() or b.isHidden():
+                continue
+            key = self.key_for(b.subcommand)
+            if key[3] is None or key in self._cache or key in self._queue \
+                    or key == self._active:
+                continue
+            self._queue.append(key)
+        self._pump()
+
+    def _drop_prefetch(self):
+        """Forget everything queued. Called whenever the sector, hour, model or
+        category changes -- those jobs are for a chart nobody is looking at any
+        more. The one already RUNNING is left alone: it cannot be cancelled
+        mid-flight, and its result is still worth caching."""
+        self._queue.clear()
+        self._update_queue_label()
+
+    def _update_queue_label(self):
+        n = len(self._queue) + (1 if self._active else 0)
+        self.queue_lab.setText(f"⟳ {n} queued" if n else "")
+
+    def _pump(self):
+        """Start the next job if nothing is running."""
+        self._update_queue_label()
+        if self._active is not None or not self._queue:
+            return
+        key = self._queue.popleft()
+        if key in self._cache:
+            self._pump()
+            return
+        subcommand = key[2]
+        cmd, why = self.build_command(subcommand)
+        if cmd is None:
+            self.status.setText(f"⚠ {why}")
+            return
+        self._active = key
+        self._update_queue_label()
+        self._render(cmd,
+                     lambda pages, k=key: self._done(k, pages),
+                     self._on_log,
+                     lambda msg, k=key: self._failed(k, msg))
+
+    def _on_log(self, text):
+        # Only the progress lines are worth surfacing; the rest is the engine
+        # narrating itself to a log nobody has open.
+        for line in (text or "").splitlines():
+            if line.startswith("PROGRESS "):
+                bits = line.split(None, 2)
+                if len(bits) == 3 and self._active == self._want:
+                    self.status.setText(bits[2])
+
+    def _done(self, key, pages):
+        self._active = None
+        if pages:
+            self._store(key, pages[0])
+            if key == self._want:
+                self._paint(pages[0])
+                self.status.setText(f"{pages[0].title or 'Chart'}")
+        elif key == self._want:
+            self.status.setText(
+                "⚠ That parameter doesn't draw its own figure — it fetches a "
+                "finished chart. Run it from the Regional Maps tab instead.")
+        self._pump()
+
+    def _failed(self, key, msg):
+        self._active = None
+        if key == self._want:
+            tail = str(msg).strip().splitlines()
+            self.status.setText(f"⚠ {tail[-1][:300] if tail else 'render failed'}")
+        self._pump()
+
+    # -- cache ------------------------------------------------------------
+    def _store(self, key, page):
+        """Cache a drawn figure, evicting the least recently used.
+
+        Evicted figures are CLOSED, not merely dropped. A matplotlib Figure
+        holds a canvas (~8 MB at this size) and pyplot keeps its own reference,
+        so dropping ours frees nothing at all -- the cap would be a comment
+        rather than a budget."""
+        self._cache[key] = page
+        self._cache.move_to_end(key)
+        while len(self._cache) > CACHE_MAX:
+            _old, victim = self._cache.popitem(last=False)
+            if victim is getattr(self._page_widget, "_fb_page", None):
+                continue                       # never close what is on screen
+            try:
+                import matplotlib.pyplot as plt
+                plt.close(victim.fig)
+            except Exception:
+                pass
+
+    def _paint(self, page):
+        """Swap the figure on screen, deleting the widget it replaces.
+
+        The old PageView owns a live canvas with a hover handler bound to it;
+        leaving it parked on the stack leaks one canvas plus its event
+        connections for every click."""
+        old = self._page_widget
+        self._page_widget = PageView(page)
+        self._page_widget._fb_page = page      # so _store knows what is visible
+        self.stack.addWidget(self._page_widget)
+        self.stack.setCurrentWidget(self._page_widget)
+        if old is not None:
+            self.stack.removeWidget(old)
+            old.setParent(None)
+            old.deleteLater()
+
+
+    # -- pop out / put back -----------------------------------------------
+    # The panel is reparented, not rebuilt. Its cache, its queue and the chart
+    # currently on screen all survive the trip in both directions, because they
+    # are state on THIS object and this object never goes away.
+    @property
+    def popped_out(self):
+        return self._home is not None
+
+    def toggle_popout(self):
+        self.put_back() if self.popped_out else self.pop_out()
+
+    def pop_out(self):
+        """Become a top-level window, leaving a placeholder in the tab."""
+        if self.popped_out:
+            return
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if lay is None or idx < 0:
+            return
+        self._home = (lay, idx, lay.stretch(idx))
+        stub = QLabel("This panel is open in its own window.\n"
+                      "Close that window, or press \u29c9 Put back, to return it here.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        self._stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._home[2])
+
+        self.setParent(self._owner, Qt.WindowType.Window)
+        self.setWindowTitle("FrostByte \u2014 Mesoanalysis")
+        # Minimize and maximize in the system title bar. Not automatic: a plain
+        # Qt.Window gets a close button and nothing else on most window
+        # managers, which would leave a full-screen chart resizable only by
+        # dragging a corner and impossible to park on the taskbar. Naming all
+        # three hints explicitly is what makes the request stick.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        if self._geo is not None:
+            self.setGeometry(self._geo)
+        else:
+            self.resize(1400, 950)
+        self.popout_btn.setText("\u29c9 Put back")
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def put_back(self):
+        """Return to the tab we came from."""
+        if not self.popped_out:
+            return
+        lay, idx, stretch = self._home
+        self._geo = self.geometry()        # remembered for the next pop-out
+        self._home = None
+        stub, self._stub = self._stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self.popout_btn.setText("\u29c9 Pop out")
+        self.show()
+
+    def closeEvent(self, ev):
+        """Closing the popped-out window puts the panel back rather than
+        destroying it -- the cache and the queue live on this widget, and a
+        window close is 'I am done with the big view', not 'throw away the
+        twelve charts I just drew'."""
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
+        super().closeEvent(ev)

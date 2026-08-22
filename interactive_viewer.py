@@ -476,6 +476,14 @@ class _PageWidget(QWidget):
         self.canvas.draw_idle()
 
 
+# Public alias. fb_mapwin embeds the same page widget in its region tabs rather
+# than growing a second copy of the canvas/toolbar/hover/zoom wiring -- there is
+# exactly one right way to put a live Figure on screen in this app, and this is
+# it. Kept as an alias so the class above stays where the viewer's own code
+# expects it.
+PageView = _PageWidget
+
+
 class InteractiveViewer(QDialog):
     """The one reusable multi-page interactive window."""
 
@@ -484,6 +492,17 @@ class InteractiveViewer(QDialog):
         self.setWindowTitle("FrostByte — Interactive Viewer")
         # Non-modal so the main app stays usable while this is open.
         self.setModal(False)
+        # A QDialog asks the window manager for a dialog frame, and most of them
+        # hang a close button on that and nothing else -- so a chart you wanted
+        # full-screen could only be resized by dragging a corner, and could not
+        # be parked on the taskbar at all. Ask for the two buttons explicitly.
+        # Qt keeps Window/Close implicitly, but naming every flag is what makes
+        # the request stick across platforms.
+        self.setWindowFlags(self.windowFlags()
+                            | Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
         self.resize(1200, 820)
         self._pages = []
 

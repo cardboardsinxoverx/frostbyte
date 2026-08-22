@@ -487,6 +487,34 @@ def build_stylesheet():
     QPushButton#Ghost {{ background-color: transparent; color: {C('text_muted')}; }}
     QPushButton#Ghost:hover {{ background-color: {C('surface_high')}; }}
     QPushButton#Danger:hover {{ background-color: {C('danger')}; }}
+    /* Mesoanalysis parameter buttons (fb_mapwin). A wall of thirty of these
+       under the default accent fill reads as thirty active buttons, so the
+       resting state is deliberately quiet and CHECKED is the loud one -- the
+       highlighted parameter is how you keep your place while clicking around,
+       which is most of what makes the SPC page usable. */
+    QPushButton#Param {{
+        background-color: {C('surface')};
+        color: {C('text_muted')};
+        border: 1px solid {C('border')};
+        font-weight: normal;
+        padding: 5px 8px;
+    }}
+    QPushButton#Param:hover {{
+        background-color: {C('outline_btn_hover')};
+        color: {C('text')};
+        border: 1px solid {C('cyan')};
+    }}
+    QPushButton#Param:checked {{
+        background-color: {C('accent')};
+        color: {C('text')};
+        border: 1px solid {C('cyan_bright')};
+        font-weight: bold;
+    }}
+    QPushButton#Param:disabled {{
+        background-color: transparent;
+        color: {C('text_faint')};
+        border: 1px solid {C('surface_high')};
+    }}
 
     QLineEdit {{
         background-color: {C('surface')};
@@ -930,6 +958,10 @@ TAB_HINTS = {
     "Satellite & Radar": "Satellite & Radar — live imagery pickers. Choose a sector "
                          "on the map (or the combos above it); the side pane previews "
                          "what that view looks like right now.",
+    "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
+                    "SPC mesoanalysis page: pick a sector, then click parameters. "
+                    "Nothing is saved here; this is for LOOKING. Use Regional Maps "
+                    "to render a PNG.",
     "Preview": "Preview — finished maps and animation loops land here; use the player "
                "controls to step, loop or export frames.",
     "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
@@ -1063,7 +1095,8 @@ _ERROR_PATTERNS = [
 
 # Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
 TAB_GLYPH = {
-    "State Maps": "🗺", "Regional Maps": "🌎", "Satellite & Radar": "🛰",
+    "State Maps": "🗺", "Regional Maps": "🌎", "Mesoanalysis": "🧭",
+    "Satellite & Radar": "🛰",
     "Specialty Plots": "📈",
     "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
 }
@@ -1369,6 +1402,9 @@ SCRIPT_FILES = {
     "wpac_maps": "weather_maps_wpac.py",
     "epac_maps": "epac_weather_maps.py",
     "cpac_maps": "cpac_weather_maps.py",
+    # GFS adapter for the US areas RAP cannot reach (Hawaii, Alaska,
+    # Puerto Rico, and the whole-country overview). See us_weather_maps.py.
+    "us_maps": "us_weather_maps.py",
     "mideast_maps": "mideast_weather_maps.py",
     "antarctica_maps": "antarctica_weather_maps.py",
     "antarctica_fcst": "antarctica_forecast_maps.py",
@@ -4570,13 +4606,17 @@ class WeatherLauncherApp(QMainWindow):
         # native maximize button entirely (measured: unwrapped pushed the
         # window minimum to 1079x1093 vs 835x681).
         self._tab_pages = {}
-        for name in ("State Maps", "Regional Maps", "Satellite & Radar",
-                     "Specialty Plots",
+        for name in ("State Maps", "Regional Maps", "Mesoanalysis",
+                     "Satellite & Radar", "Specialty Plots",
                      "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
-            if name == "Preview":
+            if name in ("Preview", "Mesoanalysis"):
+                # Not wrapped, for the same reason: both want every pixel.
+                # Preview's animation refit measures the live pane, and
+                # Mesoanalysis IS a big map -- a scroll viewport would cap the
+                # chart at the viewport height and put a scrollbar beside it.
                 host_lay.setContentsMargins(8, 8, 8, 8)
                 content = host                     # used directly, no scroll
             else:
@@ -4702,6 +4742,7 @@ class WeatherLauncherApp(QMainWindow):
         self._install_recent_tracking()
         self.setup_state_maps_tab()
         self.setup_regional_maps_tab()
+        self.setup_mesoanalysis_tab()
         self.setup_sat_radar_tab()
         self.setup_specialty_plots_tab()
         self.setup_utilities_tab()
@@ -7662,6 +7703,81 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:
             pass
 
+    # --- the map window -----------------------------------------------
+    # A second surface onto the same engines. The launcher cards produce files;
+    # this produces a look. It owns no rendering of its own -- it hands argv
+    # back here and gets figures, so there is exactly one in-process renderer in
+    # the app and fb_mapwin never imports this module (which would be a cycle).
+    def setup_mesoanalysis_tab(self):
+        """The SPC-style browser, as a first-class tab.
+
+        A TAB rather than a button that opens a window, because a button on
+        another tab's toolbar is a feature nobody finds -- and because keeping
+        it out of Regional Maps leaves that tab's save-a-PNG workflow exactly
+        as it was. The panel still pops out into a window on demand (its own
+        ⧉ Pop out button); this is where it lives when it is not."""
+        page = self._tab_pages["Mesoanalysis"]
+        lay = page.layout()
+        try:
+            import fb_mapwin
+        except Exception as e:
+            lab = QLabel(f"Mesoanalysis unavailable: {e}")
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setObjectName("Muted")
+            lay.addWidget(lab, 1)
+            return
+        self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
+                                         self._mapwin_render)
+        lay.addWidget(self._meso, 1)
+
+    def on_open_map_window(self):
+        """Bring the browser up wherever it currently is -- in its tab, or in
+        the window it was popped out into."""
+        panel = getattr(self, "_meso", None)
+        if panel is None:
+            self._goto_tab("Mesoanalysis")
+            return
+        if panel.popped_out:
+            panel.show()
+            panel.raise_()
+            panel.activateWindow()
+        else:
+            self._goto_tab("Mesoanalysis")
+
+    @staticmethod
+    def _mapwin_script(key):
+        """Resolve a fb_mapwin script key against SCRIPT_FILES, or None if the
+        file isn't there — the window reports that on its own status line
+        rather than through a modal, since it is not a fatal app condition."""
+        name = SCRIPT_FILES.get(key)
+        return name if (name and os.path.exists(name)) else None
+
+    def _mapwin_render(self, cmd, on_pages, on_log, on_error):
+        """Run one map-window chart in-process and hand back its live figures.
+
+        Same ProductRenderWorker every Interactive run uses, and the same
+        _runners set holds it — a worker that only the window referenced would
+        be collected mid-render, and the emit would land on a freed signal.
+
+        sig_unsupported is routed to on_pages([]) rather than to on_error: a
+        product with no render_interactive hook is not a failure, it is a
+        product that fetches a finished PNG, and the window says so in those
+        words instead of showing a traceback."""
+        worker = ProductRenderWorker(cmd[0], cmd[1:], self._job_title(
+            [sys.executable] + list(cmd)))
+        self._runners.add(worker)
+
+        def _done(pages, _title=""):
+            self._runners.discard(worker)
+            on_pages(pages)
+
+        worker.sig_pages.connect(_done)
+        worker.sig_unsupported.connect(lambda: _done([]))
+        worker.sig_error.connect(
+            lambda m: (self._runners.discard(worker), on_error(m)))
+        worker.sig_log.connect(on_log)
+        worker.start()
+
     def _interactive_viewer(self):
         if self._viewer is None:
             self._viewer = InteractiveViewer(self)
@@ -8652,7 +8768,9 @@ class WeatherLauncherApp(QMainWindow):
         # ---- Card 1: Analysis & Regional Maps ----
         _, av = _card("Analysis & Regional Maps",
                       "Current-conditions weather maps for any world region — "
-                      "pick a category, then a product, then Generate.")
+                      "pick a category, then a product, then Generate. To "
+                      "LOOK rather than save, the Mesoanalysis tab browses "
+                      "these same engines.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
@@ -12380,8 +12498,8 @@ class WeatherLauncherApp(QMainWindow):
     # matter which sub-tab is showing. Order now decides only the SEQUENCE
     # values are applied in (cascaded combos still need creation order); the
     # key alone decides where each one lands.
-    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Satellite & Radar",
-                      "Specialty Plots", "Utilities")
+    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Mesoanalysis",
+                      "Satellite & Radar", "Specialty Plots", "Utilities")
 
     def _ui_state_widgets(self, tab):
         page = self._tab_pages.get(tab)
