@@ -7459,6 +7459,13 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
+        conus_save_b = _btn("💾 Save", self._save_current_result, width=84,
+                            kind="outline")
+        conus_save_b.setToolTip(
+            "Keep the mesoanalysis chart on screen: copy it into your output "
+            "folder (product/date subfolder). Until you do, it lives in the "
+            "preview scratch and is swept after a few days.")
+        cell.addWidget(conus_save_b)
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
         self._region_rows["conus"] = (cw, self.conus_sector)
         # Capture the style-default cell margins AND inter-widget spacing so
