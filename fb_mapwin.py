@@ -385,6 +385,21 @@ class MesoPanel(QWidget):
         self.popout_btn.clicked.connect(self.toggle_popout)
         row.addWidget(self.popout_btn)
 
+        self.prefetch = QCheckBox("Prefetch")
+        self.prefetch.setChecked(True)
+        self.prefetch.setToolTip(
+            "Quietly draw the rest of this tab's parameters in the background "
+            "so clicking through them is instant. Turn it off on a slow or "
+            "metered connection — each chart is a fresh model fetch.")
+        row.addWidget(self.prefetch)
+
+        # Roads goes LAST, after Prefetch, and that ordering is load-bearing.
+        # _ui_state_slots identifies a saved widget by its INDEX in the layout
+        # tree, so inserting a checkbox ahead of an existing one hands the
+        # newcomer the old one's saved value: Roads was coming up checked
+        # because it inherited Prefetch's stored True, and Prefetch -- shifted
+        # to a slot with nothing saved for it -- fell back to its default and
+        # hid the swap. Appending leaves every existing path untouched.
         self.roads = QCheckBox("Roads")
         self.roads.setChecked(False)
         self.roads.setToolTip(
@@ -393,14 +408,6 @@ class MesoPanel(QWidget):
             "chart to read.")
         self.roads.toggled.connect(self._on_when)
         row.addWidget(self.roads)
-
-        self.prefetch = QCheckBox("Prefetch")
-        self.prefetch.setChecked(True)
-        self.prefetch.setToolTip(
-            "Quietly draw the rest of this tab's parameters in the background "
-            "so clicking through them is instant. Turn it off on a slow or "
-            "metered connection — each chart is a fresh model fetch.")
-        row.addWidget(self.prefetch)
         return row
 
     def _build_categories(self):

@@ -648,3 +648,35 @@ def test_folding_the_controls_keeps_the_sector_strip(win):
     win.toggle_controls()
     assert not win.tabs.isHidden()
     assert "Hide" in win.collapse_btn.text()
+
+
+def test_prefetch_keeps_its_saved_state_slot():
+    """Saved UI state identifies a widget by its INDEX in the layout tree, so
+    inserting a control AHEAD of an existing one hands the newcomer the old
+    one's stored value. That is what made the Roads toggle come up checked --
+    it inherited Prefetch's saved True, and Prefetch, shifted to a slot with
+    nothing saved for it, fell back to its default and hid the swap.
+
+    Pinned as ORDER: any new control on that strip goes after Prefetch.
+    """
+    w = owner()
+    slots = {key: widget for widget, key in w._ui_state_slots("Mesoanalysis")}
+    checks = [(k, v) for k, v in slots.items() if v.__class__.__name__ == "QCheckBox"]
+    checks.sort(key=lambda kv: kv[0])
+    assert [v.text() for _k, v in checks][0] == "Prefetch", \
+        "something was inserted ahead of Prefetch and stole its saved slot"
+
+
+def test_roads_is_off_by_default(win):
+    assert win.roads.isChecked() is False
+    assert "--no-roads" in win.build_command("wind300")[0]
+    win.roads.setChecked(True)
+    assert "--no-roads" not in win.build_command("wind300")[0]
+
+
+def test_roads_is_part_of_the_cache_key(win):
+    """Roads on and roads off are different charts; serving one for the other
+    would be a stale image under a correct label."""
+    before = win.key_for("wind300")
+    win.roads.setChecked(True)
+    assert win.key_for("wind300") != before
