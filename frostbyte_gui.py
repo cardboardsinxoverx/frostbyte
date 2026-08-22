@@ -1959,7 +1959,17 @@ class ProductRenderWorker(QObject):
             if _pages:
                 self.sig_interactive.emit(_pages)
             self.sig_pages.emit(pages, self.run_title)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception. An engine's main() can raise
+            # SystemExit -- argparse does it on a bad flag, and a product does
+            # it to bail out -- and SystemExit is NOT an Exception. Catching
+            # only Exception let it kill the render thread with no signal
+            # emitted at all, which strands the caller: the panel's _active
+            # never clears, the queue never drains, and the status bar sits on
+            # "1 queued" forever with nothing to say why.
+            #
+            # Every exit path has to emit a terminal signal. Whatever went
+            # wrong, someone is waiting to be told it is over.
             self.sig_error.emit(traceback.format_exc())
 
 
