@@ -67,7 +67,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QTabWidget, QStackedWidget, QSizePolicy,
                              QCheckBox, QFrame)
 
-from interactive_viewer import PageView
+from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +356,23 @@ class MesoPanel(QWidget):
         row.addWidget(self.model)
 
         row.addStretch(1)
+
+        self.fit_btn = QPushButton("\u2922 Fit")
+        self.fit_btn.setEnabled(False)
+        self.fit_btn.setToolTip(
+            "Put the chart back to the framing the product drew it at.\n"
+            "Grayed out until you have zoomed or panned. Not the toolbar's "
+            "Home \u2014 that replays a stack the wheel never pushes onto.")
+        self.fit_btn.clicked.connect(self.fit_view)
+        row.addWidget(self.fit_btn)
+
+        self.collapse_btn = QPushButton("\u25b4 Hide controls")
+        self.collapse_btn.setToolTip(
+            "Fold the parameter tabs away and give the whole pane to the "
+            "chart. The sector strip stays, so you can still change where and "
+            "when without unfolding.")
+        self.collapse_btn.clicked.connect(self.toggle_controls)
+        row.addWidget(self.collapse_btn)
 
         # \u29c9 Pop out: the same widget, reparented into a window of its own.
         # The tab is where you find it; the window is where you read a chart at
@@ -790,6 +807,7 @@ class MesoPanel(QWidget):
             menu(lat, lon)
 
     def _on_map_readout(self, text):
+        self._sync_fit_btn()
         """Live lat/lon (and the field value where an artist can report one)
         as the cursor moves. Parked on the right of the status bar so it never
         fights with the render/queue messages on the left."""
@@ -807,6 +825,7 @@ class MesoPanel(QWidget):
         self._page_widget._fb_page = page      # so _store knows what is visible
         self.stack.addWidget(self._page_widget)
         self.stack.setCurrentWidget(self._page_widget)
+        self._sync_fit_btn()
         if old is not None:
             self.stack.removeWidget(old)
             old.setParent(None)
@@ -846,6 +865,43 @@ class MesoPanel(QWidget):
         render gives up, not hold it for the whole timeout.
         """
         return bool(getattr(self, '_warm_done', False))
+
+    # -- fit, and folding the controls away --------------------------------
+    def _map_axes(self):
+        page = getattr(self._page_widget, "_fb_page", None)
+        return list(_iter_geoaxes(page)) if page is not None else []
+
+    def fit_view(self):
+        """Put every map axes on the page back to its drawn framing."""
+        moved = False
+        for ax in self._map_axes():
+            moved = fit_map(ax) or moved
+        self._sync_fit_btn()
+        return moved
+
+    def _sync_fit_btn(self):
+        """Gray the button while there is nothing to undo. Cheap enough to run
+        on every mouse move -- it is two tuple comparisons per axes."""
+        axes = self._map_axes()
+        self.fit_btn.setEnabled(bool(axes) and
+                                any(not is_fitted(a) for a in axes))
+
+    def toggle_controls(self):
+        """Fold the parameter tabs away, or bring them back.
+
+        The tabs are five rows of buttons -- on a laptop that is a third of the
+        pane spent on a menu you are not currently using. The SECTOR STRIP
+        stays visible either way: where and when are things you change while
+        reading, and hiding them would mean unfolding to do it.
+        """
+        # isHidden(), not isVisible(). A widget whose window is not on screen
+        # yet reports isVisible() False even though nothing hid it, so toggling
+        # on that reads "already hidden" and shows it again -- the button does
+        # nothing on the first press.
+        show = self.tabs.isHidden()
+        self.tabs.setVisible(show)
+        self.collapse_btn.setText("\u25b4 Hide controls" if show
+                                  else "\u25be Show controls")
 
     # -- pop out / put back -----------------------------------------------
     # The panel is reparented, not rebuilt. Its cache, its queue and the chart

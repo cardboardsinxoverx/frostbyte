@@ -601,3 +601,50 @@ def test_an_already_cached_opening_chart_does_not_hang_the_boot(win):
     win.warm_start()
     assert not win.calls, "a cached chart was re-rendered at boot"
     assert win.warm_landed() is True
+
+
+# ---------------------------------------------------------------------------
+# Fit, and folding the controls away
+# ---------------------------------------------------------------------------
+def _charted(win):
+    """Put a real cartopy chart on the panel so Fit has something to act on."""
+    import cartopy.crs as ccrs
+    fig = plt.figure(figsize=(9, 5))
+    ax = fig.add_subplot(projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50], crs=ccrs.PlateCarree())
+    win._paint = fb_mapwin.MesoPanel._paint.__get__(win)
+    win._paint(Page(fig, title="t"))
+    return ax
+
+
+def test_fit_is_gray_until_there_is_something_to_undo(win):
+    ax = _charted(win)
+    assert not win.fit_btn.isEnabled()
+    ax.set_xlim(-100, -90)
+    win._sync_fit_btn()
+    assert win.fit_btn.isEnabled()
+
+
+def test_fit_restores_the_framing_the_product_drew(win):
+    """Not the toolbar's Home: that replays a navigation stack the wheel and
+    drag never push onto, so Home after wheeling around does nothing."""
+    ax = _charted(win)
+    home = (ax.get_xlim(), ax.get_ylim())
+    ax.set_xlim(-100, -90)
+    ax.set_ylim(35, 40)
+    assert win.fit_view() is True
+    assert (ax.get_xlim(), ax.get_ylim()) == home
+    assert not win.fit_btn.isEnabled()
+
+
+def test_folding_the_controls_keeps_the_sector_strip(win):
+    """Where and when are things you change WHILE reading; hiding them would
+    mean unfolding to do it."""
+    assert not win.tabs.isHidden()
+    win.toggle_controls()
+    assert win.tabs.isHidden()
+    assert not win.region.isHidden() and not win.sector.isHidden()
+    assert "Show" in win.collapse_btn.text()
+    win.toggle_controls()
+    assert not win.tabs.isHidden()
+    assert "Hide" in win.collapse_btn.text()

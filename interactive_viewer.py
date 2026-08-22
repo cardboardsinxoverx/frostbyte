@@ -870,6 +870,44 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
         "release": canvas.mpl_connect("button_release_event", on_release),
         "leave": canvas.mpl_connect("axes_leave_event", on_leave),
     }
+    # The extent the PRODUCT framed, captured before the user touches
+    # anything. Fit restores this rather than matplotlib's Home, which walks a
+    # navigation stack the wheel and drag never push onto.
+    state["home"] = (tuple(ax.get_xlim()), tuple(ax.get_ylim()))
     ax._fb_nav = (cids, state)     # keep the closures alive with the axes
     _set_cursor(canvas, Qt.CursorShape.CrossCursor)
     return cids
+
+
+def fit_map(ax):
+    """Put a navigated map back to the extent the product framed it at.
+
+    Not matplotlib's Home: that replays a navigation stack the toolbar
+    maintains, and wheel-zoom and drag-pan never push onto it -- pressing Home
+    after wheeling around does nothing at all. The framing is captured by
+    enable_map_navigation before the user's first gesture, so this is the
+    product's own choice of extent rather than wherever the toolbar last was.
+
+    Returns True if it moved something, so a caller can gray its own button.
+    """
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return False
+    home = nav[1].get("home")
+    if not home:
+        return False
+    if (tuple(ax.get_xlim()), tuple(ax.get_ylim())) == home:
+        return False
+    ax.set_xlim(*home[0])
+    ax.set_ylim(*home[1])
+    ax.figure.canvas.draw_idle()
+    return True
+
+
+def is_fitted(ax):
+    """True when `ax` is still at the extent the product framed."""
+    nav = getattr(ax, "_fb_nav", None)
+    home = nav[1].get("home") if nav else None
+    if not home:
+        return True
+    return (tuple(ax.get_xlim()), tuple(ax.get_ylim())) == home
