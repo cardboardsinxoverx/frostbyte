@@ -1376,6 +1376,11 @@ def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
     it. Bounding the hatch at ring+10 instead would routinely hatch nothing
     while still printing a number, which is worse than either.
 
+    `color` is the darkest step of the streak ramp, not a class colour: the
+    rings darken with speed and the max is the fastest thing on the chart, so
+    it is the dark end of that same ramp. The reading stays continuous instead
+    of gray rings handing over to an unrelated hue at the core.
+
     Unfilled (colors='none'), so only the hatch marks land and the wind fill,
     terrain and height contours underneath stay visible. Never fatal: on most
     fields this legitimately draws nothing at all.
@@ -1393,7 +1398,10 @@ def hatch_jet_max(ax, gx, gy, field, levels, core_kt, color, zorder=4.15):
         # so solid means "this is the max" without needing a legend entry.
         _edge = ax.contour(gx, gy, field, levels=[bound], colors=[color],
                            linewidths=2.6, linestyles='-', zorder=zorder + 0.06)
-        _edge.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'),
+        # A light casing, because the oval is now near-black: a black stroke
+        # under a black line is just a thicker black line, and the oval has to
+        # stand off the deep purple the fastest wind fill paints under it.
+        _edge.set_path_effects([pe.Stroke(linewidth=5.0, foreground='white'),
                                 pe.Normal()])
         try:                               # matplotlib >= 3.8: the set IS the artist
             cs.set_edgecolor(color)
@@ -1452,13 +1460,13 @@ def arrow_jet_axis_end(ax, segs, x_1d, y_1d, u, v, color='white', zorder=4.7):
         # Start the arrow a short way back along the line so the head sits ON
         # the terminus instead of floating past it. Scaled to the domain so a
         # global adapter's arrow is not a speck and a city zoom's is not a slab.
-        back = max(0.35, 0.010 * (EXTENT[1] - EXTENT[0]))
+        back = max(0.60, 0.018 * (EXTENT[1] - EXTENT[0]))
         tail = tip - tan * back
         return ax.annotate(
             '', xy=(tip[0], tip[1]), xytext=(tail[0], tail[1]),
             xycoords=ccrs.PlateCarree()._as_mpl_transform(ax),
             textcoords=ccrs.PlateCarree()._as_mpl_transform(ax),
-            arrowprops=dict(arrowstyle='-|>', mutation_scale=22,
+            arrowprops=dict(arrowstyle='-|>', mutation_scale=38,
                             color=color, lw=0.0,
                             path_effects=[pe.Stroke(linewidth=2.6,
                                                     foreground='black'),
@@ -2609,6 +2617,11 @@ JET_AJ, JET_PFJ, JET_STJ = 0, 1, 2
 JET_CLASS_NAMES = {JET_AJ: 'AJ', JET_PFJ: 'PFJ', JET_STJ: 'STJ'}
 JET_CLASS_COLORS = {JET_AJ: '#E6E6FA', JET_PFJ: '#00BFFF', JET_STJ: '#FF4500'}
 JET_SUP_COLOR = '#FF00FF'      # STJ/PFJ superposition ("shared energy")
+# The traced axis and its direction arrow. One flat colour on purpose: the
+# streak rings and the hatched max carry SPEED in grayscale, and the axis
+# answers a different question entirely -- where the jet is and which way it
+# runs -- so it must not read as a value on that ramp.
+JET_AXIS_COLOR = '#FF2020'
 
 # Per-level (Pa) / per-class thresholds, all in KNOTS:
 #   mask   = minimum speed to BE that jet (membership; axis tracing floor)
@@ -2798,7 +2811,12 @@ def clip_jet_axis(ax, strm, grid_x, grid_y, keep):
         return 0
     arr = strm.lines.get_array()
     lws = np.atleast_1d(strm.lines.get_linewidths())
-    if arr is None or len(arr) != len(segs):
+    # A SOLID-coloured streamplot carries no per-segment array. That used to
+    # bail out here, which silently turned the trim off altogether and let the
+    # axis run on past jet-grade flow -- the colour of the line deciding
+    # whether the line is correct. The trim runs either way now; only the
+    # recolouring is conditional.
+    if arr is not None and len(arr) != len(segs):
         return len(segs)
 
     lon0, lat0 = float(grid_x[0, 0]), float(grid_y[0, 0])
@@ -2817,7 +2835,8 @@ def clip_jet_axis(ax, strm, grid_x, grid_y, keep):
 
     idx = np.where(ok)[0]
     strm.lines.set_segments([segs[i] for i in idx])
-    strm.lines.set_array(np.asarray(arr)[idx])
+    if arr is not None:
+        strm.lines.set_array(np.asarray(arr)[idx])
     if len(lws) == len(segs):
         strm.lines.set_linewidth(lws[idx])
 
@@ -14986,16 +15005,20 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # Dark gray on the bright cyan-to-magenta wind fill has
                     # plenty of contrast unaided; the casing was only ever
                     # there to separate bright class colours from a bright map.
-                    # inline=False: an inline label DELETES the contour under
-                    # itself, and on a compact jet core that is a third of the
-                    # loop gone -- measured 108 of 1131 path vertices removed
-                    # for ONE label, which is the "streaks get cut off" look.
-                    # Shortening the text does not help (matplotlib just places
-                    # more labels: '%d kt' removed 129). The labels already have
-                    # a black stroke under bold white text, so they read fine
-                    # sitting ON the line, and the line stays whole.
+                    # INLINE now, which reverses an old decision on purpose.
+                    # It was inline=False because an inline label DELETES the
+                    # contour under itself -- measured 108 of 1131 path
+                    # vertices gone for ONE label -- and on a SOLID ring that
+                    # gap read as a broken streak.
+                    #
+                    # The rings are dashed now, so a gap where the number sits
+                    # is indistinguishable from the gaps the dash pattern
+                    # already puts there. The reason to avoid inline is gone,
+                    # and inline is what an isotach is supposed to look like:
+                    # the number in the line, not floating on top of it.
                     clabels_streak = ax.clabel(cs_streak, fmt=f'{JET_CLASS_NAMES[_cid]} %d kt',
-                                               inline=False, fontsize=11)
+                                               inline=True, inline_spacing=4,
+                                               fontsize=11)
                     # Label in the SHADE of the ring it belongs to, so the
                     # number and the line read as one object. White-on-every-
                     # ring made the labels the loudest thing on the chart and
@@ -15016,7 +15039,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                        linestyles='--',
                                        linewidths=[2.0, 2.5, 3.0, 4.0], zorder=4.2)
 
-                clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=False, fontsize=12)
+                clabels_streak = ax.clabel(cs_streak, fmt='%d kt', inline=True,
+                                           inline_spacing=4, fontsize=12)
                 for lbl in clabels_streak:
                     lbl.set_path_effects([pe.withStroke(linewidth=3, foreground='black'), pe.Normal()])
                     lbl.set_fontweight('bold')
@@ -15174,8 +15198,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                     EXTENT[1] - _d_deg))
                 _sy = float(np.clip(c['lat'], EXTENT[2] + _d_deg,
                                     EXTENT[3] - _d_deg))
+                # Solid red, not a colormapped ramp. The rings and the max
+                # already carry speed in grayscale; the axis answers a
+                # different question -- where the jet IS and which way it runs
+                # -- so it gets one colour that belongs to no scale and cannot
+                # be misread as a value.
                 strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
-                                     color=jet_color_field, cmap=cmap_jets, norm=norm_jets,
+                                     color=JET_AXIS_COLOR,
                                      linewidth=lw_dynamic, arrowsize=3.0,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
@@ -15192,8 +15221,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # any that sat on a trimmed tail, leaving axes with no
                 # direction at all. See arrow_jet_axis_end.
                 arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
-                                   color=JET_SUP_COLOR if c['superposed']
-                                   else JET_CLASS_COLORS[c['cls']])
+                                   color=JET_AXIS_COLOR)
                 if _segs:
                     drawn_paths[c['cls']] = np.vstack([prev] + _segs)
             if cores:
@@ -15218,19 +15246,21 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # this core plus 10 kt, so a peak that merely grazes its isotach
             # draws nothing and only a genuine max gets texture. See
             # hatch_jet_max.
-            _core_ring = {}
             try:
                 for c in cores:
                     _cfld = np.where(cls_grid_300 == c['cls'], streak_base, np.nan)
                     _clv = (jet_streak_levels(level, c['cls'], np.nanmax(_cfld))
                             if np.isfinite(_cfld).any() else [])
-                    if _clv:
-                        _core_ring[id(c)] = min(
-                            (float(v) for v in _clv),
-                            key=lambda v: abs(v - float(c['kt'])))
+                    # The max is the fast end of the SAME grayscale ramp the
+                    # dashed rings ride: mid-gray at the bottom of the ladder,
+                    # darkening with speed, and the jet max -- being the
+                    # fastest thing on the chart -- is its darkest step. One
+                    # ramp, read continuously, instead of gray rings that stop
+                    # and hand over to an unrelated class colour at the core.
+                    _mx_gray = (streak_line_grays(_clv)[-1] if _clv
+                                else (0.05, 0.05, 0.05))
                     hatch_jet_max(ax, grid_x, grid_y, _cfld, _clv, c['kt'],
-                                  JET_SUP_COLOR if c['superposed']
-                                  else JET_CLASS_COLORS[c['cls']])
+                                  _mx_gray)
             except Exception as _he:
                 logging.warning(f"Jet max hatching skipped: {_he}")
             for c in cores:
@@ -15239,18 +15269,12 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 ax.plot(c['lon'], c['lat'], marker='*', markersize=17,
                         color=_col, markeredgecolor='black', markeredgewidth=1.5,
                         zorder=5.2, transform=ccrs.PlateCarree(), clip_on=True)
-                # "Jet Max: 90 kt", not "PFJ 82 kt". The star marks the
-                # analysed peak; the number reported beside it is the next
-                # 10 kt step above the nearest drawn isotach, which is the
-                # increment a jet max is called at rather than the raw grid
-                # value -- a smoothed field under-reads the true core, and
-                # "82 kt" implies a precision the analysis does not have.
-                _near = _core_ring.get(id(c))
-                _shown = (_near + 10.0) if _near is not None else c['kt']
-                place_map_label(ax, c['lon'], c['lat'],
-                                f"{_tag} Jet Max: {_shown:.0f} kt",
-                                color=_col, fontsize=10, reach=_stamp_reach,
-                                zorder=5.3)
+                # No text tag on the core. The jet max identifies itself:
+                # the innermost dashed ring closes around it and carries its
+                # own inline label in the darkest step of the speed ramp, so
+                # "PFJ 80 kt" in near-black at the middle of the hatched oval
+                # IS the statement that this is the max. A second annotation
+                # beside it repeated that in a colour belonging to no scale.
 
             # Legend entries only for classes actually PRESENT in-frame at
             # jet grade (the AJ, gated to |lat|>=50, is structurally
