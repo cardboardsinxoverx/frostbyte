@@ -58,11 +58,45 @@ def seed(gx, gy, maxes, classes, t500):
 
 def test_a_pfj_seed_in_subtropical_air_is_refused(field):
     """The reported artifact: a cell demoted out of STJ keeps the PFJ label,
-    and used to seed a polar-front axis in air that is not polar-front."""
+    and used to seed a polar-front axis in air that is not polar-front. Warm
+    AND equatorward of 40 — see the summer test below for why both."""
     gx, gy = field
     cls = np.full(gx.shape, wm.JET_PFJ, dtype=np.uint8)
-    warm = np.full(gx.shape, -10.0)          # subtropical: warmer than -16 C
-    assert seed(gx, gy, [(-100.0, 30.0, 120.0)], cls, warm) == []
+    # Cold poleward air, warm subtropical air — one frame, one of each. Both
+    # cores are needed: with ONLY the subtropical one the weak-regime fallback
+    # (below) hands it back rather than emptying the chart, which is correct
+    # and would hide the rejection this test is about.
+    t500 = np.where(gy >= 42.0, -24.0, -10.0)
+    cores = seed(gx, gy, [(-100.0, 48.0, 130.0),      # real PFJ, cold, poleward
+                          (-100.0, 30.0, 120.0)],     # demoted STJ, warm, south
+                 cls, t500)
+    assert [(round(c['lat']), c['cls']) for c in cores] == [(48, wm.JET_PFJ)]
+
+
+def test_a_summer_midlatitude_jet_still_seeds(field):
+    """Found by rendering, not by thinking: the 2026-08-22 CONUS chart carried
+    a 92 kt max at 44.5N in -15 C air — an ordinary August polar-front jet —
+    and a thermal test alone threw it away. 500-hPa temperatures over the
+    midlatitudes warm 5-8 C by late summer; the gate is tuned on a winter jet.
+    """
+    gx, gy = field
+    cls = np.full(gx.shape, wm.JET_PFJ, dtype=np.uint8)
+    august = np.full(gx.shape, -15.0)        # warmer than the winter boundary
+    cores = seed(gx, gy, [(-124.6, 44.5, 92.0)], cls, august)
+    assert [c['cls'] for c in cores] == [wm.JET_PFJ]
+
+
+def test_the_thermal_gate_hands_back_a_chart_it_would_empty(field):
+    """Same relief the class core floors already carry. If the gate took EVERY
+    candidate on the frame it was the gate that was wrong, not the weather --
+    a jet map with no jet on it is the worse answer."""
+    gx, gy = field
+    cls = np.full(gx.shape, wm.JET_PFJ, dtype=np.uint8)
+    warm = np.full(gx.shape, -10.0)
+    cores = seed(gx, gy, [(-100.0, 30.0, 120.0)], cls, warm)
+    assert [c['cls'] for c in cores] == [wm.JET_PFJ], \
+        "the gate emptied the frame instead of standing down"
+    assert wm.PFJ_SEED_LAT_MIN_DEG == wm.STJ_LAT_MAX_DEG
 
 
 def test_a_pfj_seed_in_polar_front_air_is_kept(field):

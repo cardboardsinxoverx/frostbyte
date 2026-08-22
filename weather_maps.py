@@ -2754,9 +2754,21 @@ AJ_LAT_MIN_DEG = 50.0
 # latitude air is polar-front air by default) and wrong for SEEDING: a
 # subtropical cell demoted out of STJ by the curvature or height gate stayed
 # labelled PFJ, and then seeded a polar-front axis in subtropical air,
-# equatorward of the STJ it was demoted from. A seed now has to be on the
-# polar side of the subtropical thermal boundary to claim the class.
+# equatorward of the STJ it was demoted from.
+#
+# BOTH conditions, not just the thermal one. The thermal boundary is tuned on
+# a winter jet, and 500-hPa temperatures over the midlatitudes warm 5-8 C by
+# late summer -- the 2026-08-22 CONUS chart carried a 92 kt max at 44.5N in
+# -15 C air, which is an ordinary August polar-front jet and which a thermal
+# test alone threw away. The artifact this gate exists for is warm air AT
+# SUBTROPICAL LATITUDES (a demoted STJ cell), so it takes both.
+#
+# Same failure mode the class core floors already have, and the same lesson:
+# see the weak-regime fallback below, which exists because absolute winter
+# thresholds silently empty a summer chart.
 PFJ_SEED_T500_MAX_C = -16.0          # == STJ_T500_MAX_C, named for its own use
+PFJ_SEED_LAT_MIN_DEG = 40.0          # == STJ_LAT_MAX_DEG: equatorward of this
+                                     # is where a demoted STJ turns up
 
 # ...and it has to sit POLEWARD of any subtropical jet sharing its longitudes.
 # The two jets are ordered by the thermal structure that creates them; a PFJ
@@ -3132,6 +3144,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
               f"({grid_y[ry, rx]:.1f}, {grid_x[ry, rx]:.1f})")
 
     raw = []
+    _pfj_thermal_rejects = []
     for y, x in zip(*np.where(core_ok)):
         lon_v, lat_v = float(grid_x[y, x]), float(grid_y[y, x])
         # Accept cores anywhere on the DATA grid, not just inside the map
@@ -3164,13 +3177,29 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
         # is the honest outcome for flow the classifier cannot place.
         if _cls_v == JET_PFJ and t500_c is not None:
             _t = float(np.asarray(t500_c)[y, x])
-            if np.isfinite(_t) and _t > PFJ_SEED_T500_MAX_C:
+            if (np.isfinite(_t) and _t > PFJ_SEED_T500_MAX_C
+                    and abs(lat_v) <= PFJ_SEED_LAT_MIN_DEG):
                 print(f"  ✋ Core REJECTED [PFJ seed in subtropical air: "
-                      f"T500 {_t:.0f}C > {PFJ_SEED_T500_MAX_C:.0f}C]: "
+                      f"T500 {_t:.0f}C > {PFJ_SEED_T500_MAX_C:.0f}C at "
+                      f"{abs(lat_v):.0f} deg]: "
                       f"{wind_kts[y, x]:.0f} kt at ({lat_v:.1f}, {lon_v:.1f})")
+                _pfj_thermal_rejects.append(
+                    {'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
+                     'cls': _cls_v, 'y': y, 'x': x})
                 continue
         raw.append({'lon': lon_v, 'lat': lat_v, 'kt': float(wind_kts[y, x]),
                     'cls': _cls_v, 'y': y, 'x': x})
+
+    # Weak-regime relief for the thermal gate, the same shape as the core-floor
+    # fallback above and for the same reason: an absolute threshold tuned on a
+    # winter jet can empty a summer chart. If the gate took EVERY candidate on
+    # the frame, it was the gate that was wrong, not the chart -- hand them
+    # back rather than draw a jet map with no jet on it.
+    if not raw and _pfj_thermal_rejects:
+        print("  ⚖ Every core failed the PFJ thermal gate — weak-regime "
+              "fallback: seeding them anyway (a summer midlatitude jet sits "
+              "in air warmer than the winter-tuned boundary).")
+        raw = _pfj_thermal_rejects
 
     # A PFJ core cannot sit EQUATORWARD of an STJ core sharing its longitudes:
     # the two jets are ordered by the thermal structure that makes them. Done
