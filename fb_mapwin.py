@@ -385,6 +385,15 @@ class MesoPanel(QWidget):
         self.popout_btn.clicked.connect(self.toggle_popout)
         row.addWidget(self.popout_btn)
 
+        self.roads = QCheckBox("Roads")
+        self.roads.setChecked(False)
+        self.roads.setToolTip(
+            "Draw the road network under the chart. OFF by default now: at "
+            "synoptic scale it is a bright mesh over the field you opened the "
+            "chart to read.")
+        self.roads.toggled.connect(self._on_when)
+        row.addWidget(self.roads)
+
         self.prefetch = QCheckBox("Prefetch")
         self.prefetch.setChecked(True)
         self.prefetch.setToolTip(
@@ -605,7 +614,8 @@ class MesoPanel(QWidget):
         of those would serve a stale image under the right label."""
         fhr = self._read_fhr()
         return (self._region(), self.sector.currentText(), subcommand,
-                fhr, self.model.currentText() if self.model.isEnabled() else "")
+                fhr, self.model.currentText() if self.model.isEnabled() else "",
+                bool(self.roads.isChecked()))
 
     def _read_fhr(self):
         raw = (self.fhr.text() or "").strip()
@@ -647,6 +657,8 @@ class MesoPanel(QWidget):
                 args += [flag, self.sector.currentText()]
         if fhr > 0:
             args += ["--fhr", str(fhr)]
+        if not self.roads.isChecked():
+            args.append("--no-roads")
         script = self.script_for(script_key)
         if not script:
             return None, f"Script not found for '{script_key}'."

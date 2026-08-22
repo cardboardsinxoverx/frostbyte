@@ -15021,23 +15021,18 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                            if np.isfinite(_fld).any() else [])
                     if not _lv:
                         continue
-                    # Class colour, one per jet. Which JET a ring belongs to
-                    # is the thing you need at a glance; how fast it is comes
-                    # off the ladder itself -- the linewidth ramp below, and
-                    # the inline number in the line.
-                    _ring_c = JET_CLASS_COLORS[_cid]
-                    # One hatched oval per maximum this class actually closes
-                    # around -- drawn here, with the whole class field in hand,
-                    # rather than per seeded core. See hatch_jet_max.
-                    hatch_jet_max(ax, grid_x, grid_y, _fld, _lv,
-                                  JET_MAX_HATCH_COLOR)
+                    # GRAY, dashed. These are ISOTACHS -- the speed field --
+                    # and they are not the jet stream line. Colouring them by
+                    # class had them competing with the axis for the same
+                    # meaning; grayscale says "this is speed" and leaves the
+                    # red-outlined axis to say "this is the jet".
+                    _grays = streak_line_grays(_lv)
                     # DASHED, so the ladder leading up to the core reads as
                     # a run-up rather than as a stack of equal rings -- and so
                     # the one SOLID oval on the chart is unambiguously the
                     # hatched jet max (drawn by hatch_jet_max).
                     cs_streak = ax.contour(grid_x, grid_y, _fld, levels=_lv,
-                                           colors=[_ring_c] * len(_lv),
-                                           linestyles='--',
+                                           colors=_grays, linestyles='--',
                                            linewidths=np.linspace(2.0, 4.0, len(_lv)).tolist(),
                                            zorder=4.2)
                     # A THIN halo in the opposite tone. This is what actually
@@ -15047,9 +15042,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # thinnest ring -- a halo WIDER than the line fills the gaps
                     # between dashes and the ring comes back reading solid,
                     # which is what the 5 px casing did before.
-                    cs_streak.set_path_effects([
-                        pe.Stroke(linewidth=1.6, foreground=JET_CLASS_HALOS[_cid]),
-                        pe.Normal()])
+                    # No halo. A stroke wider than the line fills the dash
+                    # gaps, and gray carries itself on the bright fill.
                     # INLINE now, which reverses an old decision on purpose.
                     # It was inline=False because an inline label DELETES the
                     # contour under itself -- measured 108 of 1131 path
@@ -15070,20 +15064,18 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # gets hatched. That number is the max's speed, so it wears
                     # the max's green: the hatch and the figure inside it are
                     # the same colour and read as one statement.
-                    _top_lv = max(float(v) for v in _lv)
                     for lbl in clabels_streak:
                         _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
-                        _is_max = bool(_m) and float(_m.group(1)) == _top_lv
-                        lbl.set_color(JET_MAX_HATCH_COLOR if _is_max else _ring_c)
+                        _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
+                        lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.3,) * 3)
+                                      if _m else (0.3,) * 3)
                         lbl.set_fontweight('bold')
-                        # The number wears the same red halo as its ring, so
-                        # label and line read as one object. The green max
-                        # number keeps BLACK: green on red is 1.7:1, which is
-                        # the one pairing red cannot carry.
+                        # A THIN WHITE halo. A heavy coloured halo at label size
+                        # swallows the glyphs and the number reads as the HALO's
+                        # colour -- which is exactly why a gray "PFJ 60 kt" came
+                        # out looking like a red stamp.
                         lbl.set_path_effects([
-                            pe.withStroke(linewidth=2.6,
-                                          foreground='black' if _is_max
-                                          else JET_CLASS_HALOS[_cid]),
+                            pe.withStroke(linewidth=2.0, foreground='white'),
                             pe.Normal()])
             else:
                 # Legacy single ladder (no 500-hPa temp -> no classification)
@@ -15266,12 +15258,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                      start_points=[(_sx, _sy)], density=2.0,
                                      integration_direction='both',
                                      zorder=4.5, transform=ccrs.PlateCarree())
-                strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                # RED OUTLINE on the jet stream line itself. This is the
+                # feature red marks -- not the isotachs around it. The axis is
+                # class-coloured (black for a PFJ) and the red casing is what
+                # tells it apart from every other black line on the chart.
+                strm.lines.set_path_effects([pe.Stroke(linewidth=6.0, foreground=JET_HALO), pe.Normal()])
                 # Trim the traced line back to jet-grade flow (see
                 # clip_jet_axis: the speed floor is a POST filter, never a
                 # NaN in the integration field).
                 clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
-                strm.lines.set_path_effects([pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
+                strm.lines.set_path_effects([pe.Stroke(linewidth=6.0, foreground=JET_HALO), pe.Normal()])
                 _segs = strm.lines.get_segments()
                 # One arrow at the surviving downstream end. streamplot's own
                 # mid-line arrows are unreliable here -- clip_jet_axis removes

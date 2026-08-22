@@ -9185,7 +9185,7 @@ class WeatherLauncherApp(QMainWindow):
         # Off appends --no-roads. State maps carry their own roads and are
         # deliberately NOT governed by this.
         self.regional_roads = _switch("Roads")
-        self.regional_roads.setChecked(True)
+        self.regional_roads.setChecked(False)
         self.regional_roads.setToolTip("Draw the road overlay on regional "
                                        "charts: US Interstates on CONUS and "
                                        "the SPC sub-sectors, the Natural Earth "
