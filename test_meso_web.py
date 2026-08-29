@@ -299,6 +299,28 @@ def test_a_tiles_edges_feather_into_the_tile_beneath():
         "paint) skips the feathering")
 
 
+def test_political_borders_ride_the_bake():
+    """Countries and states from the SAME Natural Earth cache the charts
+    draw borders from, serialized like the coastline — and parseable, or
+    the page dies at its second script tag."""
+    import fb_web_assets
+    js = fb_web_assets.borders_js()
+    assert js.startswith("var BORDERS0 = ") and "var BORDERS1 = " in js
+    m = re.match(r"var BORDERS0 = (.*?);var BORDERS1 = (.*?);$", js, re.S)
+    b0, b1 = json.loads(m.group(1)), json.loads(m.group(2))
+    assert b0 and b1, "empty borders on a machine with the chart cache"
+    assert len(b0[0]) == 2 and len(b0[0][0]) >= 2     # [[lons],[lats]]
+
+
+def test_state_lines_wait_for_the_zoom_that_earns_them():
+    """Countries draw at every zoom; states/provinces only once the span
+    tightens past 70° — at world scale they are noise laid over the jet,
+    which is the thing the map exists to show."""
+    js = _template()
+    assert "BORDERS0" in js and "BORDERS1" in js
+    assert "bspan < 70" in js, "state lines lost their zoom gate"
+
+
 def test_the_theme_is_the_suites_own_look():
     """frostbyte_theme.json says every color the GUI uses lives there, and
     the viewer is not an exception: the chrome tokens come off that file

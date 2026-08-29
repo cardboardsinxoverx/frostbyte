@@ -72,6 +72,64 @@ def core_js():
     return _read("fb_core.js")
 
 
+_borders_memo = None
+
+
+def borders_js():
+    """Political borders as JS: `var BORDERS0` (countries) and `BORDERS1`
+    (states/provinces), same [[lons],[lats]] shape as COAST.
+
+    Serialized from the SAME cartopy Natural Earth cache the charts draw
+    their borders from — 10m admin-0 boundary lines and 10m admin-1
+    polygons — simplified for the wire: countries at 0.02° with 2-decimal
+    points (~330 KB), states at 0.1° with 1-decimal points, because the
+    viewer only shows them zoomed in past the point that tolerance matters.
+    The admin-1 rings retrace coastlines the way the charts' STATES feature
+    does; drawn under the coastline stroke, that reads as one line.
+
+    Never fatal: a missing shapefile cache yields empty arrays and a logged
+    warning, and the viewer draws a map with no borders rather than no map
+    — the same degrade rule the stitch applies to a region."""
+    global _borders_memo
+    if _borders_memo is not None:
+        return _borders_memo
+    import logging
+
+    def lines_from(name, tol, nd):
+        import cartopy.io.shapereader as shpreader
+        path = shpreader.natural_earth(resolution="10m",
+                                       category="cultural", name=name)
+        out = []
+        for geom in shpreader.Reader(path).geometries():
+            g = geom.simplify(tol, preserve_topology=False)
+            for p in getattr(g, "geoms", [g]):
+                if p.geom_type == "Polygon":
+                    rings = [p.exterior]
+                elif p.geom_type == "LineString":
+                    rings = [p]
+                else:
+                    continue
+                for r in rings:
+                    xs, ys = r.xy
+                    if len(xs) >= 2:
+                        out.append([[round(x, nd) for x in xs],
+                                    [round(y, nd) for y in ys]])
+        return out
+
+    b0, b1 = [], []
+    try:
+        b0 = lines_from("admin_0_boundary_lines_land", 0.02, 2)
+        b1 = lines_from("admin_1_states_provinces", 0.1, 1)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("borders_js: no political borders for the viewer "
+                        "(%s) — the map ships without them", e)
+    _borders_memo = ("var BORDERS0 = "
+                     + json.dumps(b0, separators=(",", ":")) + ";"
+                     + "var BORDERS1 = "
+                     + json.dumps(b1, separators=(",", ":")) + ";")
+    return _borders_memo
+
+
 def coastline_js():
     """The world coastline polylines as a JS `var COAST = [...];` statement,
     serialized from fb_pickmap_geo — the same outlines the Qt picker maps draw.

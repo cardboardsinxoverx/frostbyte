@@ -336,7 +336,8 @@ def payload(tiles, meta=None):
 def write_viewer(data, out_path, template=None):
     return fb_web_assets.bake(
         template or TEMPLATE, out_path, data, PLACEHOLDER,
-        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js()})
+        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
+                "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
 
 
 def emit(out_dir, basename, tiles, meta=None):

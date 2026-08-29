@@ -30,6 +30,7 @@
 <script type="application/json" id="fb-data">__FB_MESO_DATA__</script>
 <script>__FB_CORE_JS__</script>
 <script>__FB_COAST_JS__</script>
+<script>__FB_BORDERS_JS__</script>
 <script>
 /* FrostByte global mesoanalysis — the field is DATA in this page, not a
    picture of data. Pan and zoom are canvas transforms over an array that is
@@ -376,6 +377,34 @@
       }
       ctx.lineWidth = 1;
     }
+
+    /* political borders — countries always, states/provinces once the
+       zoom makes them geography instead of noise. Same brand treatment as
+       the coastlines, thinner and quieter, drawn UNDER the country lines
+       so land ownership never outshouts the airflow. The geometry comes
+       from the same Natural Earth cache the charts draw borders from. */
+    function strokeLines(L, style, lw) {
+      ctx.strokeStyle = style; ctx.lineWidth = lw;
+      ctx.beginPath();
+      for (var s2 = 0; s2 < L.length; s2++) {
+        var blo = L[s2][0], bla = L[s2][1];
+        ctx.moveTo(lon2p(blo[0]), lat2p(bla[0]));
+        for (var j2 = 1; j2 < blo.length; j2++) {
+          if (Math.abs(blo[j2] - blo[j2 - 1]) > 180)
+            ctx.moveTo(lon2p(blo[j2]), lat2p(bla[j2]));
+          else ctx.lineTo(lon2p(blo[j2]), lat2p(bla[j2]));
+        }
+      }
+      ctx.stroke();
+    }
+    var bspan = view.lon1 - view.lon0;
+    if (typeof BORDERS1 !== "undefined" && BORDERS1.length && bspan < 70)
+      strokeLines(BORDERS1,
+                  TH ? hexA(TH.accent, 0.30) : "rgba(140,180,215,.28)", 0.7);
+    if (typeof BORDERS0 !== "undefined" && BORDERS0.length)
+      strokeLines(BORDERS0,
+                  TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.45)", 0.9);
+    ctx.lineWidth = 1;
 
     /* height contours — the chart's own dam ladder, as geometry. Same
        levels draw_isobars contours on the drawn chart (weather_maps.
