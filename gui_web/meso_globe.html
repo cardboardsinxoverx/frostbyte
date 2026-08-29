@@ -335,9 +335,30 @@
   var GLOBAL_DATA = (EX[1] - EX[0]) >= 300;
   var mode = GLOBAL_DATA ? "ortho" : "flat";
   var O = {clon: -95, clat: 38, R: 1};   /* the globe opens facing home */
+  /* The polar DISCS — the npolar/spolar products' own framing, drawn from
+     this payload: NorthPolarStereo with the pole at centre and the rim at
+     50N (0°E at six o'clock, cartopy's own orientation), SouthPolarStereo
+     rimmed at 50S (0°E at twelve). lon0 rotates the disc, exactly the
+     products' --lon0. */
+  var P = {lon0: 0, nrim: 50, srim: -50};
   function fitOrtho() { O.R = 0.46 * Math.min(cv.width || 1, cv.height || 1); }
+  function _prA() {   /* rim radius the stereographic r is normalized by */
+    return Math.tan((90 - P.nrim) / 2 * DEG);
+  }
   function PT(lon, lat) {
     if (mode === "flat") return [lon2p(lon), lat2p(lat), true];
+    if (mode === "npolar") {
+      var rn = Math.tan((90 - lat) / 2 * DEG) / _prA();
+      var ln = (lon - P.lon0) * DEG;
+      return [W / 2 + O.R * rn * Math.sin(ln),
+              H / 2 + O.R * rn * Math.cos(ln), lat >= P.nrim];
+    }
+    if (mode === "spolar") {
+      var rs = Math.tan((90 + lat) / 2 * DEG) / _prA();
+      var ls = (lon - P.lon0) * DEG;
+      return [W / 2 + O.R * rs * Math.sin(ls),
+              H / 2 - O.R * rs * Math.cos(ls), lat <= P.srim];
+    }
     var la = lat * DEG, lo = (lon - O.clon) * DEG, f0 = O.clat * DEG;
     var cl = Math.cos(la);
     var x = cl * Math.sin(lo);
@@ -348,6 +369,16 @@
   function invPT(X, Y) {
     if (mode === "flat") return [p2lon(X), p2lat(Y)];
     var x = (X - W / 2) / O.R, y = -(Y - H / 2) / O.R;
+    if (mode === "npolar" || mode === "spolar") {
+      var rr = Math.hypot(x, y);
+      if (rr > 1) return null;
+      var north = mode === "npolar";
+      var la2 = north ? 90 - 2 * Math.atan(rr * _prA()) / DEG
+                      : -90 + 2 * Math.atan(rr * _prA()) / DEG;
+      var lo2 = P.lon0 + Math.atan2(x, north ? -y : y) / DEG;
+      if (lo2 > 180) lo2 -= 360; if (lo2 < -180) lo2 += 360;
+      return [lo2, la2];
+    }
     var r2 = x * x + y * y;
     if (r2 > 1) return null;
     var z = Math.sqrt(1 - r2), f0 = O.clat * DEG;
@@ -359,7 +390,8 @@
   /* what the zoom gates (labels, states, contour rungs, stars) key on */
   function spanNow() {
     if (mode === "flat") return view.lon1 - view.lon0;
-    return 360 * Math.min(1, Math.min(W, H) / (2 * O.R));
+    var full = (mode === "ortho") ? 360 : 2 * (90 - P.nrim);
+    return full * Math.min(1, Math.min(W, H) / (2 * O.R));
   }
   /* one polyline through the projection: breaks at the limb (hidden
      vertices) and, in flat mode only, at the antimeridian — on the sphere
@@ -407,9 +439,15 @@
       var t = T[i2];
       if (!t.ready || !t.cv) continue;
       var e = t.ex;
+      /* a tile whose edge effectively reaches a pole covers it: the wire
+         grid's thinning can drop the last quarter-degree row, and a bare
+         half-degree ring at the disc's very centre reads as a hole in the
+         data rather than as the sub-pixel it is */
+      var yTop = e[3] >= 88.5 ? 0 : (90 - e[3]) / 180 * c.height;
+      var yBot = e[2] <= -88.5 ? c.height : (90 - e[2]) / 180 * c.height;
       g.drawImage(t.cv,
-                  (e[0] + 180) / 360 * c.width, (90 - e[3]) / 180 * c.height,
-                  (e[1] - e[0]) / 360 * c.width, (e[3] - e[2]) / 180 * c.height);
+                  (e[0] + 180) / 360 * c.width, yTop,
+                  (e[1] - e[0]) / 360 * c.width, yBot - yTop);
     }
     COMP = {px: g.getImageData(0, 0, c.width, c.height)};
     COMPn = n;
@@ -428,15 +466,27 @@
     var d = img.data;
     var f0 = O.clat * DEG, sf = Math.sin(f0), cf = Math.cos(f0);
     var lon0 = O.clon * DEG;
+    /* one inverse per pixel: the sphere, or the stereographic discs the
+       npolar/spolar products frame (pole at centre, rim at 50) */
+    var pm = mode === "npolar" ? 1 : mode === "spolar" ? 2 : 0;
+    var prA = _prA(), plon0 = P.lon0 * DEG;
     for (var j = 0; j < dw; j++) {
       var y = -((j + 0.5) / dw * 2 - 1);
       for (var i = 0; i < dw; i++) {
         var x = (i + 0.5) / dw * 2 - 1;
         var r2 = x * x + y * y;
         if (r2 > 1) continue;
-        var z = Math.sqrt(1 - r2);
-        var la = Math.asin(z * sf + y * cf);
-        var lo = lon0 + Math.atan2(x, z * cf - y * sf);
+        var la, lo;
+        if (pm) {
+          var rr2 = Math.sqrt(r2);
+          la = (pm === 1 ? 90 - 2 * Math.atan(rr2 * prA) / DEG
+                         : -90 + 2 * Math.atan(rr2 * prA) / DEG) * DEG;
+          lo = plon0 + Math.atan2(x, pm === 1 ? -y : y);
+        } else {
+          var z = Math.sqrt(1 - r2);
+          la = Math.asin(z * sf + y * cf);
+          lo = lon0 + Math.atan2(x, z * cf - y * sf);
+        }
         var px2 = (((lo / DEG + 180) % 360 + 360) % 360) / 360 * cw | 0;
         var py2 = (90 - la / DEG) / 180 * chh | 0;
         if (px2 >= cw) px2 = cw - 1;
@@ -468,7 +518,7 @@
        engine's own model blends. Ortho: the composite sheet sampled
        through the sphere. Ground with no tile stays background — an
        un-built region reads as absent rather than as calm air. */
-    if (mode === "ortho") {
+    if (mode !== "flat") {
       drawOrthoField(dragQuality);
     } else {
       ctx.imageSmoothingEnabled = true;
@@ -483,15 +533,27 @@
 
     var vspan = spanNow();
 
+    /* the round boundary is a hard edge, exactly the products'
+       set_boundary(circle): nothing — barb overhang, a label, an axis
+       casing — draws past the rim of a disc */
+    var clipped = false;
+    if (mode !== "flat") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, O.R + 1.5, 0, 6.2832);
+      ctx.clip();
+      clipped = true;
+    }
+
     /* graticule */
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.10) : "rgba(0,191,255,.10)";
     ctx.lineWidth = 1;
     var step = vspan > 180 ? 30 : vspan > 60 ? 15 : 5, k;
     ctx.beginPath();
-    if (mode === "ortho") {
+    if (mode !== "flat") {
       for (k = -180; k < 180; k += step) {
         var mer = [];
-        for (var gm = -85; gm <= 85; gm += 5) mer.push([k, gm]);
+        for (var gm = -89; gm <= 89; gm += 4) mer.push([k, gm]);
         strokePts(mer);
       }
       for (k = -75; k <= 75; k += step) {
@@ -712,6 +774,7 @@
         ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
       }
     }
+    if (clipped) ctx.restore();
   }
 
   /* ---- wind barbs ----------------------------------------------------- */
@@ -720,8 +783,8 @@
     ctx.lineWidth = 1;
     ctx.strokeStyle = TH ? INK : "rgba(223,233,245,.78)";
     ctx.fillStyle = TH ? INK : "rgba(223,233,245,.78)";
-    var pxDeg = (mode === "ortho") ? O.R * DEG
-                                   : W / Math.max(1e-6, view.lon1 - view.lon0);
+    var pxDeg = (mode !== "flat") ? O.R * DEG
+                                  : W / Math.max(1e-6, view.lon1 - view.lon0);
     for (var bi = 0; bi < T.length; bi++) {
       var tt = T[bi];
       if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
@@ -837,7 +900,17 @@
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
     if (drag) {
-      if (mode === "ortho") {
+      if (mode === "npolar" || mode === "spolar") {
+        /* spin the disc about its pole: rotate by the angle the cursor
+           swept around the centre — the products' --lon0, live */
+        var a0 = Math.atan2(drag.px - W / 2, (mode === "npolar" ? 1 : -1)
+                            * (drag.py - H / 2));
+        var a1 = Math.atan2(px - W / 2, (mode === "npolar" ? 1 : -1)
+                            * (py - H / 2));
+        P.lon0 -= (a1 - a0) / DEG;
+        if (P.lon0 > 180) P.lon0 -= 360;
+        if (P.lon0 < -180) P.lon0 += 360;
+      } else if (mode === "ortho") {
         var dpp = 1 / (O.R * DEG);            /* degrees per pixel */
         O.clon -= (px - drag.px) * dpp;
         O.clat += (py - drag.py) * dpp;
@@ -886,12 +959,16 @@
     else view = fitted(EX);
     draw();
   });
-  /* N / S snap the sphere onto the poles — the polar charts, for free */
+  /* N / S open the POLAR DISCS — the npolar/spolar products' own framing:
+     NorthPolarStereo / SouthPolarStereo, pole at centre, rim at 50, 0°E at
+     cartopy's own o'clock, drag to rotate lon0 exactly like the products'
+     --lon0 flag. Same payload, same layers; only the projection is theirs. */
   window.addEventListener("keydown", function (e) {
     if (e.key !== "n" && e.key !== "N" && e.key !== "s" && e.key !== "S") return;
     if (!GLOBAL_DATA) return;
-    if (mode !== "ortho") { mode = "ortho"; fitOrtho(); }
-    O.clat = (e.key === "n" || e.key === "N") ? 89.5 : -89.5;
+    mode = (e.key === "n" || e.key === "N") ? "npolar" : "spolar";
+    P.lon0 = 0;
+    fitOrtho();
     draw();
   });
   cv.addEventListener("wheel", function (e) {
@@ -900,7 +977,17 @@
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
     var f = e.deltaY < 0 ? 1 / 1.2 : 1.2;
-    if (mode === "ortho") {
+    if (mode === "npolar" || mode === "spolar") {
+      /* the disc scales; shrinking it below a comfortable fit returns to
+         orbit over that pole rather than leaving a stamp-sized chart */
+      O.R = Math.max(40, O.R / f);
+      if (O.R < 0.34 * Math.min(W, H)) {
+        O.clat = mode === "npolar" ? 89.5 : -89.5;
+        O.clon = 0;
+        mode = "ortho";
+        fitOrtho();
+      }
+    } else if (mode === "ortho") {
       var under = invPT(px, py);
       O.R = Math.max(40, O.R / f);
       /* zoomed in far enough that a sector is what you are looking at:
@@ -936,13 +1023,13 @@
     ].join("&nbsp; ") + "<br>" +
     (GLOBAL_DATA
      ? "drag to spin · scroll in for the flat sector view · " +
-       "N / S for the poles · double-click for the globe"
+       "N / S for the polar discs · double-click for the globe"
      : "drag to pan · scroll to zoom · double-click to reset");
 
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
      view around the same centre at the same span. */
   FB.onResize(function () {
-    if (mode === "ortho") { FB.fit(cv); fitOrtho(); draw(); return; }
+    if (mode !== "flat") { FB.fit(cv); fitOrtho(); draw(); return; }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
     FB.fit(cv);

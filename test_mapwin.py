@@ -1681,24 +1681,36 @@ def test_the_globe_is_the_panels_main_view(win, tmp_path, monkeypatch):
     assert web.reloads == 1
 
 
-def test_the_warm_chart_does_not_yank_the_globe(win, tmp_path, monkeypatch):
-    """The opening chart arriving behind the landing must paint UNDER it:
-    only a person's own click outranks the main view."""
+def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
+    """Warm chart, prefetch, queued fan frames — anything that lands while
+    the globe holds the stack paints UNDERNEATH it. Only a fresh deliberate
+    chart ask (a parameter click) clears the hold. Regression: the first
+    cut keyed this on _user_clicked, which arms once per SESSION — after
+    your first click of the day, every prefetch landing could shove the
+    globe aside, which is exactly how it bit while changing products."""
     f = tmp_path / "global_300mb.html"
     f.write_text("<html></html>")
     monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
                         raising=False)
     monkeypatch.setattr(owner(), "_mapwin_globe_newest",
                         lambda: str(f), raising=False)
-    win.land_on_globe()
     real_paint = fb_mapwin.MesoPanel._paint
-    real_paint(win, Page(plt.figure(), title="warm"))
+
+    win._user_clicked = True            # a click happened earlier today
+    win.land_on_globe()
+    real_paint(win, Page(plt.figure(), title="prefetch"))
     assert win.stack.currentWidget() is win._globe_pane, \
-        "the warm chart stole the main view"
-    win._user_clicked = True
+        "a background paint stole the main view"
+
+    click(win, "300 mb Jet")            # a fresh deliberate ask
     real_paint(win, Page(plt.figure(), title="clicked"))
     assert win.stack.currentWidget() is win._page_widget, \
         "a person's click no longer swaps the chart in"
+
+    win.show_globe(str(f))              # 🧵 Last brings the globe back...
+    real_paint(win, Page(plt.figure(), title="queued leftover"))
+    assert win.stack.currentWidget() is win._globe_pane, \
+        "...and the still-draining queue stole it again"
 
 
 def test_every_tropical_section_reaches_the_equator():

@@ -50,8 +50,10 @@ def test_build_tile_runs_the_engines_own_global_sector(monkeypatch):
     # the level asked for, then the 500-hPa temperature the classification
     # wants — the same second fetch the drawn chart makes
     assert seen["levels"] == [30000, 50000]
-    # the extent came through apply_sector(GLOBAL_SECTOR), not a local copy
-    assert seen["extents"][0] == [-180.0, 180.0, -85.0, 85.0]
+    # the extent came through apply_sector(GLOBAL_SECTOR) and then widened
+    # to the pole — the chart's ±85 is a PlateCarree frame choice, and the
+    # polar discs need the pole the way npolar/spolar draw it
+    assert seen["extents"][0] == [-180.0, 180.0, -89.5, 89.5]
     assert tile["name"] == fb_meso_global.GLOBAL_TILE_NAME
     ext = tile["extent"]
     assert ext[0] == -180.0 and ext[1] == 180.0

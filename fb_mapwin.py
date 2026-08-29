@@ -532,6 +532,13 @@ class MesoPanel(QWidget):
         self._globe_keep_btn = None
         self._globe_path = ""
         self._globe_landed = False
+        # True while the globe holds the stack AGAINST background paints.
+        # Set every time the globe comes up, cleared by a fresh deliberate
+        # chart ask (a parameter click, ▶). The first cut keyed this on
+        # _user_clicked, which arms once per SESSION — so after your first
+        # click of the day, every prefetch landing thereafter could shove
+        # the globe aside (Evan hit it changing products, 2026-08-29).
+        self._globe_hold = False
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
@@ -1523,6 +1530,7 @@ class MesoPanel(QWidget):
         # ▶ is a person asking for these charts, which is exactly the gate
         # _user_clicked exists to hold shut until now.
         self._user_clicked = True
+        self._globe_hold = False       # a deliberate chart ask outranks it
         self._queue_hour_fan()
         self._loop_playing = True
         self._loop_dir = 1
@@ -1808,6 +1816,7 @@ class MesoPanel(QWidget):
         # parameter's own frames.
         self._loop_pause()
         self._user_clicked = True
+        self._globe_hold = False       # a deliberate chart ask outranks it
         self._check_only(btn)
         self._show(btn)
         self._queue_prefetch()
@@ -2147,6 +2156,7 @@ class MesoPanel(QWidget):
         is_prev = getattr(owner, "_is_preview_path", None)
         self._set_globe_saved(not is_prev(path) if is_prev else False)
         self.stack.setCurrentWidget(self._globe_pane)
+        self._globe_hold = True
         return True
 
     def land_on_globe(self):
@@ -2515,9 +2525,11 @@ class MesoPanel(QWidget):
                                      on_readout=self._on_map_readout)
         self._page_widget._fb_page = page      # so _store knows what is visible
         self.stack.addWidget(self._page_widget)
-        # The globe landing must not be yanked by the WARM chart arriving
-        # behind it — only a person's own click outranks the main view.
-        if (self._user_clicked or self._globe_pane is None
+        # A background paint — the warm chart, a prefetch, a queued fan
+        # frame — must not yank the globe. Only a fresh deliberate chart ask
+        # (parameter click, ▶) clears the hold; anything that lands while
+        # the hold is up paints UNDERNEATH the main view.
+        if (not self._globe_hold or self._globe_pane is None
                 or self.stack.currentWidget() is not self._globe_pane):
             self.stack.setCurrentWidget(self._page_widget)
         self._sync_fit_btn()

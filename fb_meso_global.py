@@ -168,6 +168,13 @@ def build_tile(level_pa):
         # nest) on UA_EXTRA_TIERS. One source of what "global" means.
         us.apply_sector(us.GLOBAL_SECTOR)
         us._apply_region_patches()
+        # The world CHART frames at ±85 — a PlateCarree aspect choice, not a
+        # data one (the sector's global fetch box already reaches the poles).
+        # The globe view and its polar discs have no frame to protect and DO
+        # have a pole to show — the npolar/spolar products draw data at 90 —
+        # so the DATA PATH widens the display grid to the pole. The sector
+        # table itself is untouched: the drawn world chart keeps its frame.
+        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         grid_x, grid_y, hgt, u, v, _temp, _rh = wm.blend_upper_air_models(
             level_pa, list(wm.EXTENT))
         if grid_x is None or u is None or v is None:

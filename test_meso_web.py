@@ -265,7 +265,12 @@ def test_the_planet_opens_as_a_sphere_and_sectors_go_flat():
     assert "drawOrthoField" in js, "the sphere has no field on it"
     for probe in ('mode = "flat"', 'mode = "ortho"', "O.clat = "):
         assert probe in js, probe
-    assert "89.5" in js, "the poles are unreachable"
+    # N/S open the npolar/spolar DISCS: stereographic, pole at centre,
+    # rim at 50, rotatable lon0 — the products' own framing, not just the
+    # sphere parked over a pole
+    for probe in ('"npolar"', '"spolar"', "nrim: 50", "srim: -50",
+                  "Math.tan((90 - lat) / 2", "P.lon0"):
+        assert probe in js, probe
 
 
 def test_the_viewer_frames_the_union_of_the_tiles():
