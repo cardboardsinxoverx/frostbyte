@@ -8293,7 +8293,7 @@ class WeatherLauncherApp(QMainWindow):
         `done(path, err)` fires on the UI thread with exactly one set;
         `progress(label, i, n)` is optional and fires per region.
         """
-        from PyQt6.QtCore import QThread, pyqtSignal, QObject
+        from PyQt6.QtCore import pyqtSignal, QObject
 
         class _StitchWorker(QObject):
             finished = pyqtSignal(str, str)
@@ -8347,7 +8347,14 @@ class WeatherLauncherApp(QMainWindow):
                                     "the run drew no PlateCarree map axes")
                             tiles.append(tile)
                             logging.info("stitch: %s ok", label)
-                        except Exception as e:            # noqa: BLE001
+                        except BaseException as e:        # noqa: BLE001
+                            # BaseException for ProductRenderWorker's reason:
+                            # an engine's main() can raise SystemExit (argparse
+                            # on a bad flag, a product bailing out), and
+                            # SystemExit is not an Exception. Uncaught here it
+                            # would fly past the outer handler too, skip the
+                            # finished emit, and strand the panel globe-busy
+                            # with the queue held forever.
                             failed.append(label)
                             logging.warning("stitch: %s skipped (%s)",
                                             label, e)
@@ -8383,8 +8390,11 @@ class WeatherLauncherApp(QMainWindow):
                               "source": note,
                               "valid": datetime.now(timezone.utc)
                                        .strftime("%d %b %Y %HZ")})
-                except Exception as e:                          # noqa: BLE001
-                    err = str(e)
+                except BaseException as e:                      # noqa: BLE001
+                    # BaseException: every exit path must reach the finished
+                    # emit below. Whatever went wrong, someone is waiting to
+                    # be told it is over (see ProductRenderWorker).
+                    err = str(e) or type(e).__name__
                 finally:
                     try:
                         import weather_maps as wm2
@@ -8393,15 +8403,11 @@ class WeatherLauncherApp(QMainWindow):
                         pass
                 self.finished.emit(path, err)
 
-        thread = QThread(self)
         worker = _StitchWorker()
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
         if progress is not None:
             worker.step.connect(progress)
 
         def _landed(path, err):
-            thread.quit()
             if path and not err:
                 try:
                     self._open_globe_window(path)
@@ -8410,12 +8416,25 @@ class WeatherLauncherApp(QMainWindow):
             done(path, err)
 
         worker.finished.connect(_landed)
-        thread.finished.connect(thread.deleteLater)
-        # Both held on self: a QThread or worker whose only reference is a
-        # local goes out of scope the moment this returns, and Qt collects the
-        # thread out from under the running slot.
-        self._globe_thread, self._globe_worker = thread, worker
-        thread.start()
+        # Held on self: a worker whose only reference is a local can be
+        # collected the moment this returns, with the build thread still
+        # emitting on it.
+        self._globe_worker = worker
+        # A DAEMON thread, not a QThread — the same start ProductRenderWorker
+        # makes, and for the same shutdown reason: this thread blocks in model
+        # fetches for minutes at a stretch and nothing can interrupt that from
+        # outside. The QThread this used to be was parented to the window, so
+        # closing the app mid-stitch destroyed the QThread object under its
+        # running OS thread ("QThread: Destroyed while thread is still
+        # running") — and the orphaned thread then kept the interpreter from
+        # finalizing: tile logs went on landing in a terminal that never got
+        # its prompt back. A daemon thread is the documented trade instead:
+        # interpreter exit ends it where it stands, the partial stitch simply
+        # never emits, and the process actually exits. The worker QObject
+        # stays ON the UI thread, which is what keeps both signals crossing
+        # queued exactly as ProductRenderWorker's do.
+        threading.Thread(target=worker.run, daemon=True,
+                         name="fb-stitch").start()
 
     def _open_globe_window(self, path):
         """Show a built globe. One window, reused — a second copy would be a

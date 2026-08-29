@@ -1626,6 +1626,41 @@ def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
     assert not win.calls
 
 
+def test_the_stitch_worker_is_a_daemon_thread_not_a_qthread():
+    """Closing the app mid-stitch must end the process. The QThread this
+    used to be was parented to the window, so quitting destroyed it under
+    its running OS thread ('QThread: Destroyed while thread is still
+    running') and the orphan kept the interpreter from finalizing — tile
+    logs went on landing in a terminal that never got its prompt back.
+    ProductRenderWorker's daemon start is the convention; the stitch takes
+    the same one, with the worker QObject left on the UI thread so its
+    signals cross queued."""
+    import inspect
+    src = inspect.getsource(frostbyte_gui.WeatherLauncherApp._mapwin_globe)
+    assert "daemon=True" in src, "the stitch thread outlives app close again"
+    # Constructor calls, not the word: the comments explaining WHY the
+    # QThread went away have every right to name it.
+    assert "QThread(" not in src, "the stitch went back to a QThread"
+    assert ".moveToThread(" not in src, (
+        "a worker moved off the UI thread emits direct, not queued")
+
+
+def test_the_stitch_reports_back_on_every_exit_path(monkeypatch):
+    """finished must fire even when nothing stitched, and it must land on
+    the UI thread — a missed emit strands the panel globe-busy with the
+    queue held forever, which is the failure with no symptom but silence."""
+    monkeypatch.setattr(fb_mapwin, "stitch_jobs", lambda: [])
+    got = []
+    owner()._mapwin_globe(30000, "300", lambda p, e: got.append((p, e)))
+    deadline = time.time() + 15
+    while not got and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert got, "the stitch never reported back"
+    path, err = got[0]
+    assert not path and "no region" in err, (path, err)
+
+
 def test_the_reopen_finds_previews_and_kept_copies(tmp_path, monkeypatch):
     """Newest mtime wins across BOTH trees and both preview layouts (dated,
     and the undated one builds before the scheme change left behind) — 'the
