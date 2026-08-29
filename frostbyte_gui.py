@@ -8436,12 +8436,14 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=worker.run, daemon=True,
                          name="fb-stitch").start()
 
-    def _mapwin_global(self, level_pa, done, progress=None):
-        """The whole world at `level_pa` as ONE data tile: the blend without
+    def _mapwin_global(self, subcommand, done, progress=None):
+        """The whole world for ONE product as a data tile: the blend without
         the chart. fb_meso_global runs the same tier ladder the drawn world
-        chart uses (GFS + ICON 13 km + ICON-EU + the NAM nest) and hands the
-        grid to the browser-side viewer — no per-region engine runs, no
-        rasterizing, so this is minutes where the stitch is half an hour.
+        chart uses (GFS + ICON 13 km + ICON-EU + the NAM nest), derives the
+        product with the chart's own engine functions, and hands the grid to
+        the browser-side viewer — no per-region engine runs, no rasterizing.
+        `subcommand` is the panel button's own name (wind300, vort500,
+        rh700, ...); fb_meso_global.supports says which ones ride.
 
         Holds the same one engine the stitch and the chart queue hold
         (fb_meso_global re-points weather_maps' globals), so callers
@@ -8463,12 +8465,11 @@ class WeatherLauncherApp(QMainWindow):
                 try:
                     import fb_meso_global
                     self.step.emit("blending the global field")
-                    tile = fb_meso_global.build_tile(level_pa)
                     out_dir = os.path.join(
                         PREVIEW_ROOT, "globe",
                         datetime.now(timezone.utc).strftime("%Y%m%d"))
                     os.makedirs(out_dir, exist_ok=True)
-                    path = fb_meso_global.emit(out_dir, level_pa, tile)
+                    path = fb_meso_global.emit_for(out_dir, subcommand)
                 except BaseException as e:                      # noqa: BLE001
                     # BaseException: every exit path must reach the emit —
                     # see _StitchWorker and ProductRenderWorker.

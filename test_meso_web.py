@@ -303,6 +303,33 @@ def test_a_picture_tile_still_carries_the_geometry():
         assert f'"{k}"' in src, f"map_tile does not carry {k}"
 
 
+def test_a_product_field_rides_with_its_ramp_and_label():
+    """Any chart product travels as `fld` + `fmeta`: quantized over the
+    chart ladder's span, labeled, carrying the chart-sampled ramp — and the
+    viewer paints and reads THAT field, not the wind, when one rides."""
+    gx, gy = np.meshgrid(np.linspace(-10, 10, 21), np.linspace(0, 10, 11))
+    fld = np.full(gx.shape, 5.0)
+    t = fb_meso_web.tile(gx, gy, np.zeros_like(gx), np.zeros_like(gx),
+                         field=fld,
+                         fmeta={"label": "Vorticity (10⁻⁵/s)",
+                                "lo": -20, "hi": 20,
+                                "ramp": [[0, 0, 255], [255, 0, 0]]})
+    assert t["fld"] is not None
+    q = np.frombuffer(__import__("base64").b64decode(t["fld"]["b64"]),
+                      dtype="uint8").astype("float64")
+    v = t["fld"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["fld"]["hi"]
+                                                   - t["fld"]["lo"])
+    assert abs(float(np.median(v)) - 5.0) < 0.2
+    assert t["fmeta"]["label"].startswith("Vort")
+    # and a tile WITHOUT a product field ships none
+    t2 = _tile([-125, -66, 24, 50], name="CONUS")
+    assert t2["fld"] is None and t2["fmeta"] is None
+    js = _template()
+    assert "frampc" in js, "the viewer never paints the product ramp"
+    assert "tt.fmeta" in js and "s.flabel" in js, (
+        "the readout does not answer in the product's own units")
+
+
 def test_axes_keep_their_arrow_and_streaks_their_gray():
     """The arrow flag marks the seed's downstream run (the viewer draws the
     arrowhead there, chart-style), and a streak line carries the chart's

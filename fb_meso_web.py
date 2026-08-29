@@ -161,7 +161,7 @@ def _thin(grid_x, grid_y, step_deg):
 
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
-         hgt_lines=None, streaks=None):
+         hgt_lines=None, streaks=None, field=None, fmeta=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -180,6 +180,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
     us = np.asarray(u, dtype="float64")[::sy, ::sx]
     vs = np.asarray(v, dtype="float64")[::sy, ::sx]
     spd_kt = np.hypot(us, vs) * 1.943844
+    # A PRODUCT field rides beside the wind: the viewer paints it through
+    # its own chart-sampled ramp (fmeta: label, lo/hi, ramp) instead of the
+    # wind ramp, and the hover reads it in physical units. Quantized over
+    # the chart's own ladder span, clipped like the chart's fill.
+    fm = dict(fmeta or {})
+    fq = None
+    if field is not None and fm:
+        fq = _quantize(np.asarray(field, dtype="float64")[::sy, ::sx],
+                       fm.get("lo"), fm.get("hi"))
     ext = [float(gx[0, 0]), float(gx[0, -1]),
            float(gy[0, 0]), float(gy[-1, 0])]
     return {
@@ -194,6 +203,13 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         "speed": _quantize(spd_kt, 0.0, max(60.0, float(np.nanmax(spd_kt)))),
         "u": _quantize(us, -120.0, 120.0),
         "v": _quantize(vs, -120.0, 120.0),
+        "fld": fq,
+        "fmeta": ({"label": str(fm.get("label", "")),
+                   "lo": float(fm.get("lo", 0.0)),
+                   "hi": float(fm.get("hi", 1.0)),
+                   "ramp": [[int(c) for c in row]
+                            for row in fm.get("ramp", [])]}
+                  if fq is not None else None),
         # An axis run carries `arrow` on the seed's LAST run — the viewer
         # draws the downstream arrowhead there, on that run's class, the
         # chart's own rule for where the arrow's color comes from.
@@ -324,13 +340,14 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
+         "fld": None, "fmeta": None,
          "axes": [], "cores": [], "hgt": [], "streaks": []}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
-                  "streaks"):
+                  "streaks", "fld", "fmeta"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t

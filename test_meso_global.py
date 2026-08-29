@@ -210,6 +210,70 @@ def test_the_streak_ladders_come_off_the_charts_masked_field():
         assert 0.0 <= ln["g"] <= 0.5
 
 
+def test_every_product_triple_matches_the_engines_own_chart():
+    """UA_PRODUCTS deliberately COPIES each chart's (level, variable, cmap)
+    triple instead of refactoring the engine's wrappers — this tripwire is
+    the price: if a chart is ever retuned, the web table must follow, and
+    this test is what says so."""
+    import inspect
+    src = inspect.getsource(wm)
+    for sub, (level, variable, cmap, *_rest) in \
+            fb_meso_global.UA_PRODUCTS.items():
+        needle = f"run_upper_air_pipeline({level}, '{variable}', '{cmap}'"
+        assert needle in src, (
+            f"{sub}: the chart no longer draws ({level}, {variable}, "
+            f"{cmap}) — retune UA_PRODUCTS to match the engine")
+    # and the derivations name real engine functions
+    for fn in ("compute_wind_speed", "compute_vorticity", "compute_dewpoint",
+               "temperature_advection_khr", "moisture_advection_gkghr",
+               "compute_divergence", "frontogenesis_700hPa"):
+        assert callable(getattr(wm, fn)), fn
+
+
+def test_supports_knows_its_families():
+    assert fb_meso_global.supports("wind300")      # jets
+    assert fb_meso_global.supports("vort500")      # the table
+    assert fb_meso_global.supports("rh700")
+    assert not fb_meso_global.supports("sbcape")   # no data path yet
+    assert not fb_meso_global.supports("")
+
+
+def test_a_product_tile_wears_its_charts_own_ramp(monkeypatch, tmp_path):
+    """vort500 as the exemplar: the field rides quantized over the chart's
+    ladder span, the ramp is the chart's own seismic (blue end to red end),
+    the label names the units, and no jet layers stow away on a product
+    that is not the jet chart."""
+    def fake(level, extent):
+        gx, gy, _z, u, v, t2, r2 = _world()
+        return gx, gy, 5000.0 + 12.0 * gy, u, v, t2, r2   # crosses the rungs
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake)
+    t = fb_meso_global.build_product_tile("vort500")
+    assert t["fld"] is not None and t["fmeta"]["label"].startswith("Vort")
+    assert t["fmeta"]["lo"] == -20 and t["fmeta"]["hi"] == 20
+    ramp = t["fmeta"]["ramp"]
+    assert ramp[0][2] > ramp[0][0], "seismic's low end stopped being blue"
+    assert ramp[-1][0] > ramp[-1][2], "seismic's high end stopped being red"
+    assert t["axes"] == [] and t["cores"] == [] and t["streaks"] == []
+    assert t["hgt"], "the 500 mb height ladder went missing"
+
+    out = fb_meso_global.emit_for(str(tmp_path), "vort500")
+    assert out.endswith("global_vort500.html")
+    data = json.loads(re.search(r'id="fb-data">(.*?)</script>',
+                                open(out, encoding="utf-8").read(),
+                                re.S).group(1).replace("<\\/", "</"))
+    assert data["meta"]["title"] == "Global 500 mb Vorticity"
+    assert data["tiles"][0]["fmeta"]["ramp"]
+
+
+def test_emit_for_routes_the_jets_to_their_own_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _world())
+    out = fb_meso_global.emit_for(str(tmp_path), "wind300")
+    assert out.endswith("global_300mb.html")
+    with pytest.raises(ValueError, match="no globe form"):
+        fb_meso_global.emit_for(str(tmp_path), "sbcape")
+
+
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
     monkeypatch.setattr(wm, "blend_upper_air_models",
                         lambda level, extent: _world())

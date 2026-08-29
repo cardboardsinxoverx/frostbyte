@@ -1506,7 +1506,7 @@ def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
         win._globe_busy = False
         win._build_global()
         assert not win._globe_busy, f"{label} started a build"
-        assert "level" in win.status.text().lower()
+        assert "globe form" in win.status.text().lower()
 
 
 def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
@@ -1765,7 +1765,7 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         click(win, "300 mb Jet")
         win._active = None
         win._build_global()
-        assert calls == [30000]
+        assert calls == ["wind300"]
         assert win._globe_busy, "the queue hold was not taken"
     finally:
         win._globe_busy = False
@@ -1799,7 +1799,7 @@ def test_the_global_worker_reports_back_on_every_exit_path(monkeypatch):
         fb_meso_global, "build_tile",
         lambda lvl: (_ for _ in ()).throw(RuntimeError("no field upstream")))
     got = []
-    owner()._mapwin_global(30000, lambda p, e: got.append((p, e)))
+    owner()._mapwin_global("wind300", lambda p, e: got.append((p, e)))
     deadline = time.time() + 15
     while not got and time.time() < deadline:
         app.processEvents()

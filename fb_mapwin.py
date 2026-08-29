@@ -1083,15 +1083,18 @@ class MesoPanel(QWidget):
         self.globe_world_btn = QPushButton("\U0001f310 Global")
         self.globe_world_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.globe_world_btn.setToolTip(
-            "Blend the whole planet at this level and open it as data — pan, "
-            "zoom, and read the wind under the cursor anywhere on Earth.\n\n"
-            "One global FrostByte blend (GFS 0.25° base, ICON 13 km "
-            "across the frame, ICON-EU over Europe, the NAM 3 km nest over "
-            "CONUS), a few minutes end to end. \U0001f9f5 Stitch is the slow "
-            "sibling: every regional product with its full jet analysis, "
-            "half an hour.\n\n"
-            "This view carries the wind field only — jet axes and cores "
-            "still ride the stitch.")
+            "Blend the whole planet for the CHECKED parameter and open it "
+            "as data — orbit it, snap the polar discs with N/S, zoom into a "
+            "flat sector, read the value under the cursor anywhere.\n\n"
+            "One global FrostByte blend (GFS 0.25° base, ICON 13 km across "
+            "the frame, ICON-EU over Europe, the NAM 3 km nest over CONUS), "
+            "a few minutes end to end. Every Upper Air product rides — "
+            "vorticity, temperature, RH, dewpoint, advections, divergence, "
+            "frontogenesis at their levels — each through its own chart "
+            "colormap. The 300/200 mb jets carry the full analysis: streak "
+            "rings, traced axes, jet-max stars.\n\n"
+            "Surface and thermodynamic products have no globe form yet — "
+            "they stay charts.")
         self.globe_world_btn.clicked.connect(self._build_global)
         row.addWidget(self.globe_world_btn)
         return row
@@ -2057,7 +2060,7 @@ class MesoPanel(QWidget):
         return mb * 100 if 100 <= mb <= 1000 else None
 
     def _build_global(self):
-        """Build the one-blend global view for this level and open it as data.
+        """Build the one-blend global view for the CHECKED product.
 
         SERIALIZED against the chart queue on _globe_busy, and that is not
         caution: the build re-points weather_maps' module globals, and the
@@ -2075,12 +2078,20 @@ class MesoPanel(QWidget):
                 "engine with it, so it waits. Try again when the bar clears.")
             return
         btn = self._checked()
-        level = self._globe_level_pa()
-        if level is None or btn is None:
+        sub = getattr(btn, "subcommand", None) if btn is not None else None
+        # Which products ride the globe is fb_meso_global's call (the whole
+        # upper-air family; surface/thermo have no data path yet) — asked
+        # HERE so an unsupported click answers on the status line instead of
+        # spawning a worker to fail two minutes later.
+        try:
+            import fb_meso_global
+            ok = bool(sub) and fb_meso_global.supports(sub)
+        except Exception:                                     # noqa: BLE001
+            ok = False
+        if not ok:
             self.status.setText(
-                "⚠ The global view draws a wind field, so it needs a "
-                "parameter that names a level — pick one of the Upper Air "
-                "products.")
+                f"⚠ {btn.text() if btn is not None else 'That product'} has "
+                f"no globe form yet — the Upper Air products do.")
             return
 
         build = getattr(self._owner, "_mapwin_global", None)
@@ -2091,7 +2102,7 @@ class MesoPanel(QWidget):
 
         self._globe_busy = True
         self.globe_world_btn.setEnabled(False)
-        self._bar_start(f"Blending the {level // 100} mb world", None)
+        self._bar_start(f"Building the globe: {btn.text()}", None)
 
         def step(label):
             self.status.setText(f"\U0001f310 {label}…")
@@ -2105,11 +2116,11 @@ class MesoPanel(QWidget):
                 self._log_write(f"global build failed: {err}")
             else:
                 self.status.setText(
-                    f"\U0001f310 Global {level // 100} mb — pan and zoom it; "
+                    f"\U0001f310 Global {btn.text()} — pan and zoom it; "
                     f"the readout answers anywhere.")
             self._pump()          # the queue was held while this ran
 
-        build(level, done, progress=step)
+        build(sub, done, progress=step)
 
     def show_globe(self, path):
         """Show a built globe INSIDE the panel — the browser pane is this

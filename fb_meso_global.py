@@ -39,6 +39,112 @@ import fb_meso_web
 
 GLOBAL_TILE_NAME = "Global"
 
+# ---------------------------------------------------------------------------
+# Every other upper-air chart, as HTML.
+#
+# The blend hands back hgt/u/v/temp/rh at ANY isobaric level, and each chart
+# product is one engine derivation over those — so the whole upper-air family
+# rides the same wire as the wind view: field + heights + barbs + readout on
+# the globe, the discs, and the flat map.
+#
+# subcommand: (level_pa, engine variable, chart cmap, colorbar label, lo, hi).
+# The cmap/variable/level triples are DELIBERATE COPIES of the chart wrapper
+# call sites in weather_maps (run_wind500 etc.) rather than a refactor of
+# them: after 2026-08-29, web plumbing does not reach into the engine's
+# drawing path. test_meso_global pins every triple against the engine source,
+# so a retuned chart breaks the TEST, not the map.
+UA_PRODUCTS = {
+    "wind500":   (50000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 180),
+    "wind850":   (85000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 140),
+    "wind925":   (92500, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "vort500":   (50000, "vorticity", "seismic",
+                  "Vorticity (10⁻⁵/s)", -20, 20),
+    "temp500":   (50000, "temperature", "RdYlBu_r",
+                  "Temperature (°C)", -54, 6),
+    "temp700":   (70000, "temperature", "RdYlBu_r",
+                  "Temperature (°C)", -33, 21),
+    "temp850":   (85000, "temperature", "RdYlBu_r",
+                  "Temperature (°C)", -27, 30),
+    "rh925":     (92500, "relative_humidity", "BuGn",
+                  "Relative Humidity (%)", 10, 100),
+    "rh850":     (85000, "relative_humidity", "BuGn",
+                  "Relative Humidity (%)", 10, 100),
+    "rh700":     (70000, "relative_humidity", "BuGn",
+                  "Relative Humidity (%)", 10, 100),
+    "rh500":     (50000, "relative_humidity", "BuGn",
+                  "Relative Humidity (%)", 10, 100),
+    "rh300":     (30000, "relative_humidity", "BuGn",
+                  "Relative Humidity (%)", 10, 100),
+    "fronto700": (70000, "frontogenesis", "RdBu_r",
+                  "Frontogenesis (K/100km/3hr)", -6, 6),
+    "dew850":    (85000, "dewpoint", "BuGn", "Dewpoint (°C)", -40, 30),
+    "dew925":    (92500, "dewpoint", "BuGn", "Dewpoint (°C)", -30, 32),
+    "mAdv850":   (85000, "moisture_advection", "BrBG",
+                  "Moisture Advection (g/kg/hr)", -3, 3),
+    "mAdv925":   (92500, "moisture_advection", "BrBG",
+                  "Moisture Advection (g/kg/hr)", -4, 4),
+    "tAdv850":   (85000, "temp_advection", "RdBu_r",
+                  "Temperature Advection (K/hr)", -3, 3),
+    "tAdv925":   (92500, "temp_advection", "RdBu_r",
+                  "Temperature Advection (K/hr)", -3, 3),
+    "divcon300": (30000, "divergence", "RdBu_r",
+                  "Divergence (10⁻⁵/s)", -15, 15),
+}
+
+# The jet charts keep their bespoke path (dual blend, cores, axes, streaks).
+JET_PRODUCTS = {"wind300": 30000, "wind200": 20000}
+
+
+def supports(subcommand):
+    """Can this product ride the globe? Upper-air products can; the surface
+    and thermodynamic families (RAP/RTMA-derived) have no data path yet."""
+    return subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
+
+
+def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
+    """The chart's own variable dispatch, function for function — every
+    branch mirrors generate_upper_air_map's `variable ==` ladder and calls
+    the same engine function (pinned by test_meso_global's tripwire)."""
+    import weather_maps as wm
+    if variable == "wind_speed":
+        return wm.compute_wind_speed(u, v)
+    if variable == "vorticity":
+        return wm.compute_vorticity(u, v, grid_y, grid_x)
+    if variable == "relative_humidity":
+        return rh
+    if variable == "temp_advection":
+        return wm.temperature_advection_khr(temp, u, v, grid_x, grid_y)
+    if variable == "moisture_advection":
+        return wm.moisture_advection_gkghr(temp, rh, u, v,
+                                           grid_x, grid_y, level_pa)
+    if variable == "dewpoint":
+        return wm.compute_dewpoint(temp, rh)
+    if variable == "temperature":
+        return temp - 273.15
+    if variable == "divergence":
+        return wm.compute_divergence(u, v, grid_y, grid_x)
+    if variable == "frontogenesis":
+        return wm.frontogenesis_700hPa(temp, u, v, grid_y, grid_x,
+                                       level_pa=level_pa)
+    raise ValueError(f"no globe derivation for {variable}")
+
+
+def _sample_cmap(name):
+    from matplotlib import colormaps
+    cm = colormaps[name]
+    return [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 24)]
+
+
+def _point_global(wm, us):
+    """Re-target the engine at the global sector, poles included."""
+    us.apply_sector(us.GLOBAL_SECTOR)
+    us._apply_region_patches()
+    # The world CHART frames at ±85 — a PlateCarree aspect choice, not a
+    # data one. The globe and its polar discs show the pole, so the DATA
+    # PATH widens the display grid; the sector table is untouched.
+    wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+
 
 def _height_lines(grid_x, grid_y, hgt, level_pa):
     """The chart's own dam ladder, traced as polylines for the viewer.
@@ -162,19 +268,7 @@ def build_tile(level_pa):
 
     wm.reset_engine()
     try:
-        # The adapter's own re-target, not a copy of it: apply_sector sets the
-        # extent and sector identity, _apply_region_patches points the
-        # fetchers at GFS and hangs the global tier ladder (ICON-EU + NAM
-        # nest) on UA_EXTRA_TIERS. One source of what "global" means.
-        us.apply_sector(us.GLOBAL_SECTOR)
-        us._apply_region_patches()
-        # The world CHART frames at ±85 — a PlateCarree aspect choice, not a
-        # data one (the sector's global fetch box already reaches the poles).
-        # The globe view and its polar discs have no frame to protect and DO
-        # have a pole to show — the npolar/spolar products draw data at 90 —
-        # so the DATA PATH widens the display grid to the pole. The sector
-        # table itself is untouched: the drawn world chart keeps its frame.
-        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+        _point_global(wm, us)
         grid_x, grid_y, hgt, u, v, _temp, _rh = wm.blend_upper_air_models(
             level_pa, list(wm.EXTENT))
         if grid_x is None or u is None or v is None:
@@ -242,4 +336,55 @@ def emit(out_dir, level_pa, tile=None):
         out_dir, f"global_{mb}mb", [tile],
         meta={"title": f"Global {mb} mb Wind",
               "source": f"{tile.get('source', '')} · jet streaks & axes",
+              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
+
+
+def build_product_tile(subcommand):
+    """One UPPER-AIR chart product as a global data tile: the blend at its
+    level, the chart's own derivation over it, the chart's own colormap
+    sampled as the ramp, the level's height ladder, and u/v riding for the
+    barbs and the readout. Same engine-borrow rules as build_tile."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    level_pa, variable, cmap, label, lo, hi = UA_PRODUCTS[subcommand]
+    wm.reset_engine()
+    try:
+        _point_global(wm, us)
+        grid_x, grid_y, hgt, u, v, temp, rh = wm.blend_upper_air_models(
+            level_pa, list(wm.EXTENT))
+        if grid_x is None or u is None or v is None:
+            raise RuntimeError(
+                "the global blend produced no field (upstream models "
+                "unavailable)")
+        fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh)
+        src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
+        logging.info("global %s: %s at %d mb ready",
+                     subcommand, variable, level_pa // 100)
+        return fb_meso_web.tile(
+            grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
+            hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
+            field=fld, fmeta={"label": label, "lo": float(lo),
+                              "hi": float(hi), "ramp": _sample_cmap(cmap)})
+    finally:
+        wm.reset_engine()
+
+
+def emit_for(out_dir, subcommand):
+    """Build ANY supported product's globe page. The jet charts keep their
+    established path and filenames (global_300mb / global_200mb); everything
+    else files as global_<subcommand>.html beside them — 🧵 Last's glob
+    covers both. Returns the path."""
+    if subcommand in JET_PRODUCTS:
+        return emit(out_dir, JET_PRODUCTS[subcommand])
+    if subcommand not in UA_PRODUCTS:
+        raise ValueError(f"{subcommand} has no globe form yet — the "
+                         f"upper-air products do")
+    from datetime import datetime, timezone
+    level_pa, _variable, _cmap, label, _lo, _hi = UA_PRODUCTS[subcommand]
+    tile = build_product_tile(subcommand)
+    return fb_meso_web.emit(
+        out_dir, f"global_{subcommand}", [tile],
+        meta={"title": f"Global {level_pa // 100} mb "
+                       f"{label.split(' (')[0]}",
+              "source": tile.get("source", ""),
               "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
