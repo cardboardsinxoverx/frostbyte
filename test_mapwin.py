@@ -1497,9 +1497,10 @@ def test_the_stitch_reads_its_level_off_the_parameter(win):
 
 
 def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
-    """CAPE and MSLP name no level. The globe draws a wind field, so it must
-    say so instead of quietly serving 300 mb under a CAPE button."""
-    for label in ("SB CAPE", "Surface Analysis (MSLP)"):
+    """CAPE and the composites have no globe form yet, and the panel must
+    say so instead of spawning a worker to fail minutes later. (MSLP left
+    this list when the surface analysis grew its globe build.)"""
+    for label in ("SB CAPE", "Supercell Composite (RM)"):
         click(win, label)
         assert win._globe_level_pa() is None, label
         win._active = None

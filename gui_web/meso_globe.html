@@ -101,7 +101,8 @@
             ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
             spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
             fld: decode(t.fld), fmeta: t.fmeta || null,
-            marks: t.marks || [],
+            marks: t.marks || [], hgtu: t.hgt_unit || "dam",
+            centers: t.centers || [], obs: t.obs || [],
             axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
             streaks: t.streaks || [],
             img: t.img || null, cv: null, ready: false});
@@ -652,7 +653,10 @@
             if (!pp[2]) { lp = null; continue; }
             if (lp) {
               acc += Math.hypot(pp[0] - lp[0], pp[1] - lp[1]);
-              if (acc > 460) { hlbl.push([pp[0], pp[1], HL[hi].dam]); acc = 0; }
+              if (acc > 460) {
+                hlbl.push([pp[0], pp[1], HL[hi].dam, T[hti].hgtu]);
+                acc = 0;
+              }
             }
             lp = pp;
           }
@@ -665,7 +669,7 @@
       ctx.strokeStyle = TH ? hexA(TH.text, 0.7) : "rgba(5,12,20,.9)";
       ctx.fillStyle = TH ? "rgba(8,11,16,.92)" : "#dfe9f5";
       for (var hl = 0; hl < hlbl.length; hl++) {
-        var htxt = hlbl[hl][2] + " dam";
+        var htxt = hlbl[hl][2] + " " + (hlbl[hl][3] || "dam");
         ctx.strokeText(htxt, hlbl[hl][0] + 3, hlbl[hl][1] - 3);
         ctx.fillText(htxt, hlbl[hl][0] + 3, hlbl[hl][1] - 3);
       }
@@ -791,6 +795,85 @@
         ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
       }
     }
+    /* H / L pressure centers — the surface chart's own field-derived
+       stamps, blue highs and red lows with the central value beneath */
+    for (var pc = 0; pc < T.length; pc++) {
+      var PC = T[pc].centers || [];
+      for (var ci = 0; ci < PC.length; ci++) {
+        var cp2 = PT(PC[ci].lon, PC[ci].lat);
+        if (!cp2[2]) continue;
+        var isH = PC[ci].k === "H";
+        ctx.font = "bold 22px 'DejaVu Sans Mono',monospace";
+        ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,.9)";
+        ctx.strokeText(PC[ci].k, cp2[0] - 7, cp2[1] + 8);
+        ctx.fillStyle = isH ? "#4d8dff" : "#ff5252";
+        ctx.fillText(PC[ci].k, cp2[0] - 7, cp2[1] + 8);
+        if (PC[ci].mb !== undefined && vspan < 260) {
+          ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+          ctx.lineWidth = 3;
+          ctx.strokeText(PC[ci].mb, cp2[0] - 9, cp2[1] + 20);
+          ctx.fillText(PC[ci].mb, cp2[0] - 9, cp2[1] + 20);
+        }
+      }
+    }
+
+    /* station obs — the measured world (NDBC buoys, the global METAR
+       cache), drawn only once the zoom has earned station models: the
+       numbers are already IN the grids (ingest_surface_obs), so at
+       synoptic scale the field itself carries them. Screen-spaced so
+       zooming reveals density instead of soup. */
+    if (vspan < 45) {
+      var taken = {};
+      var OGAP = 84;
+      for (var ob = 0; ob < T.length; ob++) {
+        var OB = T[ob].obs || [];
+        for (var oi = 0; oi < OB.length; oi++) {
+          var op = PT(OB[oi].lon, OB[oi].lat);
+          if (!op[2] || op[0] < -20 || op[0] > W + 20
+              || op[1] < -20 || op[1] > H + 20) continue;
+          var cell = ((op[0] / OGAP) | 0) + "_" + ((op[1] / OGAP) | 0);
+          if (taken[cell]) continue;
+          taken[cell] = 1;
+          var o2 = OB[oi];
+          ctx.beginPath();
+          ctx.arc(op[0], op[1], 3, 0, 6.2832);
+          ctx.fillStyle = o2.k === "buoy"
+            ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
+          ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
+          ctx.fill(); ctx.stroke();
+          if (o2.ws !== undefined && o2.wd !== undefined && o2.ws >= 3) {
+            var wdr = o2.wd * DEG;
+            var pn2 = PT(o2.lon, Math.min(89.5, o2.lat + 0.8));
+            var nX2 = pn2[0] - op[0], nY2 = pn2[1] - op[1];
+            var nn2 = Math.hypot(nX2, nY2);
+            if (nn2 > 1e-6) {
+              nX2 /= nn2; nY2 /= nn2;
+              barb(op[0], op[1],
+                   -o2.ws * Math.sin(wdr), -o2.ws * Math.cos(wdr),
+                   o2.lat < 0, -nY2, nX2, nX2, nY2);
+            }
+          }
+          ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+          ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)";
+          if (o2.t !== undefined) {
+            ctx.strokeText(o2.t.toFixed(0), op[0] - 18, op[1] - 6);
+            ctx.fillStyle = "#ff6b5e";
+            ctx.fillText(o2.t.toFixed(0), op[0] - 18, op[1] - 6);
+          }
+          if (o2.d !== undefined) {
+            ctx.strokeText(o2.d.toFixed(0), op[0] - 18, op[1] + 12);
+            ctx.fillStyle = "#5fd08a";
+            ctx.fillText(o2.d.toFixed(0), op[0] - 18, op[1] + 12);
+          }
+          if (o2.p !== undefined && vspan < 25) {
+            ctx.strokeText(o2.p.toFixed(1), op[0] + 7, op[1] - 6);
+            ctx.fillStyle = "#dfe9f5";
+            ctx.fillText(o2.p.toFixed(1), op[0] + 7, op[1] - 6);
+          }
+        }
+      }
+    }
+
     /* point annotations — the 500wv chart's yellow-X vorticity maxima,
        value beside each, exactly the plot_vort_max treatment */
     ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";

@@ -54,9 +54,12 @@ GLOBAL_TILE_NAME = "Global"
 # drawing path. test_meso_global pins every triple against the engine source,
 # so a retuned chart breaks the TEST, not the map.
 UA_PRODUCTS = {
+    # No 925 winds/dewpoints/advections here, deliberately: the panel marks
+    # them RAP-only ("a level GFS carries too coarsely to plot at this
+    # scale" — the engine's own judgment), and the globe IS a GFS blend.
+    # rh925 stays: the panel marks it "any". Per Evan, 2026-08-29.
     "wind500":   (50000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 180),
     "wind850":   (85000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 140),
-    "wind925":   (92500, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
     "vort500":   (50000, "vorticity", "seismic",
                   "Vorticity (10⁻⁵/s)", -20, 20),
     "temp500":   (50000, "temperature", "RdYlBu_r",
@@ -78,14 +81,9 @@ UA_PRODUCTS = {
     "fronto700": (70000, "frontogenesis", "RdBu_r",
                   "Frontogenesis (K/100km/3hr)", -6, 6),
     "dew850":    (85000, "dewpoint", "BuGn", "Dewpoint (°C)", -40, 30),
-    "dew925":    (92500, "dewpoint", "BuGn", "Dewpoint (°C)", -30, 32),
     "mAdv850":   (85000, "moisture_advection", "BrBG",
                   "Moisture Advection (g/kg/hr)", -3, 3),
-    "mAdv925":   (92500, "moisture_advection", "BrBG",
-                  "Moisture Advection (g/kg/hr)", -4, 4),
     "tAdv850":   (85000, "temp_advection", "RdBu_r",
-                  "Temperature Advection (K/hr)", -3, 3),
-    "tAdv925":   (92500, "temp_advection", "RdBu_r",
                   "Temperature Advection (K/hr)", -3, 3),
     "divcon300": (30000, "divergence", "RdBu_r",
                   "Divergence (10⁻⁵/s)", -15, 15),
@@ -105,10 +103,11 @@ WV_TEMP_POINTS = [0, -15.5, -30, -47, -75, -100, -109]
 
 
 def supports(subcommand):
-    """Can this product ride the globe? Upper-air products can; the surface
-    and thermodynamic families (RAP/RTMA-derived) have no data path yet."""
+    """Can this product ride the globe? The upper-air family, the simulated
+    500wv, and the surface analysis can; the remaining surface fields and
+    the thermodynamic/composite families have no data path yet."""
     return (subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
-            or subcommand == WV_PRODUCT)
+            or subcommand in (WV_PRODUCT, SFC_PRODUCT))
 
 
 def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
@@ -447,6 +446,158 @@ def build_wv_tile():
         wm.reset_engine()
 
 
+# The surface analysis: the chart's own ladder and fill span.
+SFC_PRODUCT = "mslp"
+SFC_ISOBAR_LADDER = (950, 1050, 2)         # arange args, the chart's 2 mb
+SFC_TEMP_LO, SFC_TEMP_HI = -40.0, 120.0    # °F, the chart's contourf span
+
+
+def _ga_temp_ramp():
+    import weather_maps as wm
+    cm = wm.get_ga_temp_cmap()
+    return [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 48)]
+
+
+def _mslp_lines(grid_x, grid_y, g_p):
+    """The chart's 2-mb isobars as polylines, same tracing as the height
+    ladder, labeled in mb by the viewer (hgt_unit)."""
+    import contourpy
+    sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
+    gx = np.asarray(grid_x)[::sy, ::sx]
+    gy = np.asarray(grid_y)[::sy, ::sx]
+    pp = np.asarray(g_p, dtype="float64")[::sy, ::sx]
+    cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(pp))
+    out = []
+    for lvl in np.arange(*SFC_ISOBAR_LADDER):
+        for seg in cg.lines(float(lvl)):
+            seg = np.asarray(seg)
+            if seg.shape[0] < 4:
+                continue
+            pts = seg[::2]
+            if not np.array_equal(pts[-1], seg[-1]):
+                pts = np.vstack([pts, seg[-1]])
+            out.append({"dam": float(lvl), "pts": pts.tolist()})
+    return out
+
+
+def _pressure_centers(grid_x, grid_y, g_p):
+    """Field-derived H/L, harvested from the chart's OWN marker: the same
+    mark_pressure_centers the chart falls back to wherever WPC has no hand
+    analysis — which on a world frame is most of the planet — run against a
+    throwaway axes and read back as geometry (letter + nearest value)."""
+    import cartopy.crs as ccrs
+    from matplotlib.figure import Figure
+    import weather_maps as wm
+    fig = Figure(figsize=(18, 11))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent(list(wm.EXTENT), crs=ccrs.PlateCarree())
+    try:
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p,
+                                 extent=list(wm.EXTENT))
+    except Exception:                                          # noqa: BLE001
+        return []
+    # One text per centre, "H\n1032" style — kind on the first line, the
+    # central value on the second when the marker stamped one.
+    out = []
+    for t in ax.texts:
+        s = (t.get_text() or "").strip()
+        if not s or s[0] not in "HL":
+            continue
+        parts = s.split("\n")
+        if parts[0].strip() not in ("H", "L"):
+            continue
+        x, y = t.get_position()
+        rec = {"lon": round(float(x), 2), "lat": round(float(y), 2),
+               "k": parts[0].strip()}
+        if len(parts) > 1:
+            try:
+                rec["mb"] = int(round(float(parts[1])))
+            except ValueError:
+                pass
+        out.append(rec)
+    return out
+
+
+def _sfc_obs(buoy_obs, metar_obs):
+    """The measured world, as points: NDBC buoys / C-MAN and the global AWC
+    METAR cache, in the plot-ready fields the engine fetched them with."""
+    out = []
+    for kind, obs in (("buoy", buoy_obs or []), ("metar", metar_obs or [])):
+        for o in obs:
+            try:
+                rec = {"lon": round(float(o["lon"]), 2),
+                       "lat": round(float(o["lat"]), 2), "k": kind}
+            except (KeyError, TypeError, ValueError):
+                continue
+            for wk, key, nd in (("t", "atmp_f", 0), ("d", "dewp_f", 0),
+                                ("p", "pres", 1), ("wd", "wdir", 0),
+                                ("ws", "wspd_kt", 0)):
+                v = o.get(key)
+                try:
+                    if v is not None and np.isfinite(float(v)):
+                        rec[wk] = round(float(v), nd)
+                except (TypeError, ValueError):
+                    pass
+            sid = o.get("id") or o.get("station_id")
+            if sid:
+                rec["id"] = str(sid)[:8]
+            out.append(rec)
+    return out
+
+
+def build_sfc_tile():
+    """The surface analysis on the globe, the way the CONUS chart builds it:
+    RAP + HRRR + RTMA blended with GFS filling every ring beyond them
+    (blend_surface_models — the chart's own call, on the global extent), the
+    measured obs folded INTO the grids by ingest_surface_obs exactly as the
+    chart folds them, then shipped as: the GA temperature fill, 2-mb
+    isobars, field-derived H/L centers, barbs, and the obs themselves as
+    station points.
+
+    Deliberately NOT through the offshore adapter's patches: those swap the
+    CONUS models out for GFS, and the CONUS models blended IN is the entire
+    point here."""
+    import weather_maps as wm
+    wm.reset_engine()
+    try:
+        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+        ext = list(wm.EXTENT)
+        rap = wm.fetch_rap_full(ext)
+        hrrr = wm.fetch_hrrr_sfc(ext)
+        rtma = wm.fetch_rtma_sfc(ext)
+        gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
+            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+        del rap, hrrr, rtma, gfs
+        if grid_x is None or g_p is None:
+            raise RuntimeError(
+                "the surface blend produced no field (upstream models "
+                "unavailable)")
+        buoy_obs, metar_obs = wm.ingest_surface_obs(
+            grid_y, grid_x, g_temp, g_dp, g_p)
+        centers = _pressure_centers(grid_x, grid_y, g_p)
+        obs = _sfc_obs(buoy_obs, metar_obs)
+        # The surface blend's winds are KNOTS (the fetch dicts convert);
+        # the wire carries m/s like every other tile, so back they go.
+        KT = 1.943844
+        u_ms = np.asarray(g_u, dtype="float64") / KT
+        v_ms = np.asarray(g_v, dtype="float64") / KT
+        src = ("RAP · HRRR · RTMA blended, GFS beyond · NDBC + METAR "
+               "assimilated")
+        logging.info("global surface: blend ready, %d obs, %d centers",
+                     len(obs), len(centers))
+        return fb_meso_web.tile(
+            grid_x, grid_y, u_ms, v_ms, name=GLOBAL_TILE_NAME, source=src,
+            hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
+            field=g_temp, fmeta={"label": "2 m Temperature (°F)",
+                                 "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
+                                 "ramp": _ga_temp_ramp()},
+            centers=centers, obs=obs)
+    finally:
+        wm.reset_engine()
+
+
 def emit_for(out_dir, subcommand):
     """Build ANY supported product's globe page. The jet charts keep their
     established path and filenames (global_300mb / global_200mb); everything
@@ -454,6 +605,15 @@ def emit_for(out_dir, subcommand):
     covers both. Returns the path."""
     if subcommand in JET_PRODUCTS:
         return emit(out_dir, JET_PRODUCTS[subcommand])
+    if subcommand == SFC_PRODUCT:
+        from datetime import datetime, timezone
+        return fb_meso_web.emit(
+            out_dir, "global_mslp", [build_sfc_tile()],
+            meta={"title": "Global Surface Analysis & MSLP",
+                  "source": "RAP · HRRR · RTMA blended, GFS beyond · "
+                            "NDBC + METAR assimilated",
+                  "valid": datetime.now(timezone.utc)
+                           .strftime("%d %b %Y %HZ")})
     if subcommand == WV_PRODUCT:
         from datetime import datetime, timezone
         return fb_meso_web.emit(

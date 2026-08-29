@@ -161,7 +161,8 @@ def _thin(grid_x, grid_y, step_deg):
 
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
-         hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None):
+         hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
+         hgt_unit="dam", centers=None, obs=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -250,6 +251,14 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                  "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
                          for p in ln.get("pts", [])]}
                 for ln in (hgt_lines or []) if len(ln.get("pts", [])) >= 2],
+        # What the contour labels SAY: dam for the height ladders, mb for
+        # the surface chart's isobars riding the same channel.
+        "hgt_unit": str(hgt_unit),
+        # Surface-analysis extras: field-derived H/L pressure centers, and
+        # the measured obs (buoys, METARs) as station points the viewer
+        # draws zoom-gated. Both arrive pre-rounded from fb_meso_global.
+        "centers": list(centers or []),
+        "obs": list(obs or []),
     }
 
 
@@ -347,13 +356,15 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
+         "hgt_unit": "dam", "centers": [], "obs": [],
          "axes": [], "cores": [], "hgt": [], "streaks": []}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
-                  "streaks", "fld", "fmeta", "marks"):
+                  "streaks", "fld", "fmeta", "marks", "hgt_unit",
+                  "centers", "obs"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t

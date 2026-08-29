@@ -297,7 +297,7 @@ def test_a_picture_tile_still_carries_the_geometry():
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
     keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks",
-            "fld", "fmeta", "marks"}
+            "fld", "fmeta", "marks", "hgt_unit", "centers", "obs"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
     for k in keys:
@@ -427,7 +427,7 @@ def test_the_viewer_draws_the_chart_not_a_heatmap():
     js = _template()
     assert "drawBarbs" in js, "no wind barbs in the viewer"
     assert "lat < 0" in js, "the barbs do not flip in the southern hemisphere"
-    assert '" dam"' in js, "height contours are unlabeled"
+    assert '|| "dam"' in js, "height contours are unlabeled"
     assert "s.name !== tt.name" in js, (
         "overlapping tiles can stack two barbs on one station")
 

@@ -312,6 +312,74 @@ def test_emit_for_routes_the_jets_to_their_own_path(monkeypatch, tmp_path):
         fb_meso_global.emit_for(str(tmp_path), "sbcape")
 
 
+def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
+                                                         tmp_path):
+    """mslp on the globe mirrors generate_mslp_temp_map's compute half call
+    for call: the CONUS trio + GFS fringe through blend_surface_models, obs
+    folded in by ingest_surface_obs, the GA temperature fill, 2-mb
+    isobars, the chart's own H/L marker harvested as geometry, and the
+    buoys/METARs shipped as station points. Tripwired like everything
+    else copied today."""
+    import inspect
+    src = inspect.getsource(wm.generate_mslp_temp_map)
+    for needle in ("blend_surface_models(", "ingest_surface_obs(",
+                   "np.arange(950, 1050, 2)",
+                   "np.arange(-40, 121, 2.0)", "get_ga_temp_cmap()"):
+        assert needle in src, (
+            f"the surface chart changed ({needle!r}) — retune the globe's "
+            f"copies to match")
+    assert fb_meso_global.supports("mslp")
+
+    gx, gy, *_ = _world()
+    KT = 1.943844
+    fakes = {}
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: fakes.setdefault(
+        "rap", {"called": True}))
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc",
+                        lambda e, buffer=8.0: {})
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
+             np.full(gx.shape, 10.0 * KT), np.zeros_like(gx),
+             np.full(gx.shape, 1013.0) - 30.0 * np.exp(
+                 -(((gx - 0.0) / 8.0) ** 2 + ((gy - 45.0) / 6.0) ** 2))))
+    monkeypatch.setattr(
+        wm, "ingest_surface_obs",
+        lambda gy2, gx2, t2, d2, p2: (
+            [{"id": "41001", "lat": 34.7, "lon": -72.7, "wdir": 200,
+              "wspd_kt": 14.0, "pres": 1016.2, "atmp_f": 78.0,
+              "dewp_f": 71.0}],
+            [{"station_id": "KMCB", "lat": 31.2, "lon": -90.5, "wdir": 180,
+              "wspd_kt": 8.0, "pres": 1014.0, "atmp_f": 88.0,
+              "dewp_f": 72.0}]))
+    t = fb_meso_global.build_sfc_tile()
+    assert t["hgt_unit"] == "mb"
+    assert t["hgt"], "no isobars traced through a 30-mb low"
+    dams = {ln["dam"] for ln in t["hgt"]}
+    assert all(950 <= d <= 1048 and d % 2 == 0 for d in dams)
+    assert t["fmeta"]["label"].startswith("2 m Temperature")
+    assert t["fmeta"]["lo"] == -40.0 and t["fmeta"]["hi"] == 120.0
+    assert len(t["obs"]) == 2
+    kinds = {o["k"] for o in t["obs"]}
+    assert kinds == {"buoy", "metar"}
+    b = [o for o in t["obs"] if o["k"] == "buoy"][0]
+    assert b["t"] == 78 and b["p"] == 1016.2 and b["id"] == "41001"
+    assert any(c["k"] == "L" for c in t["centers"]), \
+        "a 30-mb closed low produced no L"
+    # winds went back to m/s for the wire: 10 m/s in, ~19.4 kt hover out
+    q = np.frombuffer(__import__("base64").b64decode(t["u"]["b64"]),
+                      dtype="uint8").astype("float64")
+    ums = t["u"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["u"]["hi"]
+                                                   - t["u"]["lo"])
+    assert abs(float(np.median(ums)) - 10.0) < 0.5
+
+    out = fb_meso_global.emit_for(str(tmp_path), "mslp")
+    assert out.endswith("global_mslp.html")
+
+
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
     monkeypatch.setattr(wm, "blend_upper_air_models",
                         lambda level, extent: _world())
