@@ -7081,10 +7081,22 @@ class WeatherLauncherApp(QMainWindow):
             win.stop_server()
         # The globe auto-refresh subprocess dies with the app: a build left
         # running would finish into the preview scratch nobody is watching.
+        # Teardown must be QUIET and COMPLETE: disconnect finished first, or
+        # the kill's own emission runs _globe_auto_done against a window
+        # that is being destroyed; and wait for the OS child, or Qt tears
+        # the QProcess down mid-run ("Destroyed while process is still
+        # running") and the late signal lands on a dead wrapper
+        # (RuntimeError on proc.deleteLater, closing mid-fronto700 build).
         gproc = getattr(self, "_globe_auto_proc", None)
         if gproc is not None:
+            self._globe_auto_proc = None
+            try:
+                gproc.finished.disconnect()
+            except Exception:                             # noqa: BLE001
+                pass
             try:
                 gproc.kill()
+                gproc.waitForFinished(3000)
             except Exception:                             # noqa: BLE001
                 pass
         proc = getattr(self, "_bathy_map_proc", None)   # browser-fallback path
@@ -8668,7 +8680,10 @@ class WeatherLauncherApp(QMainWindow):
         proc = getattr(self, "_globe_auto_proc", None)
         self._globe_auto_proc = None
         if proc is not None:
-            proc.deleteLater()
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass    # the C++ half died first (app-teardown race)
         if code != 0:
             logging.warning("globe auto-refresh: %s failed (exit %s)",
                             sub, code)

@@ -2420,3 +2420,19 @@ def test_a_page_without_FB_LOAD_never_arms_the_swap(
     assert not win._globe_web_ready
     assert win.show_globe(str(f2))
     assert web.urls == [str(f1), str(f2)], "an unarmed pane must navigate"
+
+
+def test_the_auto_refresh_teardown_survives_a_dead_process():
+    """Closing the app mid-build kills the refresher's QProcess, and Qt can
+    destroy the wrapper before the finished signal drains — the signal then
+    lands in _globe_auto_done holding a dead C/C++ object, and deleteLater
+    raised RuntimeError into the shutdown (Evan closed during a fronto700
+    build). The handler shrugs that off; closeEvent also disconnects and
+    waits so the signal normally never gets that far."""
+    class _Dead:
+        def deleteLater(self):
+            raise RuntimeError("wrapped C/C++ object has been deleted")
+    o = owner()
+    o._globe_auto_proc = _Dead()
+    o._globe_auto_done("wind300", 1)     # non-zero exit: logs and returns
+    assert o._globe_auto_proc is None
