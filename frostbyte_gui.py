@@ -5271,16 +5271,17 @@ class WeatherLauncherApp(QMainWindow):
             pass
 
     # -- result deck: one slide per finished job, arrow-navigable ------------
-    def _on_image_result(self, path, title=""):
-        self._push_result({"kind": "image", "path": path, "title": title})
+    def _on_image_result(self, path, title="", tag=None):
+        self._push_result({"kind": "image", "path": path, "title": title, "tag": tag})
 
     def _on_text_result(self, text, title=""):
         self._push_result({"kind": "text", "text": text, "title": title})
 
-    def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title=""):
+    def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
+                        tag=None):
         self._push_result({"kind": "anim", "dir": frames_dir, "count": count,
                            "fps": fps, "mp4": mp4_path, "note": mp4_note,
-                           "title": title})
+                           "title": title, "tag": tag})
 
     def _push_result(self, desc):
         """Append a new result as a slide. First result (or one landing on an
@@ -6004,7 +6005,7 @@ class WeatherLauncherApp(QMainWindow):
         self._render_current(flash=False)   # falls through to the placeholder
 
     # -- preview routing: multi-product pops out, single stays inline --------
-    def _route_preview_batch(self, paths, title=""):
+    def _route_preview_batch(self, paths, title="", tag=None):
         """A finished run reported its product(s). A run that made SEVERAL
         products (2+) pops out into its own cyclable window; a single-product
         run renders inline on the Preview tab, exactly as before."""
@@ -6014,7 +6015,7 @@ class WeatherLauncherApp(QMainWindow):
         if len(paths) >= 2:
             self._open_product_popup(paths, title)
         else:
-            self._on_image_result(paths[0], title)   # inline Preview-tab slide
+            self._on_image_result(paths[0], title, tag)   # inline Preview-tab slide
 
     # -- pop-out product windows: one per script run -------------------------
     def _open_product_popup(self, paths, title=""):
@@ -7824,6 +7825,28 @@ class WeatherLauncherApp(QMainWindow):
         self._update_deck_nav()
         self._flash_status(f"💾 Saved to {kept}")
 
+    def _find_last_result(self, tag):
+        """Newest deck slide carrying `tag` (set by _spawn_job(..., tag=...)
+        at generate time), or None. Lets a row-local control find its own
+        latest result without hunting through every other product's slides."""
+        for i in range(len(self._results) - 1, -1, -1):
+            if self._results[i].get("tag") == tag:
+                return i
+        return None
+
+    def _jump_to_tagged_result(self, tag, no_result_msg):
+        """Bring the newest slide carrying `tag` on screen (Preview tab) and
+        return it, or flash `no_result_msg` and return None if nothing with
+        that tag has been generated yet this session."""
+        i = self._find_last_result(tag)
+        if i is None:
+            self._flash_status(no_result_msg)
+            return None
+        self._result_idx = i
+        self._render_current(flash=True)
+        self._goto_tab("Preview")
+        return self._results[i]
+
     def _flash_status(self, msg, seconds=6):
         """Say something on the always-on helper strip, then hand the strip
         back to whatever it was describing."""
@@ -7934,21 +7957,25 @@ class WeatherLauncherApp(QMainWindow):
             self._remove_job_card(victim)
 
     def _spawn_job(self, command, output_image_name=None, want_anim=False,
-                   interactive=None):
+                   interactive=None, tag=None):
         """Create a fresh Job card and run `command` against ITS widgets. When
         Interactive mode is on (and this isn't an animation), route to the
         in-process live-figure renderer; otherwise run the static subprocess.
 
         `interactive=True` forces the live-figure route for THIS run whatever the
         global preference says — for a product that carries its own Interactive
-        switch on its row (Astro) rather than the shared one."""
+        switch on its row (Astro) rather than the shared one.
+
+        `tag` marks the result(s) this run produces so a row-local control
+        (e.g. the CONUS/mesoanalysis Save + Find buttons) can find its own
+        latest slide in the shared deck without guessing from the title."""
         card = self._make_job_card(self._job_title(command), closable=True)
         self._dispatch_to_card(card, command, output_image_name, want_anim,
-                               interactive)
+                               interactive, tag)
         return card
 
     def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False,
-                          interactive=None):
+                          interactive=None, tag=None):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
         own progress on it, and then hand the real run to the SAME card.
@@ -7973,7 +8000,7 @@ class WeatherLauncherApp(QMainWindow):
         if interactive and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
-            self._attach_runner(card, command, output_image_name, want_anim)
+            self._attach_runner(card, command, output_image_name, want_anim, tag)
 
     def _preflight_then_spaghetti(self, storm_id, command):
         """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
@@ -8062,7 +8089,7 @@ class WeatherLauncherApp(QMainWindow):
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes
 
-    def _attach_runner(self, card, command, output_image_name, want_anim):
+    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
                               out_root=self._job_out_root(),
@@ -8077,10 +8104,10 @@ class WeatherLauncherApp(QMainWindow):
         title = self._job_title(command)
         runner.sig_preview_reset.connect(self._preview_reset)
         runner.sig_preview_batch.connect(
-            lambda paths, t=title: self._route_preview_batch(paths, t))
+            lambda paths, t=title, g=tag: self._route_preview_batch(paths, t, g))
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
         runner.sig_anim.connect(
-            lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
+            lambda d, c, f, m, n, t=title, g=tag: self._on_anim_result(d, c, f, m, n, t, g))
         runner.sig_error_box.connect(self._job_error)
         runner.sig_interactive.connect(
             lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
@@ -9806,6 +9833,22 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
+        # Save + Find act on the last SPC mesoscale sector map this row (or
+        # the Archive row below it) produced — the shared result deck stays
+        # put on whatever slide is on screen when a new one lands, so these
+        # jump straight to it instead of making you page through every other
+        # product that ran in between.
+        conus_find_b = _btn("📁 Find", self.on_conus_find_result, width=68,
+                            kind="outline")
+        conus_find_b.setToolTip(
+            "Jump to the last mesoanalysis sector map you generated (Preview tab)")
+        cell.addWidget(conus_find_b)
+        conus_save_b = _btn("💾 Save", self.on_conus_save_result, width=72,
+                            kind="outline")
+        conus_save_b.setToolTip(
+            "Jump to the last mesoanalysis sector map you generated and keep "
+            "it — copies it into your output folder")
+        cell.addWidget(conus_save_b)
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
         self._region_rows["conus"] = (cw, self.conus_sector)
         # Capture the style-default cell margins AND inter-widget spacing so
@@ -12446,7 +12489,7 @@ class WeatherLauncherApp(QMainWindow):
             # Read EVERY widget this branch needs before returning — the
             # sector pick was once silently dropped for exactly this reason.
             self._maybe_calibrated(cmd)
-            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -12469,7 +12512,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
     def on_run_conus_past(self):
         """Archive row: animate the selected product over the past-hour
@@ -12492,7 +12535,7 @@ class WeatherLauncherApp(QMainWindow):
                 cmd += ["--sector", sector]
             self._maybe_calibrated(cmd)
             self._anim_reset()
-            self._spawn_job(cmd, want_anim=True)
+            self._spawn_job(cmd, want_anim=True, tag="conus_meso")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -12515,7 +12558,25 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._anim_reset()
-        self._spawn_job(cmd, want_anim=True)
+        self._spawn_job(cmd, want_anim=True, tag="conus_meso")
+
+    def on_conus_find_result(self):
+        """CONUS/mesoanalysis row: jump the deck to the last SPC mesoscale
+        sector map generated from this row or the Archive row below it,
+        without paging through whatever else has run since."""
+        self._jump_to_tagged_result(
+            "conus_meso",
+            "No mesoanalysis map generated yet — press Generate first.")
+
+    def on_conus_save_result(self):
+        """CONUS/mesoanalysis row: jump to the last sector map from this row
+        (same as Find) and keep it — copies the preview into the output
+        folder, same as the deck's own 💾 Save."""
+        desc = self._jump_to_tagged_result(
+            "conus_meso",
+            "No mesoanalysis map generated yet — press Generate first.")
+        if desc is not None:
+            self._save_current_result()
 
     def on_run_au(self):
         # Analysis only (0-hr latest run). AU forecasts run from the Forecast card.
