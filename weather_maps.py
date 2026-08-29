@@ -3613,6 +3613,10 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
            "tc_centres": tc_centres, "cyc_curv": cyc_curv,
            "vortex_cell": vortex_cell, "gw_factor": gw_factor,
            "t500_c": t500_c, "cls_grid": cls_grid,
+           # the grid spacing rides along: the chart clamps axis seeds a
+           # cell inside the frame with it, and a recompute would be the
+           # second body this seam exists to forbid
+           "d_deg": _d_deg,
            "sel": None, "mask_thr": None, "core_thr": None,
            "mask_eff": None, "core_eff": None,
            "u_smooth": None, "v_smooth": None, "cores": []}
@@ -15901,6 +15905,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             gw_factor_300 = _jca["gw_factor"]
             t500_c = _jca["t500_c"]
             cls_grid_300 = _jca["cls_grid"]
+            _d_deg = _jca["d_deg"]     # the axis-seed clamp reads it below
 
             if cls_grid_300 is not None:
                 # Per-class ladders, drawn in the class color, labelled
